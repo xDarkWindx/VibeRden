@@ -233,6 +233,16 @@ impl TlsSlotAllocator {
         }
     }
 
+    /// Seeds the allocator for a freshly booted process whose main thread owns the first slot of
+    /// `main_tls_va`'s page, and reserves the second one as the process-local region.
+    #[must_use]
+    pub fn for_process(main_tls_va: GuestVAddr, kernel: &mut KernelState) -> Self {
+        let page = main_tls_va.get() & !GUEST_PAGE_MASK;
+        let slot = u64::try_from(TLS_SLOT_SIZE).unwrap_or(0);
+        kernel.set_process_local_region(GuestVAddr::new(page.saturating_add(slot)));
+        Self::with_initial_page(main_tls_va, 2)
+    }
+
     /// Returns a previously allocated slot back to the free list (e.g. if `svcCreateThread`
     /// fails validation after slot reservation).
     pub fn release_slot(&mut self, tls_va: GuestVAddr) {

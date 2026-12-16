@@ -133,6 +133,18 @@ impl PlatformFacts {
         virtual_address_bits: 39,
     };
 
+    /// Nominal application CPU clock in Hz, used to convert retired instructions to guest time.
+    ///
+    /// Sources: `Vibeden` `hardware_properties.h` (`1020 MHz`) and `Switchbrew` for Switch 1; the
+    /// Switch 2 value is the docked clock and shares the caveat of [`Self::SWITCH2`].
+    #[must_use]
+    pub const fn nominal_cpu_hz(self) -> u32 {
+        match self.platform {
+            Platform::Switch1 => 1_020_000_000,
+            Platform::Switch2 => 998_400_000,
+        }
+    }
+
     /// Exhaustive projection from [`Platform`] to its immutable [`PlatformFacts`].
     #[must_use]
     pub const fn for_platform(platform: Platform) -> Self {

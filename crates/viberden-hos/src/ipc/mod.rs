@@ -20,10 +20,12 @@ use viberden_types::{
     ByteLen, GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, TitleId, WriterId,
 };
 
+use crate::guest_report::ServiceCallStats;
 use crate::handle_table::{GuestHandle, ResolvedHandle};
 use crate::kernel_objects::{KObject, KSharedMemory, KTransferMemory};
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
+use crate::services::AudioState;
 use crate::services::nvdrv::PendingGpuSubmit;
 use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
@@ -55,10 +57,12 @@ pub use wire::{
 pub const MAX_IPC_HANDLERS: u32 = 1024;
 /// Maximum live refcounted CMIF domain tables in [`IpcRouter`].
 pub const MAX_IPC_DOMAINS: u32 = 256;
-/// Maximum byte length copied from a single guest IPC buffer descriptor (`16 MiB`).
-pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
-/// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
-pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
+/// Maximum byte length copied from a single guest IPC buffer descriptor (`128 MiB`).
+///
+/// Host-side safety bound, not a Horizon limit: titles read whole asset files in one request.
+pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 128 * 1024 * 1024;
+/// Maximum aggregate byte length copied across all descriptors in one IPC request (`256 MiB`).
+pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 256 * 1024 * 1024;
 /// Maximum user IPC message buffer size accepted by `svcSendSyncRequestWithUserBuffer` (`1 MiB`).
 ///
 /// Explicit host-side safety limit (not a Horizon OS hardware constant; Horizon OS accepts any
@@ -634,6 +638,12 @@ impl IpcContext<'_> {
         );
     }
 
+    /// Returns the guest generic timer frequency (`CNTFRQ_EL0`).
+    #[must_use]
+    pub const fn cntfrq_hz(&self) -> u32 {
+        self.kernel.platform().cntfrq_hz
+    }
+
     /// Returns the monotonic guest system tick (`CNTPCT_EL0`).
     #[must_use]
     pub const fn system_tick(&self) -> u64 {
@@ -918,6 +928,11 @@ pub trait IpcBridge {
     /// Returns a live snapshot of headless `vi` / `nvdrv` diagnostic counters.
     fn gpu_counters(&self) -> HeadlessGpuCounters;
 
+    /// Per-command service call counters, or `None` when the bridge does not track them.
+    fn call_stats(&self) -> Option<&ServiceCallStats> {
+        None
+    }
+
     /// Returns the next guest system tick at which a periodic service event (e.g. `VSync`) should
     /// fire, or `None` if no periodic events are armed.
     fn next_periodic_event_tick(&self, _now_tick: u64) -> Option<u64> {
@@ -968,11 +983,13 @@ pub struct IpcRouter {
     sessions: BTreeMap<KernelObjectHandle, SessionMode>,
     registry: ServiceRegistry,
     gaps: ServiceGapReport,
+    call_stats: ServiceCallStats,
     wire_counters: WireCounters,
     sd_fs: Box<dyn VirtualSdFs>,
     hid_shared_memory_paddr: Option<GuestPAddr>,
     time_shared_memory_paddr: Option<GuestPAddr>,
     vi_state: Option<Arc<Mutex<ViState>>>,
+    audio_state: Option<Arc<Mutex<AudioState>>>,
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     ipc_buffer_allocs: u64,
     buffer_copy_limit_rejections: u64,
@@ -1017,11 +1034,13 @@ impl IpcRouter {
             sessions: BTreeMap::new(),
             registry,
             gaps: ServiceGapReport::new(),
+            call_stats: ServiceCallStats::default(),
             wire_counters: WireCounters::default(),
             sd_fs,
             hid_shared_memory_paddr: None,
             time_shared_memory_paddr: None,
             vi_state: None,
+            audio_state: None,
             nvdrv_state: None,
             ipc_buffer_allocs: 0,
             buffer_copy_limit_rejections: 0,
@@ -1033,6 +1052,12 @@ impl IpcRouter {
     /// snapshots live headless GPU/display counters into [`crate::runner::RunReport`].
     pub fn attach_service_set(&mut self, set: &ServiceSet) {
         self.vi_state = Some(set.vi_state());
+        let audio_state = set.audio_state();
+        audio_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enable_guest_clock_pacing();
+        self.audio_state = Some(audio_state);
         self.nvdrv_state = Some(set.nvdrv_state());
     }
 
@@ -2071,6 +2096,8 @@ impl IpcRouter {
                 pending_stop_request: ctx.pending_stop_request,
             }
         };
+        self.call_stats
+            .record(handler.interface_name(), cmd_id, output.response.result);
         if let Ok(slot) = self.handlers.get_mut(hid) {
             slot.handler = Some(handler);
         }
@@ -2485,12 +2512,25 @@ impl IpcBridge for IpcRouter {
         }
     }
 
+    fn call_stats(&self) -> Option<&ServiceCallStats> {
+        Some(&self.call_stats)
+    }
+
     fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
-        self.vi_state.as_ref().and_then(|st| {
+        let vsync = self.vi_state.as_ref().and_then(|st| {
             st.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .next_vsync_tick(now_tick)
-        })
+        });
+        let audio = self.audio_state.as_ref().and_then(|st| {
+            st.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_event_tick()
+        });
+        match (vsync, audio) {
+            (Some(v), Some(a)) => Some(v.min(a)),
+            (v, a) => v.or(a),
+        }
     }
 
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
@@ -2499,6 +2539,11 @@ impl IpcBridge for IpcRouter {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .signal_due_vsync_events(now_tick, kernel);
+        }
+        if let Some(st) = &self.audio_state {
+            st.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .signal_due_events(now_tick, kernel);
         }
     }
 

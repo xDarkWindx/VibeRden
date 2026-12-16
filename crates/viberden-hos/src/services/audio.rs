@@ -19,6 +19,7 @@ use crate::ipc::{
     MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::svc::KernelState;
 
 const AUDIO_ERROR_MODULE: u32 = 153;
 
@@ -638,6 +639,47 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AudioTimer {
+    event: KernelObjectHandle,
+    due_tick: u64,
+    /// `0` for a one-shot timer.
+    period_ticks: u64,
+}
+
+/// Audio events scheduled on the guest clock.
+///
+/// Without a real output device the guest clock is what consumes PCM: releasing buffers as soon
+/// as they are queued lets a mixing thread loop without ever blocking and starve its core.
+#[derive(Debug, Default)]
+struct AudioTimeline {
+    timers: Vec<AudioTimer>,
+}
+
+impl AudioTimeline {
+    fn schedule(&mut self, event: KernelObjectHandle, due_tick: u64, period_ticks: u64) {
+        self.cancel(event);
+        self.timers.push(AudioTimer {
+            event,
+            due_tick,
+            period_ticks,
+        });
+    }
+
+    fn cancel(&mut self, event: KernelObjectHandle) {
+        self.timers.retain(|t| t.event != event);
+    }
+}
+
+/// Converts `samples` at `sample_rate` into guest clock ticks, never `0`.
+fn samples_to_ticks(samples: u64, sample_rate: u32, cntfrq_hz: u32) -> u64 {
+    samples
+        .saturating_mul(u64::from(cntfrq_hz))
+        .checked_div(u64::from(sample_rate))
+        .unwrap_or(0)
+        .max(1)
+}
+
 /// Shared per-session state for `audout:u`, `audren:u`, and `audctl`.
 #[derive(Debug)]
 pub struct AudioState {
@@ -655,6 +697,7 @@ pub struct AudioState {
     ctl_speaker_auto_mute_enabled: bool,
     ctl_active_target: u32,
     pcm_sink: Option<Arc<dyn AudioPcmSink>>,
+    timeline: Option<AudioTimeline>,
 }
 
 impl Default for AudioState {
@@ -683,12 +726,50 @@ impl AudioState {
             // Horizon OS default active output target: AudioOutputModeTarget::Speaker (2).
             ctl_active_target: 2,
             pcm_sink: None,
+            timeline: None,
         }
     }
 
     /// Attaches an optional Layer 2 [`AudioPcmSink`] for PCM output observation.
     pub fn set_pcm_sink(&mut self, sink: Arc<dyn AudioPcmSink>) {
         self.pcm_sink = Some(sink);
+    }
+
+    /// Paces `audout` and `audren` events on the guest clock.
+    ///
+    /// Enabled by the IPC router, which fires the scheduled events. A handler driven without a
+    /// router keeps releasing buffers immediately, since nothing would ever wake its guest.
+    pub fn enable_guest_clock_pacing(&mut self) {
+        self.timeline.get_or_insert_default();
+    }
+
+    /// Returns the next guest tick at which an audio event fires, if any.
+    #[must_use]
+    pub fn next_event_tick(&self) -> Option<u64> {
+        self.timeline
+            .as_ref()
+            .and_then(|tl| tl.timers.iter().map(|t| t.due_tick).min())
+    }
+
+    /// Signals every audio event due at or before `now_tick`.
+    pub fn signal_due_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
+        let Some(timeline) = self.timeline.as_mut() else {
+            return;
+        };
+        timeline.timers.retain_mut(|t| {
+            if t.due_tick > now_tick {
+                return true;
+            }
+            let alive = kernel.signal_event_object(t.event).is_ok();
+            // Periods missed while the guest was busy coalesce into this single signal.
+            let next = t.due_tick.saturating_add(t.period_ticks);
+            t.due_tick = if next > now_tick {
+                next
+            } else {
+                now_tick.saturating_add(t.period_ticks)
+            };
+            alive && t.period_ticks != 0
+        });
     }
 
     /// Returns the number of currently open `IAudioOut` sessions.
@@ -1170,6 +1251,8 @@ struct QueuedAudioOutBuffer {
     client_ptr: u64,
     sample_count: u64,
     submitted_to_sink: bool,
+    /// Guest tick at which playback ends, once started.
+    due_tick: Option<u64>,
 }
 
 /// Horizon OS `audout:u::IAudioOut` sub-interface handler.
@@ -1183,6 +1266,8 @@ pub struct AudioOut {
     played_samples: u64,
     queued: VecDeque<QueuedAudioOutBuffer>,
     released: VecDeque<u64>,
+    /// Guest tick at which the last scheduled buffer ends.
+    playback_end_tick: u64,
     buffer_event: Option<KernelObjectHandle>,
 }
 
@@ -1197,12 +1282,23 @@ impl AudioOut {
             played_samples: 0,
             queued: VecDeque::new(),
             released: VecDeque::new(),
+            playback_end_tick: 0,
             buffer_event: None,
         }
     }
 
     fn total_buffers(&self) -> usize {
         self.queued.len().saturating_add(self.released.len())
+    }
+
+    fn paced_by_guest_clock(&self) -> bool {
+        self.state.lock().is_ok_and(|guard| {
+            guard.timeline.is_some()
+                && !guard
+                    .pcm_sink
+                    .as_ref()
+                    .is_some_and(|s| s.paces_buffer_release())
+        })
     }
 
     fn poll_paced_sink(&mut self, ctx: &mut IpcContext<'_>) {
@@ -1215,8 +1311,54 @@ impl AudioOut {
             .ok()
             .and_then(|guard| guard.pcm_sink.as_ref().map(|s| s.paces_buffer_release()))
             .unwrap_or(false);
-        if paced {
+        if paced || self.paced_by_guest_clock() {
             let _ = self.drain_queued_to_released(ctx, true);
+        }
+    }
+
+    /// Schedules queued buffers back to back on the guest clock and releases the finished ones.
+    fn advance_guest_clock_playback(&mut self, ctx: &mut IpcContext<'_>) -> bool {
+        let now = ctx.system_tick();
+        let cntfrq_hz = ctx.cntfrq_hz();
+        for buf in &mut self.queued {
+            if buf.due_tick.is_none() {
+                let duration = samples_to_ticks(buf.sample_count, self.sample_rate, cntfrq_hz);
+                // An underrun restarts playback now instead of catching up.
+                self.playback_end_tick = self.playback_end_tick.max(now).saturating_add(duration);
+                buf.due_tick = Some(self.playback_end_tick);
+            }
+        }
+        let mut any = false;
+        while let Some(buf) = self
+            .queued
+            .pop_front_if(|b| b.due_tick.is_some_and(|due| due <= now))
+        {
+            self.played_samples = self.played_samples.saturating_add(buf.sample_count);
+            self.released.push_back(buf.client_ptr);
+            any = true;
+        }
+        if let Some(event) = self.buffer_event {
+            if any {
+                let _ = ctx.signal_event(event);
+            }
+            if let Ok(mut guard) = self.state.lock()
+                && let Some(timeline) = guard.timeline.as_mut()
+            {
+                match self.queued.front().and_then(|b| b.due_tick) {
+                    Some(due) => timeline.schedule(event, due, 0),
+                    None => timeline.cancel(event),
+                }
+            }
+        }
+        any
+    }
+
+    fn cancel_scheduled_release(&self) {
+        if let Some(event) = self.buffer_event
+            && let Ok(mut guard) = self.state.lock()
+            && let Some(timeline) = guard.timeline.as_mut()
+        {
+            timeline.cancel(event);
         }
     }
 
@@ -1277,6 +1419,22 @@ impl AudioOut {
             }
             return true;
         }
+        if count_as_played && self.paced_by_guest_clock() {
+            if let Some(s) = &sink {
+                for buf in self.queued.iter_mut().filter(|b| !b.submitted_to_sink) {
+                    s.submit_pcm_metadata(
+                        self.sample_rate,
+                        self.channel_count,
+                        self.volume,
+                        buf.sample_count,
+                    );
+                    buf.submitted_to_sink = true;
+                }
+            }
+            return self.advance_guest_clock_playback(ctx);
+        }
+        self.cancel_scheduled_release();
+        self.playback_end_tick = 0;
         let mut instant_count = 0_u64;
         while let Some(buf) = self.queued.pop_front() {
             if count_as_played {
@@ -1334,6 +1492,7 @@ impl AudioOut {
             client_ptr,
             sample_count,
             submitted_to_sink: false,
+            due_tick: None,
         });
         if self.started {
             let _ = self.drain_queued_to_released(ctx, true);
@@ -1353,6 +1512,8 @@ impl AudioOut {
                 Err(rc) => return IpcResponse::err(rc),
             }
         };
+        // A client may register after starting playback.
+        self.poll_paced_sink(ctx);
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
@@ -1387,6 +1548,8 @@ impl AudioOut {
             count = count.saturating_add(1);
         }
         let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
+        // Clients read the first tag even when the count is `0`: unused entries must be null.
+        payload.resize((cap / 8).saturating_mul(8), 0);
         if !payload.is_empty() {
             attach_out_buffer(&mut resp, slot, payload);
         }
@@ -1483,6 +1646,7 @@ impl ServiceHandler for AudioOut {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        self.cancel_scheduled_release();
         if let Some(ev) = self.buffer_event.take() {
             let _ = ctx.release_service_ref(ev);
         }
@@ -1646,6 +1810,33 @@ impl AudioRenderer {
             render_count: 0,
             memory_pool_states: Vec::new(),
             system_event: None,
+        }
+    }
+
+    fn paced_by_guest_clock(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|guard| guard.timeline.is_some())
+    }
+
+    /// Fires the rendering event once per audio frame while the renderer runs, as the DSP does.
+    fn sync_frame_timer(&self, ctx: &IpcContext<'_>) {
+        let Some(event) = self.system_event else {
+            return;
+        };
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(timeline) = guard.timeline.as_mut()
+        {
+            if self.active {
+                let period = samples_to_ticks(
+                    u64::from(self.params.sample_count),
+                    self.params.sample_rate,
+                    ctx.cntfrq_hz(),
+                );
+                timeline.schedule(event, ctx.system_tick().saturating_add(period), period);
+            } else {
+                timeline.cancel(event);
+            }
         }
     }
 
@@ -1820,7 +2011,9 @@ impl AudioRenderer {
 
         self.update_count = self.update_count.saturating_add(1);
         self.render_count = self.render_count.saturating_add(1);
-        if let Some(ev) = self.system_event {
+        if !self.paced_by_guest_clock()
+            && let Some(ev) = self.system_event
+        {
             let _ = ctx.signal_event(ev);
         }
 
@@ -1861,10 +2054,12 @@ impl ServiceHandler for AudioRenderer {
                 if let Some(ev) = self.system_event {
                     let _ = ctx.signal_event(ev);
                 }
+                self.sync_frame_timer(ctx);
                 IpcResponse::ok()
             }
             6 => {
                 self.active = false;
+                self.sync_frame_timer(ctx);
                 IpcResponse::ok()
             }
             7 => {
@@ -1877,6 +2072,7 @@ impl ServiceHandler for AudioRenderer {
                     match ctx.create_owned_event(true) {
                         Ok(h) => {
                             self.system_event = Some(h);
+                            self.sync_frame_timer(ctx);
                             h
                         }
                         Err(rc) => return IpcResponse::err(rc),
@@ -1929,6 +2125,8 @@ impl ServiceHandler for AudioRenderer {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        self.active = false;
+        self.sync_frame_timer(ctx);
         if let Some(ev) = self.system_event.take() {
             let _ = ctx.release_service_ref(ev);
         }
@@ -2648,6 +2846,8 @@ impl AudioIn {
         }
         let count = u32::try_from(to_take).unwrap_or(0);
         let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
+        // Clients read the first tag even when the count is `0`: unused entries must be null.
+        payload.resize((cap / 8).saturating_mul(8), 0);
         if !payload.is_empty() {
             attach_out_buffer(&mut resp, slot, payload);
         }

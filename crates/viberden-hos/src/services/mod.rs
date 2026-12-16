@@ -377,10 +377,13 @@ impl ServiceSet {
     pub fn new() -> Self {
         let vi_state = Arc::new(Mutex::new(ViState::new()));
         let apm_state = Arc::new(Mutex::new(ApmState::new()));
-        let applet_state = Arc::new(Mutex::new(AppletState::with_shared(
-            Arc::clone(&vi_state),
-            Arc::clone(&apm_state),
-        )));
+        let account = AccountState::new();
+        let mut applet = AppletState::with_shared(Arc::clone(&vi_state), Arc::clone(&apm_state));
+        // Titles that ask HOME for a user at startup abort when this parameter is missing.
+        applet
+            .preselected_user_channel
+            .push(account.encode_preselected_user());
+        let applet_state = Arc::new(Mutex::new(applet));
         Self {
             clock: SessionClock::new(),
             dir_tracker: Arc::new(OpenDirTracker::default()),
@@ -390,7 +393,7 @@ impl ServiceSet {
             applet_state,
             apm_state,
             audio_state: Arc::new(Mutex::new(AudioState::new())),
-            account_state: Arc::new(Mutex::new(AccountState::new())),
+            account_state: Arc::new(Mutex::new(account)),
             csrng_state: Arc::new(Mutex::new(CsrngState::new())),
             bsd_state: Arc::new(Mutex::new(BsdState::new())),
             hid_state: Arc::new(HidSharedState::new()),

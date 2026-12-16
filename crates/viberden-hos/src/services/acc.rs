@@ -29,6 +29,10 @@ pub const PROFILE_USERNAME_SIZE: usize = 0x20;
 pub const DEFAULT_USER_ID: [u8; USER_ID_SIZE] = [
     0x56, 0x49, 0x42, 0x45, 0x52, 0x44, 0x45, 0x4E, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
 ];
+/// Magic of the preselected-user launch parameter (`Vibeden` `am/applet_manager.cpp`).
+const PRESELECTED_USER_MAGIC: u32 = 0xC794_97CA;
+/// Byte size of the preselected-user launch parameter.
+const PRESELECTED_USER_PARAM_SIZE: usize = 0x88;
 /// Deterministic default profile display name (`"VibeRden"`).
 pub const DEFAULT_PROFILE_NAME: &str = "VibeRden";
 /// Expected byte size of `StoreSaveDataThumbnail` input buffer (`0x24000`).
@@ -336,6 +340,18 @@ impl AccountState {
             timestamp: 1_700_000_000,
             app_info_initialized: false,
         }
+    }
+
+    /// Encodes the launch parameter naming the user chosen before the title started
+    /// (`nn::account::detail::LaunchParameter`): magic, "is selected" flag, then the user id.
+    #[must_use]
+    pub fn encode_preselected_user(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PRESELECTED_USER_PARAM_SIZE);
+        out.extend_from_slice(&PRESELECTED_USER_MAGIC.to_le_bytes());
+        out.extend_from_slice(&1_u32.to_le_bytes());
+        out.extend_from_slice(&self.user_id);
+        out.resize(PRESELECTED_USER_PARAM_SIZE, 0);
+        out
     }
 
     /// Encodes Horizon `ProfileBase` (`0x38` bytes).

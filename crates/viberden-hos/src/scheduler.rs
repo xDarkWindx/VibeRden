@@ -15,6 +15,15 @@ use crate::kernel_objects::{
 };
 use crate::result::ResultCode;
 
+/// Core reserved for system threads on both consoles.
+const SYSTEM_CORE: u8 = 3;
+/// Time-sliced priority of application cores (`Vibeden` `global_scheduler_context.cpp`).
+const APPLICATION_CORE_PREEMPTION_PRIORITY: u8 = 59;
+/// Time-sliced priority of [`SYSTEM_CORE`].
+const SYSTEM_CORE_PREEMPTION_PRIORITY: u8 = 63;
+/// Preemption rotations per second.
+pub(crate) const PREEMPTION_ROTATIONS_PER_SECOND: u64 = 100;
+
 /// Horizon `svcSleepThread(0)`: yield to an equal-or-higher priority thread on the same core.
 const YIELD_WITHOUT_CORE_MIGRATION: i64 = 0;
 /// Horizon `svcSleepThread(-1)`: yield allowing migration across cores in `affinity_mask`.
@@ -985,6 +994,24 @@ impl KernelScheduler {
         if let Ok(t) = get_thread_mut(objects, handle) {
             t.state = ThreadState::Running;
             t.current_core = Some(core);
+        }
+    }
+
+    /// Rotates threads of the preemption priority on every core, as the kernel does every 10 ms.
+    ///
+    /// Only these priorities are time-sliced; any other thread runs until it blocks or yields.
+    pub(crate) fn rotate_preemption_priorities(&mut self, objects: &mut KernelObjectStore) {
+        for core in 0..self.core_count {
+            let preemption_priority = if core == SYSTEM_CORE {
+                SYSTEM_CORE_PREEMPTION_PRIORITY
+            } else {
+                APPLICATION_CORE_PREEMPTION_PRIORITY
+            };
+            if let Some(handle) = self.running_thread(core)
+                && get_thread(objects, handle).is_ok_and(|t| t.priority == preemption_priority)
+            {
+                self.yield_without_core_migration(objects, handle);
+            }
         }
     }
 

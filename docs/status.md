@@ -4,13 +4,13 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-15 · branch `dev` (`origin/dev` em `e835a65`; `main` em `d5f069c`; Waves 1–27 + Delta-1/2 + GUI aprovadas por unanimidade em AMD + NVIDIA; bring-up comercial Switch 1 + diagnósticos/caminhos unificados na `dev`; Wave 28A1 pronta na `dev` local)
+Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (`origin/dev@e835a65`, `cargo xtask check` GREEN: `2299` testes em 42 suítes, `382/382` `viberden-gpu-vk` PASS na RX 9070 XT e `380/380` na RTX 5060 Ti `610.88`):**
+**Marco atual (Wave 29 integrada, `cargo xtask check` GREEN: `2394` testes em 42 suítes, `57/57` `viberden-shader` `spirv-val` + golden corpus):**
 - **Base Switch 1 madura (Waves 1–27 + Delta-1/2 + A32 + GUI, unanimidade AMD + NVIDIA em `f57597f`, `#325`/`#327`/`#329`/`#330`, `0 [B]`):**
   - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 21`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
 - **Bring-up comercial Switch 1 + diagnósticos e caminhos (`03e2ba5..e835a65`):**
@@ -23,12 +23,16 @@ Atualizado: 2026-12-15 · branch `dev` (`origin/dev` em `e835a65`; `main` em `d5
   - **Bring-up comercial Switch 1 ao vivo:**
     - *Capcom Arcade 2nd Stadium*: passou de `DRAM pool`, `appletOE cmd=0x384` e `ectx:aw` (`101,5 M` passos); aguarda próximo `.log` pós-`e835a65`.
     - *Broforce* (`010060A00B53C000`): sai em `0,9 s` no `quit` com `[Stop]`/`[Health]`/`[Exit]`; executa `~239 M` passos com `submits_ok=1`, `draws_3d=0`, `vi_queued=0`, `0` faults e `0` `svc_break` — causa de não apresentar o 1º quadro em investigação (alinhar posse com `claudao-viberden`).
-  - **Wave 28A (Joy-Cons / 8 jogadores / TouchScreen / SixAxis):** `28A1` (`viberden-session::input` + `viberden-hos`, `APROVADO 0 [B]`, `224/224` mutantes) pronta na `dev` local (3 commits rebased sobre `origin/dev`); falta **Wave 28A2** (`--controller` na CLI + aba Controles na GUI).
-  - **Deixas não bloqueantes acumuladas (para lote dedicado):** `#330 [D1]` (hang intermitente ~1/18 em `headless::tests` swapchain paralelo na NVIDIA), `#325 [D1]`/`[D2]`, `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1` (`qemu-arm` VFP/NEON32).
+  - **Wave 28A (Joy-Cons / 8 jogadores / TouchScreen / SixAxis):** `28A1` + `28A2` (`ef9d4cb`, `--controller` na CLI + seletor Controles na GUI) integradas na `dev`.
+  - **Wave 29 (Porte Vibeden → VibeRden: SVCs + Serviços HOS + Shaders Maxwell, `#340`/`#346`/`#348`):**
+    - 15 SVCs Switch 1 + 8 `InfoType` (`GetThreadContext3` ao vivo, `Map/UnmapPhysicalMemory` por buracos + NPDM `system_resource_size`, `WaitForAddress`/`SignalToAddress` com fila dedicada, `AliasRegionExtraSize = 28`).
+    - 13 novos serviços HOS (`ro`, `ptm`, `mm`, `fatal:u`/`p`, `spl`, `ngc`, `mii`, `nfp`/`nfc`, `bcat`, `caps`, `ldn`, `olsc`, `hwopus` com TOC RFC 6716) + 10 serviços expandidos (`fsp-srv`, `acc`, `set`, `time`, `aoc`, `pl`, `nvdrv`, `applet`, `hid`, `audio`/`audin:u`) = 97 serviços e 127 tabelas em `hos_catalog`.
+    - `viberden-shader`: 40 opcodes Switch 1 (FP64→FP32, `TMML`, `AL2P`, `PIXLD`, `CSET`/`CSETP`, `SURED`, `VMAD`/`VMNMX`/`VSETP`, `DEPBAR`, `CAL`), `NaN`/`NUM`, sub-32-bit, `compute_local_size` do QMD, `y_negate` de `window_origin`, `INC`/`DEC` CAS e `ColorArray2DMs`.
+  - **Pendências abertas para próximo lote:** `#348 [D1]` (`LDC.IS` declara 18 UBOs e `fetch_stage_cbufs` ainda rejeita slot vazio com `maxwell3d_missing_cbuf`), `#348 [D2]` (preencher `demote_to_helper_invocation`, `dual_source_blend`, `vertex_input_types`, `uint`/`sint`/`sampled_buffer_tex_mask` em `viberden-gpu-vk`), `#330 [D1]`, `#325 [D1]`/`[D2]`, `#323 [D2]/[D3]/[D4]/[D6]/[D7]`, `#304 [D1]/[D2]` e `D-A32W1-1`.
 
 | Prioridade | Item | Estado | Próximo passo |
 | --- | --- | --- | --- |
-| **1** | **Bring-up comercial Switch 1 + Wave 28A2 (Joy-Cons CLI/GUI)** | **Ativo em `origin/dev@e835a65`** (`28A1` pronta na `dev` local; primeiros jogos comerciais executando 100M–240M passos) | Analisar próximos logs de *Capcom Arcade 2nd Stadium* e causa de `draws_3d=0` no *Broforce* (alinhado com `claudao-viberden`), e conectar `--controller` + aba Controles (`28A2`) |
+| **1** | **Bring-up comercial Switch 1 (`amberlith` + catálogo Switch 1)** | **Ativo pós-Wave 29** (97 serviços HOS, 53 SVCs, 40 novos opcodes Maxwell) | Validar `amberlith-1.31.0.nro`, destravar jogos Switch 1 e fechar `#348 [D1]` (`LDC.IS` slots vazios) + `#348 [D2]` (`gpu-vk` shader config) |
 | **2** | **Porta física AMD + NVIDIA e promoção `dev` → `main`** | **PASS nos dois fabricantes (`f57597f`, `380/380` NVIDIA RTX 5060 Ti `610.88` + `382/382` AMD RX 9070 XT `26.11.2`)** | Fechar lote de deixas (`#330 [D1]` etc.) e manter porta AMD + NVIDIA verde antes de promover `dev` → `main` |
 | **3** | **Fase 2 — Switch 2 (NX2)** | **Após critério de saída da Fase 1** | Famílias não-gráficas de `amberlith-ounce` (NPDM `0x300`, 12 GB, serviços NX2) → Pokopia → Ocarina → FE → Bananza; re-medição de otimizações adiadas (P1–P3, consolidação de pousos, residência/caches) apenas sobre traces representativos (§13.1). *Refs `Vibeden` (8 GB VRAM / `dynarmic-fast`): `8f45ec86`, `77d67f89`, `eab623bb`, `5531e8c5`.* |
 

@@ -706,4 +706,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn format_input_source_label_reflects_controller_style_and_active_controls() {
+        let idle = ControllerInputState::default();
+        assert_eq!(
+            format_input_source_label(
+                viberden_session::ControllerStyle::ProController,
+                None,
+                &idle
+            ),
+            "Pro Controller (Teclado)"
+        );
+        let active = ControllerInputState {
+            buttons: BTN_A,
+            left_x: 10_000,
+            left_y: 0,
+            right_x: 0,
+            right_y: -5_000,
+        };
+        assert_eq!(
+            format_input_source_label(
+                viberden_session::ControllerStyle::Handheld,
+                Some(1),
+                &active
+            ),
+            "Handheld (Xbox #1) [A LS RS]"
+        );
+    }
 }

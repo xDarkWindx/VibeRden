@@ -332,4 +332,100 @@ mod tests {
         }
         assert_eq!(entry[3].get(&5), Some(&RegOrigin::Based(LO)));
     }
+
+    #[test]
+    fn origin_expr_bitcast_and_is_zero_or_carry() {
+        use crate::ShaderStage;
+        use crate::ir::{CmpOp, Inst, IrProgram, IrType, LocalId};
+
+        let mut prog = IrProgram::new(ShaderStage::Fragment);
+        let blk = prog.new_block();
+        let l1 = prog.new_local(IrType::U32);
+        let l2 = prog.new_local(IrType::U32);
+        let r1 = prog.emit(blk, Some(IrType::U32), Inst::LoadLocal(l1));
+        let r2 = prog.emit(blk, Some(IrType::U32), Inst::LoadLocal(l2));
+        let bitcast = prog.emit(blk, Some(IrType::F32), Inst::BitcastU32ToF32(r1));
+        let c0 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let c1 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(1));
+        let c2 = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(2));
+        let lt_cond = prog.emit(
+            blk,
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                lhs: r1,
+                rhs: r2,
+                signed: false,
+            },
+        );
+        let eq_cond = prog.emit(
+            blk,
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                lhs: r1,
+                rhs: r2,
+                signed: false,
+            },
+        );
+        let carry = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: lt_cond,
+                if_true: c1,
+                if_false: c0,
+            },
+        );
+        let bad_cmp = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: eq_cond,
+                if_true: c1,
+                if_false: c0,
+            },
+        );
+        let bad_val = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::Select {
+                ty: IrType::U32,
+                cond: lt_cond,
+                if_true: c2,
+                if_false: c0,
+            },
+        );
+        let add_zero = prog.emit(blk, Some(IrType::U32), Inst::IAdd(bitcast, c0));
+        let add_carry = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, carry));
+        let add_bad_cmp = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, bad_cmp));
+        let add_bad_val = prog.emit(blk, Some(IrType::U32), Inst::IAdd(r1, bad_val));
+
+        let reg_of = |l: LocalId| (l == l1).then_some(1u8);
+        let id = |v| v;
+        assert_eq!(
+            OriginExpr::of(&prog, add_zero, &reg_of, &id),
+            OriginExpr::Register(1)
+        );
+        assert_eq!(
+            OriginExpr::of(&prog, add_carry, &reg_of, &id),
+            OriginExpr::Register(1)
+        );
+        assert_eq!(
+            OriginExpr::of(&prog, add_bad_cmp, &reg_of, &id),
+            OriginExpr::Sum(
+                Box::new(OriginExpr::Register(1)),
+                Box::new(OriginExpr::Unrelated)
+            )
+        );
+        assert_eq!(
+            OriginExpr::of(&prog, add_bad_val, &reg_of, &id),
+            OriginExpr::Sum(
+                Box::new(OriginExpr::Register(1)),
+                Box::new(OriginExpr::Unrelated)
+            )
+        );
+    }
 }

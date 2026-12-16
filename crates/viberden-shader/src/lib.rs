@@ -136,4 +136,62 @@ mod tests {
         assert_eq!(res.stats.watchdog_alerts[1].pass_name, "collect_resources");
         assert_eq!(res.stats.watchdog_alerts[2].pass_name, "spirv_emit");
     }
+
+    #[test]
+    fn vertex_constant_attribute_omits_input_var_while_fragment_keeps_it() {
+        let mut cfg = TranslateConfig::default();
+        cfg.vertex_input_types[0] = VertexInputType::Constant;
+        let pt = 7u64 << 16;
+
+        let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
+        let ald_gen0 = (0xEFD8u64 << 48) | (0x80u64 << 20) | pt | (255u64 << 8) | 2;
+        let mov_r4_zero = (0x0100u64 << 48) | pt | (0x0Fu64 << 12) | 4;
+        let ald_indexed = (0xEFD8u64 << 48) | (0x80u64 << 20) | pt | (4u64 << 8) | 3;
+        let ast_pos = (0xEFF0u64 << 48) | (0x70u64 << 20) | pt | (255u64 << 8) | 2;
+        let exit = (0xE300u64 << 48) | pt | 0x0F;
+        let mut vs_stream = vs_hdr.to_vec();
+        vs_stream.extend_from_slice(&pack_bundles(&[
+            ald_gen0,
+            mov_r4_zero,
+            ald_indexed,
+            ast_pos,
+            exit,
+        ]));
+
+        let vs_res = translate_maxwell_to_spirv(&vs_stream, &cfg).unwrap();
+        assert!(
+            !vs_res
+                .resources
+                .input_attrs
+                .iter()
+                .any(|a| matches!(a, ir::AttrId::Generic(0, _)))
+        );
+        let has_input_loc0 = |spv: &[u32]| {
+            let mut input_vars = Vec::new();
+            let mut loc0_ids = Vec::new();
+            let mut i = 5usize;
+            while i < spv.len() {
+                let word = spv[i];
+                let wc = usize::try_from(word >> 16).unwrap().max(1);
+                let op = word & 0xFFFF;
+                if op == 59 && wc >= 4 && spv[i + 3] == 1 {
+                    input_vars.push(spv[i + 2]);
+                } else if op == 71 && wc >= 4 && spv[i + 2] == 30 && spv[i + 3] == 0 {
+                    loc0_ids.push(spv[i + 1]);
+                }
+                i += wc;
+            }
+            loc0_ids.iter().any(|id| input_vars.contains(id))
+        };
+        assert!(!has_input_loc0(&vs_res.spirv));
+
+        let fs_hdr =
+            MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0xF, false);
+        let ipa_gen0 = (0xE000u64 << 48) | (32u64 << 30) | pt | (255u64 << 8) | 2;
+        let ipa_idx = (0xE000u64 << 48) | (1u64 << 38) | (32u64 << 30) | pt | (4u64 << 8) | 3;
+        let mut fs_stream = fs_hdr.to_vec();
+        fs_stream.extend_from_slice(&pack_bundles(&[ipa_gen0, mov_r4_zero, ipa_idx, exit]));
+        let fs_res = translate_maxwell_to_spirv(&fs_stream, &cfg).unwrap();
+        assert!(has_input_loc0(&fs_res.spirv));
+    }
 }

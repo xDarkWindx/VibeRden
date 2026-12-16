@@ -1817,6 +1817,86 @@ mod tests {
     }
 
     #[test]
+    fn verify_ssbo_hi_reg_multi_block_iadd_and_carry() {
+        let cfg = TranslateConfig::default();
+        let ldc_u32 = |dst: u64, bank: u64, off: u64| {
+            (0xEF90u64 << 48)
+                | (4u64 << 48)
+                | PRED_PT
+                | (bank << 36)
+                | (off << 20)
+                | (255u64 << 8)
+                | dst
+        };
+        let ldc_lo = ldc_u32(2, 0, 0);
+        let ldc_hi = ldc_u32(3, 0, 4);
+        let ldc_wrong_off = ldc_u32(3, 0, 8);
+        let ldg_r2 = (0xEED4u64 << 48) | (1u64 << 45) | PRED_PT | (2u64 << 8) | 6;
+        let iadd_cc = |dst: u64, ra: u64, rb: u64| {
+            (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT | (rb << 20) | (ra << 8) | dst
+        };
+        let iadd_x = |dst: u64, ra: u64, rb: u64| {
+            (0x5C10u64 << 48) | (1u64 << 43) | PRED_PT | (rb << 20) | (ra << 8) | dst
+        };
+        let iadd_reg =
+            |dst: u64, ra: u64, rb: u64| (0x5C10u64 << 48) | PRED_PT | (rb << 20) | (ra << 8) | dst;
+        // @P0 BRA +8 (skips one instruction, creating a multi-block diamond).
+        let bra_p0_8 = (0xE240u64 << 48) | (8u64 << 20);
+
+        // Multi-block IADD.CC + IADD.X(hi, 0) -> accepted.
+        assert!(
+            lower_frag(
+                &[
+                    ldc_lo,
+                    ldc_hi,
+                    mov32i(4, 16),
+                    iadd_cc(2, 2, 4),
+                    iadd_x(3, 3, 255),
+                    bra_p0_8,
+                    mov32i(8, 0),
+                    ldg_r2,
+                    EXIT,
+                ],
+                &cfg
+            )
+            .is_ok()
+        );
+        // Multi-block IADD(hi, +1) -> rejected fail-closed.
+        assert!(matches!(
+            lower_frag(
+                &[
+                    ldc_lo,
+                    ldc_hi,
+                    mov32i(4, 1),
+                    iadd_reg(3, 3, 4),
+                    bra_p0_8,
+                    mov32i(8, 0),
+                    ldg_r2,
+                    EXIT,
+                ],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+        // Multi-block wrong_off -> rejected fail-closed.
+        assert!(matches!(
+            lower_frag(
+                &[
+                    ldc_lo,
+                    ldc_wrong_off,
+                    iadd_reg(3, 3, 255),
+                    bra_p0_8,
+                    mov32i(8, 0),
+                    ldg_r2,
+                    EXIT,
+                ],
+                &cfg
+            ),
+            Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
+        ));
+    }
+
+    #[test]
     fn sub32_stg_ldl_stl_lds_sts_and_inc_dec_atomics() {
         let cfg = TranslateConfig::default();
         // LDL.U8 / STL.U8 / LDS.U16 / STS.U16 / ATOMS.INC

@@ -2196,6 +2196,40 @@ struct BootHostResources<'a> {
     save_dir: Option<&'a Path>,
     shared_font_dir: Option<&'a Path>,
     locale: Option<&'a viberden_session::SystemLocaleConfig>,
+    controller: viberden_session::ControllerStyle,
+}
+
+const fn controller_style_to_hid_npad_style(
+    style: viberden_session::ControllerStyle,
+) -> viberden_hos::services::hid::HidNpadStyle {
+    match style {
+        viberden_session::ControllerStyle::ProController => {
+            viberden_hos::services::hid::HidNpadStyle::Fullkey
+        }
+        viberden_session::ControllerStyle::DualJoycon => {
+            viberden_hos::services::hid::HidNpadStyle::JoyDual
+        }
+        viberden_session::ControllerStyle::LeftJoycon => {
+            viberden_hos::services::hid::HidNpadStyle::JoyLeft
+        }
+        viberden_session::ControllerStyle::RightJoycon => {
+            viberden_hos::services::hid::HidNpadStyle::JoyRight
+        }
+        viberden_session::ControllerStyle::Handheld => {
+            viberden_hos::services::hid::HidNpadStyle::Handheld
+        }
+        viberden_session::ControllerStyle::GameCube => {
+            viberden_hos::services::hid::HidNpadStyle::Gc
+        }
+    }
+}
+
+fn apply_controller_style_to_hid_state(
+    hid_state: &viberden_hos::HidSharedState,
+    style: viberden_session::ControllerStyle,
+) {
+    let connected = style != viberden_session::ControllerStyle::Handheld;
+    let _ = hid_state.set_player_slot(0, connected, controller_style_to_hid_npad_style(style));
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2543,8 +2577,13 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     ipc.set_hid_shared_memory_paddr(Some(hid_paddr));
     ipc.set_time_shared_memory_paddr(Some(time_paddr));
 
+    // Apply configured Player 1 controller style before encoding initial `hid` shared memory.
+    let hid_state = service_set.hid_state();
+    apply_controller_style_to_hid_state(hid_state.as_ref(), resources.controller);
+
     // Initialize `hid` and `time` shared memory once at session boot under `WriterId::HleService(0)`.
-    let hid_shmem_image = viberden_hos::services::encode_hid_shared_memory();
+    let hid_shmem_image =
+        viberden_hos::encode_hid_shared_memory_for_config(hid_state.publication_config());
     publisher
         .write_physical(hid_paddr, &hid_shmem_image, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize hid shared memory: {err}"))?;
@@ -7914,6 +7953,10 @@ fn open_run_session_log(
         resolved.policies.present_filter_mode(),
     ))?;
     writer.write_config_line(&format_locale_config_log(&args.log.locale))?;
+    writer.write_config_line(&format!(
+        "[Log] controller={}",
+        args.log.controller.as_str()
+    ))?;
     if let Some(nand_dir) = args.log.nand_dir.as_deref() {
         writer.write_config_line(&format!("[Log] nand_dir={}", nand_dir.display()))?;
     }
@@ -8018,6 +8061,7 @@ fn execute_run_guest_backend_a32(
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
         locale: Some(&args.log.locale),
+        controller: args.log.controller,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -8104,6 +8148,7 @@ fn execute_run_guest_backend(
         save_dir: effective_save_dir.as_deref(),
         shared_font_dir: args.log.shared_font_dir.as_deref(),
         locale: Some(&args.log.locale),
+        controller: args.log.controller,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -18705,9 +18750,10 @@ mod tests {
             },
         );
         assert_eq!(read_hid_entry_style_and_latest_state(&shm, 0, 0), (0, 0, 0));
+        // Wave 28A1 Handheld attributes include IS_CONNECTED|IS_WIRED plus left/right Joy-Con wired bits (0x3F).
         assert_eq!(
             read_hid_entry_style_and_latest_state(&shm, hh, 1),
-            (2, a_btn, conn)
+            (2, a_btn, 0x3F)
         );
 
         // 3. Deactivate (`104`) while A held -> release A while deactivated -> reactivate (`109`).
@@ -18759,7 +18805,7 @@ mod tests {
         );
         assert_eq!(
             read_hid_entry_style_and_latest_state(&shm, hh, 1),
-            (2, 0, conn)
+            (2, 0, 0x3F)
         );
         teardown_host_memory(&host).unwrap();
     }
@@ -18893,7 +18939,7 @@ mod tests {
         );
         assert_eq!(
             read_hid_entry_style_and_latest_state(&readback, hh, 1),
-            (2, 0, conn)
+            (2, 0, 0x3F)
         );
         teardown_host_memory(&host).unwrap();
     }
@@ -20593,6 +20639,7 @@ mod tests {
                     save_dir: Some(&save_dir),
                     shared_font_dir: None,
                     locale: None,
+                    ..super::BootHostResources::default()
                 },
             )?;
             let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
@@ -20709,6 +20756,7 @@ mod tests {
                     save_dir: Some(save_dir),
                     shared_font_dir: None,
                     locale: None,
+                    ..super::BootHostResources::default()
                 },
             )?;
             let fsp_sess = open_service_via_sm_on_host(host, &mut booted, "fsp-srv");
@@ -20893,6 +20941,7 @@ mod tests {
                         save_dir: None,
                         shared_font_dir: font_dir,
                         locale: None,
+                        ..super::BootHostResources::default()
                     },
                 )?;
                 let pl_sess = open_service_via_sm_on_host(host, &mut booted, "pl:u");
@@ -23445,5 +23494,92 @@ mod tests {
         assert_eq!(lines[2], "[Stop] reason=verify_diverged");
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controller_style_mapping_hid_state_publication_and_session_log_line() {
+        use viberden_hos::HidSharedState;
+        use viberden_hos::services::hid::HidNpadStyle;
+        use viberden_session::ControllerStyle;
+
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::ProController),
+            HidNpadStyle::Fullkey
+        );
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::DualJoycon),
+            HidNpadStyle::JoyDual
+        );
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::LeftJoycon),
+            HidNpadStyle::JoyLeft
+        );
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::RightJoycon),
+            HidNpadStyle::JoyRight
+        );
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::Handheld),
+            HidNpadStyle::Handheld
+        );
+        assert_eq!(
+            super::controller_style_to_hid_npad_style(ControllerStyle::GameCube),
+            HidNpadStyle::Gc
+        );
+
+        let hh_state = HidSharedState::new();
+        super::apply_controller_style_to_hid_state(&hh_state, ControllerStyle::Handheld);
+        let hh_cfg = hh_state.publication_config();
+        assert!(!hh_cfg.players[0].enabled);
+        assert!(hh_cfg.handheld_enabled);
+        assert_eq!(hh_cfg.players[0].style, HidNpadStyle::Handheld);
+
+        for (style, expected_hid, enabled_at_boot) in [
+            (ControllerStyle::ProController, HidNpadStyle::Fullkey, true),
+            (ControllerStyle::DualJoycon, HidNpadStyle::JoyDual, true),
+            (ControllerStyle::LeftJoycon, HidNpadStyle::JoyLeft, false),
+            (ControllerStyle::RightJoycon, HidNpadStyle::JoyRight, false),
+            (ControllerStyle::GameCube, HidNpadStyle::Gc, false),
+        ] {
+            let st = HidSharedState::new();
+            super::apply_controller_style_to_hid_state(&st, style);
+            let cfg = st.publication_config();
+            assert_eq!(cfg.players[0].enabled, enabled_at_boot, "style={style:?}");
+            assert_eq!(cfg.players[0].style, expected_hid, "style={style:?}");
+        }
+
+        let tmp = RunTempDir::new("controller_log_line");
+        let log_path = tmp.0.join("controller.log");
+        let args = RunArgs {
+            target: RunTarget::Nro(PathBuf::from("app.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: NonZeroU64::new(100).unwrap(),
+            platform: Some(Platform::Switch1),
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(log_path.clone()),
+                controller: ControllerStyle::DualJoycon,
+                ..RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&args, Ok(None)).unwrap();
+        let build_info = crate::replay::build_identity();
+        let _log = super::open_run_session_log(
+            &args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: viberden_types::GuestArch::A64,
+                meta: super::RunSessionMeta::default(),
+                host_gpu: None,
+            },
+        )
+        .unwrap();
+        let txt = fs::read_to_string(&log_path).unwrap();
+        assert!(txt.contains("[Log] controller=dual-joycon"), "log={txt}");
     }
 }

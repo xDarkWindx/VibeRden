@@ -9,7 +9,7 @@ use std::str::FromStr;
 use viberden_gpu_core::MAX_TARGET_DIMENSION;
 use viberden_policy::{LogSelection, PresentFilterMode, parse_stats_spec};
 use viberden_session::{
-    AspectRatioMode, DisplayConfig, DockedMode, PresentAaMode, ResolutionScale,
+    AspectRatioMode, ControllerStyle, DisplayConfig, DockedMode, PresentAaMode, ResolutionScale,
     SessionStorageRoots, SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
 };
 use viberden_shader::ShaderStage;
@@ -140,6 +140,7 @@ pub(crate) struct RunLogArgs {
     pub(crate) speed_limit_explicit: bool,
     pub(crate) display: DisplayConfig,
     pub(crate) locale: SystemLocaleConfig,
+    pub(crate) controller: ControllerStyle,
 }
 
 impl RunLogArgs {
@@ -210,7 +211,8 @@ pub(crate) const fn usage() -> &'static str {
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
-     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--frame-tcp <ip:port>] \\\n    \
+     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
+     [--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube] [--frame-tcp <ip:port>] \\\n    \
      [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
      [--record-trace <path.vrtrace>] [--record-from <frame>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
@@ -423,7 +425,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             | "--nand-dir" => parse_run_log_path_flag(arg, &mut it, &mut log)?,
             "--gpu" | "--resolution-scale" | "--present-filter" | "--present-aa"
             | "--fsr-sharpness" | "--vsync" | "--aspect-ratio" | "--speed-limit" | "--docked"
-            | "--handheld" | "--language" | "--region" | "--timezone" => {
+            | "--handheld" | "--language" | "--region" | "--timezone" | "--controller" => {
                 parse_run_display_locale_flag(arg, &mut it, &mut disp_loc)?;
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
@@ -537,6 +539,7 @@ struct DisplayLocaleScratch {
     language: Option<SystemLanguage>,
     region: Option<SystemRegion>,
     timezone: Option<String>,
+    controller: Option<ControllerStyle>,
 }
 
 fn parse_run_display_locale_flag(
@@ -614,6 +617,12 @@ fn parse_run_display_locale_flag(
             let raw = next_arg(it, flag)?;
             set_once(&mut out.timezone, raw.to_owned(), flag)
         }
+        "--controller" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = ControllerStyle::from_str(raw)
+                .map_err(|err| format!("invalid `--controller`: {err}"))?;
+            set_once(&mut out.controller, parsed, flag)
+        }
         _ => Err(format!("unknown flag `{flag}`")),
     }
 }
@@ -667,6 +676,9 @@ fn finalize_display_locale(
     }
     if let Some(tz) = scratch.timezone {
         log.locale.time_zone = tz;
+    }
+    if let Some(ctrl) = scratch.controller {
+        log.controller = ctrl;
     }
     log.locale
         .validate()
@@ -2212,5 +2224,47 @@ mod tests {
         ] {
             assert!(parse_args(&args(bad)).is_err(), "expected err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn run_parses_controller_styles_default_and_rejects_duplicate_or_invalid() {
+        use viberden_session::ControllerStyle;
+
+        let CliCommand::Run(default_run) = parse_args(&args(&["run", "app.nro"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_run.log.controller, ControllerStyle::ProController);
+
+        for style in ControllerStyle::ALL {
+            let CliCommand::Run(parsed) =
+                parse_args(&args(&["run", "app.nro", "--controller", style.as_str()])).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            assert_eq!(parsed.log.controller, style);
+        }
+
+        let dup_err = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--controller",
+            "pro",
+            "--controller",
+            "gamecube",
+        ]))
+        .unwrap_err();
+        assert!(
+            dup_err.contains("duplicate `--controller`"),
+            "err={dup_err}"
+        );
+
+        let bad_err = parse_args(&args(&["run", "app.nro", "--controller", "bogus"])).unwrap_err();
+        assert!(bad_err.contains("invalid `--controller`"), "err={bad_err}");
+
+        assert!(
+            usage().contains(
+                "--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube"
+            )
+        );
     }
 }

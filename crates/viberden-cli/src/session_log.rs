@@ -966,13 +966,19 @@ mod tests {
         // End-of-run totals keep first-seen rank and exact per-kind counts, never budgeted.
         let total_path = dir.0.join("totals.log");
         let mut t = SessionLogWriter::create(sel, Some(&total_path), None).unwrap();
-        t.record_error_total("gpu_exec", 1, "zz_first_cause", 1).unwrap();
-        t.record_error_total("gpu_exec", 2, "aa_followup", 4).unwrap();
+        t.record_error_total("gpu_exec", 1, "zz_first_cause", 1)
+            .unwrap();
+        t.record_error_total("gpu_exec", 2, "aa_followup", 4)
+            .unwrap();
         t.record_error_total("gpu_exec", 3, "never", 0).unwrap();
         t.finish(&HealthSummary::default()).unwrap();
         let totals = fs::read_to_string(&total_path).unwrap();
-        let first = totals.find("[Error][gpu_exec] first=1 count=1 zz_first_cause\n").unwrap();
-        let second = totals.find("[Error][gpu_exec] first=2 count=4 aa_followup\n").unwrap();
+        let first = totals
+            .find("[Error][gpu_exec] first=1 count=1 zz_first_cause\n")
+            .unwrap();
+        let second = totals
+            .find("[Error][gpu_exec] first=2 count=4 aa_followup\n")
+            .unwrap();
         assert!(first < second);
         assert!(!totals.contains("never"));
         assert!(!totals.contains("gpu_exec_total="));

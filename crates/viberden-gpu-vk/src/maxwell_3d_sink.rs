@@ -611,10 +611,10 @@ pub fn map_maxwell_viewport(
             f32::from_bits(vp.clip.depth_far_bits),
         )
     };
-    if sx.is_nan()
-        || sy.is_nan()
-        || tx.is_nan()
-        || ty.is_nan()
+    if !sx.is_finite()
+        || !sy.is_finite()
+        || !tx.is_finite()
+        || !ty.is_finite()
         || min_depth.is_nan()
         || max_depth.is_nan()
     {
@@ -622,9 +622,14 @@ pub fn map_maxwell_viewport(
     }
     let min_depth = min_depth.clamp(0.0, 1.0);
     let max_depth = max_depth.clamp(0.0, 1.0);
-    let x = tx - sx;
     let raw_width = 2.0 * sx;
-    let width = if raw_width == 0.0 { 1.0 } else { raw_width };
+    let (x, width) = if raw_width == 0.0 {
+        (tx, 1.0_f32)
+    } else if raw_width < 0.0 {
+        (tx + sx, -raw_width)
+    } else {
+        (tx - sx, raw_width)
+    };
     let raw_y = ty - sy;
     let raw_height = 2.0 * sy;
     let (y, raw_signed_height) = match window_origin.mode {
@@ -634,10 +639,13 @@ pub fn map_maxwell_viewport(
         }
     };
     let height = if raw_signed_height == 0.0 {
-        1.0
+        1.0_f32
     } else {
         raw_signed_height
     };
+    if !x.is_finite() || !y.is_finite() || !width.is_finite() || !height.is_finite() {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_viewport"));
+    }
     Ok(Maxwell3dViewport {
         x,
         y,

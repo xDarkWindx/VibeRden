@@ -3925,6 +3925,17 @@ fn find_vertex_buffer_bytes<'a>(
 
 const DUMMY_ZERO_VERTEX_INDEX_BYTES: [u8; 16] = [0u8; 16];
 
+fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> Option<u64> {
+    let mut max_end = 0_u64;
+    for attr in &vertex_layout.attributes {
+        if attr.binding == binding {
+            let attr_end = u64::from(attr.offset).checked_add(u64::from(attr.format.byte_size()))?;
+            max_end = max_end.max(attr_end);
+        }
+    }
+    Some(max_end)
+}
+
 /// Returns `Ok(true)` if all vertex stream accesses are within bounds, `Ok(false)` if OOB
 /// (hardware `robustBufferAccess` returns 0), or `Err` on integer/host-limit overflow.
 fn validate_vertex_bounds(
@@ -3939,22 +3950,32 @@ fn validate_vertex_bounds(
         return Ok(true);
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
-    let end_v = u64::from(first_vertex)
+    let last_v = u64::from(first_vertex)
         .checked_add(u64::from(vertex_count))
+        .and_then(|end| end.checked_sub(1))
         .ok_or_else(oob)?;
-    let end_i = u64::from(first_instance)
+    let last_i_opt = u64::from(first_instance)
         .checked_add(u64::from(instance_count))
-        .ok_or_else(oob)?;
+        .ok_or_else(oob)?
+        .checked_sub(1);
     for stream in &vertex_layout.streams {
         let Some(bytes) = find_vertex_buffer_bytes(vertex_buffers, stream.binding) else {
             return Ok(false);
         };
-        let end_elem = match stream.input_rate {
-            Maxwell3dVertexInputRate::Vertex => end_v,
-            Maxwell3dVertexInputRate::Instance => end_i,
+        let max_attr_end = stream_max_attr_end(vertex_layout, stream.binding).ok_or_else(oob)?;
+        if max_attr_end == 0 {
+            continue;
+        }
+        let last_elem_opt = match stream.input_rate {
+            Maxwell3dVertexInputRate::Vertex => Some(last_v),
+            Maxwell3dVertexInputRate::Instance => last_i_opt,
         };
-        let required = end_elem
+        let Some(last_elem) = last_elem_opt else {
+            continue;
+        };
+        let required = last_elem
             .checked_mul(u64::from(stream.stride))
+            .and_then(|base| base.checked_add(max_attr_end))
             .ok_or_else(oob)?;
         let actual = u64::try_from(bytes.len()).map_err(|_| oob())?;
         if required > actual {
@@ -4036,27 +4057,38 @@ fn validate_indexed_vertex_bounds_with_restart(
         return Ok(true);
     }
     let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
-    let end_i = u64::from(first_instance)
+    let last_i_opt = u64::from(first_instance)
         .checked_add(u64::from(instance_count))
-        .ok_or_else(oob)?;
-    let mut vertex_stream_bounds: Vec<(u64, u64)> = Vec::with_capacity(vertex_layout.streams.len());
+        .ok_or_else(oob)?
+        .checked_sub(1);
+    let mut vertex_stream_bounds: Vec<(u64, u64, u64)> =
+        Vec::with_capacity(vertex_layout.streams.len());
     for stream in &vertex_layout.streams {
         let Some(bytes) = find_vertex_buffer_bytes(vertex_buffers, stream.binding) else {
             return Ok(false);
         };
+        let max_attr_end = stream_max_attr_end(vertex_layout, stream.binding).ok_or_else(oob)?;
+        if max_attr_end == 0 {
+            continue;
+        }
         let stride_u64 = u64::from(stream.stride);
         let vb_len_u64 = u64::try_from(bytes.len()).map_err(|_| oob())?;
         match stream.input_rate {
             Maxwell3dVertexInputRate::Vertex => {
-                if vb_len_u64 < stride_u64 {
+                if vb_len_u64 < max_attr_end {
                     return Ok(false);
                 }
-                vertex_stream_bounds.push((stride_u64, vb_len_u64));
+                vertex_stream_bounds.push((stride_u64, max_attr_end, vb_len_u64));
             }
             Maxwell3dVertexInputRate::Instance => {
-                let required = end_i.checked_mul(stride_u64).ok_or_else(oob)?;
-                if required > vb_len_u64 {
-                    return Ok(false);
+                if let Some(last_i) = last_i_opt {
+                    let required = last_i
+                        .checked_mul(stride_u64)
+                        .and_then(|base| base.checked_add(max_attr_end))
+                        .ok_or_else(oob)?;
+                    if required > vb_len_u64 {
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -4085,11 +4117,11 @@ fn validate_indexed_vertex_bounds_with_restart(
         let Ok(eff_u64) = u64::try_from(effective) else {
             return Ok(false);
         };
-        let Some(count_u64) = eff_u64.checked_add(1) else {
-            return Ok(false);
-        };
-        for &(stride_u64, vb_len_u64) in &vertex_stream_bounds {
-            let Some(required) = count_u64.checked_mul(stride_u64) else {
+        for &(stride_u64, max_attr_end, vb_len_u64) in &vertex_stream_bounds {
+            let Some(required) = eff_u64
+                .checked_mul(stride_u64)
+                .and_then(|base| base.checked_add(max_attr_end))
+            else {
                 return Ok(false);
             };
             if required > vb_len_u64 {

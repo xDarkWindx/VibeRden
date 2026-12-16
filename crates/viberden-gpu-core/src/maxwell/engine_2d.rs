@@ -481,6 +481,11 @@ impl Fermi2dEngine {
                 let new_addr_raw = src.address.raw().checked_add(addr_offset).ok_or(
                     MaxwellFrontError::InvalidEngineConfig("2D blit source address overflow"),
                 )?;
+                if new_addr_raw >= (1_u64 << 40) {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "2D blit source address exceeds 40-bit GPU VA",
+                    ));
+                }
                 let new_addr = GpuVAddr::new(new_addr_raw);
                 let total = u64::from(pitch).checked_mul(u64::from(src.height)).ok_or(
                     MaxwellFrontError::InvalidEngineConfig("2D linear surface footprint overflow"),

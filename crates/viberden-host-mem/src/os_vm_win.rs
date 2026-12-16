@@ -451,7 +451,7 @@ impl PlaceholderOps {
     }
 
     /// # Safety
-    /// `[ptr, ptr + len)` must be a 64 KiB-aligned strict subrange of a single live free
+    /// `[ptr, ptr + len)` must be a `host_page_size`-aligned strict subrange of a single live free
     /// placeholder owned by the caller.
     pub(crate) unsafe fn split_placeholder(ptr: NonNull<u8>, len: usize) -> Result<(), OsVmError> {
         // SAFETY: Caller guarantees `[ptr, ptr + len)` is a strict subrange of a single free
@@ -498,7 +498,7 @@ impl PlaceholderOps {
 
     /// # Safety
     /// `[target, target + len)` must be an exact free placeholder owned by the caller, aligned to
-    /// 64 KiB, and `[paddr_offset, paddr_offset + len)` must lie within `section`.
+    /// `host_page_size`, and `[paddr_offset, paddr_offset + len)` must lie within `section`.
     pub(crate) unsafe fn map_section_view(
         self,
         section: &SharedMemorySection,

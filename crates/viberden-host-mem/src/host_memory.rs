@@ -29,7 +29,7 @@ use crate::coherence::{
 use crate::device_memory::DeviceMemory;
 use crate::error::HostMemoryError;
 use crate::exclusive::PhysicalExclusiveMonitor;
-use crate::fastmem::{FastmemArena, HostPageProtectionTable};
+use crate::fastmem::{FastmemAccessCause, FastmemArena, HostPageProtectionTable};
 use crate::os_vm::VmProtect;
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
@@ -541,7 +541,7 @@ fn apply_shared_fastmem_backing_updates(
         .mirror
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
-    let gran = binding.arena.allocation_granularity();
+    let gran = binding.arena.view_granularity();
     let hp_bytes = binding.arena.host_page_size().get();
     let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1);
     let host_pages_per_gran = gran.checked_div(hp_bytes).unwrap_or(1);
@@ -653,7 +653,7 @@ fn sync_shared_fastmem_for_physical_pages(
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
     let hp_bytes = binding.arena.host_page_size().get();
-    let gran = binding.arena.allocation_granularity();
+    let gran = binding.arena.view_granularity();
     let mut updated_vas = Vec::new();
     for &pa_page in pages {
         if let Some(vas) = mirror.pa_to_vas.get(&pa_page) {
@@ -868,6 +868,9 @@ pub struct HostMemory<T, L> {
     fastmem_vm_failures: AtomicU64,
     fastmem_rollback_failures: AtomicU64,
     fastmem_drain_failures: AtomicU64,
+    fastmem_cb_unmapped: AtomicU64,
+    fastmem_cb_protected: AtomicU64,
+    fastmem_cb_marked: AtomicU64,
 }
 
 impl<T, L> HostMemory<T, L> {
@@ -992,6 +995,9 @@ impl<T, L> HostMemory<T, L> {
             fastmem_vm_failures: AtomicU64::new(0),
             fastmem_rollback_failures: AtomicU64::new(0),
             fastmem_drain_failures: AtomicU64::new(0),
+            fastmem_cb_unmapped: AtomicU64::new(0),
+            fastmem_cb_protected: AtomicU64::new(0),
+            fastmem_cb_marked: AtomicU64::new(0),
         })
     }
 
@@ -1004,6 +1010,24 @@ impl<T, L> HostMemory<T, L> {
             .as_ref()
             .filter(|binding| binding.arena.shares_physical_backing())
             .map(|binding| &binding.arena)
+    }
+
+    pub(crate) fn classify_fastmem_callback(
+        &self,
+        addr: GuestVAddr,
+        is_write: bool,
+    ) -> Option<FastmemAccessCause> {
+        self.fastmem_arena()
+            .map(|arena| arena.classify_access(addr.get(), is_write))
+    }
+
+    pub(crate) fn record_fastmem_callback(&self, cause: FastmemAccessCause) {
+        let counter = match cause {
+            FastmemAccessCause::Unmapped => &self.fastmem_cb_unmapped,
+            FastmemAccessCause::Protected => &self.fastmem_cb_protected,
+            FastmemAccessCause::Marked => &self.fastmem_cb_marked,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns the optional [`FastmemArena`] attached for OS protection-table mirroring
@@ -1068,7 +1092,7 @@ impl<T, L> HostMemory<T, L> {
                     let hp_bytes = binding.arena.host_page_size().get();
                     let active_pages = mirror.prot_table.clear_and_drain_active_pages();
                     if binding.arena.shares_physical_backing() {
-                        let gran = binding.arena.allocation_granularity();
+                        let gran = binding.arena.view_granularity();
                         let mut active_granules = BTreeSet::new();
                         for host_page in active_pages {
                             if let Some(offset) = host_page.get().checked_mul(hp_bytes) {
@@ -1163,6 +1187,10 @@ impl<T, L> HostMemory<T, L> {
             fastmem_vm_failures: self.fastmem_vm_failures.load(Ordering::Relaxed),
             fastmem_rollback_failures: self.fastmem_rollback_failures.load(Ordering::Relaxed),
             fastmem_drain_failures: self.fastmem_drain_failures.load(Ordering::Relaxed),
+            fastmem_splits: self.fastmem.as_ref().map_or(0, |b| b.arena.split_count()),
+            fastmem_cb_unmapped: self.fastmem_cb_unmapped.load(Ordering::Relaxed),
+            fastmem_cb_protected: self.fastmem_cb_protected.load(Ordering::Relaxed),
+            fastmem_cb_marked: self.fastmem_cb_marked.load(Ordering::Relaxed),
         }
     }
 
@@ -2487,9 +2515,10 @@ mod tests {
     #[test]
     fn drain_and_close_unmaps_contiguous_runs_with_gaps_and_updates_counters() {
         let hp = probe_host_page_size().unwrap();
-        let gran = probe_allocation_granularity().unwrap().max(hp.get());
-        let dram_bytes = ByteLen::new(gran.saturating_mul(6));
+        let alloc_gran = probe_allocation_granularity().unwrap().max(hp.get());
+        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
         let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+        let gran = arena.view_granularity();
         let cfg = HostMemoryConfig {
             dram_bytes,
             host_page_size: hp,

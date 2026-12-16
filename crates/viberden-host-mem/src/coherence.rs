@@ -94,6 +94,14 @@ pub struct HostMemoryCounters {
     pub fastmem_rollback_failures: u64,
     /// Number of failed protection-mirror disarm operations during `drain_and_close` (`[D29]`).
     pub fastmem_drain_failures: u64,
+    /// Number of shared-physical fastmem placeholder splits performed during view unmap.
+    pub fastmem_splits: u64,
+    /// Number of CPU fallback accesses to fastmem-unmapped guest virtual granules.
+    pub fastmem_cb_unmapped: u64,
+    /// Number of CPU fallback accesses to fastmem-mapped pages restricted by OS protection.
+    pub fastmem_cb_protected: u64,
+    /// Number of CPU fallback accesses to fastmem-mapped, access-permitting pages.
+    pub fastmem_cb_marked: u64,
 }
 
 /// Virtual-address range protection update synchronized with [`crate::FastmemArena`] (`D21`).

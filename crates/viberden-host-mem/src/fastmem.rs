@@ -74,8 +74,19 @@ struct ArenaState {
     /// Absent entries are uncommitted / unmapped (`NoAccess`).
     committed_pages: BTreeMap<HostPageIndex, VmProtect>,
     /// Active shared-physical views keyed by `va_start` (disjoint, aligned to
-    /// `allocation_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
+    /// `view_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
     mapped_views: BTreeMap<u64, MappedView>,
+}
+
+/// Classification of a CPU fallback access against an active [`FastmemArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastmemAccessCause {
+    /// Target `view_granularity` granule has no mapped physical view.
+    Unmapped,
+    /// Target granule is mapped, but OS page protection restricts the access.
+    Protected,
+    /// Target granule is mapped and OS page protection allows the access.
+    Marked,
 }
 
 /// Owned, pinned power-of-two host virtual-memory reservation backing fastmem (`[R3]`).
@@ -92,9 +103,11 @@ pub struct FastmemArena {
     arena_size: u64,
     host_page_size: HostPageSize,
     allocation_granularity: u64,
+    view_granularity: u64,
     backing_mode: FastmemBackingMode,
     placeholder_ops: Option<PlaceholderOps>,
     section: Option<Arc<SharedMemorySection>>,
+    split_count: AtomicU64,
     #[cfg(test)]
     inject_vm_failure: AtomicBool,
     /// Leaf lock (`3c`) serializing commit/uncommit/map/unmap/protect and checked host accesses.
@@ -118,6 +131,7 @@ impl fmt::Debug for FastmemArena {
             .field("arena_size", &self.arena_size)
             .field("host_page_size", &self.host_page_size)
             .field("allocation_granularity", &self.allocation_granularity)
+            .field("view_granularity", &self.view_granularity)
             .field("backing_mode", &self.backing_mode)
             .finish_non_exhaustive()
     }
@@ -148,9 +162,11 @@ impl FastmemArena {
             arena_size,
             host_page_size,
             allocation_granularity,
+            view_granularity: host_page_size.get(),
             backing_mode: FastmemBackingMode::ProtectionMirrorOnly,
             placeholder_ops: None,
             section: None,
+            split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
             state: Mutex::new(ArenaState::default()),
@@ -185,9 +201,11 @@ impl FastmemArena {
             arena_size,
             host_page_size,
             allocation_granularity,
+            view_granularity: host_page_size.get(),
             backing_mode: FastmemBackingMode::SharedPhysicalBacking,
             placeholder_ops: Some(ops),
             section: Some(section),
+            split_count: AtomicU64::new(0),
             #[cfg(test)]
             inject_vm_failure: AtomicBool::new(false),
             state: Mutex::new(ArenaState::default()),
@@ -243,11 +261,25 @@ impl FastmemArena {
         self.host_page_size
     }
 
-    /// Returns the runtime-probed OS allocation granularity governing shared-physical view
-    /// mapping/unmapping alignment (`64 KiB` on Windows, host page size on Unix).
+    /// Returns the runtime-probed OS allocation granularity governing initial placeholder
+    /// reservation sizing (`64 KiB` on Windows, host page size on Unix).
     #[must_use]
     pub const fn allocation_granularity(&self) -> u64 {
         self.allocation_granularity
+    }
+
+    /// Returns the shared-physical view mapping/unmapping granularity (`host_page_size`, `4 KiB` on
+    /// Windows and Linux x64).
+    #[must_use]
+    pub const fn view_granularity(&self) -> u64 {
+        self.view_granularity
+    }
+
+    /// Returns the cumulative number of Windows placeholder splits performed during partial view
+    /// unmaps (`split_left || split_right`).
+    #[must_use]
+    pub fn split_count(&self) -> u64 {
+        self.split_count.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -354,6 +386,13 @@ impl FastmemArena {
         out
     }
 
+    /// Unmaps `[cut_start, cut_end)` out of an existing Windows mapped view `[view_va, view_end)`.
+    ///
+    /// # Single-CPU Precondition
+    /// While the view is temporarily unmapped and split, any kept left/right sub-ranges are
+    /// briefly absent from the process virtual address space. This is safe under single-CPU
+    /// execution; multi-core execution will require quiescing other CPUs or retrying transient
+    /// faults on kept sub-ranges.
     #[cfg(windows)]
     fn unmap_single_view_windows(
         &self,
@@ -387,11 +426,12 @@ impl FastmemArena {
         let _ = state.mapped_views.remove(&view_va);
 
         if split_left || split_right {
+            self.split_count.fetch_add(1, Ordering::Relaxed);
             let cut_len = cut_end.saturating_sub(cut_start);
             let cut_ptr = self.subrange_ptr(cut_start)?;
             let cut_len_usize = to_usize(cut_len)?;
-            // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is a strict 64 KiB-aligned subrange
-            // of the freshly preserved placeholder `[view_va, view_end)`.
+            // SAFETY: `[cut_ptr, cut_ptr + cut_len_usize)` is a strict `host_page_size`-aligned
+            // subrange of the freshly preserved placeholder `[view_va, view_end)`.
             unsafe { PlaceholderOps::split_placeholder(cut_ptr, cut_len_usize) }?;
         }
         if split_left {
@@ -567,8 +607,8 @@ impl FastmemArena {
                 .map_or(self.arena_size, |(&va, _)| va);
             let needs_split = va_offset > gap_start || va_end < gap_end;
             if needs_split {
-                // SAFETY: `[va_offset, va_end)` is a strict 64 KiB-aligned subrange of the single
-                // coalesced free placeholder `[gap_start, gap_end)`.
+                // SAFETY: `[va_offset, va_end)` is a strict `host_page_size`-aligned subrange of
+                // the single coalesced free placeholder `[gap_start, gap_end)`.
                 unsafe { PlaceholderOps::split_placeholder(ptr, len_usize) }?;
             }
             // SAFETY: `[ptr, ptr + len_usize)` is now an exact free placeholder and
@@ -619,7 +659,7 @@ impl FastmemArena {
         Ok(())
     }
 
-    /// Maps an `allocation_granularity`-aligned physical DRAM subrange
+    /// Maps a `view_granularity`-aligned physical DRAM subrange
     /// `[paddr_offset, paddr_offset + len)` at `[va_offset, va_offset + len)` with uniform
     /// protection `protect`.
     ///
@@ -632,12 +672,10 @@ impl FastmemArena {
         protect: VmProtect,
     ) -> Result<(), OsVmError> {
         let (ops, section) = self.shared_backing()?;
-        let va_end =
-            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let section_len = u64::try_from(section.len())
             .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
-        let _ =
-            validate_aligned_range(paddr_offset, len, self.allocation_granularity, section_len)?;
+        let _ = validate_aligned_range(paddr_offset, len, self.view_granularity, section_len)?;
         let host_pages = usize::try_from(len.checked_div(self.host_page_size.get()).unwrap_or(0))
             .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: len })?;
         let page_protects = vec![protect; host_pages];
@@ -657,7 +695,7 @@ impl FastmemArena {
         )
     }
 
-    /// Maps an `allocation_granularity`-aligned physical DRAM subrange with explicit per-host-page
+    /// Maps a `view_granularity`-aligned physical DRAM subrange with explicit per-host-page
     /// protections (`page_protects.len() == len / host_page_size`).
     pub(crate) fn map_physical_range_with_protects(
         &self,
@@ -669,12 +707,10 @@ impl FastmemArena {
         #[cfg(test)]
         self.check_injected_vm_failure("map_physical_range_with_protects")?;
         let (ops, section) = self.shared_backing()?;
-        let va_end =
-            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let section_len = u64::try_from(section.len())
             .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: u64::MAX })?;
-        let _ =
-            validate_aligned_range(paddr_offset, len, self.allocation_granularity, section_len)?;
+        let _ = validate_aligned_range(paddr_offset, len, self.view_granularity, section_len)?;
         let expected_pages =
             usize::try_from(len.checked_div(self.host_page_size.get()).unwrap_or(0))
                 .map_err(|_| OsVmError::SizeExceedsAddressSpace { size: len })?;
@@ -701,33 +737,78 @@ impl FastmemArena {
     }
 
     /// Unmaps any shared-physical views overlapping `[va_offset, va_offset + len)` (aligned to
-    /// `allocation_granularity`), returning that range to `NoAccess` free placeholder(s) while
+    /// `view_granularity`), returning that range to `NoAccess` free placeholder(s) while
     /// preserving exact per-host-page protections on any kept split sub-views.
     pub fn unmap_physical_range(&self, va_offset: u64, len: u64) -> Result<(), OsVmError> {
         #[cfg(test)]
         self.check_injected_vm_failure("unmap_physical_range")?;
         let (ops, section) = self.shared_backing()?;
-        let va_end =
-            validate_aligned_range(va_offset, len, self.allocation_granularity, self.arena_size)?;
+        let va_end = validate_aligned_range(va_offset, len, self.view_granularity, self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)
     }
 
-    /// Returns the mapped physical base address for an `allocation_granularity`-aligned `va_offset`
-    /// if the entire `[va_offset, va_offset + allocation_granularity)` granule is currently backed
+    /// Returns the mapped physical base address for a `view_granularity`-aligned `va_offset`
+    /// if the entire `[va_offset, va_offset + view_granularity)` granule is currently backed
     /// by a shared view.
     #[must_use]
     pub(crate) fn mapped_paddr_for_granule(&self, va_offset: u64) -> Option<u64> {
         let state = self.state.lock().ok()?;
         let (&view_va, &view) = state.mapped_views.range(..=va_offset).next_back()?;
         let view_end = view_va.saturating_add(view.len);
-        if va_offset.saturating_add(self.allocation_granularity) <= view_end {
+        if va_offset.saturating_add(self.view_granularity) <= view_end {
             Some(
                 view.paddr_start
                     .saturating_add(va_offset.saturating_sub(view_va)),
             )
         } else {
             None
+        }
+    }
+
+    /// Classifies a CPU fallback access at `va_offset` against the current shared-physical view
+    /// mapping and host-page protection state.
+    #[must_use]
+    pub(crate) fn classify_access(&self, va_offset: u64, is_write: bool) -> FastmemAccessCause {
+        if va_offset >= self.arena_size {
+            return FastmemAccessCause::Unmapped;
+        }
+        let gran_va = va_offset
+            .checked_div(self.view_granularity)
+            .unwrap_or(0)
+            .saturating_mul(self.view_granularity);
+        let Ok(state) = self.state.lock() else {
+            return FastmemAccessCause::Unmapped;
+        };
+        let is_mapped = state
+            .mapped_views
+            .range(..=gran_va)
+            .next_back()
+            .is_some_and(|(&view_va, &view)| {
+                gran_va.saturating_add(self.view_granularity) <= view_va.saturating_add(view.len)
+            });
+        if !is_mapped {
+            return FastmemAccessCause::Unmapped;
+        }
+        let hp_idx = HostPageIndex::new(
+            va_offset
+                .checked_div(self.host_page_size.get())
+                .unwrap_or(0),
+        );
+        let prot = state
+            .committed_pages
+            .get(&hp_idx)
+            .copied()
+            .unwrap_or(VmProtect::NoAccess);
+        let allowed = if is_write {
+            prot == VmProtect::ReadWrite
+        } else {
+            prot.is_readable()
+        };
+        if allowed {
+            FastmemAccessCause::Marked
+        } else {
+            FastmemAccessCause::Protected
         }
     }
 
@@ -1408,5 +1489,38 @@ mod tests {
                 assert_eq!(tr, None);
             }
         }
+    }
+
+    #[test]
+    fn single_4kib_page_mapping_inside_64kib_region_and_misaligned_rejection() {
+        let hp = probe_host_page_size().unwrap();
+        let alloc_gran = probe_allocation_granularity().unwrap();
+        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+        let (_dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+        assert_eq!(arena.view_granularity(), hp.get());
+
+        // Map a single host-page (`view_granularity`) view inside the first 64 KiB region.
+        let virt_off = hp.get().saturating_mul(3);
+        let phys_off = hp.get().saturating_mul(5);
+        arena
+            .map_physical_range(virt_off, phys_off, hp.get(), VmProtect::ReadWrite)
+            .unwrap();
+        assert_eq!(arena.mapped_paddr_for_granule(virt_off), Some(phys_off));
+        assert_eq!(arena.mapped_paddr_for_granule(0), None);
+
+        arena.write_committed(virt_off, &[0x5A; 4]).unwrap();
+        let mut buf = [0_u8; 4];
+        arena.read_committed(virt_off, &mut buf).unwrap();
+        assert_eq!(buf, [0x5A; 4]);
+
+        // Misaligned byte offsets (`+1`) must still be rejected.
+        assert!(matches!(
+            arena.map_physical_range(virt_off.saturating_add(1), phys_off, hp.get(), VmProtect::ReadWrite),
+            Err(OsVmError::MisalignedRange { .. })
+        ));
+        assert!(matches!(
+            arena.unmap_physical_range(virt_off.saturating_add(1), hp.get()),
+            Err(OsVmError::MisalignedRange { .. })
+        ));
     }
 }

@@ -1187,24 +1187,12 @@ mod tests {
             | (1u64 << 8)
             | 0x0F;
         let ir_and = lower_fs(&[base, EXIT]).unwrap();
-        let ir_or = lower_fs(&[base | (1u64 << 45), EXIT]).unwrap();
-        let ir_xor = lower_fs(&[base | (2u64 << 45), EXIT]).unwrap();
-        assert!(
-            ir_and
-                .iter()
-                .any(|i| matches!(i, Inst::LogicalAnd(_, _)))
-        );
-        assert!(
-            ir_or
-                .iter()
-                .any(|i| matches!(i, Inst::LogicalOr(_, _)))
-        );
-        assert!(
-            ir_xor
-                .iter()
-                .any(|i| matches!(i, Inst::LogicalXor(_, _)))
-        );
-        for ir in [&ir_and, &ir_or, &ir_xor] {
+        let ir_disj = lower_fs(&[base | (1u64 << 45), EXIT]).unwrap();
+        let ir_excl = lower_fs(&[base | (2u64 << 45), EXIT]).unwrap();
+        assert!(ir_and.iter().any(|i| matches!(i, Inst::LogicalAnd(_, _))));
+        assert!(ir_disj.iter().any(|i| matches!(i, Inst::LogicalOr(_, _))));
+        assert!(ir_excl.iter().any(|i| matches!(i, Inst::LogicalXor(_, _))));
+        for ir in [&ir_and, &ir_disj, &ir_excl] {
             assert!(
                 ir.iter()
                     .any(|i| matches!(i, Inst::CmpU32 { op: CmpOp::Eq, .. }))

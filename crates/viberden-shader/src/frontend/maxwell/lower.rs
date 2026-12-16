@@ -105,6 +105,10 @@ pub(super) fn preds_provably_opposite(program: &IrProgram, a: ValueId, b: ValueI
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "lowering flags map 1:1 to independent stage/demote/dirty booleans"
+)]
 pub(super) struct LowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
     pub(super) device_caps: DeviceCaps,
@@ -1180,8 +1184,7 @@ fn is_block_effectively_terminated(
         return false;
     };
     blk.insts.last().is_some_and(|n| {
-        n.inst.is_terminator()
-            && !(demote_to_helper_invocation && matches!(n.inst, Inst::Discard))
+        n.inst.is_terminator() && !(demote_to_helper_invocation && matches!(n.inst, Inst::Discard))
     })
 }
 

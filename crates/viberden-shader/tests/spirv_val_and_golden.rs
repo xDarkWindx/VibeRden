@@ -5334,8 +5334,10 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
     assert!(count_spirv_op(&res_uncond_kill.spirv, 252) >= 1);
 
     // 2) demote=true without DeviceCaps::supports_demote_to_helper_invocation fails closed.
-    let mut cfg_demote_no_cap = TranslateConfig::default();
-    cfg_demote_no_cap.demote_to_helper_invocation = true;
+    let cfg_demote_no_cap = TranslateConfig {
+        demote_to_helper_invocation: true,
+        ..TranslateConfig::default()
+    };
     assert!(matches!(
         translate_maxwell_to_spirv(&cond_stream, &cfg_demote_no_cap),
         Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
@@ -5343,9 +5345,14 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
 
     // 3) demote=true with DeviceCaps: OpDemoteToHelperInvocation (5380) + OpIsHelperInvocationEXT (5381),
     //    no OpKill (252), continues into post-KIL SR_THREAD_KILL, validates with spirv-val.
-    let mut cfg_demote = TranslateConfig::default();
-    cfg_demote.demote_to_helper_invocation = true;
-    cfg_demote.device_caps.supports_demote_to_helper_invocation = true;
+    let cfg_demote = TranslateConfig {
+        demote_to_helper_invocation: true,
+        device_caps: viberden_shader::DeviceCaps {
+            supports_demote_to_helper_invocation: true,
+            ..viberden_shader::DeviceCaps::default()
+        },
+        ..TranslateConfig::default()
+    };
 
     let res_cond_demote = translate_maxwell_to_spirv(&cond_stream, &cfg_demote).unwrap();
     assert_spirv_val_ok("fs_cond_kil_demote_and_helper_ext", &res_cond_demote.spirv);
@@ -5354,7 +5361,10 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
     assert!(count_spirv_op(&res_cond_demote.spirv, 5381) >= 1);
 
     let res_uncond_demote = translate_maxwell_to_spirv(&uncond_stream, &cfg_demote).unwrap();
-    assert_spirv_val_ok("fs_uncond_kil_demote_and_helper_ext", &res_uncond_demote.spirv);
+    assert_spirv_val_ok(
+        "fs_uncond_kil_demote_and_helper_ext",
+        &res_uncond_demote.spirv,
+    );
     assert_eq!(count_spirv_op(&res_uncond_demote.spirv, 252), 0);
     assert!(count_spirv_op(&res_uncond_demote.spirv, 5380) >= 1);
     assert!(count_spirv_op(&res_uncond_demote.spirv, 5381) >= 1);

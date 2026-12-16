@@ -1063,14 +1063,13 @@ mod tests {
     fn sured_add_with_bit27_set_produces_iadd() {
         // SURED.D.2D.U32.IGN with op=0 (ADD) at bits [26:24] and bit 27 set.
         // Bound surface (bit 51 = 1), handle word at bits [50:36] = 0, dim=2D (1 << 33).
-        let sured_add_bit27 = (0xEB40u64 << 48)
-            | (1u64 << 51)
-            | (1u64 << 33)
-            | (1u64 << 27)
-            | PRED_PT
-            | (1u64 << 8);
-        let ir = lower_stream(&build_fs(&[sured_add_bit27, enc_exit()]), &TranslateConfig::default())
-            .unwrap();
+        let sured_add_bit27 =
+            (0xEB40u64 << 48) | (1u64 << 51) | (1u64 << 33) | (1u64 << 27) | PRED_PT | (1u64 << 8);
+        let ir = lower_stream(
+            &build_fs(&[sured_add_bit27, enc_exit()]),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
         assert!(ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
             matches!(
                 i.inst,

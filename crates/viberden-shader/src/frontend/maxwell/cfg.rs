@@ -58,10 +58,7 @@ struct CfgBlock {
 
 /// Returns `true` when `words` requires the general CFG lowering path rather than the
 /// straight-line / simple non-overlapping forward-`BRA` fast path.
-pub(super) fn needs_general_cfg(
-    words: &[DecodedWord],
-    demote_to_helper_invocation: bool,
-) -> bool {
+pub(super) fn needs_general_cfg(words: &[DecodedWord], demote_to_helper_invocation: bool) -> bool {
     let mut branch_targets: BTreeSet<u32> = BTreeSet::new();
     let mut open_ends: Vec<u32> = Vec::new();
     let mut reachable = true;

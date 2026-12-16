@@ -2195,8 +2195,7 @@ fn validate_stage_metadata(
             });
         }
     }
-    if b.config.demote_to_helper_invocation && !b.device_caps.supports_demote_to_helper_invocation
-    {
+    if b.config.demote_to_helper_invocation && !b.device_caps.supports_demote_to_helper_invocation {
         return Err(ShaderError::UnsupportedFeature {
             offset: 0,
             detail: "demote_to_helper_invocation requires DeviceCaps::supports_demote_to_helper_invocation",
@@ -4558,21 +4557,21 @@ mod tests {
         let insts = spv_insts(&res.spirv);
         let loc_20 = insts
             .iter()
-            .find_map(|&(op, ref w)| {
+            .find_map(|&(op, w)| {
                 (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&20))
                     .then(|| w[0])
             })
             .expect("Location 20 must be declared");
         let loc_21 = insts
             .iter()
-            .find_map(|&(op, ref w)| {
+            .find_map(|&(op, w)| {
                 (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&21))
                     .then(|| w[0])
             })
             .expect("Location 21 must be declared");
         let loc_31 = insts
             .iter()
-            .find_map(|&(op, ref w)| {
+            .find_map(|&(op, w)| {
                 (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&31))
                     .then(|| w[0])
             })
@@ -4581,12 +4580,12 @@ mod tests {
         assert!(
             insts
                 .iter()
-                .any(|&(op, ref w)| op == OP_DECORATE && w == &[loc_20, DEC_FLAT])
+                .any(|&(op, w)| op == OP_DECORATE && w == [loc_20, DEC_FLAT])
         );
         assert!(
             insts
                 .iter()
-                .any(|&(op, ref w)| op == OP_DECORATE && w == &[loc_21, DEC_NO_PERSPECTIVE])
+                .any(|&(op, w)| op == OP_DECORATE && w == [loc_21, DEC_NO_PERSPECTIVE])
         );
     }
 }

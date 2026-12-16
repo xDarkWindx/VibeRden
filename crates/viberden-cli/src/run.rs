@@ -4581,18 +4581,50 @@ where
 }
 
 #[cfg(feature = "dynarmic")]
-fn run_with_single_host_fastmem<T, F>(dram_bytes: u64, f: F) -> Result<T, String>
+fn run_with_single_host_fastmem<T, F>(
+    dram_bytes: u64,
+    f: F,
+) -> Result<(T, FastmemSessionDiag), String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
     let host = Arc::new(create_host_memory_with_fastmem(dram_bytes)?);
     let run_result = f(&host);
+    let counters = host.counters();
+    let fastmem_diag = FastmemSessionDiag::from_counters(&counters);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
-        (Ok(value), Ok(())) => Ok(value),
+        (Ok(value), Ok(())) => Ok((value, fastmem_diag)),
         (Err(err), _) => Err(err),
         (Ok(_), Err(td)) => Err(td),
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FastmemSessionDiag {
+    splits: u64,
+    cb_unmapped: u64,
+    cb_protected: u64,
+    cb_marked: u64,
+}
+
+impl FastmemSessionDiag {
+    #[cfg(feature = "dynarmic")]
+    const fn from_counters(c: &viberden_host_mem::HostMemoryCounters) -> Self {
+        Self {
+            splits: c.fastmem_splits,
+            cb_unmapped: c.fastmem_cb_unmapped,
+            cb_protected: c.fastmem_cb_protected,
+            cb_marked: c.fastmem_cb_marked,
+        }
+    }
+}
+
+fn format_fastmem_diag_summary_line(diag: &FastmemSessionDiag) -> String {
+    format!(
+        "fastmem_diag: splits={} cb_unmapped={} cb_protected={} cb_marked={}\n",
+        diag.splits, diag.cb_unmapped, diag.cb_protected, diag.cb_marked
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -8265,10 +8297,18 @@ struct GuestBackendExecParams<'a> {
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
+struct GuestBackendRunOutput {
+    report: RunReport,
+    gpu_exec_diag: CliGpuExecDiagnostics,
+    service_diag: ServiceDiagnostics,
+    verify_ok: bool,
+    fastmem_diag: Option<FastmemSessionDiag>,
+}
+
 fn execute_run_guest_backend_a32(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics, bool), (String, u64)> {
+) -> Result<GuestBackendRunOutput, (String, u64)> {
     let GuestBackendExecParams {
         args,
         resolved,
@@ -8302,7 +8342,13 @@ fn execute_run_guest_backend_a32(
                 |_facts| Ok(InterpA32::new()),
             )
         })
-        .map(|(r, g, s)| (r, g, s, false))
+        .map(|(r, g, s)| GuestBackendRunOutput {
+            report: r,
+            gpu_exec_diag: g,
+            service_diag: s,
+            verify_ok: false,
+            fastmem_diag: None,
+        })
         .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
@@ -8323,7 +8369,13 @@ fn execute_run_guest_backend_a32(
                         |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
                     )
                 })
-                .map(|(r, g, s)| (r, g, s, false))
+                .map(|(r, g, s)| GuestBackendRunOutput {
+                    report: r,
+                    gpu_exec_diag: g,
+                    service_diag: s,
+                    verify_ok: false,
+                    fastmem_diag: None,
+                })
                 .map_err(|e| (e, 0))
             }
             #[cfg(not(feature = "dynarmic"))]
@@ -8352,7 +8404,7 @@ fn execute_run_guest_backend_a32(
 fn execute_run_guest_backend(
     params: GuestBackendExecParams<'_>,
     sd_fs: Box<dyn VirtualSdFs>,
-) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics, bool), (String, u64)> {
+) -> Result<GuestBackendRunOutput, (String, u64)> {
     if params.guest_arch == GuestArch::A32 {
         return execute_run_guest_backend_a32(params, sd_fs);
     }
@@ -8389,7 +8441,13 @@ fn execute_run_guest_backend(
                 |_facts| Ok(InterpA64::new()),
             )
         })
-        .map(|(r, g, s)| (r, g, s, false))
+        .map(|(r, g, s)| GuestBackendRunOutput {
+            report: r,
+            gpu_exec_diag: g,
+            service_diag: s,
+            verify_ok: false,
+            fastmem_diag: None,
+        })
         .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
@@ -8417,7 +8475,13 @@ fn execute_run_guest_backend(
                         },
                     )
                 })
-                .map(|(r, g, s)| (r, g, s, false))
+                .map(|((r, g, s), fastmem_diag)| GuestBackendRunOutput {
+                    report: r,
+                    gpu_exec_diag: g,
+                    service_diag: s,
+                    verify_ok: false,
+                    fastmem_diag: Some(fastmem_diag),
+                })
                 .map_err(|e| (e, 0))
             }
             #[cfg(not(feature = "dynarmic"))]
@@ -8454,7 +8518,13 @@ fn execute_run_guest_backend(
                     )
                 }) {
                     Ok((VerifyOutcome::Matched(report), gpu_diag, service_diag)) => {
-                        Ok((*report, gpu_diag, service_diag, true))
+                        Ok(GuestBackendRunOutput {
+                            report: *report,
+                            gpu_exec_diag: gpu_diag,
+                            service_diag,
+                            verify_ok: true,
+                            fastmem_diag: None,
+                        })
                     }
                     Ok((VerifyOutcome::Diverged(div), _, _)) => {
                         Err((format_divergence_error(resolved, sd_display, &div), 1))
@@ -8683,7 +8753,9 @@ fn run_guest_image_with_meta(
     );
 
     let control_err = shutdown_control_and_log_error(control_ctx, session_log.as_ref());
-    let (report, gpu_exec_diag, service_diag, verify_ok) = match exec_result {
+    let GuestBackendRunOutput {
+        report, gpu_exec_diag, service_diag, verify_ok, fastmem_diag,
+    } = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
             finish_session_log_on_error(session_log.as_ref(), "run_error", &err, verify_mismatches);
@@ -8720,6 +8792,7 @@ fn run_guest_image_with_meta(
         &gpu_exec_diag,
         romfs_diag.as_ref(),
         &service_diag,
+        fastmem_diag.as_ref(),
         live_input_summary.as_ref(),
         meta,
     );
@@ -8755,6 +8828,7 @@ fn format_final_run_output(
     gpu_exec_diag: &CliGpuExecDiagnostics,
     romfs_diag: Option<&CliRomFsDiagnostics>,
     service_diag: &ServiceDiagnostics,
+    fastmem_diag: Option<&FastmemSessionDiag>,
     live_input_summary: Option<&Arc<Mutex<LiveInputHub>>>,
     meta: RunSessionMeta,
 ) -> String {
@@ -8785,6 +8859,9 @@ fn format_final_run_output(
     };
     if !args.json {
         text.push_str(&format_service_diag_summary_line(service_diag));
+        if let Some(fm) = fastmem_diag {
+            text.push_str(&format_fastmem_diag_summary_line(fm));
+        }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
         if let Some(nand_dir) = args.log.nand_dir.as_deref() {
             let _ = writeln!(text, "nand_dir={}", nand_dir.display());
@@ -23971,5 +24048,20 @@ mod tests {
         }
         let _ = teardown_host_memory(&host_a);
         let _ = teardown_host_memory(&host_b);
+    }
+
+    #[test]
+    fn fastmem_diag_summary_line_formats_all_counters() {
+        let diag = super::FastmemSessionDiag {
+            splits: 3,
+            cb_unmapped: 11,
+            cb_protected: 7,
+            cb_marked: 5,
+        };
+        let line = super::format_fastmem_diag_summary_line(&diag);
+        assert_eq!(
+            line,
+            "fastmem_diag: splits=3 cb_unmapped=11 cb_protected=7 cb_marked=5\n"
+        );
     }
 }

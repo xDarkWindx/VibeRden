@@ -6259,3 +6259,51 @@ fn w30_zero_physical_keeps_rw_fastmem_page_dirty_for_subsequent_zero() {
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+#[test]
+fn apply_va_mapping_change_rejects_shared_physical_fastmem() {
+    let hp = probe_host_page_size().unwrap();
+    let dram_bytes =
+        ByteLen::new(probe_allocation_granularity().unwrap().max(hp.get()).saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+
+    let va = GuestVAddr::new(0);
+    let pa = GuestPAddr::new(0);
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    let err = host
+        .apply_va_mapping_change(
+            &[(pa, page_len)],
+            &[VaProtectionUpdate {
+                va_start: va,
+                len: page_len,
+                perms: Some(GuestPagePerms::READ_WRITE),
+            }],
+            MappingEpoch::new(1),
+            |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+            |_, prep| {
+                let _ = prep.commit();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, HostMemoryError::FastmemSharedBackingUnsupported);
+
+    host.begin_shutdown();
+    host.drain_and_close();
+}

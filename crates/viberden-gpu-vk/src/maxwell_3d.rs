@@ -1489,20 +1489,27 @@ pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Fast 8-byte-chunked 64-bit FNV-1a content hash for texture decode cache validation.
+/// Single-pass 128-bit (dual independent 64-bit) FNV-1a content hash for texture cache validation.
 #[must_use]
-pub(crate) fn fnv1a_64_fast(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) fn fnv1a_128_fast(bytes: &[u8]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x517c_c1b7_2722_0a95;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for &chunk in chunks {
-        hash ^= u64::from_le_bytes(chunk);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let word = u64::from_le_bytes(chunk);
+        h1 ^= word;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= word.rotate_left(17);
+        h2 = h2.wrapping_mul(0x2545_f491_4f6c_dd1d);
     }
     for &b in rem {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        let byte = u64::from(b);
+        h1 ^= byte;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= byte;
+        h2 = h2.wrapping_mul(0x2545_f491_4f6c_dd1d);
     }
-    hash
+    (h1, h2)
 }
 
 /// Serializes a driver `VkPipelineCache` blob with magic, device identity, length, and 64-bit
@@ -20419,19 +20426,23 @@ mod tests {
     }
 
     #[test]
-    fn fnv1a_64_fast_detects_single_byte_changes_head_mid_tail() {
+    fn fnv1a_128_fast_detects_single_byte_changes_head_mid_tail() {
         let mut data = [0u8; 37];
         for (i, b) in data.iter_mut().enumerate() {
             *b = u8::try_from(i.wrapping_mul(13).wrapping_add(7) & 0xFF).unwrap();
         }
-        let base = super::fnv1a_64_fast(&data);
+        let base = super::fnv1a_128_fast(&data);
         for idx in [0usize, 19, 31, 36] {
             let mut mutated = data;
             mutated[idx] ^= 0x01;
+            let got = super::fnv1a_128_fast(&mutated);
             assert_ne!(
-                super::fnv1a_64_fast(&mutated),
-                base,
-                "single-byte flip at offset {idx} must change hash"
+                got.0, base.0,
+                "single-byte flip at offset {idx} must change h1"
+            );
+            assert_ne!(
+                got.1, base.1,
+                "single-byte flip at offset {idx} must change h2"
             );
         }
     }

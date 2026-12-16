@@ -396,11 +396,16 @@ impl VkUploadStreamRing {
             Some(last_byte) if len_u64 > 0 => ring_region_index(last_byte, self.size_bytes),
             _ => first_region,
         };
-        if wrapped {
-            let target_fences = self.region_fences.get(first_region..=last_region)?;
-            if target_fences.iter().any(|&f| f > completed_fence) {
-                return None;
-            }
+        let target_fences = self.region_fences.get(first_region..=last_region)?;
+        let blocked = if wrapped {
+            target_fences.iter().any(|&f| f > completed_fence)
+        } else {
+            target_fences
+                .iter()
+                .any(|&f| f != current_fence && f > completed_fence)
+        };
+        if blocked {
+            return None;
         }
         self.buffer.write_host_at(offset, bytes).ok()?;
         if let Some(target_fences) = self.region_fences.get_mut(first_region..=last_region) {
@@ -1022,6 +1027,17 @@ mod tests {
         ring.reset_idle();
         let (_, off3) = ring.try_alloc(&[4u8; 32], 16, 1, 0).unwrap();
         assert_eq!(off3, 0);
+
+        // Non-wrapping advance into a region still held by an older in-flight fence must block.
+        ring.reset_idle();
+        assert_eq!(ring.try_alloc(&[5u8; 256], 16, 1, 0).map(|x| x.1), Some(0));
+        assert_eq!(ring.try_alloc(&[6u8; 256], 16, 2, 0).map(|x| x.1), Some(256));
+        // fence 1 completed, fence 2 still active; fence 3 wraps onto [0..64).
+        assert_eq!(ring.try_alloc(&[7u8; 64], 16, 3, 1).map(|x| x.1), Some(0));
+        // Non-wrapping alloc [64..320) overlaps [256..512) still owned by fence 2 > completed 1.
+        assert!(ring.try_alloc(&[8u8; 256], 16, 3, 1).is_none());
+        // Once fence 2 completes, the same non-wrapping alloc succeeds at 64.
+        assert_eq!(ring.try_alloc(&[8u8; 256], 16, 3, 2).map(|x| x.1), Some(64));
 
         ring.destroy(&ctx);
         assert_eq!(ctx.finish().unwrap().error_count, 0);

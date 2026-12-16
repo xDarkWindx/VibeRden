@@ -1805,6 +1805,14 @@ struct DrawScratchBuffers {
     tex_raw_scratch: Vec<u8>,
 }
 
+fn resize_scratch_no_clear(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() >= len {
+        buf.truncate(len);
+    } else {
+        buf.resize(len, 0);
+    }
+}
+
 impl DrawScratchBuffers {
     fn take_rt_linear_uninit(&mut self) -> Vec<u8> {
         let mut buf = self.rt_linear.pop().unwrap_or_default();
@@ -1814,56 +1822,52 @@ impl DrawScratchBuffers {
 
     fn take_rt_linear(&mut self, len: usize) -> Vec<u8> {
         let mut buf = self.rt_linear.pop().unwrap_or_default();
-        buf.resize(len, 0);
+        resize_scratch_no_clear(&mut buf, len);
         buf
     }
 
-    fn return_rt_linear(&mut self, mut buf: Vec<u8>) {
+    fn return_rt_linear(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES
             && self.rt_linear.len() < MAX_COLOR_ATTACHMENTS
         {
-            buf.clear();
             self.rt_linear.push(buf);
         }
     }
 
     fn take_rt_swizzled(&mut self, len: usize) -> Vec<u8> {
         let mut buf = self.rt_swizzled.pop().unwrap_or_default();
-        buf.resize(len, 0);
+        resize_scratch_no_clear(&mut buf, len);
         buf
     }
 
-    fn return_rt_swizzled(&mut self, mut buf: Vec<u8>) {
+    fn return_rt_swizzled(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES
             && self.rt_swizzled.len() < MAX_COLOR_ATTACHMENTS
         {
-            buf.clear();
             self.rt_swizzled.push(buf);
         }
     }
 
     fn take_zeta_linear(&mut self, len: usize) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.zeta_linear);
-        buf.resize(len, 0);
+        resize_scratch_no_clear(&mut buf, len);
         buf
     }
 
-    fn return_zeta_linear(&mut self, mut buf: Vec<u8>) {
+    fn return_zeta_linear(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
-            buf.clear();
             self.zeta_linear = buf;
         }
     }
 
     fn take_zeta_swizzled(&mut self, len: usize) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.zeta_swizzled);
-        buf.resize(len, 0);
+        resize_scratch_no_clear(&mut buf, len);
         buf
     }
 
-    fn return_zeta_swizzled(&mut self, mut buf: Vec<u8>) {
+    fn return_zeta_swizzled(&mut self, buf: Vec<u8>) {
         if buf.capacity() <= DRAW_SCRATCH_BUFFER_CAP_BYTES {
-            buf.clear();
             self.zeta_swizzled = buf;
         }
     }
@@ -1900,7 +1904,7 @@ impl DrawScratchBuffers {
         {
             self.tex_raw_scratch = Vec::new();
         }
-        self.tex_raw_scratch.resize(len, 0);
+        resize_scratch_no_clear(&mut self.tex_raw_scratch, len);
         &mut self.tex_raw_scratch
     }
 }
@@ -1919,20 +1923,6 @@ const fn is_cacheable_texture_footprint(len: usize) -> bool {
     len > 0 && len <= MAX_TEXTURE_DECODE_CACHE_BYTES
 }
 
-fn fnv1a_64_fast_alt(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0x517c_c1b7_2722_0a95;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        hash ^= u64::from_le_bytes(chunk).rotate_left(17);
-        hash = hash.wrapping_mul(0x2545_f491_4f6c_dd1d);
-    }
-    for &b in rem {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x2545_f491_4f6c_dd1d);
-    }
-    hash
-}
-
 impl TextureDecodeCache {
     fn read_and_hash_guest_bytes(
         address: GpuVAddr,
@@ -1946,11 +1936,7 @@ impl TextureDecodeCache {
         }
         let raw = scratch.prepare_tex_raw(len);
         bus.read_gpu(address, raw).ok()?;
-        let hash = (
-            crate::maxwell_3d::fnv1a_64_fast(raw),
-            fnv1a_64_fast_alt(raw),
-        );
-        Some(hash)
+        Some(crate::maxwell_3d::fnv1a_128_fast(raw))
     }
 
     fn insert_entry(

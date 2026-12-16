@@ -6110,10 +6110,18 @@ fn w30_fastmem_callback_cause_counters_and_split_count() {
         // 3. Marked/permitting in FastmemArena (VA = 0, ReadWrite):
         adapter.write_u32(va_base, 0x99AA_BBCC).unwrap();
         assert_eq!(adapter.read_u32(va_base).unwrap(), 0x99AA_BBCC);
+
+        // 4. Cross-page access straddling ReadWrite page 0 and Unmapped fastmem view 1 (`gran - 2`, 4 B):
+        let va_cross_unmapped = GuestVAddr::new(gran.saturating_sub(2));
+        let _ = adapter.read_u32(va_cross_unmapped).unwrap();
+        assert_eq!(
+            host.classify_fastmem_callback(va_cross_unmapped, ByteLen::new(4), false),
+            Some(crate::fastmem::FastmemAccessCause::Unmapped)
+        );
     }
 
     let c = host.counters();
-    assert_eq!(c.fastmem_cb_unmapped, 2);
+    assert_eq!(c.fastmem_cb_unmapped, 3);
     assert_eq!(c.fastmem_cb_protected, 1);
     assert_eq!(c.fastmem_cb_marked, 2);
 

@@ -1015,10 +1015,11 @@ impl<T, L> HostMemory<T, L> {
     pub(crate) fn classify_fastmem_callback(
         &self,
         addr: GuestVAddr,
+        len: ByteLen,
         is_write: bool,
     ) -> Option<FastmemAccessCause> {
         self.fastmem_arena()
-            .map(|arena| arena.classify_access(addr.get(), is_write))
+            .map(|arena| arena.classify_access(addr.get(), len.get(), is_write))
     }
 
     pub(crate) fn record_fastmem_callback(&self, cause: FastmemAccessCause) {

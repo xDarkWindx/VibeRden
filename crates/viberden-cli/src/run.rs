@@ -6870,7 +6870,20 @@ pub(crate) fn resolve_run_config(
         ));
     }
 
+    // `None` (auto) boots as Switch 1 until `apply_program_platform` reads the program's NPDM.
     let platform = args.platform.unwrap_or(Platform::Switch1);
+    let dram_layout = dram_layout_for_platform(platform, &policies)?;
+
+    Ok(ResolvedRunConfig {
+        cpu,
+        platform,
+        dram_layout,
+        policies,
+    })
+}
+
+/// Guest DRAM layout for `platform` under the `memory_layout` policy.
+fn dram_layout_for_platform(platform: Platform, policies: &PolicySet) -> Result<DramLayout, String> {
     let facts = PlatformFacts::for_platform(platform);
     let mem_mode = policies.memory_layout_mode();
     let dram_layout = match mem_mode {
@@ -6886,13 +6899,38 @@ pub(crate) fn resolve_run_config(
             platform_str(platform)
         ));
     }
+    Ok(dram_layout)
+}
 
-    Ok(ResolvedRunConfig {
-        cpu,
-        platform,
-        dram_layout,
-        policies,
+/// Platform a program's `main.npdm` asks for: the Switch 2 extended `ACID` prefix means
+/// Switch 2, anything else Switch 1.
+fn platform_from_npdm(npdm_bytes: &[u8]) -> Result<Platform, String> {
+    let npdm = viberden_hos::loader::NpdmMetadata::parse(npdm_bytes)
+        .map_err(|err| format!("failed to parse main.npdm: {err}"))?;
+    Ok(match npdm.acid.layout {
+        viberden_hos::loader::AcidLayout::Switch2Extended => Platform::Switch2,
+        viberden_hos::loader::AcidLayout::Switch1 => Platform::Switch1,
     })
+}
+
+/// Applies `--platform auto` once the program is known: with no explicit platform the program's
+/// NPDM decides, and the DRAM size follows the new platform unless a test overrides it.
+fn apply_program_platform(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    npdm_bytes: &[u8],
+    dram_override: Option<u64>,
+) -> Result<(ResolvedRunConfig, u64), String> {
+    let mut out = resolved.clone();
+    if args.platform.is_none() {
+        let detected = platform_from_npdm(npdm_bytes)?;
+        if detected != out.platform {
+            out.platform = detected;
+            out.dram_layout = dram_layout_for_platform(detected, &out.policies)?;
+        }
+    }
+    let dram = dram_override.unwrap_or_else(|| resolve_target_dram_bytes(&args.target, out.dram_layout));
+    Ok((out, dram))
 }
 
 fn read_bounded_reader<R: std::io::Read>(
@@ -7701,9 +7739,10 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
 
 const fn resolve_target_dram_bytes(target: &RunTarget, dram_layout: DramLayout) -> u64 {
     match target {
-        RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. } => {
-            dram_layout.total_bytes().get()
-        }
+        RunTarget::Nsp { .. }
+        | RunTarget::Xci { .. }
+        | RunTarget::Exefs { .. }
+        | RunTarget::Nup(_) => dram_layout.total_bytes().get(),
         RunTarget::Nro(_) => DEFAULT_CLI_DRAM_BYTES,
     }
 }
@@ -7752,7 +7791,10 @@ pub(crate) fn run_nro_with_dram_override(
             )
         }
         RunTarget::Nsp { .. } | RunTarget::Xci { .. } => {
-            run_container_target(args, &resolved, sd_fs, &sd_display, effective_dram)
+            run_container_target(args, &resolved, sd_fs, &sd_display, dram_override)
+        }
+        RunTarget::Nup(nup_path) => {
+            run_nup_target(args, &resolved, nup_path, sd_fs, &sd_display, dram_override)
         }
         RunTarget::Exefs {
             exefs_dir,
@@ -7788,6 +7830,8 @@ pub(crate) fn run_nro_with_dram_override(
                 None
             };
             let romfs_storage = finalize_romfs_layers(romfs_layers)?;
+            let (resolved, effective_dram) =
+                apply_program_platform(args, &resolved, &exefs.npdm_bytes, dram_override)?;
             run_guest_image_with_meta(
                 args,
                 &resolved,
@@ -8053,7 +8097,7 @@ fn run_container_target(
     resolved: &ResolvedRunConfig,
     sd_fs: Box<dyn VirtualSdFs>,
     sd_display: &str,
-    dram_bytes: u64,
+    dram_override: Option<u64>,
 ) -> Result<RunCommandOutput, String> {
     let (container_path, is_xci, keys_path) = match &args.target {
         RunTarget::Nsp {
@@ -8087,15 +8131,19 @@ fn run_container_target(
             update_path: args.log.update.as_deref(),
             dlc_path: args.log.dlc.as_deref(),
             mod_dir: args.log.mod_dir.as_deref(),
-            dram_bytes,
+            dram_bytes: 0,
         },
         extracted.exefs,
         base_romfs,
         &keys,
     )?;
+    let mut overlaid = overlaid;
+    let (resolved, dram_bytes) =
+        apply_program_platform(args, resolved, &overlaid.exefs.npdm_bytes, dram_override)?;
+    overlaid.meta.dram_bytes = dram_bytes;
     run_guest_image_with_meta(
         args,
-        resolved,
+        &resolved,
         &GuestImage::Exefs {
             npdm_bytes: &overlaid.exefs.npdm_bytes,
             modules: &overlaid.exefs.modules,
@@ -8105,6 +8153,81 @@ fn run_container_target(
         sd_fs,
         sd_display,
         overlaid.meta,
+    )
+}
+
+/// Boots a `NUP` container: the selected program's `ExeFS` (the best update's when it has one)
+/// and a `RomFS` synthesized over the merged base/update trees, read lazily from the container.
+fn run_nup_target(
+    args: &RunArgs,
+    resolved: &ResolvedRunConfig,
+    nup_path: &Path,
+    sd_fs: Box<dyn VirtualSdFs>,
+    sd_display: &str,
+    dram_override: Option<u64>,
+) -> Result<RunCommandOutput, String> {
+    let mut file = File::open(nup_path)
+        .map_err(|err| format!("failed to open `.nup` `{}`: {err}", nup_path.display()))?;
+    let archive = viberden_hos::container::NupArchive::parse(&mut file)
+        .map_err(|err| format!("failed to parse `.nup` `{}`: {err}", nup_path.display()))?;
+    let selection = archive
+        .select_program()
+        .map_err(|err| format!("`.nup` `{}` has no bootable program: {err}", nup_path.display()))?;
+    let mut exefs = archive
+        .extract_exefs(&mut file, selection.exefs)
+        .map_err(|err| format!("failed to read `.nup` ExeFS: {err}"))?;
+    let title_id = archive
+        .packages
+        .get(selection.program)
+        .map_or(0, |p| p.title_id);
+    let romfs_files = archive
+        .romfs_files(&selection)
+        .map_err(|err| format!("failed to walk `.nup` RomFS: {err}"))?;
+    let mut romfs_layers: Vec<Arc<dyn VirtualStorage>> = Vec::new();
+    if !romfs_files.is_empty() {
+        let spill_dir = std::env::temp_dir().join("viberden-nup");
+        romfs_layers.push(Arc::new(crate::nup_romfs::NupRomFsStorage::open(
+            nup_path,
+            &archive,
+            &romfs_files,
+            spill_dir,
+        )?));
+    }
+    let mod_report = match args.log.mod_dir.as_deref() {
+        Some(dir) => Some(crate::mods::apply_title_mods(
+            dir,
+            title_id,
+            &mut exefs,
+            &mut romfs_layers,
+        )?),
+        None => None,
+    };
+    let romfs_storage = finalize_romfs_layers(romfs_layers)?;
+    let (resolved, dram_bytes) =
+        apply_program_platform(args, resolved, &exefs.npdm_bytes, dram_override)?;
+    let update_title_id = (selection.exefs != selection.program
+        || archive
+            .packages
+            .get(selection.program)
+            .is_some_and(|p| p.kind == viberden_hos::container::NupPackageKind::Update))
+    .then(|| archive.packages.get(selection.exefs).map(|p| p.title_id))
+    .flatten();
+    run_guest_image_with_meta(
+        args,
+        &resolved,
+        &GuestImage::Exefs {
+            npdm_bytes: &exefs.npdm_bytes,
+            modules: &exefs.modules,
+            romfs_storage,
+        },
+        None,
+        sd_fs,
+        sd_display,
+        RunSessionMeta {
+            dram_bytes,
+            update_title_id,
+            mod_report,
+        },
     )
 }
 
@@ -9033,9 +9156,10 @@ fn format_host_paths_log_line(
 
 fn run_target_host_paths(target: &RunTarget) -> (String, Option<String>) {
     match target {
-        RunTarget::Nro(p) => (p.display().to_string(), None),
-        RunTarget::Nsp { nsp_path, .. } => (nsp_path.display().to_string(), None),
-        RunTarget::Xci { xci_path, .. } => (xci_path.display().to_string(), None),
+        RunTarget::Nro(p)
+        | RunTarget::Nup(p)
+        | RunTarget::Nsp { nsp_path: p, .. }
+        | RunTarget::Xci { xci_path: p, .. } => (p.display().to_string(), None),
         RunTarget::Exefs {
             exefs_dir,
             romfs_dir,
@@ -10220,6 +10344,7 @@ mod tests {
             argv: Some(String::from("diag --test")),
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -10276,6 +10401,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -10298,6 +10424,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: true,
             log: RunLogArgs::default(),
@@ -10606,6 +10733,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -10646,6 +10774,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -10678,6 +10807,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -10711,6 +10841,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -10746,6 +10877,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -10782,6 +10914,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -11965,6 +12098,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: None,
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -12548,6 +12682,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -12596,6 +12731,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
@@ -12650,6 +12786,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(max_steps).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
@@ -12729,6 +12866,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: None,
+                    platform_explicit: false,
                     no_config: false,
                     json,
                     log: RunLogArgs::default(),
@@ -12757,6 +12895,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: None,
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -12874,6 +13013,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: None,
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -16329,6 +16469,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -16390,6 +16531,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -16628,6 +16770,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -16848,6 +16991,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
@@ -16895,6 +17039,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -16944,6 +17089,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -16969,6 +17115,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: false,
                     log: RunLogArgs {
@@ -17079,6 +17226,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -17140,6 +17288,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -17256,6 +17405,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -17300,6 +17450,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -17500,6 +17651,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: false,
                     log: RunLogArgs {
@@ -17611,6 +17763,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -17729,6 +17882,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
@@ -17750,6 +17904,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
@@ -17817,6 +17972,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -18189,6 +18345,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(5_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -19456,6 +19613,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: crate::args::RunLogArgs {
@@ -19815,6 +19973,7 @@ mod tests {
             &RunArgs {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
@@ -19838,6 +19997,7 @@ mod tests {
             &RunArgs {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
@@ -20736,6 +20896,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: crate::args::RunLogArgs {
@@ -20928,6 +21089,7 @@ mod tests {
             &RunArgs {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
@@ -20953,6 +21115,7 @@ mod tests {
             &RunArgs {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
@@ -21359,6 +21522,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -21409,6 +21573,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -21470,6 +21635,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -21785,6 +21951,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: crate::args::RunLogArgs::default(),
@@ -22360,6 +22527,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -22377,6 +22545,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -22422,6 +22591,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -22448,6 +22618,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -22613,6 +22784,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs {
@@ -22686,6 +22858,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    platform_explicit: false,
                     no_config: false,
                     json: false,
                     log,
@@ -23125,6 +23298,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -23158,6 +23332,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -23327,6 +23502,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs::default(),
@@ -23534,6 +23710,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -24211,6 +24388,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -24313,6 +24491,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -24519,6 +24698,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -24597,6 +24777,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -24628,6 +24809,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -24651,6 +24833,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -24759,6 +24942,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {
@@ -24925,6 +25109,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            platform_explicit: false,
             no_config: false,
             json: false,
             log: RunLogArgs {

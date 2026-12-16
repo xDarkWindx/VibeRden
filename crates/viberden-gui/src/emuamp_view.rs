@@ -888,7 +888,7 @@ fn render_emuamp_preview(
                             "{}  •  {}  •  {}",
                             game.kind.label(),
                             format_size(game.size_bytes),
-                            platform_label(settings.platform)
+                            platform_label(game.platform.or(settings.platform))
                         ))
                         .font(meta_font.clone())
                         .color(palette.focus),

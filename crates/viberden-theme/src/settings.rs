@@ -394,6 +394,22 @@ pub const fn is_memory_layout_compatible(platform: Platform, layout: MemoryLayou
     }
 }
 
+/// Returns whether `layout` is valid for a platform choice; `None` (`auto`, decided per game
+/// from its `main.npdm`) only accepts layouts valid on every platform, i.e. `auto`.
+#[must_use]
+pub const fn is_memory_layout_compatible_choice(
+    platform: Option<Platform>,
+    layout: MemoryLayoutMode,
+) -> bool {
+    match platform {
+        Some(p) => is_memory_layout_compatible(p, layout),
+        None => {
+            is_memory_layout_compatible(Platform::Switch1, layout)
+                && is_memory_layout_compatible(Platform::Switch2, layout)
+        }
+    }
+}
+
 /// Error returned while parsing or validating [`GuiSettings`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsError {
@@ -464,8 +480,8 @@ pub struct GuiSettings {
     pub last_file: Option<String>,
     /// Selected CPU execution backend.
     pub cpu_backend: GuiCpuBackend,
-    /// Selected target console platform.
-    pub platform: Platform,
+    /// Selected target console platform; `None` is `auto` (read per game from `main.npdm`).
+    pub platform: Option<Platform>,
     /// Selected guest RAM layout (validated against `platform`).
     pub memory_layout: MemoryLayoutMode,
     /// Selected GPU residency policy mode (`exact`, `resident`, or `verify`).
@@ -513,7 +529,7 @@ impl Default for GuiSettings {
             game_dirs: Vec::new(),
             last_file: None,
             cpu_backend: GuiCpuBackend::Dynarmic,
-            platform: Platform::Switch1,
+            platform: None,
             memory_layout: MemoryLayoutMode::Auto,
             gpu_residency: GpuResidencyMode::Exact,
             sd_dir: None,
@@ -566,7 +582,7 @@ impl GuiSettings {
 
     /// Validates cross-field invariants (platform vs memory layout, log window bounds).
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !is_memory_layout_compatible(self.platform, self.memory_layout) {
+        if !is_memory_layout_compatible_choice(self.platform, self.memory_layout) {
             return Err(SettingsError {
                 line: 0,
                 message: format!(
@@ -819,7 +835,7 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
             })?;
         }
         "platform" => {
-            cfg.platform = parse_platform(val).ok_or_else(|| SettingsError {
+            cfg.platform = parse_platform(val).map_err(|()| SettingsError {
                 line,
                 message: format!("invalid platform `{val}`"),
             })?;
@@ -925,18 +941,21 @@ fn parse_bool(val: &str, key: &str, line: usize) -> Result<bool, SettingsError> 
     }
 }
 
-const fn platform_to_str(platform: Platform) -> &'static str {
+const fn platform_to_str(platform: Option<Platform>) -> &'static str {
     match platform {
-        Platform::Switch1 => "switch1",
-        Platform::Switch2 => "switch2",
+        None => "auto",
+        Some(Platform::Switch1) => "switch1",
+        Some(Platform::Switch2) => "switch2",
     }
 }
 
-fn parse_platform(raw: &str) -> Option<Platform> {
+/// `Ok(None)` is `auto`; `Err` is an unknown value.
+fn parse_platform(raw: &str) -> Result<Option<Platform>, ()> {
     match raw {
-        "switch1" => Some(Platform::Switch1),
-        "switch2" => Some(Platform::Switch2),
-        _ => None,
+        "auto" => Ok(None),
+        "switch1" => Ok(Some(Platform::Switch1)),
+        "switch2" => Ok(Some(Platform::Switch2)),
+        _ => Err(()),
     }
 }
 

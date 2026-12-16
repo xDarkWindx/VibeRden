@@ -1126,7 +1126,12 @@ pub(crate) fn build_cli_run_args(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("xci"));
-    let supports_mods = target.is_dir() || is_nsp || is_xci;
+    let is_nup_file = !target.is_dir()
+        && target
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("nup"));
+    let supports_mods = target.is_dir() || is_nsp || is_xci || is_nup_file;
     if target.is_dir() {
         let nested_exefs = target.join("exefs");
         if nested_exefs.is_dir() {
@@ -1177,8 +1182,9 @@ pub(crate) fn build_cli_run_args(
     args.push(OsString::from(settings.cpu_backend.as_str()));
     args.push(OsString::from("--platform"));
     args.push(OsString::from(match settings.platform {
-        Platform::Switch1 => "switch1",
-        Platform::Switch2 => "switch2",
+        None => "auto",
+        Some(Platform::Switch1) => "switch1",
+        Some(Platform::Switch2) => "switch2",
     }));
     if let Some(ref sd) = settings.sd_dir
         && !sd.trim().is_empty()
@@ -1548,7 +1554,7 @@ mod tests {
         fs::write(&nro, b"NRO0").unwrap();
         let settings = GuiSettings {
             cpu_backend: GuiCpuBackend::Interp,
-            platform: Platform::Switch1,
+            platform: Some(Platform::Switch1),
             sd_dir: Some(String::from("D:/SD")),
             ..GuiSettings::default()
         };
@@ -1608,7 +1614,7 @@ mod tests {
         fs::create_dir_all(&exefs).unwrap();
         let settings = GuiSettings {
             cpu_backend: GuiCpuBackend::Dynarmic,
-            platform: Platform::Switch2,
+            platform: Some(Platform::Switch2),
             ..GuiSettings::default()
         };
 

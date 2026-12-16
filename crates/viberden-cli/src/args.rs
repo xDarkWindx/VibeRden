@@ -106,6 +106,8 @@ pub(crate) enum RunTarget {
         exefs_dir: PathBuf,
         romfs_dir: Option<PathBuf>,
     },
+    /// `NUP` container (plaintext base/update trees, Switch 1 or Switch 2 programs).
+    Nup(PathBuf),
 }
 
 /// Tracks which display, locale, and input fields were explicitly passed on the CLI.
@@ -183,7 +185,10 @@ pub(crate) struct RunArgs {
     pub(crate) sd_dir: Option<PathBuf>,
     pub(crate) argv: Option<String>,
     pub(crate) max_steps: Option<NonZeroU64>,
+    /// `None` is `auto`: the platform comes from the program's `main.npdm` at boot.
     pub(crate) platform: Option<Platform>,
+    /// `--platform` was given (including `auto`), so config files must not override it.
+    pub(crate) platform_explicit: bool,
     pub(crate) no_config: bool,
     pub(crate) json: bool,
     pub(crate) log: RunLogArgs,
@@ -225,10 +230,10 @@ pub(crate) struct ReplayArgs {
 
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
-     viberden-cli run (<file.nro> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
+     viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
-     [--max-steps <N>] [--platform switch1|switch2] [--no-config] [--json] \\\n    \
+     [--max-steps <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
@@ -304,12 +309,14 @@ fn parse_cpu_backend(raw: &str) -> Result<CpuBackend, String> {
     }
 }
 
-fn parse_platform(raw: &str) -> Result<Platform, String> {
+/// `None` is `auto`: the platform is read from the program's `main.npdm` at boot.
+fn parse_platform(raw: &str) -> Result<Option<Platform>, String> {
     match raw {
-        "switch1" => Ok(Platform::Switch1),
-        "switch2" => Ok(Platform::Switch2),
+        "auto" => Ok(None),
+        "switch1" => Ok(Some(Platform::Switch1)),
+        "switch2" => Ok(Some(Platform::Switch2)),
         other => Err(format!(
-            "invalid `--platform` `{other}` (expected switch1 | switch2)"
+            "invalid `--platform` `{other}` (expected auto | switch1 | switch2)"
         )),
     }
 }
@@ -505,7 +512,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         sd_dir,
         argv,
         max_steps,
-        platform,
+        platform_explicit: platform.is_some(),
+        platform: platform.flatten(),
         no_config,
         json,
         log,
@@ -733,7 +741,26 @@ fn resolve_run_target(
             let ext = path.extension().and_then(|e| e.to_str());
             let is_nsp = ext.is_some_and(|e| e.eq_ignore_ascii_case("nsp"));
             let is_xci = ext.is_some_and(|e| e.eq_ignore_ascii_case("xci"));
-            if is_nsp {
+            let is_nup_container = ext.is_some_and(|e| e.eq_ignore_ascii_case("nup"));
+            if is_nup_container {
+                // A NUP carries its base, update and keys-free plaintext trees in one file.
+                if keys_path.is_some() {
+                    return Err(String::from(
+                        "`--keys` is not used by `.nup` targets (their trees are plaintext)",
+                    ));
+                }
+                if has_update {
+                    return Err(String::from(
+                        "`--update` cannot be combined with a `.nup` target (the container carries its updates)",
+                    ));
+                }
+                if has_dlc {
+                    return Err(String::from(
+                        "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
+                    ));
+                }
+                Ok(RunTarget::Nup(path))
+            } else if is_nsp {
                 if has_dlc {
                     return Err(String::from(
                         "--dlc requires aoc:u + OpenDataStorageByDataId (not yet implemented)",
@@ -798,7 +825,7 @@ fn resolve_run_target(
             "`--exefs-dir` cannot be combined with `<file.nro>`",
         )),
         (None, None) => Err(String::from(
-            "missing required `<file.nro>`, `<file.nsp>`, `<file.xci>`, or `--exefs-dir <dir>`",
+            "missing required `<file.nro>`, `<file.nsp>`, `<file.xci>`, `<file.nup>`, or `--exefs-dir <dir>`",
         )),
     }
 }
@@ -1513,6 +1540,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -1559,6 +1587,7 @@ mod tests {
                 argv: Some(String::from("--diag --all")),
                 max_steps: Some(NonZeroU64::new(12_345).unwrap()),
                 platform: Some(Platform::Switch2),
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs {
@@ -1593,6 +1622,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: Some(Platform::Switch1),
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -1615,6 +1645,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
@@ -1644,6 +1675,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                platform_explicit: false,
                 no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
@@ -1672,6 +1704,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {
@@ -1703,6 +1736,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                platform_explicit: false,
                 no_config: false,
                 json: false,
                 log: RunLogArgs {

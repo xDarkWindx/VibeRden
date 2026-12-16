@@ -897,7 +897,7 @@ fn render_details_sidebar(
                     RichText::new(format!("• {}", format_size(game.size_bytes))).color(pal.muted),
                 );
                 ui.label(
-                    RichText::new(format!("• {}", platform_label(settings.platform)))
+                    RichText::new(format!("• {}", platform_label(game.platform.or(settings.platform))))
                         .color(pal.muted),
                 );
                 if let Some(ref dev) = game.metadata.developer {
@@ -966,7 +966,10 @@ fn format_row_subtitle(game: &GameEntry, settings: &GuiSettings) -> String {
     if let Some(ref genre) = game.metadata.genre {
         parts.push(genre.as_str());
     }
-    parts.push(platform_label(settings.platform));
+    parts.push(platform_label(game.platform.or(settings.platform)));
+    if let Some(ref version) = game.version {
+        parts.push(version.as_str());
+    }
     parts.join(" • ")
 }
 

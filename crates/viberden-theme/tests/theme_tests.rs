@@ -535,7 +535,7 @@ fn gui_settings_roundtrip_and_platform_memory_validation() {
         game_dirs: vec![String::from("D:/Games"), String::from("D:/Homebrew")],
         last_file: Some(String::from("D:/Games/demo.nro")),
         cpu_backend: GuiCpuBackend::VerifyBase,
-        platform: Platform::Switch2,
+        platform: Some(Platform::Switch2),
         memory_layout: MemoryLayoutMode::Gb12,
         sd_dir: Some(String::from("D:/SD")),
         vulkan_validation: true,

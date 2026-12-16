@@ -42,4 +42,5 @@ pub use settings::{
     LOG_GROUP_GPU, LOG_GROUP_HOS, LOG_GROUP_MEMORY, LOG_GROUP_SHADERS, LibraryViewMode,
     MAX_GAMEPAD_DEADZONE_PCT, MAX_LOG_WINDOW_SECS, MAX_SETTINGS_BYTES, MIN_GAMEPAD_DEADZONE_PCT,
     MIN_LOG_WINDOW_SECS, SettingsError, default_key_bindings, is_memory_layout_compatible,
+    is_memory_layout_compatible_choice,
 };

@@ -1,4 +1,4 @@
-//! Game library directory scanner for `.nro`, `ExeFS`, and base `.nsp`/`.xci` titles.
+//! Game library directory scanner for `.nro`, `ExeFS`, `.nup`, and base `.nsp`/`.xci` titles.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,6 +24,8 @@ pub(crate) enum GameKind {
     Nsp,
     /// NX Card Image (`.xci`, base title only).
     Xci,
+    /// `NUP` container (plaintext base/update trees, Switch 1 or Switch 2).
+    Nup,
 }
 
 impl GameKind {
@@ -35,6 +37,7 @@ impl GameKind {
             Self::ExeFs => "ExeFS",
             Self::Nsp => "NSP",
             Self::Xci => "XCI",
+            Self::Nup => "NUP",
         }
     }
 
@@ -42,7 +45,10 @@ impl GameKind {
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn is_runnable_phase1(self) -> bool {
-        matches!(self, Self::Nro | Self::ExeFs | Self::Nsp | Self::Xci)
+        matches!(
+            self,
+            Self::Nro | Self::ExeFs | Self::Nsp | Self::Xci | Self::Nup
+        )
     }
 }
 
@@ -67,6 +73,10 @@ pub(crate) struct GameEntry {
     pub(crate) update_path: Option<PathBuf>,
     /// Optional auto-associated DLC package (`...001+`) sharing the base Title ID.
     pub(crate) dlc_path: Option<PathBuf>,
+    /// Platform the program's `main.npdm` asks for, when it could be read cheaply.
+    pub(crate) platform: Option<Platform>,
+    /// Display version from the container metadata (e.g. `"2.0.0"`).
+    pub(crate) version: Option<String>,
 }
 
 /// Companion update and DLC packages discovered during a library scan, keyed by base Title ID.
@@ -182,6 +192,14 @@ fn scan_dir_recursive(
                 if seen.insert(path.clone()) {
                     out.push(build_nro_entry(&path, meta_root));
                 }
+            } else if ext.eq_ignore_ascii_case("nup") {
+                if seen.insert(path.clone()) {
+                    match build_nup_entry(&path, meta_root) {
+                        Ok(entry) => out.push(entry),
+                        Err(err) => diagnostics
+                            .push(format!("cannot read NUP `{}`: {err}", path.display())),
+                    }
+                }
             } else if ext.eq_ignore_ascii_case("nsp") || ext.eq_ignore_ascii_case("xci") {
                 let kind = if ext.eq_ignore_ascii_case("nsp") {
                     GameKind::Nsp
@@ -248,15 +266,17 @@ fn build_nro_entry(path: &Path, meta_root: Option<&Path>) -> GameEntry {
         artwork,
         update_path: None,
         dlc_path: None,
+        platform: None,
+        version: None,
     }
 }
 
 fn build_exefs_entry(dir: &Path, meta_root: Option<&Path>) -> GameEntry {
     let folder_name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("ExeFS");
     let size_bytes = fs::metadata(dir.join("main")).map_or(0, |m| m.len());
-    let npdm = fs::read(dir.join("main.npdm"))
-        .ok()
-        .and_then(|b| parse_npdm_bytes(&b));
+    let npdm_raw = fs::read(dir.join("main.npdm")).ok();
+    let platform = npdm_raw.as_deref().and_then(platform_from_npdm);
+    let npdm = npdm_raw.as_deref().and_then(parse_npdm_bytes);
     let parent_tid = dir
         .parent()
         .and_then(|p| p.file_name())
@@ -289,6 +309,8 @@ fn build_exefs_entry(dir: &Path, meta_root: Option<&Path>) -> GameEntry {
         artwork,
         update_path: None,
         dlc_path: None,
+        platform,
+        version: None,
     }
 }
 
@@ -329,6 +351,80 @@ fn build_package_entry(
         artwork,
         update_path: None,
         dlc_path: None,
+        platform: None,
+        version: None,
+    })
+}
+
+/// Platform a `main.npdm` asks for (Switch 2 extended `ACID` prefix or Switch 1).
+fn platform_from_npdm(npdm: &[u8]) -> Option<Platform> {
+    viberden_hos::loader::NpdmMetadata::parse(npdm)
+        .ok()
+        .map(|meta| match meta.acid.layout {
+            viberden_hos::loader::AcidLayout::Switch2Extended => Platform::Switch2,
+            viberden_hos::loader::AcidLayout::Switch1 => Platform::Switch1,
+        })
+}
+
+/// Builds a library entry from a `NUP` container's package records and meta (title, version,
+/// icon and NPDM), reading only the superblock and the package meta blocks.
+fn build_nup_entry(path: &Path, meta_root: Option<&Path>) -> Result<GameEntry, String> {
+    use viberden_hos::container::{NupArchive, NupPackageKind};
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let packages = NupArchive::read_package_summary(&mut file).map_err(|e| e.to_string())?;
+    let base = packages.iter().find(|p| p.kind == NupPackageKind::Base);
+    let update = packages
+        .iter()
+        .filter(|p| p.kind == NupPackageKind::Update)
+        .max_by_key(|p| p.version);
+    let program = base.or(update).ok_or("no base or update package")?;
+    // The update carries the newest NPDM and version; the base carries the identity.
+    let newest = update.unwrap_or(program);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Jogo");
+    let title_id = Some(format_title_id(program.title_id & !0xFFF));
+    let embedded = LibraryMetadata {
+        title: program
+            .meta
+            .best_title()
+            .or_else(|| newest.meta.best_title())
+            .map(str::to_owned),
+        publisher: Some(program.meta.publisher.clone()).filter(|p| !p.is_empty()),
+        ..LibraryMetadata::default()
+    };
+    let external = title_id
+        .as_deref()
+        .and_then(|tid| meta_root.and_then(|r| load_external_metadata(r, tid)));
+    let metadata = external.map_or(embedded.clone(), |ext| ext.merge_over(&embedded));
+    let title = metadata
+        .title
+        .clone()
+        .unwrap_or_else(|| clean_filename_title(stem));
+    let icon = [newest, program]
+        .into_iter()
+        .find_map(|p| p.meta.icon_slice)
+        .map(|(offset, len)| ArtSource::NroEmbedded {
+            nro_path: path.to_path_buf(),
+            offset,
+            len,
+        });
+    let artwork = resolve_artwork(meta_root, title_id.as_deref(), icon);
+    let npdm = [newest, program]
+        .into_iter()
+        .map(|p| p.meta.npdm.as_slice())
+        .find(|n| !n.is_empty());
+    let version = Some(newest.display_version()).filter(|v| !v.is_empty());
+    Ok(GameEntry {
+        title,
+        title_id,
+        path: path.to_path_buf(),
+        kind: GameKind::Nup,
+        size_bytes: fs::metadata(path).map_or(0, |m| m.len()),
+        metadata,
+        artwork,
+        update_path: None,
+        dlc_path: None,
+        platform: npdm.and_then(platform_from_npdm),
+        version,
     })
 }
 
@@ -381,10 +477,11 @@ pub(crate) fn format_size(bytes: u64) -> String {
 
 /// Human-friendly platform display label.
 #[must_use]
-pub(crate) const fn platform_label(platform: Platform) -> &'static str {
+pub(crate) const fn platform_label(platform: Option<Platform>) -> &'static str {
     match platform {
-        Platform::Switch1 => "Switch 1",
-        Platform::Switch2 => "Switch 2",
+        None => "Auto",
+        Some(Platform::Switch1) => "Switch 1",
+        Some(Platform::Switch2) => "Switch 2",
     }
 }
 

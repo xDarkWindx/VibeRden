@@ -438,7 +438,7 @@ impl LowerCtx<'_> {
                 });
             }
         };
-        let op = decode_suatom_op(raw >> 24, is_signed, offset)?;
+        let op = decode_suatom_op((raw >> 24) & 7, is_signed, offset)?;
         let dim = decode_surface_dim(raw >> 33, offset)?;
         let is_bound = ((raw >> 51) & 1) != 0;
         let handle = self.resolve_surface_handle(raw, is_bound, offset)?;
@@ -1057,5 +1057,28 @@ mod tests {
         let ast_indexed = (0xEFF0u64 << 48) | (0x2C0u64 << 20) | PRED_PT | (1u64 << 8);
         assert!(lower_stream(&build_vs(&[ast_patch, enc_exit()]), &default_cfg).is_err());
         assert!(lower_stream(&build_vs(&[ast_indexed, enc_exit()]), &default_cfg).is_err());
+    }
+
+    #[test]
+    fn sured_add_with_bit27_set_produces_iadd() {
+        // SURED.D.2D.U32.IGN with op=0 (ADD) at bits [26:24] and bit 27 set.
+        // Bound surface (bit 51 = 1), handle word at bits [50:36] = 0, dim=2D (1 << 33).
+        let sured_add_bit27 = (0xEB40u64 << 48)
+            | (1u64 << 51)
+            | (1u64 << 33)
+            | (1u64 << 27)
+            | PRED_PT
+            | (1u64 << 8);
+        let ir = lower_stream(&build_fs(&[sured_add_bit27, enc_exit()]), &TranslateConfig::default())
+            .unwrap();
+        assert!(ir.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            matches!(
+                i.inst,
+                Inst::ImageAtomicU32 {
+                    op: AtomicOp::IAdd,
+                    ..
+                }
+            )
+        }));
     }
 }

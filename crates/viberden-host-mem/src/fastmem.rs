@@ -483,10 +483,20 @@ impl FastmemArena {
         unmap_start: u64,
         unmap_end: u64,
     ) -> Result<(), OsVmError> {
+        if unmap_start >= unmap_end {
+            return Ok(());
+        }
         let mut overlapping: Vec<(u64, MappedView)> = Vec::new();
-        for (&view_va, &view) in &state.mapped_views {
+        // Views never overlap, so only the last view starting at or before `unmap_start` can reach
+        // into the range from the left. Scanning every view made teardown quadratic.
+        let first_va = state
+            .mapped_views
+            .range(..=unmap_start)
+            .next_back()
+            .map_or(unmap_start, |(&va, _)| va);
+        for (&view_va, &view) in state.mapped_views.range(first_va..unmap_end) {
             let view_end = view_va.saturating_add(view.len);
-            if view_end > unmap_start && view_va < unmap_end {
+            if view_end > unmap_start {
                 overlapping.push((view_va, view));
             }
         }
@@ -1095,5 +1105,98 @@ impl HostPageProtectionTable {
             .collect();
         self.pages.clear();
         active
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device_memory::DeviceMemory;
+    use crate::os_vm::{probe_allocation_granularity, probe_host_page_size};
+    use viberden_types::ByteLen;
+
+    #[test]
+    fn unmap_views_range_scan_handles_left_overlap_inner_exact_end_and_empty_range() {
+        let hp = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap().max(hp.get());
+        let dram_bytes = ByteLen::new(gran.saturating_mul(6));
+        let (_dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+
+        // Map three disjoint views:
+        //   A = [0, 2*gran)       (overlaps [gran, 4*gran) from the left)
+        //   B = [2*gran, 3*gran)  (strictly inside [gran, 4*gran))
+        //   C = [4*gran, 5*gran)  (starts at exact unmap_end; must stay mapped)
+        arena
+            .map_physical_range(0, 0, gran.saturating_mul(2), VmProtect::ReadWrite)
+            .unwrap();
+        arena
+            .map_physical_range(
+                gran.saturating_mul(2),
+                gran.saturating_mul(2),
+                gran,
+                VmProtect::ReadWrite,
+            )
+            .unwrap();
+        arena
+            .map_physical_range(
+                gran.saturating_mul(4),
+                gran.saturating_mul(4),
+                gran,
+                VmProtect::ReadWrite,
+            )
+            .unwrap();
+
+        // Write distinct markers to A[0], A[gran], B, C.
+        arena.write_committed(0, &[0xA0; 4]).unwrap();
+        arena.write_committed(gran, &[0xA1; 4]).unwrap();
+        arena
+            .write_committed(gran.saturating_mul(2), &[0xB0; 4])
+            .unwrap();
+        arena
+            .write_committed(gran.saturating_mul(4), &[0xC0; 4])
+            .unwrap();
+
+        // Unmap [gran, 4*gran): trims A to [0, gran), removes B, preserves C.
+        arena
+            .unmap_physical_range(gran, gran.saturating_mul(3))
+            .unwrap();
+
+        let mut buf = [0u8; 4];
+        arena.read_committed(0, &mut buf).unwrap();
+        assert_eq!(buf, [0xA0; 4]);
+        arena
+            .read_committed(gran.saturating_mul(4), &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0xC0; 4]);
+        assert!(arena.read_committed(gran, &mut buf).is_err());
+        assert!(
+            arena
+                .read_committed(gran.saturating_mul(2), &mut buf)
+                .is_err()
+        );
+
+        // Unmap [2*gran, 3*gran) when nearest left view A=[0, gran) ends strictly before unmap_start:
+        // must NOT touch A or C.
+        arena
+            .unmap_physical_range(gran.saturating_mul(2), gran)
+            .unwrap();
+        arena.read_committed(0, &mut buf).unwrap();
+        assert_eq!(buf, [0xA0; 4]);
+        arena
+            .read_committed(gran.saturating_mul(4), &mut buf)
+            .unwrap();
+        assert_eq!(buf, [0xC0; 4]);
+
+        // Direct guard check: empty or inverted range in unmap_views_locked returns Ok(()) without panic.
+        let ops = arena.placeholder_ops.unwrap();
+        let section = arena.section.as_ref().unwrap();
+        let mut state = arena.state.lock().unwrap();
+        arena
+            .unmap_views_locked(ops, section, &mut state, gran, gran)
+            .unwrap();
+        arena
+            .unmap_views_locked(ops, section, &mut state, gran.saturating_mul(2), gran)
+            .unwrap();
+        assert_eq!(state.mapped_views.len(), 2);
     }
 }

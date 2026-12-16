@@ -388,6 +388,20 @@ fn find_eligible_granule_paddr(
     Some(base_pa)
 }
 
+/// Groups ascending indices into `(first, count)` runs of consecutive values.
+fn contiguous_runs(sorted: BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for idx in sorted {
+        match runs.last_mut() {
+            Some((first, count)) if first.saturating_add(*count) == idx => {
+                *count = count.saturating_add(1);
+            }
+            _ => runs.push((idx, 1)),
+        }
+    }
+    runs
+}
+
 fn execute_shared_fastmem_ops(
     binding: &FastmemBinding,
     hp_bytes: u64,
@@ -963,13 +977,17 @@ impl<T, L> HostMemory<T, L> {
                                 active_granules.insert(offset.checked_div(gran).unwrap_or(0));
                             }
                         }
-                        for g in active_granules {
-                            let gran_va = g.saturating_mul(gran);
-                            if binding.arena.unmap_physical_range(gran_va, gran).is_ok() {
+                        // One call per contiguous run: peeling a multi-GiB view granule by granule
+                        // remaps and reprotects its whole remainder every time (quadratic).
+                        for (first, count) in contiguous_runs(active_granules) {
+                            let run_va = first.saturating_mul(gran);
+                            let run_len = count.saturating_mul(gran);
+                            if binding.arena.unmap_physical_range(run_va, run_len).is_ok() {
                                 self.fastmem_protection_updates
-                                    .fetch_add(1, Ordering::Relaxed);
+                                    .fetch_add(count, Ordering::Relaxed);
                             } else {
-                                self.fastmem_drain_failures.fetch_add(1, Ordering::Relaxed);
+                                self.fastmem_drain_failures
+                                    .fetch_add(count, Ordering::Relaxed);
                             }
                         }
                         mirror.va_mappings.clear();
@@ -2337,5 +2355,92 @@ impl<T: fmt::Debug, L: fmt::Debug> fmt::Debug for HostMemoryAccessGuard<'_, T, L
         f.debug_struct("HostMemoryAccessGuard")
             .field("writer", &self.writer)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coherence::{GuestPagePerms, HostMemoryConfig};
+    use crate::device_memory::DeviceMemory;
+    use crate::os_vm::{probe_allocation_granularity, probe_host_page_size};
+    use crate::{FlatGuestMap, NoopProducerLander};
+    use viberden_memory_model::PageRewatchConfig;
+    use viberden_policy::ReadTrapMode;
+    use viberden_types::{ByteLen, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr};
+
+    #[test]
+    fn contiguous_runs_groups_adjacent_indices_and_splits_on_gaps() {
+        assert_eq!(super::contiguous_runs(BTreeSet::new()), vec![]);
+        assert_eq!(
+            super::contiguous_runs(BTreeSet::from([0, 1, 2, 5, 7, 8])),
+            vec![(0, 3), (5, 1), (7, 2)]
+        );
+    }
+
+    #[test]
+    fn drain_and_close_unmaps_contiguous_runs_with_gaps_and_updates_counters() {
+        let hp = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap().max(hp.get());
+        let dram_bytes = ByteLen::new(gran.saturating_mul(6));
+        let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+        let cfg = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let host = HostMemory::with_fastmem(
+            cfg,
+            dev_mem,
+            FlatGuestMap::new(),
+            NoopProducerLander,
+            Arc::clone(&arena),
+        )
+        .unwrap();
+
+        // Map granules 0, 1 (contiguous run of 2) and granule 3 (gap at 2 -> run of 1).
+        let pages_per_gran = gran / GUEST_PAGE_SIZE;
+        let map_granule = |g: u64, epoch: u64| {
+            let va = GuestVAddr::new(g.saturating_mul(gran));
+            let pa = GuestPAddr::new(g.saturating_mul(gran));
+            let len = ByteLen::new(gran);
+            host.apply_va_backing_change(
+                &[(pa, len)],
+                &[VaBackingUpdate {
+                    va_start: va,
+                    len,
+                    mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+                }],
+                MappingEpoch::new(epoch),
+                |t| t.prepare_map_pages(va, pa, pages_per_gran, GuestPagePerms::READ_WRITE),
+                |_t, prepared| {
+                    let _ = prepared.commit();
+                },
+            )
+            .unwrap();
+        };
+        map_granule(0, 1);
+        map_granule(1, 2);
+        map_granule(3, 3);
+
+        let before = host.counters().fastmem_protection_updates;
+        host.begin_shutdown();
+        host.drain_and_close();
+        let after = host.counters().fastmem_protection_updates;
+        assert_eq!(after.saturating_sub(before), 3);
+        assert_eq!(host.counters().fastmem_drain_failures, 0);
+        // After drain, all mapped granules must be unmapped from the fastmem arena.
+        let mut buf = [0u8; 4];
+        for g in [0u64, 1, 3] {
+            assert!(
+                arena
+                    .read_committed(g.saturating_mul(gran), &mut buf)
+                    .is_err()
+            );
+        }
     }
 }

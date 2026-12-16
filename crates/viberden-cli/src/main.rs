@@ -15,6 +15,7 @@ mod replay;
 mod run;
 mod session_log;
 mod shader_cmd;
+mod user_config;
 
 use std::env;
 use std::io::{self, Write};
@@ -26,9 +27,28 @@ use viberden_policy::{PolicyProblem, read_env_policy};
 use args::{CliCommand, parse_args, usage};
 use replay::{format_build_info_line, run_replay};
 
+#[cfg(test)]
 pub(crate) fn run_cli(
     args: &[String],
     env_policy: Result<Option<String>, PolicyProblem>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    run_cli_with_config(
+        args,
+        env_policy,
+        &user_config::PersistedUserConfig::default(),
+        false,
+        out,
+        err,
+    )
+}
+
+pub(crate) fn run_cli_with_config(
+    args: &[String],
+    env_policy: Result<Option<String>, PolicyProblem>,
+    persisted: &user_config::PersistedUserConfig,
+    has_env_stats: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
@@ -38,10 +58,21 @@ pub(crate) fn run_cli(
         Ok(CliCommand::Replay(replay_args)) => {
             run_replay(&replay_args, env_policy).map(|s| (s, ExitCode::SUCCESS))
         }
-        Ok(CliCommand::Run(run_args)) => {
+        Ok(CliCommand::Run(mut run_args)) => {
+            if !run_args.no_config {
+                for warning in &persisted.warnings {
+                    let _ = writeln!(err, "viberden-cli: warning: {warning}");
+                }
+            }
+            let effective_policy = user_config::apply_persisted_config_to_run(
+                &mut run_args,
+                env_policy,
+                persisted,
+                has_env_stats,
+            );
             let log_file = run_args.log.log_file.as_deref();
             let prior = log_file.map(session_log::PriorLog::capture);
-            let res = run::run_nro(&run_args, env_policy).map(|o| (o.text, o.exit_code));
+            let res = run::run_nro(&run_args, effective_policy).map(|o| (o.text, o.exit_code));
             if let (Err(msg), Some(path), Some(prior)) = (&res, log_file, &prior)
                 && let Err(log_err) =
                     session_log::record_run_failure(path, prior, &format_build_info_line(), msg)
@@ -97,7 +128,16 @@ fn main() -> ExitCode {
         }
     }
     install_panic_log_hook(&cli_args);
-    run_cli(&cli_args, read_env_policy(), &mut stdout, &mut stderr)
+    let persisted = user_config::load_host_persisted_config();
+    let has_env_stats = viberden_policy::read_env_stats().is_ok_and(|s| s.is_enabled());
+    run_cli_with_config(
+        &cli_args,
+        read_env_policy(),
+        &persisted,
+        has_env_stats,
+        &mut stdout,
+        &mut stderr,
+    )
 }
 
 /// Extracts the `--log-file <path>` or `--log-file=<path>` argument from raw CLI arguments.
@@ -630,5 +670,56 @@ mod tests {
         assert_eq!(fs::read(&foreign).unwrap(), b"PFS0keep");
         let se2_txt = String::from_utf8(se2).unwrap();
         assert!(se2_txt.contains("not a session log"), "stderr={se2_txt}");
+    }
+
+    #[test]
+    fn run_cli_with_config_emits_config_warnings_unless_no_config() {
+        let tmp = TempDir::new("cfg_warnings");
+        let dirs = viberden_session::UserDataDirs::resolve(&viberden_session::UserDataEnv {
+            viberden_user_dir: Some(tmp.0.as_os_str()),
+            is_windows: cfg!(windows),
+            ..viberden_session::UserDataEnv::default()
+        });
+        fs::create_dir_all(dirs.config_dir()).unwrap();
+        fs::write(dirs.gui_config_file(), "bad_line_no_equals\n").unwrap();
+        let persisted = super::user_config::load_persisted_config_from_dirs(&dirs, None);
+        assert_eq!(persisted.warnings.len(), 1);
+
+        let missing = tmp.0.join("missing.nro").to_string_lossy().into_owned();
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        assert_eq!(
+            super::run_cli_with_config(
+                &s_args(&["run", &missing]),
+                Ok(None),
+                &persisted,
+                false,
+                &mut so,
+                &mut se
+            ),
+            ExitCode::FAILURE
+        );
+        let se_txt = String::from_utf8(se).unwrap();
+        assert!(
+            se_txt.contains("warning: invalid config"),
+            "stderr={se_txt}"
+        );
+
+        let (mut out_nc, mut err_nc) = (Vec::new(), Vec::new());
+        assert_eq!(
+            super::run_cli_with_config(
+                &s_args(&["run", &missing, "--no-config"]),
+                Ok(None),
+                &persisted,
+                false,
+                &mut out_nc,
+                &mut err_nc
+            ),
+            ExitCode::FAILURE
+        );
+        let err_nc_txt = String::from_utf8(err_nc).unwrap();
+        assert!(
+            !err_nc_txt.contains("warning: invalid config"),
+            "stderr={err_nc_txt}"
+        );
     }
 }

@@ -9862,6 +9862,7 @@ mod tests {
             argv: Some(String::from("diag --test")),
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -9917,6 +9918,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -9938,6 +9940,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: true,
             log: RunLogArgs::default(),
         };
@@ -10245,6 +10248,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -10284,6 +10288,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -10315,6 +10320,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -10347,6 +10353,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -10381,6 +10388,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -10416,6 +10424,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -11596,6 +11605,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: None,
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -12178,6 +12188,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -12225,6 +12236,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
             };
@@ -12278,6 +12290,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(max_steps).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
             },
@@ -12356,6 +12369,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: None,
+                    no_config: false,
                     json,
                     log: RunLogArgs::default(),
                 },
@@ -12383,6 +12397,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: None,
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -12499,6 +12514,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: None,
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -15959,6 +15975,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -16019,6 +16036,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -16256,6 +16274,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -16475,6 +16494,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: true,
                     log: RunLogArgs::default(),
                 },
@@ -16521,6 +16541,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     stats: Some(String::from("medium,gpu")),
@@ -16569,6 +16590,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     stats: Some(String::from("totally_bogus_spec")),
@@ -16593,6 +16615,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: false,
                     log: RunLogArgs {
                         log_file: Some(early_log.clone()),
@@ -16702,6 +16725,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 stats: Some(String::from("basic")),
@@ -16762,6 +16786,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 stats: Some(String::from("basic")),
@@ -16877,6 +16902,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -16920,6 +16946,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     control_pipe: Some(pipe),
@@ -17119,6 +17146,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: false,
                     log: RunLogArgs {
                         stats,
@@ -17229,6 +17257,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 stats: Some(String::from("basic")),
@@ -17346,6 +17375,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
             },
@@ -17366,6 +17396,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
             },
@@ -17432,6 +17463,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 control_pipe: Some(PathBuf::from(&pipe_name)),
@@ -17803,6 +17835,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(5_000_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 control_pipe: Some(PathBuf::from(&pipe_name)),
@@ -19067,6 +19100,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: crate::args::RunLogArgs {
                 log_file: Some(log_on.clone()),
@@ -19429,6 +19463,7 @@ mod tests {
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
+                no_config: false,
                 json: false,
                 log: crate::args::RunLogArgs::default(),
             },
@@ -19451,6 +19486,7 @@ mod tests {
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
+                no_config: false,
                 json: true,
                 log: crate::args::RunLogArgs::default(),
             },
@@ -20340,6 +20376,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: crate::args::RunLogArgs {
                 record_trace: Some(rec_args.clone()),
@@ -20535,6 +20572,7 @@ mod tests {
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
+                no_config: false,
                 json: false,
                 log: crate::args::RunLogArgs {
                     record_trace: Some(crate::args::RecordArgs {
@@ -20559,6 +20597,7 @@ mod tests {
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
+                no_config: false,
                 json: false,
                 log: crate::args::RunLogArgs {
                     record_trace: Some(crate::args::RecordArgs {
@@ -20960,6 +20999,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 log_file: Some(interp_log.clone()),
@@ -21009,6 +21049,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     log_file: Some(jit_log.clone()),
@@ -21069,6 +21110,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -21383,6 +21425,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: crate::args::RunLogArgs::default(),
         };
@@ -21949,6 +21992,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -21965,6 +22009,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     shared_font_dir: Some(host_font_dir),
@@ -22009,6 +22054,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     save_dir: Some(save_dir.clone()),
@@ -22034,6 +22080,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     shared_font_dir: Some(tmp.0.join("nonexistent_font_dir")),
@@ -22198,6 +22245,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: true,
                 log: RunLogArgs {
                     stats: Some(String::from("medium")),
@@ -22270,6 +22318,7 @@ mod tests {
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
+                    no_config: false,
                     json: false,
                     log,
                 },
@@ -22708,6 +22757,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     log_file: Some(log_path.clone()),
@@ -22740,6 +22790,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(50).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -22908,6 +22959,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs::default(),
         };
@@ -23114,6 +23166,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 frame_tcp: Some(addr),
@@ -23790,6 +23843,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 log_file: Some(unclean_path.clone()),
@@ -23891,6 +23945,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 log_file: Some(log_path),
@@ -24096,6 +24151,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     log_file: Some(log_path.clone()),
@@ -24173,6 +24229,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -24203,6 +24260,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -24225,6 +24283,7 @@ mod tests {
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             },
@@ -24332,6 +24391,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 log_file: Some(log_ok_path.clone()),
@@ -24497,6 +24557,7 @@ mod tests {
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
+            no_config: false,
             json: false,
             log: RunLogArgs {
                 log_file: Some(log_path.clone()),

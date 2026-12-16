@@ -2703,6 +2703,7 @@ dependencies = [
  "viberden-policy",
  "viberden-session",
  "viberden-shader",
+ "viberden-theme",
  "viberden-types",
 ]
 

@@ -646,24 +646,21 @@ where
                 }
                 ts.remaining_quantum
             };
-            let (use_step, initial_budget) = match max_steps {
-                Some(limit) => {
-                    let steps_left = limit.saturating_sub(total_steps);
-                    let step = self.config.single_step
-                        || steps_left <= self.config.max_run_overshoot_guard;
-                    let budget = if step {
-                        1
-                    } else {
-                        remaining_quantum
-                            .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
-                    };
-                    (step, budget)
-                }
-                None => {
-                    let step = self.config.single_step;
-                    let budget = if step { 1 } else { remaining_quantum };
-                    (step, budget)
-                }
+            let (use_step, initial_budget) = if let Some(limit) = max_steps {
+                let steps_left = limit.saturating_sub(total_steps);
+                let step =
+                    self.config.single_step || steps_left <= self.config.max_run_overshoot_guard;
+                let budget = if step {
+                    1
+                } else {
+                    remaining_quantum
+                        .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
+                };
+                (step, budget)
+            } else {
+                let step = self.config.single_step;
+                let budget = if step { 1 } else { remaining_quantum };
+                (step, budget)
             };
 
             self.env.set_ticks_remaining(initial_budget);

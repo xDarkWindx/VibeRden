@@ -1,0 +1,555 @@
+//! Shared persisted configuration loading (`viberden-gui.cfg` + `viberden-runtime.cfg`) for `viberden-cli`.
+//!
+//! Precedence is strictly: `CLI flag / VIBERDEN_POLICY / VIBERDEN_STATS` -> `Persisted Config Files` -> `Defaults`.
+
+use std::fs;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PolicyProblem};
+use viberden_session::{MAX_RUNTIME_SETTINGS_BYTES, RuntimeSettings, UserDataDirs, UserDataEnv};
+use viberden_theme::{
+    GamepadLayout as ThemeGamepadLayout, GamepadSlot, GuiCpuBackend, GuiSettings,
+    MAX_SETTINGS_BYTES,
+};
+
+use crate::args::{CpuBackend, RunArgs, RunTarget};
+use crate::gamepad::{GamepadLayout, GamepadSelection};
+
+/// Persisted GUI and runtime configuration loaded from `UserDataDirs` (or legacy `<exe_dir>`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct PersistedUserConfig {
+    /// Loaded `viberden-gui.cfg`, if present and valid.
+    pub(crate) gui: Option<GuiSettings>,
+    /// Loaded `viberden-runtime.cfg`, if present and valid.
+    pub(crate) runtime: Option<RuntimeSettings>,
+    /// Managed `<user_root>/sdmc` directory when it already exists on disk.
+    pub(crate) default_sd_dir: Option<PathBuf>,
+    /// Non-silent diagnostics for existing config files that failed to read or parse.
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Resolves the canonical VibeRden user-data layout for the current host process.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI entrypoint resolves UserDataDirs from OS standard environment variables"
+)]
+#[must_use]
+pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
+    let viberden_user_dir = std::env::var_os("VIBERDEN_USER_DIR");
+    let windows_appdata = std::env::var_os("APPDATA");
+    let windows_local_appdata = std::env::var_os("LOCALAPPDATA");
+    let unix_xdg_data_home = std::env::var_os("XDG_DATA_HOME");
+    let unix_xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let unix_home = std::env::var_os("HOME");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let portable_user_dir_exists = exe_dir.as_deref().is_some_and(|d| d.join("user").is_dir());
+    UserDataDirs::resolve(&UserDataEnv {
+        viberden_user_dir: viberden_user_dir.as_deref(),
+        exe_dir: exe_dir.as_deref(),
+        portable_user_dir_exists,
+        windows_appdata: windows_appdata.as_deref(),
+        windows_local_appdata: windows_local_appdata.as_deref(),
+        unix_xdg_data_home: unix_xdg_data_home.as_deref(),
+        unix_xdg_cache_home: unix_xdg_cache_home.as_deref(),
+        unix_home: unix_home.as_deref(),
+        is_windows: cfg!(windows),
+    })
+}
+
+/// Loads persisted `viberden-gui.cfg` and `viberden-runtime.cfg` from the host user-data directory.
+#[must_use]
+pub(crate) fn load_host_persisted_config() -> PersistedUserConfig {
+    let user_dirs = resolve_host_user_dirs();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    load_persisted_config_from_dirs(&user_dirs, exe_dir.as_deref())
+}
+
+/// Loads persisted config files from `user_dirs`, falling back to `legacy_exe_dir` only when the
+/// canonical file does not exist yet.
+#[must_use]
+pub(crate) fn load_persisted_config_from_dirs(
+    user_dirs: &UserDataDirs,
+    legacy_exe_dir: Option<&Path>,
+) -> PersistedUserConfig {
+    let mut out = PersistedUserConfig::default();
+
+    let gui_canonical = user_dirs.gui_config_file();
+    let gui_legacy = legacy_exe_dir.map(|d| d.join("viberden-gui.cfg"));
+    if let Some(path) = select_existing_path(&gui_canonical, gui_legacy.as_deref()) {
+        match read_bounded_utf8(&path, MAX_SETTINGS_BYTES)
+            .and_then(|raw| GuiSettings::from_kv_str(&raw).map_err(|e| e.to_string()))
+        {
+            Ok(cfg) => out.gui = Some(cfg),
+            Err(err) => out.warnings.push(format!(
+                "invalid config `{}` ({err}); ignoring",
+                path.display()
+            )),
+        }
+    }
+
+    let rt_canonical = user_dirs.runtime_config_file();
+    let rt_legacy = legacy_exe_dir.map(|d| d.join("viberden-runtime.cfg"));
+    if let Some(path) = select_existing_path(&rt_canonical, rt_legacy.as_deref()) {
+        match read_bounded_utf8(&path, MAX_RUNTIME_SETTINGS_BYTES)
+            .and_then(|raw| RuntimeSettings::from_kv_str(&raw))
+        {
+            Ok(cfg) => out.runtime = Some(cfg),
+            Err(err) => out.warnings.push(format!(
+                "invalid config `{}` ({err}); ignoring",
+                path.display()
+            )),
+        }
+    }
+
+    let sdmc = user_dirs.sdmc_dir();
+    if sdmc.is_dir() {
+        out.default_sd_dir = Some(sdmc);
+    }
+
+    out
+}
+
+fn select_existing_path(canonical: &Path, legacy: Option<&Path>) -> Option<PathBuf> {
+    if canonical.exists() {
+        return Some(canonical.to_path_buf());
+    }
+    if let Some(leg) = legacy
+        && leg != canonical
+        && leg.exists()
+    {
+        return Some(leg.to_path_buf());
+    }
+    None
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let cap_plus_one = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buf = Vec::new();
+    file.take(cap_plus_one)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > max_bytes {
+        return Err(format!("exceeds {max_bytes} bytes"));
+    }
+    String::from_utf8(buf).map_err(|e| format!("invalid UTF-8: {e}"))
+}
+
+fn policy_has_key(raw_policy: Option<&str>, key_name: &str) -> bool {
+    let Some(raw) = raw_policy else {
+        return false;
+    };
+    raw.split(',').any(|tok| {
+        let trimmed = tok.trim();
+        !trimmed.is_empty()
+            && trimmed.split_once('=').map_or(trimmed, |(k, _)| k.trim()) == key_name
+    })
+}
+
+fn merge_policy_defaults(
+    env_policy: Result<Option<String>, PolicyProblem>,
+    gui: &GuiSettings,
+) -> Result<Option<String>, PolicyProblem> {
+    let existing = env_policy?;
+    let mut tokens: Vec<String> = existing.as_deref().map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+
+    if gui.memory_layout != MemoryLayoutMode::Auto
+        && !policy_has_key(existing.as_deref(), "memory_layout")
+    {
+        tokens.push(format!("memory_layout={}", gui.memory_layout.as_str()));
+    }
+    if gui.gpu_residency != GpuResidencyMode::Exact
+        && !policy_has_key(existing.as_deref(), "gpu_residency")
+    {
+        tokens.push(format!("gpu_residency={}", gui.gpu_residency.as_str()));
+    }
+
+    if tokens.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(tokens.join(",")))
+    }
+}
+
+/// Applies persisted GUI and runtime configuration to `args` and `env_policy` without
+/// overriding any explicit CLI flags or `VIBERDEN_POLICY` / `VIBERDEN_STATS` overrides.
+pub(crate) fn apply_persisted_config_to_run(
+    args: &mut RunArgs,
+    mut env_policy: Result<Option<String>, PolicyProblem>,
+    persisted: &PersistedUserConfig,
+    has_env_stats: bool,
+) -> Result<Option<String>, PolicyProblem> {
+    if args.no_config {
+        return env_policy;
+    }
+
+    if let Some(ref gui) = persisted.gui {
+        let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
+        if args.cpu.is_none() && !policy_has_key(env_raw, "cpu_backend") {
+            args.cpu = Some(match gui.cpu_backend {
+                GuiCpuBackend::Interp => CpuBackend::Interp,
+                GuiCpuBackend::Dynarmic => CpuBackend::Dynarmic,
+                GuiCpuBackend::VerifyBase => CpuBackend::VerifyBase,
+            });
+        }
+        if args.platform.is_none() {
+            args.platform = Some(gui.platform);
+        }
+        if args.sd_dir.is_none() {
+            if let Some(ref sd) = gui.sd_dir
+                && !sd.trim().is_empty()
+            {
+                args.sd_dir = Some(PathBuf::from(sd.trim()));
+            } else if let Some(ref def_sd) = persisted.default_sd_dir {
+                args.sd_dir = Some(def_sd.clone());
+            }
+        }
+        if let Some(ref keys) = gui.prod_keys_path
+            && !keys.trim().is_empty()
+        {
+            match &mut args.target {
+                RunTarget::Nsp { keys_path, .. } | RunTarget::Xci { keys_path, .. }
+                    if keys_path.is_none() =>
+                {
+                    *keys_path = Some(PathBuf::from(keys.trim()));
+                }
+                _ => {}
+            }
+        }
+        if args.log.stats.is_none() && !has_env_stats {
+            args.log.stats = gui.format_viberden_stats_env();
+        }
+        if args.log.stats_window.is_none()
+            && !has_env_stats
+            && gui.has_active_stats()
+            && args.log.log_file.is_some()
+        {
+            args.log.stats_window = Some(u32::from(gui.log_window_secs));
+        }
+        if args.log.control_pipe.is_none()
+            && gui.debug_server_enabled
+            && !gui.debug_server_pipe.trim().is_empty()
+        {
+            args.log.control_pipe = Some(PathBuf::from(gui.debug_server_pipe.trim()));
+        }
+        if args.log.gamepad.is_none() {
+            args.log.gamepad = Some(match gui.gamepad_slot {
+                GamepadSlot::Auto => GamepadSelection::Auto,
+                GamepadSlot::Disabled => GamepadSelection::Off,
+                GamepadSlot::Slot1 => GamepadSelection::Slot(0),
+                GamepadSlot::Slot2 => GamepadSelection::Slot(1),
+                GamepadSlot::Slot3 => GamepadSelection::Slot(2),
+                GamepadSlot::Slot4 => GamepadSelection::Slot(3),
+            });
+        }
+        if !args.log.explicit.gamepad_layout {
+            args.log.gamepad_layout = match gui.gamepad_layout {
+                ThemeGamepadLayout::Switch => GamepadLayout::Nintendo,
+                ThemeGamepadLayout::Xbox => GamepadLayout::Xbox,
+            };
+        }
+        env_policy = merge_policy_defaults(env_policy, gui);
+    } else if args.sd_dir.is_none()
+        && let Some(ref def_sd) = persisted.default_sd_dir
+    {
+        args.sd_dir = Some(def_sd.clone());
+    }
+
+    if let Some(ref rt) = persisted.runtime {
+        if args.log.gpu.is_none() && !rt.gpu_filter.trim().is_empty() {
+            args.log.gpu = Some(rt.gpu_filter.trim().to_owned());
+        }
+        if args.log.save_dir.is_none()
+            && let Some(ref d) = rt.save_dir
+            && !d.trim().is_empty()
+        {
+            args.log.save_dir = Some(PathBuf::from(d.trim()));
+        }
+        if args.log.shared_font_dir.is_none()
+            && let Some(ref d) = rt.shared_font_dir
+            && !d.trim().is_empty()
+        {
+            args.log.shared_font_dir = Some(PathBuf::from(d.trim()));
+        }
+        if args.log.mod_dir.is_none()
+            && matches!(
+                args.target,
+                RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. }
+            )
+            && let Some(ref d) = rt.mod_dir
+            && !d.trim().is_empty()
+        {
+            args.log.mod_dir = Some(PathBuf::from(d.trim()));
+        }
+        if !args.log.explicit.docked_mode {
+            args.log.locale.docked_mode = rt.locale.docked_mode;
+        }
+        if !args.log.explicit.language {
+            args.log.locale.language = rt.locale.language;
+        }
+        if !args.log.explicit.region {
+            args.log.locale.region = rt.locale.region;
+        }
+        if !args.log.explicit.controller {
+            args.log.controller = rt.controller;
+        }
+        // Presentation-stream options are only wired when `--frame-tcp` is active; omit them in
+        // headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
+        if args.log.frame_tcp.is_some() {
+            let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
+            if !args.log.explicit.present_filter && !policy_has_key(env_raw, "present_filter") {
+                args.log.display.present_filter = rt.display.present_filter;
+            }
+            if !args.log.explicit.present_aa {
+                args.log.display.present_aa = rt.display.present_aa;
+            }
+            if !args.log.explicit.fsr_sharpness {
+                args.log.display.fsr_sharpness_percent = rt.display.fsr_sharpness_percent;
+            }
+            if !args.log.explicit.aspect_ratio {
+                args.log.display.aspect_ratio = rt.display.aspect_ratio;
+            }
+        }
+    }
+
+    env_policy
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PresentFilterMode};
+    use viberden_session::{
+        AspectRatioMode, ControllerStyle, DockedMode, PresentAaMode, RuntimeSettings,
+        SystemLanguage, SystemRegion, UserDataDirs, UserDataEnv, VSyncMode,
+    };
+    use viberden_theme::{
+        GamepadLayout as ThemeGamepadLayout, GamepadSlot, GuiCpuBackend, GuiSettings,
+    };
+    use viberden_types::Platform;
+
+    use super::{
+        PersistedUserConfig, apply_persisted_config_to_run, load_persisted_config_from_dirs,
+    };
+    use crate::args::{CliCommand, CpuBackend, RunTarget, parse_args};
+    use crate::gamepad::{GamepadLayout, GamepadSelection};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_user_dirs(tag: &str) -> (PathBuf, UserDataDirs) {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "viberden-cli-cfg-{}-{id}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dirs = UserDataDirs::resolve(&UserDataEnv {
+            viberden_user_dir: Some(root.as_os_str()),
+            is_windows: cfg!(windows),
+            ..UserDataEnv::default()
+        });
+        (root, dirs)
+    }
+
+    fn parse_run(argv: &[&str]) -> crate::args::RunArgs {
+        let owned: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        match parse_args(&owned).unwrap() {
+            CliCommand::Run(r) => *r,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_and_corrupt_configs_behave_cleanly_and_non_silently() {
+        let (root, dirs) = temp_user_dirs("missing-corrupt");
+        let empty = load_persisted_config_from_dirs(&dirs, None);
+        assert!(empty.gui.is_none());
+        assert!(empty.runtime.is_none());
+        assert_eq!(empty.warnings, Vec::<String>::new());
+
+        fs::create_dir_all(dirs.config_dir()).unwrap();
+        fs::write(dirs.gui_config_file(), "not_a_valid_line_without_equals\n").unwrap();
+        fs::write(dirs.runtime_config_file(), "unknown_rt_key=1\n").unwrap();
+        let bad = load_persisted_config_from_dirs(&dirs, None);
+        assert!(bad.gui.is_none());
+        assert!(bad.runtime.is_none());
+        assert_eq!(bad.warnings.len(), 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persisted_config_applies_to_cli_and_cli_or_env_always_overrides() {
+        let (root, dirs) = temp_user_dirs("precedence");
+        fs::create_dir_all(dirs.config_dir()).unwrap();
+        fs::create_dir_all(dirs.sdmc_dir()).unwrap();
+
+        let gui = GuiSettings {
+            cpu_backend: GuiCpuBackend::Dynarmic,
+            platform: Platform::Switch2,
+            memory_layout: MemoryLayoutMode::Gb12,
+            gpu_residency: GpuResidencyMode::Resident,
+            prod_keys_path: Some(String::from("cfg_prod.keys")),
+            gamepad_slot: GamepadSlot::Slot2,
+            gamepad_layout: ThemeGamepadLayout::Xbox,
+            debug_server_enabled: true,
+            debug_server_pipe: String::from(r"\\.\pipe\cfg_dbg"),
+            ..GuiSettings::default()
+        };
+        let mut rt = RuntimeSettings {
+            gpu_filter: String::from("AMD"),
+            save_dir: Some(String::from("cfg_saves")),
+            shared_font_dir: Some(String::from("cfg_fonts")),
+            mod_dir: Some(String::from("cfg_mods")),
+            nand_dir: Some(String::from("cfg_nand")),
+            controller: ControllerStyle::GameCube,
+            ..RuntimeSettings::default()
+        };
+        rt.locale.docked_mode = DockedMode::Handheld;
+        rt.locale.language = SystemLanguage::Japanese;
+        rt.locale.region = SystemRegion::Japan;
+        rt.locale.time_zone = String::from("Asia/Tokyo");
+        rt.display.present_filter = PresentFilterMode::ScaleForce;
+        rt.display.present_aa = PresentAaMode::Smaa;
+        rt.display.fsr_sharpness_percent = 70;
+        rt.display.aspect_ratio = AspectRatioMode::Force16x10;
+        rt.display.vsync = VSyncMode::Mailbox;
+
+        fs::write(dirs.gui_config_file(), gui.to_kv_string()).unwrap();
+        fs::write(dirs.runtime_config_file(), rt.to_kv_string()).unwrap();
+
+        let loaded = load_persisted_config_from_dirs(&dirs, None);
+        assert_eq!(loaded.warnings, Vec::<String>::new());
+        assert!(loaded.gui.is_some());
+        assert!(loaded.runtime.is_some());
+
+        // 1. Plain `viberden-cli run game.nsp` inherits persisted config without breaking headless.
+        let mut run_nsp = parse_run(&["run", "game.nsp"]);
+        let merged_policy = apply_persisted_config_to_run(&mut run_nsp, Ok(None), &loaded, false);
+        assert_eq!(
+            merged_policy,
+            Ok(Some(String::from(
+                "memory_layout=12gb,gpu_residency=resident"
+            )))
+        );
+        assert_eq!(run_nsp.cpu, Some(CpuBackend::Dynarmic));
+        assert_eq!(run_nsp.platform, Some(Platform::Switch2));
+        assert_eq!(run_nsp.sd_dir, Some(dirs.sdmc_dir()));
+        assert_eq!(
+            run_nsp.target,
+            RunTarget::Nsp {
+                nsp_path: PathBuf::from("game.nsp"),
+                keys_path: Some(PathBuf::from("cfg_prod.keys")),
+            }
+        );
+        assert_eq!(run_nsp.log.gpu.as_deref(), Some("AMD"));
+        assert_eq!(run_nsp.log.save_dir, Some(PathBuf::from("cfg_saves")));
+        assert_eq!(
+            run_nsp.log.shared_font_dir,
+            Some(PathBuf::from("cfg_fonts"))
+        );
+        assert_eq!(run_nsp.log.mod_dir, Some(PathBuf::from("cfg_mods")));
+        assert_eq!(run_nsp.log.nand_dir, None); // never injected into headless
+        assert_eq!(run_nsp.log.gamepad, Some(GamepadSelection::Slot(1)));
+        assert_eq!(run_nsp.log.gamepad_layout, GamepadLayout::Xbox);
+        assert_eq!(run_nsp.log.locale.docked_mode, DockedMode::Handheld);
+        assert_eq!(run_nsp.log.locale.language, SystemLanguage::Japanese);
+        assert_eq!(run_nsp.log.locale.region, SystemRegion::Japan);
+        assert_eq!(run_nsp.log.locale.time_zone, "Auto");
+        assert_eq!(run_nsp.log.controller, ControllerStyle::GameCube);
+        // Without `--frame-tcp`, display presentation preferences stay default.
+        assert_eq!(
+            run_nsp.log.display.present_filter,
+            PresentFilterMode::Bilinear
+        );
+
+        // 2. Explicit CLI flags + `VIBERDEN_POLICY` override config without duplicate policy keys.
+        let mut run_override = parse_run(&[
+            "run",
+            "game.nsp",
+            "--cpu",
+            "interp",
+            "--keys",
+            "cli.keys",
+            "--docked",
+            "--gamepad",
+            "off",
+            "--gamepad-layout",
+            "nintendo",
+            "--controller",
+            "pro",
+            "--frame-tcp",
+            "127.0.0.1:53648",
+        ]);
+        let env_override = apply_persisted_config_to_run(
+            &mut run_override,
+            Ok(Some(String::from("gpu_residency=verify"))),
+            &loaded,
+            false,
+        );
+        assert_eq!(
+            env_override,
+            Ok(Some(String::from(
+                "gpu_residency=verify,memory_layout=12gb"
+            )))
+        );
+        assert_eq!(run_override.cpu, Some(CpuBackend::Interp));
+        assert_eq!(
+            run_override.target,
+            RunTarget::Nsp {
+                nsp_path: PathBuf::from("game.nsp"),
+                keys_path: Some(PathBuf::from("cli.keys")),
+            }
+        );
+        assert_eq!(run_override.log.gamepad, Some(GamepadSelection::Off));
+        assert_eq!(run_override.log.gamepad_layout, GamepadLayout::Nintendo);
+        assert_eq!(run_override.log.locale.docked_mode, DockedMode::Docked);
+        assert_eq!(run_override.log.controller, ControllerStyle::ProController);
+        // With `--frame-tcp`, display preferences from `viberden-runtime.cfg` apply.
+        assert_eq!(
+            run_override.log.display.present_filter,
+            PresentFilterMode::ScaleForce
+        );
+        assert_eq!(run_override.log.display.present_aa, PresentAaMode::Smaa);
+        assert_eq!(run_override.log.display.fsr_sharpness_percent, 70);
+        assert_eq!(
+            run_override.log.display.aspect_ratio,
+            AspectRatioMode::Force16x10
+        );
+
+        // 3. `--no-config` skips persisted config completely.
+        let mut run_noconfig = parse_run(&["run", "game.nsp", "--no-config"]);
+        let env_noconfig =
+            apply_persisted_config_to_run(&mut run_noconfig, Ok(None), &loaded, false);
+        assert_eq!(env_noconfig, Ok(None));
+        assert_eq!(run_noconfig.cpu, None);
+        assert_eq!(run_noconfig.sd_dir, None);
+        assert_eq!(run_noconfig.log.gamepad, None);
+
+        // 4. Empty PersistedUserConfig leaves args untouched.
+        let mut run_empty = parse_run(&["run", "a.nro"]);
+        let empty_cfg = PersistedUserConfig::default();
+        assert_eq!(
+            apply_persisted_config_to_run(&mut run_empty, Ok(None), &empty_cfg, false),
+            Ok(None)
+        );
+        assert_eq!(run_empty.cpu, None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

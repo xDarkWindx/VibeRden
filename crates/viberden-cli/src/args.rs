@@ -108,6 +108,28 @@ pub(crate) enum RunTarget {
     },
 }
 
+/// Tracks which display, locale, and input fields were explicitly passed on the CLI.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "per-flag CLI presence bits used to preserve explicit CLI override precedence over config files"
+)]
+pub(crate) struct RunCliExplicit {
+    pub(crate) present_filter: bool,
+    pub(crate) present_aa: bool,
+    pub(crate) fsr_sharpness: bool,
+    pub(crate) aspect_ratio: bool,
+    pub(crate) resolution_scale: bool,
+    pub(crate) vsync: bool,
+    pub(crate) speed_limit: bool,
+    pub(crate) docked_mode: bool,
+    pub(crate) language: bool,
+    pub(crate) region: bool,
+    pub(crate) time_zone: bool,
+    pub(crate) controller: bool,
+    pub(crate) gamepad_layout: bool,
+}
+
 /// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[expect(
@@ -137,6 +159,7 @@ pub(crate) struct RunLogArgs {
     pub(crate) present_filter_explicit: bool,
     pub(crate) fsr_sharpness_explicit: bool,
     pub(crate) speed_limit_explicit: bool,
+    pub(crate) explicit: RunCliExplicit,
     pub(crate) display: DisplayConfig,
     pub(crate) locale: SystemLocaleConfig,
     pub(crate) controller: ControllerStyle,
@@ -163,6 +186,7 @@ pub(crate) struct RunArgs {
     pub(crate) argv: Option<String>,
     pub(crate) max_steps: Option<NonZeroU64>,
     pub(crate) platform: Option<Platform>,
+    pub(crate) no_config: bool,
     pub(crate) json: bool,
     pub(crate) log: RunLogArgs,
 }
@@ -206,7 +230,7 @@ pub(crate) const fn usage() -> &'static str {
      viberden-cli run (<file.nro> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
-     [--max-steps <N>] [--platform switch1|switch2] [--json] \\\n    \
+     [--max-steps <N>] [--platform switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
@@ -354,6 +378,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     let mut record_from: Option<NonZeroU64> = None;
     let mut disp_loc = DisplayLocaleScratch::default();
     let mut log = RunLogArgs::default();
+    let mut no_config = false;
     let mut json = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
@@ -398,6 +423,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 arg,
             )?,
             "--platform" => set_once(&mut platform, parse_platform(next_arg(&mut it, arg)?)?, arg)?,
+            "--no-config" => set_bool(&mut no_config, arg)?,
             "--json" => set_bool(&mut json, arg)?,
             "--stats" => set_once(
                 &mut log.stats,
@@ -472,6 +498,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         log.dlc.is_some(),
         log.mod_dir.is_some(),
     )?;
+    log.explicit.gamepad_layout = gamepad_layout.is_some();
     log.gamepad_layout = gamepad_layout.unwrap_or_default();
     finalize_display_locale(disp_loc, &mut log)?;
     Ok(CliCommand::Run(Box::new(RunArgs {
@@ -481,6 +508,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         argv,
         max_steps,
         platform,
+        no_config,
         json,
         log,
     })))
@@ -632,27 +660,34 @@ fn finalize_display_locale(
     log.gpu = scratch.gpu;
     if let Some(rs) = scratch.resolution_scale {
         log.display.resolution_scale = rs;
+        log.explicit.resolution_scale = true;
     }
     if let Some(f) = scratch.present_filter {
         log.display.present_filter = f;
         log.present_filter_explicit = true;
+        log.explicit.present_filter = true;
     }
     if let Some(aa) = scratch.present_aa {
         log.display.present_aa = aa;
+        log.explicit.present_aa = true;
     }
     if let Some(s) = scratch.fsr_sharpness {
         log.display.fsr_sharpness_percent = s;
         log.fsr_sharpness_explicit = true;
+        log.explicit.fsr_sharpness = true;
     }
     if let Some(v) = scratch.vsync {
         log.display.vsync = v;
+        log.explicit.vsync = true;
     }
     if let Some(ar) = scratch.aspect_ratio {
         log.display.aspect_ratio = ar;
+        log.explicit.aspect_ratio = true;
     }
     if let Some(sl) = scratch.speed_limit {
         log.display.speed_limiter.limit_percent = sl;
         log.speed_limit_explicit = true;
+        log.explicit.speed_limit = true;
     }
     log.display
         .validate()
@@ -660,20 +695,26 @@ fn finalize_display_locale(
 
     if scratch.docked {
         log.locale.docked_mode = DockedMode::Docked;
+        log.explicit.docked_mode = true;
     } else if scratch.handheld {
         log.locale.docked_mode = DockedMode::Handheld;
+        log.explicit.docked_mode = true;
     }
     if let Some(lang) = scratch.language {
         log.locale.language = lang;
+        log.explicit.language = true;
     }
     if let Some(reg) = scratch.region {
         log.locale.region = reg;
+        log.explicit.region = true;
     }
     if let Some(tz) = scratch.timezone {
         log.locale.time_zone = tz;
+        log.explicit.time_zone = true;
     }
     if let Some(ctrl) = scratch.controller {
         log.controller = ctrl;
+        log.explicit.controller = true;
     }
     log.locale
         .validate()
@@ -1478,6 +1519,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             }))
@@ -1523,6 +1565,7 @@ mod tests {
                 argv: Some(String::from("--diag --all")),
                 max_steps: Some(NonZeroU64::new(12_345).unwrap()),
                 platform: Some(Platform::Switch2),
+                no_config: false,
                 json: true,
                 log: RunLogArgs {
                     stats: Some(String::from("medium,shaders,hos")),
@@ -1556,6 +1599,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: Some(Platform::Switch1),
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             }))
@@ -1577,6 +1621,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                no_config: false,
                 json: false,
                 log: RunLogArgs::default(),
             }))
@@ -1605,6 +1650,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                no_config: false,
                 json: true,
                 log: RunLogArgs::default(),
             }))
@@ -1632,6 +1678,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     control_pipe: Some(PathBuf::from(r"\\.\pipe\viberden")),
@@ -1662,6 +1709,7 @@ mod tests {
                 argv: None,
                 max_steps: None,
                 platform: None,
+                no_config: false,
                 json: false,
                 log: RunLogArgs {
                     update: Some(PathBuf::from("upd.nsp")),

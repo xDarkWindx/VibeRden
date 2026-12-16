@@ -1148,6 +1148,29 @@ function New-RunEnvironment {
     return $envMap
 }
 
+function Test-HasSavedGuiConfig {
+    param([string]$ExePath = '')
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if ($env:VIBERDEN_USER_DIR) {
+        $candidates.Add((Join-Path (Join-Path $env:VIBERDEN_USER_DIR 'config') 'viberden-gui.cfg'))
+    }
+    if ($ExePath) {
+        $exeDir = Split-Path -Parent $ExePath
+        if ($exeDir) {
+            $candidates.Add((Join-Path (Join-Path (Join-Path $exeDir 'user') 'config') 'viberden-gui.cfg'))
+        }
+    }
+    if ($env:APPDATA) {
+        $candidates.Add((Join-Path (Join-Path (Join-Path $env:APPDATA 'VibeRden') 'config') 'viberden-gui.cfg'))
+    }
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) {
+            return $true
+        }
+    }
+    return $false
+}
+
 function Invoke-Run {
     param(
         [string]$RepoRoot,
@@ -1199,9 +1222,12 @@ function Invoke-Run {
         $cliArgs = New-Object System.Collections.Generic.List[string]
         $cliArgs.Add('run')
         $cliArgs.Add($script:ResolvedGame)
-        # As the GUI does: omitted `--max-steps` runs without a step limit; CLI still defaults to
-        # `--cpu dynarmic` here when running standalone without saved GUI config.
-        foreach ($arg in @('--cpu', 'dynarmic')) { $cliArgs.Add($arg) }
+        # Omitted `--max-steps` runs without a step limit; pass `--cpu dynarmic` only when no
+        # saved `viberden-gui.cfg` exists yet (otherwise `viberden-cli` honors the config file).
+        if (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
+            $cliArgs.Add('--cpu')
+            $cliArgs.Add('dynarmic')
+        }
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
             $cliArgs.Add($script:ResolvedSdDir)
@@ -1415,8 +1441,11 @@ function Invoke-Perf {
                     Write-Warn ("PDB not found ({0}): functions may have no names." -f $pdb)
                 }
             }
-            # The CPU backend the GUI uses (the recording time is the limit; no `--max-steps` cap).
-            $cliArgs = @('run', $script:ResolvedGame, '--cpu', 'dynarmic')
+            # Recording time is the limit; omit `--max-steps` and honor saved `viberden-gui.cfg` when present.
+            $cliArgs = @('run', $script:ResolvedGame)
+            if (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
+                $cliArgs += @('--cpu', 'dynarmic')
+            }
             if ($script:ResolvedKeys) { $cliArgs += @('--keys', $script:ResolvedKeys) }
             if ($script:ResolvedSdDir) { $cliArgs += @('--sd-dir', $script:ResolvedSdDir) }
             $cliArgs += @('--control-pipe', $pipePath, '--log-file', (Join-Path $runDir 'viberden.log'))

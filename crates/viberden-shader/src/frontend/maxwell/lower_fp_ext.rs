@@ -479,20 +479,34 @@ impl LowerCtx<'_> {
         }
         let word_off = u32::try_from((raw >> 20) & 0x3FFF).unwrap_or(0);
         let byte_off = word_off.saturating_mul(4);
-        let lo = self.emit(
-            Some(IrType::U32),
-            Inst::LoadCbuf {
-                binding,
-                byte_offset: byte_off,
-            },
-        );
-        let hi = self.emit(
-            Some(IrType::U32),
-            Inst::LoadCbuf {
-                binding,
-                byte_offset: byte_off.saturating_add(4),
-            },
-        );
+        let (lo, hi) = if (word_off & 1) != 0 {
+            // Parity with Vibeden GetDoubleCbuf: odd word offset loads hi from byte_off and lo = 0.
+            let lo = self.const_u32(0);
+            let hi = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding,
+                    byte_offset: byte_off,
+                },
+            );
+            (lo, hi)
+        } else {
+            let lo = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding,
+                    byte_offset: byte_off,
+                },
+            );
+            let hi = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding,
+                    byte_offset: byte_off.saturating_add(4),
+                },
+            );
+            (lo, hi)
+        };
         Ok(self.packed_f64_to_f32(lo, hi))
     }
 
@@ -1185,5 +1199,32 @@ mod tests {
             lower_fs(&[(0x5C70u64 << 48) | (1u64 << 20) | PT, EXIT]),
             Err(ShaderError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn read_double_cbuf_even_and_odd_word_offsets() {
+        // Even word_off = 2 (byte_off = 8) -> LoadCbuf(8) and LoadCbuf(12).
+        let dadd_even = (0x4C70u64 << 48) | (2u64 << 20) | PT;
+        let ir_even = lower_fs(&[dadd_even, EXIT]).unwrap();
+        let even_offsets: Vec<u32> = ir_even
+            .iter()
+            .filter_map(|(_, inst)| match *inst {
+                Inst::LoadCbuf { byte_offset, .. } => Some(byte_offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(even_offsets, vec![8, 12]);
+
+        // Odd word_off = 3 (byte_off = 12) -> lo = const_u32(0), hi = LoadCbuf(12) only.
+        let dadd_odd = (0x4C70u64 << 48) | (3u64 << 20) | PT;
+        let ir_odd = lower_fs(&[dadd_odd, EXIT]).unwrap();
+        let odd_offsets: Vec<u32> = ir_odd
+            .iter()
+            .filter_map(|(_, inst)| match *inst {
+                Inst::LoadCbuf { byte_offset, .. } => Some(byte_offset),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(odd_offsets, vec![12]);
     }
 }

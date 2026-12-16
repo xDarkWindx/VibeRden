@@ -181,7 +181,7 @@ struct ExceptionHandler::Impl final {
 
         code.align(16);
         const u8* exception_handler_with_cb = code.getCurr<u8*>();
-        // Our 3rd argument is a PCONTEXT.
+        // Our 1st argument is PEXCEPTION_RECORD, 3rd argument is a PCONTEXT.
 
         // If not within our codeblock, ignore this exception.
         code.mov(code.rax, Safe::Negate(std::bit_cast<u64>(code.getCode())));
@@ -193,10 +193,12 @@ struct ExceptionHandler::Impl final {
         // alignment before calling the C++ lambda (without shadow space, MSVC Debug spills
         // RCX/RDX over the caller's return address at [rsp+8]/[rsp+16]).
         code.lea(code.rsp, code.ptr[code.rsp - (8 + ABI_SHADOW_SPACE)]);
-        code.mov(code.ABI_PARAM1, std::bit_cast<u64>(&cb));
         code.mov(code.ABI_PARAM2, code.ABI_PARAM3);
-        code.CallLambda([](const std::function<FakeCall(u64)>& cb_, PCONTEXT ctx) {
-            FakeCall fc = cb_(ctx->Rip);
+        code.mov(code.ABI_PARAM3, code.ABI_PARAM1);
+        code.mov(code.ABI_PARAM1, std::bit_cast<u64>(&cb));
+        code.CallLambda([](const std::function<FakeCall(u64, u64)>& cb_, PCONTEXT ctx, PEXCEPTION_RECORD rec) {
+            const u64 fault_addr = (rec && rec->NumberParameters >= 2) ? rec->ExceptionInformation[1] : 0;
+            FakeCall fc = cb_(ctx->Rip, fault_addr);
             ctx->Rsp -= sizeof(u64);
             *std::bit_cast<u64*>(ctx->Rsp) = fc.ret_rip;
             ctx->Rip = fc.call_rip;
@@ -233,7 +235,7 @@ struct ExceptionHandler::Impl final {
         RtlAddFunctionTable(rfuncs, 1, reinterpret_cast<DWORD64>(code.getCode()));
     }
 
-    void SetCallback(std::function<FakeCall(u64)> new_cb) {
+    void SetCallback(std::function<FakeCall(u64, u64)> new_cb) {
         cb = new_cb;
         except_info->ExceptionHandler = cb ? exception_handler_with_cb_offset : exception_handler_without_cb_offset;
     }
@@ -244,7 +246,7 @@ struct ExceptionHandler::Impl final {
 
 private:
     RUNTIME_FUNCTION* rfuncs;
-    std::function<FakeCall(u64)> cb;
+    std::function<FakeCall(u64, u64)> cb;
     UNW_EXCEPTION_INFO* except_info;
     ULONG exception_handler_without_cb_offset;
     ULONG exception_handler_with_cb_offset;
@@ -261,7 +263,7 @@ bool ExceptionHandler::SupportsFastmem() const noexcept {
     return static_cast<bool>(impl);
 }
 
-void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)> cb) {
+void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64, u64)> cb) {
     impl->SetCallback(cb);
 }
 

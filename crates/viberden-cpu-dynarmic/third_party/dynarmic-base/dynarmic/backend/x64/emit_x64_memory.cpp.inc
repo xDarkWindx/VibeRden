@@ -59,7 +59,7 @@ void AxxEmitX64::AddFastmemPatch(CodePtr location, CodePtr resume_location, void
     fastmem_patch_info.insert(it, info);
 }
 
-FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
+FakeCall AxxEmitX64::FastmemCallback(u64 rip_, u64 fault_addr) {
     const u64 base = std::bit_cast<u64>(code.getCode());
     const auto iter = rip_ >= base && rip_ - base <= UINT32_MAX
                         ? std::lower_bound(fastmem_patch_info.begin(), fastmem_patch_info.end(), u32(rip_ - base),
@@ -71,9 +71,12 @@ FakeCall AxxEmitX64::FastmemCallback(u64 rip_) {
             .ret_rip = base + iter->resume_rip,
         };
         if (iter->recompile) {
-            const DoNotFastmemMarker marker{iter->location, static_cast<unsigned>(iter->inst_name)};
-            do_not_fastmem.insert(marker);
-            InvalidateBasicBlocks({std::get<0>(marker)});
+            const bool should_recompile = !conf.should_recompile_on_fastmem_fault || conf.should_recompile_on_fastmem_fault(fault_addr);
+            if (should_recompile) {
+                const DoNotFastmemMarker marker{iter->location, static_cast<unsigned>(iter->inst_name)};
+                do_not_fastmem.insert(marker);
+                InvalidateBasicBlocks({std::get<0>(marker)});
+            }
         }
         return result;
     }

@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <new>
 #include <optional>
@@ -61,6 +62,16 @@
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/interface/optimization_flags.h"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #ifndef VIBERDEN_BRIDGE_CXX_COMPILER
 #define VIBERDEN_BRIDGE_CXX_COMPILER "unknown"
 #endif
@@ -75,6 +86,39 @@ constexpr uint8_t kPriorityPanic = 6;
 constexpr uint8_t kPriorityBackendError = 5;
 constexpr uint8_t kPriorityMemoryFault = 4;
 constexpr uint8_t kPrioritySyncTrap = 3;
+
+template <typename UserConfig>
+void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config) {
+    if (config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_BY_CAUSE) {
+        uc.recompile_on_fastmem_failure = true;
+        const uint64_t arena_base = reinterpret_cast<uintptr_t>(config->fastmem_arena_ptr);
+        const uint64_t arena_end =
+            (config->fastmem_arena_size <= UINT64_MAX - arena_base)
+                ? (arena_base + config->fastmem_arena_size)
+                : UINT64_MAX;
+#ifdef _WIN32
+        uc.should_recompile_on_fastmem_fault = [arena_base, arena_end](std::uint64_t fault_addr) -> bool {
+            if (fault_addr >= arena_base && fault_addr < arena_end) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(fault_addr), &mbi, sizeof(mbi)) != 0) {
+                    if (mbi.State == MEM_COMMIT &&
+                        (mbi.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ)) != 0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+#else
+        (void)arena_base;
+        (void)arena_end;
+        uc.should_recompile_on_fastmem_fault = [](std::uint64_t) -> bool { return true; };
+#endif
+    } else {
+        uc.recompile_on_fastmem_failure =
+            config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_RECOMPILE;
+    }
+}
 
 struct PendingHaltRecord {
     bool active = false;
@@ -1040,8 +1084,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
             uc.fastmem_address_space_bits = config->fastmem_address_space_bits;
             uc.fastmem_exclusive_access = (config->config_flags & VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS) != 0;
-            uc.recompile_on_fastmem_failure =
-                config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_RECOMPILE;
+            ConfigureFastmemFaultPolicy(uc, config);
         }
 
         if ((config->config_flags & VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS) != 0) {
@@ -2107,8 +2150,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
 
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
-            uc.recompile_on_fastmem_failure =
-                config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_RECOMPILE;
+            ConfigureFastmemFaultPolicy(uc, config);
         }
 
         if ((config->config_flags & VIBERDEN_CFG_DISABLE_IR_OPTIMIZATIONS) != 0) {

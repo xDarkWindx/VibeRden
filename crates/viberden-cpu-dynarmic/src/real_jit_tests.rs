@@ -14,7 +14,7 @@ use viberden_types::cpu::{
 
 use crate::abi::{
     CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD, CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS,
-    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind,
+    CONFIG_FLAG_HOOK_DATA_CACHE_OPS, CoreExecutionMode, DynarmicImageKind, FastmemFaultSiteMode,
     VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig,
 };
 use crate::{
@@ -3017,4 +3017,327 @@ fn real_jit_w5d_exclusive_fastmem_write_watch_all_7_cases_and_rw_restoration() {
         host.begin_shutdown();
         host.drain_and_close();
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn real_jit_fastmem_fault_by_cause_keeps_ro_sites_and_marks_unmapped_sites() {
+    use std::sync::Arc;
+    use viberden_host_mem::{
+        DeviceMemory, FastmemArena, FlatGuestMap, HostMemory, HostMemoryConfig, NoopProducerLander,
+        VmProtect, probe_allocation_granularity, probe_host_page_size,
+    };
+    use viberden_types::addr::GuestPAddr;
+
+    struct ByCauseTestEnv {
+        code_base: u64,
+        code_words: Vec<u32>,
+        ticks_remaining: u64,
+        arena: Arc<FastmemArena>,
+        disarm_va: u64,
+        disarm_len: u64,
+        read_u64_callbacks: Vec<u64>,
+        write_u64_callbacks: Vec<(u64, u64)>,
+    }
+
+    impl CpuEnv for ByCauseTestEnv {
+        fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            let off = addr
+                .get()
+                .checked_sub(self.code_base)
+                .ok_or(CpuMemoryFault {
+                    addr,
+                    size: ByteLen::new(4),
+                    access: MemoryAccessKind::Execute,
+                    kind: MemoryFaultKind::Unmapped,
+                })?;
+            let idx = usize::try_from(off / 4).unwrap_or(usize::MAX);
+            self.code_words.get(idx).copied().ok_or(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Execute,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+
+        fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            self.read_u64_callbacks.push(addr.get());
+            Ok(0xDEAD_BEEF_CAFE_BABE)
+        }
+        fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Read,
+                kind: MemoryFaultKind::Unmapped,
+            })
+        }
+        fn write_u8(&mut self, addr: GuestVAddr, _v: u8) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(1),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        }
+        fn write_u16(&mut self, addr: GuestVAddr, _v: u16) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(2),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        }
+        fn write_u32(&mut self, addr: GuestVAddr, _v: u32) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(4),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        }
+        fn write_u64(&mut self, addr: GuestVAddr, value: u64) -> Result<(), CpuMemoryFault> {
+            self.write_u64_callbacks.push((addr.get(), value));
+            if addr.get() == self.disarm_va {
+                self.arena
+                    .protect_range(self.disarm_va, self.disarm_len, VmProtect::ReadWrite)
+                    .unwrap();
+                self.arena
+                    .write_committed(self.disarm_va, &value.to_le_bytes())
+                    .unwrap();
+            }
+            Ok(())
+        }
+        fn write_u128(&mut self, addr: GuestVAddr, _v: u128) -> Result<(), CpuMemoryFault> {
+            Err(CpuMemoryFault {
+                addr,
+                size: ByteLen::new(16),
+                access: MemoryAccessKind::Write,
+                kind: MemoryFaultKind::PermissionDenied,
+            })
+        }
+        fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+            self.read_u8(addr)
+        }
+        fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+            self.read_u16(addr)
+        }
+        fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+            self.read_u32(addr)
+        }
+        fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+            self.read_u64(addr)
+        }
+        fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+            self.read_u128(addr)
+        }
+        fn write_exclusive_u8(
+            &mut self,
+            addr: GuestVAddr,
+            _value: u8,
+            _expected: u8,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u8(addr, 0)?;
+            Ok(false)
+        }
+        fn write_exclusive_u16(
+            &mut self,
+            addr: GuestVAddr,
+            _value: u16,
+            _expected: u16,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u16(addr, 0)?;
+            Ok(false)
+        }
+        fn write_exclusive_u32(
+            &mut self,
+            addr: GuestVAddr,
+            _value: u32,
+            _expected: u32,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u32(addr, 0)?;
+            Ok(false)
+        }
+        fn write_exclusive_u64(
+            &mut self,
+            addr: GuestVAddr,
+            _value: u64,
+            _expected: u64,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u64(addr, 0)?;
+            Ok(false)
+        }
+        fn write_exclusive_u128(
+            &mut self,
+            addr: GuestVAddr,
+            _value: u128,
+            _expected: u128,
+        ) -> Result<bool, CpuMemoryFault> {
+            self.write_u128(addr, 0)?;
+            Ok(false)
+        }
+        fn clear_exclusive(&mut self) {}
+        fn data_cache_op(&mut self, _op: DataCacheOp, _addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
+            Ok(())
+        }
+        fn instruction_cache_op(&mut self, _op: InstructionCacheOp, _addr: GuestVAddr) {}
+        fn add_ticks(&mut self, ticks: u64) {
+            self.ticks_remaining = self.ticks_remaining.saturating_sub(ticks);
+        }
+        fn ticks_remaining(&self) -> u64 {
+            self.ticks_remaining
+        }
+        fn cntpct_el0(&self) -> u64 {
+            0
+        }
+        fn cntfrq_el0(&self) -> u32 {
+            CNTFRQ_DEFAULT
+        }
+    }
+
+    let hp = probe_host_page_size().unwrap();
+    let gran = probe_allocation_granularity().unwrap();
+    let dram_bytes = ByteLen::new(gran.saturating_mul(3));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 36).unwrap();
+
+    let readonly_va = gran;
+    let no_access_va = gran.saturating_mul(2);
+
+    arena
+        .map_physical_range(readonly_va, 0, gran, VmProtect::ReadOnly)
+        .unwrap();
+
+    let host_cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: viberden_memory_model::PageRewatchConfig::Always,
+        read_trap_mode: viberden_memory_model::ReadTrapMode::Owner,
+        write_log_max_writers: 2,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        host_cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+
+    let img = load_real_base_image();
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let mut cfg = base_config(&mon, 0);
+    cfg.fastmem_fault_site_mode = FastmemFaultSiteMode::ByCause as u8;
+    let owner = crate::fastmem_arena_owner(Arc::clone(&arena)).unwrap();
+    let mut core = DynarmicA64::<ByCauseTestEnv>::new_with_fastmem(
+        img,
+        &mon,
+        &cfg,
+        CoreExecutionMode::Exact,
+        owner,
+    )
+    .unwrap();
+
+    let code_base = 0x1000_u64;
+    let mut env = ByCauseTestEnv {
+        code_base,
+        code_words: vec![
+            0xF900_0062, // STR X2, [X3]   (RO fastmem fault -> disarm to RW, must NOT mark do_not_fastmem)
+            0xF940_00A4, // LDR X4, [X5]   (NOACCESS fastmem fault -> MUST mark do_not_fastmem)
+            0xD420_0840, // BRK #0x42
+        ],
+        ticks_remaining: 100,
+        arena: Arc::clone(&arena),
+        disarm_va: readonly_va,
+        disarm_len: gran,
+        read_u64_callbacks: Vec::new(),
+        write_u64_callbacks: Vec::new(),
+    };
+
+    let val1: u64 = 0x1122_3344_5566_7788;
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(code_base),
+        ..CpuContext::default()
+    };
+    ctx.x[2] = val1;
+    ctx.x[3] = readonly_va;
+    ctx.x[5] = no_access_va;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::Breakpoint {
+            imm: 0x42,
+            pc: GuestVAddr::new(code_base + 8),
+        }
+    );
+    assert_eq!(env.write_u64_callbacks, vec![(readonly_va, val1)]);
+    assert_eq!(env.read_u64_callbacks, vec![no_access_va]);
+
+    // Map `no_access_va` to ReadWrite with a sentinel value before the second run.
+    // Because `LDR X4, [X5]` faulted on an unmapped page, it was marked `do_not_fastmem`
+    // and recompiled to callbacks, so it must still invoke `read_u64` and return
+    // `0xDEAD_BEEF_CAFE_BABE` rather than reading the newly-mapped sentinel.
+    // Meanwhile `STR X2, [X3]` faulted on a `PAGE_READONLY` page, so it was NOT marked
+    // `do_not_fastmem` and must execute via fastmem directly without invoking `write_u64`.
+    arena
+        .map_physical_range(no_access_va, gran, gran, VmProtect::ReadWrite)
+        .unwrap();
+    arena
+        .write_committed(no_access_va, &0x1111_2222_3333_4444_u64.to_le_bytes())
+        .unwrap();
+
+    env.write_u64_callbacks.clear();
+    env.read_u64_callbacks.clear();
+    env.ticks_remaining = 100;
+
+    let val2: u64 = 0xCAFE_F00D_1234_5678;
+    ctx.x[2] = val2;
+    core.set_context(&ctx).unwrap();
+
+    assert_eq!(
+        core.run(&mut env),
+        HaltReason::Breakpoint {
+            imm: 0x42,
+            pc: GuestVAddr::new(code_base + 8),
+        }
+    );
+    assert!(
+        env.write_u64_callbacks.is_empty(),
+        "RO fastmem site should remain fastmem after disarming, got callbacks: {:?}",
+        env.write_u64_callbacks
+    );
+    let mut phys_bytes = [0_u8; 8];
+    host.read_physical_bytes(GuestPAddr::new(0), &mut phys_bytes)
+        .unwrap();
+    assert_eq!(u64::from_le_bytes(phys_bytes), val2);
+
+    assert_eq!(env.read_u64_callbacks, vec![no_access_va]);
+    let after = core.context().unwrap();
+    assert_eq!(after.x[4], 0xDEAD_BEEF_CAFE_BABE);
 }

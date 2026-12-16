@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -229,6 +230,11 @@ struct UserConfig {
     /// Recompiled code will use the page_table if this is available, otherwise memory
     /// accesses will hit the memory callbacks.
     bool recompile_on_fastmem_failure = true;
+
+    /// Optional predicate called when `recompile_on_fastmem_failure` is true.
+    /// Receives the faulting host address; only marks the site in `do_not_fastmem`
+    /// and invalidates the block when this returns true (or when empty).
+    std::function<bool(std::uint64_t fault_addr)> should_recompile_on_fastmem_fault;
 
     /// Determines if we should use the above fastmem_pointer for exclusive reads and
     /// writes. On x64, dynarmic currently relies on x64 cmpxchg semantics which may not

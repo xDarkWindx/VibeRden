@@ -55,7 +55,9 @@ use viberden_hos::page_table::{
 use viberden_hos::published_table::{MappingChangeBatch, PublishedPageTable, VaMappingUpdate};
 use viberden_hos::result::ResultCode;
 #[cfg(any(test, feature = "dynarmic"))]
-use viberden_hos::runner::{DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState};
+use viberden_hos::runner::{
+    DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState, build_live_a64_thread_context,
+};
 use viberden_hos::runner::{
     GuestMachine, GuestRunnerEnv, IcacheDrain, MappingPublisher, RunReport, RunnerConfig,
     RunnerError, StopReason,
@@ -5276,11 +5278,62 @@ where
                     self.tls_allocator.release_slot(exec.tls_va);
                 }
             }
+            SvcOutcome::GetThreadContext3 {
+                target,
+                out_context,
+            } => {
+                let rc = self.write_verified_thread_context(target, out_context)?;
+                let _ = ctx.set_gpr(0, u64::from(rc.raw()));
+                if let Some(ts) = self.threads.get_mut(&caller) {
+                    let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                }
+            }
             SvcOutcome::Continue => {}
         }
 
         self.apply_svc_thread_state(caller, &ctx)?;
         Ok(None)
+    }
+
+    fn write_verified_thread_context(
+        &mut self,
+        target: KernelObjectHandle,
+        out_context: GuestVAddr,
+    ) -> Result<ResultCode, String> {
+        let live_ctx = if self.active_thread == Some(target) {
+            self.ref_core
+                .context()
+                .map_err(|err| format!("ref_core.context failed: {err}"))?
+        } else {
+            let Some(ts) = self.threads.get(&target) else {
+                return Ok(ResultCode::KERNEL_INVALID_HANDLE);
+            };
+            ts.ctx.clone()
+        };
+        let pending = self
+            .threads
+            .get(&target)
+            .map_or(PendingSvcWriteback::None, |ts| ts.pending_writeback);
+        let encoded = build_live_a64_thread_context(&self.kernel, target, &live_ctx, pending);
+        let mut mirror_mem = MirroringGuestMemory {
+            hle_a: &mut self.hle_a,
+            hle_b: &mut self.hle_b,
+        };
+        if mirror_mem
+            .write_bytes(out_context, WriterId::HleService(0), &encoded)
+            .is_err()
+        {
+            return Ok(ResultCode::KERNEL_INVALID_POINTER);
+        }
+        let _ = self
+            .host_a
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain host_a write log after GetThreadContext3: {err}"))?;
+        let _ = self
+            .host_b
+            .drain_write_log(|_| ControlFlow::Continue(()))
+            .map_err(|err| format!("failed to drain host_b write log after GetThreadContext3: {err}"))?;
+        Ok(ResultCode::SUCCESS)
     }
 
     fn dispatch_verified_halt(

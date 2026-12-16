@@ -1413,6 +1413,20 @@ mod tests {
             Ok(0)
         );
         assert_eq!(mem.load_u32(addr), Ok(6));
+    }
+
+    #[test]
+    fn wait_for_address_truncates_zero_extended_i32() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let t1 = sched
+            .create_thread(&mut objects, make_params(20, 0))
+            .unwrap();
+        sched.start_thread(&mut objects, t1).unwrap();
+
+        let addr = GuestVAddr::new(0x2000_4000);
+        let mut mem = MockUserMemory::new();
 
         // Zero-extended -1 (0x0000_0000_FFFF_FFFF_i64) truncates to -1_i32 for 32-bit modes.
         mem.set(addr, (-1_i32).cast_unsigned());

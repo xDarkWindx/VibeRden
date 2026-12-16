@@ -5757,9 +5757,8 @@ mod tests {
     }
 
     #[test]
-    fn new_svcs_and_get_info_types_validate_and_dispatch() {
-        use crate::kernel_objects::{LimitableResource, ThreadActivity};
-        use viberden_types::GuestPAddr;
+    fn new_get_info_and_resource_limit_svcs() {
+        use crate::kernel_objects::LimitableResource;
 
         let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
 
@@ -5804,16 +5803,9 @@ mod tests {
         );
 
         // New GetInfo types: IdleTickCount, SystemResourceSizeTotal/Used, InitialProcessIdRange,
-        // UserExceptionContextAddress, ThreadTickCount, AliasRegionExtraSize.
+        // UserExceptionContextAddress, ThreadTickCount, AliasRegionExtraSize (28).
         assert_eq!(
-            get_info(
-                &mut k,
-                main_t,
-                InfoType::IdleTickCount as u32,
-                0,
-                u64::MAX
-            )
-            .result,
+            get_info(&mut k, main_t, InfoType::IdleTickCount as u32, 0, u64::MAX).result,
             ResultCode::SUCCESS
         );
         assert_eq!(
@@ -5872,6 +5864,14 @@ mod tests {
                 ResultCode::SUCCESS
             );
         }
+    }
+
+    #[test]
+    fn new_cache_thread_and_transfer_memory_svcs() {
+        use crate::kernel_objects::ThreadActivity;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
 
         // FlushEntireDataCache, FlushDataCache, FlushProcessDataCache, SynchronizePreemptionState.
         assert_eq!(
@@ -5951,9 +5951,6 @@ mod tests {
             .result,
             ResultCode::KERNEL_INVALID_STATE
         );
-        // Direct KernelState dispatch without runner: Created thread fails with
-        // KERNEL_INVALID_STATE on pause, Started thread can be paused and returns
-        // KERNEL_NOT_IMPLEMENTED for GetThreadContext3 (live registers require runner).
         assert_eq!(
             k.dispatch_svc(
                 main_t,

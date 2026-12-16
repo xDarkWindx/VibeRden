@@ -1831,7 +1831,8 @@ impl KPageTable {
             }));
         };
 
-        let mut holes = Vec::with_capacity(holes_raw.len());
+        let mut holes: Vec<(GuestVAddr, GuestPAddr, ByteLen)> =
+            Vec::with_capacity(holes_raw.len());
         let mut paddr_offset = 0_u64;
         for &(hole_start, hole_len_u64) in &holes_raw {
             let hole_va = GuestVAddr::new(hole_start);
@@ -1952,7 +1953,7 @@ impl KPageTable {
     /// Step 3 (failure) of `svcMapPhysicalMemory`: aborts all reserved holes cleanly.
     pub fn abort_map_physical_memory(
         &mut self,
-        reservation: PhysicalMemoryMapReservation,
+        reservation: &PhysicalMemoryMapReservation,
     ) -> Result<MappingEpoch, PageTableError> {
         let epoch = self.advance_epoch()?;
         for &(hole_va, _, _) in &reservation.holes {
@@ -2748,8 +2749,8 @@ mod tests {
             .unwrap();
         let receipt = ZeroedPhysicalReceipt {
             paddr: res.paddr,
-            len: res.total_unmapped,
-            kind: KernelZeroKind::FreshAllocationZero,
+            len: res.len,
+            kind: res.zero_kind,
         };
         let batch = pt.commit_fresh_pages(res, receipt).unwrap();
         assert_eq!(published.apply_batch(&batch), Ok(()));
@@ -3072,8 +3073,8 @@ mod tests {
         mock_phys_ram.fill(0);
         let receipt = ZeroedPhysicalReceipt {
             paddr: res.paddr,
-            len: res.total_unmapped,
-            kind: KernelZeroKind::FreshAllocationZero,
+            len: res.len,
+            kind: res.zero_kind,
         };
 
         // Step 3: commit under KernelLock and publish batch.

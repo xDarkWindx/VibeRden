@@ -1397,7 +1397,9 @@ fn handle_map_physical_memory<R: SvcRegFile, H: SvcHostOps>(
         ) {
             Ok(r) => r,
             Err(host_err) => {
-                let _ = kernel.page_table_mut().abort_map_physical_memory(reservation);
+                let _ = kernel
+                    .page_table_mut()
+                    .abort_map_physical_memory(&reservation);
                 return Err(host_err);
             }
         };
@@ -1408,7 +1410,7 @@ fn handle_map_physical_memory<R: SvcRegFile, H: SvcHostOps>(
         {
             Ok(b) => b,
             Err((res, err)) => {
-                let _ = kernel.page_table_mut().abort_map_physical_memory(res);
+                let _ = kernel.page_table_mut().abort_map_physical_memory(&res);
                 ctx.set_result_code(err.to_result_code());
                 return Ok(SvcOutcome::Continue);
             }
@@ -4788,8 +4790,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(a32.r[0], 0);
-        let rl_handle = a32.r[1];
-        a32.r[1] = rl_handle;
         a32.r[2] = crate::kernel_objects::LimitableResource::ThreadCountMax as u32;
         handle_svc_a32(
             u16::from(SvcId::GetResourceLimitLimitValue.as_u8()),

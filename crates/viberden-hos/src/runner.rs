@@ -1001,7 +1001,7 @@ where
         target: KernelObjectHandle,
         out_context: GuestVAddr,
     ) -> Result<ResultCode, RunnerError> {
-        let mut live_ctx = if self.active_thread == Some(target) {
+        let live_ctx = if self.active_thread == Some(target) {
             self.core.context()?
         } else {
             let Some(ts) = self.threads.get(&target) else {
@@ -1009,37 +1009,11 @@ where
             };
             ts.ctx.clone()
         };
-
-        if let Some(ts) = self.threads.get(&target) {
-            match ts.pending_writeback {
-                PendingSvcWriteback::None => {}
-                PendingSvcWriteback::WaitSync => {
-                    let (wait_result, wait_index) = self
-                        .kernel
-                        .objects()
-                        .get(target)
-                        .ok()
-                        .and_then(KObject::as_thread)
-                        .map_or((ResultCode::SUCCESS, None), |t| {
-                            (t.wait_result, t.wait_index)
-                        });
-                    let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
-                    let _ = live_ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
-                }
-                PendingSvcWriteback::ResultOnly => {
-                    let wait_result = self
-                        .kernel
-                        .objects()
-                        .get(target)
-                        .ok()
-                        .and_then(KObject::as_thread)
-                        .map_or(ResultCode::SUCCESS, |t| t.wait_result);
-                    let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
-                }
-            }
-        }
-
-        let encoded = encode_a64_thread_context(&live_ctx);
+        let pending = self
+            .threads
+            .get(&target)
+            .map_or(PendingSvcWriteback::None, |ts| ts.pending_writeback);
+        let encoded = build_live_a64_thread_context(&self.kernel, target, &live_ctx, pending);
         if self
             .env
             .hle_memory()
@@ -1121,6 +1095,77 @@ where
         self.core
             .invalidate_cache_range(addr, len)
             .map_err(RunnerError::CpuControl)
+    }
+}
+
+/// Applies any pending SVC wakeup writeback to `base_ctx` for `target` and encodes the
+/// `0x320`-byte `Svc::ThreadContext` (`[B2]`, `[B6]`, `[D7]`).
+#[must_use]
+pub fn build_live_a64_thread_context(
+    kernel: &KernelState,
+    target: KernelObjectHandle,
+    base_ctx: &CpuContext,
+    pending: PendingSvcWriteback,
+) -> [u8; 0x320] {
+    let mut live_ctx = base_ctx.clone();
+    match pending {
+        PendingSvcWriteback::None => {}
+        PendingSvcWriteback::WaitSync => {
+            let (wait_result, wait_index) = kernel
+                .objects()
+                .get(target)
+                .ok()
+                .and_then(KObject::as_thread)
+                .map_or((ResultCode::SUCCESS, None), |t| {
+                    (t.wait_result, t.wait_index)
+                });
+            let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
+            let _ = live_ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
+        }
+        PendingSvcWriteback::ResultOnly => {
+            let wait_result = kernel
+                .objects()
+                .get(target)
+                .ok()
+                .and_then(KObject::as_thread)
+                .map_or(ResultCode::SUCCESS, |t| t.wait_result);
+            let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
+        }
+    }
+    encode_a64_thread_context(&live_ctx)
+}
+
+fn encode_a64_thread_context(ctx: &CpuContext) -> [u8; 0x320] {
+    let mut out = [0_u8; 0x320];
+    for i in 0_usize..31 {
+        let off = i.saturating_mul(8);
+        write_le_u64(&mut out, off, ctx.x.get(i).copied().unwrap_or(0));
+    }
+    write_le_u64(&mut out, 0xF8, ctx.sp);
+    write_le_u64(&mut out, 0x100, ctx.pc.get());
+    write_le_u32(&mut out, 0x108, ctx.pstate.raw() & 0xF000_0000);
+    for i in 0_usize..32 {
+        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
+        let val = ctx.v.get(i).copied().unwrap_or(0);
+        if let Some(dst) = out.get_mut(off..off.saturating_add(16)) {
+            dst.copy_from_slice(&val.to_le_bytes());
+        }
+    }
+    write_le_u32(&mut out, 0x310, ctx.fpcr.raw());
+    write_le_u32(&mut out, 0x314, ctx.fpsr.raw());
+    write_le_u64(&mut out, 0x318, ctx.tpidr_el0);
+    out
+}
+
+fn write_le_u64(buf: &mut [u8], offset: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_le_u32(buf: &mut [u8], offset: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
+        dst.copy_from_slice(&val.to_le_bytes());
     }
 }
 
@@ -3513,39 +3558,5 @@ mod tests {
         assert_eq!(read_u64(0xF8), 0x08FF_F800);
         assert_eq!(read_u64(0x100), 0x0800_1234);
         assert_eq!(read_u64(0x318), 0x0902_0000);
-    }
-}
-
-fn encode_a64_thread_context(ctx: &CpuContext) -> [u8; 0x320] {
-    let mut out = [0_u8; 0x320];
-    for i in 0_usize..31 {
-        let off = i.saturating_mul(8);
-        write_le_u64(&mut out, off, ctx.x.get(i).copied().unwrap_or(0));
-    }
-    write_le_u64(&mut out, 0xF8, ctx.sp);
-    write_le_u64(&mut out, 0x100, ctx.pc.get());
-    write_le_u32(&mut out, 0x108, ctx.pstate.raw());
-    for i in 0_usize..32 {
-        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
-        let val = ctx.v.get(i).copied().unwrap_or(0);
-        if let Some(dst) = out.get_mut(off..off.saturating_add(16)) {
-            dst.copy_from_slice(&val.to_le_bytes());
-        }
-    }
-    write_le_u32(&mut out, 0x310, ctx.fpcr.raw());
-    write_le_u32(&mut out, 0x314, ctx.fpsr.raw());
-    write_le_u64(&mut out, 0x318, ctx.tpidr_el0);
-    out
-}
-
-fn write_le_u64(buf: &mut [u8], offset: usize, val: u64) {
-    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
-
-fn write_le_u32(buf: &mut [u8], offset: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
-        dst.copy_from_slice(&val.to_le_bytes());
     }
 }

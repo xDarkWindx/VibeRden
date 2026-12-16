@@ -93,6 +93,7 @@ pub use runner::{
     DEFAULT_QUANTUM_TICKS, DEFAULT_TICKS_PER_STEP, GuestMachine, GuestRunnerEnv,
     HeadlessGpuCounters, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport,
     RunnerConfig, RunnerError, RunnerQuantumProgress, StopReason, ThreadExecState,
+    build_live_a64_thread_context,
 };
 pub use runner_a32::{GuestMachineA32, ThreadExecStateA32, build_initial_cpu_context_a32};
 pub use scheduler::{KernelScheduler, ThreadCreateParams, WaitSyncOutcome};

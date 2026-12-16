@@ -747,6 +747,45 @@ where
     }
 }
 
+fn encode_a32_thread_context(ctx: &CpuContextA32) -> [u8; 0x320] {
+    let mut out = [0_u8; 0x320];
+    for i in 0_usize..16 {
+        let off = i.saturating_mul(8);
+        let val = u64::from(ctx.r.get(i).copied().unwrap_or(0));
+        write_le_u64_a32(&mut out, off, val);
+    }
+    write_le_u64_a32(&mut out, 0xE8, u64::from(ctx.r.get(11).copied().unwrap_or(0)));
+    write_le_u64_a32(&mut out, 0xF0, u64::from(ctx.r.get(14).copied().unwrap_or(0)));
+    write_le_u64_a32(&mut out, 0xF8, u64::from(ctx.r.get(13).copied().unwrap_or(0)));
+    write_le_u64_a32(&mut out, 0x100, u64::from(ctx.r.get(15).copied().unwrap_or(0)));
+    write_le_u32_a32(&mut out, 0x108, ctx.cpsr.raw() & 0xFE0F_FE20);
+    for i in 0_usize..16 {
+        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
+        let base = i.saturating_mul(4);
+        for w in 0_usize..4 {
+            let word = ctx.ext_regs.get(base.saturating_add(w)).copied().unwrap_or(0);
+            write_le_u32_a32(&mut out, off.saturating_add(w.saturating_mul(4)), word);
+        }
+    }
+    let fpscr = ctx.fpscr.raw();
+    write_le_u32_a32(&mut out, 0x310, fpscr & 0x07FF_9F00);
+    write_le_u32_a32(&mut out, 0x314, fpscr & 0xF800_009F);
+    write_le_u64_a32(&mut out, 0x318, u64::from(ctx.tpidr_urw));
+    out
+}
+
+fn write_le_u64_a32(buf: &mut [u8], offset: usize, val: u64) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+fn write_le_u32_a32(buf: &mut [u8], offset: usize, val: u32) {
+    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
@@ -2014,42 +2053,5 @@ mod tests {
         mc.init_time_shared_memory(time_paddr, &image).unwrap();
         assert_eq!(mc.time_shmem_paddr(), Some(time_paddr));
         assert_eq!(mc.publisher.writes, writes_before + 1);
-    }
-}
-
-fn encode_a32_thread_context(ctx: &CpuContextA32) -> [u8; 0x320] {
-    let mut out = [0_u8; 0x320];
-    for i in 0_usize..13 {
-        let off = i.saturating_mul(8);
-        let val = u64::from(ctx.r.get(i).copied().unwrap_or(0));
-        write_le_u64_a32(&mut out, off, val);
-    }
-    write_le_u64_a32(&mut out, 0xF0, u64::from(ctx.r.get(14).copied().unwrap_or(0)));
-    write_le_u64_a32(&mut out, 0xF8, u64::from(ctx.r.get(13).copied().unwrap_or(0)));
-    write_le_u64_a32(&mut out, 0x100, u64::from(ctx.r.get(15).copied().unwrap_or(0)));
-    write_le_u32_a32(&mut out, 0x108, ctx.cpsr.raw());
-    for i in 0_usize..16 {
-        let off = 0x110_usize.saturating_add(i.saturating_mul(16));
-        let base = i.saturating_mul(4);
-        for w in 0_usize..4 {
-            let word = ctx.ext_regs.get(base.saturating_add(w)).copied().unwrap_or(0);
-            write_le_u32_a32(&mut out, off.saturating_add(w.saturating_mul(4)), word);
-        }
-    }
-    write_le_u32_a32(&mut out, 0x310, ctx.fpscr.raw());
-    write_le_u32_a32(&mut out, 0x314, ctx.fpscr.raw());
-    write_le_u64_a32(&mut out, 0x318, u64::from(ctx.tpidr_urw));
-    out
-}
-
-fn write_le_u64_a32(buf: &mut [u8], offset: usize, val: u64) {
-    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(8)) {
-        dst.copy_from_slice(&val.to_le_bytes());
-    }
-}
-
-fn write_le_u32_a32(buf: &mut [u8], offset: usize, val: u32) {
-    if let Some(dst) = buf.get_mut(offset..offset.saturating_add(4)) {
-        dst.copy_from_slice(&val.to_le_bytes());
     }
 }

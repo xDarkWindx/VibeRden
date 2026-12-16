@@ -522,12 +522,11 @@ impl IpcContext<'_> {
                     .translate_va(address, ByteLen::new(n))
                     .ok()
             })
-            .map(|segs| {
+            .map_or_default(|segs| {
                 segs.into_iter()
                     .filter_map(|seg| usize::try_from(seg.len.get()).ok().map(|l| (seg.paddr, l)))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         self.pending_tmem_reads.push(PendingTmemRead {
             address,
             phys_runs,
@@ -744,6 +743,10 @@ fn capture_wire_summary(req: &IpcRequest<'_>) -> IpcWireSummary {
 
 /// Pre-copied guest IPC input frame (`0x100` B stack-backed for `0x21`, heap-backed for `0x22`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Fixed([u8; 256]) intentionally avoids heap allocation on the standard 0x21 TLS IPC path"
+)]
 pub enum IpcTlsIn {
     /// Standard `0x100`-byte TLS IPC frame (zero heap allocation).
     Fixed([u8; IPC_BUFFER_SIZE]),

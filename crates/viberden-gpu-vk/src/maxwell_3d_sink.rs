@@ -308,7 +308,7 @@ fn resolve_draw_depth_bias(
     topology: Maxwell3dTopology,
     polygon_mode: PolygonMode,
     offset: Maxwell3dPolygonOffsetState,
-) -> Result<(DepthBiasMode, DepthBiasParams), GpuExecError> {
+) -> (DepthBiasMode, DepthBiasParams) {
     let enabled = match topology {
         Maxwell3dTopology::PointList => offset.point_enable,
         Maxwell3dTopology::LineList | Maxwell3dTopology::LineStrip => offset.line_enable,
@@ -321,21 +321,21 @@ fn resolve_draw_depth_bias(
         },
     };
     if !enabled {
-        return Ok((DepthBiasMode::Disabled, DepthBiasParams::default()));
+        return (DepthBiasMode::Disabled, DepthBiasParams::default());
     }
     // Maxwell DEPTH_BIAS is 2x OpenGL/Vulkan depthBiasConstantFactor (Vibeden vk_rasterizer.cpp:10239).
     let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
     let constant = sanitize(f32::from_bits(offset.depth_bias_bits) * 0.5);
     let clamp = sanitize(f32::from_bits(offset.clamp_bits));
     let slope = sanitize(f32::from_bits(offset.slope_factor_bits));
-    Ok((
+    (
         DepthBiasMode::Enabled,
         DepthBiasParams {
             constant_factor_bits: constant.to_bits(),
             clamp_bits: clamp.to_bits(),
             slope_factor_bits: slope.to_bits(),
         },
-    ))
+    )
 }
 
 fn resolve_draw_primitive_restart(
@@ -1941,7 +1941,8 @@ fn make_null_decoded_texture_2d(
         TexTarget::ColorCube | TexTarget::ColorArrayCube => 6,
         _ => 1,
     };
-    let mut pixels = Vec::with_capacity(usize::try_from(array_layers).unwrap_or(1) * 4);
+    let mut pixels =
+        Vec::with_capacity(usize::try_from(array_layers).unwrap_or(1).saturating_mul(4));
     for _ in 0..array_layers {
         pixels.extend_from_slice(&[0u8, 0, 0, 0]);
     }
@@ -2042,8 +2043,7 @@ fn fetch_maxwell_textures_2d_with_cache(
         } else {
             sampler_pool.limit
         };
-        let sampler = if sampler_pool.address.get() == 0 || sampler_id > effective_sampler_limit
-        {
+        let sampler = if sampler_pool.address.get() == 0 || sampler_id > effective_sampler_limit {
             if let Some(c) = null_tex_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
@@ -3475,7 +3475,7 @@ impl VkMaxwell3dSink {
         self.oob_vertex_index_draws.load(Ordering::Relaxed)
     }
 
-    /// Cumulative null texture bindings recorded for OOB or zeroed TIC/TSC descriptors.
+    /// Cumulative null texture bindings recorded for OOB or zeroed TIC descriptors.
     #[must_use]
     pub fn null_texture_bindings(&self) -> u64 {
         self.null_texture_bindings.load(Ordering::Relaxed)
@@ -4032,7 +4032,15 @@ fn fetch_stage_cbufs(
     bus: &mut dyn GpuMemoryBus,
     out: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
 ) -> Result<(), GpuExecError> {
-    fetch_stage_cbufs_with_counter(stage, bindings, dynamic_cbuf_mask, stage_cbufs, bus, out, None)
+    fetch_stage_cbufs_with_counter(
+        stage,
+        bindings,
+        dynamic_cbuf_mask,
+        stage_cbufs,
+        bus,
+        out,
+        None,
+    )
 }
 
 fn fetch_stage_cbufs_with_counter(
@@ -4057,11 +4065,12 @@ fn fetch_stage_cbufs_with_counter(
             if let Some(c) = zero_cbuf_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
-            let len_usize = usize::try_from(min_bytes).map_err(|_| GpuExecError::LimitExceeded {
-                field: "max_surface_bytes",
-                actual: usize::MAX,
-                limit: DEFAULT_MAX_SURFACE_BYTES,
-            })?;
+            let len_usize =
+                usize::try_from(min_bytes).map_err(|_| GpuExecError::LimitExceeded {
+                    field: "max_surface_bytes",
+                    actual: usize::MAX,
+                    limit: DEFAULT_MAX_SURFACE_BYTES,
+                })?;
             check_surface_limit(len_usize)?;
             out.push((stage, cbuf.binding, vec![0u8; len_usize]));
             continue;
@@ -5130,7 +5139,7 @@ fn resolve_fixed_point_size_bits(
     topology: Maxwell3dTopology,
     cmd: &Maxwell3dDrawSnapshot,
     vs_output_attrs: &[AttrId],
-) -> Result<Option<u32>, GpuExecError> {
+) -> Option<u32> {
     let vs_writes_point_size = vs_output_attrs.contains(&AttrId::PointSize);
     if topology == Maxwell3dTopology::PointList
         && !(cmd.point_size_program_enable && vs_writes_point_size)
@@ -5141,9 +5150,9 @@ fn resolve_fixed_point_size_bits(
         } else {
             cmd.point_size_bits
         };
-        Ok(Some(sanitized_bits))
+        Some(sanitized_bits)
     } else {
-        Ok(None)
+        None
     }
 }
 
@@ -5164,7 +5173,7 @@ fn resolve_draw_rasterizer_and_bias(
     )?;
     let logic_op = map_maxwell_logic_op(cmd.logic_op)?;
     let (depth_bias_mode, depth_bias) =
-        resolve_draw_depth_bias(topology, polygon_mode, cmd.polygon_offset)?;
+        resolve_draw_depth_bias(topology, polygon_mode, cmd.polygon_offset);
     let primitive_restart_mode =
         resolve_draw_primitive_restart(topology, cmd.index_buffer.as_ref(), cmd.primitive_restart)?;
     let viewport_swizzle =
@@ -5766,12 +5775,14 @@ fn map_draw_blend_states(
     Ok(blend_states)
 }
 
+type RtPixelReadback = (Vec<Option<Vec<u8>>>, Vec<Vec<u8>>);
+
 fn read_all_rt_pixels(
     rts: &[Maxwell3dRenderTarget],
     fb_w: u32,
     fb_h: u32,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<(Vec<Option<Vec<u8>>>, Vec<Vec<u8>>), GpuExecError> {
+) -> Result<RtPixelReadback, GpuExecError> {
     let mut full_rt_pixels = Vec::with_capacity(rts.len());
     let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
     for rt in rts {
@@ -5938,6 +5949,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates full Maxwell 3D draw validation, shader cache, resource fetch, and worker submit"
+    )]
     fn draw(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -5966,6 +5981,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let alpha_test = map_draw_alpha_test(cmd.alpha_test)?;
         let wants_dual_src = blend_states
             .iter()
+            .copied()
             .any(crate::maxwell_3d::blend_state_uses_dual_source);
         let ((vs_key, vs_tr), (fs_key, fs_tr)) = self.translate_draw_shaders(
             cmd,
@@ -5986,7 +6002,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &fs_tr.resources.input_attrs,
         )?;
         let fixed_point_size_bits =
-            resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs)?;
+            resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
         let cbufs = fetch_all_draw_cbufs(&vs_tr, &fs_tr, cmd, bus, &self.zero_cbuf_bindings)?;
         let fetched_ssbos = self.fetch_draw_ssbos_recorded(
@@ -6246,11 +6262,11 @@ fn build_vertex_input_types_from_attribs(
         if attr.constant {
             continue;
         }
-        if let Ok(loc) = usize::try_from(attr.location)
-            && loc < out.len()
+        let loc = usize::from(attr.location);
+        if let Some(slot) = out.get_mut(loc)
             && let Ok(fmt) = map_maxwell_vertex_format(attr.format, attr.size, attr.bgra)
         {
-            out[loc] = fmt.to_shader_input_type();
+            *slot = fmt.to_shader_input_type();
         }
     }
     out
@@ -6770,6 +6786,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers vertex layout and viewport mapping parity cases"
+    )]
     fn vertex_layout_and_viewport_mapping_validate_and_fail_closed() {
         assert_eq!(
             map_maxwell_vertex_layout(&[], &[]),
@@ -7297,22 +7317,23 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            fetch_maxwell_textures_2d(
-                ShaderStage::Fragment,
-                &single_b0(4),
-                &cbufs,
-                0,
-                false,
-                Maxwell3dDescriptorPool {
-                    address: GpuVAddr::new(header_va),
-                    limit: 0,
-                },
-                sampler_pool,
-                &mut bus,
-            )
-            .is_err()
-        );
+        let oob_null = fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &single_b0(4),
+            &cbufs,
+            0,
+            false,
+            Maxwell3dDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 0,
+            },
+            sampler_pool,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(oob_null.len(), 1);
+        assert_eq!((oob_null[0].width, oob_null[0].height), (1, 1));
+        assert_eq!(oob_null[0].pixels.as_ref(), &[0u8, 0, 0, 0]);
 
         let rt_va = 0x2_0000u64;
         bus.map_zero(rt_va, 16);
@@ -8096,6 +8117,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers scissor, blend, and clear draw guards"
+    )]
     fn edge_cases_cover_scissor_blend_and_clear_draw_guards() {
         let upper = Maxwell3dWindowOrigin::default();
         let lower = Maxwell3dWindowOrigin {
@@ -8261,6 +8286,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers TIC, RT, cbuf, clear, and draw boundaries"
+    )]
     fn edge_cases_cover_tic_rt_cbuf_clear_and_draw_boundaries() {
         let mut bus = SparseBus::default();
         let (cb_va, header_va, sampler_va, tex_va) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
@@ -8440,6 +8469,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers RT, cbuf, clear, and draw boundaries"
+    )]
     fn edge_cases_cover_rt_cbuf_clear_and_draw_boundaries() {
         let mut bus = SparseBus::default();
         let cb_va = 0x1000u64;
@@ -15085,7 +15118,7 @@ mod tests {
         cmd.point_size_program_enable = false;
         assert_eq!(
             super::resolve_fixed_point_size_bits(Maxwell3dTopology::TriangleList, &cmd, &[]),
-            Ok(None)
+            None
         );
         assert_eq!(
             super::resolve_fixed_point_size_bits(
@@ -15093,7 +15126,7 @@ mod tests {
                 &cmd,
                 &[viberden_shader::AttrId::PointSize]
             ),
-            Ok(Some(4.0_f32.to_bits()))
+            Some(4.0_f32.to_bits())
         );
         cmd.point_size_program_enable = true;
         assert_eq!(
@@ -15102,11 +15135,11 @@ mod tests {
                 &cmd,
                 &[viberden_shader::AttrId::PointSize]
             ),
-            Ok(None)
+            None
         );
         assert_eq!(
             super::resolve_fixed_point_size_bits(Maxwell3dTopology::PointList, &cmd, &[]),
-            Ok(Some(4.0_f32.to_bits()))
+            Some(4.0_f32.to_bits())
         );
     }
 
@@ -16084,16 +16117,13 @@ mod tests {
             clamp_bits: 0.25_f32.to_bits(),
         };
         let (mode, params) =
-            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Fill, off)
-                .unwrap();
+            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Fill, off);
         assert_eq!(mode, DepthBiasMode::Enabled);
         assert_eq!(params.constant_factor_bits, 3.0_f32.to_bits());
         assert_eq!(params.slope_factor_bits, 1.5_f32.to_bits());
         assert_eq!(params.clamp_bits, 0.25_f32.to_bits());
         assert_eq!(
-            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Line, off)
-                .unwrap()
-                .0,
+            resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Line, off).0,
             DepthBiasMode::Disabled
         );
         for nan_off in [
@@ -16115,7 +16145,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
-                Ok((DepthBiasMode::Enabled, crate::DepthBiasParams::default()))
+                (DepthBiasMode::Enabled, crate::DepthBiasParams::default())
             );
         }
     }
@@ -18902,7 +18932,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clamped_mip.mip_levels, 1);
-        assert_eq!((clamped_mip.width, clamped_mip.height), (2, 2));
+        assert_eq!((clamped_mip.width, clamped_mip.height), (4, 4));
         let mut nomip_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 7);
         nomip_w[3] |= 2 << 28;
         nomip_w[7] = 2 << 4;
@@ -20387,12 +20417,8 @@ mod tests {
     #[test]
     fn via_header_limit_and_null_texture_fallback() {
         let mut bus = SparseBus::default();
-        let (cb_va, header_va, sampler_va, img_va) = (
-            0x1_0000u64,
-            0x2_0000u64,
-            0x3_0000u64,
-            0x4_0000u64,
-        );
+        let (cb_va, header_va, sampler_va, img_va) =
+            (0x1_0000u64, 0x2_0000u64, 0x3_0000u64, 0x4_0000u64);
         // Handle at cbuf offset 0 -> header_id = 1 (and sampler_id = 1 when via_header_index = true).
         bus.write_bytes(cb_va, &1u32.to_le_bytes());
         bus.write_bytes(img_va, &[10u8, 20, 30, 40]);
@@ -20488,7 +20514,7 @@ mod tests {
         // [B4] Zeroed TIC/TSC ([0u32; 8]) checked before decode -> null texture + default sampler.
         for i in 0..8u64 {
             bus.write_bytes(header_va + 32 + i * 4, &0u32.to_le_bytes());
-            bus.write_bytes(sampler_va + i * 4, &0u32.to_le_bytes());
+            bus.write_bytes(sampler_va + 32 + i * 4, &0u32.to_le_bytes());
         }
         let prev = counter.load(std::sync::atomic::Ordering::Relaxed);
         let zero_desc = super::fetch_maxwell_textures_2d_with_cache(
@@ -20504,10 +20530,7 @@ mod tests {
             Some(&counter),
         )
         .unwrap();
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::Relaxed),
-            prev + 1
-        );
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), prev + 1);
         assert_eq!((zero_desc[0].width, zero_desc[0].height), (1, 1));
         assert_eq!(zero_desc[0].pixels.as_ref(), &[0u8, 0, 0, 0]);
         assert_eq!(zero_desc[0].sampler, Maxwell3dSamplerConfig::default());

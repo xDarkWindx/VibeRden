@@ -282,13 +282,8 @@ impl Fermi2dEngine {
         };
 
         let (dst_rect, dst_width, dst_height) = self.decode_dst_rect(dst)?;
-        let (src_rect, horiz_start, vert_start, du_dx, dv_dy) = self.decode_src_params(
-            &mut src,
-            &mut src_range,
-            origin,
-            dst_width,
-            dst_height,
-        )?;
+        let (src_rect, horiz_start, vert_start, du_dx, dv_dy) =
+            self.decode_src_params(&mut src, &mut src_range, origin, dst_width, dst_height)?;
 
         Ok(Maxwell2dBlitOp {
             pos,
@@ -466,7 +461,7 @@ impl Fermi2dEngine {
                 .wrapping_add(i128::from(du_dx).wrapping_mul(i128::from(dst_width)));
             let raw_src_x1 = end_x_fixed >> 32;
             let need_align_to_pitch = i128::from(src.width) == raw_src_x1
-                && raw_src_x1 > i128::from(pitch / bpp)
+                && raw_src_x1 > i128::from(pitch.checked_div(bpp).unwrap_or(0))
                 && raw_src_x0 > 0;
             if need_align_to_pitch {
                 let shift_px = u32::try_from(raw_src_x0).map_err(|_| {
@@ -476,7 +471,9 @@ impl Fermi2dEngine {
                     MaxwellFrontError::InvalidEngineConfig("2D blit source width underflow"),
                 )?;
                 let addr_offset = u64::from(shift_px).checked_mul(u64::from(bpp)).ok_or(
-                    MaxwellFrontError::InvalidEngineConfig("2D blit source address offset overflow"),
+                    MaxwellFrontError::InvalidEngineConfig(
+                        "2D blit source address offset overflow",
+                    ),
                 )?;
                 let new_addr_raw = src.address.raw().checked_add(addr_offset).ok_or(
                     MaxwellFrontError::InvalidEngineConfig("2D blit source address overflow"),
@@ -487,9 +484,12 @@ impl Fermi2dEngine {
                     ));
                 }
                 let new_addr = GpuVAddr::new(new_addr_raw);
-                let row_bytes = new_width.checked_mul(bpp).ok_or(
-                    MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
-                )?;
+                let row_bytes =
+                    new_width
+                        .checked_mul(bpp)
+                        .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                            "2D surface row byte width overflow",
+                        ))?;
                 let total = u64::from(pitch)
                     .checked_mul(u64::from(src.height.saturating_sub(1)))
                     .and_then(|v| v.checked_add(u64::from(row_bytes)))
@@ -501,9 +501,12 @@ impl Fermi2dEngine {
                 src.width = new_width;
                 horiz_start = horiz_start.wrapping_sub(i64::from(shift_px) << 32);
             }
-            let row_bytes = src.width.checked_mul(bpp).ok_or(
-                MaxwellFrontError::InvalidEngineConfig("2D surface row byte width overflow"),
-            )?;
+            let row_bytes =
+                src.width
+                    .checked_mul(bpp)
+                    .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                        "2D surface row byte width overflow",
+                    ))?;
             if pitch < row_bytes {
                 return Err(MaxwellFrontError::InvalidEngineConfig(
                     "2D linear surface pitch smaller than row bytes",

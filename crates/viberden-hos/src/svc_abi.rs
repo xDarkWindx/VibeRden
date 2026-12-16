@@ -509,9 +509,9 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             dispatch_user_mutex_abi(spec, &ins, caller, ctx, kernel, hle_mem);
             Ok(SvcOutcome::Continue)
         }
-        SvcId::SendSyncRequest => handle_send_sync_request(
-            spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc,
-        ),
+        SvcId::SendSyncRequest => {
+            handle_send_sync_request(spec, &ins, caller, tls_va, ctx, kernel, hle_mem, host, ipc)
+        }
         SvcId::SendSyncRequestWithUserBuffer => handle_send_sync_request_with_user_buffer(
             spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
         ),
@@ -2067,6 +2067,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "test host mock uses independent boolean fault-injection flags"
+    )]
     struct MockHost {
         next_paddr: u64,
         published_batches: Vec<MappingChangeBatch>,
@@ -5065,11 +5069,16 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end SVC/IPC test exercises heap, tmem, appletOE, storage open and close"
+    )]
     fn tmem_reclaim_after_handle_storage_close_publishes_restore_batch() {
         use crate::ipc::IpcRouter;
         use crate::services::applet::ApplicationProxyService;
 
         let (mut kernel, main_t, tls) = make_kernel_and_main();
+        kernel.register_named_port("appletOE", 8).unwrap();
         let mut mem = MockMemory::default();
         mem.map_zeroed(tls, 0x1000);
         let mut host = MockHost::new();
@@ -5080,9 +5089,9 @@ mod tests {
             .unwrap();
         let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls, 1);
 
-        // 1. SetHeapSize(0x1000) -> guest heap page.
+        // 1. SetHeapSize(HOS_REGION_ALIGNMENT) -> guest heap region.
         let mut ctx = CpuContext::default();
-        ctx.x[1] = 0x1000;
+        ctx.x[1] = HOS_REGION_ALIGNMENT;
         handle_svc(
             u16::from(SvcId::SetHeapSize.as_u8()),
             main_t,
@@ -5098,7 +5107,7 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.x[0], 0);
         let heap_va = GuestVAddr::new(ctx.x[1]);
-        mem.map_zeroed(heap_va, 0x1000);
+        mem.map_zeroed(heap_va, usize::try_from(HOS_REGION_ALIGNMENT).unwrap());
 
         // 2. CreateTransferMemory(heap_va, 0x1000, NONE) -> tmem_gh.
         ctx = CpuContext::default();
@@ -5278,6 +5287,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end privileged tmem test covers both cmd 11 and cmd 12 under Perm_None"
+    )]
     fn tmem_storage_privileged_physical_read_bypasses_guest_perm_none() {
         use crate::ipc::IpcRouter;
         use crate::services::applet::ApplicationProxyService;
@@ -5335,6 +5348,7 @@ mod tests {
         }
 
         let (mut kernel, main_t, tls) = make_kernel_and_main();
+        kernel.register_named_port("appletOE", 8).unwrap();
         let mut raw_mem = MockMemory::default();
         raw_mem.map_zeroed(tls, 0x1000);
         let mut host = MockHost::new();
@@ -5345,9 +5359,9 @@ mod tests {
             .unwrap();
         let mut tls_alloc = TlsSlotAllocator::with_initial_page(tls, 1);
 
-        // Allocate two 4 KiB heap pages: page 0 for TransferMemory (NONE), page 1 for IPC B/port.
+        // Allocate heap region: page 0 for TransferMemory (NONE), page 1 for IPC B/port.
         let mut ctx = CpuContext::default();
-        ctx.x[1] = 0x2000;
+        ctx.x[1] = HOS_REGION_ALIGNMENT;
         handle_svc(
             u16::from(SvcId::SetHeapSize.as_u8()),
             main_t,
@@ -5507,16 +5521,16 @@ mod tests {
         let lac_gh = u32::from_le_bytes(out_lac[12..16].try_into().unwrap());
 
         // cmd 11 (CreateTransferMemoryStorage) must succeed despite MemoryPermission::NONE!
-        let mut raw_tmem = Vec::new();
-        raw_tmem.extend_from_slice(&1_u64.to_le_bytes());
-        raw_tmem.extend_from_slice(&4096_i64.to_le_bytes());
+        let mut tmem_req_raw = Vec::new();
+        tmem_req_raw.extend_from_slice(&1_u64.to_le_bytes());
+        tmem_req_raw.extend_from_slice(&4096_i64.to_le_bytes());
         let out_st11 = send_cmif(
             lac_gh,
             11,
             false,
             &[tmem_gh],
             &[],
-            &raw_tmem,
+            &tmem_req_raw,
             &mut mem,
             &mut kernel,
             &mut host,
@@ -5571,7 +5585,7 @@ mod tests {
             &mut tls_alloc,
         );
         let st12_gh = u32::from_le_bytes(out_st12[12..16].try_into().unwrap());
-        let out_acc12 = send_cmif(
+        let out_tacc12 = send_cmif(
             st12_gh,
             1,
             false,
@@ -5584,14 +5598,45 @@ mod tests {
             &mut router,
             &mut tls_alloc,
         );
-        let acc12_gh = u32::from_le_bytes(out_acc12[12..16].try_into().unwrap());
-        let read_out2_va = io_va.checked_add(ByteLen::new(0x200)).unwrap();
+        let tacc12_gh = u32::from_le_bytes(out_tacc12[12..16].try_into().unwrap());
+        let tacc_sz_resp = send_cmif(
+            tacc12_gh,
+            0,
+            false,
+            &[],
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        assert_eq!(
+            i64::from_le_bytes(tacc_sz_resp[32..40].try_into().unwrap()),
+            4096
+        );
+        let acc12_resp = send_cmif(
+            st12_gh,
+            0,
+            false,
+            &[],
+            &[],
+            &[],
+            &mut mem,
+            &mut kernel,
+            &mut host,
+            &mut router,
+            &mut tls_alloc,
+        );
+        let acc12_gh = u32::from_le_bytes(acc12_resp[12..16].try_into().unwrap());
+        let cmd12_read_va = io_va.checked_add(ByteLen::new(0x200)).unwrap();
         let _ = send_cmif(
             acc12_gh,
             11,
             false,
             &[],
-            &[(read_out2_va.get(), 12)],
+            &[(cmd12_read_va.get(), 12)],
             &0_i64.to_le_bytes(),
             &mut mem,
             &mut kernel,
@@ -5600,7 +5645,7 @@ mod tests {
             &mut tls_alloc,
         );
         let mut read_buf2 = [0u8; 12];
-        mem.read_bytes(read_out2_va, &mut read_buf2).unwrap();
+        mem.read_bytes(cmd12_read_va, &mut read_buf2).unwrap();
         assert_eq!(&read_buf2, b"TMEM_PHYS_OK");
     }
 }

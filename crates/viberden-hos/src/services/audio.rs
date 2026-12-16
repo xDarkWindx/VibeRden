@@ -1649,12 +1649,28 @@ impl AudioRenderer {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "audren RequestUpdate computes section header sizes and pool state transitions in one pass"
+    )]
     fn handle_request_update(
         &mut self,
         ctx: &mut IpcContext<'_>,
         req: &IpcRequest<'_>,
         auto: bool,
     ) -> IpcResponse {
+        const BEHAVIOR_OUT_STATUS_SIZE: usize = 0xB0;
+        const MEMORY_POOL_IN_PARAM_SIZE: usize = 0x20;
+        const MEMORY_POOL_OUT_STATUS_SIZE: usize = 0x10;
+        const VOICE_OUT_STATUS_SIZE: usize = 0x10;
+        const SINK_OUT_STATUS_SIZE: usize = 0x20;
+        const PERF_OUT_STATUS_SIZE: usize = 0x10;
+        const RENDER_INFO_OUT_SIZE: usize = 0x10;
+        const POOL_STATE_REQUEST_DETACH: u32 = 2;
+        const POOL_STATE_DETACHED: u32 = 3;
+        const POOL_STATE_REQUEST_ATTACH: u32 = 4;
+        const POOL_STATE_ATTACHED: u32 = 5;
+
         let Some(in_buf) = select_in_buffer(req, auto) else {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
         };
@@ -1667,7 +1683,8 @@ impl AudioRenderer {
         let Some(rev) = decode_audio_revision(in_rev) else {
             return IpcResponse::err(AUDIO_RESULT_INVALID_REVISION);
         };
-        let in_behaviour_size = usize::try_from(read_u32_le(in_buf, 0x04).unwrap_or(0)).unwrap_or(0);
+        let in_behaviour_size =
+            usize::try_from(read_u32_le(in_buf, 0x04).unwrap_or(0)).unwrap_or(0);
         let in_pool_size = usize::try_from(read_u32_le(in_buf, 0x08).unwrap_or(0)).unwrap_or(0);
         let in_voices_size = usize::try_from(read_u32_le(in_buf, 0x0C).unwrap_or(0)).unwrap_or(0);
         let in_effects_size = usize::try_from(read_u32_le(in_buf, 0x14).unwrap_or(0)).unwrap_or(0);
@@ -1696,18 +1713,6 @@ impl AudioRenderer {
         {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
-
-        const BEHAVIOR_OUT_STATUS_SIZE: usize = 0xB0;
-        const MEMORY_POOL_IN_PARAM_SIZE: usize = 0x20;
-        const MEMORY_POOL_OUT_STATUS_SIZE: usize = 0x10;
-        const VOICE_OUT_STATUS_SIZE: usize = 0x10;
-        const SINK_OUT_STATUS_SIZE: usize = 0x20;
-        const PERF_OUT_STATUS_SIZE: usize = 0x10;
-        const RENDER_INFO_OUT_SIZE: usize = 0x10;
-        const POOL_STATE_REQUEST_DETACH: u32 = 2;
-        const POOL_STATE_DETACHED: u32 = 3;
-        const POOL_STATE_REQUEST_ATTACH: u32 = 4;
-        const POOL_STATE_ATTACHED: u32 = 5;
 
         let pool_count = in_pool_size / MEMORY_POOL_IN_PARAM_SIZE;
         let out_pool_size = pool_count.saturating_mul(MEMORY_POOL_OUT_STATUS_SIZE);

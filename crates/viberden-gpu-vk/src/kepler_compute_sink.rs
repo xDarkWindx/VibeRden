@@ -695,8 +695,7 @@ fn fetch_compute_textures_2d_with_counter(
                 build_sampler_from_tsc(&tsc)?
             }
         };
-        if snapshot.tex_header_pool.address.get() == 0
-            || tic_index > snapshot.tex_header_pool.limit
+        if snapshot.tex_header_pool.address.get() == 0 || tic_index > snapshot.tex_header_pool.limit
         {
             if let Some(c) = null_tex_counter.as_deref_mut() {
                 *c = c.saturating_add(1);
@@ -3322,6 +3321,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "integration unit test covers pitch, RO SSBO, BC1, indep sampler, OOB, and zeroed TIC/TSC"
+    )]
     fn w24a_compute_pitch_ro_bc1_and_indep_sampler_guards() {
         use viberden_shader::ir::{StorageImageFormat, StorageImageHandle};
 
@@ -3486,20 +3489,24 @@ mod tests {
         assert_eq!(oob_fetched.len(), 1);
         assert_eq!((oob_fetched[0].width, oob_fetched[0].height), (1, 1));
         assert_eq!(oob_fetched[0].pixels, vec![0, 0, 0, 0]);
-        assert!(oob_ranges.is_empty());
+        assert_eq!(oob_ranges, []);
 
         // [B4] Zeroed TIC/TSC ([0u32; 8]) checked before decode -> null texture + default sampler.
         let zero_tic_va = 0x0040_0000u64;
-        let zero_tsc_va = 0x0041_0000u64;
-        bus.write_gpu(GpuVAddr::new(zero_tic_va), &[0u8; 32]).unwrap();
-        bus.write_gpu(GpuVAddr::new(zero_tsc_va), &[0u8; 32]).unwrap();
+        let null_sampler_va = 0x0041_0000u64;
+        bus.map_zero(zero_tic_va, 32);
+        bus.map_zero(null_sampler_va, 32);
+        bus.write_gpu(GpuVAddr::new(zero_tic_va), &[0u8; 32])
+            .unwrap();
+        bus.write_gpu(GpuVAddr::new(null_sampler_va), &[0u8; 32])
+            .unwrap();
         let mut zero_snap = snap;
         zero_snap.tex_header_pool = ComputeDescriptorPool {
             address: GpuVAddr::new(zero_tic_va),
             limit: 1,
         };
         zero_snap.tex_sampler_pool = ComputeDescriptorPool {
-            address: GpuVAddr::new(zero_tsc_va),
+            address: GpuVAddr::new(null_sampler_va),
             limit: 1,
         };
         let cb_zero = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
@@ -3517,7 +3524,7 @@ mod tests {
         assert_eq!(zero_fetched.len(), 1);
         assert_eq!(zero_fetched[0].pixels, vec![0, 0, 0, 0]);
         assert_eq!(zero_fetched[0].sampler, Maxwell3dSamplerConfig::default());
-        assert!(zero_ranges.is_empty());
+        assert_eq!(zero_ranges, []);
     }
 
     #[test]

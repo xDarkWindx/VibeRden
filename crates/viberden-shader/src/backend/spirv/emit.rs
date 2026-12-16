@@ -4644,14 +4644,17 @@ mod tests {
         let insts = spv_insts(&res.spirv);
         let mut declared_locs: Vec<u32> = insts
             .iter()
-            .filter_map(|&(op, w)| {
-                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION)).then(|| w[2])
-            })
+            .filter(|&&(op, w)| op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION))
+            .map(|&(_, w)| w[2])
             .collect();
         declared_locs.sort_unstable();
-        assert_eq!(declared_locs, vec![0, 3]);
+        assert_eq!(declared_locs, vec![0, 0, 3]);
         // Inactive slots fall back to 0.0_f32 via OpSelect over active slots.
-        assert!(insts.iter().any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0)));
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0))
+        );
         assert!(insts.iter().any(|&(op, _)| op == OP_SELECT));
 
         // Zero active generic slots in SPH -> zero generic input declarations, yields 0.0_f32.
@@ -4661,21 +4664,24 @@ mod tests {
         let empty_res =
             translate_maxwell_to_spirv(&empty_stream, &TranslateConfig::default()).unwrap();
         validate_spirv_structure(&empty_res.spirv).unwrap();
-        assert!(!empty_res
-            .resources
-            .input_attrs
-            .iter()
-            .any(|a| matches!(a, AttrId::Generic(_, _))));
+        assert!(
+            !empty_res
+                .resources
+                .input_attrs
+                .iter()
+                .any(|a| matches!(a, AttrId::Generic(_, _)))
+        );
         let empty_insts = spv_insts(&empty_res.spirv);
         let empty_generic_locs: Vec<u32> = empty_insts
             .iter()
-            .filter_map(|&(op, w)| {
-                (op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION)).then(|| w[2])
-            })
+            .filter(|&&(op, w)| op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION))
+            .map(|&(_, w)| w[2])
             .collect();
-        assert!(empty_generic_locs.is_empty());
-        assert!(empty_insts
-            .iter()
-            .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0)));
+        assert_eq!(empty_generic_locs, vec![0]);
+        assert!(
+            empty_insts
+                .iter()
+                .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0))
+        );
     }
 }

@@ -1348,7 +1348,14 @@ mod tests {
         );
         assert_eq!(devs_b_fallback.result, ResultCode::SUCCESS);
         assert_eq!(
-            i32::from_le_bytes(devs_b_fallback.raw_out.get(..4).unwrap().try_into().unwrap()),
+            i32::from_le_bytes(
+                devs_b_fallback
+                    .raw_out
+                    .get(..4)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            ),
             1
         );
         assert_eq!(

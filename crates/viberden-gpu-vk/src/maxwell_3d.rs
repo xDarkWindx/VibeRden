@@ -1867,8 +1867,12 @@ fn resolve_scaled_clear_rect(
 ) -> Res<Option<vk::Rect2D>> {
     let x0_i = i64::from(rect.x).max(0);
     let y0_i = i64::from(rect.y).max(0);
-    let x1_i = (i64::from(rect.x) + i64::from(rect.width)).min(i64::from(native_extent.0));
-    let y1_i = (i64::from(rect.y) + i64::from(rect.height)).min(i64::from(native_extent.1));
+    let x1_i = i64::from(rect.x)
+        .saturating_add(i64::from(rect.width))
+        .min(i64::from(native_extent.0));
+    let y1_i = i64::from(rect.y)
+        .saturating_add(i64::from(rect.height))
+        .min(i64::from(native_extent.1));
     if x1_i <= x0_i || y1_i <= y0_i {
         return Ok(None);
     }
@@ -2528,14 +2532,18 @@ fn validate_mrt_blend_attachments(
     {
         return Err(E::RecorderStateViolation("invalid_color_attachment_count"));
     }
-    if blend_states.iter().any(blend_state_uses_dual_source) {
+    if blend_states
+        .iter()
+        .copied()
+        .any(blend_state_uses_dual_source)
+    {
         if !device_limits.dual_src_blend {
             return Err(E::UnsupportedDeviceFeature(
                 "maxwell3d_dual_src_blend_unsupported",
             ));
         }
-        let max_dual_src = usize::try_from(device_limits.max_fragment_dual_src_attachments)
-            .unwrap_or(0);
+        let max_dual_src =
+            usize::try_from(device_limits.max_fragment_dual_src_attachments).unwrap_or(0);
         if target_formats.len() > max_dual_src {
             return Err(E::UnsupportedDeviceFeature(
                 "maxwell3d_dual_src_attachments_exceeded",
@@ -2784,7 +2792,7 @@ pub(crate) const fn resolve_last_geometry_stage(has_tes: bool, has_gs: bool) -> 
     }
 }
 
-pub(crate) fn blend_state_uses_dual_source(b: &BlendState) -> bool {
+pub(crate) fn blend_state_uses_dual_source(b: BlendState) -> bool {
     if !b.enable {
         return false;
     }
@@ -2797,10 +2805,7 @@ pub(crate) fn blend_state_uses_dual_source(b: &BlendState) -> bool {
                 | BlendFactor::OneMinusSrc1Alpha
         )
     };
-    is_src1(b.src_color)
-        || is_src1(b.dst_color)
-        || is_src1(b.src_alpha)
-        || is_src1(b.dst_alpha)
+    is_src1(b.src_color) || is_src1(b.dst_color) || is_src1(b.src_alpha) || is_src1(b.dst_alpha)
 }
 
 pub(crate) fn build_vertex_input_types_from_layout(
@@ -2809,9 +2814,9 @@ pub(crate) fn build_vertex_input_types_from_layout(
     let mut out = [viberden_shader::VertexInputType::Float; 32];
     for attr in &layout.attributes {
         if let Ok(loc) = usize::try_from(attr.location)
-            && loc < out.len()
+            && let Some(slot) = out.get_mut(loc)
         {
-            out[loc] = attr.format.to_shader_input_type();
+            *slot = attr.format.to_shader_input_type();
         }
     }
     out
@@ -3005,8 +3010,11 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
-    fs_cfg.dual_source_blend =
-        device_limits.dual_src_blend && blend_states.iter().any(blend_state_uses_dual_source);
+    fs_cfg.dual_source_blend = device_limits.dual_src_blend
+        && blend_states
+            .iter()
+            .copied()
+            .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = device_limits.shader_demote_to_helper_invocation;
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
@@ -3470,13 +3478,12 @@ fn select_last_geo_output_attrs<'a, T>(
     }
 }
 
+type PretranslatedStage = Option<(ShaderCacheKey, Arc<TranslateResult>)>;
+type PretranslatedStagePair = Option<(PretranslatedStage, PretranslatedStage)>;
+
 std::thread_local! {
-    static PRETRANSLATED_DRAW_STAGES: std::cell::RefCell<
-        Option<(
-            Option<(ShaderCacheKey, Arc<TranslateResult>)>,
-            Option<(ShaderCacheKey, Arc<TranslateResult>)>,
-        )>,
-    > = const { std::cell::RefCell::new(None) };
+    static PRETRANSLATED_DRAW_STAGES: std::cell::RefCell<PretranslatedStagePair> =
+        const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn with_pretranslated_draw_stages<R>(
@@ -3663,6 +3670,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         && inputs
             .blend_states
             .iter()
+            .copied()
             .any(blend_state_uses_dual_source);
     fs_cfg.demote_to_helper_invocation = inputs.device_limits.shader_demote_to_helper_invocation;
     let fs_res =
@@ -3963,7 +3971,8 @@ fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> O
     let mut max_end = 0_u64;
     for attr in &vertex_layout.attributes {
         if attr.binding == binding {
-            let attr_end = u64::from(attr.offset).checked_add(u64::from(attr.format.byte_size()))?;
+            let attr_end =
+                u64::from(attr.offset).checked_add(u64::from(attr.format.byte_size()))?;
             max_end = max_end.max(attr_end);
         }
     }
@@ -7229,12 +7238,8 @@ impl Maxwell3dVkSession {
                 if index_count == 0 || instance_count == 0 {
                     return Ok(Maxwell3dResourceReadbacks::default());
                 }
-                let ib_ok = validate_index_bounds(
-                    indices.len(),
-                    index_type,
-                    first_index,
-                    index_count,
-                )?;
+                let ib_ok =
+                    validate_index_bounds(indices.len(), index_type, first_index, index_count)?;
                 let vb_ok = validate_indexed_vertex_bounds_with_restart(
                     desc.vertex_layout,
                     desc.vertex_buffers,
@@ -7300,6 +7305,10 @@ impl Maxwell3dVkSession {
         clippy::too_many_arguments,
         reason = "internal draw submission helper takes validated dynamic state alongside transient resources"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "records full graphics draw with transient VB/IB zero-padding and descriptors"
+    )]
     fn execute_draw_with_transient(
         &mut self,
         desc: &Maxwell3dDrawDesc<'_>,
@@ -7362,31 +7371,32 @@ impl Maxwell3dVkSession {
             } = kind
             {
                 let padded_buf;
-                let ib_bytes: &[u8] = if !validate_index_bounds(
-                    indices.len(),
-                    index_type,
-                    first_index,
-                    index_count,
-                )? {
-                    let required = u64::from(first_index)
-                        .checked_add(u64::from(index_count))
-                        .and_then(|end| end.checked_mul(index_type.byte_size()))
-                        .ok_or(E::RecorderStateViolation("draw_index_buffer_oob"))?;
-                    let required_usize = usize::try_from(required)
-                        .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
-                    if required_usize > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES {
-                        return Err(E::RecorderStateViolation("draw_index_buffer_oob"));
-                    }
-                    let mut v = vec![0u8; required_usize];
-                    let copy_len = indices.len().min(required_usize);
-                    v[..copy_len].copy_from_slice(&indices[..copy_len]);
-                    padded_buf = v;
-                    &padded_buf
-                } else if indices.is_empty() {
-                    &DUMMY_ZERO_VERTEX_INDEX_BYTES[..]
-                } else {
-                    indices
-                };
+                let ib_bytes: &[u8] =
+                    if !validate_index_bounds(indices.len(), index_type, first_index, index_count)?
+                    {
+                        let required = u64::from(first_index)
+                            .checked_add(u64::from(index_count))
+                            .and_then(|end| end.checked_mul(index_type.byte_size()))
+                            .ok_or(E::RecorderStateViolation("draw_index_buffer_oob"))?;
+                        let required_usize = usize::try_from(required)
+                            .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
+                        if required_usize > viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES {
+                            return Err(E::RecorderStateViolation("draw_index_buffer_oob"));
+                        }
+                        let mut v = vec![0u8; required_usize];
+                        let copy_len = indices.len().min(required_usize);
+                        if let (Some(dst), Some(src)) =
+                            (v.get_mut(..copy_len), indices.get(..copy_len))
+                        {
+                            dst.copy_from_slice(src);
+                        }
+                        padded_buf = v;
+                        &padded_buf
+                    } else if indices.is_empty() {
+                        &DUMMY_ZERO_VERTEX_INDEX_BYTES[..]
+                    } else {
+                        indices
+                    };
                 let ib_len = u64::try_from(ib_bytes.len())
                     .map_err(|_| E::RecorderStateViolation("draw_index_buffer_oob"))?;
                 let ib =

@@ -1054,8 +1054,16 @@ mod tests {
         collect_resources(&mut prog, &mut budget).unwrap();
         assert_eq!(prog.resources.input_attrs.len(), 8);
         for comp in 0..4 {
-            assert!(prog.resources.input_attrs.contains(&AttrId::Generic(0, comp)));
-            assert!(prog.resources.input_attrs.contains(&AttrId::Generic(3, comp)));
+            assert!(
+                prog.resources
+                    .input_attrs
+                    .contains(&AttrId::Generic(0, comp))
+            );
+            assert!(
+                prog.resources
+                    .input_attrs
+                    .contains(&AttrId::Generic(3, comp))
+            );
         }
         assert!(!prog.resources.input_attrs.contains(&AttrId::Generic(1, 0)));
     }

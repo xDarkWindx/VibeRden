@@ -906,6 +906,8 @@ function Invoke-Run {
         $cliArgs = New-Object System.Collections.Generic.List[string]
         $cliArgs.Add('run')
         $cliArgs.Add($script:ResolvedGame)
+        # As the GUI does: the CLI alone defaults to the interpreter and a step limit meant for tests.
+        foreach ($arg in @('--cpu', 'dynarmic', '--max-steps', [string][uint64]::MaxValue)) { $cliArgs.Add($arg) }
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
             $cliArgs.Add($script:ResolvedSdDir)

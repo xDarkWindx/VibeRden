@@ -21,7 +21,6 @@ use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
 
 const MAX_LOG_LINES: usize = 500;
-const INTERACTIVE_MAX_STEPS: u64 = 500_000_000_000;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRFR_HEADER_SIZE: usize = 36;
 const VRIN_MAGIC: &[u8; 4] = b"VRIN";
@@ -592,7 +591,7 @@ impl CliRunner {
         let extras = CliLaunchExtras {
             frame_tcp,
             default_sd_dir: default_sd,
-            max_steps: Some(INTERACTIVE_MAX_STEPS),
+            max_steps: None,
             log_file,
             frametimes_csv,
             control_pipe,

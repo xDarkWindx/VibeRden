@@ -265,6 +265,20 @@ where
     pub fn run_until_stop_with_observer<F>(
         &mut self,
         max_steps: u64,
+        on_quantum: F,
+    ) -> Result<RunReport, RunnerError>
+    where
+        F: FnMut(RunnerQuantumProgress) -> bool,
+    {
+        self.run_until_stop_with_optional_limit(Some(max_steps), on_quantum)
+    }
+
+    /// Executes the A32 guest deterministically with an optional step limit (`None` = unlimited),
+    /// invoking `on_quantum(progress)` at each quantum boundary. Returning `true` from `on_quantum`
+    /// halts cleanly with [`StopReason::QuitRequested`].
+    pub fn run_until_stop_with_optional_limit<F>(
+        &mut self,
+        max_steps: Option<u64>,
         mut on_quantum: F,
     ) -> Result<RunReport, RunnerError>
     where
@@ -282,7 +296,9 @@ where
                 return Ok(self.build_report(StopReason::QuitRequested, total_steps));
             }
             // Pre-check `max_steps` before selecting a thread or jumping idle timers (`#50 [B]`).
-            if total_steps >= max_steps {
+            if let Some(limit) = max_steps
+                && total_steps >= limit
+            {
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
 
@@ -340,14 +356,24 @@ where
                 }
                 ts.remaining_quantum
             };
-            let steps_left = max_steps.saturating_sub(total_steps);
-            let use_step =
-                self.config.single_step || steps_left <= self.config.max_run_overshoot_guard;
-            let budget = if use_step {
-                1
-            } else {
-                remaining_quantum
-                    .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
+            let (use_step, budget) = match max_steps {
+                Some(limit) => {
+                    let steps_left = limit.saturating_sub(total_steps);
+                    let step = self.config.single_step
+                        || steps_left <= self.config.max_run_overshoot_guard;
+                    let b = if step {
+                        1
+                    } else {
+                        remaining_quantum
+                            .min(steps_left.saturating_sub(self.config.max_run_overshoot_guard))
+                    };
+                    (step, b)
+                }
+                None => {
+                    let step = self.config.single_step;
+                    let b = if step { 1 } else { remaining_quantum };
+                    (step, b)
+                }
             };
 
             self.env.set_ticks_remaining(budget);
@@ -379,7 +405,9 @@ where
             self.update_core_cursor(selected_core, thread_handle);
 
             // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
-            if total_steps >= max_steps {
+            if let Some(limit) = max_steps
+                && total_steps >= limit
+            {
                 return Ok(self.build_report(StopReason::StepLimitReached, total_steps));
             }
         }
@@ -2169,5 +2197,22 @@ mod tests {
         assert_eq!(read_u32(0x310), 0x07FF_9F00);
         assert_eq!(read_u32(0x314), 0xF800_009F);
         assert_eq!(read_u64(0x318), 0xDEAD_BEEF);
+    }
+
+    #[test]
+    fn a32_run_until_stop_with_optional_limit_none_honors_quit_requested() {
+        let (mut mc, _main_h) = make_machine(
+            Vec::new(),
+            RunnerConfig {
+                quantum_ticks: 2,
+                ticks_per_step: 1,
+                ..RunnerConfig::default()
+            },
+        );
+        let rep = mc
+            .run_until_stop_with_optional_limit(None, |p| p.total_steps >= 4)
+            .unwrap();
+        assert_eq!(rep.stop_reason, StopReason::QuitRequested);
+        assert_eq!(rep.total_steps, 4);
     }
 }

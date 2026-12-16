@@ -22,7 +22,6 @@ pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
 pub(crate) const DEFAULT_SYNTHETIC_WIDTH: u32 = 64;
 pub(crate) const DEFAULT_SYNTHETIC_HEIGHT: u32 = 64;
 pub(crate) const MAX_SYNTHETIC_FRAMES: u32 = 64;
-pub(crate) const DEFAULT_RUN_MAX_STEPS: u64 = 50_000_000;
 pub(crate) const MAX_ARGV_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,7 +161,7 @@ pub(crate) struct RunArgs {
     pub(crate) cpu: Option<CpuBackend>,
     pub(crate) sd_dir: Option<PathBuf>,
     pub(crate) argv: Option<String>,
-    pub(crate) max_steps: NonZeroU64,
+    pub(crate) max_steps: Option<NonZeroU64>,
     pub(crate) platform: Option<Platform>,
     pub(crate) json: bool,
     pub(crate) log: RunLogArgs,
@@ -229,10 +228,6 @@ pub(crate) const fn usage() -> &'static str {
 
 const fn nz32(v: u32) -> NonZeroU32 {
     NonZeroU32::MIN.saturating_add(v.saturating_sub(1))
-}
-
-const fn nz64(v: u64) -> NonZeroU64 {
-    NonZeroU64::MIN.saturating_add(v.saturating_sub(1))
 }
 
 fn next_arg<'a>(it: &mut slice::Iter<'a, String>, flag: &str) -> Result<&'a str, String> {
@@ -484,7 +479,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         cpu,
         sd_dir,
         argv,
-        max_steps: max_steps.unwrap_or(nz64(DEFAULT_RUN_MAX_STEPS)),
+        max_steps,
         platform,
         json,
         log,
@@ -1026,10 +1021,9 @@ mod tests {
     use viberden_types::Platform;
 
     use super::{
-        CliCommand, CpuBackend, DEFAULT_RUN_MAX_STEPS, DEFAULT_SYNTHETIC_FRAMES,
-        DEFAULT_SYNTHETIC_HEIGHT, DEFAULT_SYNTHETIC_WIDTH, InspectArgs, MAX_ARGV_BYTES,
-        MAX_SYNTHETIC_FRAMES, RecordArgs, ReplayArgs, RunArgs, RunLogArgs, RunTarget, TraceInput,
-        parse_args, usage,
+        CliCommand, CpuBackend, DEFAULT_SYNTHETIC_FRAMES, DEFAULT_SYNTHETIC_HEIGHT,
+        DEFAULT_SYNTHETIC_WIDTH, InspectArgs, MAX_ARGV_BYTES, MAX_SYNTHETIC_FRAMES, RecordArgs,
+        ReplayArgs, RunArgs, RunLogArgs, RunTarget, TraceInput, parse_args, usage,
     };
 
     fn args(items: &[&str]) -> Vec<String> {
@@ -1482,7 +1476,7 @@ mod tests {
                 cpu: None,
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: None,
                 json: false,
                 log: RunLogArgs::default(),
@@ -1527,7 +1521,7 @@ mod tests {
                 cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: Some(PathBuf::from("sd_root")),
                 argv: Some(String::from("--diag --all")),
-                max_steps: NonZeroU64::new(12_345).unwrap(),
+                max_steps: Some(NonZeroU64::new(12_345).unwrap()),
                 platform: Some(Platform::Switch2),
                 json: true,
                 log: RunLogArgs {
@@ -1560,7 +1554,7 @@ mod tests {
                 cpu: Some(CpuBackend::Dynarmic),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -1581,7 +1575,7 @@ mod tests {
                 cpu: None,
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: None,
                 json: false,
                 log: RunLogArgs::default(),
@@ -1609,7 +1603,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: None,
                 json: true,
                 log: RunLogArgs::default(),
@@ -1636,7 +1630,7 @@ mod tests {
                 cpu: None,
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: None,
                 json: false,
                 log: RunLogArgs {
@@ -1666,7 +1660,7 @@ mod tests {
                 cpu: None,
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(DEFAULT_RUN_MAX_STEPS).unwrap(),
+                max_steps: None,
                 platform: None,
                 json: false,
                 log: RunLogArgs {

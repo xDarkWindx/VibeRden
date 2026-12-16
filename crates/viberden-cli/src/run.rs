@@ -4021,7 +4021,7 @@ fn poll_live_input_for_observer(
 trait RunnableSingleCpu {
     fn run_until_stop_with_observer<F>(
         &mut self,
-        max_steps: u64,
+        max_steps: Option<u64>,
         on_quantum: F,
     ) -> Result<RunReport, viberden_hos::RunnerError>
     where
@@ -4035,13 +4035,13 @@ where
 {
     fn run_until_stop_with_observer<F>(
         &mut self,
-        max_steps: u64,
+        max_steps: Option<u64>,
         on_quantum: F,
     ) -> Result<RunReport, viberden_hos::RunnerError>
     where
         F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
     {
-        GuestMachine::run_until_stop_with_observer(self, max_steps, on_quantum)
+        GuestMachine::run_until_stop_with_optional_limit(self, max_steps, on_quantum)
     }
 }
 
@@ -4052,19 +4052,19 @@ where
 {
     fn run_until_stop_with_observer<F>(
         &mut self,
-        max_steps: u64,
+        max_steps: Option<u64>,
         on_quantum: F,
     ) -> Result<RunReport, viberden_hos::RunnerError>
     where
         F: FnMut(viberden_hos::RunnerQuantumProgress) -> bool,
     {
-        GuestMachineA32::run_until_stop_with_observer(self, max_steps, on_quantum)
+        GuestMachineA32::run_until_stop_with_optional_limit(self, max_steps, on_quantum)
     }
 }
 
 fn run_single_cpu_with_hid_sync<M, E: std::fmt::Display>(
     machine: &mut M,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     hid_state: &viberden_hos::HidSharedState,
     live_input: Option<&Arc<Mutex<LiveInputHub>>>,
     mut on_live_hub: impl FnMut(&mut LiveInputHub),
@@ -4077,7 +4077,7 @@ where
     let mut standalone_hid = live_input.is_none().then(HidShmPublisher::new);
     let mut hid_sync_error: Option<String> = None;
     let run_res = machine
-        .run_until_stop_with_observer(max_steps, |progress| {
+        .run_until_stop_with_observer(max_steps.into(), |progress| {
             if let Some(input_arc) = live_input {
                 if poll_live_input_for_observer(input_arc, &mut hid_sync_error, &mut on_live_hub) {
                     return true;
@@ -4102,7 +4102,7 @@ where
 #[cfg(any(test, feature = "dynarmic"))]
 fn run_verify_with_hid_sync<'h, R, C, E: std::fmt::Display>(
     session: &mut VerifySession<'h, R, C>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     hid_state: &viberden_hos::HidSharedState,
     mut write_a: impl FnMut(&[u8]) -> Result<(), E>,
     mut write_b: impl FnMut(&[u8]) -> Result<(), E>,
@@ -4114,7 +4114,7 @@ where
 {
     let mut standalone_hid = HidShmPublisher::new();
     let mut hid_sync_error: Option<String> = None;
-    let run_res = session.run_until_stop_with_observer(max_steps, |progress| {
+    let run_res = session.run_until_stop_with_observer(max_steps.into(), |progress| {
         if sync_verify_dual_hid_for_observer(
             &mut standalone_hid,
             hid_state,
@@ -4704,7 +4704,7 @@ fn execute_single_cpu_on_host<'a, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     make_core: impl FnOnce(PlatformFacts) -> Result<C, String>,
@@ -4752,7 +4752,7 @@ fn execute_single_cpu_a32_on_host<'a, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     opts: SingleCpuRuntimeOptions<'_>,
@@ -4788,7 +4788,7 @@ fn execute_single_cpu_a32_on_host_with_resources<'a, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     resources: BootHostResources<'_>,
@@ -4874,7 +4874,7 @@ where
         let hid_state = booted.service_set.hid_state();
         run_single_cpu_with_hid_sync(
             &mut machine,
-            max_steps,
+            max_steps.into(),
             hid_state.as_ref(),
             opts.live_input.as_ref(),
             |hub| {
@@ -4942,7 +4942,7 @@ fn execute_single_cpu_on_host_with_control<'a, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     opts: SingleCpuRuntimeOptions<'_>,
@@ -4978,7 +4978,7 @@ fn execute_single_cpu_on_host_with_resources<'a, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     max_run_overshoot_guard: u64,
     sd_fs: Box<dyn VirtualSdFs>,
     resources: BootHostResources<'_>,
@@ -5056,7 +5056,7 @@ where
         let hid_state = booted.service_set.hid_state();
         run_single_cpu_with_hid_sync(
             &mut machine,
-            max_steps,
+            max_steps.into(),
             hid_state.as_ref(),
             opts.live_input.as_ref(),
             |hub| {
@@ -6068,12 +6068,12 @@ where
 
     #[cfg(test)]
     fn run_until_stop(&mut self, max_steps: u64) -> Result<VerifyOutcome, String> {
-        self.run_until_stop_with_observer(max_steps, |_| false)
+        self.run_until_stop_with_observer(Some(max_steps), |_| false)
     }
 
     fn run_until_stop_with_observer<F>(
         &mut self,
-        max_steps: u64,
+        max_steps: Option<u64>,
         mut on_step: F,
     ) -> Result<VerifyOutcome, String>
     where
@@ -6089,7 +6089,9 @@ where
             if on_step(progress) {
                 return Ok(self.matched_report(StopReason::QuitRequested, total_steps));
             }
-            if total_steps >= max_steps {
+            if let Some(limit) = max_steps
+                && total_steps >= limit
+            {
                 return Ok(self.matched_report(StopReason::StepLimitReached, total_steps));
             }
 
@@ -6178,7 +6180,9 @@ where
                 };
             }
 
-            if total_steps >= max_steps {
+            if let Some(limit) = max_steps
+                && total_steps >= limit
+            {
                 return Ok(VerifyOutcome::Matched(Box::new(build_run_report(
                     &self.kernel,
                     &self.ipc,
@@ -6205,7 +6209,7 @@ fn execute_verify_dual_cpu_on_hosts<'h, R, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     sd_fs: Box<dyn VirtualSdFs>,
     make_cores: impl FnOnce(PlatformFacts) -> Result<(R, C), String>,
 ) -> Result<(VerifyOutcome, CliGpuExecDiagnostics), String>
@@ -6255,7 +6259,7 @@ fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
     dram_layout: DramLayout,
     policies: &PolicySet,
     argv: Option<&str>,
-    max_steps: u64,
+    max_steps: impl Into<Option<u64>>,
     sd_fs: Box<dyn VirtualSdFs>,
     resources: BootHostResources<'_>,
     mut opts: SingleCpuRuntimeOptions<'_>,
@@ -6360,7 +6364,7 @@ where
     let hid_state = booted.service_set.hid_state();
     let outcome = run_verify_with_hid_sync(
         &mut session,
-        max_steps,
+        max_steps.into(),
         hid_state.as_ref(),
         |buf| host_a.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
         |buf| host_b.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
@@ -8923,7 +8927,7 @@ fn execute_run_guest_backend_a32(
                 resolved.dram_layout,
                 &resolved.policies,
                 args.argv.as_deref(),
-                args.max_steps.get(),
+                args.max_steps.map(std::num::NonZeroU64::get),
                 0,
                 sd_fs,
                 resources,
@@ -8950,7 +8954,7 @@ fn execute_run_guest_backend_a32(
                         resolved.dram_layout,
                         &resolved.policies,
                         args.argv.as_deref(),
-                        args.max_steps.get(),
+                        args.max_steps.map(std::num::NonZeroU64::get),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
                         resources,
@@ -9022,7 +9026,7 @@ fn execute_run_guest_backend(
                 resolved.dram_layout,
                 &resolved.policies,
                 args.argv.as_deref(),
-                args.max_steps.get(),
+                args.max_steps.map(std::num::NonZeroU64::get),
                 0,
                 sd_fs,
                 resources,
@@ -9050,7 +9054,7 @@ fn execute_run_guest_backend(
                         resolved.dram_layout,
                         &resolved.policies,
                         args.argv.as_deref(),
-                        args.max_steps.get(),
+                        args.max_steps.map(std::num::NonZeroU64::get),
                         DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
                         sd_fs,
                         resources,
@@ -9097,7 +9101,7 @@ fn execute_run_guest_backend(
                         resolved.dram_layout,
                         &resolved.policies,
                         args.argv.as_deref(),
-                        args.max_steps.get(),
+                        args.max_steps.map(std::num::NonZeroU64::get),
                         sd_fs,
                         resources,
                         runtime,
@@ -9856,7 +9860,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: Some(sd_dir.clone()),
             argv: Some(String::from("diag --test")),
-            max_steps: NonZeroU64::new(100_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -9911,7 +9915,7 @@ mod tests {
             cpu: Some(CpuBackend::Dynarmic),
             sd_dir: Some(sd_dyn.clone()),
             argv: None,
-            max_steps: NonZeroU64::new(100_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -9932,7 +9936,7 @@ mod tests {
             cpu: Some(CpuBackend::VerifyBase),
             sd_dir: Some(sd_ver.clone()),
             argv: None,
-            max_steps: NonZeroU64::new(100_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: true,
             log: RunLogArgs::default(),
@@ -10239,7 +10243,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(100_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -10278,7 +10282,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: Some(sd_dir.clone()),
                 argv: None,
-                max_steps: NonZeroU64::new(200_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -10309,7 +10313,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(200_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -10341,7 +10345,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -10375,7 +10379,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: Some(sd_dir.clone()),
                     argv: None,
-                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -10410,7 +10414,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -11590,7 +11594,7 @@ mod tests {
             cpu: None,
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
+            max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: None,
             json: false,
             log: RunLogArgs::default(),
@@ -12172,7 +12176,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -12219,7 +12223,7 @@ mod tests {
                 cpu: Some(backend),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(200_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: true,
                 log: RunLogArgs::default(),
@@ -12272,7 +12276,7 @@ mod tests {
                 cpu: Some(backend),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(max_steps).unwrap(),
+                max_steps: Some(NonZeroU64::new(max_steps).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: true,
                 log: RunLogArgs::default(),
@@ -12350,7 +12354,7 @@ mod tests {
                     cpu,
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                     platform: None,
                     json,
                     log: RunLogArgs::default(),
@@ -12377,7 +12381,7 @@ mod tests {
             cpu: None,
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(100_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(100_000).unwrap()),
             platform: None,
             json: false,
             log: RunLogArgs::default(),
@@ -12493,7 +12497,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(1000).unwrap(),
+            max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: None,
             json: false,
             log: RunLogArgs::default(),
@@ -15953,7 +15957,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -16013,7 +16017,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(10_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(10_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -16250,7 +16254,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(50_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -16469,7 +16473,7 @@ mod tests {
                     cpu: Some(backend),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(200_000).unwrap(),
+                    max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: true,
                     log: RunLogArgs::default(),
@@ -16515,7 +16519,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(100_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(100_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -16563,7 +16567,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(100).unwrap(),
+                max_steps: Some(NonZeroU64::new(100).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -16587,7 +16591,7 @@ mod tests {
                     cpu: Some(CpuBackend::Interp),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: false,
                     log: RunLogArgs {
@@ -16696,7 +16700,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(10).unwrap(),
+            max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -16756,7 +16760,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(10).unwrap(),
+            max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -16871,7 +16875,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(10).unwrap(),
+            max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -16914,7 +16918,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(10).unwrap(),
+                max_steps: Some(NonZeroU64::new(10).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -17113,7 +17117,7 @@ mod tests {
                     cpu: Some(CpuBackend::Interp),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: false,
                     log: RunLogArgs {
@@ -17223,7 +17227,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(500_000_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -17340,7 +17344,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(200_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: true,
                 log: RunLogArgs::default(),
@@ -17360,7 +17364,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(200_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(200_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: true,
                 log: RunLogArgs::default(),
@@ -17426,7 +17430,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(500_000_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -17797,7 +17801,7 @@ mod tests {
             cpu: Some(CpuBackend::VerifyBase),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(5_000_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(5_000_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -19061,7 +19065,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
+            max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: crate::args::RunLogArgs {
@@ -19422,7 +19426,7 @@ mod tests {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
                 cpu: Some(CpuBackend::Interp),
-                max_steps: NonZeroU64::new(16).unwrap(),
+                max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
                 json: false,
@@ -19444,7 +19448,7 @@ mod tests {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
                 cpu: Some(CpuBackend::Interp),
-                max_steps: NonZeroU64::new(16).unwrap(),
+                max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
                 json: true,
@@ -20334,7 +20338,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(16).unwrap(),
+            max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: crate::args::RunLogArgs {
@@ -20528,7 +20532,7 @@ mod tests {
                 target: RunTarget::Nro(nro_path.clone()),
                 platform: Some(Platform::Switch1),
                 cpu: Some(CpuBackend::Interp),
-                max_steps: NonZeroU64::new(16).unwrap(),
+                max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
                 json: false,
@@ -20552,7 +20556,7 @@ mod tests {
                 target: RunTarget::Nro(nro_path),
                 platform: Some(Platform::Switch1),
                 cpu: Some(CpuBackend::Interp),
-                max_steps: NonZeroU64::new(16).unwrap(),
+                max_steps: Some(NonZeroU64::new(16).unwrap()),
                 argv: None,
                 sd_dir: None,
                 json: false,
@@ -20954,7 +20958,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(50_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -21003,7 +21007,7 @@ mod tests {
                 cpu: Some(CpuBackend::Dynarmic),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(50_000).unwrap(),
+                max_steps: Some(NonZeroU64::new(50_000).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -21063,7 +21067,7 @@ mod tests {
             cpu: Some(CpuBackend::VerifyBase),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(50_000).unwrap(),
+            max_steps: Some(NonZeroU64::new(50_000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -21377,7 +21381,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(16).unwrap(),
+            max_steps: Some(NonZeroU64::new(16).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: crate::args::RunLogArgs::default(),
@@ -21943,7 +21947,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -21959,7 +21963,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -22003,7 +22007,7 @@ mod tests {
                 cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -22028,7 +22032,7 @@ mod tests {
                 cpu: Some(CpuBackend::VerifyBase),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -22192,7 +22196,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: true,
                 log: RunLogArgs {
@@ -22264,7 +22268,7 @@ mod tests {
                     cpu: Some(CpuBackend::Interp),
                     sd_dir: None,
                     argv: None,
-                    max_steps: NonZeroU64::new(100).unwrap(),
+                    max_steps: Some(NonZeroU64::new(100).unwrap()),
                     platform: Some(Platform::Switch1),
                     json: false,
                     log,
@@ -22702,7 +22706,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -22734,7 +22738,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(50).unwrap(),
+            max_steps: Some(NonZeroU64::new(50).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -22902,7 +22906,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(10).unwrap(),
+            max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs::default(),
@@ -23108,7 +23112,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(10).unwrap(),
+            max_steps: Some(NonZeroU64::new(10).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -23784,7 +23788,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(1000).unwrap(),
+            max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -23885,7 +23889,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(1000).unwrap(),
+            max_steps: Some(NonZeroU64::new(1000).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -24090,7 +24094,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs {
@@ -24167,7 +24171,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -24197,7 +24201,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -24219,7 +24223,7 @@ mod tests {
                 cpu: Some(CpuBackend::Interp),
                 sd_dir: None,
                 argv: None,
-                max_steps: NonZeroU64::new(500).unwrap(),
+                max_steps: Some(NonZeroU64::new(500).unwrap()),
                 platform: Some(Platform::Switch1),
                 json: false,
                 log: RunLogArgs::default(),
@@ -24326,7 +24330,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
+            max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {
@@ -24491,7 +24495,7 @@ mod tests {
             cpu: Some(CpuBackend::Interp),
             sd_dir: None,
             argv: None,
-            max_steps: NonZeroU64::new(100).unwrap(),
+            max_steps: Some(NonZeroU64::new(100).unwrap()),
             platform: Some(Platform::Switch1),
             json: false,
             log: RunLogArgs {

@@ -1199,8 +1199,9 @@ function Invoke-Run {
         $cliArgs = New-Object System.Collections.Generic.List[string]
         $cliArgs.Add('run')
         $cliArgs.Add($script:ResolvedGame)
-        # As the GUI does: the CLI alone defaults to the interpreter and a step limit meant for tests.
-        foreach ($arg in @('--cpu', 'dynarmic', '--max-steps', [string][uint64]::MaxValue)) { $cliArgs.Add($arg) }
+        # As the GUI does: omitted `--max-steps` runs without a step limit; CLI still defaults to
+        # `--cpu dynarmic` here when running standalone without saved GUI config.
+        foreach ($arg in @('--cpu', 'dynarmic')) { $cliArgs.Add($arg) }
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
             $cliArgs.Add($script:ResolvedSdDir)
@@ -1414,8 +1415,8 @@ function Invoke-Perf {
                     Write-Warn ("PDB not found ({0}): functions may have no names." -f $pdb)
                 }
             }
-            # The CPU backend the GUI uses (the CLI alone defaults to the interpreter); the recording time is the limit.
-            $cliArgs = @('run', $script:ResolvedGame, '--cpu', 'dynarmic', '--max-steps', [string][uint64]::MaxValue)
+            # The CPU backend the GUI uses (the recording time is the limit; no `--max-steps` cap).
+            $cliArgs = @('run', $script:ResolvedGame, '--cpu', 'dynarmic')
             if ($script:ResolvedKeys) { $cliArgs += @('--keys', $script:ResolvedKeys) }
             if ($script:ResolvedSdDir) { $cliArgs += @('--sd-dir', $script:ResolvedSdDir) }
             $cliArgs += @('--control-pipe', $pipePath, '--log-file', (Join-Path $runDir 'viberden.log'))

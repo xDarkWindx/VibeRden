@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use viberden_hw_spec::{DramLayout, PlatformFacts};
 use viberden_memory_model::MappingEpochClock;
 use viberden_types::{
-    ByteLen, GUEST_PAGE_MASK, GuestVAddr, KernelObjectHandle, MappingEpoch, SlotMap, TitleId,
+    ByteLen, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GuestVAddr, KernelObjectHandle, MappingEpoch, Platform,
+    SlotMap, TitleId,
 };
 
 use crate::handle_table::{
@@ -285,6 +286,17 @@ pub enum InfoType {
     ThreadTickCount = 25,
     /// Alias region extra size (`28`).
     AliasRegionExtraSize = 28,
+    /// Switch 2 remote region start (`29`); identified from the extended SDK's
+    /// `RemoteRegionManager` (`Vibeden` `svc_info.cpp`).
+    RemoteRegionAddress = 29,
+    /// Switch 2 remote region size (`30`).
+    RemoteRegionSize = 30,
+    /// Switch 2 remote memory in use (`31`).
+    RemoteMemoryUsed = 31,
+    /// Switch 2 remote memory total (`32`).
+    RemoteMemoryTotal = 32,
+    /// Switch 2 memory mapping alignment (`33`).
+    MemoryMappingAlignment = 33,
 }
 
 impl InfoType {
@@ -319,6 +331,11 @@ impl InfoType {
             24 => Some(Self::FreeThreadCount),
             25 => Some(Self::ThreadTickCount),
             28 => Some(Self::AliasRegionExtraSize),
+            29 => Some(Self::RemoteRegionAddress),
+            30 => Some(Self::RemoteRegionSize),
+            31 => Some(Self::RemoteMemoryUsed),
+            32 => Some(Self::RemoteMemoryTotal),
+            33 => Some(Self::MemoryMappingAlignment),
             _ => None,
         }
     }
@@ -2746,6 +2763,10 @@ impl KernelState {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
         };
 
+        if let Some(response) = self.switch2_extended_info(info_type, handle, info_sub_id) {
+            return response;
+        }
+
         if info_type == InfoType::RandomEntropy {
             if handle != 0 {
                 return SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
@@ -2874,7 +2895,12 @@ impl KernelState {
             | InfoType::SystemResourceSizeUsed
             | InfoType::InitialProcessIdRange
             | InfoType::ThreadTickCount
-            | InfoType::AliasRegionExtraSize => 0,
+            | InfoType::AliasRegionExtraSize
+            | InfoType::RemoteRegionAddress
+            | InfoType::RemoteRegionSize
+            | InfoType::RemoteMemoryUsed
+            | InfoType::RemoteMemoryTotal
+            | InfoType::MemoryMappingAlignment => 0,
             InfoType::UserExceptionContextAddress => {
                 self.process_local_region.map_or(0, GuestVAddr::get)
             }
@@ -2889,6 +2915,43 @@ impl KernelState {
             }
         };
         SvcResponse::ok(SvcPayload::U64(value))
+    }
+
+    /// `GetInfo` types only the Switch 2 kernel knows (`29..=33`): there are no remote mappings,
+    /// and ordinary mappings align to the page size. `None` for every other type.
+    fn switch2_extended_info(
+        &self,
+        info_type: InfoType,
+        handle: u32,
+        info_sub_id: u64,
+    ) -> Option<SvcResponse> {
+        if !matches!(
+            info_type,
+            InfoType::RemoteRegionAddress
+                | InfoType::RemoteRegionSize
+                | InfoType::RemoteMemoryUsed
+                | InfoType::RemoteMemoryTotal
+                | InfoType::MemoryMappingAlignment
+        ) {
+            return None;
+        }
+        if self.platform.platform != Platform::Switch2 || info_sub_id != 0 {
+            return Some(SvcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE));
+        }
+        if handle != 0
+            && !matches!(
+                self.handle_table.resolve(handle),
+                Ok(ResolvedHandle::CurrentProcess)
+            )
+        {
+            return Some(SvcResponse::err(ResultCode::KERNEL_INVALID_HANDLE));
+        }
+        let value = if info_type == InfoType::MemoryMappingAlignment {
+            GUEST_PAGE_SIZE
+        } else {
+            0
+        };
+        Some(SvcResponse::ok(SvcPayload::U64(value)))
     }
 
     fn resolve_thread_handle(

@@ -1425,6 +1425,9 @@ impl<T, L> HostMemory<T, L> {
         prevalidate_va_updates(va_updates, arena_size)?;
         let prepared = prepare_translator(&self.translator)?;
         let staged_fastmem = if let Some(binding) = &self.fastmem {
+            if binding.arena.shares_physical_backing() {
+                return Err(HostMemoryError::FastmemSharedBackingUnsupported);
+            }
             Some(apply_fastmem_va_updates(
                 binding,
                 va_updates,

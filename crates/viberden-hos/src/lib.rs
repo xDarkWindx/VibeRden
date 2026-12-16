@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 pub mod container;
+pub mod guest_report;
 pub mod handle_table;
 pub mod homebrew;
 pub mod ipc;
@@ -33,6 +34,7 @@ pub use container::{
     Pfs0Archive, Pfs0Entry, Pfs0View, TicketInfo, XTS_SECTOR_SIZE, aes_128_ctr_apply, generate_kek,
     parse_common_ticket, sha256,
 };
+pub use guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats};
 pub use handle_table::{
     GuestHandle, HandleTableError, HandleTableStats, INVALID_GUEST_HANDLE, KHandleTable,
     MAX_HANDLE_TABLE_SIZE, PSEUDO_HANDLE_CURRENT_PROCESS, PSEUDO_HANDLE_CURRENT_THREAD,

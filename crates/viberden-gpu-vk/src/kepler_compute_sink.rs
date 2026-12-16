@@ -21,6 +21,7 @@ use viberden_gpu_core::maxwell::{
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
 use viberden_policy::PolicySet;
 use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageFormat};
+use viberden_shader::ir::{handle_word_offsets, read_handle};
 use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
     MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget,
@@ -327,6 +328,12 @@ fn sampler_uses_mirror_clamp(sampler: &Maxwell3dSamplerConfig) -> bool {
         || sampler.address_w == Maxwell3dAddressMode::MirrorClampToEdge
 }
 
+/// Bytes of constant buffer needed to read the texture handle at `cbuf_byte_offset`.
+fn handle_end(cbuf_byte_offset: u32) -> u32 {
+    let (first, second) = handle_word_offsets(cbuf_byte_offset);
+    first.max(second.unwrap_or(0)).saturating_add(4)
+}
+
 fn collect_required_compute_cbuf_slots(
     cbufs: &[CbufBinding],
     ssbos: &[viberden_shader::SsboBinding],
@@ -351,13 +358,13 @@ fn collect_required_compute_cbuf_slots(
     for tex in textures {
         add_slot(
             tex.cbuf_binding.unwrap_or(bindless_cb_slot),
-            tex.cbuf_byte_offset.saturating_add(4),
+            handle_end(tex.cbuf_byte_offset),
         );
     }
     for img in storage_images {
         add_slot(
             img.handle.cbuf_binding.unwrap_or(bindless_cb_slot),
-            img.handle.cbuf_byte_offset.saturating_add(4),
+            handle_end(img.handle.cbuf_byte_offset),
         );
     }
     slots
@@ -545,7 +552,9 @@ fn fetch_compute_storage_images(
             });
         }
         let cb_slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-        let handle_word = read_u32_from_cbufs(cbufs, cb_slot, img.handle.cbuf_byte_offset)?;
+        let handle_word = read_handle(img.handle.cbuf_byte_offset, |offset| {
+            read_u32_from_cbufs(cbufs, cb_slot, offset)
+        })?;
         let tic_index = handle_word & 0x000F_FFFF;
         let tic_words = read_pool_descriptor_words(
             snapshot.tex_header_pool.address,
@@ -665,7 +674,9 @@ fn fetch_compute_textures_2d_with_counter(
             });
         }
         let cb_slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
-        let handle_word = read_u32_from_cbufs(cbufs, cb_slot, tex.cbuf_byte_offset)?;
+        let handle_word = read_handle(tex.cbuf_byte_offset, |offset| {
+            read_u32_from_cbufs(cbufs, cb_slot, offset)
+        })?;
         let tic_index = handle_word & 0x000F_FFFF;
         let sampler_index = if via_header {
             tic_index

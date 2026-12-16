@@ -9,8 +9,13 @@ use crate::contract::{
 };
 use crate::frontend::maxwell::bundle::{DecodedWord, decode_bundles};
 use crate::frontend::maxwell::cfg;
-use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
+use crate::frontend::maxwell::decode::{
+    FLOW_TEST_T, MaxwellOpcode, MaxwellPredicate, decode_instruction,
+};
+use crate::frontend::maxwell::jump_table::split_jump_tables;
+use crate::frontend::maxwell::reg_origin::{CbufWord, EntryOrigins, OriginExpr, RegOrigin};
 use crate::header::MaxwellHeader;
+use crate::ir::pack_handle_pair;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{BlockId, CbufBinding, CmpOp, Inst, IrProgram, IrType, LocalId, ValueId};
 
@@ -25,6 +30,14 @@ pub struct MaxwellLowerOutput {
 
 pub(super) const REG_RZ: usize = 255;
 pub(super) const PRED_PT: u8 = 7;
+/// Condition-code zero flag, kept as one more predicate so it crosses blocks like the others.
+const FLAG_Z: u8 = 8;
+/// Condition-code sign flag.
+const FLAG_S: u8 = 9;
+/// Condition-code overflow flag.
+pub(super) const FLAG_O: u8 = 10;
+/// Predicates `P0..=P6`, `PT` and the flags above.
+const PRED_SLOTS: usize = 11;
 
 /// Unified Maxwell `SM_53` operand source form for `Reg`/`Cbuf`/`Imm20`/`Imm32` instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +76,7 @@ impl FpMods {
 struct PendingJoin {
     branch_blk: BlockId,
     saved_regs: [Option<ValueId>; 256],
-    saved_preds: [Option<ValueId>; 8],
+    saved_preds: [Option<ValueId>; PRED_SLOTS],
     saved_cc_carry: Option<ValueId>,
 }
 
@@ -120,19 +133,26 @@ pub(super) struct LowerCtx<'a> {
     zero_u32: ValueId,
     false_u1: ValueId,
     regs: [Option<ValueId>; 256],
-    preds: [Option<ValueId>; 8],
+    preds: [Option<ValueId>; PRED_SLOTS],
     cc_carry: Option<ValueId>,
     pending_joins: BTreeMap<u32, PendingJoin>,
     pub(super) unknown_mitigated: u32,
     use_locals: bool,
     reg_locals: [Option<LocalId>; 256],
-    pred_locals: [Option<LocalId>; 8],
+    pred_locals: [Option<LocalId>; PRED_SLOTS],
     cc_carry_local: Option<LocalId>,
     dirty_regs: [bool; 256],
-    dirty_preds: [bool; 8],
+    dirty_preds: [bool; PRED_SLOTS],
     dirty_cc_carry: bool,
     bindless_budget: IrPassBudget,
     bindless_memo: MemoCache<CbufBinding>,
+    /// Register origins on entry to the block being lowered, when the data-flow pass ran.
+    pub(super) entry_origins: EntryOrigins,
+    /// Set while lowering only to learn register origins: a pointer or handle of unknown origin then
+    /// yields a placeholder and the program is thrown away.
+    pub(super) probing_origins: bool,
+    /// A pointer or handle had no origin visible from its own block.
+    pub(super) origin_missing: bool,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -154,19 +174,22 @@ impl<'a> LowerCtx<'a> {
             zero_u32,
             false_u1,
             regs: [None; 256],
-            preds: [None; 8],
+            preds: [None; PRED_SLOTS],
             cc_carry: None,
             pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
             use_locals: false,
             reg_locals: [None; 256],
-            pred_locals: [None; 8],
+            pred_locals: [None; PRED_SLOTS],
             cc_carry_local: None,
             dirty_regs: [false; 256],
-            dirty_preds: [false; 8],
+            dirty_preds: [false; PRED_SLOTS],
             dirty_cc_carry: false,
             bindless_budget: IrPassBudget::new(ir_visit_budget),
             bindless_memo: MemoCache::default(),
+            entry_origins: EntryOrigins::new(),
+            probing_origins: false,
+            origin_missing: false,
         }
     }
 
@@ -190,19 +213,22 @@ impl<'a> LowerCtx<'a> {
             zero_u32: ValueId(0),
             false_u1: ValueId(0),
             regs: [None; 256],
-            preds: [None; 8],
+            preds: [None; PRED_SLOTS],
             cc_carry: None,
             pending_joins: BTreeMap::new(),
             unknown_mitigated: 0,
             use_locals: true,
             reg_locals: [None; 256],
-            pred_locals: [None; 8],
+            pred_locals: [None; PRED_SLOTS],
             cc_carry_local: None,
             dirty_regs: [false; 256],
-            dirty_preds: [false; 8],
+            dirty_preds: [false; PRED_SLOTS],
             dirty_cc_carry: false,
             bindless_budget: IrPassBudget::new(ir_visit_budget),
             bindless_memo: MemoCache::default(),
+            entry_origins: EntryOrigins::new(),
+            probing_origins: false,
+            origin_missing: false,
         }
     }
 
@@ -270,6 +296,73 @@ impl<'a> LowerCtx<'a> {
         })
     }
 
+    /// Constant buffer and handle location of the texture or image handle an instruction running under
+    /// `guard` uses.
+    ///
+    /// The second value is a byte offset or, when the guest keeps texture and sampler in separate
+    /// words and ORs them, a pair packed by [`pack_handle_pair`].
+    pub(super) fn resolve_handle_cbuf(
+        &mut self,
+        handle: ValueId,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(u32, u32), ShaderError> {
+        let handle = self.resolve_u32_under_guard(handle, guard);
+        let res = self.resolve_bindless_cbuf(handle, offset);
+        if !matches!(res, Err(ShaderError::UnsupportedFeature { .. })) {
+            return res;
+        }
+        let located = match self
+            .describe_origin(handle, guard)
+            .resolve(&self.entry_origins)
+        {
+            Some(RegOrigin::Exact(word)) => Some((word.binding, word.byte_offset)),
+            Some(RegOrigin::Pair(a, b)) => {
+                pack_handle_pair(a.byte_offset, b.byte_offset).map(|packed| (a.binding, packed))
+            }
+            Some(RegOrigin::Based(_)) | None => None,
+        };
+        if let Some(located) = located {
+            return Ok(located);
+        }
+        self.origin_missing = true;
+        if self.probing_origins {
+            return Ok((0, 0));
+        }
+        res
+    }
+
+    fn describe_origin(&self, value: ValueId, guard: Option<ValueId>) -> OriginExpr {
+        OriginExpr::of(
+            &self.program,
+            value,
+            &|local| {
+                let idx = self.reg_locals.iter().position(|&l| l == Some(local))?;
+                u8::try_from(idx).ok()
+            },
+            &|id| self.resolve_u32_under_guard(id, guard),
+        )
+    }
+
+    /// Constant-buffer word `value` is, or is an offset from.
+    pub(super) fn base_word_of(&self, value: ValueId) -> Option<CbufWord> {
+        match self
+            .describe_origin(value, None)
+            .resolve(&self.entry_origins)?
+        {
+            RegOrigin::Pair(..) => None,
+            origin => Some(origin.word()),
+        }
+    }
+
+    /// What the block just lowered leaves in the registers it touched.
+    pub(super) fn exit_origins(&self) -> BTreeMap<u8, OriginExpr> {
+        (0..=u8::MAX)
+            .zip(&self.regs)
+            .filter_map(|(reg, value)| Some((reg, self.describe_origin((*value)?, None))))
+            .collect()
+    }
+
     pub(super) const fn bindless_trace_visits(&self) -> u32 {
         self.bindless_budget.visited()
     }
@@ -335,10 +428,10 @@ impl<'a> LowerCtx<'a> {
 
     pub(super) fn reset_block_cache(&mut self) {
         self.regs = [None; 256];
-        self.preds = [None; 8];
+        self.preds = [None; PRED_SLOTS];
         self.cc_carry = None;
         self.dirty_regs = [false; 256];
-        self.dirty_preds = [false; 8];
+        self.dirty_preds = [false; PRED_SLOTS];
         self.dirty_cc_carry = false;
     }
 
@@ -357,7 +450,7 @@ impl<'a> LowerCtx<'a> {
                 );
             }
         }
-        for p in 0..usize::from(PRED_PT) {
+        for p in 0..PRED_SLOTS {
             if self.dirty_preds.get(p).copied().unwrap_or(false)
                 && let Some(val) = self.preds.get(p).copied().flatten()
             {
@@ -384,7 +477,7 @@ impl<'a> LowerCtx<'a> {
             );
         }
         self.dirty_regs = [false; 256];
-        self.dirty_preds = [false; 8];
+        self.dirty_preds = [false; PRED_SLOTS];
         self.dirty_cc_carry = false;
     }
 
@@ -462,7 +555,7 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
                 }
-                for p in 0..8 {
+                for p in 0..PRED_SLOTS {
                     let p_br = join.saved_preds.get(p).copied().flatten();
                     let p_fl = self.preds.get(p).copied().flatten();
                     if p_br != p_fl {
@@ -526,8 +619,20 @@ impl<'a> LowerCtx<'a> {
             return v;
         }
         if self.use_locals {
-            let loc = self.ensure_reg_local(idx);
-            let v = self.emit(Some(IrType::U32), Inst::LoadLocal(loc));
+            // A constant buffer does not change while the shader runs, so a register that holds one of
+            // its words on every way into this block can be read from there, with its origin visible.
+            let v = if let Some(RegOrigin::Exact(word)) = self.entry_origins.get(&reg).copied() {
+                self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding: word.binding,
+                        byte_offset: word.byte_offset,
+                    },
+                )
+            } else {
+                let loc = self.ensure_reg_local(idx);
+                self.emit(Some(IrType::U32), Inst::LoadLocal(loc))
+            };
             if let Some(slot) = self.regs.get_mut(idx) {
                 *slot = Some(v);
             }
@@ -546,7 +651,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn read_pred(&mut self, index: u8, negated: bool) -> ValueId {
-        if index >= PRED_PT {
+        if index == PRED_PT {
             return self.const_bool(!negated);
         }
         let idx = usize::from(index);
@@ -575,6 +680,151 @@ impl<'a> LowerCtx<'a> {
         } else {
             Some(self.read_pred(pred.index, pred.negated))
         }
+    }
+
+    /// Evaluates the guard predicate together with the condition-code test it carries.
+    pub(super) fn read_condition(&mut self, pred: MaxwellPredicate) -> ValueId {
+        let guard = self.guard_value(MaxwellPredicate {
+            flow_test: FLOW_TEST_T,
+            ..pred
+        });
+        match self.and_flow_test(pred.flow_test, guard) {
+            Some(cond) => cond,
+            None => self.const_bool(true),
+        }
+    }
+
+    /// Narrows `guard` by a condition-code test accepted by [`check_flow_test`].
+    ///
+    /// Formulas follow `Vibeden` `frontend/ir/ir_emitter.cpp:208` (`GetFlowTest`).
+    pub(super) fn and_flow_test(
+        &mut self,
+        flow_test: u8,
+        guard: Option<ValueId>,
+    ) -> Option<ValueId> {
+        if flow_test == FLOW_TEST_T {
+            return guard;
+        }
+        let z = self.read_pred(FLAG_Z, false);
+        let s = self.read_pred(FLAG_S, false);
+        let o = self.read_pred(FLAG_O, false);
+        let c = self.read_cc_carry();
+        let not_z = self.flag_not(z);
+        let not_s = self.flag_not(s);
+        let test = match flow_test {
+            0x01 => {
+                let negative = self.flag_and(s, not_z);
+                self.flag_xor(negative, o)
+            }
+            0x02 => self.flag_and(not_s, z),
+            0x03 => {
+                let either = self.flag_or(z, o);
+                self.flag_xor(s, either)
+            }
+            0x04 => {
+                let same = self.flag_xor(not_s, o);
+                self.flag_and(same, not_z)
+            }
+            0x05 => not_z,
+            0x06 => self.flag_xor(not_s, o),
+            0x07 => self.flag_or(not_s, not_z),
+            0x08 => self.flag_and(s, z),
+            0x09 => self.flag_xor(s, o),
+            0x0A => z,
+            0x0B => {
+                let less = self.flag_xor(s, o);
+                self.flag_or(less, z)
+            }
+            0x0C => {
+                let either = self.flag_or(z, o);
+                self.flag_xor(not_s, either)
+            }
+            0x0D => self.flag_or(s, not_z),
+            0x0E => {
+                let either = self.flag_or(not_s, z);
+                self.flag_xor(either, o)
+            }
+            0x10 => self.flag_not(o),
+            0x11 => self.flag_not(c),
+            0x12 => not_s,
+            0x13 => {
+                let not_c = self.flag_not(c);
+                self.flag_or(z, not_c)
+            }
+            0x14 => self.flag_and(c, not_z),
+            0x15 => s,
+            0x16 => c,
+            0x17 => o,
+            0x1E => self.flag_or(s, z),
+            0x1F => self.flag_and(not_s, not_z),
+            // `check_flow_test` rejects everything else before lowering gets here.
+            _ => self.const_bool(false),
+        };
+        Some(match guard {
+            Some(guard) => self.flag_and(guard, test),
+            None => test,
+        })
+    }
+
+    fn flag_not(&mut self, a: ValueId) -> ValueId {
+        self.emit(Some(IrType::U1), Inst::LogicalNot(a))
+    }
+
+    fn flag_and(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.emit(Some(IrType::U1), Inst::LogicalAnd(a, b))
+    }
+
+    fn flag_or(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.emit(Some(IrType::U1), Inst::LogicalOr(a, b))
+    }
+
+    fn flag_xor(&mut self, a: ValueId, b: ValueId) -> ValueId {
+        self.emit(Some(IrType::U1), Inst::LogicalXor(a, b))
+    }
+
+    /// Sets the zero and sign flags from an integer result.
+    pub(super) fn write_zero_sign_flags(&mut self, result: ValueId, guard: Option<ValueId>) {
+        let zero = self.const_u32(0);
+        for (flag, op, signed) in [(FLAG_Z, CmpOp::Eq, false), (FLAG_S, CmpOp::Lt, true)] {
+            let value = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op,
+                    signed,
+                    lhs: result,
+                    rhs: zero,
+                },
+            );
+            self.write_pred(flag, value, guard);
+        }
+    }
+
+    /// Sets the zero and sign flags from a float result; float ops never carry or overflow.
+    pub(super) fn write_fp_flags(&mut self, result: ValueId, guard: Option<ValueId>) {
+        let zero = self.const_f32(0.0);
+        for (flag, op) in [(FLAG_Z, CmpOp::Eq), (FLAG_S, CmpOp::Lt)] {
+            let value = self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op,
+                    ordered: true,
+                    lhs: result,
+                    rhs: zero,
+                },
+            );
+            self.write_pred(flag, value, guard);
+        }
+        let clear = self.const_bool(false);
+        self.write_pred(FLAG_O, clear, guard);
+        self.write_cc_carry(clear, guard);
+    }
+
+    /// Sets the flags of a bitwise result, which never carries or overflows.
+    pub(super) fn write_logic_flags(&mut self, result: ValueId, guard: Option<ValueId>) {
+        self.write_zero_sign_flags(result, guard);
+        let clear = self.const_bool(false);
+        self.write_pred(FLAG_O, clear, guard);
+        self.write_cc_carry(clear, guard);
     }
 
     pub(super) fn write_u32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
@@ -612,7 +862,7 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn write_pred(&mut self, index: u8, val: ValueId, guard: Option<ValueId>) {
-        if index >= PRED_PT {
+        if index == PRED_PT {
             return;
         }
         let idx = usize::from(index);
@@ -860,8 +1110,11 @@ pub(super) fn check_flow_test(
     detail: &'static str,
 ) -> Result<bool, ShaderError> {
     match raw & 0x1F {
-        0x00 => Ok(false),
-        0x0F => Ok(true),
+        // `FCSM_TR` (`0x1C`) asks for the trivial-reject state of a coarse shading unit this
+        // translator does not model; the reference answers "not rejected" too.
+        0x00 | 0x1C => Ok(false),
+        // The other `CSM_*` / `FCSM_*` tests (`0x18..=0x1D`) read state that is not tracked.
+        0x01..=0x17 | 0x1E | 0x1F => Ok(true),
         _ => Err(ShaderError::UnsupportedFeature { offset, detail }),
     }
 }
@@ -1213,9 +1466,11 @@ pub fn lower_maxwell(
         });
     }
 
+    let (code, jump_tables) = split_jump_tables(code);
     let words = decode_bundles(code)?;
     if cfg::needs_general_cfg(&words, config.demote_to_helper_invocation) {
-        let mut out = cfg::lower_maxwell_general_cfg(header, &words, config, geometry_info)?;
+        let mut out =
+            cfg::lower_maxwell_general_cfg(header, &words, &jump_tables, config, geometry_info)?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
         out.program.compute_local_size = config.compute_local_size;

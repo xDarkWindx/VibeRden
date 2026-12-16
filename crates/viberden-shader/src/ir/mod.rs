@@ -798,6 +798,43 @@ impl TexTarget {
     }
 }
 
+const HANDLE_PAIR: u32 = 1 << 31;
+
+/// Packs the byte offsets of the two halves of a texture handle that lives in two constant-buffer
+/// words into one `cbuf_byte_offset`. `None` if an offset is unaligned or past 64 KiB.
+#[must_use]
+pub const fn pack_handle_pair(first: u32, second: u32) -> Option<u32> {
+    if first > 0xFFFC || second > 0xFFFC || (first | second) & 3 != 0 {
+        return None;
+    }
+    Some(HANDLE_PAIR | (second >> 2) << 16 | first)
+}
+
+/// Byte offsets of the words whose OR is the texture handle at `cbuf_byte_offset`.
+#[must_use]
+pub const fn handle_word_offsets(cbuf_byte_offset: u32) -> (u32, Option<u32>) {
+    if cbuf_byte_offset & HANDLE_PAIR == 0 {
+        return (cbuf_byte_offset, None);
+    }
+    (
+        cbuf_byte_offset & 0xFFFF,
+        Some((cbuf_byte_offset & !HANDLE_PAIR) >> 16 << 2),
+    )
+}
+
+/// Reads the texture handle at `cbuf_byte_offset`, joining both words when it is a pair.
+pub fn read_handle<E>(
+    cbuf_byte_offset: u32,
+    mut read_word: impl FnMut(u32) -> Result<u32, E>,
+) -> Result<u32, E> {
+    let (first, second) = handle_word_offsets(cbuf_byte_offset);
+    let word = read_word(first)?;
+    match second {
+        Some(second) => Ok(word | read_word(second)?),
+        None => Ok(word),
+    }
+}
+
 /// LOD selection mode for [`Inst::SampleTex`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TexLodMode {

@@ -6,10 +6,12 @@
 
 use std::fmt;
 
+use viberden_hw_spec::maxwell::i2m_reg;
 use viberden_types::GpuVAddr;
 
 use super::{
-    EngineMethodDispatch, GpuExecError, GpuMemoryBus, MAX_GPU_VA_40_EXCLUSIVE, RegisterBank,
+    EngineMethodDispatch, GpuExecError, GpuMemoryBus, I2mUploadOp, MAX_GPU_VA_40_EXCLUSIVE,
+    MaxwellI2mState, RegisterBank,
 };
 
 /// Number of 32-bit register words in Kepler/Maxwell Compute (`0xB1C0`).
@@ -83,6 +85,9 @@ pub mod maxwell_compute_reg {
 pub enum QmdVersion {
     /// Maxwell QMD v0.6 (`qmd_major_version = 0`, `qmd_version = 6`, class `0xB1C0`).
     V0_6,
+    /// Maxwell QMD v1.7 (class `0xB1C0`), written by NVN. Every field decoded here sits where v0.6
+    /// has it (`clb1c0qmd.h` `NVB1C0_QMDV01_07`).
+    V1_7,
     /// Volta/Turing QMD v2.2 (`qmd_major_version = 2`, `qmd_version = 2`).
     V2_2,
 }
@@ -154,7 +159,7 @@ pub struct QmdDescriptor {
 pub enum QmdDecodeError {
     /// Byte slice length was not exactly [`QMD_BYTE_SIZE`] (256 bytes).
     InvalidByteLength(usize),
-    /// QMD `(major, minor)` version is neither v0.6 nor v2.2.
+    /// QMD `(major, minor)` version is none of v0.6, v1.7 and v2.2.
     UnsupportedVersion {
         /// Major version nibble (`word 18` bits `[7:4]`).
         major: u8,
@@ -201,6 +206,19 @@ impl fmt::Display for QmdDecodeError {
 
 impl std::error::Error for QmdDecodeError {}
 
+impl QmdDecodeError {
+    /// Short reason for the error counters, which group by static text.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::InvalidByteLength(_) => "compute QMD has the wrong length",
+            Self::UnsupportedVersion { .. } => "compute QMD version not supported",
+            Self::ZeroBlockDimension(_) => "compute QMD has an empty workgroup",
+            Self::ZeroGridDimension(_) => "compute QMD has an empty grid",
+            Self::InvalidAddress { .. } => "compute QMD address exceeds 40-bit GPU VA",
+        }
+    }
+}
+
 /// Decoded compute descriptor pool (`TEX_HEADER_POOL` or `TEX_SAMPLER_POOL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ComputeDescriptorPool {
@@ -239,6 +257,12 @@ pub trait KeplerComputeSink {
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
+
+    /// Called when this operation failed. Returning `true` means the failure was recorded and only
+    /// this operation is lost; the default `false` rejects the rest of the submission.
+    fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+        false
+    }
 }
 
 /// Default fail-closed compute sink used when no compute backend is attached.
@@ -303,6 +327,7 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
     let qmd_major_version = trunc_u8(w18.wrapping_shr(4) & 0xF);
     let version = match (qmd_major_version, qmd_version) {
         (0, 6) => QmdVersion::V0_6,
+        (1, 7) => QmdVersion::V1_7,
         (2, 2) => QmdVersion::V2_2,
         _ => {
             return Err(QmdDecodeError::UnsupportedVersion {
@@ -340,7 +365,7 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
         barrier_count,
         register_count,
     ) = match version {
-        QmdVersion::V0_6 => decode_qmd_v0_6_fields(words, cb_valid_mask),
+        QmdVersion::V0_6 | QmdVersion::V1_7 => decode_qmd_v0_6_fields(words, cb_valid_mask),
         QmdVersion::V2_2 => decode_qmd_v2_2_fields(words, cb_valid_mask)?,
     };
 
@@ -504,6 +529,7 @@ pub const fn should_dispatch_compute(method: u16, argument: u32) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct MaxwellComputeEngine {
     regs: RegisterBank<MAXWELL_COMPUTE_REG_COUNT, MAXWELL_COMPUTE_DIRTY_WORDS>,
+    upload: MaxwellI2mState,
 }
 
 /// Alias matching NVIDIA's `GK104` / `KeplerCompute` class name (`0xB1C0`).
@@ -515,7 +541,27 @@ impl MaxwellComputeEngine {
     pub fn new() -> Self {
         Self {
             regs: RegisterBank::new(),
+            upload: MaxwellI2mState::default(),
         }
+    }
+
+    /// Feeds the inline-to-memory block this class shares with the 3D and I2M classes.
+    ///
+    /// Returns `None` when `dispatch` is not one of its methods, otherwise the upload that this
+    /// word completed, if any.
+    pub fn call_upload_method(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        max_upload_bytes: usize,
+    ) -> Result<Option<Option<I2mUploadOp>>, GpuExecError> {
+        if !(i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA).contains(&dispatch.method) {
+            return Ok(None);
+        }
+        let _ = self.regs.write(dispatch.method, dispatch.argument)?;
+        let upload =
+            self.upload
+                .call_method(dispatch.method, dispatch.argument, max_upload_bytes)?;
+        Ok(Some(upload.map(|(op, _range)| op)))
     }
 
     /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` without a compute sink.
@@ -549,9 +595,13 @@ impl MaxwellComputeEngine {
             let qmd_va = self.launch_desc_address()?;
             let mut qmd_bytes = [0_u8; QMD_BYTE_SIZE];
             bus.read_gpu(qmd_va, &mut qmd_bytes)?;
-            let snapshot = self.build_dispatch_snapshot(&qmd_bytes)?;
-            sink.dispatch(&snapshot, bus)?;
-            return Ok(true);
+            let done = self
+                .build_dispatch_snapshot(&qmd_bytes)
+                .and_then(|snapshot| sink.dispatch(&snapshot, bus));
+            return match done {
+                Err(err) if !sink.skip_failed(&err) => Err(err),
+                done => Ok(done.is_ok()),
+            };
         }
         Ok(false)
     }
@@ -585,7 +635,7 @@ impl MaxwellComputeEngine {
     ) -> Result<KeplerComputeDispatchSnapshot, GpuExecError> {
         let launch_desc_address = self.launch_desc_address()?;
         let qmd = decode_qmd_bytes(qmd_bytes)
-            .map_err(|_| GpuExecError::InvalidSurface("invalid compute QMD descriptor"))?;
+            .map_err(|err| GpuExecError::InvalidSurface(err.reason()))?;
 
         let program_address = match qmd.program {
             QmdProgramLocation::Offset(offset) => {

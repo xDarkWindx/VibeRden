@@ -1,0 +1,302 @@
+//! Which constant-buffer pointer or handle a register comes from, followed across basic blocks.
+//!
+//! A shader with loops keeps registers in function-scope locals, so the SSA walk stops at the block
+//! boundary: a pointer loaded before a loop and used inside it has no visible origin. This forward
+//! data-flow pass answers it. The program is lowered once to learn what each block leaves in each
+//! register, the answers are propagated to a fixed point, and the second lowering starts every block
+//! knowing its origins.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::ir::{Inst, IrProgram, LocalId, ValueId};
+
+const MAX_EXPR_DEPTH: u32 = 12;
+
+/// Byte range of constant buffer 0 where NVN keeps its storage buffer descriptors, 16 bytes each
+/// (`Vibeden` `global_memory_to_storage_buffer_pass.cpp`).
+const NVN_DESCRIPTORS: std::ops::Range<u32> = 0x110..0x610;
+
+/// A 32-bit word of a constant buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CbufWord {
+    pub(super) binding: u32,
+    pub(super) byte_offset: u32,
+}
+
+impl CbufWord {
+    fn is_nvn_descriptor(self) -> bool {
+        self.binding == 0
+            && NVN_DESCRIPTORS.contains(&self.byte_offset)
+            && self.byte_offset & 8 == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegOrigin {
+    /// The value is this word.
+    Exact(CbufWord),
+    /// The value is this word plus something computed at run time.
+    Based(CbufWord),
+    /// The value is the bitwise OR of two different words of one constant buffer.
+    Pair(CbufWord, CbufWord),
+}
+
+impl RegOrigin {
+    pub(super) const fn word(self) -> CbufWord {
+        match self {
+            Self::Exact(word) | Self::Based(word) | Self::Pair(word, _) => word,
+        }
+    }
+}
+
+/// Origins of the registers on entry to one block.
+pub(super) type EntryOrigins = BTreeMap<u8, RegOrigin>;
+
+/// What a block leaves in a register, in terms of the registers it was entered with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum OriginExpr {
+    Unrelated,
+    Word(CbufWord),
+    Register(u8),
+    Sum(Box<OriginExpr>, Box<OriginExpr>),
+    Joined(Box<OriginExpr>, Box<OriginExpr>),
+    Either(Box<OriginExpr>, Box<OriginExpr>),
+}
+
+impl OriginExpr {
+    /// Describes `value`, resolving loads of register locals through `reg_of`. `simplify` may replace
+    /// a value by an equivalent one before it is looked at.
+    pub(super) fn of(
+        program: &IrProgram,
+        value: ValueId,
+        reg_of: &dyn Fn(LocalId) -> Option<u8>,
+        simplify: &dyn Fn(ValueId) -> ValueId,
+    ) -> Self {
+        Self::at_depth(program, value, reg_of, simplify, 0)
+    }
+
+    fn at_depth(
+        program: &IrProgram,
+        value: ValueId,
+        reg_of: &dyn Fn(LocalId) -> Option<u8>,
+        simplify: &dyn Fn(ValueId) -> ValueId,
+        depth: u32,
+    ) -> Self {
+        if depth >= MAX_EXPR_DEPTH {
+            return Self::Unrelated;
+        }
+        let sub = |id| {
+            Box::new(Self::at_depth(
+                program,
+                id,
+                reg_of,
+                simplify,
+                depth.saturating_add(1),
+            ))
+        };
+        match program.get_inst(simplify(value)).map(|n| &n.inst) {
+            Some(&Inst::LoadCbuf {
+                binding,
+                byte_offset,
+            }) => Self::Word(CbufWord {
+                binding,
+                byte_offset,
+            }),
+            Some(&Inst::LoadLocal(local)) => reg_of(local).map_or(Self::Unrelated, Self::Register),
+            Some(&(Inst::BitcastU32ToF32(src) | Inst::BitcastF32ToU32(src))) => *sub(src),
+            Some(&Inst::IAdd(a, b)) => match (*sub(a), *sub(b)) {
+                (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
+                (a, b) => Self::Sum(Box::new(a), Box::new(b)),
+            },
+            Some(&Inst::BitOr(a, b)) => match (*sub(a), *sub(b)) {
+                (Self::Unrelated, _) | (_, Self::Unrelated) => Self::Unrelated,
+                (a, b) => Self::Joined(Box::new(a), Box::new(b)),
+            },
+            Some(&Inst::Select {
+                if_true, if_false, ..
+            }) => match (*sub(if_true), *sub(if_false)) {
+                (Self::Unrelated, Self::Unrelated) => Self::Unrelated,
+                (a, b) => Self::Either(Box::new(a), Box::new(b)),
+            },
+            _ => Self::Unrelated,
+        }
+    }
+
+    /// Origin of the described value given the origins on entry.
+    pub(super) fn resolve(&self, entry: &EntryOrigins) -> Option<RegOrigin> {
+        self.eval(&|reg| entry.get(&reg).copied().map_or(Fact::None, Fact::Known))
+            .known()
+    }
+
+    fn eval(&self, entry: &dyn Fn(u8) -> Fact) -> Fact {
+        match self {
+            Self::Unrelated => Fact::None,
+            Self::Word(word) => Fact::Known(RegOrigin::Exact(*word)),
+            Self::Register(reg) => entry(*reg),
+            Self::Sum(a, b) => match (a.eval(entry), b.eval(entry)) {
+                (Fact::Unvisited, _) | (_, Fact::Unvisited) => Fact::Unvisited,
+                (Fact::None, Fact::None) => Fact::None,
+                (Fact::Known(one), Fact::None) | (Fact::None, Fact::Known(one)) => {
+                    Fact::Known(RegOrigin::Based(one.word()))
+                }
+                // An index can come from a constant buffer too: only the descriptor is the pointer.
+                (Fact::Known(a), Fact::Known(b)) => {
+                    match (a.word().is_nvn_descriptor(), b.word().is_nvn_descriptor()) {
+                        (true, false) => Fact::Known(RegOrigin::Based(a.word())),
+                        (false, true) => Fact::Known(RegOrigin::Based(b.word())),
+                        _ => Fact::None,
+                    }
+                }
+            },
+            Self::Joined(a, b) => match (a.eval(entry), b.eval(entry)) {
+                (Fact::Unvisited, _) | (_, Fact::Unvisited) => Fact::Unvisited,
+                (Fact::Known(RegOrigin::Exact(a)), Fact::Known(RegOrigin::Exact(b)))
+                    if a.binding == b.binding =>
+                {
+                    Fact::Known(match a.byte_offset.cmp(&b.byte_offset) {
+                        Ordering::Less => RegOrigin::Pair(a, b),
+                        Ordering::Equal => RegOrigin::Exact(a),
+                        Ordering::Greater => RegOrigin::Pair(b, a),
+                    })
+                }
+                _ => Fact::None,
+            },
+            Self::Either(a, b) => a.eval(entry).meet(b.eval(entry)),
+        }
+    }
+}
+
+/// Lattice of the data-flow pass: every step moves down, so it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fact {
+    Unvisited,
+    Known(RegOrigin),
+    None,
+}
+
+impl Fact {
+    fn meet(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unvisited, x) | (x, Self::Unvisited) => x,
+            (Self::Known(a), Self::Known(b)) if a == b => self,
+            (Self::Known(a), Self::Known(b)) if a.word() == b.word() => {
+                Self::Known(RegOrigin::Based(a.word()))
+            }
+            _ => Self::None,
+        }
+    }
+
+    const fn known(self) -> Option<RegOrigin> {
+        match self {
+            Self::Known(origin) => Some(origin),
+            Self::Unvisited | Self::None => None,
+        }
+    }
+}
+
+/// One basic block: the registers it touched and where it can go.
+#[derive(Debug, Default)]
+pub(super) struct BlockFlow {
+    pub(super) exits: BTreeMap<u8, OriginExpr>,
+    pub(super) successors: Vec<u32>,
+}
+
+/// Propagates origins from block 0, where nothing is known, until nothing changes.
+pub(super) fn solve(blocks: &[BlockFlow]) -> Vec<EntryOrigins> {
+    let mut entry = vec![[Fact::Unvisited; 256]; blocks.len()];
+    if let Some(first) = entry.first_mut() {
+        *first = [Fact::None; 256];
+    }
+    let mut queue = VecDeque::from([0_usize]);
+    while let Some(idx) = queue.pop_front() {
+        let (Some(block), Some(state)) = (blocks.get(idx), entry.get(idx).copied()) else {
+            continue;
+        };
+        let at_entry = |reg: u8| state.get(usize::from(reg)).copied().unwrap_or(Fact::None);
+        let mut exit = state;
+        for (&reg, expr) in &block.exits {
+            if let Some(slot) = exit.get_mut(usize::from(reg)) {
+                *slot = expr.eval(&at_entry);
+            }
+        }
+        for &succ in &block.successors {
+            let succ = usize::try_from(succ).unwrap_or(usize::MAX);
+            let Some(target) = entry.get_mut(succ) else {
+                continue;
+            };
+            let mut changed = false;
+            for (slot, fact) in target.iter_mut().zip(exit) {
+                let met = slot.meet(fact);
+                changed |= met != *slot;
+                *slot = met;
+            }
+            if changed && !queue.contains(&succ) {
+                queue.push_back(succ);
+            }
+        }
+    }
+    entry
+        .iter()
+        .map(|facts| {
+            (0..=u8::MAX)
+                .zip(facts)
+                .filter_map(|(reg, fact)| fact.known().map(|origin| (reg, origin)))
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockFlow, CbufWord, OriginExpr, RegOrigin, solve};
+
+    const LO: CbufWord = CbufWord {
+        binding: 0,
+        byte_offset: 0x310,
+    };
+    const INDEX: CbufWord = CbufWord {
+        binding: 2,
+        byte_offset: 0x40,
+    };
+
+    fn block(exits: &[(u8, OriginExpr)], successors: &[u32]) -> BlockFlow {
+        BlockFlow {
+            exits: exits.iter().cloned().collect(),
+            successors: successors.to_vec(),
+        }
+    }
+
+    fn sum(a: OriginExpr, b: OriginExpr) -> OriginExpr {
+        OriginExpr::Sum(Box::new(a), Box::new(b))
+    }
+
+    #[test]
+    fn origins_cross_blocks_loops_and_disagreements() {
+        use OriginExpr::{Register, Unrelated, Word};
+        // 0 -> 1 <-> 2, 1 -> 3. R1 is a pointer the loop advances, R2 one it leaves alone, R3 differs
+        // between the two ways into block 1, R4 is an index that also lives in a constant buffer.
+        let blocks = [
+            block(
+                &[
+                    (1, Word(LO)),
+                    (2, Word(LO)),
+                    (3, Word(LO)),
+                    (4, Word(INDEX)),
+                ],
+                &[1],
+            ),
+            block(&[(5, sum(Register(4), Register(2)))], &[2, 3]),
+            block(&[(1, sum(Register(1), Unrelated)), (3, Word(INDEX))], &[1]),
+            block(&[], &[]),
+        ];
+        let entry = solve(&blocks);
+        assert!(entry[0].is_empty());
+        for at in [1, 2, 3] {
+            assert_eq!(entry[at].get(&1), Some(&RegOrigin::Based(LO)), "block {at}");
+            assert_eq!(entry[at].get(&2), Some(&RegOrigin::Exact(LO)), "block {at}");
+            assert_eq!(entry[at].get(&3), None, "block {at}");
+        }
+        assert_eq!(entry[3].get(&5), Some(&RegOrigin::Based(LO)));
+    }
+}

@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, OutObject, ServiceCmdMeta,
-    ServiceCmdStatus, ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
 };
 use crate::result::ResultCode;
 use crate::services::romfs::VirtualStorage;
@@ -25,6 +25,12 @@ use crate::services::sd_fs::{
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 use crate::services::time::SessionClock;
+
+/// Largest single file or storage read (`128 MiB`).
+///
+/// Host-side safety bound, not a Horizon limit: titles read whole asset files in one request, far
+/// past the generic IPC copy cap.
+const MAX_STORAGE_READ_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum number of distinct `(SaveDataSpaceId, SaveDataAttribute)` ephemeral save-data
 /// namespaces tracked per session.
@@ -1478,7 +1484,7 @@ impl FileHandle {
         if size > out_cap {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         }
-        if size > MAX_BUFFER_COPY_BYTES_PER_DESC {
+        if size > MAX_STORAGE_READ_BYTES {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
 
@@ -1790,7 +1796,7 @@ impl StorageHandle {
         if size > out_cap {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         }
-        if size > MAX_BUFFER_COPY_BYTES_PER_DESC {
+        if size > MAX_STORAGE_READ_BYTES {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
         let Some(end) = offset.checked_add(size_u64) else {
@@ -2643,9 +2649,9 @@ mod tests {
             ResultCode::FS_INVALID_SIZE
         );
 
-        // [B1] Read with size > MAX_BUFFER_COPY_BYTES_PER_DESC (17 MiB) returns KERNEL_OUT_OF_MEMORY
+        // [B1] Read with size > MAX_STORAGE_READ_BYTES returns KERNEL_OUT_OF_MEMORY
         // cleanly without allocating.
-        let huge_size = i64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).expect("fits i64") + 1;
+        let huge_size = i64::try_from(MAX_STORAGE_READ_BYTES).expect("fits i64") + 1;
         let huge_b = BufferDescriptorABW {
             address: BUF_B0_VA,
             size: u64::try_from(huge_size).expect("fits u64"),
@@ -3506,7 +3512,7 @@ mod tests {
         let proxy_dbg = format!("{:?}", FileSystemProxy::new());
         assert!(proxy_dbg.contains("FileSystemProxy"));
 
-        let max_len = super::MAX_BUFFER_COPY_BYTES_PER_DESC;
+        let max_len = super::MAX_STORAGE_READ_BYTES;
         let big_handle = super::StorageHandle::new(Arc::new(ZeroFillStorage(
             u64::try_from(max_len + 16).unwrap(),
         )));

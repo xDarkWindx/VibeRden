@@ -207,6 +207,43 @@ pub enum Maxwell3dVertexFormat {
     Sint32x2,
     Sint32x3,
     Sint32x4,
+    // Remaining formats of `Vibeden` `maxwell_to_vk.cpp` (`VertexFormat`)
+    Unorm8x3,
+    Unorm16x3,
+    Unorm1010102,
+    Snorm8x1,
+    Snorm8x2,
+    Snorm8x3,
+    Snorm16x1,
+    Snorm16x3,
+    Snorm1010102,
+    Uint8x3,
+    Uint16x3,
+    Uint1010102,
+    Sint8x3,
+    Sint16x3,
+    Sint1010102,
+    Uscaled8x1,
+    Uscaled8x2,
+    Uscaled8x3,
+    Uscaled8x4,
+    Uscaled16x1,
+    Uscaled16x2,
+    Uscaled16x3,
+    Uscaled16x4,
+    Uscaled1010102,
+    Sscaled8x1,
+    Sscaled8x2,
+    Sscaled8x3,
+    Sscaled8x4,
+    Sscaled16x1,
+    Sscaled16x2,
+    Sscaled16x3,
+    Sscaled16x4,
+    Sscaled1010102,
+    Half1,
+    Half3,
+    Float111110,
 }
 
 impl Maxwell3dVertexFormat {
@@ -214,13 +251,25 @@ impl Maxwell3dVertexFormat {
     #[must_use]
     pub const fn byte_size(self) -> u32 {
         match self {
-            Self::Unorm8x1 | Self::Uint8x1 | Self::Sint8x1 => 1,
+            Self::Unorm8x1
+            | Self::Uint8x1
+            | Self::Sint8x1
+            | Self::Snorm8x1
+            | Self::Uscaled8x1
+            | Self::Sscaled8x1 => 1,
             Self::Unorm8x2
             | Self::Unorm16x1
             | Self::Uint8x2
             | Self::Uint16x1
             | Self::Sint8x2
-            | Self::Sint16x1 => 2,
+            | Self::Sint16x1
+            | Self::Snorm8x2
+            | Self::Snorm16x1
+            | Self::Uscaled8x2
+            | Self::Uscaled16x1
+            | Self::Sscaled8x2
+            | Self::Sscaled16x1
+            | Self::Half1 => 2,
             Self::Float1
             | Self::Half2
             | Self::Unorm8x4
@@ -233,7 +282,18 @@ impl Maxwell3dVertexFormat {
             | Self::Uint32x1
             | Self::Sint8x4
             | Self::Sint16x2
-            | Self::Sint32x1 => 4,
+            | Self::Sint32x1
+            | Self::Unorm1010102
+            | Self::Snorm1010102
+            | Self::Uint1010102
+            | Self::Sint1010102
+            | Self::Uscaled8x4
+            | Self::Uscaled16x2
+            | Self::Uscaled1010102
+            | Self::Sscaled8x4
+            | Self::Sscaled16x2
+            | Self::Sscaled1010102
+            | Self::Float111110 => 4,
             Self::Float2
             | Self::Half4
             | Self::Unorm16x4
@@ -241,7 +301,22 @@ impl Maxwell3dVertexFormat {
             | Self::Uint16x4
             | Self::Uint32x2
             | Self::Sint16x4
-            | Self::Sint32x2 => 8,
+            | Self::Sint32x2
+            | Self::Uscaled16x4
+            | Self::Sscaled16x4 => 8,
+            Self::Unorm8x3
+            | Self::Snorm8x3
+            | Self::Uint8x3
+            | Self::Sint8x3
+            | Self::Uscaled8x3
+            | Self::Sscaled8x3 => 3,
+            Self::Unorm16x3
+            | Self::Snorm16x3
+            | Self::Uint16x3
+            | Self::Sint16x3
+            | Self::Uscaled16x3
+            | Self::Sscaled16x3
+            | Self::Half3 => 6,
             Self::Float3 | Self::Uint32x3 | Self::Sint32x3 => 12,
             Self::Float4 | Self::Uint32x4 | Self::Sint32x4 => 16,
         }
@@ -260,6 +335,9 @@ impl Maxwell3dVertexFormat {
             | Self::Uint32x1
             | Self::Uint32x2
             | Self::Uint32x3
+            | Self::Uint8x3
+            | Self::Uint16x3
+            | Self::Uint1010102
             | Self::Uint32x4 => viberden_shader::VertexInputType::Uint,
             Self::Sint8x1
             | Self::Sint8x2
@@ -270,6 +348,9 @@ impl Maxwell3dVertexFormat {
             | Self::Sint32x1
             | Self::Sint32x2
             | Self::Sint32x3
+            | Self::Sint8x3
+            | Self::Sint16x3
+            | Self::Sint1010102
             | Self::Sint32x4 => viberden_shader::VertexInputType::Sint,
             _ => viberden_shader::VertexInputType::Float,
         }
@@ -313,6 +394,42 @@ impl Maxwell3dVertexFormat {
             Self::Sint32x2 => vk::Format::R32G32_SINT,
             Self::Sint32x3 => vk::Format::R32G32B32_SINT,
             Self::Sint32x4 => vk::Format::R32G32B32A32_SINT,
+            Self::Unorm8x3 => vk::Format::R8G8B8_UNORM,
+            Self::Unorm16x3 => vk::Format::R16G16B16_UNORM,
+            Self::Unorm1010102 => vk::Format::A2B10G10R10_UNORM_PACK32,
+            Self::Snorm8x1 => vk::Format::R8_SNORM,
+            Self::Snorm8x2 => vk::Format::R8G8_SNORM,
+            Self::Snorm8x3 => vk::Format::R8G8B8_SNORM,
+            Self::Snorm16x1 => vk::Format::R16_SNORM,
+            Self::Snorm16x3 => vk::Format::R16G16B16_SNORM,
+            Self::Snorm1010102 => vk::Format::A2B10G10R10_SNORM_PACK32,
+            Self::Uint8x3 => vk::Format::R8G8B8_UINT,
+            Self::Uint16x3 => vk::Format::R16G16B16_UINT,
+            Self::Uint1010102 => vk::Format::A2B10G10R10_UINT_PACK32,
+            Self::Sint8x3 => vk::Format::R8G8B8_SINT,
+            Self::Sint16x3 => vk::Format::R16G16B16_SINT,
+            Self::Sint1010102 => vk::Format::A2B10G10R10_SINT_PACK32,
+            Self::Uscaled8x1 => vk::Format::R8_USCALED,
+            Self::Uscaled8x2 => vk::Format::R8G8_USCALED,
+            Self::Uscaled8x3 => vk::Format::R8G8B8_USCALED,
+            Self::Uscaled8x4 => vk::Format::R8G8B8A8_USCALED,
+            Self::Uscaled16x1 => vk::Format::R16_USCALED,
+            Self::Uscaled16x2 => vk::Format::R16G16_USCALED,
+            Self::Uscaled16x3 => vk::Format::R16G16B16_USCALED,
+            Self::Uscaled16x4 => vk::Format::R16G16B16A16_USCALED,
+            Self::Uscaled1010102 => vk::Format::A2B10G10R10_USCALED_PACK32,
+            Self::Sscaled8x1 => vk::Format::R8_SSCALED,
+            Self::Sscaled8x2 => vk::Format::R8G8_SSCALED,
+            Self::Sscaled8x3 => vk::Format::R8G8B8_SSCALED,
+            Self::Sscaled8x4 => vk::Format::R8G8B8A8_SSCALED,
+            Self::Sscaled16x1 => vk::Format::R16_SSCALED,
+            Self::Sscaled16x2 => vk::Format::R16G16_SSCALED,
+            Self::Sscaled16x3 => vk::Format::R16G16B16_SSCALED,
+            Self::Sscaled16x4 => vk::Format::R16G16B16A16_SSCALED,
+            Self::Sscaled1010102 => vk::Format::A2B10G10R10_SSCALED_PACK32,
+            Self::Half1 => vk::Format::R16_SFLOAT,
+            Self::Half3 => vk::Format::R16G16B16_SFLOAT,
+            Self::Float111110 => vk::Format::B10G11R11_UFLOAT_PACK32,
         }
     }
 }
@@ -1133,17 +1250,15 @@ pub const fn map_zeta_format_to_host_depth(
     format: MaxwellZetaFormat,
 ) -> Result<MaxwellDepthFormat, UnsupportedHostFormatReason> {
     match format {
-        MaxwellZetaFormat::Z24UnormS8Uint | MaxwellZetaFormat::S8Z24Unorm => {
-            Ok(MaxwellDepthFormat::D24UnormS8Uint)
-        }
+        MaxwellZetaFormat::Z24UnormS8Uint
+        | MaxwellZetaFormat::S8Z24Unorm
+        | MaxwellZetaFormat::X8Z24Unorm
+        | MaxwellZetaFormat::V8Z24Unorm => Ok(MaxwellDepthFormat::D24UnormS8Uint),
+        // `f32` holds every 16-bit depth value, so one host format serves both.
         MaxwellZetaFormat::Z32Float
+        | MaxwellZetaFormat::Z16Unorm
         | MaxwellZetaFormat::S8Uint
         | MaxwellZetaFormat::Z32FloatX24S8Uint => Ok(MaxwellDepthFormat::D32SfloatS8Uint),
-        MaxwellZetaFormat::Z16Unorm
-        | MaxwellZetaFormat::X8Z24Unorm
-        | MaxwellZetaFormat::V8Z24Unorm => {
-            Err(UnsupportedHostFormatReason::ZetaFormatNotImplemented)
-        }
     }
 }
 
@@ -1258,6 +1373,13 @@ pub const fn map_tic_format_to_vk(
                 )
             ) =>
         {
+            Ok(vk::Format::D32_SFLOAT)
+        }
+        // Depth with stencil: only the depth half is sampled, converted to float on upload.
+        0x29 if !srgb && matches!((c0, c1), (ComponentType::Uint, ComponentType::Unorm)) => {
+            Ok(vk::Format::D32_SFLOAT)
+        }
+        0x2B if !srgb && matches!((c0, c1), (ComponentType::Unorm, ComponentType::Uint)) => {
             Ok(vk::Format::D32_SFLOAT)
         }
         0x3A if !srgb
@@ -2899,7 +3021,7 @@ pub(crate) fn blend_state_uses_dual_source(b: BlendState) -> bool {
 pub(crate) fn build_vertex_input_types_from_layout(
     layout: &Maxwell3dVertexLayout,
 ) -> [viberden_shader::VertexInputType; 32] {
-    let mut out = [viberden_shader::VertexInputType::Float; 32];
+    let mut out = [viberden_shader::VertexInputType::Constant; 32];
     for attr in &layout.attributes {
         if let Ok(loc) = usize::try_from(attr.location)
             && let Some(slot) = out.get_mut(loc)
@@ -4055,7 +4177,10 @@ fn find_vertex_buffer_bytes<'a>(
 
 const DUMMY_ZERO_VERTEX_INDEX_BYTES: [u8; 16] = [0u8; 16];
 
-fn stream_max_attr_end(vertex_layout: &Maxwell3dVertexLayout, binding: u32) -> Option<u64> {
+pub(crate) fn stream_max_attr_end(
+    vertex_layout: &Maxwell3dVertexLayout,
+    binding: u32,
+) -> Option<u64> {
     let mut max_end = 0_u64;
     for attr in &vertex_layout.attributes {
         if attr.binding == binding {
@@ -5454,6 +5579,8 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) slot: u32,
     pub(crate) sampler: Maxwell3dSamplerConfig,
     pub(crate) source: ResidentTexSource,
+    /// `TYPE_2D`, or `TYPE_2D_ARRAY` when the shader samples the surface as an array.
+    pub(crate) view_type: vk::ImageViewType,
 }
 
 const MAX_BATCHED_RESIDENT_OPS: u32 = 16;
@@ -10106,6 +10233,10 @@ impl Maxwell3dVkSession {
             .into()
     }
 
+    pub(crate) const fn resident_surfaces(&self) -> &ResidentSurfaceTable {
+        &self.resident_surfaces
+    }
+
     pub(crate) fn resident_dirty_surface_count(&self) -> u64 {
         self.resident_surfaces.dirty_count()
     }
@@ -10445,7 +10576,12 @@ impl Maxwell3dVkSession {
                     .ok_or_else(finished_err)?;
                 let view = entry.get_or_create_view(
                     dev,
-                    (vk_fmt, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                    (
+                        vk_fmt,
+                        vk::ImageAspectFlags::COLOR,
+                        IDENTITY_SWIZZLE,
+                        vk::ImageViewType::TYPE_2D,
+                    ),
                 )?;
                 if let Some(buf) = staging_buf {
                     cmd_resident_surface_barrier(
@@ -10530,8 +10666,15 @@ impl Maxwell3dVkSession {
                 } else {
                     vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
                 };
-                let view =
-                    entry.get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                let view = entry.get_or_create_view(
+                    dev,
+                    (
+                        entry.base_format,
+                        aspect,
+                        IDENTITY_SWIZZLE,
+                        vk::ImageViewType::TYPE_2D,
+                    ),
+                )?;
                 if d_buf.is_some() || s_buf.is_some() {
                     cmd_resident_surface_barrier(
                         dev,
@@ -10958,7 +11101,8 @@ impl Maxwell3dVkSession {
                         .resident_surfaces
                         .get_mut(surface_key)
                         .ok_or_else(finished_err)?;
-                    let view = entry.get_or_create_view(dev, (*vk_format, *aspect, *swizzle))?;
+                    let view = entry
+                        .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
                     let image = entry.image;
                     let tex_layout = if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -11027,7 +11171,7 @@ impl Maxwell3dVkSession {
                     let (_, dev) = dev_handles(ctx)?;
                     let view_info = vk::ImageViewCreateInfo::default()
                         .image(fb_img)
-                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .view_type(rtex.view_type)
                         .format(*vk_format)
                         .components(vk::ComponentMapping {
                             r: swizzle[0],
@@ -11340,7 +11484,12 @@ impl Maxwell3dVkSession {
                         .ok_or_else(finished_err)?;
                     let view = entry.get_or_create_view(
                         dev,
-                        (rt.vk_format, vk::ImageAspectFlags::COLOR, IDENTITY_SWIZZLE),
+                        (
+                            rt.vk_format,
+                            vk::ImageAspectFlags::COLOR,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
                     )?;
                     cmd_resident_surface_barrier(
                         dev,
@@ -11360,6 +11509,21 @@ impl Maxwell3dVkSession {
                     );
                 }
 
+                if req.rts.is_empty() {
+                    // A depth-only draw: the pipeline still declares one color target, so bind the
+                    // session's own, which the draw masks out.
+                    let t = self.targets.first_mut().ok_or_else(finished_err)?;
+                    cmd_image_barrier(dev, cb, t.image, t.layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
+                    t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                    color_atts.push(
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(t.view)
+                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE),
+                    );
+                }
+
                 let (depth_att_storage, stencil_att_storage) = if let Some(ref z) = req.zeta {
                     render_w = render_w.min(z.key.width);
                     render_h = render_h.min(z.key.height);
@@ -11372,8 +11536,15 @@ impl Maxwell3dVkSession {
                     } else {
                         vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
                     };
-                    let view = entry
-                        .get_or_create_view(dev, (entry.base_format, aspect, IDENTITY_SWIZZLE))?;
+                    let view = entry.get_or_create_view(
+                        dev,
+                        (
+                            entry.base_format,
+                            aspect,
+                            IDENTITY_SWIZZLE,
+                            vk::ImageViewType::TYPE_2D,
+                        ),
+                    )?;
                     cmd_resident_surface_barrier(
                         dev,
                         cb,

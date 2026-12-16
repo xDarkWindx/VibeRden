@@ -26,6 +26,7 @@ use super::{
     Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
     block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
+    engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec_3d::{
         build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
         execute_const_buffer_update,
@@ -287,6 +288,12 @@ pub trait Fermi2dBlitSink {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
+
+    /// Called when this operation failed. Returning `true` means the failure was recorded and only
+    /// this operation is lost; the default `false` rejects the rest of the submission.
+    fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
+        false
+    }
 }
 
 /// Default fail-closed Fermi 2D blit sink rejecting all `0x902D` blits with
@@ -302,6 +309,20 @@ impl Fermi2dBlitSink for FailClosedFermi2dSink {
     ) -> Result<(), GpuExecError> {
         Err(GpuExecError::UnsupportedOp { op: "fermi2d_blit" })
     }
+}
+
+/// Counts a finished 3D operation. A failed one ends the submission unless the sink takes the loss.
+fn count_or_skip(
+    done: Result<(), GpuExecError>,
+    sink: &mut dyn Maxwell3dDrawSink,
+    counter: &mut u64,
+) -> Result<(), GpuExecError> {
+    match done {
+        Ok(()) => *counter = counter.saturating_add(1),
+        Err(err) if !sink.skip_failed(&err) => return Err(err),
+        Err(_) => {}
+    }
+    Ok(())
 }
 
 struct ChannelSinks<'a> {
@@ -1196,7 +1217,13 @@ impl MaxwellChannelExecutor {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
                         if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
                             if sink_2d.can_execute_2d_blit(&blit) {
-                                sink_2d.blit_2d(&blit, bus)?;
+                                if let Err(err) = sink_2d.blit_2d(&blit, bus) {
+                                    return if sink_2d.skip_failed(&err) {
+                                        Ok(())
+                                    } else {
+                                        Err(err)
+                                    };
+                                }
                             } else {
                                 self.execute_blit2d(&blit, bus)?;
                                 stats.blits_2d_cpu_fallback =
@@ -1219,6 +1246,16 @@ impl MaxwellChannelExecutor {
                     Ok(())
                 }
                 MaxwellEngineClass::MaxwellCompute => {
+                    if let Some(upload) = self
+                        .maxwell_compute
+                        .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
+                    {
+                        if let Some(upload) = upload {
+                            self.execute_i2m_upload(&upload, bus)?;
+                            stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                        }
+                        return Ok(());
+                    }
                     if let Some(csink) = sinks.compute_sink.as_deref_mut() {
                         if self
                             .maxwell_compute
@@ -1314,19 +1351,22 @@ impl MaxwellChannelExecutor {
                     stencil,
                     &targets,
                 );
-                sink.clear(&snap, bus)?;
-                stats.clears_3d = stats.clears_3d.saturating_add(1);
-                Ok(())
+                // A depth/stencil clear without a bound depth buffer has nothing to write.
+                let clears_color = snap.clear_r || snap.clear_g || snap.clear_b || snap.clear_a;
+                if !clears_color && !snap.clear_z && !snap.clear_s {
+                    return Ok(());
+                }
+                let done = sink.clear(&snap, bus);
+                count_or_skip(done, sink, &mut stats.clears_3d)
             }
             Maxwell3dOpKind::DrawArrays {
                 first_vertex,
                 vertex_count,
                 state,
             } => {
-                let snap = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)?;
-                sink.draw(&snap, bus)?;
-                stats.draws_3d = stats.draws_3d.saturating_add(1);
-                Ok(())
+                let done = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)
+                    .and_then(|snap| sink.draw(&snap, bus));
+                count_or_skip(done, sink, &mut stats.draws_3d)
             }
             Maxwell3dOpKind::DrawIndexed {
                 first_index,
@@ -1335,16 +1375,15 @@ impl MaxwellChannelExecutor {
                 index_buffer,
                 state,
             } => {
-                let snap = build_draw_indexed_snapshot(
+                let done = build_draw_indexed_snapshot(
                     first_index,
                     index_count,
                     index_format_bytes,
                     index_buffer,
                     *state,
-                )?;
-                sink.draw(&snap, bus)?;
-                stats.draws_3d = stats.draws_3d.saturating_add(1);
-                Ok(())
+                )
+                .and_then(|snap| sink.draw(&snap, bus));
+                count_or_skip(done, sink, &mut stats.draws_3d)
             }
         }
     }
@@ -5757,60 +5796,46 @@ mod tests {
             }
         );
 
-        // 4. I2M_LAUNCH_EXEC (0x006C) fails closed.
+        // 4. The inline-to-memory block of the compute class uploads like the 3D and I2M ones.
         exec.reset().unwrap();
-        let mut w_i2m_exec = Vec::new();
+        let upload_va = pb_va + 0x800;
+        let mut w_i2m = Vec::new();
         push_one(
-            &mut w_i2m_exec,
+            &mut w_i2m,
             1,
             puller_method::SET_OBJECT,
             MaxwellEngineClass::MaxwellCompute as u32,
         );
-        push_one(&mut w_i2m_exec, 1, maxwell_compute_reg::I2M_LAUNCH_EXEC, 1);
-        bus.write_words(pb_va, &w_i2m_exec);
-        let err_i2m_exec = exec
+        for (method, value) in [
+            (i2m_reg::LINE_LENGTH_IN, 4),
+            (i2m_reg::LINE_COUNT, 1),
+            (
+                i2m_reg::DST_ADDR_HIGH,
+                u32::try_from(upload_va >> 32).unwrap(),
+            ),
+            (
+                i2m_reg::DST_ADDR_LOW,
+                u32::try_from(upload_va & 0xFFFF_FFFF).unwrap(),
+            ),
+            (i2m_reg::DST_PITCH, 4),
+            (i2m_reg::LAUNCH_EXEC, 1),
+            (i2m_reg::LOAD_INLINE_DATA, 0x1234_5678),
+        ] {
+            push_one(&mut w_i2m, 1, method, value);
+        }
+        bus.write_words(pb_va, &w_i2m);
+        let stats = exec
             .submit_gpfifo(
                 WorkSeq::new(3),
-                &[make_gpfifo_entry(pb_va, w_i2m_exec.len())],
+                &[make_gpfifo_entry(pb_va, w_i2m.len())],
                 &mut bus,
             )
-            .unwrap_err();
-        assert_eq!(
-            err_i2m_exec,
-            GpuExecError::UnsupportedOp {
-                op: "maxwell_compute_i2m"
-            }
-        );
-
-        // 5. I2M_LOAD_INLINE_DATA (0x006D) fails closed.
-        exec.reset().unwrap();
-        let mut w_i2m_data = Vec::new();
-        push_one(
-            &mut w_i2m_data,
-            1,
-            puller_method::SET_OBJECT,
-            MaxwellEngineClass::MaxwellCompute as u32,
-        );
-        push_one(
-            &mut w_i2m_data,
-            1,
-            maxwell_compute_reg::I2M_LOAD_INLINE_DATA,
-            0x1234_5678,
-        );
-        bus.write_words(pb_va, &w_i2m_data);
-        let err_i2m_data = exec
-            .submit_gpfifo(
-                WorkSeq::new(4),
-                &[make_gpfifo_entry(pb_va, w_i2m_data.len())],
-                &mut bus,
-            )
-            .unwrap_err();
-        assert_eq!(
-            err_i2m_data,
-            GpuExecError::UnsupportedOp {
-                op: "maxwell_compute_i2m"
-            }
-        );
+            .unwrap();
+        assert_eq!(stats.i2m_uploads, 1);
+        let mut uploaded = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(upload_va), &mut uploaded)
+            .unwrap();
+        assert_eq!(uploaded, 0x1234_5678_u32.to_le_bytes());
 
         // 6. Out-of-range method (0x0CF8) fails closed.
         exec.reset().unwrap();

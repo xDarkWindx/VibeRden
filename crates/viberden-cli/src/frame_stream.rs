@@ -190,37 +190,28 @@ pub(crate) fn normalize_linear_to_rgba8_into(
 
     let flip_h = (transform & TRANSFORM_FLIP_H) != 0;
     let flip_v = (transform & TRANSFORM_FLIP_V) != 0;
-    for dst_y in 0..out_height {
+    let row_bytes = out_width.checked_mul(4)?;
+    for (dst_y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
         let rel_y = if flip_v {
             out_height.checked_sub(1)?.checked_sub(dst_y)?
         } else {
             dst_y
         };
-        let src_y = crop_y.checked_add(rel_y)?;
-        let src_row_base = src_y.checked_mul(width_usize)?;
-        let dst_row_base = dst_y.checked_mul(out_width)?;
-        for dst_x in 0..out_width {
-            let rel_x = if flip_h {
-                out_width.checked_sub(1)?.checked_sub(dst_x)?
-            } else {
-                dst_x
-            };
-            let src_x = crop_x.checked_add(rel_x)?;
-            let src_off = src_row_base.checked_add(src_x)?.checked_mul(4)?;
-            let dst_off = dst_row_base.checked_add(dst_x)?.checked_mul(4)?;
-            let src_bytes: [u8; 4] = linear
-                .get(src_off..src_off.checked_add(4)?)?
-                .try_into()
-                .ok()?;
-            let dst_bytes = out.get_mut(dst_off..dst_off.checked_add(4)?)?;
-            let [b0, b1, b2, b3] = src_bytes;
-            let converted = match pixel_format {
-                PIXEL_FORMAT_RGBA8888 => [b0, b1, b2, b3],
-                PIXEL_FORMAT_RGBX8888 => [b0, b1, b2, 0xFF],
-                PIXEL_FORMAT_BGRA8888 => [b2, b1, b0, b3],
-                _ => return None,
-            };
-            dst_bytes.copy_from_slice(&converted);
+        let src_off = crop_y
+            .checked_add(rel_y)?
+            .checked_mul(width_usize)?
+            .checked_add(crop_x)?
+            .checked_mul(4)?;
+        let src_row = linear.get(src_off..src_off.checked_add(row_bytes)?)?;
+        dst_row.copy_from_slice(src_row);
+        let (pixels, _) = dst_row.as_chunks_mut::<4>();
+        if flip_h {
+            pixels.reverse();
+        }
+        match pixel_format {
+            PIXEL_FORMAT_RGBX8888 => pixels.iter_mut().for_each(|px| px[3] = 0xFF),
+            PIXEL_FORMAT_BGRA8888 => pixels.iter_mut().for_each(|px| px.swap(0, 2)),
+            _ => {}
         }
     }
     Some((out_w, out_h))
@@ -371,49 +362,34 @@ pub(crate) fn decode_vrkb_packet(bytes: &[u8]) -> Option<HidKeyboardSample> {
     Some(HidKeyboardSample { modifier, keys })
 }
 
-fn write_frame_nonblocking<W: Write>(
+/// Writes as much of `bytes` as `budget` allows and returns how much went out.
+///
+/// With `give_up_untouched` a peer that accepts nothing is not waited for.
+fn write_within_budget<W: Write>(
     writer: &mut W,
-    header_bytes: &[u8; VRFR_HEADER_SIZE],
-    rgba: &[u8],
+    bytes: &[u8],
     budget: Duration,
-) -> Result<FrameSendOutcome, (io::Error, String)> {
-    let total_len = header_bytes.len().saturating_add(rgba.len());
+    give_up_untouched: bool,
+) -> Result<usize, (io::Error, String)> {
     let started = Instant::now();
-    let mut total_written = 0_usize;
-    while total_written < total_len {
-        let slice = if total_written < header_bytes.len() {
-            header_bytes.get(total_written..).unwrap_or(&[])
-        } else {
-            let off = total_written.saturating_sub(header_bytes.len());
-            rgba.get(off..).unwrap_or(&[])
-        };
-        match writer.write(slice) {
+    let mut written = 0_usize;
+    while let Some(rest) = bytes.get(written..).filter(|rest| !rest.is_empty()) {
+        match writer.write(rest) {
             Ok(0) => {
                 return Err((
                     io::Error::new(io::ErrorKind::WriteZero, "VRFR write returned 0 bytes"),
                     String::from("peer closed during VRFR write"),
                 ));
             }
-            Ok(n) => {
-                total_written = total_written.saturating_add(n);
-            }
+            Ok(n) => written = written.saturating_add(n),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {
                 if started.elapsed() >= budget {
-                    return Err((err, String::from("VRFR write interrupted past budget")));
+                    break;
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if total_written == 0 {
-                    return Ok(FrameSendOutcome::DroppedBackpressure);
-                }
-                if started.elapsed() >= budget {
-                    return Err((
-                        io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "VRFR partial frame write exceeded budget",
-                        ),
-                        String::from("VRFR partial frame write timed out"),
-                    ));
+                if (written == 0 && give_up_untouched) || started.elapsed() >= budget {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -423,6 +399,38 @@ fn write_frame_nonblocking<W: Write>(
             }
         }
     }
+    Ok(written)
+}
+
+/// Sends one frame, or drops it whole when the peer is busy.
+///
+/// A peer that stalls halfway through a frame keeps its connection: the rest waits in `tail` and goes
+/// out before any later frame, so a slow window skips frames instead of freezing for good.
+fn write_frame_nonblocking<W: Write>(
+    writer: &mut W,
+    tail: &mut Vec<u8>,
+    header_bytes: &[u8; VRFR_HEADER_SIZE],
+    rgba: &[u8],
+    budget: Duration,
+) -> Result<FrameSendOutcome, (io::Error, String)> {
+    if !tail.is_empty() {
+        let written = write_within_budget(writer, tail, budget, true)?;
+        tail.drain(..written.min(tail.len()));
+        if !tail.is_empty() {
+            return Ok(FrameSendOutcome::DroppedBackpressure);
+        }
+    }
+    let header_written = write_within_budget(writer, header_bytes, budget, true)?;
+    if header_written == 0 {
+        return Ok(FrameSendOutcome::DroppedBackpressure);
+    }
+    let rgba_written = if header_written == header_bytes.len() {
+        write_within_budget(writer, rgba, budget, false)?
+    } else {
+        0
+    };
+    tail.extend_from_slice(header_bytes.get(header_written..).unwrap_or(&[]));
+    tail.extend_from_slice(rgba.get(rgba_written..).unwrap_or(&[]));
     Ok(FrameSendOutcome::Sent)
 }
 
@@ -455,6 +463,8 @@ fn drain_rx_nonblocking<R: Read>(
 /// Non-blocking loopback TCP client for streaming `VRFR` frames and receiving `VRIN`/`VRKB`.
 pub(crate) struct FrameStreamClient {
     stream: TcpStream,
+    /// Rest of the last frame the peer has not accepted yet.
+    tx_tail: Vec<u8>,
     rx_buf: Vec<u8>,
     latest_npad: Option<HidInputSample>,
     latest_keyboard: Option<HidKeyboardSample>,
@@ -480,6 +490,7 @@ impl FrameStreamClient {
             .map_err(|e| format!("failed to configure non-blocking `--frame-tcp`: {e}"))?;
         Ok(Self {
             stream,
+            tx_tail: Vec::new(),
             rx_buf: Vec::with_capacity(256),
             latest_npad: None,
             latest_keyboard: None,
@@ -526,8 +537,8 @@ impl FrameStreamClient {
     }
 
     /// Sends a `VRFR` header + RGBA payload using strictly non-blocking writes bounded by
-    /// [`FRAME_WRITE_BUDGET`]. Drops the frame cleanly if the peer is backpressured before any
-    /// byte is written; disconnects if a partial write times out or a transport error occurs.
+    /// [`FRAME_WRITE_BUDGET`]. Drops the frame cleanly while the peer is backpressured; disconnects
+    /// only on a transport error.
     pub(crate) fn send_frame(
         &mut self,
         hdr: FrameStreamHeader,
@@ -551,8 +562,13 @@ impl FrameStreamClient {
             ));
         }
         let header_bytes = encode_vrfr_header(hdr);
-        let res =
-            write_frame_nonblocking(&mut self.stream, &header_bytes, rgba, FRAME_WRITE_BUDGET);
+        let res = write_frame_nonblocking(
+            &mut self.stream,
+            &mut self.tx_tail,
+            &header_bytes,
+            rgba,
+            FRAME_WRITE_BUDGET,
+        );
         self.record_send_result(res)
     }
 
@@ -1356,6 +1372,7 @@ mod tests {
 
         let hdr = [0xAB_u8; VRFR_HEADER_SIZE];
         let rgba = [0xCD_u8; 4];
+        let mut tail = Vec::new();
 
         // 1. Interrupted followed by partial + full write succeeds.
         let mut w_ok = ScriptedWriter {
@@ -1369,7 +1386,8 @@ mod tests {
             written: Vec::new(),
         };
         assert_eq!(
-            write_frame_nonblocking(&mut w_ok, &hdr, &rgba, Duration::from_millis(50)).unwrap(),
+            write_frame_nonblocking(&mut w_ok, &mut tail, &hdr, &rgba, Duration::from_millis(50))
+                .unwrap(),
             FrameSendOutcome::Sent
         );
         assert_eq!(w_ok.written.len(), VRFR_HEADER_SIZE + 4);
@@ -1381,7 +1399,14 @@ mod tests {
         };
         let drop_started = Instant::now();
         assert_eq!(
-            write_frame_nonblocking(&mut w_drop, &hdr, &rgba, Duration::from_millis(200)).unwrap(),
+            write_frame_nonblocking(
+                &mut w_drop,
+                &mut tail,
+                &hdr,
+                &rgba,
+                Duration::from_millis(200)
+            )
+            .unwrap(),
             FrameSendOutcome::DroppedBackpressure
         );
         assert!(
@@ -1389,20 +1414,27 @@ mod tests {
             "byte-0 WouldBlock must drop immediately without sleeping for budget"
         );
 
-        // 3. Partial write then WouldBlock past budget -> respects budget, then returns TimedOut error.
+        // 3. A peer that stalls mid-frame keeps the connection: the rest goes out first next time, so
+        // the stream never loses its framing and only whole frames are dropped.
         let mut w_partial = ScriptedWriter {
-            steps: VecDeque::from([Ok(4)]),
+            steps: VecDeque::from([Ok(VRFR_HEADER_SIZE), Ok(1)]),
             written: Vec::new(),
         };
-        let partial_started = Instant::now();
-        let (err, _) =
-            write_frame_nonblocking(&mut w_partial, &hdr, &rgba, Duration::from_millis(15))
-                .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            partial_started.elapsed() >= Duration::from_millis(10),
-            "partial write must wait for budget before timing out"
+        let budget = Duration::from_millis(15);
+        let mut send = |w: &mut ScriptedWriter, rgba: &[u8; 4]| {
+            write_frame_nonblocking(w, &mut tail, &hdr, rgba, budget).unwrap()
+        };
+        assert_eq!(send(&mut w_partial, &rgba), FrameSendOutcome::Sent);
+        w_partial.steps.push_back(Ok(1));
+        assert_eq!(
+            send(&mut w_partial, &[0xEE; 4]),
+            FrameSendOutcome::DroppedBackpressure
         );
+        w_partial.steps.extend([Ok(2), Ok(VRFR_HEADER_SIZE), Ok(4)]);
+        assert_eq!(send(&mut w_partial, &[0x11; 4]), FrameSendOutcome::Sent);
+        let expected = [&hdr[..], &rgba, &hdr, &[0x11; 4]].concat();
+        assert_eq!(w_partial.written, expected);
+        assert!(tail.is_empty());
 
         // 4. Transport error fails immediately without waiting for budget.
         let mut w_err = ScriptedWriter {
@@ -1410,20 +1442,29 @@ mod tests {
             written: Vec::new(),
         };
         let started = Instant::now();
-        let (err, _) = write_frame_nonblocking(&mut w_err, &hdr, &rgba, Duration::from_millis(200))
-            .unwrap_err();
+        let (err, _) = write_frame_nonblocking(
+            &mut w_err,
+            &mut tail,
+            &hdr,
+            &rgba,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
         assert!(started.elapsed() < Duration::from_millis(50));
 
-        // 4b. Repeated Interrupted past budget fails closed instead of spinning forever.
-        let (eintr_err, _) = write_frame_nonblocking(
-            &mut AlwaysInterrupted,
-            &hdr,
-            &rgba,
-            Duration::from_millis(5),
-        )
-        .unwrap_err();
-        assert_eq!(eintr_err.kind(), io::ErrorKind::Interrupted);
+        // 4b. Repeated Interrupted ends with the budget instead of spinning forever.
+        assert_eq!(
+            write_frame_nonblocking(
+                &mut AlwaysInterrupted,
+                &mut tail,
+                &hdr,
+                &rgba,
+                Duration::from_millis(5),
+            )
+            .unwrap(),
+            FrameSendOutcome::DroppedBackpressure
+        );
 
         // 5. drain_rx_nonblocking: Interrupted retries, WouldBlock returns None, error returns Some.
         let mut r_ok = ScriptedReader {

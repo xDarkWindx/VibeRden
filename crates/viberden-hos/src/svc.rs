@@ -932,7 +932,9 @@ pub struct KernelState {
     process_id: u64,
     process_exited: bool,
     system_tick: u64,
+    next_preemption_tick: u64,
     system_resource_size: u64,
+    process_local_region: Option<GuestVAddr>,
     max_threads: u32,
     active_thread_count: u32,
     svc_counts: [u64; 256],
@@ -945,6 +947,7 @@ pub struct KernelState {
     resource_limit_handle: Option<KernelObjectHandle>,
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
     pending_reclaim_batches: Vec<MappingChangeBatch>,
+    pending_reply_tick: Option<u64>,
 }
 
 impl KernelState {
@@ -971,7 +974,9 @@ impl KernelState {
             process_id: config.process_id,
             process_exited: false,
             system_tick: 0,
+            next_preemption_tick: 0,
             system_resource_size: 0,
+            process_local_region: None,
             max_threads: config.max_threads,
             active_thread_count: 0,
             svc_counts: [0; 256],
@@ -984,6 +989,7 @@ impl KernelState {
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
             pending_reclaim_batches: Vec::new(),
+            pending_reply_tick: None,
         })
     }
 
@@ -996,6 +1002,14 @@ impl KernelState {
     /// Sets the process system resource size from NPDM metadata (`0` disables `MapPhysicalMemory`).
     pub fn set_system_resource_size(&mut self, size: u64) {
         self.system_resource_size = size;
+    }
+
+    /// Publishes the `0x200`-byte process-local region reported as `UserExceptionContextAddress`.
+    ///
+    /// `nnSdk` stores the user exception handler there, so the address must be mapped read-write
+    /// before guest code runs.
+    pub fn set_process_local_region(&mut self, region: GuestVAddr) {
+        self.process_local_region = Some(region);
     }
 
     /// Returns the immutable [`PlatformFacts`] for this kernel instance.
@@ -1142,8 +1156,18 @@ impl KernelState {
     /// Advances the monotonic guest system tick and wakes expired timers/waiters.
     pub fn set_system_tick(&mut self, tick: u64) -> usize {
         self.system_tick = self.system_tick.max(tick);
-        self.scheduler
-            .advance_tick(&mut self.objects, self.system_tick)
+        let woken = self
+            .scheduler
+            .advance_tick(&mut self.objects, self.system_tick);
+        if self.system_tick >= self.next_preemption_tick {
+            let interval = (u64::from(self.platform.cntfrq_hz)
+                / crate::scheduler::PREEMPTION_ROTATIONS_PER_SECOND)
+                .max(1);
+            self.next_preemption_tick = self.system_tick.saturating_add(interval);
+            self.scheduler
+                .rotate_preemption_priorities(&mut self.objects);
+        }
+        woken
     }
 
     /// Creates a new unowned/transferred [`KEvent`] kernel object in the object store without
@@ -1257,6 +1281,24 @@ impl KernelState {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Makes the caller of the IPC request being handled see its reply only at `tick`.
+    pub const fn delay_reply_until(&mut self, tick: u64) {
+        self.pending_reply_tick = Some(tick);
+    }
+
+    /// Puts `caller` to sleep if the request just handled asked for a later reply.
+    pub(crate) fn apply_reply_delay(&mut self, caller: KernelObjectHandle) {
+        if let Some(tick) = self.pending_reply_tick.take()
+            && tick > self.system_tick
+            && let Err(rc) = self
+                .scheduler
+                .sleep_thread_until(&mut self.objects, caller, tick)
+        {
+            self.debug_log
+                .push(format!("delayed IPC reply dropped: {rc:?}"));
+        }
     }
 
     /// Drains any [`MappingChangeBatch`]es produced by [`Self::release_service_ref`] when the last
@@ -2831,9 +2873,11 @@ impl KernelState {
             | InfoType::IdleTickCount
             | InfoType::SystemResourceSizeUsed
             | InfoType::InitialProcessIdRange
-            | InfoType::UserExceptionContextAddress
             | InfoType::ThreadTickCount
             | InfoType::AliasRegionExtraSize => 0,
+            InfoType::UserExceptionContextAddress => {
+                self.process_local_region.map_or(0, GuestVAddr::get)
+            }
             InfoType::AslrRegionAddress => self.page_table.aslr_region().start.get(),
             InfoType::AslrRegionSize => self.page_table.aslr_region().size.get(),
             InfoType::StackRegionAddress => self.page_table.stack_region().start.get(),

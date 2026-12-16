@@ -58,6 +58,19 @@ impl LowerCtx<'_> {
                 self.write_u32(dest, val, guard);
                 return Ok(());
             }
+            30 | 31 => {
+                // SR_WSCALEFACTOR_{XY,Z}: constant without rescaling (`Vibeden`
+                // `emit_spirv_context_get_set.cpp` `EmitSR_WScaleFactorXY`).
+                let val = self.const_u32(0x00FF_0000);
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
+            28 => {
+                // SR_AFFINITY reads as zero on hardware (`Vibeden` `move_special_register.cpp`).
+                let val = self.const_u32(0);
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
             29 => {
                 let val = match self.header.stage {
                     ShaderStage::Geometry => {
@@ -440,6 +453,19 @@ impl LowerCtx<'_> {
         Ok(out)
     }
 
+    /// Outside fragment shaders there are no derivatives: Maxwell samples level 0 there
+    /// (`Vibeden` `emit_spirv_image.cpp:715`).
+    fn lod_for_stage(&mut self, lod: TexLodMode) -> TexLodMode {
+        match lod {
+            TexLodMode::Implicit | TexLodMode::Bias(_)
+                if self.header.stage != ShaderStage::Fragment =>
+            {
+                TexLodMode::ExplicitLod(self.const_f32(0.0))
+            }
+            _ => lod,
+        }
+    }
+
     pub(super) fn lower_texs(
         &mut self,
         raw: u64,
@@ -447,17 +473,12 @@ impl LowerCtx<'_> {
         offset: u32,
     ) -> Result<(), ShaderError> {
         let desc = decode_texs(raw, offset)?;
-        if desc.lod_mode == TexsLodMode::Implicit && self.header.stage != ShaderStage::Fragment {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "implicit-LOD TEXS only valid in fragment stage",
-            });
-        }
         let is_f16 = desc.precision == TexsPrecision::F16;
         // Fast path for plain 2D F32 implicit-LOD (preserves existing IR shape).
         if !is_f16
             && desc.target == TexsTarget::Color2D
             && desc.lod_mode == TexsLodMode::Implicit
+            && self.header.stage == ShaderStage::Fragment
             && !desc.depth_compare
         {
             let coord_u = self.read_f32(desc.src_reg_a);
@@ -488,6 +509,7 @@ impl LowerCtx<'_> {
             desc.src_reg_b,
             offset,
         )?;
+        let lod = self.lod_for_stage(lod);
         let ret_ty = if dref.is_some() {
             IrType::F32
         } else {
@@ -975,7 +997,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(base_reg);
             base_reg = base_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1057,7 +1079,7 @@ impl LowerCtx<'_> {
         let meta_reg = reg_field(raw, 20);
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1163,7 +1185,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(src_reg);
             src_reg = src_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1233,18 +1255,11 @@ impl LowerCtx<'_> {
                 detail: "TEX does not support lod_clamp, sparse predicate, or invalid blod",
             });
         }
-        let is_implicit = matches!(blod, 0 | 2 | 6);
-        if is_implicit && self.header.stage != ShaderStage::Fragment {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "implicit-LOD TEX only valid in fragment stage",
-            });
-        }
         let mut meta_reg = reg_field(raw, 20);
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1255,7 +1270,12 @@ impl LowerCtx<'_> {
             )
         };
         // Fast path for plain 2D implicit non-shadow non-offset TEX (preserves existing IR shape).
-        if target == TexTarget::Color2D && !dc && !aoffi && blod == 0 {
+        if target == TexTarget::Color2D
+            && !dc
+            && !aoffi
+            && blod == 0
+            && self.header.stage == ShaderStage::Fragment
+        {
             let coord_reg = reg_field(raw, 8);
             let coord_u = self.read_f32(coord_reg);
             let coord_v = self.read_f32(coord_reg.saturating_add(1));
@@ -1286,6 +1306,7 @@ impl LowerCtx<'_> {
                 TexLodMode::ExplicitLod(v)
             }
         };
+        let lod = self.lod_for_stage(lod);
         let tex_offset = if aoffi {
             let packed = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
@@ -1368,7 +1389,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1466,7 +1487,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, guard, offset)?;
             (Some(binding), byte_off)
         } else {
             (

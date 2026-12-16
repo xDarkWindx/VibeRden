@@ -72,12 +72,6 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FSET CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let mut op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 54, 43));
@@ -107,6 +101,9 @@ impl LowerCtx<'_> {
             },
         );
         self.write_u32(dest, res, guard);
+        if ((raw >> 47) & 1) != 0 {
+            self.write_logic_flags(res, guard);
+        }
         Ok(())
     }
 
@@ -144,19 +141,16 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FADD32I CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let src_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
         let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 54, 56));
         let op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 57, 53));
         let ftz = ((raw >> 55) & 1) != 0;
-        self.lower_fadd_core(dest, (op_a, op_b), ftz, false, guard);
+        let result = self.lower_fadd_core(dest, (op_a, op_b), ftz, false, guard);
+        if ((raw >> 52) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
         Ok(())
     }
 
@@ -166,18 +160,16 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FMUL32I CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
         let op_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 55) & 1) != 0;
-        self.lower_fmul_core(dest, (op_a, op_b), (fmz, 0, sat), guard, offset)
+        let result = self.lower_fmul_core(dest, (op_a, op_b), (fmz, 0, sat), guard, offset)?;
+        if ((raw >> 52) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
+        Ok(())
     }
 
     fn lower_ffma32i(
@@ -186,12 +178,6 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FFMA32I CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let src_b = self.read_src_f32(SrcForm::Imm32, raw, offset)?;
@@ -200,7 +186,11 @@ impl LowerCtx<'_> {
         let op_c = self.apply_fp_mods(src_c, FpMods::neg_only(raw, 57));
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 55) & 1) != 0;
-        self.lower_ffma_core(dest, (op_a, src_b, op_c), fmz, sat, guard, offset)
+        let result = self.lower_ffma_core(dest, (op_a, src_b, op_c), fmz, sat, guard, offset)?;
+        if ((raw >> 52) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
+        Ok(())
     }
 
     fn lower_rro(&mut self, raw: u64, src: ValueId, guard: Option<ValueId>) {

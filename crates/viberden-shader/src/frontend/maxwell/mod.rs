@@ -3,6 +3,7 @@
 pub mod bundle;
 mod cfg;
 pub mod decode;
+pub mod jump_table;
 pub mod lower;
 mod lower_bitfield;
 mod lower_conv;
@@ -17,6 +18,7 @@ mod lower_stage2;
 mod lower_surface;
 mod lower_tex;
 mod lower_warp;
+mod reg_origin;
 
 pub use bundle::{DecodedWord, decode_bundles, pack_bundles};
 pub use decode::{
@@ -25,4 +27,5 @@ pub use decode::{
     TexsLodMode, TexsPrecision, TexsTarget, decode_global_atom, decode_instruction, decode_ldg,
     decode_stg, decode_texs,
 };
+pub use jump_table::{JumpTable, attach_jump_tables};
 pub use lower::{MaxwellLowerOutput, lower_maxwell};

@@ -277,7 +277,7 @@ pub mod maxwell3d_reg {
 }
 
 const MAX_MACRO_PARAMS: usize = 4096;
-const DEFAULT_MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const DEFAULT_MAX_INLINE_UPLOAD_BYTES: usize = 4 * 1024 * 1024;
 pub const NUM_RENDER_TARGETS: usize = 8;
 const NUM_VERTEX_STREAMS: usize = 32;
 const NUM_VERTEX_ATTRIBS: usize = 32;

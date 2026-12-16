@@ -520,10 +520,10 @@ impl LowerCtx<'_> {
         let dst_fmt = (raw >> 8) & 3;
         let src_fmt = (raw >> 10) & 3;
         let selector = (raw >> 41) & 7;
-        if ((raw >> 47) & 1) != 0 || dst_fmt == 3 || src_fmt == 3 || selector > 3 {
+        if dst_fmt == 3 || src_fmt == 3 || selector > 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "I2I CC, 64-bit width, or out-of-range selector not supported",
+                detail: "I2I 64-bit width or out-of-range selector not supported",
             });
         }
         if (src_fmt == 1 && (selector == 1 || selector == 3)) || (src_fmt == 2 && selector != 0) {
@@ -610,6 +610,9 @@ impl LowerCtx<'_> {
             );
         }
         self.write_u32(dest, val, guard);
+        if ((raw >> 47) & 1) != 0 {
+            self.write_logic_flags(val, guard);
+        }
         Ok(())
     }
 }

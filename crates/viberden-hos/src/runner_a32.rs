@@ -5,6 +5,7 @@
 //! with zero `dyn CpuCoreA32` on the hot path (`D-A32-5`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use viberden_memory_model::KernelZeroKind;
 use viberden_types::{
@@ -12,6 +13,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
+use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::ZeroedPhysicalReceipt;
@@ -19,7 +21,7 @@ use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
 use crate::runner::{
     GuestRunnerEnv, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig,
-    RunnerError, RunnerQuantumProgress, StopReason,
+    RunnerError, RunnerQuantumProgress, StepClock, StopReason,
 };
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc_a32};
@@ -148,6 +150,8 @@ where
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
     time_shmem_paddr: Option<GuestPAddr>,
+    diagnostics: Option<Arc<GuestDiagnostics>>,
+    clock: StepClock,
 }
 
 impl<C, E, P, I> std::fmt::Debug for GuestMachineA32<C, E, P, I>
@@ -181,7 +185,7 @@ where
     pub fn new(
         core: C,
         env: E,
-        kernel: KernelState,
+        mut kernel: KernelState,
         publisher: P,
         ipc: I,
         main_thread: KernelObjectHandle,
@@ -192,6 +196,7 @@ where
         if config.quantum_ticks == 0 {
             return Err(RunnerError::InvalidConfig("quantum_ticks must be >= 1"));
         }
+        let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
         let mut threads = BTreeMap::new();
         threads.insert(
             main_thread,
@@ -208,13 +213,57 @@ where
             kernel,
             publisher,
             ipc,
-            tls_allocator: TlsSlotAllocator::with_initial_page(main_tls_va, 1),
+            tls_allocator,
             config,
             threads,
             active_thread: None,
             next_core_cursor: 0,
             time_shmem_paddr: None,
+            diagnostics: None,
+            clock: StepClock::default(),
         })
+    }
+
+    /// Attaches the channel through which the host requests and receives guest snapshots.
+    pub fn set_diagnostics(&mut self, diagnostics: Arc<GuestDiagnostics>) {
+        self.diagnostics = Some(diagnostics);
+    }
+
+    fn publish_snapshot(&mut self) {
+        let Some(diagnostics) = self.diagnostics.clone() else {
+            return;
+        };
+        let live = self.core.context().ok();
+        let registers: Vec<ThreadRegisters> = self
+            .threads
+            .iter()
+            .map(|(&handle, ts)| {
+                // Saved contexts are stale only for the thread loaded in the core.
+                let ctx = if self.active_thread == Some(handle) {
+                    live.as_ref().unwrap_or(&ts.ctx)
+                } else {
+                    &ts.ctx
+                };
+                let gprs: Vec<u64> = ctx.r.iter().map(|&r| u64::from(r)).collect();
+                ThreadRegisters {
+                    handle,
+                    is_a32: true,
+                    pc: gprs.get(15).copied().unwrap_or(0),
+                    lr: gprs.get(14).copied().unwrap_or(0),
+                    fp: gprs.get(11).copied().unwrap_or(0),
+                    sp: gprs.get(13).copied().unwrap_or(0),
+                    gprs,
+                }
+            })
+            .collect();
+        let untracked = ServiceCallStats::default();
+        diagnostics.publish(GuestSnapshot::capture(
+            &self.kernel,
+            self.env.hle_memory(),
+            &registers,
+            self.active_thread,
+            self.ipc.call_stats().unwrap_or(&untracked),
+        ));
     }
 
     /// Initializes the `0x1000`-byte `time:*` shared memory physical page once at session boot
@@ -294,6 +343,9 @@ where
             };
             if on_quantum(progress) {
                 return Ok(self.build_report(StopReason::QuitRequested, total_steps));
+            }
+            if self.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
+                self.publish_snapshot();
             }
             // Pre-check `max_steps` before selecting a thread or jumping idle timers (`#50 [B]`).
             if let Some(limit) = max_steps
@@ -383,7 +435,7 @@ where
 
             let executed = self.env.ticks_executed();
             total_steps = total_steps.saturating_add(executed);
-            let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
+            let tick_delta = self.clock.ticks_for(executed, &self.config);
             if tick_delta != 0 {
                 let _ = self.kernel.advance_ticks(tick_delta);
                 self.ipc
@@ -771,7 +823,8 @@ where
         Ok(ResultCode::SUCCESS)
     }
 
-    fn build_report(&self, stop_reason: StopReason, total_steps: u64) -> RunReport {
+    fn build_report(&mut self, stop_reason: StopReason, total_steps: u64) -> RunReport {
+        self.publish_snapshot();
         let mut svc_histogram = BTreeMap::new();
         for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
             if count > 0

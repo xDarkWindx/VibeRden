@@ -927,6 +927,8 @@ pub struct HostMemory<T, L> {
     admission: AdmissionGate,
     gate: SessionCoherenceGate,
     exclusive_monitor: PhysicalExclusiveMonitor,
+    /// Write-protect fastmem pages while a core holds a reservation on them.
+    trap_reserved_pages: bool,
     fastmem: Option<FastmemBinding>,
     translator: T,
     lander: L,
@@ -1029,6 +1031,27 @@ impl<T, L> HostMemory<T, L> {
         )
     }
 
+    /// Declares that one host thread executes every guest core.
+    ///
+    /// Trapping fastmem stores to a reserved page exists to catch another core racing an
+    /// `LDXR`/`STXR` pair. With a single executor the only fastmem store that can land in between
+    /// comes from the reserving core, which leaves the reservation alone architecturally; thread
+    /// switches clear it explicitly and every slower writer clears it through the monitor. The trap
+    /// would only add two protection system calls to each guest atomic.
+    #[must_use]
+    pub fn with_single_cpu_executor(mut self) -> Self {
+        self.trap_reserved_pages = false;
+        self
+    }
+
+    fn trapped_reservation_pages(&self) -> Vec<PageIndex> {
+        if self.trap_reserved_pages {
+            self.exclusive_monitor.snapshot_reserved_pages()
+        } else {
+            Vec::new()
+        }
+    }
+
     fn build(
         device_memory: DeviceMemory,
         config: HostMemoryConfig,
@@ -1067,6 +1090,7 @@ impl<T, L> HostMemory<T, L> {
             admission: AdmissionGate::new(),
             gate: SessionCoherenceGate::new(state),
             exclusive_monitor: PhysicalExclusiveMonitor::new(DEFAULT_EXCLUSIVE_PROCESSORS),
+            trap_reserved_pages: true,
             fastmem,
             translator,
             lander,
@@ -1426,11 +1450,14 @@ impl<T, L> HostMemory<T, L> {
     }
 
     fn sync_cleared_exclusive_pages(&self, ledger: &PageLedger, cleared_pages: &[PageIndex]) {
+        if !self.trap_reserved_pages {
+            return;
+        }
         if !cleared_pages.is_empty()
             && let Some(binding) = &self.fastmem
             && binding.arena.shares_physical_backing()
         {
-            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            let reserved_pages = self.trapped_reservation_pages();
             let _ = sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
@@ -1685,7 +1712,7 @@ impl<T, L> HostMemory<T, L> {
                     self.device_memory.mark_physical_dirty(paddr, update.len);
                 }
             }
-            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            let reserved_pages = self.trapped_reservation_pages();
             apply_shared_fastmem_backing_updates(
                 binding,
                 &state.ledger,
@@ -1846,7 +1873,7 @@ impl<T, L> HostMemory<T, L> {
             )?;
         }
         if let Some(binding) = &self.fastmem {
-            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
@@ -1990,7 +2017,7 @@ impl<T, L> HostMemory<T, L> {
         affected_pages.sort_unstable();
         affected_pages.dedup();
         if let Some(binding) = &self.fastmem {
-            let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+            let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
@@ -2154,7 +2181,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             }
 
             if let Some(binding) = &self.fastmem {
-                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_pages(
                     binding,
                     &self.device_memory,
@@ -2517,9 +2544,10 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 };
                 if let Some(binding) = &self.fastmem
                     && binding.arena.shares_physical_backing()
+                    && self.trap_reserved_pages
                 {
                     let new_page = first.paddr.page_index();
-                    let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                    let reserved_pages = self.trapped_reservation_pages();
                     let sync_pages_two = [new_page, prev_page.unwrap_or(new_page)];
                     let sync_slice: &[PageIndex] = if prev_page.is_some_and(|prev| prev != new_page)
                     {
@@ -2740,7 +2768,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
-                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
                     &self.device_memory,
@@ -2843,7 +2871,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
             {
-                let reserved_pages = self.exclusive_monitor.snapshot_reserved_pages();
+                let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_range(
                     binding,
                     &self.device_memory,

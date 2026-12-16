@@ -75,7 +75,7 @@ use viberden_hos::services::nvdrv::{
 };
 use viberden_hos::services::pl::{
     FontRegion, PL_BFTTF_MAGIC, PL_SHARED_FONT_COUNT, PL_SHARED_FONT_FILENAMES,
-    PL_SHARED_MEMORY_SIZE, build_synthetic_shared_font_prefix,
+    PL_SHARED_MEMORY_SIZE,
 };
 use viberden_hos::services::sd_fs::{MemorySdFs, VirtualSdFs};
 use viberden_hos::services::time::TIME_SHARED_MEMORY_SIZE;
@@ -164,12 +164,19 @@ const MAX_GPU_CHANNELS: usize = 64;
 const SM_MAX_SESSIONS: u32 = 64;
 /// Main thread default priority (`44`, matching standard Horizon homebrew).
 const MAIN_THREAD_PRIORITY: u8 = 44;
-/// Default JIT code cache size for `dynarmic-base` (`32 MiB`).
+/// JIT code cache size for `dynarmic-base`.
+///
+/// A full cache drops every compiled block, so a title whose working set does not fit recompiles
+/// forever. Same size as `Vibeden` `arm_dynarmic_64.cpp:363`; pages are touched only as code grows.
 #[cfg(feature = "dynarmic")]
-const DYNARMIC_CODE_CACHE_BYTES: u32 = 32 * 1024 * 1024;
+const DYNARMIC_CODE_CACHE_BYTES: u32 = 512 * 1024 * 1024;
 /// `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` bit (`1 << 1`).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_HOOK_DC_OPS: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+/// `CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS` bit (`1 << 8`).
+#[cfg(feature = "dynarmic")]
+const DYNARMIC_FLAG_FASTMEM_EXCLUSIVES: u32 =
+    viberden_cpu_dynarmic::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
 /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` bit (`1 << 7`).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
@@ -991,7 +998,8 @@ fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, Str
         DynamicGpuProducerLander::default(),
         arena,
     )
-    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?;
+    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?
+    .with_single_cpu_executor();
     host.register_writer(WriterId::CpuCore(0))
         .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
     host.register_writer(WriterId::HleService(0))
@@ -1878,8 +1886,28 @@ fn snapshot_gpu_exec_diag_with_nvdrv(
 /// [`NvGpuChannelBackend::read_guest_bytes`] or [`NvGpuChannelBackend::submit_gpfifo`] opens a
 /// short-lived `WriterId::HleService(1)` producer view on each [`CliHostMemory`] and drops it
 /// before returning, guaranteeing no concurrent `HleService(1)` producer views exist.
+/// Records operations the GPU backend could not run. Only the failed operation is lost, as in
+/// `Vibeden`: rejecting the whole submission would also drop every later draw of the frame.
+struct SkippedGpuOps<'a> {
+    diag: &'a Mutex<CliGpuExecDiagnostics>,
+    live: Option<&'a LiveControlMetrics>,
+}
+
+impl SkippedGpuOps<'_> {
+    fn record(&self, label: String) -> bool {
+        if let Ok(mut diag) = self.diag.lock() {
+            diag.record_err(label);
+        }
+        if let Some(live) = self.live {
+            live.record_gpu_device_error();
+        }
+        true
+    }
+}
+
 struct SharedMaxwell3dSink<'a> {
     sink: &'a RefCell<&'a mut VkMaxwell3dSink>,
+    skipped: &'a SkippedGpuOps<'a>,
 }
 
 impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
@@ -1904,6 +1932,13 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
             .draw(cmd, bus)
     }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        let sink_ref = self.sink.try_borrow().ok();
+        let vk_err = sink_ref.as_deref().and_then(|s| s.last_vk_error());
+        self.skipped
+            .record(format_gpu_exec_error_label(err, vk_err, None, None))
+    }
 }
 
 fn fermi2d_surface_phys_ranges(
@@ -1922,6 +1957,7 @@ fn fermi2d_surface_phys_ranges(
 }
 
 struct UnifiedFermi2dSink<'a> {
+    skipped: &'a SkippedGpuOps<'a>,
     sink_3d: &'a RefCell<&'a mut VkMaxwell3dSink>,
     sink_2d: &'a mut VkFermi2dSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
@@ -1963,9 +1999,19 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
         }
         self.sink_2d.blit_2d(op, bus)
     }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        self.skipped.record(format_gpu_exec_error_label(
+            err,
+            None,
+            None,
+            self.sink_2d.last_vk_error(),
+        ))
+    }
 }
 
 struct FlushBeforeComputeSink<'a> {
+    skipped: &'a SkippedGpuOps<'a>,
     inner: &'a mut VkKeplerComputeSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
 }
@@ -1982,6 +2028,15 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
             let _ = handle.land_all_dirty_surfaces(bus)?;
         }
         self.inner.dispatch(snapshot, bus)
+    }
+
+    fn skip_failed(&mut self, err: &GpuExecError) -> bool {
+        self.skipped.record(format_gpu_exec_error_label(
+            err,
+            None,
+            self.inner.last_vk_error(),
+            None,
+        ))
     }
 }
 
@@ -2302,15 +2357,22 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             },
             recorder: self.trace_recorder.as_ref(),
         };
+        let skipped = SkippedGpuOps {
+            diag: &self.diag,
+            live: self.live_control.as_deref(),
+        };
         let sink_3d_cell = RefCell::new(&mut self.sink_3d);
         let mut sink_3d = SharedMaxwell3dSink {
             sink: &sink_3d_cell,
+            skipped: &skipped,
         };
         let mut sink_compute = FlushBeforeComputeSink {
+            skipped: &skipped,
             inner: &mut self.sink_compute,
             land_handle: self.land_handle.as_ref(),
         };
         let mut sink_2d = UnifiedFermi2dSink {
+            skipped: &skipped,
             sink_3d: &sink_3d_cell,
             sink_2d: &mut self.sink_2d,
             land_handle: self.land_handle.as_ref(),
@@ -2992,13 +3054,18 @@ fn resolve_save_dir(save_dir: Option<&Path>, sd_dir: Option<&Path>) -> Option<Pa
 }
 
 const fn pl_shared_font_label(has_host_dir: bool) -> &'static str {
-    if has_host_dir { "host" } else { "synthetic" }
+    if has_host_dir { "host" } else { "builtin" }
 }
 
 const BFTTF_ENCRYPTED_MAGIC: u32 = 0x36F8_1A1E;
 const BFTTF_DECRYPTED_MAGIC: u32 = 0x7F9A_0218;
 const PL_FONT_SLOT_ALIGN: usize = 0x1000;
-const PL_SYNTHETIC_PAYLOAD_SIZE: u32 = 0x0FF8;
+/// Built-in fonts (licences in `assets/fonts/README.md`). Titles look up glyphs without checking
+/// for failure, so serving an empty font crashes them.
+const BUILTIN_TEXT_FONT: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
+const BUILTIN_EXTENSION_FONT: &[u8] = include_bytes!("../assets/fonts/YuzuOSSExtension.ttf");
+const PL_EXTENSION_FONT_INDEX: usize =
+    viberden_hos::services::SharedFontType::NintendoExtended.index();
 
 fn encode_bfttf_slot(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     let Some(magic_bytes) = raw.get(0..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
@@ -3037,13 +3104,25 @@ fn encode_bfttf_slot(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     Ok((out, payload_len))
 }
 
+fn read_host_shared_font(path: &Path) -> Result<Vec<u8>, String> {
+    let file_len = fs::metadata(path)
+        .map_err(|err| format!("failed to stat shared font `{}`: {err}", path.display()))?
+        .len();
+    if file_len > PL_SHARED_MEMORY_SIZE as u64 {
+        return Err(format!(
+            "shared font `{}` ({file_len} bytes) is larger than PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)",
+            path.display()
+        ));
+    }
+    fs::read(path).map_err(|err| format!("failed to read shared font `{}`: {err}", path.display()))
+}
+
 fn load_shared_font_image(
     shared_font_dir: Option<&Path>,
 ) -> Result<(Vec<u8>, Option<[FontRegion; PL_SHARED_FONT_COUNT]>), String> {
-    let Some(dir) = shared_font_dir else {
-        return Ok((build_synthetic_shared_font_prefix(), None));
-    };
-    if !dir.is_dir() {
+    if let Some(dir) = shared_font_dir
+        && !dir.is_dir()
+    {
         return Err(format!(
             "`--shared-font-dir` `{}` is not an existing directory",
             dir.display()
@@ -3052,65 +3131,52 @@ fn load_shared_font_image(
     let mut image = Vec::new();
     let mut regions = [FontRegion { offset: 8, size: 0 }; PL_SHARED_FONT_COUNT];
     let mut loaded_count = 0_usize;
+    // Slots served by the same built-in font share one copy.
+    let mut builtin_text_region = None;
     for (idx, filename) in PL_SHARED_FONT_FILENAMES.iter().enumerate() {
-        let rem = image.len() % PL_FONT_SLOT_ALIGN;
-        if rem != 0 {
-            image.resize(
-                image
-                    .len()
-                    .saturating_add(PL_FONT_SLOT_ALIGN.saturating_sub(rem)),
-                0,
-            );
-        }
-        let slot_start = image.len();
-        let candidate = dir.join(filename);
-        let payload_len = if candidate.exists() {
-            let file_len = fs::metadata(&candidate)
-                .map_err(|err| {
-                    format!(
-                        "failed to stat shared font `{}`: {err}",
-                        candidate.display()
-                    )
-                })?
-                .len();
-            if file_len > PL_SHARED_MEMORY_SIZE as u64 {
-                return Err(format!(
-                    "shared font `{}` ({file_len} bytes) is larger than PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)",
-                    candidate.display()
-                ));
+        let host_font = shared_font_dir
+            .map(|dir| dir.join(filename))
+            .filter(|path| path.exists())
+            .map(|path| read_host_shared_font(&path))
+            .transpose()?;
+        let is_builtin_text = host_font.is_none() && idx != PL_EXTENSION_FONT_INDEX;
+        if is_builtin_text && let Some(region) = builtin_text_region {
+            if let Some(slot) = regions.get_mut(idx) {
+                *slot = region;
             }
-            let raw = fs::read(&candidate).map_err(|err| {
-                format!(
-                    "failed to read shared font `{}`: {err}",
-                    candidate.display()
-                )
-            })?;
-            let (slot_bytes, payload_len) = encode_bfttf_slot(&raw)?;
-            image.extend_from_slice(&slot_bytes);
-            loaded_count = loaded_count.saturating_add(1);
-            payload_len
-        } else {
-            image.extend_from_slice(&PL_BFTTF_MAGIC);
-            image.extend_from_slice(&PL_SYNTHETIC_PAYLOAD_SIZE.to_be_bytes());
-            image.resize(slot_start.saturating_add(PL_FONT_SLOT_ALIGN), 0);
-            PL_SYNTHETIC_PAYLOAD_SIZE
+            continue;
+        }
+        let (slot_bytes, payload_len) = match &host_font {
+            Some(raw) => {
+                loaded_count = loaded_count.saturating_add(1);
+                encode_bfttf_slot(raw)?
+            }
+            None if is_builtin_text => encode_bfttf_slot(BUILTIN_TEXT_FONT)?,
+            None => encode_bfttf_slot(BUILTIN_EXTENSION_FONT)?,
         };
+        let slot_start = image.len().next_multiple_of(PL_FONT_SLOT_ALIGN);
+        image.resize(slot_start, 0);
+        image.extend_from_slice(&slot_bytes);
         if image.len() > PL_SHARED_MEMORY_SIZE {
             return Err(format!(
-                "shared fonts in `{}` exceed PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)",
-                dir.display()
+                "shared fonts exceed PL_SHARED_MEMORY_SIZE ({PL_SHARED_MEMORY_SIZE} bytes)"
             ));
         }
-        let offset = u32::try_from(slot_start.saturating_add(8))
-            .map_err(|_| String::from("shared font offset overflow"))?;
+        let region = FontRegion {
+            offset: u32::try_from(slot_start.saturating_add(8))
+                .map_err(|_| String::from("shared font offset overflow"))?,
+            size: payload_len,
+        };
+        if is_builtin_text {
+            builtin_text_region = Some(region);
+        }
         if let Some(slot) = regions.get_mut(idx) {
-            *slot = FontRegion {
-                offset,
-                size: payload_len,
-            };
+            *slot = region;
         }
     }
-    if loaded_count == 0 {
+    if let Some(dir) = shared_font_dir
+        && loaded_count == 0
+    {
         return Err(format!(
             "`--shared-font-dir` `{}` contains none of the recognized Switch .bfttf font files",
             dir.display()
@@ -3817,6 +3883,10 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
+    // A callback per `LDXR`/`STXR` takes four locks and a page-table walk; lock-heavy engines spend
+    // most of the CPU time there. The JIT pairs its own monitor with a compare-exchange on fastmem,
+    // as `Vibeden` `arm_dynarmic_64.cpp:305` does.
+    let inline_exclusives = mode == CoreExecutionMode::Fast && fastmem_arena.is_some();
     let config = ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
@@ -3843,7 +3913,13 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         } else {
             0
         },
-        config_flags: DYNARMIC_FLAG_HOOK_DC_OPS | DYNARMIC_FLAG_REGALLOC_GUARD,
+        config_flags: DYNARMIC_FLAG_HOOK_DC_OPS
+            | DYNARMIC_FLAG_REGALLOC_GUARD
+            | if inline_exclusives {
+                DYNARMIC_FLAG_FASTMEM_EXCLUSIVES
+            } else {
+                0
+            },
     };
     if let Some(arena) = fastmem_arena {
         let owner = fastmem_arena_owner(arena)
@@ -4234,6 +4310,24 @@ where
     finalize_observer_hid_sync(run_res, hid_sync_error)
 }
 
+/// Wall-clock pacing of the host input devices.
+///
+/// The hub runs once per CPU quantum, tens of thousands of times per second, while each device
+/// read is a system call; probing an empty `XInput` slot is slower still.
+#[derive(Debug, Default)]
+struct DevicePoll {
+    next_remote: Option<Instant>,
+    next_xinput: Option<Instant>,
+    xinput: Option<viberden_hos::HidInputSample>,
+}
+
+impl DevicePoll {
+    /// Twice the guest's own 4 ms HID sampling rate.
+    const ACTIVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2);
+    /// How long a newly plugged controller may take to be noticed.
+    const ABSENT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+}
+
 /// Live host input hub merging Windows `XInput` (Xbox-as-Pro-Controller) and `--frame-tcp`
 /// (`VRIN` / `VRKB`) into guest HID shared memory without per-quantum overhead when idle.
 /// Returns `true` when `display` configures a post-processing filter, anti-aliasing pass,
@@ -4471,6 +4565,7 @@ struct LiveInputHub {
     active_sources: ActiveHidSources,
     control_state: Option<Arc<Mutex<ControlSessionState>>>,
     active_control_hold: Option<(viberden_hos::HidInputSample, Instant)>,
+    device_poll: DevicePoll,
     control_hold_needs_release: bool,
     frame_decode_errors: u64,
     present_pass_errors: u64,
@@ -4523,6 +4618,7 @@ impl LiveInputHub {
             active_sources: ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -4683,13 +4779,25 @@ impl LiveInputHub {
         hid_paddr: GuestPAddr,
         hid_state: Option<&viberden_hos::HidSharedState>,
     ) {
-        if let Some(client) = self.frame_client.as_mut() {
-            let _ = client.poll_inputs();
+        let now = Instant::now();
+        if self.device_poll.next_remote.is_none_or(|due| now >= due) {
+            self.device_poll.next_remote = now.checked_add(DevicePoll::ACTIVE_INTERVAL);
+            if let Some(client) = self.frame_client.as_mut() {
+                let _ = client.poll_inputs();
+            }
         }
-        let xinput_sample = self
-            .xinput
-            .as_ref()
-            .and_then(|p| p.poll(self.gamepad, self.layout));
+        if let Some(poller) = self.xinput.as_ref()
+            && self.device_poll.next_xinput.is_none_or(|due| now >= due)
+        {
+            self.device_poll.xinput = poller.poll(self.gamepad, self.layout);
+            let wait = if self.device_poll.xinput.is_some() {
+                DevicePoll::ACTIVE_INTERVAL
+            } else {
+                DevicePoll::ABSENT_INTERVAL
+            };
+            self.device_poll.next_xinput = now.checked_add(wait);
+        }
+        let xinput_sample = self.device_poll.xinput;
         let frame_remote_npad = self
             .frame_client
             .as_ref()
@@ -4945,7 +5053,7 @@ where
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
-    let report = {
+    let (report, watch) = {
         let env = HostRunnerEnv::new(
             host.as_ref(),
             platform_facts.cntfrq_hz,
@@ -4964,12 +5072,16 @@ where
             RunnerConfig {
                 max_run_overshoot_guard,
                 ..RunnerConfig::default()
-            },
+            }
+            .with_platform_clock(platform_facts),
         )
         .map_err(|err| format!("GuestMachineA32::new failed: {err}"))?;
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        let mut watch =
+            GuestWatch::new(&booted.vi_state, opts.session_log.as_ref(), Instant::now());
+        machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
             .as_ref()
@@ -4977,7 +5089,7 @@ where
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
-        run_single_cpu_with_hid_sync(
+        let report = run_single_cpu_with_hid_sync(
             &mut machine,
             max_steps.into(),
             hid_state.as_ref(),
@@ -4999,6 +5111,7 @@ where
             },
             |buf| host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
             |progress| {
+                watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
                 }
@@ -5010,13 +5123,15 @@ where
                     false
                 }
             },
-        )?
+        )?;
+        (report, watch)
     };
     log_run_stop(
         opts.session_log.as_ref(),
         &stop_reason_label(report.stop_reason),
         Some(&report),
     );
+    watch.write_pending("stop");
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -5127,7 +5242,7 @@ where
     let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
-    let report = {
+    let (report, watch) = {
         let env = HostRunnerEnv::new(
             host.as_ref(),
             platform_facts.cntfrq_hz,
@@ -5146,12 +5261,16 @@ where
             RunnerConfig {
                 max_run_overshoot_guard,
                 ..RunnerConfig::default()
-            },
+            }
+            .with_platform_clock(platform_facts),
         )
         .map_err(|err| format!("GuestMachine::new failed: {err}"))?;
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        let mut watch =
+            GuestWatch::new(&booted.vi_state, opts.session_log.as_ref(), Instant::now());
+        machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
             .as_ref()
@@ -5159,7 +5278,7 @@ where
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
-        run_single_cpu_with_hid_sync(
+        let report = run_single_cpu_with_hid_sync(
             &mut machine,
             max_steps.into(),
             hid_state.as_ref(),
@@ -5181,6 +5300,7 @@ where
             },
             |buf| host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0)),
             |progress| {
+                watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
                 }
@@ -5192,13 +5312,15 @@ where
                     false
                 }
             },
-        )?
+        )?;
+        (report, watch)
     };
     log_run_stop(
         opts.session_log.as_ref(),
         &stop_reason_label(report.stop_reason),
         Some(&report),
     );
+    watch.write_pending("stop");
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -5722,6 +5844,8 @@ struct VerifySession<'h, R, C> {
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
     tls_allocator: TlsSlotAllocator,
+    clock: viberden_hos::runner::StepClock,
+    clock_config: RunnerConfig,
     icache_scratch_a: Vec<PendingIcacheOp>,
     icache_scratch_b: Vec<PendingIcacheOp>,
     policy: ComparePolicy,
@@ -6259,7 +6383,8 @@ where
 
             total_steps = total_steps.saturating_add(executed);
             if executed != 0 {
-                let _ = self.kernel.advance_ticks(executed);
+                let ticks = self.clock.ticks_for(executed, &self.clock_config);
+                let _ = self.kernel.advance_ticks(ticks);
                 self.ipc
                     .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
             }
@@ -6380,7 +6505,7 @@ where
         .len()
         .get()
         .min(host_b.device_memory().len().get());
-    let booted = boot_guest_image_with_resources(
+    let mut booted = boot_guest_image_with_resources(
         image,
         platform,
         dram_layout,
@@ -6440,6 +6565,7 @@ where
             remaining_quantum: DEFAULT_QUANTUM_TICKS,
         },
     );
+    let tls_allocator = TlsSlotAllocator::for_process(booted.tls_va, &mut booted.kernel);
     let mut session = VerifySession {
         host_a: host_a.as_ref(),
         host_b: host_b.as_ref(),
@@ -6455,7 +6581,9 @@ where
         threads,
         active_thread: None,
         next_core_cursor: 0,
-        tls_allocator: TlsSlotAllocator::with_initial_page(booted.tls_va, 1),
+        tls_allocator,
+        clock: viberden_hos::runner::StepClock::default(),
+        clock_config: RunnerConfig::default().with_platform_clock(platform_facts),
         icache_scratch_a: Vec::new(),
         icache_scratch_b: Vec::new(),
         policy: ComparePolicy::x64_verify(),
@@ -8087,6 +8215,86 @@ impl ViPresentTracker {
     }
 }
 
+/// Seconds without a new frame before the session log records where the guest is stuck.
+const NO_FRAME_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+/// Quanta between wall-clock checks, keeping the clock read and the `vi` lock off the hot path.
+const GUEST_WATCH_QUANTA: u32 = 1024;
+
+/// Writes a guest snapshot to the session log when the game stops presenting frames and when the
+/// run ends, so a hang is as traceable as a crash.
+struct GuestWatch {
+    diagnostics: Arc<viberden_hos::GuestDiagnostics>,
+    vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
+    log: Option<Arc<Mutex<SessionLogWriter>>>,
+    quanta: u32,
+    frames: u64,
+    last_frame_at: Instant,
+    reported: bool,
+}
+
+impl GuestWatch {
+    fn new(
+        vi_state: &Arc<Mutex<viberden_hos::services::ViState>>,
+        log: Option<&Arc<Mutex<SessionLogWriter>>>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            diagnostics: Arc::new(viberden_hos::GuestDiagnostics::default()),
+            vi_state: Arc::clone(vi_state),
+            log: log.cloned(),
+            quanta: 0,
+            frames: 0,
+            last_frame_at: now,
+            reported: false,
+        }
+    }
+
+    fn on_quantum(&mut self) {
+        self.quanta = self.quanta.wrapping_add(1);
+        if !self.quanta.is_multiple_of(GUEST_WATCH_QUANTA) {
+            return;
+        }
+        let frames = self
+            .vi_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_queued_frames();
+        self.check(frames, Instant::now());
+    }
+
+    fn check(&mut self, frames: u64, now: Instant) {
+        self.write_pending("no_frame");
+        if frames != self.frames {
+            self.frames = frames;
+            self.last_frame_at = now;
+            self.reported = false;
+        } else if !self.reported && now.duration_since(self.last_frame_at) >= NO_FRAME_REPORT_AFTER
+        {
+            // One report per stall: the next frame re-arms it.
+            self.reported = true;
+            self.diagnostics.request();
+        }
+    }
+
+    fn write_pending(&self, trigger: &str) {
+        let Some(snapshot) = self.diagnostics.take() else {
+            return;
+        };
+        if let Some(log) = &self.log
+            && let Ok(mut writer) = log.lock()
+        {
+            let written = snapshot
+                .log_lines(trigger)
+                .iter()
+                .try_for_each(|line| writer.write_config_line(line))
+                .and_then(|()| writer.flush());
+            if let Err(err) = written {
+                writer.record_deferred_error(err);
+            }
+        }
+    }
+}
+
 struct PeriodicStatsState {
     started: Instant,
     last_emit: Instant,
@@ -8200,6 +8408,26 @@ fn read_and_decode_presented_frame_into(
         scratch.tiled.get(..tiled_size)?,
         &mut scratch.linear,
         &mut scratch.rgba,
+    )
+}
+
+/// Says why a frame the guest presented never reaches the screen.
+fn describe_undecodable_frame(info: viberden_hos::PresentedFrameInfo) -> String {
+    let cause = if crate::frame_stream::presented_frame_tiled_size(info).is_none() {
+        "unsupported descriptor"
+    } else {
+        "framebuffer memory unavailable"
+    };
+    format!(
+        "presented frame not shown: {cause} size={}x{} stride={} format={} external_format={} \
+         transform={:#x} crop={:?}",
+        info.width,
+        info.height,
+        info.stride,
+        info.format,
+        info.external_format,
+        info.transform,
+        info.crop,
     )
 }
 
@@ -8416,6 +8644,7 @@ fn install_vi_present_hook(
                 record_vi_present_for_trace(host_cb.as_ref(), &nvdrv_cb, info, rec_arc);
             }
             let mut disconnect_warning: Option<String> = None;
+            let mut undecodable: Option<String> = None;
             if stream_frames {
                 let maybe_scratch = input_cb.as_ref().and_then(|arc| {
                     let mut hub = arc.lock().ok()?;
@@ -8447,6 +8676,7 @@ fn install_vi_present_hook(
                             );
                         } else {
                             hub.record_frame_decode_error();
+                            undecodable = Some(describe_undecodable_frame(info));
                         }
                         hub.restore_decode_scratch(scratch);
                         disconnect_warning = hub.take_unlogged_disconnect_reason();
@@ -8460,6 +8690,11 @@ fn install_vi_present_hook(
                     .ok()
                     .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
                 if let Ok(mut writer) = log_arc.lock() {
+                    if let Some(reason) = undecodable {
+                        if let Err(err) = writer.record_critical_error("frame_stream", &reason) {
+                            writer.record_deferred_error(err);
+                        }
+                    }
                     if let Some(reason) = disconnect_warning
                         && let Err(err) = writer.emit_stats_line(
                             viberden_policy::LogGroup::Gpu,
@@ -9181,12 +9416,14 @@ fn execute_run_guest_backend(
                         resources,
                         runtime,
                         |facts| {
-                            create_dynarmic_base_core_opt_fastmem(
-                                facts,
-                                CoreExecutionMode::Exact,
-                                arena,
-                                resolved.policies.gpu_residency_mode(),
-                            )
+                            // The relaxed profile also lets guest atomics run inside the JIT.
+                            let residency = resolved.policies.gpu_residency_mode();
+                            let mode = if residency == GpuResidencyMode::Exact {
+                                CoreExecutionMode::Exact
+                            } else {
+                                CoreExecutionMode::Fast
+                            };
+                            create_dynarmic_base_core_opt_fastmem(facts, mode, arena, residency)
                         },
                     )
                 })
@@ -11333,6 +11570,8 @@ mod tests {
             active_thread: None,
             next_core_cursor: 0,
             tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            clock: viberden_hos::runner::StepClock::default(),
+            clock_config: viberden_hos::RunnerConfig::default(),
             icache_scratch_a: Vec::new(),
             icache_scratch_b: Vec::new(),
             policy: ComparePolicy::x64_verify(),
@@ -12898,6 +13137,8 @@ mod tests {
             active_thread: None,
             next_core_cursor: 0,
             tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            clock: viberden_hos::runner::StepClock::default(),
+            clock_config: viberden_hos::RunnerConfig::default(),
             icache_scratch_a: Vec::new(),
             icache_scratch_b: Vec::new(),
             policy: ComparePolicy::x64_verify(),
@@ -18781,6 +19022,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -19068,6 +19310,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -19737,6 +19980,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -20110,6 +20354,7 @@ mod tests {
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
             active_control_hold: None,
+            device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             present_pass_errors: 0,
@@ -20335,6 +20580,8 @@ mod tests {
             active_thread: None,
             next_core_cursor: 0,
             tls_allocator: TlsSlotAllocator::with_initial_page(booted.plan.tls_va, 1),
+            clock: viberden_hos::runner::StepClock::default(),
+            clock_config: viberden_hos::RunnerConfig::default(),
             icache_scratch_a: Vec::new(),
             icache_scratch_b: Vec::new(),
             policy: ComparePolicy::x64_verify(),

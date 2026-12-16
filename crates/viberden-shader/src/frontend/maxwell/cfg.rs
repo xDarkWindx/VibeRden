@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::contract::{ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig};
 use crate::frontend::maxwell::bundle::DecodedWord;
 use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_instruction};
+use crate::frontend::maxwell::jump_table::{IndirectBranch, indirect_branches};
 use crate::frontend::maxwell::lower::{LowerCtx, MaxwellLowerOutput, check_flow_test};
+use crate::frontend::maxwell::reg_origin::{self, BlockFlow, EntryOrigins};
 use crate::header::MaxwellHeader;
 use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
 
@@ -47,11 +49,17 @@ enum CfgTerm {
         fall_pc: u32,
     },
     Kill,
+    /// Goes to the block [`CfgBlock::indirect`] pairs with the value of the register.
+    Indirect {
+        register: u8,
+    },
 }
 
 struct CfgBlock {
     body_words: Vec<DecodedWord>,
     term: CfgTerm,
+    /// `(register value, block)` pairs of a [`CfgTerm::Indirect`].
+    indirect: Vec<(u32, u32)>,
     unknown_mitigated: u32,
     control_insns: u32,
 }
@@ -99,7 +107,7 @@ pub(super) fn needs_general_cfg(words: &[DecodedWord], demote_to_helper_invocati
                         return true;
                     }
                     if flow != 0x0F {
-                        return false;
+                        return true;
                     }
                     let Some(target_off) = raw_bra_target_forward(word) else {
                         return true;
@@ -264,6 +272,7 @@ struct CfgDiscoverer<'a> {
     words: &'a [DecodedWord],
     offset_to_idx: &'a BTreeMap<u32, usize>,
     leaders: &'a BTreeSet<usize>,
+    indirect: &'a BTreeMap<u32, IndirectBranch>,
     policy: ShaderUnknownOpcodePolicy,
     budget: IrPassBudget,
     key_to_pc: BTreeMap<BlockKey, u32>,
@@ -301,6 +310,27 @@ impl CfgDiscoverer<'_> {
         Ok(out)
     }
 
+    fn intern_indirect_targets(
+        &mut self,
+        word: DecodedWord,
+        stack: &[ConvToken],
+    ) -> Result<Vec<(u32, u32)>, ShaderError> {
+        let indirect = self.indirect;
+        let Some(branch) = indirect.get(&word.offset) else {
+            return Ok(Vec::new());
+        };
+        branch
+            .targets
+            .iter()
+            .map(|&(entry, idx)| {
+                Ok((
+                    entry,
+                    self.intern_block((idx, stack.to_vec()), word.offset)?,
+                ))
+            })
+            .collect()
+    }
+
     fn intern_fallthrough_or_exit(
         &mut self,
         next_idx: usize,
@@ -331,6 +361,7 @@ impl CfgDiscoverer<'_> {
                 return Ok(CfgBlock {
                     body_words,
                     term: CfgTerm::Jump(dst),
+                    indirect: Vec::new(),
                     unknown_mitigated,
                     control_insns,
                 });
@@ -366,9 +397,14 @@ impl CfgDiscoverer<'_> {
                 &mut body_words,
                 &mut control_insns,
             )? {
+                let indirect = match term {
+                    CfgTerm::Indirect { .. } => self.intern_indirect_targets(word, &stack)?,
+                    _ => Vec::new(),
+                };
                 return Ok(CfgBlock {
                     body_words,
                     term,
+                    indirect,
                     unknown_mitigated,
                     control_insns,
                 });
@@ -379,6 +415,7 @@ impl CfgDiscoverer<'_> {
         Ok(CfgBlock {
             body_words,
             term: CfgTerm::Exit,
+            indirect: Vec::new(),
             unknown_mitigated,
             control_insns,
         })
@@ -436,6 +473,7 @@ impl CfgDiscoverer<'_> {
                 if !check_flow_test(word.raw, word.offset, "BRA non-T/F flow_test not supported")? {
                     return Ok(None);
                 }
+                let pred = pred.with_flow_test(word.raw);
                 let target_idx = compute_branch_target(word, self.offset_to_idx)?;
                 let true_pc = self.intern_block((target_idx, stack.clone()), word.offset)?;
                 if pred.is_always_true() {
@@ -459,9 +497,26 @@ impl CfgDiscoverer<'_> {
                 offset: word.offset,
                 detail: "absolute JCAL call not supported without program base",
             }),
-            MaxwellOpcode::Brx | MaxwellOpcode::Jmx => Err(ShaderError::UnsupportedFeature {
+            MaxwellOpcode::Brx => {
+                *control_insns = control_insns.saturating_add(1);
+                let conditional = !pred.with_flow_test(word.raw).is_always_true();
+                match self.indirect.get(&word.offset) {
+                    Some(branch) if !conditional => Ok(Some(CfgTerm::Indirect {
+                        register: branch.register,
+                    })),
+                    Some(_) => Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "conditional BRX not supported",
+                    }),
+                    None => Err(ShaderError::UnsupportedFeature {
+                        offset: word.offset,
+                        detail: "BRX jump table not found",
+                    }),
+                }
+            }
+            MaxwellOpcode::Jmx => Err(ShaderError::UnsupportedFeature {
                 offset: word.offset,
-                detail: "indirect register branch BRX/JMX not supported",
+                detail: "absolute indirect branch JMX not supported without program base",
             }),
             MaxwellOpcode::Brk
             | MaxwellOpcode::Sync
@@ -482,7 +537,9 @@ impl CfgDiscoverer<'_> {
                     *control_insns = control_insns.saturating_add(1);
                     return Ok(None);
                 }
-                if pred.is_always_true() && !self.demote_to_helper_invocation {
+                if pred.with_flow_test(word.raw).is_always_true()
+                    && !self.demote_to_helper_invocation
+                {
                     *control_insns = control_insns.saturating_add(1);
                     Ok(Some(CfgTerm::Kill))
                 } else {
@@ -555,6 +612,7 @@ impl CfgDiscoverer<'_> {
         )? {
             return Ok(None);
         }
+        let pred = pred.with_flow_test(word.raw);
         if let Some(pos) = stack.iter().rposition(|t| t.kind == ConvTokenKind::Pexit)
             && let Some(tok) = stack.get(pos).copied()
         {
@@ -603,6 +661,7 @@ impl CfgDiscoverer<'_> {
         )? {
             return Ok(None);
         }
+        let pred = pred.with_flow_test(word.raw);
         let expected = match opcode {
             MaxwellOpcode::Brk => ConvTokenKind::Pbk,
             MaxwellOpcode::Sync => ConvTokenKind::Ssy,
@@ -646,6 +705,7 @@ impl CfgDiscoverer<'_> {
 pub(super) fn lower_maxwell_general_cfg(
     header: &MaxwellHeader,
     words: &[DecodedWord],
+    jump_tables: &[u32],
     config: &TranslateConfig,
     geometry_info: Option<crate::ir::GeometryInfo>,
 ) -> Result<MaxwellLowerOutput, ShaderError> {
@@ -654,13 +714,20 @@ pub(super) fn lower_maxwell_general_cfg(
         .enumerate()
         .map(|(i, w)| (w.offset, i))
         .collect();
-    let leaders = collect_leaders(words, &offset_to_idx);
+    let indirect = indirect_branches(words, jump_tables, &offset_to_idx)?;
+    let mut leaders = collect_leaders(words, &offset_to_idx);
+    leaders.extend(
+        indirect
+            .values()
+            .flat_map(|branch| branch.targets.iter().map(|&(_, idx)| idx)),
+    );
     let discoverer = CfgDiscoverer {
         stage: header.stage,
         demote_to_helper_invocation: config.demote_to_helper_invocation,
         words,
         offset_to_idx: &offset_to_idx,
         leaders: &leaders,
+        indirect: &indirect,
         policy: config.unknown_opcode_policy,
         budget: IrPassBudget::new(config.ir_visit_budget),
         key_to_pc: BTreeMap::new(),
@@ -669,11 +736,65 @@ pub(super) fn lower_maxwell_general_cfg(
     };
     let cfg_blocks = discoverer.discover_all()?;
 
+    let first = lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Plain);
+    match first {
+        Ok((out, _)) => return Ok(out),
+        Err((err, false)) => return Err(err),
+        Err((_, true)) => {}
+    };
+    // Some pointer or handle comes from another block: learn where registers come from, then retry.
+    let flows = match lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Probe) {
+        Ok((_, flows)) => flows,
+        // Something else in the program is not supported either: that is what to report.
+        Err((other, _)) => return Err(other),
+    };
+    let origins = reg_origin::solve(&flows);
+    lower_cfg_blocks(
+        header,
+        &cfg_blocks,
+        config,
+        geometry_info,
+        Pass::WithOrigins(&origins),
+    )
+    .map(|(out, _)| out)
+    .map_err(|(err, _)| err)
+}
+
+/// How [`lower_cfg_blocks`] treats a pointer whose origin is outside its block.
+#[derive(Clone, Copy)]
+enum Pass<'a> {
+    Plain,
+    Probe,
+    WithOrigins(&'a [EntryOrigins]),
+}
+
+impl CfgBlock {
+    fn successors(&self) -> Vec<u32> {
+        match self.term {
+            CfgTerm::Jump(pc) | CfgTerm::CondExit { fall_pc: pc, .. } => vec![pc],
+            CfgTerm::Branch {
+                true_pc, false_pc, ..
+            } => vec![true_pc, false_pc],
+            CfgTerm::Indirect { .. } => self.indirect.iter().map(|&(_, pc)| pc).collect(),
+            CfgTerm::Exit | CfgTerm::Kill => Vec::new(),
+        }
+    }
+}
+
+/// Emits the dispatch loop for `cfg_blocks`. An error carries whether an origin was missing.
+fn lower_cfg_blocks(
+    header: &MaxwellHeader,
+    cfg_blocks: &[CfgBlock],
+    config: &TranslateConfig,
+    geometry_info: Option<crate::ir::GeometryInfo>,
+    pass: Pass<'_>,
+) -> Result<(MaxwellLowerOutput, Vec<BlockFlow>), (ShaderError, bool)> {
     let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.y_negate = config.y_negate;
     ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
     ctx.program.geometry = geometry_info;
+    ctx.probing_origins = matches!(pass, Pass::Probe);
     let entry_block = ctx.cur_block();
     let pc_local = ctx.new_local(IrType::U32);
 
@@ -743,21 +864,32 @@ pub(super) fn lower_maxwell_general_cfg(
     let mut decoded_count = 0u32;
     let mut unknown_mitigated = 0u32;
 
-    for (blk, &bb_id) in cfg_blocks.iter().zip(bb_ids.iter()) {
+    let mut flows = Vec::new();
+    for (idx, (blk, &bb_id)) in cfg_blocks.iter().zip(bb_ids.iter()).enumerate() {
         unknown_mitigated = unknown_mitigated.saturating_add(blk.unknown_mitigated);
         decoded_count = decoded_count.saturating_add(blk.control_insns);
         ctx.push_block(bb_id);
         ctx.set_cur_block(bb_id);
         ctx.reset_block_cache();
-
-        for &word in &blk.body_words {
-            let insn = decode_instruction(word.offset, word.raw)?;
-            decoded_count = decoded_count.saturating_add(1);
-            let guard = ctx.guard_value(insn.pred);
-            ctx.dispatch_insn(word, insn.opcode, guard, &empty_targets)?;
+        if let Pass::WithOrigins(origins) = pass {
+            ctx.entry_origins = origins.get(idx).cloned().unwrap_or_default();
         }
 
-        emit_cfg_terminator(&mut ctx, blk.term, pc_local, switch_merge);
+        for &word in &blk.body_words {
+            let insn = decode_instruction(word.offset, word.raw).map_err(|err| (err, false))?;
+            decoded_count = decoded_count.saturating_add(1);
+            let guard = ctx.guard_value(insn.pred);
+            ctx.dispatch_insn(word, insn.opcode, guard, &empty_targets)
+                .map_err(|err| (err, ctx.origin_missing))?;
+        }
+        if matches!(pass, Pass::Probe) {
+            flows.push(BlockFlow {
+                exits: ctx.exit_origins(),
+                successors: blk.successors(),
+            });
+        }
+
+        emit_cfg_terminator(&mut ctx, blk, pc_local, switch_merge);
     }
 
     ctx.push_block(switch_merge);
@@ -777,21 +909,58 @@ pub(super) fn lower_maxwell_general_cfg(
     ctx.init_cfg_entry_locals(pc_local, loop_header);
 
     let bindless_trace_visits = ctx.bindless_trace_visits();
-    Ok(MaxwellLowerOutput {
+    let out = MaxwellLowerOutput {
         program: ctx.into_program(),
         instructions_decoded: decoded_count,
         unknown_opcodes_mitigated: unknown_mitigated,
         bindless_trace_visits,
-    })
+    };
+    Ok((out, flows))
 }
 
 fn emit_cfg_terminator(
     ctx: &mut LowerCtx<'_>,
-    term: CfgTerm,
+    block: &CfgBlock,
     pc_local: LocalId,
     switch_merge: BlockId,
 ) {
-    match term {
+    match block.term {
+        CfgTerm::Indirect { register } => {
+            let value = ctx.read_u32(register);
+            ctx.flush_dirty_locals();
+            // The index is clamped to the table, so another value means corrupt guest data: leave.
+            let mut next_pc = ctx.const_u32(u32::MAX);
+            for &(entry, pc) in &block.indirect {
+                let entry_val = ctx.const_u32(entry);
+                let pc_val = ctx.const_u32(pc);
+                let cond = ctx.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: value,
+                        rhs: entry_val,
+                    },
+                );
+                next_pc = ctx.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond,
+                        if_true: pc_val,
+                        if_false: next_pc,
+                        ty: IrType::U32,
+                    },
+                );
+            }
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: next_pc,
+                },
+            );
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
         CfgTerm::Kill => {
             ctx.emit(None, Inst::Discard);
         }
@@ -812,7 +981,7 @@ fn emit_cfg_terminator(
             true_pc,
             false_pc,
         } => {
-            let cond = ctx.read_pred(pred.index, pred.negated);
+            let cond = ctx.read_condition(pred);
             ctx.flush_dirty_locals();
             let t_val = ctx.const_u32(true_pc);
             let f_val = ctx.const_u32(false_pc);
@@ -848,7 +1017,7 @@ fn emit_cfg_terminator(
             ctx.emit(None, Inst::Branch(switch_merge));
         }
         CfgTerm::CondExit { pred: p, fall_pc } => {
-            let cond = ctx.read_pred(p.index, p.negated);
+            let cond = ctx.read_condition(p);
             ctx.flush_dirty_locals();
             let exit_blk = ctx.new_block();
             let fall_blk = ctx.new_block();

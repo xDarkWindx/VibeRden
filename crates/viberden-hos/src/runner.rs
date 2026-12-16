@@ -13,7 +13,9 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
+use std::sync::Arc;
 
+use viberden_hw_spec::PlatformFacts;
 use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
 use viberden_types::{
     ActiveInterrupts, ByteLen, CpuContext, CpuControlError, CpuCore, CpuEnv, CpuMemoryFault,
@@ -21,6 +23,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
+use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
@@ -131,6 +134,9 @@ pub struct RunnerConfig {
     pub quantum_ticks: u64,
     /// Guest `CNTPCT_EL0` ticks advanced per retired instruction (`>= 1` recommended; default `1`).
     pub ticks_per_step: u64,
+    /// Retired instructions per `ticks_per_step` (`1` by default; see
+    /// [`RunnerConfig::with_platform_clock`]).
+    pub steps_per_tick: u64,
     /// When `true`, an unknown/unimplemented SVC halts with [`StopReason::UnimplementedSvc`].
     pub halt_on_unimplemented_svc: bool,
     /// When `true`, executes one architectural instruction per iteration via `CpuCore::step`.
@@ -142,11 +148,41 @@ pub struct RunnerConfig {
     pub max_run_overshoot_guard: u64,
 }
 
+impl RunnerConfig {
+    /// Advances guest time at the rate of a core running at its nominal clock.
+    ///
+    /// One tick per instruction would emulate a 19.2 MHz CPU: deadlines such as 5 ms audio frames
+    /// would expire before the guest could do the work due in them.
+    #[must_use]
+    pub const fn with_platform_clock(mut self, platform: PlatformFacts) -> Self {
+        let steps = platform.nominal_cpu_hz() / platform.cntfrq_hz;
+        self.steps_per_tick = if steps == 0 { 1 } else { steps as u64 };
+        self
+    }
+}
+
+/// Converts retired instructions to guest ticks without losing the fraction between quanta.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StepClock {
+    pending_steps: u64,
+}
+
+impl StepClock {
+    /// Returns the whole ticks elapsed after `steps` more retired instructions.
+    pub fn ticks_for(&mut self, steps: u64, config: &RunnerConfig) -> u64 {
+        let total = self.pending_steps.saturating_add(steps);
+        let per_tick = config.steps_per_tick.max(1);
+        self.pending_steps = total % per_tick;
+        (total / per_tick).saturating_mul(config.ticks_per_step)
+    }
+}
+
 impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             quantum_ticks: DEFAULT_QUANTUM_TICKS,
             ticks_per_step: DEFAULT_TICKS_PER_STEP,
+            steps_per_tick: 1,
             halt_on_unimplemented_svc: false,
             single_step: false,
             max_run_overshoot_guard: 0,
@@ -371,6 +407,8 @@ where
     next_core_cursor: u8,
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
+    diagnostics: Option<Arc<GuestDiagnostics>>,
+    clock: StepClock,
     config: RunnerConfig,
 }
 
@@ -408,7 +446,7 @@ where
         core: C,
         env: E,
         publisher: P,
-        kernel: KernelState,
+        mut kernel: KernelState,
         ipc: I,
         main_thread: KernelObjectHandle,
         main_ctx: CpuContext,
@@ -419,6 +457,7 @@ where
             return Err(RunnerError::InvalidConfig("quantum_ticks must be non-zero"));
         }
 
+        let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
         let mut threads = BTreeMap::new();
         threads.insert(
             main_thread,
@@ -439,10 +478,54 @@ where
             threads,
             active_thread: None,
             next_core_cursor: 0,
-            tls_allocator: TlsSlotAllocator::with_initial_page(main_tls_va, 1),
+            tls_allocator,
             time_shmem_paddr: None,
+            diagnostics: None,
+            clock: StepClock::default(),
             config,
         })
+    }
+
+    /// Attaches the channel through which the host requests and receives guest snapshots.
+    pub fn set_diagnostics(&mut self, diagnostics: Arc<GuestDiagnostics>) {
+        self.diagnostics = Some(diagnostics);
+    }
+
+    fn publish_snapshot(&mut self) {
+        let Some(diagnostics) = self.diagnostics.clone() else {
+            return;
+        };
+        let live = self.core.context().ok();
+        let registers: Vec<ThreadRegisters> = self
+            .threads
+            .iter()
+            .map(|(&handle, ts)| {
+                // Saved contexts are stale only for the thread loaded in the core.
+                let ctx = if self.active_thread == Some(handle) {
+                    live.as_ref().unwrap_or(&ts.ctx)
+                } else {
+                    &ts.ctx
+                };
+                let gprs: Vec<u64> = (0..31).map(|i| ctx.gpr(i).unwrap_or(0)).collect();
+                ThreadRegisters {
+                    handle,
+                    is_a32: false,
+                    pc: ctx.pc.get(),
+                    lr: gprs.get(30).copied().unwrap_or(0),
+                    fp: gprs.get(29).copied().unwrap_or(0),
+                    sp: ctx.sp,
+                    gprs,
+                }
+            })
+            .collect();
+        let untracked = ServiceCallStats::default();
+        diagnostics.publish(GuestSnapshot::capture(
+            &self.kernel,
+            self.env.hle_memory(),
+            &registers,
+            self.active_thread,
+            self.ipc.call_stats().unwrap_or(&untracked),
+        ));
     }
 
     /// Initializes the `0x1000`-byte `time:*` shared memory physical page once at session boot
@@ -587,6 +670,9 @@ where
             if on_quantum(progress) {
                 return Ok(self.build_report(StopReason::QuitRequested, total_steps));
             }
+            if self.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
+                self.publish_snapshot();
+            }
             // Step 1: Pre-check `max_steps` before executing the next instruction (`#50 [B]`).
             if let Some(limit) = max_steps
                 && total_steps >= limit
@@ -673,7 +759,7 @@ where
 
             let executed = self.env.ticks_executed();
             total_steps = total_steps.saturating_add(executed);
-            let tick_delta = executed.saturating_mul(self.config.ticks_per_step);
+            let tick_delta = self.clock.ticks_for(executed, &self.config);
             if tick_delta != 0 {
                 let _ = self.kernel.advance_ticks(tick_delta);
                 self.ipc
@@ -1079,7 +1165,8 @@ where
         Ok(ResultCode::SUCCESS)
     }
 
-    fn build_report(&self, stop_reason: StopReason, total_steps: u64) -> RunReport {
+    fn build_report(&mut self, stop_reason: StopReason, total_steps: u64) -> RunReport {
+        self.publish_snapshot();
         let mut svc_histogram = BTreeMap::new();
         for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
             if count > 0

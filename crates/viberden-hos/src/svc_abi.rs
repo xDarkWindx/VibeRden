@@ -233,6 +233,16 @@ impl TlsSlotAllocator {
         }
     }
 
+    /// Seeds the allocator for a freshly booted process whose main thread owns the first slot of
+    /// `main_tls_va`'s page, and reserves the second one as the process-local region.
+    #[must_use]
+    pub fn for_process(main_tls_va: GuestVAddr, kernel: &mut KernelState) -> Self {
+        let page = main_tls_va.get() & !GUEST_PAGE_MASK;
+        let slot = u64::try_from(TLS_SLOT_SIZE).unwrap_or(0);
+        kernel.set_process_local_region(GuestVAddr::new(page.saturating_add(slot)));
+        Self::with_initial_page(main_tls_va, 2)
+    }
+
     /// Returns a previously allocated slot back to the free list (e.g. if `svcCreateThread`
     /// fails validation after slot reservation).
     pub fn release_slot(&mut self, tls_va: GuestVAddr) {
@@ -905,6 +915,7 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         host.publish_batch(&batch)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    kernel.apply_reply_delay(caller);
     Ok(ipc
         .take_stop_request()
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))
@@ -954,6 +965,7 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         host.publish_batch(&batch)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
+    kernel.apply_reply_delay(caller);
     Ok(ipc
         .take_stop_request()
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped))

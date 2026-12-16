@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(viberden_dynarmic_bridge LANGUAGES CXX)
 
+if(MSVC)
+  # Keep release symbols so profilers can name JIT functions; code generation is unchanged.
+  add_compile_options(/Zi)
+  add_link_options(/DEBUG /OPT:REF /OPT:ICF)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)

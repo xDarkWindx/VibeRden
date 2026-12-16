@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, reg_field};
+use crate::frontend::maxwell::lower::{FLAG_O, LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +51,41 @@ impl LowerCtx<'_> {
         self.bit_mux(a, b1, b0)
     }
 
+    /// Sets zero, sign, carry and overflow from `res = op_a + op_b`.
+    pub(super) fn write_add_flags(
+        &mut self,
+        (op_a, op_b): (ValueId, ValueId),
+        res: ValueId,
+        guard: Option<ValueId>,
+    ) {
+        let carry_out = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                lhs: res,
+                rhs: op_a,
+            },
+        );
+        self.write_cc_carry(carry_out, guard);
+        self.write_zero_sign_flags(res, guard);
+        // Signed overflow: both operands differ in sign from the result.
+        let diff_a = self.emit(Some(IrType::U32), Inst::BitXor(op_a, res));
+        let diff_b = self.emit(Some(IrType::U32), Inst::BitXor(op_b, res));
+        let both = self.emit(Some(IrType::U32), Inst::BitAnd(diff_a, diff_b));
+        let zero = self.const_u32(0);
+        let overflow = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: true,
+                lhs: both,
+                rhs: zero,
+            },
+        );
+        self.write_pred(FLAG_O, overflow, guard);
+    }
+
     pub(super) fn lower_iadd_core(
         &mut self,
         dest: u8,
@@ -75,16 +110,7 @@ impl LowerCtx<'_> {
         }
         let mut res = self.emit(Some(IrType::U32), Inst::IAdd(op_a, op_b));
         if carry.cc {
-            let carry_out = self.emit(
-                Some(IrType::U1),
-                Inst::CmpU32 {
-                    op: CmpOp::Lt,
-                    signed: false,
-                    lhs: res,
-                    rhs: op_a,
-                },
-            );
-            self.write_cc_carry(carry_out, guard);
+            self.write_add_flags((op_a, op_b), res, guard);
         }
         if carry.x {
             let carry_u1 = self.read_cc_carry();
@@ -260,7 +286,7 @@ impl LowerCtx<'_> {
         inv_b: bool,
         bit_op: u64,
         guard: Option<ValueId>,
-    ) {
+    ) -> ValueId {
         if inv_a {
             op_a = self.emit(Some(IrType::U32), Inst::BitNot(op_a));
         }
@@ -274,6 +300,7 @@ impl LowerCtx<'_> {
             _ => op_b,
         };
         self.write_u32(dest, res, guard);
+        res
     }
 
     fn lower_lop(
@@ -283,10 +310,10 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 || ((raw >> 48) & 7) != 7 {
+        if ((raw >> 43) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "LOP X/CC/dest_pred not supported",
+                detail: "LOP X not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -294,7 +321,28 @@ impl LowerCtx<'_> {
         let inv_a = ((raw >> 39) & 1) != 0;
         let inv_b = ((raw >> 40) & 1) != 0;
         let bit_op = (raw >> 41) & 3;
-        self.lower_lop_core(dest, (op_a, op_b), inv_a, inv_b, bit_op, guard);
+        let result = self.lower_lop_core(dest, (op_a, op_b), inv_a, inv_b, bit_op, guard);
+        let dest_pred = u8::try_from((raw >> 48) & 7).unwrap_or(7);
+        if dest_pred != 7 {
+            let zero = self.const_u32(0);
+            let value = match (raw >> 44) & 3 {
+                0 => self.const_bool(false),
+                1 => self.const_bool(true),
+                op => self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: if op == 2 { CmpOp::Eq } else { CmpOp::Ne },
+                        signed: false,
+                        lhs: result,
+                        rhs: zero,
+                    },
+                ),
+            };
+            self.write_pred(dest_pred, value, guard);
+        }
+        if ((raw >> 47) & 1) != 0 {
+            self.write_logic_flags(result, guard);
+        }
         Ok(())
     }
 

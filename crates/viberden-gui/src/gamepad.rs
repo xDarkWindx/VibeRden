@@ -366,12 +366,14 @@ pub(crate) const fn merge_controller_inputs(
 /// Formats the active controller source and pressed controls for status/runner bars.
 #[must_use]
 pub(crate) fn format_input_source_label(
+    controller: viberden_session::ControllerStyle,
     connected_slot: Option<u8>,
     state: &ControllerInputState,
 ) -> String {
+    let style_label = controller.spec().label;
     let base = match connected_slot {
-        Some(slot) => format!("Pro Controller (Xbox #{slot})"),
-        None => String::from("Pro Controller (Teclado)"),
+        Some(slot) => format!("{style_label} (Xbox #{slot})"),
+        None => format!("{style_label} (Teclado)"),
     };
     let mut active = Vec::new();
     let btns = format_active_buttons(state.buttons);

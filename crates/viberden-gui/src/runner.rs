@@ -17,8 +17,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use viberden_policy::{ENV_POLICY_VAR, MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
-    AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
-    SystemLanguage, SystemLocaleConfig, SystemRegion, UserDataDirs, UserDataEnv, VSyncMode,
+    AspectRatioMode, ControllerStyle, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode,
+    ResolutionScale, SystemLanguage, SystemLocaleConfig, SystemRegion, UserDataDirs, UserDataEnv,
+    VSyncMode,
 };
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 use viberden_types::Platform;
@@ -148,6 +149,8 @@ pub(crate) struct RuntimeSettings {
     pub(crate) display: DisplayConfig,
     /// Declarative console mode (`Docked`/`Handheld`), language, region, and time zone.
     pub(crate) locale: SystemLocaleConfig,
+    /// Declarative Player 1 Horizon OS controller style (`--controller`).
+    pub(crate) controller: ControllerStyle,
     /// Optional GPU device substring filter (`""` = Auto).
     pub(crate) gpu_filter: String,
     /// Optional host NAND directory (`--nand-dir`).
@@ -195,6 +198,7 @@ impl RuntimeSettings {
         let _ = writeln!(out, "language={}", self.locale.language.as_str());
         let _ = writeln!(out, "region={}", self.locale.region.as_str());
         let _ = writeln!(out, "time_zone={}", self.locale.time_zone);
+        let _ = writeln!(out, "controller={}", self.controller.as_str());
         let _ = writeln!(out, "gpu_filter={}", self.gpu_filter.trim());
         if let Some(ref d) = self.nand_dir {
             let _ = writeln!(out, "nand_dir={d}");
@@ -308,6 +312,10 @@ impl RuntimeSettings {
                 }
                 "time_zone" => {
                     val.clone_into(&mut cfg.locale.time_zone);
+                }
+                "controller" => {
+                    cfg.controller = ControllerStyle::from_str(val)
+                        .map_err(|e| format!("invalid controller: {e}"))?;
                 }
                 "gpu_filter" => {
                     val.clone_into(&mut cfg.gpu_filter);
@@ -1412,6 +1420,8 @@ fn append_runtime_cli_args(
     args.push(OsString::from(runtime.locale.language.as_str()));
     args.push(OsString::from("--region"));
     args.push(OsString::from(runtime.locale.region.as_str()));
+    args.push(OsString::from("--controller"));
+    args.push(OsString::from(runtime.controller.as_str()));
     if let Some(ref dir) = runtime.save_dir
         && !dir.trim().is_empty()
     {
@@ -1734,6 +1744,8 @@ mod tests {
                 OsString::from("american_english"),
                 OsString::from("--region"),
                 OsString::from("usa"),
+                OsString::from("--controller"),
+                OsString::from("pro"),
                 OsString::from("--max-steps"),
                 OsString::from("500000"),
                 OsString::from("--frame-tcp"),
@@ -1976,10 +1988,31 @@ mod tests {
         rt.save_dir = Some(String::from("D:/VibeRden/saves"));
         rt.mod_dir = Some(String::from("D:/VibeRden/mods"));
         rt.shared_font_dir = Some(String::from("D:/VibeRden/fonts"));
+        rt.controller = ControllerStyle::DualJoycon;
 
         let serialized = rt.to_kv_string();
         let parsed = RuntimeSettings::from_kv_str(&serialized).unwrap();
         assert_eq!(parsed, rt);
+
+        // Round-trip all 6 ControllerStyle variants, verify omitted key defaults to ProController,
+        // and fail closed on invalid controller token.
+        for style in ControllerStyle::ALL {
+            let s_cfg = RuntimeSettings {
+                controller: style,
+                ..RuntimeSettings::default()
+            };
+            assert_eq!(
+                RuntimeSettings::from_kv_str(&s_cfg.to_kv_string()).unwrap(),
+                s_cfg
+            );
+        }
+        assert_eq!(
+            RuntimeSettings::from_kv_str("gpu_filter=Radeon\n")
+                .unwrap()
+                .controller,
+            ControllerStyle::ProController
+        );
+        assert!(RuntimeSettings::from_kv_str("controller=bogus\n").is_err());
 
         // Fail-closed on invalid sharpness, filter, or resolution scale token.
         assert!(RuntimeSettings::from_kv_str("fsr_sharpness=101\n").is_err());
@@ -2028,6 +2061,7 @@ mod tests {
         assert!(!xci_args.contains(&OsString::from("--docked")));
         assert!(has_pair(&xci_args, "--language", "brazilian_portuguese"));
         assert!(has_pair(&xci_args, "--region", "europe"));
+        assert!(has_pair(&xci_args, "--controller", "dual-joycon"));
         assert!(has_pair(&xci_args, "--save-dir", "D:/VibeRden/saves"));
         assert!(has_pair(
             &xci_args,

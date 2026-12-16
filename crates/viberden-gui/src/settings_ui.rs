@@ -7,9 +7,9 @@ use std::process::Command;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
 use viberden_policy::{MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
-    AspectRatioMode, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT, MAX_SPEED_PERCENT,
-    MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage, SystemRegion, UserDataDirs,
-    VSyncMode, resolve_effective_save_dir,
+    AspectRatioMode, ControllerStyle, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,
+    MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage,
+    SystemRegion, UserDataDirs, VSyncMode, resolve_effective_save_dir,
 };
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS, DIAG_GUEST_DEBUG,
@@ -125,11 +125,15 @@ pub(crate) fn show_settings_window(
                     render_library_section(ui, settings, user_dirs, &mut actions);
                 }
                 SettingsTab::Controls => {
-                    ui.heading("Controles — Switch Pro Controller (Xbox + Teclado)");
+                    ui.heading(format!(
+                        "Controles — {} (Xbox + Teclado)",
+                        runtime.controller.spec().label
+                    ));
                     ui.add_space(4.0);
                     render_controls_section(
                         ui,
                         settings,
+                        runtime,
                         controls_preview,
                         remapping_action,
                         &mut actions,
@@ -924,6 +928,7 @@ fn render_library_section(
 fn render_controls_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
+    runtime: &mut RuntimeSettings,
     preview: ControlsPreviewState,
     remapping_action: &mut Option<KeyAction>,
     actions: &mut SettingsActions,
@@ -944,18 +949,21 @@ fn render_controls_section(
         }
     }
 
+    let style_label = runtime.controller.spec().label;
     // Live detection badge
     ui.horizontal(|ui| {
         if let Some(slot) = preview.connected_slot {
             ui.label(
-                RichText::new(format!("● Pro Controller (Xbox #{slot}) conectado"))
+                RichText::new(format!("● {style_label} (Xbox #{slot}) conectado"))
                     .strong()
                     .color(Color32::from_rgb(80, 230, 120)),
             );
         } else {
             ui.label(
-                RichText::new("○ Nenhum controle Xbox detectado — usando Teclado")
-                    .color(Color32::from_rgb(170, 178, 190)),
+                RichText::new(format!(
+                    "○ {style_label} — nenhum controle Xbox detectado (Teclado)"
+                ))
+                .color(Color32::from_rgb(170, 178, 190)),
             );
         }
     });
@@ -965,6 +973,21 @@ fn render_controls_section(
         .num_columns(2)
         .spacing([12.0, 6.0])
         .show(ui, |ui| {
+            ui.label("Tipo de Controle (Player 1):");
+            egui::ComboBox::from_id_salt("cfg_controller_style")
+                .selected_text(runtime.controller.spec().label)
+                .show_ui(ui, |ui| {
+                    for style in ControllerStyle::ALL {
+                        if ui
+                            .selectable_value(&mut runtime.controller, style, style.spec().label)
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
             ui.label("Controle Xbox (XInput):");
             egui::ComboBox::from_id_salt("cfg_gp_slot")
                 .selected_text(gamepad_slot_label(settings.gamepad_slot))
@@ -1806,6 +1829,7 @@ mod tests {
             (SettingsTab::Appearance, "Tema da Interface:"),
             (SettingsTab::Filesystem, "Cartão SD (--sd-dir):"),
             (SettingsTab::Library, "+ Adicionar pasta de jogos"),
+            (SettingsTab::Controls, "Tipo de Controle (Player 1):"),
             (SettingsTab::Emulation, "Pasta SD Card:"),
             (SettingsTab::LogsAndDiagnostics, "Nível de Log:"),
         ] {

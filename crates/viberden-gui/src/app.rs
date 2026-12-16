@@ -440,7 +440,11 @@ impl VibeRdenApp {
         } else if self.settings_open && self.settings_tab == SettingsTab::Controls {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
-        format_input_source_label(self.connected_gamepad_slot, &self.live_input)
+        format_input_source_label(
+            self.runtime_settings.controller,
+            self.connected_gamepad_slot,
+            &self.live_input,
+        )
     }
 }
 

@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -507,6 +508,101 @@ pub(crate) struct CliRunner {
     last_input: ControllerInputState,
     launch_seq: u64,
     active_control_pipe: Option<String>,
+    active_log_file: Option<PathBuf>,
+    /// Set right before a hard kill so the exit watcher does not report it as a crash.
+    killed_by_gui: Arc<AtomicBool>,
+}
+
+const MAX_PROCESS_STDERR_LINES: usize = 20;
+
+/// Names the Windows/Rust exit codes that mean the emulator died without reporting a reason.
+fn describe_exit_code(code: Option<i32>) -> String {
+    let Some(code) = code else {
+        return String::from("exit_code=none cause=terminated_by_signal");
+    };
+    let raw = u32::from_ne_bytes(code.to_ne_bytes());
+    let cause = match raw {
+        0 => "ok",
+        101 => "rust_panic",
+        0xC000_0005 => "access_violation",
+        0xC000_001D => "illegal_instruction",
+        0xC000_00FD => "stack_overflow",
+        0xC000_0374 => "heap_corruption",
+        0xC000_0409 => "fast_fail_abort",
+        0xC000_013A => "ctrl_c_or_console_closed",
+        _ if raw >= 0xC000_0000 => "native_crash",
+        _ => "reported_error",
+    };
+    format!("exit_code=0x{raw:08x} cause={cause}")
+}
+
+/// Appends lines to the session log; returns a visible error instead of failing silently.
+fn append_to_session_log(path: &Path, lines: &[String]) -> Result<(), String> {
+    let fail = |err| format!("Falha ao completar o log `{}`: {err}", path.display());
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(fail)?;
+    let mut text = lines.join("\n");
+    text.push('\n');
+    file.write_all(text.as_bytes()).map_err(fail)
+}
+
+/// Builds the `[Process]` lines describing how the child ended. Stderr is only included when the
+/// emulator died before writing its own `[Exit]` marker.
+fn process_exit_lines(log_text: &str, code: Option<i32>, stderr_tail: &[String]) -> Vec<String> {
+    let finished = log_text.contains("[Exit] status=");
+    let mut lines = vec![format!(
+        "[Process] {} log_complete={finished}",
+        describe_exit_code(code)
+    )];
+    if !finished {
+        lines.extend(stderr_tail.iter().map(|l| format!("[Process][stderr] {l}")));
+    }
+    lines
+}
+
+fn record_process_exit(
+    path: &Path,
+    code: Option<i32>,
+    stderr_tail: &[String],
+) -> Result<(), String> {
+    let log_text = fs::read(path).map_or_else(
+        |_| String::new(),
+        |b| String::from_utf8_lossy(&b).into_owned(),
+    );
+    append_to_session_log(path, &process_exit_lines(&log_text, code, stderr_tail))
+}
+
+fn push_stderr_tail_line(tail: &mut VecDeque<String>, line: String) {
+    if tail.len() >= MAX_PROCESS_STDERR_LINES {
+        let _ = tail.pop_front();
+    }
+    tail.push_back(line);
+}
+
+fn maybe_record_child_exit(
+    exit_log: Option<&Path>,
+    killed_by_gui: &AtomicBool,
+    exit_code: Option<i32>,
+    stderr_tail: &[String],
+) -> Option<String> {
+    if killed_by_gui.load(Ordering::Acquire) {
+        return None;
+    }
+    let path = exit_log?;
+    record_process_exit(path, exit_code, stderr_tail).err()
+}
+
+fn record_spawn_failure(path: &Path, exe: &Path, err: &std::io::Error) -> Result<(), String> {
+    append_to_session_log(
+        path,
+        &[format!(
+            "[Process] cause=failed_to_start exe=\"{}\" detail=\"{err}\"",
+            exe.display()
+        )],
+    )
 }
 
 impl std::fmt::Debug for CliRunner {
@@ -533,6 +629,8 @@ impl Default for CliRunner {
             last_input: ControllerInputState::default(),
             launch_seq: 0,
             active_control_pipe: None,
+            active_log_file: None,
+            killed_by_gui: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -710,6 +808,10 @@ impl CliRunner {
             None
         };
         self.active_control_pipe.clone_from(&control_pipe);
+        self.active_log_file.clone_from(&log_file);
+        self.killed_by_gui = Arc::new(AtomicBool::new(false));
+        let killed_by_gui = Arc::clone(&self.killed_by_gui);
+        let exit_log = log_file.clone();
         let extras = CliLaunchExtras {
             frame_tcp,
             default_sd_dir: default_sd,
@@ -749,6 +851,11 @@ impl CliRunner {
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(err) => {
+                    if let Some(ref path) = exit_log
+                        && let Err(log_err) = record_spawn_failure(path, &cli_bin, &err)
+                    {
+                        let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {log_err}")));
+                    }
                     let _ = tx.send(RunnerEvent::SpawnError(format!(
                         "Não foi possível iniciar `{}`: {err}",
                         cli_bin.display()
@@ -765,9 +872,12 @@ impl CliRunner {
             let tx_err = tx.clone();
             let err_thread = stderr.map(|pipe| {
                 thread::spawn(move || {
+                    let mut tail = VecDeque::with_capacity(MAX_PROCESS_STDERR_LINES);
                     for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                        push_stderr_tail_line(&mut tail, line.clone());
                         let _ = tx_err.send(RunnerEvent::Line(format!("[stderr] {line}")));
                     }
+                    Vec::from(tail)
                 })
             });
 
@@ -776,9 +886,9 @@ impl CliRunner {
                     let _ = tx.send(RunnerEvent::Line(line));
                 }
             }
-            if let Some(handle) = err_thread {
-                let _ = handle.join();
-            }
+            let stderr_tail = err_thread
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
 
             let exit_code = child_slot
                 .lock()
@@ -786,17 +896,27 @@ impl CliRunner {
                 .and_then(|mut g| g.take())
                 .and_then(|mut c| c.wait().ok())
                 .and_then(|s| s.code());
+            if let Some(err) = maybe_record_child_exit(
+                exit_log.as_deref(),
+                &killed_by_gui,
+                exit_code,
+                &stderr_tail,
+            ) {
+                let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {err}")));
+            }
             let _ = tx.send(RunnerEvent::Exited(exit_code));
         });
     }
 
-    /// Requests a graceful `quit` over the active control pipe (up to 1500 ms), falling back
+    /// Requests a graceful `quit` over the active control pipe (up to 5000 ms), falling back
     /// to hard process termination only if the child remains alive.
     pub(crate) fn stop(&mut self) {
         const GRACEFUL_QUIT_POLL_ITERS: u32 = 200;
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
 
         let active_pipe = self.active_control_pipe.take();
+        let active_log = self.active_log_file.take();
+        let mut log_error = None;
         if let Ok(mut guard) = self.child.lock()
             && let Some(ref mut child) = *guard
         {
@@ -815,8 +935,18 @@ impl CliRunner {
                     }
                 }
                 if !exited_gracefully {
+                    self.killed_by_gui.store(true, Ordering::Release);
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(ref path) = active_log {
+                        log_error = append_to_session_log(
+                            path,
+                            &[String::from(
+                                "[Process] cause=killed_by_gui detail=\"emulator did not exit after the stop request\"",
+                            )],
+                        )
+                        .err();
+                    }
                 }
             }
         }
@@ -827,6 +957,9 @@ impl CliRunner {
         self.rx = None;
         self.started_at = None;
         self.status = RunStatus::Idle;
+        if let Some(err) = log_error {
+            self.push_error_line(&err);
+        }
     }
 
     /// Restarts the most recently launched target.
@@ -2223,6 +2356,158 @@ mod tests {
             "non-retryable InvalidInput must fail fast without sleeping 5 retries"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_exit_lines_name_native_crashes_and_keep_stderr_only_when_log_was_cut() {
+        use super::{
+            append_to_session_log, describe_exit_code, process_exit_lines, record_process_exit,
+            record_spawn_failure,
+        };
+        let to_i32 = |raw: u32| i32::from_ne_bytes(raw.to_ne_bytes());
+        for (code, expected_cause) in [
+            (Some(0), "exit_code=0x00000000 cause=ok"),
+            (Some(101), "exit_code=0x00000065 cause=rust_panic"),
+            (
+                Some(to_i32(0xC000_0005)),
+                "exit_code=0xc0000005 cause=access_violation",
+            ),
+            (
+                Some(to_i32(0xC000_001D)),
+                "exit_code=0xc000001d cause=illegal_instruction",
+            ),
+            (
+                Some(to_i32(0xC000_00FD)),
+                "exit_code=0xc00000fd cause=stack_overflow",
+            ),
+            (
+                Some(to_i32(0xC000_0374)),
+                "exit_code=0xc0000374 cause=heap_corruption",
+            ),
+            (
+                Some(to_i32(0xC000_0409)),
+                "exit_code=0xc0000409 cause=fast_fail_abort",
+            ),
+            (
+                Some(to_i32(0xC000_013A)),
+                "exit_code=0xc000013a cause=ctrl_c_or_console_closed",
+            ),
+            (
+                Some(to_i32(0xC000_0000)),
+                "exit_code=0xc0000000 cause=native_crash",
+            ),
+            (
+                Some(to_i32(0xBFFF_FFFF)),
+                "exit_code=0xbfffffff cause=reported_error",
+            ),
+            (Some(1), "exit_code=0x00000001 cause=reported_error"),
+            (None, "exit_code=none cause=terminated_by_signal"),
+        ] {
+            assert_eq!(describe_exit_code(code), expected_cause);
+        }
+
+        let err = [String::from("thread 'main' panicked")];
+        assert_eq!(
+            process_exit_lines("VibeRden build=x\n", Some(to_i32(0xC000_0005)), &err),
+            vec![
+                String::from(
+                    "[Process] exit_code=0xc0000005 cause=access_violation log_complete=false"
+                ),
+                String::from("[Process][stderr] thread 'main' panicked"),
+            ]
+        );
+        assert_eq!(
+            process_exit_lines("x\n[Exit] status=clean\n", Some(0), &err),
+            vec![String::from(
+                "[Process] exit_code=0x00000000 cause=ok log_complete=true"
+            )]
+        );
+
+        let dir = std::env::temp_dir().join(format!("viberden-gui-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.log");
+        append_to_session_log(&path, &[String::from("a")]).unwrap();
+        append_to_session_log(&path, &[String::from("b"), String::from("c")]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\nc\n");
+        assert!(append_to_session_log(&dir, &[String::from("x")]).is_err());
+
+        // `record_process_exit` appends stderr tail on incomplete log, omits on complete log.
+        let cut_log = dir.join("cut.log");
+        fs::write(&cut_log, "VibeRden build=x\n").unwrap();
+        record_process_exit(&cut_log, Some(101), &err).unwrap();
+        let cut_txt = fs::read_to_string(&cut_log).unwrap();
+        assert!(cut_txt.contains("cause=rust_panic log_complete=false"));
+        assert!(cut_txt.contains("[Process][stderr] thread 'main' panicked"));
+
+        let done_log = dir.join("done.log");
+        fs::write(&done_log, "VibeRden build=x\n[Exit] status=clean\n").unwrap();
+        record_process_exit(&done_log, Some(0), &err).unwrap();
+        let done_txt = fs::read_to_string(&done_log).unwrap();
+        assert!(done_txt.contains("cause=ok log_complete=true"));
+        assert!(!done_txt.contains("[Process][stderr]"));
+
+        // `push_stderr_tail_line` caps at `MAX_PROCESS_STDERR_LINES` keeping the newest lines.
+        let mut tail = VecDeque::new();
+        for idx in 0..(super::MAX_PROCESS_STDERR_LINES + 3) {
+            super::push_stderr_tail_line(&mut tail, format!("err-{idx}"));
+        }
+        assert_eq!(tail.len(), super::MAX_PROCESS_STDERR_LINES);
+        assert_eq!(tail.front().map(String::as_str), Some("err-3"));
+        assert_eq!(
+            tail.back().map(String::as_str),
+            Some(format!("err-{}", super::MAX_PROCESS_STDERR_LINES + 2).as_str())
+        );
+
+        // `maybe_record_child_exit` skips when `killed_by_gui` is set and records otherwise.
+        let killed_flag = AtomicBool::new(true);
+        let skipped_log = dir.join("skipped.log");
+        assert!(
+            super::maybe_record_child_exit(Some(&skipped_log), &killed_flag, Some(1), &[])
+                .is_none()
+        );
+        assert!(!skipped_log.exists());
+        killed_flag.store(false, Ordering::Release);
+        assert!(
+            super::maybe_record_child_exit(Some(&skipped_log), &killed_flag, Some(1), &[])
+                .is_none()
+        );
+        assert!(
+            fs::read_to_string(&skipped_log)
+                .unwrap()
+                .contains("cause=reported_error")
+        );
+        assert!(super::maybe_record_child_exit(Some(&dir), &killed_flag, Some(1), &[]).is_some());
+
+        // `record_spawn_failure` records exe path and error detail.
+        let spawn_log = dir.join("spawn.log");
+        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing binary");
+        record_spawn_failure(&spawn_log, Path::new("viberden-cli.exe"), &io_err).unwrap();
+        let spawn_txt = fs::read_to_string(&spawn_log).unwrap();
+        assert!(spawn_txt.contains("[Process] cause=failed_to_start"));
+        assert!(spawn_txt.contains("exe=\"viberden-cli.exe\""));
+        assert!(spawn_txt.contains("detail=\"missing binary\""));
+
+        // A child that ignores the stop request is killed and the log says so.
+        #[cfg(windows)]
+        {
+            let mut r = CliRunner::default();
+            let child = Command::new("ping")
+                .args(["-n", "30", "127.0.0.1"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            *r.child.lock().unwrap() = Some(child);
+            r.active_log_file = Some(path.clone());
+            r.stop();
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("[Process] cause=killed_by_gui")
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

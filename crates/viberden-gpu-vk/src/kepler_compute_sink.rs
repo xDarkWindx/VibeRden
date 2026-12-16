@@ -1248,13 +1248,17 @@ fn create_transient_2d_image(
         None
     };
     let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
-    let staging = match VkBufferEntry::create(
-        ctx,
-        staging_len,
-        STAGING_BUF_USAGE,
-        HOST_VISIBLE_COHERENT,
-        true,
-    ) {
+    let staging = match if desc.writable {
+        VkBufferEntry::create_readback(ctx, staging_len, STAGING_BUF_USAGE)
+    } else {
+        VkBufferEntry::create(
+            ctx,
+            staging_len,
+            STAGING_BUF_USAGE,
+            HOST_VISIBLE_COHERENT,
+            true,
+        )
+    } {
         Ok(b) => b,
         Err(e) => {
             if let Some(s) = sampler {
@@ -1710,13 +1714,17 @@ impl ComputeWorker {
         }
         for (binding, data, writable) in &req.ssbos {
             let size = u64::try_from(data.len().max(4)).unwrap_or(4);
-            let buf = VkBufferEntry::create(
-                &self.ctx,
-                size,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                HOST_VISIBLE_COHERENT,
-                true,
-            )?;
+            let buf = if *writable {
+                VkBufferEntry::create_readback(&self.ctx, size, vk::BufferUsageFlags::STORAGE_BUFFER)?
+            } else {
+                VkBufferEntry::create(
+                    &self.ctx,
+                    size,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    HOST_VISIBLE_COHERENT,
+                    true,
+                )?
+            };
             let vk_buf = buf.buffer;
             let idx = state.ssbo_bufs.len();
             state.ssbo_bufs.push((*binding, buf, data.len(), *writable));
@@ -1733,13 +1741,21 @@ impl ComputeWorker {
                 &group.members,
                 self.min_ssbo_offset_align,
             )?;
-            let buf = VkBufferEntry::create(
-                &self.ctx,
-                group_len,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                HOST_VISIBLE_COHERENT,
-                true,
-            )?;
+            let buf = if group.writable {
+                VkBufferEntry::create_readback(
+                    &self.ctx,
+                    group_len,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                )?
+            } else {
+                VkBufferEntry::create(
+                    &self.ctx,
+                    group_len,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    HOST_VISIBLE_COHERENT,
+                    true,
+                )?
+            };
             let vk_buf = buf.buffer;
             let idx = state.ssbo_bufs.len();
             state.ssbo_bufs.push((

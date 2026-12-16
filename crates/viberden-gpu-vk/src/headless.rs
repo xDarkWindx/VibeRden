@@ -666,8 +666,7 @@ impl VkHeadlessRenderer {
         }
         let rb_sz = u64::try_from(plan.readback_bytes)
             .map_err(|_| E::ReadbackError(String::from("readback_size_overflow")))?;
-        let host = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let rb = VkBufferEntry::create(ctx, rb_sz, BufUse::TRANSFER_DST, host, false)?;
+        let rb = VkBufferEntry::create_readback(ctx, rb_sz, BufUse::TRANSFER_DST)?;
         match self.recorder.prepare_submit() {
             Ok(next_fence) => Ok((target_vk, old_lay, plan, rb, next_fence)),
             Err(e) => {

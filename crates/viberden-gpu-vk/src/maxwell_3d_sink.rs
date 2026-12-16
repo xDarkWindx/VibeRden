@@ -2819,11 +2819,11 @@ struct WorkerDrawReq {
     initial_stencil_u8: Option<Vec<u8>>,
     readback_depth: bool,
     readback_stencil: bool,
-    vs_bytecode: Vec<u8>,
-    tcs_bytecode: Option<Vec<u8>>,
-    tes_bytecode: Option<Vec<u8>>,
-    gs_bytecode: Option<Vec<u8>>,
-    fs_bytecode: Vec<u8>,
+    vs_bytecode: Arc<[u8]>,
+    tcs_bytecode: Option<Arc<[u8]>>,
+    tes_bytecode: Option<Arc<[u8]>>,
+    gs_bytecode: Option<Arc<[u8]>>,
+    fs_bytecode: Arc<[u8]>,
     vs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     fs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     topology: Maxwell3dTopology,
@@ -3260,9 +3260,11 @@ struct WorkerHandle {
 }
 
 struct CachedShaderTranslation {
-    bytecode: Vec<u8>,
+    bytecode: Arc<[u8]>,
     result: Arc<TranslateResult>,
 }
+
+type CachedStageTranslation = (Option<ShaderCacheKey>, Arc<TranslateResult>, Arc<[u8]>);
 
 /// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
@@ -3616,7 +3618,7 @@ impl VkMaxwell3dSink {
         bytecode: &[u8],
         config: &TranslateConfig,
         err_tag: &'static str,
-    ) -> Result<(Option<ShaderCacheKey>, Arc<TranslateResult>), GpuExecError> {
+    ) -> Result<CachedStageTranslation, GpuExecError> {
         let cache_key = MaxwellHeader::parse(bytecode).ok().and_then(|header| {
             bytecode.get(MAXWELL_HEADER_BYTES..).map(|code| {
                 ShaderCacheKey::compute_for_config(code, header.stage, &header.raw, config)
@@ -3624,9 +3626,13 @@ impl VkMaxwell3dSink {
         });
         if let Some(key) = cache_key
             && let Some(cached) = self.shader_translation_cache.get(&key)
-            && cached.bytecode.as_slice() == bytecode
+            && cached.bytecode.as_ref() == bytecode
         {
-            return Ok((Some(key), Arc::clone(&cached.result)));
+            return Ok((
+                Some(key),
+                Arc::clone(&cached.result),
+                Arc::clone(&cached.bytecode),
+            ));
         }
         let res = translate_maxwell_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
@@ -3664,6 +3670,7 @@ impl VkMaxwell3dSink {
             ));
         }
         let arc_res = Arc::new(res);
+        let arc_bytecode: Arc<[u8]> = Arc::from(bytecode);
         if let Some(key) = cache_key {
             if !self.shader_translation_cache.contains_key(&key) {
                 while self.shader_translation_cache.len() >= 4096 {
@@ -3677,12 +3684,12 @@ impl VkMaxwell3dSink {
             self.shader_translation_cache.insert(
                 key,
                 CachedShaderTranslation {
-                    bytecode: bytecode.to_vec(),
+                    bytecode: Arc::clone(&arc_bytecode),
                     result: Arc::clone(&arc_res),
                 },
             );
         }
-        Ok((cache_key, arc_res))
+        Ok((cache_key, arc_res, arc_bytecode))
     }
 
     fn finish_worker_reply<T>(
@@ -3849,7 +3856,7 @@ impl VkMaxwell3dSink {
         target_key: &ActiveSessionKey,
         err_tag: &'static str,
         build_cfg: F,
-    ) -> Result<(Option<ShaderCacheKey>, Arc<TranslateResult>), GpuExecError>
+    ) -> Result<CachedStageTranslation, GpuExecError>
     where
         F: Fn(&TranslateConfig) -> TranslateConfig,
     {
@@ -3869,10 +3876,6 @@ impl VkMaxwell3dSink {
         }
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "returns cached (ShaderCacheKey, Arc<TranslateResult>) pairs for VS and FS"
-    )]
     fn translate_draw_shaders(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
@@ -3881,13 +3884,7 @@ impl VkMaxwell3dSink {
         fs_bytecode: &[u8],
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         dual_source_blend: bool,
-    ) -> Result<
-        (
-            (Option<ShaderCacheKey>, Arc<TranslateResult>),
-            (Option<ShaderCacheKey>, Arc<TranslateResult>),
-        ),
-        GpuExecError,
-    > {
+    ) -> Result<(CachedStageTranslation, CachedStageTranslation), GpuExecError> {
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
         self.try_pull_cached_device_caps();
@@ -5983,14 +5980,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .iter()
             .copied()
             .any(crate::maxwell_3d::blend_state_uses_dual_source);
-        let ((vs_key, vs_tr), (fs_key, fs_tr)) = self.translate_draw_shaders(
-            cmd,
-            &ctx,
-            &vs_bytecode,
-            &fs_bytecode,
-            alpha_test,
-            wants_dual_src,
-        )?;
+        let ((vs_key, vs_tr, vs_bytecode), (fs_key, fs_tr, fs_bytecode)) = self
+            .translate_draw_shaders(
+                cmd,
+                &ctx,
+                &vs_bytecode,
+                &fs_bytecode,
+                alpha_test,
+                wants_dual_src,
+            )?;
         let vertex_layout = map_maxwell_vertex_layout_for_inputs(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,

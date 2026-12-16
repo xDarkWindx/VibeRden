@@ -9,19 +9,47 @@ use crate::frontend::maxwell::decode::{
     decode_ldg, decode_stg,
 };
 use crate::frontend::maxwell::lower::{LowerCtx, REG_RZ, reg_field};
-use crate::ir::{AtomicOp, BarrierScope, Inst, IrType, ValueId};
+use crate::frontend::maxwell::reg_origin::CbufWord;
+use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
-    fn verify_ssbo_hi_reg(
+    /// Strips the carry of a 64-bit addition from its high half: `IADD.CC lo; IADD.X hi` leaves
+    /// `hi + (lo < operand ? 1 : 0)`, with `lo` the low half this access goes through.
+    fn strip_carry_of(&self, hi_val: ValueId, lo_val: ValueId) -> ValueId {
+        let inst_of = |val| self.program.get_inst(val).map(|n| &n.inst);
+        if let Some(&Inst::IAdd(high, carry)) = inst_of(hi_val)
+            && let Some(&Inst::Select {
+                cond,
+                if_true,
+                if_false,
+                ..
+            }) = inst_of(carry)
+            && matches!(inst_of(if_true), Some(Inst::ConstU32(1)))
+            && matches!(inst_of(if_false), Some(Inst::ConstU32(0)))
+            && let Some(&Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                lhs,
+                ..
+            }) = inst_of(cond)
+            && lhs == lo_val
+        {
+            return high;
+        }
+        hi_val
+    }
+
+    fn ssbo_hi_reg_matches(
         &mut self,
-        hi_reg: u8,
+        (hi_reg, lo_val): (u8, ValueId),
         expected_binding: u32,
         expected_off: u32,
         offset: u32,
-    ) -> Result<(), ShaderError> {
+    ) -> Result<bool, ShaderError> {
         let hi_val = self.read_u32(hi_reg);
+        let hi_val = self.strip_carry_of(hi_val, lo_val);
         match self.resolve_bindless_cbuf(hi_val, offset) {
-            Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(()),
+            Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(true),
             Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
             _ => {}
         }
@@ -34,16 +62,13 @@ impl LowerCtx<'_> {
                     continue;
                 }
                 match self.resolve_bindless_cbuf(cand, offset) {
-                    Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(()),
+                    Ok((b, o)) if b == expected_binding && o == expected_off => return Ok(true),
                     Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
                     _ => {}
                 }
             }
         }
-        Err(ShaderError::UnsupportedFeature {
-            offset,
-            detail: "global 64-bit address high register does not match cbuf_offset + 4",
-        })
+        Ok(false)
     }
 
     fn resolve_ssbo_addr(
@@ -78,16 +103,19 @@ impl LowerCtx<'_> {
             })?
             .cast_unsigned();
 
+        let mut hi_mismatch = false;
         match self.resolve_bindless_cbuf(base_val, offset) {
             Ok((cbuf_binding, cbuf_byte_offset)) => {
-                self.verify_ssbo_hi_reg(
-                    hi_reg,
+                if self.ssbo_hi_reg_matches(
+                    (hi_reg, base_val),
                     cbuf_binding,
                     cbuf_byte_offset.saturating_add(4),
                     offset,
-                )?;
-                let dyn_off = self.const_u32(imm_off);
-                return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                )? {
+                    let dyn_off = self.const_u32(imm_off);
+                    return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                }
+                hi_mismatch = true;
             }
             Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
             Err(_) => {}
@@ -97,47 +125,71 @@ impl LowerCtx<'_> {
         {
             match self.resolve_bindless_cbuf(lhs, offset) {
                 Ok((cbuf_binding, cbuf_byte_offset)) => {
-                    self.verify_ssbo_hi_reg(
-                        hi_reg,
+                    if self.ssbo_hi_reg_matches(
+                        (hi_reg, base_val),
                         cbuf_binding,
                         cbuf_byte_offset.saturating_add(4),
                         offset,
-                    )?;
-                    let dyn_off = if imm_off == 0 {
-                        rhs
-                    } else {
-                        let c = self.const_u32(imm_off);
-                        self.emit(Some(IrType::U32), Inst::IAdd(rhs, c))
-                    };
-                    return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                    )? {
+                        let dyn_off = self.add_byte_delta(rhs, imm_off);
+                        return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                    }
+                    hi_mismatch = true;
                 }
                 Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
                 Err(_) => {}
             }
             match self.resolve_bindless_cbuf(rhs, offset) {
                 Ok((cbuf_binding, cbuf_byte_offset)) => {
-                    self.verify_ssbo_hi_reg(
-                        hi_reg,
+                    if self.ssbo_hi_reg_matches(
+                        (hi_reg, base_val),
                         cbuf_binding,
                         cbuf_byte_offset.saturating_add(4),
                         offset,
-                    )?;
-                    let dyn_off = if imm_off == 0 {
-                        lhs
-                    } else {
-                        let c = self.const_u32(imm_off);
-                        self.emit(Some(IrType::U32), Inst::IAdd(lhs, c))
-                    };
-                    return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                    )? {
+                        let dyn_off = self.add_byte_delta(lhs, imm_off);
+                        return Ok((cbuf_binding, cbuf_byte_offset, dyn_off));
+                    }
+                    hi_mismatch = true;
                 }
                 Err(err @ ShaderError::PassBudgetExceeded { .. }) => return Err(err),
                 Err(_) => {}
             }
         }
 
+        // The pointer went through several additions or another block: what it is based on is still
+        // known, and the run-time part is the distance from there.
+        let hi_val = self.read_u32(hi_reg);
+        if let Some(lo) = self.base_word_of(base_val)
+            && self.base_word_of(hi_val)
+                == Some(CbufWord {
+                    binding: lo.binding,
+                    byte_offset: lo.byte_offset.saturating_add(4),
+                })
+        {
+            let descriptor_lo = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding: lo.binding,
+                    byte_offset: lo.byte_offset,
+                },
+            );
+            let distance = self.emit(Some(IrType::U32), Inst::ISub(base_val, descriptor_lo));
+            let dyn_off = self.add_byte_delta(distance, imm_off);
+            return Ok((lo.binding, lo.byte_offset, dyn_off));
+        }
+
+        self.origin_missing = true;
+        if self.probing_origins {
+            return Ok((0, 0, self.const_u32(0)));
+        }
         Err(ShaderError::UnsupportedFeature {
             offset,
-            detail: "global memory address not resolvable to cbuf SSBO (Model a)",
+            detail: if hi_mismatch {
+                "global 64-bit address high register does not match cbuf_offset + 4"
+            } else {
+                "global memory address not resolvable to cbuf SSBO (Model a)"
+            },
         })
     }
 

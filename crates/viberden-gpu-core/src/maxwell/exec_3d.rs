@@ -344,8 +344,8 @@ pub(crate) fn build_clear_snapshot(
         clear_g: (color_mask & 0x2) != 0,
         clear_b: (color_mask & 0x4) != 0,
         clear_a: (color_mask & 0x8) != 0,
-        clear_z: clear_depth,
-        clear_s: clear_stencil,
+        clear_z: clear_depth && targets.zeta.is_some(),
+        clear_s: clear_stencil && targets.zeta.is_some(),
         scissor: targets.scissor,
         window_origin: targets.window_origin,
         surface_clip: targets.surface_clip,
@@ -475,7 +475,17 @@ fn build_draw_snapshot_common(
         viewport_scale_offset_enable: state.viewport_scale_offset_enable,
         depth_mode_minus_one_to_one: state.depth_mode_minus_one_to_one,
         scissor: state.scissor,
-        depth_state: state.depth_state,
+        // Without a bound depth buffer the tests always pass and nothing is written.
+        depth_state: if state.zeta.is_some() {
+            state.depth_state
+        } else {
+            Maxwell3dDepthState {
+                test_enable: false,
+                write_enable: false,
+                bounds_test_enable: false,
+                ..state.depth_state
+            }
+        },
         alpha_test: state.alpha_test,
         blend_state: state.blend_state,
         blend_states: state.blend_states,
@@ -497,7 +507,7 @@ fn build_draw_snapshot_common(
         cull_test_enable: state.cull_test_enable,
         front_face: state.front_face,
         cull_face: state.cull_face,
-        stencil_enable: state.stencil_enable,
+        stencil_enable: state.stencil_enable && state.zeta.is_some(),
         stencil_state: state.stencil_state,
         color_mask_common: state.color_mask_common,
         bindless_texture_cb_slot: state.bindless_texture_cb_slot,

@@ -11,13 +11,19 @@ pub struct MaxwellPredicate {
     pub index: u8,
     /// When true, predicate is negated (`@!Pn`; `@!PT` is always false).
     pub negated: bool,
+    /// Condition-code test of control-flow instructions (`bits [4:0]`, [`FLOW_TEST_T`] when none).
+    pub flow_test: u8,
 }
+
+/// Condition-code test that always passes.
+pub const FLOW_TEST_T: u8 = 0x0F;
 
 impl MaxwellPredicate {
     /// Unconditional predicate (`@PT`).
     pub const PT: Self = Self {
         index: 7,
         negated: false,
+        flow_test: FLOW_TEST_T,
     };
 
     /// Extracts the guard predicate from bits `[19:16]` of a 64-bit Maxwell SASS word.
@@ -27,13 +33,23 @@ impl MaxwellPredicate {
         Self {
             index: field & 0x07,
             negated: (field & 0x08) != 0,
+            flow_test: FLOW_TEST_T,
+        }
+    }
+
+    /// Adds the condition-code test a control-flow instruction carries in bits `[4:0]`.
+    #[must_use]
+    pub fn with_flow_test(self, raw: u64) -> Self {
+        Self {
+            flow_test: u8::try_from(raw & 0x1F).unwrap_or(FLOW_TEST_T),
+            ..self
         }
     }
 
     /// True if the predicate is unconditionally true (`@PT`).
     #[must_use]
     pub const fn is_always_true(self) -> bool {
-        self.index == 7 && !self.negated
+        self.index == 7 && !self.negated && self.flow_test == FLOW_TEST_T
     }
 
     /// True if the predicate is unconditionally false (`@!PT`).
@@ -998,7 +1014,8 @@ mod tests {
                 decoded.pred,
                 MaxwellPredicate {
                     index: 3,
-                    negated: true
+                    negated: true,
+                    flow_test: super::FLOW_TEST_T,
                 }
             );
             assert!(!decoded.pred.is_always_true());
@@ -1009,7 +1026,8 @@ mod tests {
         assert!(
             MaxwellPredicate {
                 index: 7,
-                negated: true
+                negated: true,
+                flow_test: super::FLOW_TEST_T,
             }
             .is_always_false()
         );

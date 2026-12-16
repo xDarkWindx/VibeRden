@@ -9934,6 +9934,10 @@ impl Maxwell3dVkSession {
             .collect()
     }
 
+    pub(crate) const fn resident_surfaces(&self) -> &ResidentSurfaceTable {
+        &self.resident_surfaces
+    }
+
     pub(crate) fn resident_dirty_surface_count(&self) -> u64 {
         self.resident_surfaces.dirty_count()
     }

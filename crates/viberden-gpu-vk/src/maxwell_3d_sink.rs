@@ -68,7 +68,7 @@ use crate::maxwell_3d_state::{
 use crate::rdc_capture::{RdcCapture, RdcCaptureStep};
 use crate::renderdoc_api::RenderDocApi;
 use crate::resident_surfaces::{
-    ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
+    DirtySurfaceIndex, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
     canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
 };
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
@@ -3844,7 +3844,7 @@ struct WorkerState {
     ssbo_conservative_dirty_bytes: Arc<AtomicU64>,
     oob_vertex_index_draws: Arc<AtomicU64>,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
-    dirty_surface_count: Arc<AtomicU64>,
+    dirty_surfaces: Arc<DirtySurfaceIndex>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -4189,11 +4189,7 @@ impl WorkerState {
             region_write_epoch: z.region_write_epoch,
             page_stamps: z.page_stamps.clone(),
         });
-        let (cid, zid, dirty_count) =
-            session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref())?;
-        self.dirty_surface_count
-            .store(dirty_count, Ordering::Release);
-        Ok((cid, zid, dirty_count))
+        session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref())
     }
 
     fn handle_resident_draw(
@@ -4286,12 +4282,9 @@ impl WorkerState {
                 })
             },
         )?;
-        let dirty_surface_count = out.dirty_surface_count;
         let pipelines_evicted = session.pipelines_evicted();
         let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         let oob_draws = session.oob_vertex_index_draws();
-        self.dirty_surface_count
-            .store(dirty_surface_count, Ordering::Release);
         self.pipelines_evicted
             .store(pipelines_evicted, Ordering::Relaxed);
         self.ssbo_conservative_dirty_bytes
@@ -4299,6 +4292,14 @@ impl WorkerState {
         self.oob_vertex_index_draws
             .store(oob_draws, Ordering::Relaxed);
         Ok(out)
+    }
+
+    fn publish_dirty_surfaces(&self) {
+        self.dirty_surfaces.publish(
+            self.session
+                .as_ref()
+                .map(Maxwell3dVkSession::resident_surfaces),
+        );
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -4345,10 +4346,12 @@ impl WorkerState {
                 } => {
                     let res =
                         self.handle_resident_clear(&target, color.as_deref(), zeta.as_deref());
+                    self.publish_dirty_surfaces();
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ResidentDraw { mut req, reply } => {
                     let res = self.handle_resident_draw(&mut req);
+                    self.publish_dirty_surfaces();
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
@@ -4376,8 +4379,7 @@ impl WorkerState {
                     } else {
                         0
                     };
-                    self.dirty_surface_count
-                        .store(dirty_count, Ordering::Release);
+                    self.publish_dirty_surfaces();
                     let _ = reply.send(dirty_count);
                 }
                 WorkerMsg::ReadbackResidentSurface { key, reply } => {
@@ -4393,8 +4395,7 @@ impl WorkerState {
                     } else {
                         0
                     };
-                    self.dirty_surface_count
-                        .store(dirty_count, Ordering::Release);
+                    self.publish_dirty_surfaces();
                     let _ = reply.send(dirty_count);
                 }
                 WorkerMsg::Shutdown { reply } => {
@@ -4473,7 +4474,7 @@ pub struct VkMaxwell3dSink {
     last_failed_shader_dump_error: Option<String>,
     work_seq: WorkSeq,
     worker_tx_shared: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
-    dirty_surface_count: Arc<AtomicU64>,
+    dirty_surfaces: Arc<DirtySurfaceIndex>,
     resident_rt_hits: Arc<AtomicU64>,
     resident_rt_misses: Arc<AtomicU64>,
     resident_rt_landings: Arc<AtomicU64>,
@@ -4487,7 +4488,7 @@ pub struct VkMaxwell3dSink {
 #[derive(Clone)]
 pub struct VkMaxwell3dLandHandle {
     worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
-    dirty_surface_count: Arc<AtomicU64>,
+    dirty_surfaces: Arc<DirtySurfaceIndex>,
     resident_rt_landings: Arc<AtomicU64>,
 }
 
@@ -4507,7 +4508,7 @@ impl VkMaxwell3dLandHandle {
     /// Returns the current number of dirty resident surfaces on the GPU (lock-free atomic).
     #[must_use]
     pub fn dirty_surface_count(&self) -> u64 {
-        self.dirty_surface_count.load(Ordering::Acquire)
+        self.dirty_surfaces.count()
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
@@ -4517,7 +4518,7 @@ impl VkMaxwell3dLandHandle {
         phys_ranges: &[(u64, u64)],
         commit: &mut ResidentLandCommitFn<'_>,
     ) -> Result<u64, GpuExecError> {
-        if phys_ranges.is_empty() || self.dirty_surface_count() == 0 {
+        if !self.dirty_surfaces.overlaps(phys_ranges) {
             return Ok(0);
         }
         self.land_filtered_with(Some(phys_ranges.to_vec()), commit)
@@ -4829,7 +4830,7 @@ impl VkMaxwell3dSink {
             last_failed_shader_dump_error: None,
             work_seq: WorkSeq::new(0),
             worker_tx_shared: Arc::new(Mutex::new(None)),
-            dirty_surface_count: Arc::new(AtomicU64::new(0)),
+            dirty_surfaces: Arc::new(DirtySurfaceIndex::default()),
             resident_rt_hits: Arc::new(AtomicU64::new(0)),
             resident_rt_misses: Arc::new(AtomicU64::new(0)),
             resident_rt_landings: Arc::new(AtomicU64::new(0)),
@@ -4845,7 +4846,7 @@ impl VkMaxwell3dSink {
     pub fn land_handle(&self) -> VkMaxwell3dLandHandle {
         VkMaxwell3dLandHandle {
             worker_tx: Arc::clone(&self.worker_tx_shared),
-            dirty_surface_count: Arc::clone(&self.dirty_surface_count),
+            dirty_surfaces: Arc::clone(&self.dirty_surfaces),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
         }
     }
@@ -4969,7 +4970,7 @@ impl VkMaxwell3dSink {
             .worker_tx_shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        self.dirty_surface_count.store(0, Ordering::Release);
+        self.dirty_surfaces.publish(None);
         if let Some(mut worker) = self.worker.take() {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             if worker
@@ -5334,7 +5335,7 @@ impl VkMaxwell3dSink {
             let worker_ssbo_dirty_bytes = Arc::clone(&self.ssbo_conservative_dirty_bytes);
             let worker_oob_draws = Arc::clone(&self.oob_vertex_index_draws);
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
-            let worker_dirty_count = Arc::clone(&self.dirty_surface_count);
+            let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -5359,7 +5360,7 @@ impl VkMaxwell3dSink {
                         ssbo_conservative_dirty_bytes: worker_ssbo_dirty_bytes,
                         oob_vertex_index_draws: worker_oob_draws,
                         synced_device_caps: worker_synced_caps,
-                        dirty_surface_count: worker_dirty_count,
+                        dirty_surfaces: worker_dirty_surfaces,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -5535,7 +5536,7 @@ impl VkMaxwell3dSink {
             .worker_tx_shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
-        self.dirty_surface_count.store(0, Ordering::Release);
+        self.dirty_surfaces.publish(None);
         let Some(mut worker) = self.worker.take() else {
             return Ok(ValidationReport::default());
         };
@@ -7598,10 +7599,7 @@ impl VkMaxwell3dSink {
                     self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                     return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
                 }
-                if let Ok(dirty_count) = evict_rx.recv() {
-                    self.dirty_surface_count
-                        .store(dirty_count, Ordering::Release);
-                }
+                let _ = evict_rx.recv();
                 landed_any = true;
             }
         }
@@ -7900,9 +7898,7 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let (color_id, zeta_id, dirty_count) = self.finish_worker_reply(reply_rx.recv())?;
-        self.dirty_surface_count
-            .store(dirty_count, Ordering::Release);
+        let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
 
         let work_seq = self.next_work_seq();
         if let (Some((img_id, _)), Some(phys)) = (color_id, color_phys) {
@@ -8413,8 +8409,6 @@ impl VkMaxwell3dSink {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let out = self.finish_worker_reply(reply_rx.recv())?;
-        self.dirty_surface_count
-            .store(out.dirty_surface_count, Ordering::Release);
 
         let work_seq = self.next_work_seq();
         for ((img_id, _), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {

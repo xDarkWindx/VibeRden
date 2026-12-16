@@ -172,6 +172,10 @@ const DYNARMIC_CODE_CACHE_BYTES: u32 = 512 * 1024 * 1024;
 /// `CONFIG_FLAG_HOOK_DATA_CACHE_OPS` bit (`1 << 1`).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_HOOK_DC_OPS: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_HOOK_DATA_CACHE_OPS;
+/// `CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS` bit (`1 << 8`).
+#[cfg(feature = "dynarmic")]
+const DYNARMIC_FLAG_FASTMEM_EXCLUSIVES: u32 =
+    viberden_cpu_dynarmic::abi::CONFIG_FLAG_FASTMEM_EXCLUSIVE_ACCESS;
 /// `CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD` bit (`1 << 7`).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
@@ -3720,6 +3724,10 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
+    // A callback per `LDXR`/`STXR` takes four locks and a page-table walk; lock-heavy engines spend
+    // most of the CPU time there. The JIT pairs its own monitor with a compare-exchange on fastmem,
+    // as `Vibeden` `arm_dynarmic_64.cpp:305` does.
+    let inline_exclusives = mode == CoreExecutionMode::Fast && fastmem_arena.is_some();
     let config = ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
@@ -3746,7 +3754,13 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         } else {
             0
         },
-        config_flags: DYNARMIC_FLAG_HOOK_DC_OPS | DYNARMIC_FLAG_REGALLOC_GUARD,
+        config_flags: DYNARMIC_FLAG_HOOK_DC_OPS
+            | DYNARMIC_FLAG_REGALLOC_GUARD
+            | if inline_exclusives {
+                DYNARMIC_FLAG_FASTMEM_EXCLUSIVES
+            } else {
+                0
+            },
     };
     if let Some(arena) = fastmem_arena {
         let owner = fastmem_arena_owner(arena)
@@ -9223,12 +9237,14 @@ fn execute_run_guest_backend(
                         resources,
                         runtime,
                         |facts| {
-                            create_dynarmic_base_core_opt_fastmem(
-                                facts,
-                                CoreExecutionMode::Exact,
-                                arena,
-                                resolved.policies.gpu_residency_mode(),
-                            )
+                            // The relaxed profile also lets guest atomics run inside the JIT.
+                            let residency = resolved.policies.gpu_residency_mode();
+                            let mode = if residency == GpuResidencyMode::Exact {
+                                CoreExecutionMode::Exact
+                            } else {
+                                CoreExecutionMode::Fast
+                            };
+                            create_dynarmic_base_core_opt_fastmem(facts, mode, arena, residency)
                         },
                     )
                 })

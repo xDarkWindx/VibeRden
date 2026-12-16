@@ -90,7 +90,7 @@ impl LowerCtx<'_> {
         } else {
             let handle_val = self.read_u32(reg_field(raw, 39));
             let (cbuf_binding, cbuf_byte_offset) =
-                self.resolve_bindless_cbuf(handle_val, offset)?;
+                self.resolve_handle_cbuf(handle_val, offset)?;
             Ok(StorageImageHandle {
                 cbuf_binding: Some(cbuf_binding),
                 cbuf_byte_offset,

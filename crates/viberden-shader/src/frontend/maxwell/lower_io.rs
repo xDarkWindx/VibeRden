@@ -3,7 +3,7 @@
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/maxwell/translate/impl/`.
 
 use crate::contract::{ShaderError, ShaderStage};
-use crate::frontend::maxwell::decode::MaxwellOpcode;
+use crate::frontend::maxwell::decode::{FLOW_TEST_T, MaxwellOpcode};
 use crate::frontend::maxwell::lower::{LowerCtx, REG_RZ, check_flow_test, reg_field};
 use crate::header::PixelImap;
 use crate::ir::{AttrId, Inst, IrType, SysVal, ValueId};
@@ -175,6 +175,7 @@ impl LowerCtx<'_> {
         if !check_flow_test(raw, offset, "EXIT non-T/F flow_test not supported")? {
             return Ok(());
         }
+        let guard = self.and_flow_test(u8::try_from(raw & 0x1F).unwrap_or(FLOW_TEST_T), guard);
         if let Some(cond) = guard {
             let exit_blk = self.program.new_block();
             let cont_blk = self.program.reserve_block_id();
@@ -214,6 +215,7 @@ impl LowerCtx<'_> {
         if !check_flow_test(raw, offset, "KIL non-T/F flow_test not supported")? {
             return Ok(());
         }
+        let guard = self.and_flow_test(u8::try_from(raw & 0x1F).unwrap_or(FLOW_TEST_T), guard);
         if let Some(cond) = guard {
             let kill_blk = self.program.new_block();
             let cont_blk = self.program.new_block();

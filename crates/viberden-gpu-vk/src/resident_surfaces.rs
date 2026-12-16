@@ -5,6 +5,8 @@
 //! GPU VAs and sRGB/UNORM format views share the same backing `VkImage`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use ash::vk;
 use viberden_gpu_core::maxwell::{
@@ -143,6 +145,54 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
         }
     }
     false
+}
+
+/// Which physical memory currently has its newest bytes on the GPU, as seen from other threads.
+///
+/// The worker thread owns the surfaces and is the only publisher; it publishes before it replies, so
+/// whoever waited for a draw sees that draw here. Lets a memory access that touches no dirty surface
+/// go ahead without a round trip to the worker.
+#[derive(Debug, Default)]
+pub(crate) struct DirtySurfaceIndex {
+    count: AtomicU64,
+    /// Sorted and disjoint, see [`normalize_phys_ranges`].
+    ranges: Mutex<Vec<(u64, u64)>>,
+}
+
+impl DirtySurfaceIndex {
+    pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {
+        let mut guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+        let mut count = 0_u64;
+        for (key, _) in surfaces
+            .into_iter()
+            .flat_map(|map| &map.entries)
+            .filter(|(_, entry)| entry.dirty_on_gpu)
+        {
+            count = count.saturating_add(1);
+            guard.extend_from_slice(&key.phys_ranges);
+        }
+        normalize_phys_ranges(&mut guard);
+        self.count.store(count, Ordering::Release);
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn overlaps(&self, ranges: &[(u64, u64)]) -> bool {
+        if self.count() == 0 {
+            return false;
+        }
+        let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        ranges.iter().filter(|&&(_, len)| len > 0).any(|&(start, len)| {
+            // First dirty interval that ends after `start`.
+            let idx = guard.partition_point(|&(s, l)| s.saturating_add(l) <= start);
+            guard
+                .get(idx)
+                .is_some_and(|&(s, _)| s < start.saturating_add(len))
+        })
+    }
 }
 
 /// Single resident Color RT or Depth/Stencil ZETA image with cached alias views and coherence metadata.

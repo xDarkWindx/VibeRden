@@ -4210,6 +4210,7 @@ mod tests {
                 let mut ao = AudioOut::new(Arc::clone(&st), 48_000, 2);
                 ao.started = true;
                 ao.queued.push_back(QueuedAudioOutBuffer {
+                    due_tick: None,
                     client_ptr: 0xCAFE_BABE,
                     sample_count: 512,
                     submitted_to_sink: false,

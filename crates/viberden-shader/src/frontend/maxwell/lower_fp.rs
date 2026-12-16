@@ -15,7 +15,7 @@ impl LowerCtx<'_> {
         ftz: bool,
         sat: bool,
         guard: Option<ValueId>,
-    ) {
+    ) -> ValueId {
         if ftz {
             op_a = self.flush_subnormal_f32(op_a);
             op_b = self.flush_subnormal_f32(op_b);
@@ -28,8 +28,11 @@ impl LowerCtx<'_> {
             res = self.apply_fp_sat(res);
         }
         self.write_f32(dest, res, guard);
+        res
     }
 
+    // `FADD`, `FMUL` and `FFMA` carry a rounding mode SPIR-V cannot express per instruction; the
+    // result is rounded to nearest, at most one ULP away, as the reference translator does.
     fn lower_fadd(
         &mut self,
         raw: u64,
@@ -37,19 +40,16 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 39) & 3) != 0 || ((raw >> 47) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FADD non-default rounding or CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let src_a = self.read_f32(reg_field(raw, 8));
         let op_a = self.apply_fp_mods(src_a, FpMods::from_bits(raw, 46, 48));
         let op_b = self.apply_fp_mods(src_b, FpMods::from_bits(raw, 49, 45));
         let ftz = ((raw >> 44) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
-        self.lower_fadd_core(dest, (op_a, op_b), ftz, sat, guard);
+        let result = self.lower_fadd_core(dest, (op_a, op_b), ftz, sat, guard);
+        if ((raw >> 47) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
         Ok(())
     }
 
@@ -60,7 +60,7 @@ impl LowerCtx<'_> {
         (fmz, scale, sat): (u64, u64, bool),
         guard: Option<ValueId>,
         offset: u32,
-    ) -> Result<(), ShaderError> {
+    ) -> Result<ValueId, ShaderError> {
         if fmz == 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
@@ -137,7 +137,7 @@ impl LowerCtx<'_> {
             res = self.apply_fp_sat(res);
         }
         self.write_f32(dest, res, guard);
-        Ok(())
+        Ok(res)
     }
 
     fn lower_fmul(
@@ -147,19 +147,18 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 39) & 3) != 0 || ((raw >> 47) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FMUL non-default rounding or CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
         let op_b = self.apply_fp_mods(src_b, FpMods::neg_only(raw, 48));
         let scale = (raw >> 41) & 7;
         let fmz = (raw >> 44) & 3;
         let sat = ((raw >> 50) & 1) != 0;
-        self.lower_fmul_core(dest, (op_a, op_b), (fmz, scale, sat), guard, offset)
+        let result =
+            self.lower_fmul_core(dest, (op_a, op_b), (fmz, scale, sat), guard, offset)?;
+        if ((raw >> 47) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
+        Ok(())
     }
 
     pub(super) fn lower_ffma_core(
@@ -170,7 +169,7 @@ impl LowerCtx<'_> {
         sat: bool,
         guard: Option<ValueId>,
         offset: u32,
-    ) -> Result<(), ShaderError> {
+    ) -> Result<ValueId, ShaderError> {
         if fmz == 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
@@ -221,7 +220,7 @@ impl LowerCtx<'_> {
             res = self.apply_fp_sat(res);
         }
         self.write_f32(dest, res, guard);
-        Ok(())
+        Ok(res)
     }
 
     fn lower_ffma(
@@ -232,19 +231,17 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 || ((raw >> 51) & 3) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "FFMA non-default rounding or CC not supported",
-            });
-        }
         let dest = reg_field(raw, 0);
         let op_a = self.read_f32(reg_field(raw, 8));
         let op_b = self.apply_fp_mods(src_b, FpMods::neg_only(raw, 48));
         let op_c = self.apply_fp_mods(src_c, FpMods::neg_only(raw, 49));
         let fmz = (raw >> 53) & 3;
         let sat = ((raw >> 50) & 1) != 0;
-        self.lower_ffma_core(dest, (op_a, op_b, op_c), fmz, sat, guard, offset)
+        let result = self.lower_ffma_core(dest, (op_a, op_b, op_c), fmz, sat, guard, offset)?;
+        if ((raw >> 47) & 1) != 0 {
+            self.write_fp_flags(result, guard);
+        }
+        Ok(())
     }
 
     pub(super) fn eval_fp_cmp(

@@ -186,8 +186,7 @@ impl LowerCtx<'_> {
                     _ => SysVal::WorkgroupId(2),
                 }
             }
-            sr => {
-                eprintln!("DBGSR {sr} {:?}", self.header.stage);
+            _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
                     detail: "unsupported S2R special register",
@@ -989,7 +988,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(base_reg);
             base_reg = base_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1071,7 +1070,7 @@ impl LowerCtx<'_> {
         let meta_reg = reg_field(raw, 20);
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1177,7 +1176,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(src_reg);
             src_reg = src_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1258,7 +1257,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1382,7 +1381,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (
@@ -1480,7 +1479,7 @@ impl LowerCtx<'_> {
         let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
             let handle = self.read_u32(meta_reg);
             meta_reg = meta_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            let (binding, byte_off) = self.resolve_handle_cbuf(handle, offset)?;
             (Some(binding), byte_off)
         } else {
             (

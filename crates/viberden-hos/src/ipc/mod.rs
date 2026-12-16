@@ -57,12 +57,10 @@ pub use wire::{
 pub const MAX_IPC_HANDLERS: u32 = 1024;
 /// Maximum live refcounted CMIF domain tables in [`IpcRouter`].
 pub const MAX_IPC_DOMAINS: u32 = 256;
-/// Maximum byte length copied from a single guest IPC buffer descriptor (`128 MiB`).
-///
-/// Host-side safety bound, not a Horizon limit: titles read whole asset files in one request.
-pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 128 * 1024 * 1024;
-/// Maximum aggregate byte length copied across all descriptors in one IPC request (`256 MiB`).
-pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 256 * 1024 * 1024;
+/// Maximum byte length copied from a single guest IPC buffer descriptor (`16 MiB`).
+pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
+/// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
+pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
 /// Maximum user IPC message buffer size accepted by `svcSendSyncRequestWithUserBuffer` (`1 MiB`).
 ///
 /// Explicit host-side safety limit (not a Horizon OS hardware constant; Horizon OS accepts any

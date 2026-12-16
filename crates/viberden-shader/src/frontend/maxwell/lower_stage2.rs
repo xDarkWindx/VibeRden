@@ -291,7 +291,7 @@ impl LowerCtx<'_> {
                 let b = self.read_imm20_u32(raw);
                 self.lower_iscadd(raw, b, guard, off)?;
             }
-            MaxwellOpcode::Iscadd32i => self.lower_iscadd32i(raw, guard, off)?,
+            MaxwellOpcode::Iscadd32i => self.lower_iscadd32i(raw, guard),
             MaxwellOpcode::Iadd32i => self.lower_iadd32i(raw, guard, off)?,
             MaxwellOpcode::Lop32i => self.lower_lop32i(raw, guard, off)?,
             MaxwellOpcode::Psetp => self.lower_psetp(raw, guard, off)?,
@@ -396,10 +396,9 @@ impl LowerCtx<'_> {
         dest: u8,
         (mut op_a, mut op_b): (ValueId, ValueId),
         scale: u32,
-        neg_a: bool,
-        neg_b: bool,
+        (neg_a, neg_b): (bool, bool),
         guard: Option<ValueId>,
-    ) {
+    ) -> ((ValueId, ValueId), ValueId) {
         let po = neg_a && neg_b;
         if po {
             let one = self.const_u32(1);
@@ -418,6 +417,7 @@ impl LowerCtx<'_> {
         let scaled_a = self.emit(Some(IrType::U32), Inst::Shl(op_a, shift));
         let res = self.emit(Some(IrType::U32), Inst::IAdd(scaled_a, op_b));
         self.write_u32(dest, res, guard);
+        ((scaled_a, op_b), res)
     }
 
     fn lower_iscadd(
@@ -427,18 +427,23 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 47) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "ISCADD CC not supported",
-            });
-        }
+        let cc = ((raw >> 47) & 1) != 0;
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));
         let neg_b = ((raw >> 48) & 1) != 0;
         let neg_a = ((raw >> 49) & 1) != 0;
+        if cc && neg_a && neg_b {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "ISCADD CC together with PO not supported",
+            });
+        }
         let scale = u32::try_from((raw >> 39) & 0x1F).unwrap_or(0);
-        self.lower_iscadd_core(dest, (op_a, op_b), scale, neg_a, neg_b, guard);
+        let (operands, res) =
+            self.lower_iscadd_core(dest, (op_a, op_b), scale, (neg_a, neg_b), guard);
+        if cc {
+            self.write_add_flags(operands, res, guard);
+        }
         Ok(())
     }
 
@@ -446,20 +451,17 @@ impl LowerCtx<'_> {
         &mut self,
         raw: u64,
         guard: Option<ValueId>,
-        offset: u32,
-    ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "ISCADD32I CC not supported",
-            });
-        }
+    ) {
+        let cc = ((raw >> 52) & 1) != 0;
         let dest = reg_field(raw, 0);
         let op_a = self.read_u32(reg_field(raw, 8));
         let op_b = self.read_imm32_u32(raw);
         let scale = u32::try_from((raw >> 53) & 0x1F).unwrap_or(0);
-        self.lower_iscadd_core(dest, (op_a, op_b), scale, false, false, guard);
-        Ok(())
+        let (operands, res) =
+            self.lower_iscadd_core(dest, (op_a, op_b), scale, (false, false), guard);
+        if cc {
+            self.write_add_flags(operands, res, guard);
+        }
     }
 
     fn lower_iadd32i(
@@ -496,10 +498,10 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 52) & 1) != 0 || ((raw >> 57) & 1) != 0 {
+        if ((raw >> 57) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "LOP32I CC/X not supported",
+                detail: "LOP32I X not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -508,7 +510,10 @@ impl LowerCtx<'_> {
         let bit_op = (raw >> 53) & 3;
         let inv_a = ((raw >> 55) & 1) != 0;
         let inv_b = ((raw >> 56) & 1) != 0;
-        self.lower_lop_core(dest, (op_a, op_b), inv_a, inv_b, bit_op, guard);
+        let result = self.lower_lop_core(dest, (op_a, op_b), inv_a, inv_b, bit_op, guard);
+        if ((raw >> 52) & 1) != 0 {
+            self.write_logic_flags(result, guard);
+        }
         Ok(())
     }
 

@@ -438,6 +438,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Unimplemented,
     },
     DeclaredServiceEntry {
+        name: "bt",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "caps:a",
         status: ServiceSupportStatus::Implemented,
     },

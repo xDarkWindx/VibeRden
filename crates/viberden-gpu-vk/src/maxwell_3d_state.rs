@@ -221,6 +221,8 @@ pub struct RasterizerState {
     pub depth_clamp_enable: bool,
     /// Optional `WINDOW_ORIGIN::LowerLeft` `FragCoord.y` inversion height (IEEE-754 `f32` bits).
     pub lower_left_frag_coord_height_bits: Option<u32>,
+    /// Whether `WINDOW_ORIGIN.mode == LowerLeft` (`SR_Y_DIRECTION` = `-1.0` across graphics stages).
+    pub y_negate: bool,
     /// Whether hardware early fragment tests are mandated (`MANDATED_EARLY_Z`, `0x0210`).
     pub mandated_early_z: bool,
     /// Bitmask of Vertex texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
@@ -2085,6 +2087,7 @@ mod tests {
                 logic_op: None,
                 depth_clamp_enable: false,
                 lower_left_frag_coord_height_bits: None,
+                y_negate: false,
                 mandated_early_z: false,
                 vs_unnormalized_tex_mask: 0,
                 tcs_unnormalized_tex_mask: 0,

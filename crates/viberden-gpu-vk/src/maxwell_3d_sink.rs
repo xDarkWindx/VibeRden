@@ -3620,6 +3620,7 @@ impl VkMaxwell3dSink {
         GpuExecError,
     > {
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
+        let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
         self.try_pull_cached_device_caps();
         let target_key = ActiveSessionKey {
             width: ctx.pixel_width,
@@ -3637,6 +3638,7 @@ impl VkMaxwell3dSink {
                 c.viewport_swizzle =
                     viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
                 c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
+                c.y_negate = y_negate;
                 c.user_clip_enable = cmd.user_clip_enable;
                 c
             },
@@ -3648,6 +3650,7 @@ impl VkMaxwell3dSink {
             |base| {
                 let mut c = translate_config_for_rts(base, &ctx.formats);
                 c.invert_point_coord_y = invert_point_coord_y;
+                c.y_negate = y_negate;
                 c.alpha_test = alpha_test;
                 c.mandated_early_z = cmd.mandated_early_z;
                 c.user_clip_enable = cmd.user_clip_enable;
@@ -4885,6 +4888,7 @@ fn resolve_draw_rasterizer_and_bias(
             primitive_restart_mode,
             logic_op,
             lower_left_frag_coord_height_bits,
+            y_negate: cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft,
             mandated_early_z: cmd.mandated_early_z,
             user_clip_enable: cmd.user_clip_enable,
             ..base

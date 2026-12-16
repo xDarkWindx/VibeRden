@@ -47,10 +47,6 @@ use crate::shaders::validate_spirv_words;
 
 const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
 const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
-#[cfg(test)]
-const SPIRV_OP_EXECUTION_MODE: u32 = 16;
-#[cfg(test)]
-const SPIRV_EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
 // Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
 // HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
@@ -234,44 +230,6 @@ pub(crate) fn synthesize_compute_header(qmd: &QmdDescriptor) -> MaxwellHeader {
         gs_threads_per_input_primitive: 0,
         raw,
     }
-}
-
-#[cfg(test)]
-pub(crate) fn patch_spirv_compute_local_size(
-    spirv: &mut [u32],
-    local_size: [u16; 3],
-) -> Result<(), GpuExecError> {
-    if spirv.len() < 5 {
-        return Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"));
-    }
-    let mut idx = 5usize;
-    while let Some(&head) = spirv.get(idx) {
-        let word_count = usize::try_from(head >> 16).unwrap_or(0);
-        let opcode = head & 0xFFFF;
-        let step = std::num::NonZeroUsize::new(word_count)
-            .ok_or(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))?;
-        let next_idx = idx
-            .checked_add(step.get())
-            .filter(|&e| e <= spirv.len())
-            .ok_or(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))?;
-        if opcode == SPIRV_OP_EXECUTION_MODE
-            && word_count == 6
-            && spirv.get(idx.saturating_add(2)).copied() == Some(SPIRV_EXEC_MODE_LOCAL_SIZE)
-        {
-            if let Some(dst) = spirv.get_mut(idx.saturating_add(3)..idx.saturating_add(6)) {
-                dst.copy_from_slice(&[
-                    u32::from(local_size[0]),
-                    u32::from(local_size[1]),
-                    u32::from(local_size[2]),
-                ]);
-            }
-            return Ok(());
-        }
-        idx = next_idx;
-    }
-    Err(GpuExecError::InvalidSurface(
-        "kepler_compute_missing_local_size",
-    ))
 }
 
 pub(crate) fn validate_compute_shader_resources(
@@ -2620,33 +2578,6 @@ mod tests {
             })
         );
 
-        // SPIR-V LocalSize patching & fail-closed checks.
-        let mut fake_spv = vec![
-            0x0723_0203,
-            0x0001_0300,
-            0,
-            10,
-            0,
-            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE,
-            1,
-            SPIRV_EXEC_MODE_LOCAL_SIZE,
-            1,
-            1,
-            1,
-        ];
-        patch_spirv_compute_local_size(&mut fake_spv, [4, 2, 1]).unwrap();
-        assert_eq!(&fake_spv[8..11], &[4, 2, 1]);
-        assert_eq!(
-            patch_spirv_compute_local_size(&mut [0u32; 3], [1, 1, 1]),
-            Err(GpuExecError::InvalidSurface("kepler_compute_invalid_spirv"))
-        );
-        assert_eq!(
-            patch_spirv_compute_local_size(&mut [0x0723_0203, 0x0001_0300, 0, 1, 0], [1, 1, 1]),
-            Err(GpuExecError::InvalidSurface(
-                "kepler_compute_missing_local_size"
-            ))
-        );
-
         // Storage image format checks.
         assert_eq!(
             validate_storage_image_format_compat(
@@ -3141,42 +3072,6 @@ mod tests {
 
     #[test]
     fn w24a_compute_pool_and_patch_mutant_guards() {
-        // 3) patch_spirv_compute_local_size skips non-LocalSize ExecutionMode & other 6-word ops,
-        //    and rejects word_count == 0.
-        let mut spv_zero_wc = vec![0x0723_0203, 0x0001_0300, 0, 10, 0, 0];
-        assert!(patch_spirv_compute_local_size(&mut spv_zero_wc, [1, 1, 1]).is_err());
-        let mut spv_mixed = vec![
-            0x0723_0203,
-            0x0001_0300,
-            0,
-            10,
-            0,
-            (6u32 << 16) | 0x0063, // unrelated opcode with word_count == 6
-            1,
-            SPIRV_EXEC_MODE_LOCAL_SIZE,
-            9,
-            9,
-            9,
-            (3u32 << 16) | SPIRV_OP_EXECUTION_MODE, // ExecutionMode with word_count != 6
-            1,
-            7,
-            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE, // ExecutionMode with mode != 17
-            1,
-            99,
-            2,
-            2,
-            2,
-            (6u32 << 16) | SPIRV_OP_EXECUTION_MODE, // Real LocalSize
-            1,
-            SPIRV_EXEC_MODE_LOCAL_SIZE,
-            1,
-            1,
-            1,
-        ];
-        patch_spirv_compute_local_size(&mut spv_mixed, [8, 4, 2]).unwrap();
-        assert_eq!(&spv_mixed[spv_mixed.len() - 3..], &[8, 4, 2]);
-        assert_eq!(spv_mixed[8], 9); // unrelated 6-word op untouched
-
         // 4) collect_required_compute_cbuf_slots merges duplicate slots and keeps distinct slots.
         let cbs = [
             CbufBinding {
@@ -4409,6 +4304,8 @@ mod tests {
         let cfg_clamped = build_compute_translate_config(&base, &qmd_zero);
         assert_eq!(cfg_clamped.compute_local_size, [1, 3, 1]);
 
+        const OP_EXECUTION_MODE: u32 = 16;
+        const EXEC_MODE_LOCAL_SIZE: u32 = 17;
         let code = pack_bundles(&[enc_mov32i(0, 1), enc_exit()]);
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
         let tr = sink.translate_compute_cached(&qmd, &code).unwrap();
@@ -4418,9 +4315,9 @@ mod tests {
             let wc = usize::try_from(head >> 16).unwrap();
             let op = head & 0xFFFF;
             assert!(wc > 0);
-            if op == SPIRV_OP_EXECUTION_MODE
+            if op == OP_EXECUTION_MODE
                 && wc == 6
-                && tr.spirv.get(idx.saturating_add(2)).copied() == Some(SPIRV_EXEC_MODE_LOCAL_SIZE)
+                && tr.spirv.get(idx.saturating_add(2)).copied() == Some(EXEC_MODE_LOCAL_SIZE)
             {
                 found_local_size = Some([
                     tr.spirv[idx.saturating_add(3)],

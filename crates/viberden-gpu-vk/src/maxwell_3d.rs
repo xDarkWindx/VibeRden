@@ -2654,6 +2654,7 @@ pub(crate) fn stage_translate_config(
     topology: Maxwell3dTopology,
 ) -> TranslateConfig {
     let mut cfg = *base;
+    cfg.y_negate = rast.y_negate;
     cfg.unnormalized_tex_mask = match stage {
         ShaderStage::Vertex => rast.vs_unnormalized_tex_mask,
         ShaderStage::TessControl => rast.tcs_unnormalized_tex_mask,
@@ -2825,6 +2826,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = rasterizer_state.alpha_test;
     fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
+    fs_cfg.y_negate = rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
@@ -3425,6 +3427,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.alpha_test = inputs.rasterizer_state.alpha_test;
     fs_cfg.lower_left_frag_coord_height_bits =
         inputs.rasterizer_state.lower_left_frag_coord_height_bits;
+    fs_cfg.y_negate = inputs.rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = inputs.rasterizer_state.mandated_early_z;
     fs_cfg.user_clip_enable = inputs.rasterizer_state.user_clip_enable;
     let fs_res = translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?;

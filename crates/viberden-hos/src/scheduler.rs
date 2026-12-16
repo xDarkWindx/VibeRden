@@ -1050,9 +1050,10 @@ impl KernelScheduler {
         ideal_only: bool,
     ) -> Option<usize> {
         let core_bit = 1u64 << core;
+        let has_paused = !self.paused_threads.is_empty();
         let mut best: Option<(usize, u8, bool)> = None;
         for (pos, &handle) in self.ready_queue.iter().enumerate() {
-            if self.paused_threads.contains(&handle) {
+            if has_paused && self.paused_threads.contains(&handle) {
                 continue;
             }
             let Ok(thread) = get_thread(objects, handle) else {

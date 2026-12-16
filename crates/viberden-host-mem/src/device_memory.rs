@@ -11,7 +11,7 @@ use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 #[cfg(test)]
 static TEST_DROPPED_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -39,6 +39,15 @@ pub struct DeviceMemory {
     backing: BackingKind,
     len: ByteLen,
     align: usize,
+    /// One bit per 4 KiB `GUEST_PAGE_SIZE` page; 0 = known-zero (clean), 1 = possibly non-zero.
+    dirty_pages: Box<[AtomicU64]>,
+}
+
+fn allocate_dirty_bitmap(size: usize) -> Box<[AtomicU64]> {
+    let guest_page_usize = usize::try_from(GUEST_PAGE_SIZE).unwrap_or(4096);
+    let total_pages = size.div_ceil(guest_page_usize);
+    let word_count = total_pages.div_ceil(64);
+    (0..word_count).map(|_| AtomicU64::new(0)).collect()
 }
 
 // SAFETY: `DeviceMemory` exclusively owns its allocation; concurrent reads/writes/zeros operate
@@ -88,6 +97,7 @@ impl DeviceMemory {
             backing: BackingKind::HeapZeroed { ptr, layout },
             len,
             align: align_usize,
+            dirty_pages: allocate_dirty_bitmap(size),
         })
     }
 
@@ -128,6 +138,7 @@ impl DeviceMemory {
             },
             len,
             align: align_usize,
+            dirty_pages: allocate_dirty_bitmap(size),
         };
         Ok((device_mem, arena))
     }
@@ -229,6 +240,158 @@ impl DeviceMemory {
         Ok(())
     }
 
+    fn is_page_dirty_usize(&self, page: usize) -> bool {
+        let word_idx = page.wrapping_shr(6);
+        let bit_idx = u32::try_from(page & 63).unwrap_or(0);
+        let Some(word) = self.dirty_pages.get(word_idx) else {
+            return false;
+        };
+        (word.load(Ordering::Acquire) & 1_u64.wrapping_shl(bit_idx)) != 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_page_dirty_for_test(&self, page: u64) -> bool {
+        let Ok(page_usize) = usize::try_from(page) else {
+            return false;
+        };
+        self.is_page_dirty_usize(page_usize)
+    }
+
+    /// Marks every 4 KiB guest page overlapping byte range `[start, end)` as dirty.
+    fn mark_dirty_range(&self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let first_page = start.wrapping_shr(GUEST_PAGE_SHIFT);
+        let last_page = end.saturating_sub(1).wrapping_shr(GUEST_PAGE_SHIFT);
+        let first_word = first_page.wrapping_shr(6);
+        let last_word = last_page.wrapping_shr(6);
+        let first_bit = first_page & 63;
+        let last_bit = last_page & 63;
+
+        for word_idx in first_word..=last_word {
+            let low_mask = if word_idx == first_word {
+                u64::MAX.wrapping_shl(u32::try_from(first_bit).unwrap_or(0))
+            } else {
+                u64::MAX
+            };
+            let high_mask = if word_idx == last_word {
+                u64::MAX.wrapping_shr(u32::try_from(63_usize.saturating_sub(last_bit)).unwrap_or(0))
+            } else {
+                u64::MAX
+            };
+            let mask = low_mask & high_mask;
+            if let Some(word) = self.dirty_pages.get(word_idx) {
+                word.fetch_or(mask, Ordering::Release);
+            }
+        }
+    }
+
+    /// Marks every 4 KiB guest page overlapping `[paddr, paddr + len)` as dirty.
+    pub(crate) fn mark_physical_dirty(&self, paddr: GuestPAddr, len: ByteLen) {
+        if len.is_zero() {
+            return;
+        }
+        if let Ok((start, end)) = self.validate_physical_range(paddr, len) {
+            self.mark_dirty_range(start, end);
+        }
+    }
+
+    fn zero_backing_range(&self, start: usize, end: usize) {
+        if let Some(dst) = self.atomic_slice().get(start..end) {
+            // SAFETY: `dst` is a validated `start..end` subslice of `self.atomic_slice()` of
+            // length `dst.len()`, so `dst.as_ptr()` is valid and non-null for `dst.len()` bytes
+            // and no `&mut [u8]` reference is created over `DeviceMemory` backing.
+            unsafe {
+                atomic_zero_backing(dst.as_ptr(), dst.len());
+            }
+        }
+    }
+
+    fn zero_page_run(&self, start_page: usize, end_page: usize) {
+        let start = start_page.wrapping_shl(GUEST_PAGE_SHIFT);
+        let end = end_page.wrapping_shl(GUEST_PAGE_SHIFT);
+        self.zero_backing_range(start, end);
+    }
+
+    fn zero_full_dirty_pages(&self, first_page: usize, end_page: usize) {
+        let last_page = end_page.saturating_sub(1);
+        let first_word = first_page.wrapping_shr(6);
+        let last_word = last_page.wrapping_shr(6);
+        let first_bit = first_page & 63;
+        let last_bit = last_page & 63;
+
+        let mut run_start_page: Option<usize> = None;
+        let mut run_end_page: usize = 0;
+
+        for word_idx in first_word..=last_word {
+            let low_mask = if word_idx == first_word {
+                u64::MAX.wrapping_shl(u32::try_from(first_bit).unwrap_or(0))
+            } else {
+                u64::MAX
+            };
+            let high_mask = if word_idx == last_word {
+                u64::MAX.wrapping_shr(u32::try_from(63_usize.saturating_sub(last_bit)).unwrap_or(0))
+            } else {
+                u64::MAX
+            };
+            let range_mask = low_mask & high_mask;
+
+            let Some(word) = self.dirty_pages.get(word_idx) else {
+                continue;
+            };
+            let observed = word.load(Ordering::Acquire);
+            if (observed & range_mask) == 0 {
+                if let Some(rs) = run_start_page.take() {
+                    self.zero_page_run(rs, run_end_page);
+                }
+                continue;
+            }
+
+            let prev = word.fetch_and(!range_mask, Ordering::AcqRel);
+            let mut dirty_bits = prev & range_mask;
+            if dirty_bits == 0 {
+                if let Some(rs) = run_start_page.take() {
+                    self.zero_page_run(rs, run_end_page);
+                }
+                continue;
+            }
+
+            while dirty_bits != 0 {
+                let bit_start = usize::try_from(dirty_bits.trailing_zeros()).unwrap_or(0);
+                let shifted = dirty_bits.wrapping_shr(u32::try_from(bit_start).unwrap_or(0));
+                let run_len = usize::try_from(shifted.trailing_ones()).unwrap_or(0);
+                let next_bit = bit_start.saturating_add(run_len);
+                if next_bit >= 64 {
+                    dirty_bits = 0;
+                } else {
+                    dirty_bits &= u64::MAX.wrapping_shl(u32::try_from(next_bit).unwrap_or(0));
+                }
+
+                let seg_start = word_idx.saturating_mul(64).saturating_add(bit_start);
+                let seg_end = seg_start.saturating_add(run_len);
+                match run_start_page {
+                    Some(_rs) if run_end_page == seg_start => {
+                        run_end_page = seg_end;
+                    }
+                    Some(rs) => {
+                        self.zero_page_run(rs, run_end_page);
+                        run_start_page = Some(seg_start);
+                        run_end_page = seg_end;
+                    }
+                    None => {
+                        run_start_page = Some(seg_start);
+                        run_end_page = seg_end;
+                    }
+                }
+            }
+        }
+
+        if let Some(rs) = run_start_page {
+            self.zero_page_run(rs, run_end_page);
+        }
+    }
+
     /// Writes `src` into physical RAM using relaxed byte atomics.
     pub(crate) fn write_physical(
         &self,
@@ -242,6 +405,9 @@ impl DeviceMemory {
             }
         })?);
         let (start, end) = self.validate_physical_range(paddr, len)?;
+        if start < end {
+            self.mark_dirty_range(start, end);
+        }
         if let Some(dst) = self.atomic_slice().get(start..end) {
             // SAFETY: `dst` is a validated `start..end` subslice of `self.atomic_slice()` with
             // length `src.len()`, and `src` is a disjoint `&[u8]` slice of the same length. Both
@@ -254,21 +420,54 @@ impl DeviceMemory {
         Ok(())
     }
 
-    /// Zero-fills `len` bytes of physical RAM using relaxed byte atomics.
+    /// Zero-fills `len` bytes of physical RAM using relaxed byte atomics, skipping clean pages.
     pub(crate) fn zero_physical(
         &self,
         paddr: GuestPAddr,
         len: ByteLen,
     ) -> Result<(), HostMemoryError> {
         let (start, end) = self.validate_physical_range(paddr, len)?;
-        if let Some(dst) = self.atomic_slice().get(start..end) {
-            // SAFETY: `dst` is a validated `start..end` subslice of `self.atomic_slice()` of
-            // length `dst.len()`, so `dst.as_ptr()` is valid and non-null for `dst.len()` bytes
-            // and no `&mut [u8]` reference is created over `DeviceMemory` backing.
-            unsafe {
-                atomic_zero_backing(dst.as_ptr(), dst.len());
+        if start >= end {
+            return Ok(());
+        }
+
+        let page_size = usize::try_from(GUEST_PAGE_SIZE).unwrap_or(4096);
+        let page_mask = page_size.saturating_sub(1);
+        let first_full_page = if (start & page_mask) == 0 {
+            start.wrapping_shr(GUEST_PAGE_SHIFT)
+        } else {
+            start.wrapping_shr(GUEST_PAGE_SHIFT).saturating_add(1)
+        };
+        let end_full_page = end.wrapping_shr(GUEST_PAGE_SHIFT);
+
+        if first_full_page > end_full_page {
+            let page = start.wrapping_shr(GUEST_PAGE_SHIFT);
+            if self.is_page_dirty_usize(page) {
+                self.zero_backing_range(start, end);
+            }
+            return Ok(());
+        }
+
+        let head_end = first_full_page.saturating_mul(page_size);
+        if start < head_end {
+            let head_page = start.wrapping_shr(GUEST_PAGE_SHIFT);
+            if self.is_page_dirty_usize(head_page) {
+                self.zero_backing_range(start, head_end);
             }
         }
+
+        if first_full_page < end_full_page {
+            self.zero_full_dirty_pages(first_full_page, end_full_page);
+        }
+
+        let tail_start = end_full_page.saturating_mul(page_size);
+        if tail_start < end {
+            let tail_page = end_full_page;
+            if self.is_page_dirty_usize(tail_page) {
+                self.zero_backing_range(tail_start, end);
+            }
+        }
+
         Ok(())
     }
 }
@@ -537,6 +736,96 @@ mod tests {
             mem.zero_physical(oob_addr, ByteLen::new(64)),
             Err(HostMemoryError::PhysicalRangeOutOfBounds { .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_bitmap_fresh_zero_physical_leaves_pages_clean() -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(8)?;
+        for page in 0..8 {
+            assert!(!mem.is_page_dirty_for_test(page));
+        }
+        mem.zero_physical(GuestPAddr::new(0), mem.len())?;
+        for page in 0..8 {
+            assert!(!mem.is_page_dirty_for_test(page));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_bitmap_write_physical_and_full_zero_physical_clears_bits()
+    -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(6)?;
+        let p2 = GuestPAddr::new(GUEST_PAGE_SIZE.saturating_mul(2));
+        mem.write_physical(p2, &[0xAB; 64])?;
+        assert!(!mem.is_page_dirty_for_test(0));
+        assert!(!mem.is_page_dirty_for_test(1));
+        assert!(mem.is_page_dirty_for_test(2));
+        assert!(!mem.is_page_dirty_for_test(3));
+
+        mem.zero_physical(GuestPAddr::new(0), mem.len())?;
+        for page in 0..6 {
+            assert!(!mem.is_page_dirty_for_test(page));
+        }
+        let mut read_back = vec![0xFF_u8; 64];
+        mem.read_physical(p2, &mut read_back)?;
+        assert!(read_back.iter().all(|&b| b == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_bitmap_partial_subpage_zero_preserves_dirty_bit_until_full_zero()
+    -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(2)?;
+        let p0 = GuestPAddr::new(0);
+        mem.write_physical(p0, &[0x11; 64])?;
+        mem.write_physical(GuestPAddr::new(128), &[0x22; 64])?;
+        assert!(mem.is_page_dirty_for_test(0));
+        assert!(!mem.is_page_dirty_for_test(1));
+
+        // Partial sub-page zero must zero [0..64) while preserving [128..192) and dirty bit.
+        mem.zero_physical(p0, ByteLen::new(64))?;
+        assert!(mem.is_page_dirty_for_test(0));
+
+        let mut head = [0xFF_u8; 64];
+        let mut tail = [0_u8; 64];
+        mem.read_physical(p0, &mut head)?;
+        mem.read_physical(GuestPAddr::new(128), &mut tail)?;
+        assert!(head.iter().all(|&b| b == 0));
+        assert!(tail.iter().all(|&b| b == 0x22));
+
+        // Full-page zero must zero the rest and clear page 0's dirty bit.
+        mem.zero_physical(p0, ByteLen::new(GUEST_PAGE_SIZE))?;
+        assert!(!mem.is_page_dirty_for_test(0));
+        mem.read_physical(GuestPAddr::new(128), &mut tail)?;
+        assert!(tail.iter().all(|&b| b == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_bitmap_multi_word_coalesced_zero_physical() -> Result<(), HostMemoryError> {
+        let mem = test_device_memory(130)?;
+        // Dirty pages across word 0 (62, 63), word 1 (64, 65, 100), and word 2 (128).
+        for &page in &[62_u64, 63, 64, 65, 100, 128] {
+            let addr = GuestPAddr::new(page.saturating_mul(GUEST_PAGE_SIZE));
+            mem.write_physical(addr, &[0x7E; 16])?;
+            assert!(mem.is_page_dirty_for_test(page));
+        }
+
+        // Zero pages 60..129 (spans words 0, 1, 2).
+        let start = GuestPAddr::new(60_u64.saturating_mul(GUEST_PAGE_SIZE));
+        let len = ByteLen::new(69_u64.saturating_mul(GUEST_PAGE_SIZE));
+        mem.zero_physical(start, len)?;
+
+        for &page in &[62_u64, 63, 64, 65, 100, 128] {
+            assert!(!mem.is_page_dirty_for_test(page));
+            let mut buf = [0xFF_u8; 16];
+            mem.read_physical(
+                GuestPAddr::new(page.saturating_mul(GUEST_PAGE_SIZE)),
+                &mut buf,
+            )?;
+            assert!(buf.iter().all(|&b| b == 0));
+        }
         Ok(())
     }
 }

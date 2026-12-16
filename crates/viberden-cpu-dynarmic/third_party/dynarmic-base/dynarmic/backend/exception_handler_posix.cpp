@@ -45,7 +45,7 @@ namespace {
 
 struct CodeBlockInfo {
     u64 size;
-    std::function<FakeCall(u64)> cb;
+    std::function<FakeCall(u64, u64)> cb;
 };
 
 class SigHandler {
@@ -126,7 +126,8 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
     {
         std::shared_lock guard(sig_handler->code_block_infos_mutex);
         if (auto const iter = sig_handler->FindCodeBlockInfo(CTX_PC); iter != sig_handler->code_block_infos.end()) {
-            FakeCall fc = iter->second.cb(CTX_PC);
+            const u64 fault_addr = info ? reinterpret_cast<u64>(info->si_addr) : 0;
+            FakeCall fc = iter->second.cb(CTX_PC, fault_addr);
 #if defined(ARCHITECTURE_x86_64)
             CTX_SP -= sizeof(u64);
             *std::bit_cast<u64*>(CTX_SP) = fc.ret_rip;
@@ -170,7 +171,7 @@ struct ExceptionHandler::Impl final {
         SigHandler::RegisterHandler();
     }
 
-    void SetCallback(std::function<FakeCall(u64)> cb) {
+    void SetCallback(std::function<FakeCall(u64, u64)> cb) {
         sig_handler->AddCodeBlock(offset, CodeBlockInfo{
             .size = size,
             .cb = cb
@@ -213,7 +214,7 @@ bool ExceptionHandler::SupportsFastmem() const noexcept {
     return bool(impl) && sig_handler->SupportsFastmem();
 }
 
-void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)> cb) {
+void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64, u64)> cb) {
     impl->SetCallback(cb);
 }
 

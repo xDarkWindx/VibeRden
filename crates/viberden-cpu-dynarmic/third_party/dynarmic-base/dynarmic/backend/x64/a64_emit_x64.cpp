@@ -67,8 +67,8 @@ A64EmitX64::A64EmitX64(BlockOfCode& code, A64::UserConfig conf, A64::Jit* jit_in
     ClearFastDispatchTable();
 
     if (conf.fastmem_pointer.has_value()) {
-        exception_handler.SetFastmemCallback([this](u64 rip_) {
-            return FastmemCallback(rip_);
+        exception_handler.SetFastmemCallback([this](u64 rip_, u64 fault_addr) {
+            return FastmemCallback(rip_, fault_addr);
         });
     }
 }

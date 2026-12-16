@@ -75,7 +75,7 @@ public:
 #endif
 
     bool SupportsFastmem() const noexcept;
-    void SetFastmemCallback(std::function<FakeCall(u64)> cb);
+    void SetFastmemCallback(std::function<FakeCall(u64, u64)> cb);
 
 private:
     struct Impl;

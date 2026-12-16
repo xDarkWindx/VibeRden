@@ -87,19 +87,19 @@ pub fn translate_maxwell_parts(
     }
 
     let t_emit = Instant::now();
-    let spirv = emit_spirv_with_config(&lowered.program, &config.device_caps, config)?;
-    validate_spirv_structure(&spirv)?;
-    let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {
-        watchdog_alerts.push(report);
-    }
-
     if header.stage == ShaderStage::Vertex {
         // Slots no stream feeds were replaced by a constant: the host does not have to bind them.
         lowered.program.resources.input_attrs.retain(|attr| {
             !matches!(attr, ir::AttrId::Generic(slot, _)
                 if config.vertex_input_types.get(usize::from(*slot)) == Some(&VertexInputType::Constant))
         });
+    }
+
+    let spirv = emit_spirv_with_config(&lowered.program, &config.device_caps, config)?;
+    validate_spirv_structure(&spirv)?;
+    let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {
+        watchdog_alerts.push(report);
     }
 
     Ok(TranslateResult {

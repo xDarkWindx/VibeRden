@@ -1395,6 +1395,17 @@ fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, Sh
         word_offset: 0,
         reason: "invalid input attribute for stage",
     })?;
+    if b.stage == ShaderStage::Vertex
+        && let AttrId::Generic(loc, _) = attr
+        && b.config
+            .vertex_input_types
+            .get(usize::from(loc))
+            .copied()
+            .unwrap_or_default()
+            == VertexInputType::Constant
+    {
+        return Ok(b.const_f32(constant_attribute_bits(comp)));
+    }
     let var_id = b.declare_io_var(key)?;
     if matches!(
         key,
@@ -1601,6 +1612,25 @@ fn emit_load_attr_indexed_inst(
     );
 
     let load_slot_vec4 = |b: &mut SpirvBuilder<'_>, s: u8| -> Result<u32, ShaderError> {
+        let vi_ty = if b.stage == ShaderStage::Vertex {
+            b.config
+                .vertex_input_types
+                .get(usize::from(s))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            VertexInputType::Float
+        };
+        if vi_ty == VertexInputType::Constant {
+            let v_id = b.alloc_id();
+            let [c0, c1, c2, c3] = [0, 1, 2, 3].map(|c| b.const_f32(constant_attribute_bits(c)));
+            push_op(
+                &mut b.body,
+                OP_COMPOSITE_CONSTRUCT,
+                &[b.ty_vec4_f32, v_id, c0, c1, c2, c3],
+            );
+            return Ok(v_id);
+        }
         let var_id = b.declare_io_var(VarKey::InputGeneric(s))?;
         let v_id = b.alloc_id();
         if let Some(v_val) = vertex {
@@ -1629,27 +1659,8 @@ fn emit_load_attr_indexed_inst(
             push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, v_id, ptr_id]);
             return Ok(v_id);
         }
-        let vi_ty = if b.stage == ShaderStage::Vertex {
-            b.config
-                .vertex_input_types
-                .get(usize::from(s))
-                .copied()
-                .unwrap_or_default()
-        } else {
-            VertexInputType::Float
-        };
         match vi_ty {
-            VertexInputType::Constant => {
-                let [c0, c1, c2, c3] =
-                    [0, 1, 2, 3].map(|c| b.const_f32(constant_attribute_bits(c)));
-                push_op(
-                    &mut b.body,
-                    OP_COMPOSITE_CONSTRUCT,
-                    &[b.ty_vec4_f32, v_id, c0, c1, c2, c3],
-                );
-                Ok(v_id)
-            }
-            VertexInputType::Float => {
+            VertexInputType::Float | VertexInputType::Constant => {
                 push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, v_id, var_id]);
                 Ok(v_id)
             }

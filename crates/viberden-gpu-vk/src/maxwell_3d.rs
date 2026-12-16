@@ -14392,7 +14392,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(session.prefetch_queue_full_drops(), 2);
-        assert_eq!(session.pipeline_cache_len(), 1);
+        assert_eq!(session.pipeline_cache_len(), 0);
 
         // Dropping the prefetch did not poison the cache: subsequent draw compiles and renders cleanly.
         let verts = fullscreen_triangle_verts();

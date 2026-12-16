@@ -1528,16 +1528,15 @@ fn read_tic_texture_data_with_reader(
     let (min_mip, max_mip, total_mips) = if tic.texture_type == TextureType::Texture2DNoMipmap {
         (0u32, 0u32, 1u32)
     } else {
-        if tic.res_min_mip_level > tic.max_mip_level {
-            return Err(GpuExecError::InvalidSurface("maxwell3d_tic_mip_range"));
-        }
-        let min_m = u32::from(tic.res_min_mip_level);
+        let max_valid_mip = tic.max_mip_level;
+        let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
         let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-            u32::from(tic.res_max_mip_level.min(tic.max_mip_level))
+            u32::from(tic.res_max_mip_level.min(max_valid_mip))
         } else {
-            u32::from(tic.max_mip_level)
-        };
-        let total = u32::from(tic.max_mip_level).saturating_add(1);
+            u32::from(max_valid_mip)
+        }
+        .max(min_m);
+        let total = u32::from(max_valid_mip).saturating_add(1);
         (min_m, max_m, total)
     };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
@@ -1878,7 +1877,53 @@ pub fn fetch_maxwell_textures_2d(
         sampler_pool,
         bus,
         None,
+        None,
     )
+}
+
+fn make_null_decoded_texture_2d(
+    stage: ShaderStage,
+    slot: u32,
+    target: TexTarget,
+    sampler: Maxwell3dSamplerConfig,
+) -> DecodedTexture2d {
+    let array_layers = match target {
+        TexTarget::ColorCube | TexTarget::ColorArrayCube => 6,
+        _ => 1,
+    };
+    let mut pixels = Vec::with_capacity(usize::try_from(array_layers).unwrap_or(1) * 4);
+    for _ in 0..array_layers {
+        pixels.extend_from_slice(&[0u8, 0, 0, 255]);
+    }
+    let mip_regions = vec![Maxwell3dMipCopyRegion {
+        mip_level: 0,
+        width: 1,
+        height: 1,
+        depth: 1,
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+    }];
+    DecodedTexture2d {
+        stage,
+        slot,
+        width: 1,
+        height: 1,
+        depth: 1,
+        array_layers,
+        mip_levels: 1,
+        target,
+        format: PixelFormat::Rgba8Unorm,
+        vk_format: vk::Format::R8G8B8A8_UNORM,
+        is_bc: false,
+        aspect: vk::ImageAspectFlags::COLOR,
+        swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+        mip_regions,
+        normalized_coords: true,
+        guest_range: None,
+        pixels: Arc::from(pixels),
+        sampler,
+    }
 }
 
 #[expect(
@@ -1895,6 +1940,7 @@ fn fetch_maxwell_textures_2d_with_cache(
     sampler_pool: Maxwell3dDescriptorPool,
     bus: &mut dyn GpuMemoryBus,
     mut cache: Option<&mut TextureDecodeCache>,
+    null_tex_counter: Option<&AtomicU64>,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     if bindings.is_empty() {
         return Ok(Vec::new());
@@ -1941,12 +1987,51 @@ fn fetch_maxwell_textures_2d_with_cache(
         let (header_id, sampler_id) =
             TextureHandle::decode_pair(u32::from_le_bytes(handle_bytes), via_header_index);
 
+        let effective_sampler_limit = if via_header_index {
+            header_pool.limit
+        } else {
+            sampler_pool.limit
+        };
+        let sampler = if sampler_pool.address.get() == 0 || sampler_id > effective_sampler_limit
+        {
+            if let Some(c) = null_tex_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            Maxwell3dSamplerConfig::default()
+        } else {
+            let mut effective_sampler_pool = sampler_pool;
+            effective_sampler_pool.limit = effective_sampler_limit;
+            let sampler_words = read_descriptor_words(effective_sampler_pool, sampler_id, bus)?;
+            let tsc = TscDescriptor::decode(sampler_words)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
+            build_sampler_from_tsc(&tsc)?
+        };
+
+        if header_pool.address.get() == 0 || header_id > header_pool.limit {
+            if let Some(c) = null_tex_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            out.push(make_null_decoded_texture_2d(
+                stage, slot, tex.target, sampler,
+            ));
+            continue;
+        }
         let header_words = read_descriptor_words(header_pool, header_id, bus)?;
-        let sampler_words = read_descriptor_words(sampler_pool, sampler_id, bus)?;
         let tic = TicDescriptor::decode(header_words)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
-        let tsc = TscDescriptor::decode(sampler_words)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
+        if tic.address.get() == 0
+            || tic.width == 0
+            || tic.height == 0
+            || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
+        {
+            if let Some(c) = null_tex_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            out.push(make_null_decoded_texture_2d(
+                stage, slot, tex.target, sampler,
+            ));
+            continue;
+        }
 
         let decoded = if let Some(c) = cache.as_deref_mut() {
             c.get_or_decode(&tic, header_words, bus)?
@@ -1958,7 +2043,6 @@ fn fetch_maxwell_textures_2d_with_cache(
                 "maxwell3d_tic_target_mismatch",
             ));
         }
-        let sampler = build_sampler_from_tsc(&tsc)?;
         let guest_range = viberden_gpu_core::GpuVAddrRange::new(
             tic.address,
             ByteLen::new(decoded.guest_footprint),
@@ -3113,6 +3197,7 @@ pub struct VkMaxwell3dSink {
     ssbo_bind_range_cap_hits: u64,
     ssbo_cap_logs: Vec<String>,
     texture_cache: TextureDecodeCache,
+    null_texture_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
@@ -3176,6 +3261,7 @@ impl VkMaxwell3dSink {
             ssbo_bind_range_cap_hits: 0,
             ssbo_cap_logs: Vec::new(),
             texture_cache: TextureDecodeCache::default(),
+            null_texture_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
@@ -5222,6 +5308,7 @@ fn fetch_all_draw_textures_2d(
     via_header_index: bool,
     bus: &mut dyn GpuMemoryBus,
     cache: &mut TextureDecodeCache,
+    null_tex_counter: &AtomicU64,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     let mut textures_2d = fetch_maxwell_textures_2d_with_cache(
         ShaderStage::Vertex,
@@ -5233,6 +5320,7 @@ fn fetch_all_draw_textures_2d(
         cmd.tsc_pool,
         bus,
         Some(cache),
+        Some(null_tex_counter),
     )?;
     let mut fs_textures = fetch_maxwell_textures_2d_with_cache(
         ShaderStage::Fragment,
@@ -5244,6 +5332,7 @@ fn fetch_all_draw_textures_2d(
         cmd.tsc_pool,
         bus,
         Some(cache),
+        Some(null_tex_counter),
     )?;
     textures_2d.append(&mut fs_textures);
     Ok(textures_2d)
@@ -5643,6 +5732,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.via_header_index,
             bus,
             &mut self.texture_cache,
+            &self.null_texture_bindings,
         )?;
         let (zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(cmd, depth_state, ctx.stencil_state.enable, bus)?;
@@ -18335,17 +18425,16 @@ mod tests {
         .unwrap();
         assert_eq!(sub_dec.mip_levels, 1);
         assert_eq!((sub_dec.width, sub_dec.height), (2, 2));
-        // [D4] res_min_mip_level > max_mip_level fails closed; Texture2DNoMipmap forces mip_levels = 1.
+        // res_min_mip_level > max_mip_level clamps to max_mip_level; Texture2DNoMipmap forces mip_levels = 1.
         let mut bad_mip = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 1);
         bad_mip[7] = 2;
-        assert_eq!(
-            super::read_tic_texture_data(
-                &viberden_hw_spec::maxwell::TicDescriptor::decode(bad_mip).unwrap(),
-                &mut bus,
-            )
-            .err(),
-            Some(GpuExecError::InvalidSurface("maxwell3d_tic_mip_range"))
-        );
+        let clamped_mip = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(bad_mip).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(clamped_mip.mip_levels, 1);
+        assert_eq!((clamped_mip.width, clamped_mip.height), (2, 2));
         let mut nomip_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 0, 7);
         nomip_w[3] |= 2 << 28;
         nomip_w[7] = 2 << 4;
@@ -19823,5 +19912,107 @@ mod tests {
             super::compute_tic_cache_footprint(&pitch_mip),
             Some(u64::from(pitch_mip.pitch_bytes) * 2)
         );
+    }
+
+    #[test]
+    fn via_header_limit_and_null_texture_fallback() {
+        let mut bus = SparseBus::default();
+        let (cb_va, header_va, sampler_va, img_va) = (
+            0x1_0000u64,
+            0x2_0000u64,
+            0x3_0000u64,
+            0x4_0000u64,
+        );
+        // Handle at cbuf offset 0 -> header_id = 1 (and sampler_id = 1 when via_header_index = true).
+        bus.write_bytes(cb_va, &1u32.to_le_bytes());
+        bus.write_bytes(img_va, &[10u8, 20, 30, 40]);
+        let tic_w = make_tic_a8b8g8r8(img_va, 1, 1, false, 32, 1);
+        for (i, w) in tic_w.iter().enumerate() {
+            bus.write_bytes(header_va + 32 + (i as u64) * 4, &w.to_le_bytes());
+        }
+        // Valid TSC at index 1.
+        bus.write_words(sampler_va + 32, &make_tsc(2, 2, 1, 1));
+
+        let mut cbufs = [None; 18];
+        cbufs[0] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 16,
+        });
+        let tex_b = Texture2dBinding {
+            binding: texture_2d_descriptor_binding(ShaderStage::Fragment, 0),
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 1,
+        };
+        // sampler_pool.limit == 0 must be ignored when via_header_index == true (uses header_pool.limit).
+        let sampler_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(sampler_va),
+            limit: 0,
+        };
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let res = super::fetch_maxwell_textures_2d_with_cache(
+            ShaderStage::Fragment,
+            &[tex_b],
+            &cbufs,
+            0,
+            true,
+            header_pool,
+            sampler_pool,
+            &mut bus,
+            None,
+            Some(&counter),
+        )
+        .unwrap();
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].pixels.as_ref(), &[10u8, 20, 30, 40]);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // OOB header_pool -> 1x1 null texture (0, 0, 0, 1) and counter incremented.
+        let oob_header_pool = Maxwell3dDescriptorPool {
+            address: GpuVAddr::new(header_va),
+            limit: 0,
+        };
+        let oob = super::fetch_maxwell_textures_2d_with_cache(
+            ShaderStage::Fragment,
+            &[tex_b],
+            &cbufs,
+            0,
+            true,
+            oob_header_pool,
+            sampler_pool,
+            &mut bus,
+            None,
+            Some(&counter),
+        )
+        .unwrap();
+        assert_eq!(oob.len(), 1);
+        assert_eq!((oob[0].width, oob[0].height), (1, 1));
+        assert_eq!(oob[0].pixels.as_ref(), &[0u8, 0, 0, 255]);
+        assert!(counter.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        // tic.address == 0 -> 1x1 null texture (0, 0, 0, 1).
+        let zero_addr_tic = make_tic_a8b8g8r8(0, 4, 4, false, 32, 1);
+        for (i, w) in zero_addr_tic.iter().enumerate() {
+            bus.write_bytes(header_va + 32 + (i as u64) * 4, &w.to_le_bytes());
+        }
+        let null_tic = super::fetch_maxwell_textures_2d_with_cache(
+            ShaderStage::Fragment,
+            &[tex_b],
+            &cbufs,
+            0,
+            true,
+            header_pool,
+            sampler_pool,
+            &mut bus,
+            None,
+            Some(&counter),
+        )
+        .unwrap();
+        assert_eq!((null_tic[0].width, null_tic[0].height), (1, 1));
+        assert_eq!(null_tic[0].pixels.as_ref(), &[0u8, 0, 0, 255]);
     }
 }

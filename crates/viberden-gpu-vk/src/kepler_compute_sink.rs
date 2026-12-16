@@ -574,6 +574,22 @@ fn fetch_compute_storage_images(
 
 type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(GpuVAddrRange, bool)>);
 
+fn make_null_compute_texture_2d(
+    binding: u32,
+    sampler: Maxwell3dSamplerConfig,
+) -> ComputeSampledTextureReq {
+    ComputeSampledTextureReq {
+        binding,
+        vk_format: vk::Format::R8G8B8A8_UNORM,
+        width: 1,
+        height: 1,
+        swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+        pixels: vec![0, 0, 0, 255],
+        sampler,
+    }
+}
+
+#[cfg(test)]
 fn fetch_compute_textures_2d(
     bindings: &[Texture2dBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
@@ -581,9 +597,25 @@ fn fetch_compute_textures_2d(
     limits: &ComputeDeviceLimits,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
+    fetch_compute_textures_2d_with_counter(bindings, cbufs, snapshot, limits, bus, None)
+}
+
+fn fetch_compute_textures_2d_with_counter(
+    bindings: &[Texture2dBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    limits: &ComputeDeviceLimits,
+    bus: &mut dyn GpuMemoryBus,
+    mut null_tex_counter: Option<&mut u64>,
+) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
     let via_header = snapshot.qmd.sampler_index == QmdSamplerIndex::ViaHeaderIndex;
+    let effective_sampler_limit = if via_header {
+        snapshot.tex_header_pool.limit
+    } else {
+        snapshot.tex_sampler_pool.limit
+    };
     for tex in bindings {
         if tex.target != TexTarget::Color2D {
             return Err(GpuExecError::UnsupportedOp {
@@ -598,20 +630,49 @@ fn fetch_compute_textures_2d(
         } else {
             (handle_word >> 20) & 0x0FFF
         };
+        let sampler = if snapshot.tex_sampler_pool.address.get() == 0
+            || sampler_index > effective_sampler_limit
+        {
+            if let Some(c) = null_tex_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            Maxwell3dSamplerConfig::default()
+        } else {
+            let sampler_words = read_pool_descriptor_words(
+                snapshot.tex_sampler_pool.address,
+                effective_sampler_limit,
+                sampler_index,
+                bus,
+            )?;
+            let tsc = TscDescriptor::decode(sampler_words).map_err(|_| {
+                GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor")
+            })?;
+            build_sampler_from_tsc(&tsc)?
+        };
+        if snapshot.tex_header_pool.address.get() == 0
+            || tic_index > snapshot.tex_header_pool.limit
+        {
+            if let Some(c) = null_tex_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            reqs.push(make_null_compute_texture_2d(tex.binding, sampler));
+            continue;
+        }
         let tic_words = read_pool_descriptor_words(
             snapshot.tex_header_pool.address,
             snapshot.tex_header_pool.limit,
             tic_index,
             bus,
         )?;
-        let sampler_words = read_pool_descriptor_words(
-            snapshot.tex_sampler_pool.address,
-            snapshot.tex_sampler_pool.limit,
-            sampler_index,
-            bus,
-        )?;
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        if tic.address.get() == 0 || tic.width == 0 || tic.height == 0 {
+            if let Some(c) = null_tex_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            reqs.push(make_null_compute_texture_2d(tex.binding, sampler));
+            continue;
+        }
         if !tic.normalized_coords {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_unnormalized_texture_coords",
@@ -622,16 +683,13 @@ fn fetch_compute_textures_2d(
                 op: "kepler_compute_sampled_texture_target",
             });
         }
-        let tsc = TscDescriptor::decode(sampler_words)
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tsc_descriptor"))?;
-        let decoded = read_tic_texture_data(&tic, bus)?;
-        validate_compute_tic_view(&tic, &decoded)?;
-        let sampler = build_sampler_from_tsc(&tsc)?;
         if sampler_uses_mirror_clamp(&sampler) && !limits.sampler_mirror_clamp_to_edge {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
         }
+        let decoded = read_tic_texture_data(&tic, bus)?;
+        validate_compute_tic_view(&tic, &decoded)?;
         let row_bytes = u32::try_from(
             decoded
                 .pixels
@@ -1904,6 +1962,7 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
+    null_texture_bindings: u64,
     translation_cache:
         HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, viberden_shader::TranslateResult)>,
     translation_cache_seq: u64,
@@ -1960,6 +2019,7 @@ impl VkKeplerComputeSink {
             dispatches_executed: 0,
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
+            null_texture_bindings: 0,
             translation_cache: HashMap::new(),
             translation_cache_seq: 0,
             translation_cache_hits: 0,
@@ -2266,12 +2326,13 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         let fetched_ssbos = coalesce_overlapping_compute_ssbos(ssbo_acc, bus)?;
         let (storage_images, image_writebacks, storage_img_ranges) =
             fetch_compute_storage_images(&tr.resources.storage_images, &cbufs, snapshot, bus)?;
-        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d(
+        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d_with_counter(
             &tr.resources.textures_2d,
             &cbufs,
             snapshot,
             &self.compute_limits,
             bus,
+            Some(&mut self.null_texture_bindings),
         )?;
         let mut all_ranges = Vec::with_capacity(
             fetched_ssbos
@@ -3326,6 +3387,14 @@ mod tests {
             crate::maxwell_3d_state::Maxwell3dFilter::Linear
         );
         assert!(fetch_compute_textures_2d(&[tex_b], &cb1, &snap, &limits, &mut bus).is_err());
+        let mut oob_snap = snap;
+        oob_snap.tex_header_pool.limit = 0;
+        let (oob_fetched, oob_ranges) =
+            fetch_compute_textures_2d(&[tex_b], &cb1, &oob_snap, &limits, &mut bus).unwrap();
+        assert_eq!(oob_fetched.len(), 1);
+        assert_eq!((oob_fetched[0].width, oob_fetched[0].height), (1, 1));
+        assert_eq!(oob_fetched[0].pixels, vec![0, 0, 0, 255]);
+        assert!(oob_ranges.is_empty());
     }
 
     #[test]

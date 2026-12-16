@@ -1946,7 +1946,7 @@ servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):
   underruns, draws, shaders rejeitados únicos, último erro e saúde do guest),
   `telemetry_snapshot()`, `effective_policies()`, `gaps()`, `log_tail()`, `screenshot()`,
   `read_mem` (**CPU VA `GuestVAddr` e GPU VA `GpuVAddr`**), `dump_shader(hash | gpu_va)`,
-  `capture_rdc()` (RenderDoc CLI), `reject_shaders()`, `trace_start()` / `trace_stop()` e
+  `capture_rdc()` (RenderDoc, um quadro do guest), `reject_shaders()`, `trace_start()` / `trace_stop()` e
   `frame_dump()`.
 - **Perfis por título:** leitura/escrita dos arquivos de perfil por título (dados visíveis e
   editáveis pelo usuário na UI ou manualmente em texto).
@@ -2168,9 +2168,9 @@ desde a Fase 0/1 (ver comandos em [`docs/tools.md`](tools.md)):
    milhares de `.vrshader` em paralelo na nuvem (sem GPU, sem janela, sem jogo), valida com
    `spirv-val` + testes estruturais do emissor, compara `antes → depois` garantindo zero regressões
    e dispara o watchdog se qualquer passe ultrapassar ~200 ms.
-5. **Isolamento visual ao vivo + RenderDoc CLI + validação AMD offline:** `viberden-control` expõe
+5. **Isolamento visual ao vivo + RenderDoc + validação AMD offline:** `viberden-control` expõe
    `reject_shaders` (bissecção binária por hash de 16 dígitos hex ao vivo), `frame_dump` (pass a
-   pass com inputs/outputs) e `capture_rdc` (integrado a RenderDoc CLI headless para apontar o
+   pass com inputs/outputs) e `capture_rdc` (quadro do guest no RenderDoc, para apontar o
    draw/dispatch exato, descritores, constantes e histórico de pixel da **primeira divergência**);
    o SPIR-V gerado é compatível com verificação offline em RADV/ACO.
 

@@ -219,7 +219,7 @@ buffer, descritor ou shader.
   `benchmark_valid`, além de `real_fps` vs `shown_fps` quando Frame Generation estiver ligado);
   `input`/`input_sequence` exigem unidade explícita (`ms` ou `frames`) e suportam `hold` e
   `left_stick`/`right_stick`; `read_mem` (CPU VA e GPU VA) é camada separada, desligada por padrão
-  e declarada no log; `dump_shader` e `capture_rdc` (RenderDoc CLI) são o caminho padrão antes de
+  e declarada no log; `dump_shader` e `capture_rdc` (RenderDoc) são o caminho padrão antes de
   qualquer log temporário.
 
 ---
@@ -319,11 +319,14 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
 - [`tools/perf-report/perf_report.py`](../tools/perf-report/perf_report.py): resumo de logs e CSV
   de frametimes (saúde, FPS, percentis e validação de benchmark).
 - [`tools/renderdoc/rdc.py`](../tools/renderdoc/rdc.py): captura e inspeção do RenderDoc por linha de
-  comando. Com o jogo aberto em `run -Profile renderdoc`: `capture`, depois `actions`, `draw`,
-  `history`, `walk` (segue um ponto até a primeira divergência) ou `script` no `.rdc`. Saída em JSON;
-  precisa do `qrenderdoc.exe` e do `python.exe` real (não o atalho da `WindowsApps`). **Limite atual:**
-  `capture` conecta, mas não dispara, porque a CLI não apresenta quadros por swapchain e o método
-  `capture_rdc` do servidor de depuração ainda responde `NotImplemented`.
+  comando. Com o jogo aberto em `run -Profile renderdoc -DebugServer \\.\pipe\viberden`:
+  `capture --pipe \\.\pipe\viberden`, depois `actions`, `draw`, `history`, `walk` (segue um ponto até a primeira divergência) ou `script` no `.rdc`. Saída em JSON;
+  precisa do `qrenderdoc.exe` e do `python.exe` real (não o atalho da `WindowsApps`).
+  `capture` chama `capture_rdc`, que grava um quadro inteiro do jogo (de um present do guest ao
+  seguinte) pela API do RenderDoc; sem o perfil `renderdoc` o erro diz que ele não está carregado.
+  O `.rdc` cobre só o motor 3D: 2D e compute usam dispositivos Vulkan próprios e ficam de fora.
+  O RenderDoc abre a porta TCP 38920 em todas as interfaces; uma regra de firewall que bloqueie a entrada
+  em 38920-38927 evita o aviso do Windows a cada execução e não afeta a captura.
 - [`tools/diagsession-json/`](../tools/diagsession-json/README.md): perfil de CPU (`.etl` ou
   `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
 - [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das

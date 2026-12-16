@@ -38,7 +38,7 @@ métricas limpas. Leia junto com [`AGENTS.md`](../../AGENTS.md), [`docs/status.m
 - **Porta de dois fabricantes:** promoção de padrão novo ou caminho rápido exige replay dos traces
   de referência com Validation Layers em **NVIDIA e AMD**.
 - **Captura "zero-recompile" de lacunas:** quando um jogo não abrir ou renderizar errado, use
-  `gaps`, `dump_shader`, `read_mem` (CPU/GPU VA), `frame_dump`, `capture_rdc` (RenderDoc CLI) e
+  `gaps`, `dump_shader`, `read_mem` (CPU/GPU VA), `frame_dump`, `capture_rdc` (RenderDoc) e
   `trace_record` antes de pedir recompilação com logs temporários; devolva os artefatos fora do git.
 
 ## 3. O que devolver

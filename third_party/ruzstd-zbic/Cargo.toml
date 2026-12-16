@@ -1,0 +1,23 @@
+[package]
+name = "ruzstd-zbic"
+version = "0.9.1"
+edition = "2018"
+rust-version = "1.87"
+license = "MIT"
+description = "ruzstd 0.9.1 patched to decode the ZBIC zstd variant used by Nintendo Switch NSO segments"
+publish = false
+
+[lib]
+name = "ruzstd_zbic"
+path = "src/lib.rs"
+
+[features]
+default = ["std"]
+std = []
+hash = []
+dict_builder = []
+fuzz_exports = []
+rustc-dep-of-std = []
+
+[package.metadata.viberden]
+layer = "pure"

@@ -7,22 +7,35 @@ pub mod acc;
 pub mod aoc;
 pub mod applet;
 pub mod audio;
+pub mod bcat;
 pub mod bsd;
+pub mod caps;
 pub mod csrng;
+pub mod fatal;
 pub mod friend;
 pub mod fsp_srv;
 pub mod hid;
+pub mod hwopus;
+pub mod ldn;
 pub mod lm;
+pub mod mii;
+pub mod mm;
+pub mod nfp;
+pub mod ngc;
 pub mod nifm;
 pub mod nsd;
 pub mod nvdec;
 pub mod nvdrv;
+pub mod olsc;
 pub mod pctl;
 pub mod pl;
+pub mod ptm;
+pub mod ro;
 pub mod romfs;
 pub mod sd_fs;
 pub mod set;
 pub mod sfdnsres;
+pub mod spl;
 pub mod ssl;
 pub mod stubs;
 pub mod telemetry;
@@ -60,17 +73,37 @@ pub use audio::{
     AUDIO_RESULT_INVALID_CHANNEL_COUNT, AUDIO_RESULT_INVALID_HANDLE, AUDIO_RESULT_INVALID_REVISION,
     AUDIO_RESULT_INVALID_SAMPLE_RATE, AUDIO_RESULT_INVALID_UPDATE_INFO, AUDIO_RESULT_NOT_FOUND,
     AUDIO_RESULT_NOT_SUPPORTED, AUDIO_RESULT_OPERATION_FAILED, AUDIO_RESULT_OUT_OF_SESSIONS,
-    AUDIO_SAMPLE_FORMAT_PCM_INT16, AUDIO_UPDATE_DATA_HEADER_SIZE, AUDOUT_COMMANDS,
-    AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS, AUDREN_MANAGER_COMMANDS, AudioControllerService,
-    AudioDevice, AudioOut, AudioOutManager, AudioPcmSink, AudioRenderer, AudioRendererManager,
+    AUDIO_SAMPLE_FORMAT_PCM_INT16, AUDIO_UPDATE_DATA_HEADER_SIZE, AUDIN_COMMANDS,
+    AUDIN_MANAGER_COMMANDS, AUDOUT_COMMANDS, AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS,
+    AUDREN_MANAGER_COMMANDS, AudioControllerService, AudioDevice, AudioIn, AudioInManager,
+    AudioOut, AudioOutManager, AudioPcmSink, AudioRenderer, AudioRendererManager,
     AudioRendererParams, AudioState, calc_work_buffer_size, decode_audio_revision,
+};
+pub use bcat::{
+    BCAT_CREATOR_COMMANDS, BCAT_DIRECTORY_SERVICE_COMMANDS, BCAT_FAILED_OPEN_ENTITY,
+    BCAT_FILE_SERVICE_COMMANDS, BCAT_INVALID_ARGUMENT, BCAT_NAME_SIZE, BCAT_NO_OPEN_ENTRY,
+    BCAT_PROGRESS_SERVICE_COMMANDS, BCAT_SERVICE_COMMANDS, BCAT_STORAGE_SERVICE_COMMANDS,
+    BcatService, BcatServiceCreator, BcatState, DELIVERY_CACHE_PROGRESS_IMPL_SIZE,
+    DELIVERY_CACHE_PROGRESS_STATUS_DONE, DeliveryCacheDirectoryService, DeliveryCacheFileService,
+    DeliveryCacheProgressService, DeliveryCacheStorageService,
 };
 pub use bsd::{
     BSD_AF_INET, BSD_CLIENT_COMMANDS, BSD_F_GETFL, BSD_F_SETFL, BSD_O_NONBLOCK, BSD_SOCK_DGRAM,
     BSD_SOCK_STREAM, BSD_SOCKADDR_IN_SIZE, BsdErrno, BsdService, BsdState, MAX_BSD_FDS,
     OfflineSocket,
 };
+pub use caps::{
+    ALBUM_ENTRY_SIZE, APPLICATION_ALBUM_ENTRY_SIZE, AlbumAccessorService, AlbumApplicationService,
+    AlbumControlService, CAPS_A_COMMANDS, CAPS_C_COMMANDS, CAPS_DC_COMMANDS, CAPS_SC_COMMANDS,
+    CAPS_SS_COMMANDS, CAPS_SU_COMMANDS, CAPS_U_COMMANDS, CapsState, DEFAULT_AUTO_SAVING_STORAGE,
+    DecoderControlService, ScreenShotApplicationService, ScreenShotControlService,
+    ScreenShotService,
+};
 pub use csrng::{CSRNG_COMMANDS, CsrngService, CsrngState, DEFAULT_CSRNG_SEED};
+pub use fatal::{
+    FATAL_COMMANDS, FATAL_INFO_SIZE, FATAL_PRIVATE_COMMANDS, FatalArch, FatalCpuContext,
+    FatalPolicy, FatalPrivateService, FatalReport, FatalService, FatalState, MAX_FATAL_REPORTS,
+};
 pub use friend::{
     FRIEND_CREATOR_COMMANDS, FRIEND_NOTIFICATION_COMMANDS, FRIEND_NOTIFICATION_QUEUE_EMPTY,
     FRIEND_SERVICE_COMMANDS, FriendNotificationService, FriendService, FriendServiceCreator,
@@ -96,9 +129,50 @@ pub use hid::{
     apply_hid_npad_publication, encode_hid_shared_memory, encode_hid_shared_memory_for_config,
     init_hid_shared_memory, npad_button, push_hid_keyboard_sample, push_hid_npad_sample,
 };
+pub use hwopus::{
+    HWOPUS_BUFFER_TOO_SMALL, HWOPUS_DECODER_COMMANDS, HWOPUS_INPUT_DATA_TOO_SMALL,
+    HWOPUS_INVALID_CHANNEL_COUNT, HWOPUS_INVALID_SAMPLE_RATE, HWOPUS_MANAGER_COMMANDS,
+    HardwareOpusDecoder, HardwareOpusDecoderManager, HwOpusState, OPUS_DEFAULT_FRAME_SAMPLES_48KHZ,
+    OPUS_MULTI_STREAM_PARAMETERS_EX_SIZE, OPUS_MULTI_STREAM_PARAMETERS_SIZE,
+    OPUS_PACKET_HEADER_SIZE, OPUS_PARAMETERS_EX_SIZE, OPUS_PARAMETERS_SIZE, OPUS_STREAM_COUNT_MAX,
+    compute_multi_stream_work_buffer_size, compute_work_buffer_size,
+};
+pub use ldn::{
+    LDN_BAD_INPUT, LDN_BAD_STATE, LDN_CLIENT_PROCESS_MONITOR_COMMANDS,
+    LDN_MONITOR_CREATOR_COMMANDS, LDN_MONITOR_SERVICE_COMMANDS, LDN_NETWORK_CONFIG_SIZE,
+    LDN_NETWORK_INFO_SIZE, LDN_NO_IP_ADDRESS, LDN_OFFLINE_IPV4_ADDR, LDN_OFFLINE_SUBNET_MASK,
+    LDN_SECURITY_PARAMETER_SIZE, LDN_SYSTEM_CREATOR_COMMANDS, LDN_SYSTEM_SERVICE_COMMANDS,
+    LDN_USER_CREATOR_COMMANDS, LDN_USER_SERVICE_COMMANDS, LdnClientProcessMonitor, LdnCommState,
+    LdnMonitorService, LdnMonitorServiceCreator, LdnState, LdnSystemServiceCreator,
+    LdnUserServiceCreator, SystemLocalCommunicationService, UserLocalCommunicationService,
+};
 pub use lm::{
     LM_DEFAULT_DESTINATION, LM_MAX_MESSAGE_BYTES, LM_MAX_STORED_ENTRIES, LM_PACKET_HEADER_SIZE,
     LOG_MANAGER_COMMANDS, LOGGER_COMMANDS, LmState, LogManager, Logger, extract_text_log,
+};
+pub use mii::{
+    CHAR_INFO_ELEMENT_SIZE, CHAR_INFO_SIZE, CORE_DATA_SIZE, DEFAULT_MII_COUNT,
+    MAX_MII_DATABASE_ENTRIES, MII_DATABASE_COMMANDS, MII_DATABASE_FULL,
+    MII_IMAGE_DATABASE_COMMANDS, MII_INVALID_ARGUMENT, MII_NOT_FOUND, MII_PERMISSION_DENIED,
+    MII_STATIC_COMMANDS, MII_TEST_MODE_ONLY, MiiDatabaseService, MiiImageDatabaseService,
+    MiiRecord, MiiState, MiiStaticService, STORE_DATA_ELEMENT_SIZE, STORE_DATA_SIZE,
+    VER3_STORE_DATA_SIZE,
+};
+pub use mm::{MAX_MM_SESSIONS, MM_USER_COMMANDS, MmModule, MmSession, MmState, MmUser};
+pub use nfp::{
+    DEFAULT_NFP_DEVICE_HANDLE, DEFAULT_NFP_NPAD_ID, NFC_AM_COMMANDS, NFC_AM_MANAGER_COMMANDS,
+    NFC_DEVICE_NOT_FOUND, NFC_SYSTEM_INTERFACE_COMMANDS, NFC_SYSTEM_MANAGER_COMMANDS,
+    NFC_TAG_REMOVED, NFC_USER_INTERFACE_COMMANDS, NFC_USER_MANAGER_COMMANDS,
+    NFC_WRONG_DEVICE_STATE, NFP_APPLICATION_AREA_SIZE, NFP_DEBUG_MANAGER_COMMANDS,
+    NFP_DEVICE_NOT_FOUND, NFP_INTERFACE_COMMANDS, NFP_INVALID_ARGUMENT,
+    NFP_SYSTEM_MANAGER_COMMANDS, NFP_TAG_REMOVED, NFP_USER_MANAGER_COMMANDS,
+    NFP_WRONG_DEVICE_STATE, NfcAm, NfcAmManager, NfcDeviceState, NfcState, NfcSystem,
+    NfcSystemManager, NfcUser, NfcUserManager, NfpDebug, NfpDebugManager, NfpState, NfpSystem,
+    NfpSystemManager, NfpUser, NfpUserManager,
+};
+pub use ngc::{
+    NGC_CHECK_INPUT_SIZE, NGC_CHECK_V1_INPUT_SIZE, NGC_COMMANDS, NGC_CONTENT_VERSION,
+    NGCT_COMMANDS, NgcService, NgcState, NgctService,
 };
 pub use nifm::{
     NIFM_DEFAULT_CLIENT_ID, NIFM_GENERAL_COMMANDS, NIFM_NO_INTERNET_CONNECTION,
@@ -117,8 +191,14 @@ pub use nvdec::{
 };
 pub use nvdrv::{
     INVALID_NVDRV_FD, Ioctl, MAX_NV_EVENTS, MAX_SYNCPOINTS, NVDRV_COMMANDS, NVDRV_PAGE_SIZE,
-    NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvResult, SyncpointSlot, SyncpointTable,
-    ZbcColorEntry, ZbcDepthEntry, ZbcTable,
+    NvDrvService, NvDrvState, NvMapHandle, NvMapTable, NvMempService, NvResult, SyncpointSlot,
+    SyncpointTable, ZbcColorEntry, ZbcDepthEntry, ZbcTable,
+};
+pub use olsc::{
+    OLSC_DAEMON_COMMANDS, OLSC_REMOTE_STORAGE_COMMANDS, OLSC_S_COMMANDS,
+    OLSC_TRANSFER_TASK_LIST_COMMANDS, OLSC_U_COMMANDS, OlscDaemonController,
+    OlscRemoteStorageController, OlscServiceForApplication, OlscServiceForSystemService, OlscState,
+    OlscTransferTaskListController, TRANSFER_TASK_ERROR_INFO_SIZE,
 };
 pub use pctl::{
     PCTL_FACTORY_COMMANDS, PCTL_SERVICE_COMMANDS, ParentalControlService,
@@ -129,6 +209,18 @@ pub use pl::{
     PL_SHARED_FONT_FILENAMES, PL_SHARED_FONT_MANAGER_COMMANDS, PL_SHARED_MEMORY_SIZE,
     PL_SYNTHETIC_PREFIX_SIZE, PlState, SharedFontManager, SharedFontType,
     build_synthetic_shared_font_prefix, default_shared_font_regions,
+};
+pub use ptm::{
+    BATTERY_CHARGE_INFO_FIELDS_SIZE, ChargerType, DEFAULT_BATTERY_CHARGE_PERCENTAGE,
+    PSM_MANU_COMMANDS, PSM_SERVER_COMMANDS, PSM_SESSION_COMMANDS, PsmManuService, PsmServer,
+    PsmSession, PsmState,
+};
+pub use ro::{
+    MAX_NRO_INFOS, MAX_NRR_INFOS, NroEntry, NrrEntry, NrrKind, RO_COMMANDS, RO_DMNT_COMMANDS,
+    RO_PAGE_SIZE, RO_RESULT_ALREADY_LOADED, RO_RESULT_INVALID_ADDRESS, RO_RESULT_INVALID_PROCESS,
+    RO_RESULT_INVALID_SESSION, RO_RESULT_INVALID_SIZE, RO_RESULT_NOT_LOADED,
+    RO_RESULT_NOT_REGISTERED, RO_RESULT_TOO_MANY_NRO, RO_RESULT_TOO_MANY_NRR,
+    RoDebugMonitorService, RoService, RoState,
 };
 pub use romfs::{
     MemoryStorage, OverlayRomFsStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET,
@@ -145,6 +237,13 @@ pub use set::{
 pub use sfdnsres::{
     SFDNSRES_COMMANDS, SFDNSRES_EAI_AGAIN, SFDNSRES_NETDB_TRY_AGAIN, SfdnsresService,
     SfdnsresState, gai_error_message,
+};
+pub use spl::{
+    DEFAULT_DEVICE_ID, DEFAULT_FUSE_VERSION, SPL_CRYPTO_COMMANDS, SPL_ES_COMMANDS,
+    SPL_FS_COMMANDS, SPL_GENERAL_COMMANDS, SPL_RESULT_BOOT_REASON_ALREADY_SET,
+    SPL_RESULT_BOOT_REASON_NOT_SET, SPL_RESULT_SECURE_MONITOR_INVALID_ARGUMENT,
+    SPL_RESULT_SECURE_MONITOR_NOT_IMPLEMENTED, SPL_RESULT_SECURE_MONITOR_NOT_INITIALIZED,
+    SplService, SplState,
 };
 pub use ssl::{
     SSL_CONNECTION_COMMANDS, SSL_CONTEXT_COMMANDS, SSL_RESULT_INVALID_SOCKET, SSL_RESULT_NO_SOCKET,
@@ -246,6 +345,19 @@ pub struct ServiceSet {
     ssl_state: Arc<Mutex<SslState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     pl_state: Arc<Mutex<PlState>>,
+    ro_state: Arc<Mutex<RoState>>,
+    psm_state: Arc<Mutex<PsmState>>,
+    mm_state: Arc<Mutex<MmState>>,
+    fatal_state: Arc<Mutex<FatalState>>,
+    spl_state: Arc<Mutex<SplState>>,
+    ngc_state: Arc<Mutex<NgcState>>,
+    mii_state: Arc<Mutex<MiiState>>,
+    nfp_state: Arc<Mutex<NfpState>>,
+    bcat_state: Arc<Mutex<BcatState>>,
+    caps_state: Arc<Mutex<CapsState>>,
+    ldn_state: Arc<Mutex<LdnState>>,
+    olsc_state: Arc<Mutex<OlscState>>,
+    hwopus_state: Arc<Mutex<HwOpusState>>,
     telemetry_state: Arc<Mutex<TelemetryState>>,
     system_settings_state: Arc<Mutex<SystemSettingsState>>,
     firmware: FirmwareVersion,
@@ -291,6 +403,19 @@ impl ServiceSet {
             ssl_state: Arc::new(Mutex::new(SslState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             pl_state: Arc::new(Mutex::new(PlState::new())),
+            ro_state: Arc::new(Mutex::new(RoState::new())),
+            psm_state: Arc::new(Mutex::new(PsmState::new())),
+            mm_state: Arc::new(Mutex::new(MmState::new())),
+            fatal_state: Arc::new(Mutex::new(FatalState::new())),
+            spl_state: Arc::new(Mutex::new(SplState::new())),
+            ngc_state: Arc::new(Mutex::new(NgcState::new())),
+            mii_state: Arc::new(Mutex::new(MiiState::new())),
+            nfp_state: Arc::new(Mutex::new(NfpState::new())),
+            bcat_state: Arc::new(Mutex::new(BcatState::new())),
+            caps_state: Arc::new(Mutex::new(CapsState::new())),
+            ldn_state: Arc::new(Mutex::new(LdnState::new())),
+            olsc_state: Arc::new(Mutex::new(OlscState::new())),
+            hwopus_state: Arc::new(Mutex::new(HwOpusState::new())),
             telemetry_state: Arc::new(Mutex::new(TelemetryState::new())),
             system_settings_state: Arc::new(Mutex::new(SystemSettingsState::new(
                 ColorSetId::BasicBlack,
@@ -485,27 +610,18 @@ impl ServiceSet {
             Box::new(SettingsServer::with_config(lang, region))
         })?;
 
-        let clock_u = self.clock.clone();
-        registry.register("time:u", move || {
-            Box::new(TimeStaticService::new(
-                TimeServiceKind::User,
-                clock_u.clone(),
-            ))
-        })?;
-        let clock_a = self.clock.clone();
-        registry.register("time:a", move || {
-            Box::new(TimeStaticService::new(
-                TimeServiceKind::Admin,
-                clock_a.clone(),
-            ))
-        })?;
-        let clock_s = self.clock.clone();
-        registry.register("time:s", move || {
-            Box::new(TimeStaticService::new(
-                TimeServiceKind::System,
-                clock_s.clone(),
-            ))
-        })?;
+        for kind in [
+            TimeServiceKind::User,
+            TimeServiceKind::Admin,
+            TimeServiceKind::System,
+            TimeServiceKind::Repair,
+            TimeServiceKind::SystemUser,
+        ] {
+            let clock = self.clock.clone();
+            registry.register(kind.service_name(), move || {
+                Box::new(TimeStaticService::new(kind, clock.clone()))
+            })?;
+        }
 
         let oe_state = Arc::clone(&self.applet_state);
         registry.register("appletOE", move || {
@@ -539,6 +655,8 @@ impl ServiceSet {
 
         self.register_offline_network_services(registry)?;
         self.register_telemetry_services(registry)?;
+        self.register_platform_and_crypto_services(registry)?;
+        self.register_media_and_network_services(registry)?;
 
         for name in ["pctl", "pctl:a", "pctl:s", "pctl:r"] {
             let pctl_state = Arc::clone(&self.pctl_state);
@@ -576,6 +694,10 @@ impl ServiceSet {
                 Box::new(ViRootService::with_state(permission, Arc::clone(&vi_state)))
             })?;
         }
+        let dispdrv_vi = Arc::clone(&self.vi_state);
+        registry.register("dispdrv", move || {
+            Box::new(HosBinderDriver::new("dispdrv", Arc::clone(&dispdrv_vi)))
+        })?;
 
         for name in ["nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t"] {
             let nvdrv_state = Arc::clone(&self.nvdrv_state);
@@ -583,7 +705,14 @@ impl ServiceSet {
                 Box::new(NvDrvService::new(name, Arc::clone(&nvdrv_state)))
             })?;
         }
+        registry.register("nvmemp", || Box::new(NvMempService::new()))?;
 
+        self.register_audio_services(registry)?;
+
+        Ok(())
+    }
+
+    fn register_audio_services(&self, registry: &mut ServiceRegistry) -> Result<(), ResultCode> {
         let audout_state = Arc::clone(&self.audio_state);
         registry.register("audout:u", move || {
             Box::new(AudioOutManager::with_state(Arc::clone(&audout_state)))
@@ -598,7 +727,10 @@ impl ServiceSet {
                 &audctl_state,
             )))
         })?;
-
+        let audin_state = Arc::clone(&self.audio_state);
+        registry.register("audin:u", move || {
+            Box::new(AudioInManager::with_state(Arc::clone(&audin_state)))
+        })?;
         Ok(())
     }
 
@@ -646,7 +778,7 @@ impl ServiceSet {
         registry.register("lm", move || {
             Box::new(LogManager::with_state(Arc::clone(&lm_state)))
         })?;
-        for name in ["nifm:u", "nifm:s"] {
+        for name in ["nifm:u", "nifm:s", "nifm:a"] {
             let nifm_state = Arc::clone(&self.nifm_state);
             registry.register(name, move || {
                 Box::new(NifmStaticService::new(name, Arc::clone(&nifm_state)))
@@ -667,6 +799,180 @@ impl ServiceSet {
         let ssl_state = Arc::clone(&self.ssl_state);
         registry.register("ssl", move || {
             Box::new(SslService::with_state(Arc::clone(&ssl_state)))
+        })?;
+        Ok(())
+    }
+
+    fn register_platform_and_crypto_services(
+        &self,
+        registry: &mut ServiceRegistry,
+    ) -> Result<(), ResultCode> {
+        let ro_user_state = Arc::clone(&self.ro_state);
+        registry.register("ldr:ro", move || {
+            Box::new(RoService::with_state(
+                "ldr:ro",
+                NrrKind::User,
+                Arc::clone(&ro_user_state),
+            ))
+        })?;
+        let ro_jit_state = Arc::clone(&self.ro_state);
+        registry.register("ro:1", move || {
+            Box::new(RoService::with_state(
+                "ro:1",
+                NrrKind::JitPlugin,
+                Arc::clone(&ro_jit_state),
+            ))
+        })?;
+        registry.register("ro:dmnt", || Box::new(RoDebugMonitorService::new()))?;
+
+        let psm_state = Arc::clone(&self.psm_state);
+        registry.register("psm", move || {
+            Box::new(PsmServer::with_state(Arc::clone(&psm_state)))
+        })?;
+        registry.register("psm:manu", || Box::new(PsmManuService::new()))?;
+
+        let mm_state = Arc::clone(&self.mm_state);
+        registry.register("mm:u", move || {
+            Box::new(MmUser::with_state(Arc::clone(&mm_state)))
+        })?;
+
+        let fatal_state = Arc::clone(&self.fatal_state);
+        registry.register("fatal:u", move || {
+            Box::new(FatalService::with_state(Arc::clone(&fatal_state)))
+        })?;
+        registry.register("fatal:p", || Box::new(FatalPrivateService::new()))?;
+
+        for name in ["spl:", "spl:es", "spl:fs", "spl:manu", "spl:mig", "spl:ssl"] {
+            let spl_state = Arc::clone(&self.spl_state);
+            registry.register(name, move || {
+                Box::new(SplService::with_state(name, Arc::clone(&spl_state)))
+            })?;
+        }
+
+        let ngc_state = Arc::clone(&self.ngc_state);
+        registry.register("ngc:u", move || {
+            Box::new(NgcService::with_state(Arc::clone(&ngc_state)))
+        })?;
+        let ngct_state = Arc::clone(&self.ngc_state);
+        registry.register("ngct:u", move || {
+            Box::new(NgctService::with_state(Arc::clone(&ngct_state)))
+        })?;
+
+        let mii_u_state = Arc::clone(&self.mii_state);
+        registry.register("mii:u", move || {
+            Box::new(MiiStaticService::with_state(
+                "mii:u",
+                false,
+                Arc::clone(&mii_u_state),
+            ))
+        })?;
+        let mii_e_state = Arc::clone(&self.mii_state);
+        registry.register("mii:e", move || {
+            Box::new(MiiStaticService::with_state(
+                "mii:e",
+                true,
+                Arc::clone(&mii_e_state),
+            ))
+        })?;
+        let miiimg_state = Arc::clone(&self.mii_state);
+        registry.register("miiimg", move || {
+            Box::new(MiiImageDatabaseService::with_state(Arc::clone(
+                &miiimg_state,
+            )))
+        })?;
+        Ok(())
+    }
+
+    fn register_media_and_network_services(
+        &self,
+        registry: &mut ServiceRegistry,
+    ) -> Result<(), ResultCode> {
+        let nfp_u_state = Arc::clone(&self.nfp_state);
+        registry.register("nfp:user", move || {
+            Box::new(NfpUserManager::with_state(Arc::clone(&nfp_u_state)))
+        })?;
+        let nfp_s_state = Arc::clone(&self.nfp_state);
+        registry.register("nfp:sys", move || {
+            Box::new(NfpSystemManager::with_state(Arc::clone(&nfp_s_state)))
+        })?;
+        let nfp_d_state = Arc::clone(&self.nfp_state);
+        registry.register("nfp:dbg", move || {
+            Box::new(NfpDebugManager::with_state(Arc::clone(&nfp_d_state)))
+        })?;
+        let nfc_u_state = Arc::clone(&self.nfp_state);
+        registry.register("nfc:user", move || {
+            Box::new(NfcUserManager::with_state(Arc::clone(&nfc_u_state)))
+        })?;
+        let nfc_s_state = Arc::clone(&self.nfp_state);
+        registry.register("nfc:sys", move || {
+            Box::new(NfcSystemManager::with_state(Arc::clone(&nfc_s_state)))
+        })?;
+        let nfc_a_state = Arc::clone(&self.nfp_state);
+        registry.register("nfc:am", move || {
+            Box::new(NfcAmManager::with_state(Arc::clone(&nfc_a_state)))
+        })?;
+
+        for name in ["bcat:u", "bcat:a", "bcat:m", "bcat:s"] {
+            let bcat_state = Arc::clone(&self.bcat_state);
+            registry.register(name, move || {
+                Box::new(BcatServiceCreator::with_state(name, Arc::clone(&bcat_state)))
+            })?;
+        }
+
+        let caps_u_state = Arc::clone(&self.caps_state);
+        registry.register("caps:u", move || {
+            Box::new(AlbumApplicationService::with_state(Arc::clone(
+                &caps_u_state,
+            )))
+        })?;
+        let caps_su_state = Arc::clone(&self.caps_state);
+        registry.register("caps:su", move || {
+            Box::new(ScreenShotApplicationService::with_state(Arc::clone(
+                &caps_su_state,
+            )))
+        })?;
+        registry.register("caps:sc", || Box::new(ScreenShotControlService::new()))?;
+        registry.register("caps:a", || Box::new(AlbumAccessorService::new()))?;
+        let caps_c_state = Arc::clone(&self.caps_state);
+        registry.register("caps:c", move || {
+            Box::new(AlbumControlService::with_state(Arc::clone(&caps_c_state)))
+        })?;
+        registry.register("caps:dc", || Box::new(DecoderControlService::new()))?;
+        let caps_ss_state = Arc::clone(&self.caps_state);
+        registry.register("caps:ss", move || {
+            Box::new(ScreenShotService::with_state(Arc::clone(&caps_ss_state)))
+        })?;
+
+        let ldn_u_state = Arc::clone(&self.ldn_state);
+        registry.register("ldn:u", move || {
+            Box::new(LdnUserServiceCreator::with_state(Arc::clone(&ldn_u_state)))
+        })?;
+        let ldn_s_state = Arc::clone(&self.ldn_state);
+        registry.register("ldn:s", move || {
+            Box::new(LdnSystemServiceCreator::with_state(Arc::clone(
+                &ldn_s_state,
+            )))
+        })?;
+        registry.register("ldn:m", || Box::new(LdnMonitorServiceCreator::new()))?;
+
+        let olsc_u_state = Arc::clone(&self.olsc_state);
+        registry.register("olsc:u", move || {
+            Box::new(OlscServiceForApplication::with_state(Arc::clone(
+                &olsc_u_state,
+            )))
+        })?;
+        let olsc_s_state = Arc::clone(&self.olsc_state);
+        registry.register("olsc:s", move || {
+            Box::new(OlscServiceForSystemService::with_state(Arc::clone(
+                &olsc_s_state,
+            )))
+        })?;
+
+        let hwopus_state = Arc::clone(&self.hwopus_state);
+        registry.register("hwopus", move || {
+            Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(
+                &hwopus_state,
+            )))
         })?;
         Ok(())
     }
@@ -1091,10 +1397,16 @@ mod tests {
             &service_set.audio_state()
         ));
         let registered_names = [
-            "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "appletOE", "appletAE",
-            "hid", "apm", "apm:sys", "csrng", "pl:u", "aoc:u", "vi:u", "vi:s", "vi:m", "nvdrv",
-            "nvdrv:a", "nvdrv:s", "nvdrv:t", "ectx:aw", "ectx:w", "ectx:r", "erpt:c", "erpt:r",
-            "prepo:a", "prepo:a2", "prepo:u", "prepo:m", "prepo:s",
+            "fsp-srv", "set:sys", "set", "time:u", "time:a", "time:s", "time:r", "time:su",
+            "appletOE", "appletAE", "hid", "apm", "apm:sys", "csrng", "pl:u", "aoc:u", "vi:u",
+            "vi:s", "vi:m", "dispdrv", "nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t", "nvmemp",
+            "audin:u", "nifm:a", "ectx:aw", "ectx:w", "ectx:r", "erpt:c", "erpt:r", "prepo:a",
+            "prepo:a2", "prepo:u", "prepo:m", "prepo:s", "ldr:ro", "ro:1", "ro:dmnt", "psm",
+            "psm:manu", "mm:u", "fatal:u", "fatal:p", "spl:", "spl:es", "spl:fs", "spl:manu",
+            "spl:mig", "spl:ssl", "ngc:u", "ngct:u", "mii:u", "mii:e", "miiimg", "nfp:user",
+            "nfp:sys", "nfp:dbg", "nfc:user", "nfc:sys", "nfc:am", "bcat:u", "bcat:a", "bcat:m",
+            "bcat:s", "caps:u", "caps:su", "caps:sc", "caps:a", "caps:c", "caps:dc", "caps:ss",
+            "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus",
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
@@ -1121,12 +1433,46 @@ mod tests {
 
         // 3. Every (interface, cmd_id, name) across every HOS service and sub-interface matches
         //    viberden_hw_spec::hos_catalog::lookup_command() with zero drift.
-        let tables: &[(&str, &[ServiceCmdMeta])] = &[
+        for &(iface, cmds) in CATALOG_COMMAND_TABLES {
+            assert!(!cmds.is_empty(), "command table for {iface} is empty");
+            for cmd in cmds {
+                assert_eq!(
+                    hos_catalog::lookup_command(iface, cmd.cmd_id),
+                    Some(cmd.name),
+                    "catalog drift for {iface} cmd {}: expected {}",
+                    cmd.cmd_id,
+                    cmd.name
+                );
+            }
+        }
+    }
+
+    const CATALOG_COMMAND_TABLES: &[(&str, &[ServiceCmdMeta])] = &[
             ("sm::IUserInterface", SM_COMMANDS),
             ("fsp-srv::IFileSystemProxy", fsp_srv::FSP_PROXY_COMMANDS),
             ("fsp-srv::IFileSystem", fsp_srv::FSP_FILESYSTEM_COMMANDS),
+            (
+                "fsp-srv::ISaveDataInfoReader",
+                fsp_srv::FSP_SAVE_DATA_INFO_READER_COMMANDS,
+            ),
+            (
+                "fsp-srv::IMultiCommitManager",
+                fsp_srv::FSP_MULTI_COMMIT_MANAGER_COMMANDS,
+            ),
             ("fsp-srv::IFile", fsp_srv::FSP_FILE_COMMANDS),
             ("fsp-srv::IDirectory", fsp_srv::FSP_DIRECTORY_COMMANDS),
+            ("fsp-srv::IStorage", fsp_srv::FSP_STORAGE_COMMANDS),
+            ("acc::IAccountServiceForApplication", acc::ACC_U0_COMMANDS),
+            ("acc::IAccountServiceForSystemService", acc::ACC_U1_COMMANDS),
+            ("acc::IProfile", acc::PROFILE_COMMANDS),
+            (
+                "acc::IManagerForApplication",
+                acc::MANAGER_FOR_APPLICATION_COMMANDS,
+            ),
+            (
+                "acc::IManagerForSystemService",
+                acc::MANAGER_FOR_SYSTEM_SERVICE_COMMANDS,
+            ),
             ("set:sys::ISystemSettingsServer", set::SET_SYS_COMMANDS),
             ("set::ISettingsServer", set::SET_COMMANDS),
             ("time::IStaticService", time::TIME_STATIC_COMMANDS),
@@ -1148,6 +1494,7 @@ mod tests {
             ),
             ("am::ISelfController", applet::SELF_CONTROLLER_COMMANDS),
             ("am::IWindowController", applet::WINDOW_CONTROLLER_COMMANDS),
+            ("am::IDisplayController", applet::DISPLAY_CONTROLLER_COMMANDS),
             (
                 "am::IApplicationFunctions",
                 applet::APPLICATION_FUNCTIONS_COMMANDS,
@@ -1157,11 +1504,23 @@ mod tests {
                 "am::ILibraryAppletCreator",
                 applet::LIBRARY_APPLET_CREATOR_COMMANDS,
             ),
+            (
+                "am::ILibraryAppletAccessor",
+                applet::LIBRARY_APPLET_ACCESSOR_COMMANDS,
+            ),
             ("am::ILockAccessor", applet::LOCK_ACCESSOR_COMMANDS),
             ("am::IStorage", applet::STORAGE_COMMANDS),
+            (
+                "am::ITransferStorageAccessor",
+                applet::TRANSFER_STORAGE_ACCESSOR_COMMANDS,
+            ),
             ("am::IStorageAccessor", applet::STORAGE_ACCESSOR_COMMANDS),
             ("hid::IHidServer", hid::HID_SERVER_COMMANDS),
             ("hid::IAppletResource", hid::HID_APPLET_RESOURCE_COMMANDS),
+            (
+                "hid::IActiveVibrationDeviceList",
+                hid::HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
+            ),
             ("apm::IManager", stubs::APM_MANAGER_COMMANDS),
             ("apm::ISession", stubs::APM_SESSION_COMMANDS),
             ("apm:sys::ISystemManager", stubs::APM_SYS_COMMANDS),
@@ -1172,6 +1531,10 @@ mod tests {
             ),
             ("aoc::IAddOnContentManager", aoc::AOC_MANAGER_COMMANDS),
             (
+                "aoc::IPurchaseEventManager",
+                aoc::AOC_PURCHASE_EVENT_MANAGER_COMMANDS,
+            ),
+            (
                 "vi::IApplicationRootService",
                 vi::VI_APPLICATION_ROOT_COMMANDS,
             ),
@@ -1181,7 +1544,31 @@ mod tests {
                 "vi::IApplicationDisplayService",
                 vi::APPLICATION_DISPLAY_SERVICE_COMMANDS,
             ),
+            (
+                "vi::ISystemDisplayService",
+                vi::SYSTEM_DISPLAY_SERVICE_COMMANDS,
+            ),
+            (
+                "vi::IManagerDisplayService",
+                vi::MANAGER_DISPLAY_SERVICE_COMMANDS,
+            ),
+            (
+                "nvnflinger::IHOSBinderDriver",
+                vi::HOS_BINDER_DRIVER_COMMANDS,
+            ),
             ("nvdrv::INvDrvServices", nvdrv::NVDRV_COMMANDS),
+            ("nvdrv::NVMEMP", nvdrv::NVMEMP_COMMANDS),
+            ("audout:u::IAudioOutManager", audio::AUDOUT_MANAGER_COMMANDS),
+            ("audout:u::IAudioOut", audio::AUDOUT_COMMANDS),
+            ("audren:u::IAudioRendererManager", audio::AUDREN_MANAGER_COMMANDS),
+            ("audren:u::IAudioRenderer", audio::AUDREN_COMMANDS),
+            ("audren:u::IAudioDevice", audio::AUDIO_DEVICE_COMMANDS),
+            ("audctl::IAudioController", audio::AUDCTL_COMMANDS),
+            ("audin:u::IAudioInManager", audio::AUDIN_MANAGER_COMMANDS),
+            ("audin:u::IAudioIn", audio::AUDIN_COMMANDS),
+            ("nifm::IStaticService", nifm::NIFM_STATIC_COMMANDS),
+            ("nifm::IGeneralService", nifm::NIFM_GENERAL_COMMANDS),
+            ("nifm::IRequest", nifm::NIFM_REQUEST_COMMANDS),
             (
                 "nn::err::context::IContextRegistrar",
                 telemetry::ECTX_CONTEXT_REGISTRAR_COMMANDS,
@@ -1192,21 +1579,147 @@ mod tests {
             ("erpt::IContext", telemetry::ERPT_C_COMMANDS),
             ("erpt::ISession", telemetry::ERPT_R_COMMANDS),
             ("prepo::IPlayReportService", telemetry::PREPO_COMMANDS),
+            ("ro::IRoInterface", ro::RO_COMMANDS),
+            ("ro:dmnt::IDebugMonitorInterface", ro::RO_DMNT_COMMANDS),
+            ("psm::IPsmServer", ptm::PSM_SERVER_COMMANDS),
+            ("psm::IPsmSession", ptm::PSM_SESSION_COMMANDS),
+            ("psm:manu::IPsmServer", ptm::PSM_MANU_COMMANDS),
+            ("mm:u", mm::MM_USER_COMMANDS),
+            ("fatal::IService", fatal::FATAL_COMMANDS),
+            ("fatal::IPrivateService", fatal::FATAL_PRIVATE_COMMANDS),
+            ("spl::IGeneralInterface", spl::SPL_GENERAL_COMMANDS),
+            ("spl::ICryptoInterface", spl::SPL_CRYPTO_COMMANDS),
+            ("spl::IFsInterface", spl::SPL_FS_COMMANDS),
+            ("spl::IEsInterface", spl::SPL_ES_COMMANDS),
+            ("ngc::IProfanityFilter", ngc::NGC_COMMANDS),
+            ("ngct::IService", ngc::NGCT_COMMANDS),
+            ("nn::mii::detail::IStaticService", mii::MII_STATIC_COMMANDS),
+            (
+                "nn::mii::detail::IDatabaseService",
+                mii::MII_DATABASE_COMMANDS,
+            ),
+            (
+                "nn::mii::detail::IImageDatabaseService",
+                mii::MII_IMAGE_DATABASE_COMMANDS,
+            ),
+            ("nfp::IUserManager", nfp::NFP_USER_MANAGER_COMMANDS),
+            ("nfp::ISystemManager", nfp::NFP_SYSTEM_MANAGER_COMMANDS),
+            ("nfp::IDebugManager", nfp::NFP_DEBUG_MANAGER_COMMANDS),
+            ("NFP:IUser", nfp::NFP_INTERFACE_COMMANDS),
+            ("NFP:ISystem", nfp::NFP_INTERFACE_COMMANDS),
+            ("NFP:IDebug", nfp::NFP_INTERFACE_COMMANDS),
+            ("nfc:user", nfp::NFC_USER_MANAGER_COMMANDS),
+            ("nfc:sys", nfp::NFC_SYSTEM_MANAGER_COMMANDS),
+            ("nfc:am", nfp::NFC_AM_MANAGER_COMMANDS),
+            ("NFC::IUser", nfp::NFC_USER_INTERFACE_COMMANDS),
+            ("NFC::ISystem", nfp::NFC_SYSTEM_INTERFACE_COMMANDS),
+            ("NFC::IAm", nfp::NFC_AM_COMMANDS),
+            (
+                "nn::bcat::detail::ipc::IServiceCreator",
+                bcat::BCAT_CREATOR_COMMANDS,
+            ),
+            (
+                "nn::bcat::detail::ipc::IBcatService",
+                bcat::BCAT_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::bcat::detail::ipc::IDeliveryCacheStorageService",
+                bcat::BCAT_STORAGE_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::bcat::detail::ipc::IDeliveryCacheDirectoryService",
+                bcat::BCAT_DIRECTORY_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::bcat::detail::ipc::IDeliveryCacheFileService",
+                bcat::BCAT_FILE_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::bcat::detail::ipc::IDeliveryCacheProgressService",
+                bcat::BCAT_PROGRESS_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IAlbumApplicationService",
+                caps::CAPS_U_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IScreenShotApplicationService",
+                caps::CAPS_SU_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IScreenShotControlService",
+                caps::CAPS_SC_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IAlbumAccessorService",
+                caps::CAPS_A_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IAlbumControlService",
+                caps::CAPS_C_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IDecoderControlService",
+                caps::CAPS_DC_COMMANDS,
+            ),
+            (
+                "nn::capsrv::sf::IScreenShotService",
+                caps::CAPS_SS_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::IUserServiceCreator",
+                ldn::LDN_USER_CREATOR_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::ISystemServiceCreator",
+                ldn::LDN_SYSTEM_CREATOR_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::IMonitorServiceCreator",
+                ldn::LDN_MONITOR_CREATOR_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::IUserLocalCommunicationService",
+                ldn::LDN_USER_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::ISystemLocalCommunicationService",
+                ldn::LDN_SYSTEM_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::IMonitorService",
+                ldn::LDN_MONITOR_SERVICE_COMMANDS,
+            ),
+            (
+                "nn::ldn::detail::IClientProcessMonitor",
+                ldn::LDN_CLIENT_PROCESS_MONITOR_COMMANDS,
+            ),
+            (
+                "nn::olsc::srv::IOlscServiceForApplication",
+                olsc::OLSC_U_COMMANDS,
+            ),
+            (
+                "nn::olsc::srv::IOlscServiceForSystemService",
+                olsc::OLSC_S_COMMANDS,
+            ),
+            (
+                "nn::olsc::srv::ITransferTaskListController",
+                olsc::OLSC_TRANSFER_TASK_LIST_COMMANDS,
+            ),
+            (
+                "nn::olsc::srv::IRemoteStorageController",
+                olsc::OLSC_REMOTE_STORAGE_COMMANDS,
+            ),
+            ("nn::olsc::srv::IDaemonController", olsc::OLSC_DAEMON_COMMANDS),
+            (
+                "nn::codec::detail::IHardwareOpusDecoderManager",
+                hwopus::HWOPUS_MANAGER_COMMANDS,
+            ),
+            (
+                "nn::codec::detail::IHardwareOpusDecoder",
+                hwopus::HWOPUS_DECODER_COMMANDS,
+            ),
         ];
-
-        for &(iface, cmds) in tables {
-            assert!(!cmds.is_empty(), "command table for {iface} is empty");
-            for cmd in cmds {
-                assert_eq!(
-                    hos_catalog::lookup_command(iface, cmd.cmd_id),
-                    Some(cmd.name),
-                    "catalog drift for {iface} cmd {}: expected {}",
-                    cmd.cmd_id,
-                    cmd.name
-                );
-            }
-        }
-    }
 
     #[test]
     fn sm_get_service_records_unimplemented_services_in_gap_report() {
@@ -1949,5 +2462,66 @@ mod tests {
             u32::from_le_bytes(reg_resp.raw_out[..4].try_into().unwrap()),
             SystemRegionCode::HongKongTaiwanKorea as u32
         );
+    }
+
+    #[test]
+    fn newly_registered_services_open_and_dispatch_expected_interfaces() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let _set = register_default_services(router.registry_mut()).expect("register");
+        let mut mem = MockGuestMem::new();
+
+        for name in [
+            "audin:u", "dispdrv", "nifm:a", "nvmemp", "time:r", "time:su",
+        ] {
+            assert_eq!(service_status(name), ServiceSupportStatus::Implemented);
+            let cat = hos_catalog::lookup_service(name).expect("service in hos_catalog");
+            let handler = router.registry().create(name).expect("factory");
+            assert_eq!(handler.service_name(), name);
+            assert_eq!(handler.interface_name(), cat.root_interface);
+        }
+
+        // nvmemp::Open (cmd 0) returns Success.
+        let (_g1, nvmemp_sess) = open_direct_session(&mut kernel, &mut router, "nvmemp");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                nvmemp_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // nifm:a::CreateGeneralService (cmd 5) returns nifm::IGeneralService.
+        let (_g2, nifm_sess) = open_direct_session(&mut kernel, &mut router, "nifm:a");
+        let nifm_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            nifm_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &[]),
+        );
+        assert_eq!(nifm_resp.result, ResultCode::SUCCESS);
+        assert_eq!(nifm_resp.move_handles.len(), 1);
+
+        // time:r and time:su GetStandardUserSystemClock (cmd 0) succeed.
+        for name in ["time:r", "time:su"] {
+            let (_g, time_sess) = open_direct_session(&mut kernel, &mut router, name);
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                time_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            assert_eq!(resp.move_handles.len(), 1);
+        }
     }
 }

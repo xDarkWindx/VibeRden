@@ -115,6 +115,7 @@ const AM_APPLICATION_FUNCTIONS_CMDS: &[CommandCatalogEntry] = &[
     cmd!(220, "Unknown220"),
     cmd!(300, "CreateMovieWriter"),
     cmd!(310, "Unknown310"),
+    cmd!(1001, "PrepareForJit"),
 ];
 
 const AM_APPLICATION_PROXY_CMDS: &[CommandCatalogEntry] = &[
@@ -183,6 +184,7 @@ const AM_COMMON_STATE_GETTER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(91, "GetCurrentPerformanceConfiguration"),
     cmd!(100, "SetHandlingHomeButtonShortPressedEnabled"),
     cmd!(120, "GetAppletLaunchedHistory"),
+    cmd!(130, "EnableStartupLogoDisappearedMessage"),
     cmd!(200, "GetOperationModeSystemInfo"),
     cmd!(300, "GetSettingsPlatformRegion"),
     cmd!(
@@ -601,6 +603,7 @@ const FSP_PROXY_CMDS: &[CommandCatalogEntry] = &[
     cmd!(1013, "UnsetSaveDataRootPath"),
     cmd!(1014, "OutputMultiProgramTagAccessLog"),
     cmd!(1016, "FlushAccessLogOnSdCard"),
+    cmd!(1200, "OpenMultiCommitManager"),
 ];
 
 const HID_APPLET_RESOURCE_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GetSharedMemoryHandle")];
@@ -690,7 +693,23 @@ const HID_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(208, "GetActualVibrationGcErmCommand"),
     cmd!(209, "BeginPermitVibrationSession"),
     cmd!(210, "EndPermitVibrationSession"),
+    cmd!(211, "IsVibrationDeviceMounted"),
+    cmd!(212, "SendVibrationValueInBool"),
+    cmd!(300, "ActivateConsoleSixAxisSensor"),
+    cmd!(301, "StartConsoleSixAxisSensor"),
+    cmd!(302, "StopConsoleSixAxisSensor"),
+    cmd!(303, "ActivateSevenSixAxisSensor"),
+    cmd!(304, "StartSevenSixAxisSensor"),
+    cmd!(305, "StopSevenSixAxisSensor"),
+    cmd!(306, "InitializeSevenSixAxisSensor"),
+    cmd!(307, "FinalizeSevenSixAxisSensor"),
     cmd!(310, "ResetSevenSixAxisSensorTimestamp"),
+    cmd!(400, "IsUsbFullKeyControllerEnabled"),
+    cmd!(1000, "SetNpadCommunicationMode"),
+    cmd!(1001, "GetNpadCommunicationMode"),
+    cmd!(1002, "SetTouchScreenConfiguration"),
+    cmd!(1003, "IsFirmwareUpdateNeededForNotification"),
+    cmd!(1004, "SetTouchScreenResolution"),
 ];
 
 const NVDRV_SERVICES_CMDS: &[CommandCatalogEntry] = &[
@@ -878,6 +897,9 @@ const SET_SYS_SYSTEM_SETTINGS_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(127, "SetAppletLaunchFlags"),
     cmd!(136, "GetKeyboardLayout"),
     cmd!(137, "SetKeyboardLayout"),
+    cmd!(149, "GetRebootlessSystemUpdateVersion"),
+    cmd!(183, "GetPlatformRegion"),
+    cmd!(187, "GetTouchScreenMode"),
 ];
 
 const SM_USER_INTERFACE_CMDS: &[CommandCatalogEntry] = &[
@@ -1065,6 +1087,787 @@ const PREPO_SERVICE_CMDS: &[CommandCatalogEntry] = &[
     cmd!(20103, "SaveSystemReportWithUser"),
 ];
 
+const BCAT_CREATOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateBcatService"),
+    cmd!(1, "CreateDeliveryCacheStorageService"),
+    cmd!(2, "CreateDeliveryCacheStorageServiceWithApplicationId"),
+    cmd!(3, "CreateDeliveryCacheProgressService"),
+    cmd!(4, "CreateDeliveryCacheProgressServiceWithApplicationId"),
+];
+
+const BCAT_DIRECTORY_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Open"),
+    cmd!(1, "Read"),
+    cmd!(2, "GetCount"),
+];
+
+const BCAT_FILE_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Open"),
+    cmd!(1, "Read"),
+    cmd!(2, "GetSize"),
+    cmd!(3, "GetDigest"),
+];
+
+const BCAT_PROGRESS_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetEvent"),
+    cmd!(1, "GetImpl"),
+];
+
+const BCAT_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(10100, "RequestSyncDeliveryCache"),
+    cmd!(10101, "RequestSyncDeliveryCacheWithDirectoryName"),
+    cmd!(30100, "SetPassphrase"),
+    cmd!(30300, "RegisterSystemApplicationDeliveryTasks"),
+    cmd!(90201, "ClearDeliveryCacheStorage"),
+];
+
+const BCAT_STORAGE_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateFileService"),
+    cmd!(1, "CreateDirectoryService"),
+    cmd!(10, "EnumerateDeliveryCacheDirectory"),
+];
+
+const CAPS_A_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "GetAlbumFileList"),
+    cmd!(3, "DeleteAlbumFile"),
+    cmd!(5, "IsAlbumMounted"),
+    cmd!(18, "Unknown18"),
+    cmd!(101, "GetAlbumFileListEx0"),
+    cmd!(401, "GetAutoSavingStorage"),
+    cmd!(50011, "GetAlbumAccessResultForDebug"),
+];
+
+const CAPS_C_CMDS: &[CommandCatalogEntry] = &[cmd!(33, "SetShimLibraryVersion")];
+
+const CAPS_DC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(3001, "DecodeJpeg"),
+    cmd!(4001, "ShrinkJpeg"),
+    cmd!(4002, "ShrinkJpegEx"),
+];
+
+const CAPS_SC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "CaptureRawImage"),
+    cmd!(1001, "RequestTakingScreenShot"),
+    cmd!(1009, "CancelTakingScreenShot"),
+];
+
+const CAPS_SS_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(203, "SaveScreenShotEx0"),
+    cmd!(206, "SaveEditedScreenShotEx1"),
+];
+
+const CAPS_SU_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(32, "SetShimLibraryVersion"),
+    cmd!(203, "SaveScreenShotEx0"),
+    cmd!(205, "SaveScreenShotEx1"),
+];
+
+const CAPS_U_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(32, "SetShimLibraryVersion"),
+    cmd!(102, "GetAlbumFileList0AafeAruidDeprecated"),
+    cmd!(142, "GetAlbumFileList3AaeAruid"),
+];
+
+const FATAL_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ThrowFatal"),
+    cmd!(1, "ThrowFatalWithPolicy"),
+    cmd!(2, "ThrowFatalWithCpuContext"),
+];
+
+const FATAL_PRIVATE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetFatalEvent"),
+    cmd!(10, "GetFatalContext"),
+];
+
+const HWOPUS_DECODER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "DecodeInterleavedOld"),
+    cmd!(1, "SetContext"),
+    cmd!(2, "DecodeInterleavedForMultiStreamOld"),
+    cmd!(3, "SetContextForMultiStream"),
+    cmd!(4, "DecodeInterleavedWithPerfOld"),
+    cmd!(5, "DecodeInterleavedForMultiStreamWithPerfOld"),
+    cmd!(6, "DecodeInterleavedWithPerfAndResetOld"),
+    cmd!(7, "DecodeInterleavedForMultiStreamWithPerfAndResetOld"),
+    cmd!(8, "DecodeInterleaved"),
+    cmd!(9, "DecodeInterleavedForMultiStream"),
+];
+
+const HWOPUS_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "OpenHardwareOpusDecoder"),
+    cmd!(1, "GetWorkBufferSize"),
+    cmd!(2, "OpenHardwareOpusDecoderForMultiStream"),
+    cmd!(3, "GetWorkBufferSizeForMultiStream"),
+    cmd!(4, "OpenHardwareOpusDecoderEx"),
+    cmd!(5, "GetWorkBufferSizeEx"),
+    cmd!(6, "OpenHardwareOpusDecoderForMultiStreamEx"),
+    cmd!(7, "GetWorkBufferSizeForMultiStreamEx"),
+    cmd!(8, "GetWorkBufferSizeExEx"),
+    cmd!(9, "GetWorkBufferSizeForMultiStreamExEx"),
+];
+
+const LDN_CLIENT_PROCESS_MONITOR_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "RegisterClient")];
+
+const LDN_MONITOR_CREATOR_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateMonitorService")];
+
+const LDN_MONITOR_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetStateForMonitor"),
+    cmd!(100, "InitializeMonitor"),
+    cmd!(101, "FinalizeMonitor"),
+];
+
+const LDN_SYSTEM_CREATOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateSystemLocalCommunicationService"),
+    cmd!(1, "CreateClientProcessMonitor"),
+];
+
+const LDN_SYSTEM_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetState"),
+    cmd!(100, "AttachStateChangeEvent"),
+    cmd!(400, "InitializeSystem"),
+    cmd!(401, "FinalizeSystem"),
+    cmd!(403, "InitializeSystem2"),
+];
+
+const LDN_USER_CREATOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateUserLocalCommunicationService"),
+    cmd!(1, "CreateClientProcessMonitor"),
+];
+
+const LDN_USER_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetState"),
+    cmd!(1, "GetNetworkInfo"),
+    cmd!(2, "GetIpv4Address"),
+    cmd!(3, "GetDisconnectReason"),
+    cmd!(4, "GetSecurityParameter"),
+    cmd!(5, "GetNetworkConfig"),
+    cmd!(100, "AttachStateChangeEvent"),
+    cmd!(101, "GetNetworkInfoLatestUpdate"),
+    cmd!(102, "Scan"),
+    cmd!(103, "ScanPrivate"),
+    cmd!(104, "SetWirelessControllerRestriction"),
+    cmd!(106, "SetProtocol"),
+    cmd!(200, "OpenAccessPoint"),
+    cmd!(201, "CloseAccessPoint"),
+    cmd!(202, "CreateNetwork"),
+    cmd!(203, "CreateNetworkPrivate"),
+    cmd!(204, "DestroyNetwork"),
+    cmd!(206, "SetAdvertiseData"),
+    cmd!(207, "SetStationAcceptPolicy"),
+    cmd!(208, "AddAcceptFilterEntry"),
+    cmd!(300, "OpenStation"),
+    cmd!(301, "CloseStation"),
+    cmd!(302, "Connect"),
+    cmd!(304, "Disconnect"),
+    cmd!(400, "Initialize"),
+    cmd!(401, "Finalize"),
+    cmd!(402, "Initialize2"),
+];
+
+const MII_DATABASE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "IsUpdated"),
+    cmd!(1, "IsFullDatabase"),
+    cmd!(2, "GetCount"),
+    cmd!(3, "Get"),
+    cmd!(4, "Get1"),
+    cmd!(5, "UpdateLatest"),
+    cmd!(6, "BuildRandom"),
+    cmd!(7, "BuildDefault"),
+    cmd!(8, "Get2"),
+    cmd!(9, "Get3"),
+    cmd!(10, "UpdateLatest1"),
+    cmd!(11, "FindIndex"),
+    cmd!(12, "Move"),
+    cmd!(13, "AddOrReplace"),
+    cmd!(14, "Delete"),
+    cmd!(15, "DestroyFile"),
+    cmd!(16, "DeleteFile"),
+    cmd!(17, "Format"),
+    cmd!(18, "Import"),
+    cmd!(19, "Export"),
+    cmd!(20, "IsBrokenDatabaseWithClearFlag"),
+    cmd!(21, "GetIndex"),
+    cmd!(22, "SetInterfaceVersion"),
+    cmd!(23, "Convert"),
+    cmd!(24, "ConvertCoreDataToCharInfo"),
+    cmd!(25, "ConvertCharInfoToCoreData"),
+    cmd!(26, "Append"),
+];
+
+const MII_IMAGE_DATABASE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Initialize"),
+    cmd!(10, "Reload"),
+    cmd!(11, "GetCount"),
+    cmd!(12, "IsEmpty"),
+    cmd!(13, "IsFull"),
+    cmd!(14, "GetAttribute"),
+    cmd!(15, "LoadImage"),
+    cmd!(16, "AddOrUpdateImage"),
+    cmd!(17, "DeleteImages"),
+    cmd!(100, "DeleteFile"),
+    cmd!(101, "DestroyFile"),
+    cmd!(102, "ImportFile"),
+    cmd!(103, "ExportFile"),
+    cmd!(104, "ForceInitialize"),
+];
+
+const MII_STATIC_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GetDatabaseService")];
+
+const MM_USER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "InitializeOld"),
+    cmd!(1, "FinalizeOld"),
+    cmd!(2, "SetAndWaitOld"),
+    cmd!(3, "GetOld"),
+    cmd!(4, "Initialize"),
+    cmd!(5, "Finalize"),
+    cmd!(6, "SetAndWait"),
+    cmd!(7, "Get"),
+];
+
+const NFC_AM_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Initialize"),
+    cmd!(1, "Finalize"),
+    cmd!(2, "NotifyForegroundApplet"),
+];
+
+const NFC_AM_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateAmNfcInterface")];
+
+const NFC_SYSTEM_INTERFACE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "InitializeOld"),
+    cmd!(1, "FinalizeOld"),
+    cmd!(2, "GetStateOld"),
+    cmd!(3, "IsNfcEnabledOld"),
+    cmd!(100, "SetNfcEnabledOld"),
+    cmd!(400, "Initialize"),
+    cmd!(401, "Finalize"),
+    cmd!(402, "GetState"),
+    cmd!(403, "IsNfcEnabled"),
+    cmd!(404, "ListDevices"),
+    cmd!(405, "GetDeviceState"),
+    cmd!(406, "GetNpadId"),
+    cmd!(407, "AttachAvailabilityChangeEvent"),
+    cmd!(408, "StartDetection"),
+    cmd!(409, "StopDetection"),
+    cmd!(410, "GetTagInfo"),
+    cmd!(411, "AttachActivateEvent"),
+    cmd!(412, "AttachDeactivateEvent"),
+    cmd!(500, "SetNfcEnabled"),
+];
+
+const NFC_SYSTEM_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateSystemNfcInterface")];
+
+const NFC_USER_INTERFACE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "InitializeOld"),
+    cmd!(1, "FinalizeOld"),
+    cmd!(2, "GetStateOld"),
+    cmd!(3, "IsNfcEnabledOld"),
+    cmd!(400, "Initialize"),
+    cmd!(401, "Finalize"),
+    cmd!(402, "GetState"),
+    cmd!(403, "IsNfcEnabled"),
+    cmd!(404, "ListDevices"),
+    cmd!(405, "GetDeviceState"),
+    cmd!(406, "GetNpadId"),
+    cmd!(407, "AttachAvailabilityChangeEvent"),
+    cmd!(408, "StartDetection"),
+    cmd!(409, "StopDetection"),
+    cmd!(410, "GetTagInfo"),
+    cmd!(411, "AttachActivateEvent"),
+    cmd!(412, "AttachDeactivateEvent"),
+];
+
+const NFC_USER_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateUserNfcInterface")];
+
+const NFP_DEBUG_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateDebugInterface")];
+
+const NFP_INTERFACE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Initialize"),
+    cmd!(1, "Finalize"),
+    cmd!(2, "ListDevices"),
+    cmd!(3, "StartDetection"),
+    cmd!(4, "StopDetection"),
+    cmd!(5, "Mount"),
+    cmd!(6, "Unmount"),
+    cmd!(7, "OpenApplicationArea"),
+    cmd!(8, "GetApplicationArea"),
+    cmd!(9, "SetApplicationArea"),
+    cmd!(10, "Flush"),
+    cmd!(11, "Restore"),
+    cmd!(12, "CreateApplicationArea"),
+    cmd!(13, "GetTagInfo"),
+    cmd!(14, "GetRegisterInfo"),
+    cmd!(15, "GetCommonInfo"),
+    cmd!(16, "GetModelInfo"),
+    cmd!(17, "AttachActivateEvent"),
+    cmd!(18, "AttachDeactivateEvent"),
+    cmd!(19, "GetState"),
+    cmd!(20, "GetDeviceState"),
+    cmd!(21, "GetNpadId"),
+    cmd!(22, "GetApplicationAreaSize"),
+    cmd!(23, "AttachAvailabilityChangeEvent"),
+    cmd!(24, "RecreateApplicationArea"),
+    cmd!(25, "StartDetectionWithFilter"),
+    cmd!(300, "InitializeEx"),
+];
+
+const NFP_SYSTEM_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateSystemInterface")];
+
+const NFP_USER_MANAGER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateUserInterface")];
+
+const NGC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetContentVersion"),
+    cmd!(1, "CheckProfanityWords"),
+    cmd!(2, "MaskProfanityWordsInText"),
+    cmd!(3, "Reload"),
+    cmd!(4, "CheckProfanityWords2"),
+    cmd!(5, "MaskProfanityWordsInText2"),
+];
+
+const NGCT_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "Match"), cmd!(1, "Filter")];
+
+const OLSC_DAEMON_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetApplicationAutoTransferSetting"),
+    cmd!(1, "SetApplicationAutoTransferSetting"),
+    cmd!(2, "GetGlobalAutoUploadSetting"),
+    cmd!(5, "GetGlobalAutoDownloadSetting"),
+];
+
+const OLSC_REMOTE_STORAGE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(14, "GetDataNewnessByApplicationId"),
+    cmd!(22, "GetSecondarySave"),
+];
+
+const OLSC_S_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetTransferTaskListController"),
+    cmd!(1, "GetRemoteStorageController"),
+    cmd!(2, "GetDaemonController"),
+    cmd!(105, "GetTransferTaskErrorInfo"),
+    cmd!(200, "GetDataTransferPolicy"),
+    cmd!(10000, "GetOlscServiceForSystemService"),
+];
+
+const OLSC_TRANSFER_TASK_LIST_CMDS: &[CommandCatalogEntry] = &[cmd!(16, "GetTransferTaskCount")];
+
+const OLSC_U_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Initialize"),
+    cmd!(13, "GetSaveDataBackupSetting"),
+    cmd!(14, "SetSaveDataBackupSettingEnabled"),
+];
+
+const PSM_MANU_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "EnableVdd50StateControl"),
+    cmd!(1, "DisableVdd50StateControl"),
+    cmd!(2, "SetVdd50State"),
+];
+
+const PSM_SERVER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetBatteryChargePercentage"),
+    cmd!(1, "GetChargerType"),
+    cmd!(2, "EnableBatteryCharging"),
+    cmd!(3, "DisableBatteryCharging"),
+    cmd!(4, "IsBatteryChargingEnabled"),
+    cmd!(5, "AcquireControllerPowerSupply"),
+    cmd!(6, "ReleaseControllerPowerSupply"),
+    cmd!(7, "OpenSession"),
+    cmd!(8, "EnableEnoughPowerChargeEmulation"),
+    cmd!(9, "DisableEnoughPowerChargeEmulation"),
+    cmd!(10, "EnableFastBatteryCharging"),
+    cmd!(11, "DisableFastBatteryCharging"),
+    cmd!(12, "GetBatteryVoltageState"),
+    cmd!(13, "GetRawBatteryChargePercentage"),
+    cmd!(14, "IsEnoughPowerSupplied"),
+    cmd!(15, "GetBatteryAgePercentage"),
+    cmd!(16, "GetBatteryChargeInfoEvent"),
+    cmd!(17, "GetBatteryChargeInfoFields"),
+    cmd!(18, "GetBatteryChargeCalibratedEvent"),
+];
+
+const PSM_SESSION_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "BindStateChangeEvent"),
+    cmd!(1, "UnbindStateChangeEvent"),
+    cmd!(2, "SetChargerTypeChangeEventEnabled"),
+    cmd!(3, "SetPowerSupplyChangeEventEnabled"),
+    cmd!(4, "SetBatteryVoltageStateChangeEventEnabled"),
+];
+
+const RO_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "LoadModule"),
+    cmd!(1, "UnloadModule"),
+    cmd!(2, "LoadNrr"),
+    cmd!(3, "UnloadNrr"),
+    cmd!(4, "Initialize"),
+    cmd!(10, "LoadNrrEx"),
+];
+
+const RO_DMNT_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "GetProcessModuleInfo")];
+
+const SPL_CRYPTO_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetConfig"),
+    cmd!(1, "ModularExponentiate"),
+    cmd!(2, "GenerateAesKek"),
+    cmd!(3, "LoadAesKey"),
+    cmd!(4, "GenerateAesKey"),
+    cmd!(5, "SetConfig"),
+    cmd!(7, "GenerateRandomBytes"),
+    cmd!(11, "IsDevelopment"),
+    cmd!(13, "DecryptDeviceUniqueData"),
+    cmd!(14, "DecryptAesKey"),
+    cmd!(15, "CryptAesCtr"),
+    cmd!(16, "ComputeCmac"),
+    cmd!(21, "AllocateAesKeyslot"),
+    cmd!(22, "DeallocateAesKeySlot"),
+    cmd!(23, "GetAesKeyslotAvailableEvent"),
+    cmd!(24, "SetBootReason"),
+    cmd!(25, "GetBootReason"),
+    cmd!(30, "ReencryptDeviceUniqueData"),
+];
+
+const SPL_ES_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetConfig"),
+    cmd!(1, "ModularExponentiate"),
+    cmd!(2, "GenerateAesKek"),
+    cmd!(3, "LoadAesKey"),
+    cmd!(4, "GenerateAesKey"),
+    cmd!(5, "SetConfig"),
+    cmd!(7, "GenerateRandomBytes"),
+    cmd!(11, "IsDevelopment"),
+    cmd!(17, "ImportEsKey"),
+    cmd!(18, "UnwrapTitleKey"),
+    cmd!(20, "PrepareEsCommonKey"),
+    cmd!(24, "SetBootReason"),
+    cmd!(25, "GetBootReason"),
+    cmd!(28, "DecryptAndStoreDrmDeviceCertKey"),
+    cmd!(29, "ModularExponentiateWithDrmDeviceCertKey"),
+    cmd!(31, "PrepareEsArchiveKey"),
+    cmd!(32, "LoadPreparedAesKey"),
+];
+
+const SPL_FS_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetConfig"),
+    cmd!(1, "ModularExponentiate"),
+    cmd!(2, "GenerateAesKek"),
+    cmd!(3, "LoadAesKey"),
+    cmd!(4, "GenerateAesKey"),
+    cmd!(5, "SetConfig"),
+    cmd!(7, "GenerateRandomBytes"),
+    cmd!(9, "ImportLotusKey"),
+    cmd!(10, "DecryptLotusMessage"),
+    cmd!(11, "IsDevelopment"),
+    cmd!(12, "GenerateSpecificAesKey"),
+    cmd!(14, "DecryptAesKey"),
+    cmd!(15, "CryptAesCtr"),
+    cmd!(16, "ComputeCmac"),
+    cmd!(19, "LoadTitleKey"),
+    cmd!(21, "AllocateAesKeyslot"),
+    cmd!(22, "DeallocateAesKeySlot"),
+    cmd!(23, "GetAesKeyslotAvailableEvent"),
+    cmd!(24, "SetBootReason"),
+    cmd!(25, "GetBootReason"),
+    cmd!(31, "GetPackage2Hash"),
+];
+
+const SPL_GENERAL_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetConfig"),
+    cmd!(1, "ModularExponentiate"),
+    cmd!(5, "SetConfig"),
+    cmd!(7, "GenerateRandomBytes"),
+    cmd!(11, "IsDevelopment"),
+    cmd!(24, "SetBootReason"),
+    cmd!(25, "GetBootReason"),
+];
+
+const FSP_SAVE_DATA_INFO_READER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ReadSaveDataInfo"),
+];
+
+const FSP_MULTI_COMMIT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "Add"),
+    cmd!(2, "Commit"),
+];
+
+const FSP_STORAGE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Read"),
+    cmd!(4, "GetSize"),
+];
+
+const ACC_U0_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetUserCount"),
+    cmd!(1, "GetUserExistence"),
+    cmd!(2, "ListAllUsers"),
+    cmd!(3, "ListOpenUsers"),
+    cmd!(4, "GetLastOpenedUser"),
+    cmd!(5, "GetProfile"),
+    cmd!(50, "IsUserRegistrationRequestPermitted"),
+    cmd!(51, "TrySelectUserWithoutInteractionDeprecated"),
+    cmd!(52, "TrySelectUserWithoutInteraction"),
+    cmd!(60, "ListOpenContextStoredUsers"),
+    cmd!(100, "InitializeApplicationInfo"),
+    cmd!(101, "GetBaasAccountManagerForApplication"),
+    cmd!(110, "StoreSaveDataThumbnail"),
+    cmd!(131, "ListOpenContextStoredUsers"),
+    cmd!(140, "InitializeApplicationInfoRestricted"),
+    cmd!(141, "ListQualifiedUsers"),
+    cmd!(150, "IsUserAccountSwitchLocked"),
+    cmd!(160, "InitializeApplicationInfoV2"),
+];
+
+const ACC_U1_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetUserCount"),
+    cmd!(1, "GetUserExistence"),
+    cmd!(2, "ListAllUsers"),
+    cmd!(3, "ListOpenUsers"),
+    cmd!(4, "GetLastOpenedUser"),
+    cmd!(5, "GetProfile"),
+    cmd!(50, "IsUserRegistrationRequestPermitted"),
+    cmd!(51, "TrySelectUserWithoutInteractionDeprecated"),
+    cmd!(52, "TrySelectUserWithoutInteraction"),
+    cmd!(60, "ListOpenContextStoredUsers"),
+    cmd!(102, "GetBaasAccountManagerForSystemService"),
+    cmd!(110, "StoreSaveDataThumbnail"),
+    cmd!(140, "ListQualifiedUsers"),
+];
+
+const ACC_PROFILE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Get"),
+    cmd!(1, "GetBase"),
+    cmd!(10, "GetImageSize"),
+    cmd!(11, "LoadImage"),
+];
+
+const ACC_MANAGER_FOR_APPLICATION_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CheckAvailability"),
+    cmd!(1, "GetAccountId"),
+    cmd!(2, "EnsureIdTokenCacheAsync"),
+    cmd!(3, "LoadIdTokenCacheDeprecated"),
+    cmd!(4, "LoadIdTokenCache"),
+    cmd!(130, "GetNintendoAccountUserResourceCacheForApplication"),
+    cmd!(136, "GetNintendoAccountUserResourceCache"),
+    cmd!(160, "StoreOpenContext"),
+];
+
+const ACC_MANAGER_FOR_SYSTEM_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CheckAvailability"),
+    cmd!(1, "GetAccountId"),
+    cmd!(3, "LoadIdTokenCacheDeprecated"),
+    cmd!(4, "LoadIdTokenCache"),
+    cmd!(143, "GetNetworkServiceLicenseCacheEx"),
+];
+
+const AOC_PURCHASE_EVENT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "SetDefaultDeliveryTarget"),
+    cmd!(1, "SetDeliveryTarget"),
+    cmd!(2, "GetPurchasedEvent"),
+    cmd!(3, "PopPurchasedProductInfo"),
+    cmd!(4, "PopPurchasedProductInfoWithUid"),
+];
+
+const NVMEMP_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Open"),
+    cmd!(1, "GetAruid"),
+];
+
+const AM_LIBRARY_APPLET_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetAppletStateChangedEvent"),
+    cmd!(1, "IsCompleted"),
+    cmd!(10, "Start"),
+    cmd!(20, "RequestExit"),
+    cmd!(25, "Terminate"),
+    cmd!(30, "GetResult"),
+    cmd!(50, "SetOutOfFocusApplicationSuspendingEnabled"),
+    cmd!(60, "PresetLibraryAppletGpuTimeSliceZero"),
+    cmd!(90, "Unknown90"),
+    cmd!(100, "PushInData"),
+    cmd!(101, "PopOutData"),
+    cmd!(103, "PushInteractiveInData"),
+    cmd!(104, "PopInteractiveOutData"),
+    cmd!(105, "GetPopOutDataEvent"),
+    cmd!(106, "GetPopInteractiveOutDataEvent"),
+    cmd!(110, "NeedsToExitProcess"),
+    cmd!(120, "GetLibraryAppletInfo"),
+    cmd!(150, "RequestForAppletToGetForeground"),
+    cmd!(160, "GetIndirectLayerConsumerHandle"),
+    cmd!(170, "Unknown170"),
+];
+
+const AM_TRANSFER_STORAGE_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetSize"),
+    cmd!(1, "GetHandle"),
+];
+
+const HID_ACTIVE_VIBRATION_DEVICE_LIST_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ActivateVibrationDevice"),
+];
+
+const AUDOUT_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ListAudioOuts"),
+    cmd!(1, "OpenAudioOut"),
+    cmd!(2, "ListAudioOutsAuto"),
+    cmd!(3, "OpenAudioOutAuto"),
+];
+
+const AUDOUT_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetAudioOutState"),
+    cmd!(1, "Start"),
+    cmd!(2, "Stop"),
+    cmd!(3, "AppendAudioOutBuffer"),
+    cmd!(4, "RegisterBufferEvent"),
+    cmd!(5, "GetReleasedAudioOutBuffers"),
+    cmd!(6, "ContainsAudioOutBuffer"),
+    cmd!(7, "AppendAudioOutBufferAuto"),
+    cmd!(8, "GetReleasedAudioOutBuffersAuto"),
+    cmd!(9, "GetAudioOutBufferCount"),
+    cmd!(10, "GetAudioOutPlayedSampleCount"),
+    cmd!(11, "FlushAudioOutBuffers"),
+    cmd!(12, "SetAudioOutVolume"),
+    cmd!(13, "GetAudioOutVolume"),
+];
+
+const AUDREN_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "OpenAudioRenderer"),
+    cmd!(1, "GetWorkBufferSize"),
+    cmd!(2, "GetAudioDeviceService"),
+    cmd!(3, "OpenAudioRendererForManualExecution"),
+    cmd!(4, "GetAudioDeviceServiceWithRevisionInfo"),
+];
+
+const AUDREN_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetSampleRate"),
+    cmd!(1, "GetSampleCount"),
+    cmd!(2, "GetMixBufferCount"),
+    cmd!(3, "GetState"),
+    cmd!(4, "RequestUpdate"),
+    cmd!(5, "Start"),
+    cmd!(6, "Stop"),
+    cmd!(7, "QuerySystemEvent"),
+    cmd!(8, "SetRenderingTimeLimit"),
+    cmd!(9, "GetRenderingTimeLimit"),
+    cmd!(10, "RequestUpdateAuto"),
+    cmd!(11, "ExecuteAudioRendererRendering"),
+    cmd!(12, "SetVoiceDropParameter"),
+    cmd!(13, "GetVoiceDropParameter"),
+];
+
+const AUDIO_DEVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ListAudioDeviceName"),
+    cmd!(1, "SetAudioDeviceOutputVolume"),
+    cmd!(2, "GetAudioDeviceOutputVolume"),
+    cmd!(3, "GetActiveAudioDeviceName"),
+    cmd!(4, "QueryAudioDeviceSystemEvent"),
+    cmd!(5, "GetActiveChannelCount"),
+    cmd!(6, "ListAudioDeviceNameAuto"),
+    cmd!(7, "SetAudioDeviceOutputVolumeAuto"),
+    cmd!(8, "GetAudioDeviceOutputVolumeAuto"),
+    cmd!(10, "GetActiveAudioDeviceNameAuto"),
+    cmd!(11, "QueryAudioDeviceInputEvent"),
+    cmd!(12, "QueryAudioDeviceOutputEvent"),
+    cmd!(13, "GetActiveAudioOutputDeviceName"),
+    cmd!(14, "ListAudioOutputDeviceName"),
+    cmd!(17, "AcquireAudioOutputDeviceNotification"),
+    cmd!(18, "ReleaseAudioOutputDeviceNotification"),
+    cmd!(19, "SetAudioDeviceOutputVolumeAutoTuneEnabled"),
+    cmd!(20, "IsAudioDeviceOutputVolumeAutoTuneEnabled"),
+];
+
+const AUDCTL_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetTargetVolume"),
+    cmd!(1, "SetTargetVolume"),
+    cmd!(2, "GetTargetVolumeMin"),
+    cmd!(3, "GetTargetVolumeMax"),
+    cmd!(4, "IsTargetMute"),
+    cmd!(5, "SetTargetMute"),
+    cmd!(9, "GetAudioOutputMode"),
+    cmd!(10, "SetAudioOutputMode"),
+    cmd!(12, "GetForceMutePolicy"),
+    cmd!(13, "GetOutputModeSetting"),
+    cmd!(14, "SetOutputModeSetting"),
+    cmd!(17, "SetHeadphoneOutputLevelMode"),
+    cmd!(18, "GetHeadphoneOutputLevelMode"),
+    cmd!(22, "NotifyHeadphoneVolumeWarningDisplayedEvent"),
+    cmd!(30, "SetSpeakerAutoMuteEnabled"),
+    cmd!(31, "IsSpeakerAutoMuteEnabled"),
+    cmd!(32, "GetActiveOutputTarget"),
+    cmd!(34, "AcquireTargetNotification"),
+];
+
+const AUDIN_MANAGER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "ListAudioIns"),
+    cmd!(1, "OpenAudioIn"),
+    cmd!(2, "ListAudioInsAuto"),
+    cmd!(3, "OpenAudioInAuto"),
+    cmd!(4, "ListAudioInsAutoFiltered"),
+    cmd!(5, "OpenAudioInProtocolSpecified"),
+];
+
+const AUDIN_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetAudioInState"),
+    cmd!(1, "Start"),
+    cmd!(2, "Stop"),
+    cmd!(3, "AppendAudioInBuffer"),
+    cmd!(4, "RegisterBufferEvent"),
+    cmd!(5, "GetReleasedAudioInBuffers"),
+    cmd!(6, "ContainsAudioInBuffer"),
+    cmd!(7, "AppendUacInBuffer"),
+    cmd!(8, "AppendAudioInBufferAuto"),
+    cmd!(9, "GetReleasedAudioInBuffersAuto"),
+    cmd!(10, "AppendUacInBufferAuto"),
+    cmd!(11, "GetAudioInBufferCount"),
+    cmd!(12, "SetDeviceGain"),
+    cmd!(13, "GetDeviceGain"),
+    cmd!(14, "FlushAudioInBuffers"),
+];
+
+const VI_SYSTEM_DISPLAY_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(2204, "GetLayerZ"),
+    cmd!(2205, "SetLayerZ"),
+    cmd!(2207, "SetLayerVisibility"),
+    cmd!(3000, "ListDisplayModes"),
+    cmd!(3200, "GetDisplayMode"),
+];
+
+const VI_MANAGER_DISPLAY_SERVICE_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(2010, "CreateManagedLayer"),
+    cmd!(2011, "DestroyManagedLayer"),
+    cmd!(6000, "AddToLayerStack"),
+    cmd!(6002, "SetLayerVisibility"),
+];
+
+const NVNFLINGER_HOS_BINDER_DRIVER_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "TransactParcel"),
+    cmd!(1, "AdjustRefcount"),
+    cmd!(2, "GetNativeHandle"),
+    cmd!(3, "TransactParcelAuto"),
+];
+
+const NIFM_STATIC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(4, "CreateGeneralServiceOld"),
+    cmd!(5, "CreateGeneralService"),
+];
+
+const NIFM_GENERAL_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(1, "GetClientId"),
+    cmd!(4, "CreateRequest"),
+    cmd!(12, "GetCurrentIpAddress"),
+    cmd!(15, "GetCurrentIpConfigInfo"),
+    cmd!(16, "SetWirelessCommunicationEnabled"),
+    cmd!(17, "IsWirelessCommunicationEnabled"),
+    cmd!(18, "GetInternetConnectionStatus"),
+    cmd!(19, "SetEthernetCommunicationEnabled"),
+    cmd!(20, "IsEthernetCommunicationEnabled"),
+    cmd!(21, "IsAnyInternetRequestAccepted"),
+    cmd!(22, "IsAnyForegroundRequestAccepted"),
+    cmd!(33, "ConfirmSystemAvailability"),
+    cmd!(34, "SetBackgroundRequestEnabled"),
+];
+
+const NIFM_REQUEST_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "GetRequestState"),
+    cmd!(1, "GetResult"),
+    cmd!(2, "GetSystemEventReadableHandles"),
+    cmd!(3, "Cancel"),
+    cmd!(4, "Submit"),
+    cmd!(6, "SetRequirementPreset"),
+    cmd!(11, "SetConnectionConfirmationOption"),
+];
+
 /// Named HOS services strictly sorted by [`ServiceCatalogEntry::name`].
 pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
@@ -1093,8 +1896,68 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "audin:u",
+        root_interface: "audin:u::IAudioInManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "bcat:a",
+        root_interface: "nn::bcat::detail::ipc::IServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "bcat:m",
+        root_interface: "nn::bcat::detail::ipc::IServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "bcat:s",
+        root_interface: "nn::bcat::detail::ipc::IServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "bcat:u",
+        root_interface: "nn::bcat::detail::ipc::IServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "bpc",
         root_interface: "bpc::IBoardPowerControlManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:a",
+        root_interface: "nn::capsrv::sf::IAlbumAccessorService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:c",
+        root_interface: "nn::capsrv::sf::IAlbumControlService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:dc",
+        root_interface: "nn::capsrv::sf::IDecoderControlService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:sc",
+        root_interface: "nn::capsrv::sf::IScreenShotControlService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:ss",
+        root_interface: "nn::capsrv::sf::IScreenShotService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:su",
+        root_interface: "nn::capsrv::sf::IScreenShotApplicationService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "caps:u",
+        root_interface: "nn::capsrv::sf::IAlbumApplicationService",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1105,6 +1968,11 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "csrng",
         root_interface: "spl::IRandomInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "dispdrv",
+        root_interface: "nvnflinger::IHOSBinderDriver",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1133,6 +2001,16 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "fatal:p",
+        root_interface: "fatal::IPrivateService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "fatal:u",
+        root_interface: "fatal::IService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "fsp-srv",
         root_interface: "fsp-srv::IFileSystemProxy",
         tipc_interface: None,
@@ -1140,6 +2018,96 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "hid",
         root_interface: "hid::IHidServer",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "hwopus",
+        root_interface: "nn::codec::detail::IHardwareOpusDecoderManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ldn:m",
+        root_interface: "nn::ldn::detail::IMonitorServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ldn:s",
+        root_interface: "nn::ldn::detail::ISystemServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ldn:u",
+        root_interface: "nn::ldn::detail::IUserServiceCreator",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ldr:ro",
+        root_interface: "ro::IRoInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "mii:e",
+        root_interface: "nn::mii::detail::IStaticService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "mii:u",
+        root_interface: "nn::mii::detail::IStaticService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "miiimg",
+        root_interface: "nn::mii::detail::IImageDatabaseService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "mm:u",
+        root_interface: "mm:u",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfc:am",
+        root_interface: "nfc:am",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfc:sys",
+        root_interface: "nfc:sys",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfc:user",
+        root_interface: "nfc:user",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfp:dbg",
+        root_interface: "nfp::IDebugManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfp:sys",
+        root_interface: "nfp::ISystemManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nfp:user",
+        root_interface: "nfp::IUserManager",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ngc:u",
+        root_interface: "ngc::IProfanityFilter",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ngct:u",
+        root_interface: "ngct::IService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nifm:a",
+        root_interface: "nifm::IStaticService",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1160,6 +2128,21 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "nvdrv:t",
         root_interface: "nvdrv::INvDrvServices",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nvmemp",
+        root_interface: "nvdrv::NVMEMP",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "olsc:s",
+        root_interface: "nn::olsc::srv::IOlscServiceForSystemService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "olsc:u",
+        root_interface: "nn::olsc::srv::IOlscServiceForApplication",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -1198,6 +2181,26 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "psm",
+        root_interface: "psm::IPsmServer",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "psm:manu",
+        root_interface: "psm:manu::IPsmServer",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ro:1",
+        root_interface: "ro::IRoInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ro:dmnt",
+        root_interface: "ro:dmnt::IDebugMonitorInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "set",
         root_interface: "set::ISettingsServer",
         tipc_interface: None,
@@ -1213,6 +2216,36 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: Some("sm::IUserInterface::tipc"),
     },
     ServiceCatalogEntry {
+        name: "spl:",
+        root_interface: "spl::IGeneralInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "spl:es",
+        root_interface: "spl::IEsInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "spl:fs",
+        root_interface: "spl::IFsInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "spl:manu",
+        root_interface: "spl::ICryptoInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "spl:mig",
+        root_interface: "spl::ICryptoInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "spl:ssl",
+        root_interface: "spl::ICryptoInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "spsm",
         root_interface: "spsm::IPowerStateInterface",
         tipc_interface: None,
@@ -1223,7 +2256,17 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
         tipc_interface: None,
     },
     ServiceCatalogEntry {
+        name: "time:r",
+        root_interface: "time::IStaticService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
         name: "time:s",
+        root_interface: "time::IStaticService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "time:su",
         root_interface: "time::IStaticService",
         tipc_interface: None,
     },
@@ -1252,6 +2295,50 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
 /// HOS interfaces strictly sorted by [`InterfaceCatalogEntry::interface`].
 pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
+        interface: "NFC::IAm",
+        commands: NFC_AM_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "NFC::ISystem",
+        commands: NFC_SYSTEM_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "NFC::IUser",
+        commands: NFC_USER_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "NFP:IDebug",
+        commands: NFP_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "NFP:ISystem",
+        commands: NFP_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "NFP:IUser",
+        commands: NFP_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "acc::IAccountServiceForApplication",
+        commands: ACC_U0_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "acc::IAccountServiceForSystemService",
+        commands: ACC_U1_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "acc::IManagerForApplication",
+        commands: ACC_MANAGER_FOR_APPLICATION_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "acc::IManagerForSystemService",
+        commands: ACC_MANAGER_FOR_SYSTEM_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "acc::IProfile",
+        commands: ACC_PROFILE_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "am::IApplicationFunctions",
         commands: AM_APPLICATION_FUNCTIONS_CMDS,
     },
@@ -1276,6 +2363,10 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: AM_DISPLAY_CONTROLLER_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "am::ILibraryAppletAccessor",
+        commands: AM_LIBRARY_APPLET_ACCESSOR_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "am::ILibraryAppletCreator",
         commands: AM_LIBRARY_APPLET_CREATOR_CMDS,
     },
@@ -1296,12 +2387,20 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: AM_STORAGE_ACCESSOR_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "am::ITransferStorageAccessor",
+        commands: AM_TRANSFER_STORAGE_ACCESSOR_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "am::IWindowController",
         commands: AM_WINDOW_CONTROLLER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "aoc::IAddOnContentManager",
         commands: AOC_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "aoc::IPurchaseEventManager",
+        commands: AOC_PURCHASE_EVENT_MANAGER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "apm::IManager",
@@ -1322,6 +2421,38 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "appletOE::IApplicationProxyService",
         commands: APPLET_OE_APPLICATION_PROXY_SVC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audctl::IAudioController",
+        commands: AUDCTL_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audin:u::IAudioIn",
+        commands: AUDIN_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audin:u::IAudioInManager",
+        commands: AUDIN_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audout:u::IAudioOut",
+        commands: AUDOUT_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audout:u::IAudioOutManager",
+        commands: AUDOUT_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audren:u::IAudioDevice",
+        commands: AUDIO_DEVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audren:u::IAudioRenderer",
+        commands: AUDREN_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "audren:u::IAudioRendererManager",
+        commands: AUDREN_MANAGER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "bpc::IBoardPowerControlManager",
@@ -1356,6 +2487,14 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: ERPT_R_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "fatal::IPrivateService",
+        commands: FATAL_PRIVATE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "fatal::IService",
+        commands: FATAL_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "fsp-srv::IDirectory",
         commands: FSP_DIRECTORY_CMDS,
     },
@@ -1372,6 +2511,22 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: FSP_PROXY_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "fsp-srv::IMultiCommitManager",
+        commands: FSP_MULTI_COMMIT_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "fsp-srv::ISaveDataInfoReader",
+        commands: FSP_SAVE_DATA_INFO_READER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "fsp-srv::IStorage",
+        commands: FSP_STORAGE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "hid::IActiveVibrationDeviceList",
+        commands: HID_ACTIVE_VIBRATION_DEVICE_LIST_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "hid::IAppletResource",
         commands: HID_APPLET_RESOURCE_CMDS,
     },
@@ -1380,12 +2535,188 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: HID_SERVER_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "mm:u",
+        commands: MM_USER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfc:am",
+        commands: NFC_AM_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfc:sys",
+        commands: NFC_SYSTEM_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfc:user",
+        commands: NFC_USER_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfp::IDebugManager",
+        commands: NFP_DEBUG_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfp::ISystemManager",
+        commands: NFP_SYSTEM_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nfp::IUserManager",
+        commands: NFP_USER_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ngc::IProfanityFilter",
+        commands: NGC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ngct::IService",
+        commands: NGCT_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nifm::IGeneralService",
+        commands: NIFM_GENERAL_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nifm::IRequest",
+        commands: NIFM_REQUEST_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nifm::IStaticService",
+        commands: NIFM_STATIC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IBcatService",
+        commands: BCAT_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IDeliveryCacheDirectoryService",
+        commands: BCAT_DIRECTORY_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IDeliveryCacheFileService",
+        commands: BCAT_FILE_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IDeliveryCacheProgressService",
+        commands: BCAT_PROGRESS_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IDeliveryCacheStorageService",
+        commands: BCAT_STORAGE_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::bcat::detail::ipc::IServiceCreator",
+        commands: BCAT_CREATOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IAlbumAccessorService",
+        commands: CAPS_A_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IAlbumApplicationService",
+        commands: CAPS_U_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IAlbumControlService",
+        commands: CAPS_C_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IDecoderControlService",
+        commands: CAPS_DC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IScreenShotApplicationService",
+        commands: CAPS_SU_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IScreenShotControlService",
+        commands: CAPS_SC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::capsrv::sf::IScreenShotService",
+        commands: CAPS_SS_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::codec::detail::IHardwareOpusDecoder",
+        commands: HWOPUS_DECODER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::codec::detail::IHardwareOpusDecoderManager",
+        commands: HWOPUS_MANAGER_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "nn::err::context::IContextRegistrar",
         commands: ECTX_CONTEXT_REGISTRAR_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::IClientProcessMonitor",
+        commands: LDN_CLIENT_PROCESS_MONITOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::IMonitorService",
+        commands: LDN_MONITOR_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::IMonitorServiceCreator",
+        commands: LDN_MONITOR_CREATOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::ISystemLocalCommunicationService",
+        commands: LDN_SYSTEM_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::ISystemServiceCreator",
+        commands: LDN_SYSTEM_CREATOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::IUserLocalCommunicationService",
+        commands: LDN_USER_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ldn::detail::IUserServiceCreator",
+        commands: LDN_USER_CREATOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::mii::detail::IDatabaseService",
+        commands: MII_DATABASE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::mii::detail::IImageDatabaseService",
+        commands: MII_IMAGE_DATABASE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::mii::detail::IStaticService",
+        commands: MII_STATIC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::olsc::srv::IDaemonController",
+        commands: OLSC_DAEMON_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::olsc::srv::IOlscServiceForApplication",
+        commands: OLSC_U_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::olsc::srv::IOlscServiceForSystemService",
+        commands: OLSC_S_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::olsc::srv::IRemoteStorageController",
+        commands: OLSC_REMOTE_STORAGE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::olsc::srv::ITransferTaskListController",
+        commands: OLSC_TRANSFER_TASK_LIST_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "nvdrv::INvDrvServices",
         commands: NVDRV_SERVICES_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nvdrv::NVMEMP",
+        commands: NVMEMP_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nvnflinger::IHOSBinderDriver",
+        commands: NVNFLINGER_HOS_BINDER_DRIVER_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "pcv::IPcvService",
@@ -1398,6 +2729,26 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "prepo::IPlayReportService",
         commands: PREPO_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "psm::IPsmServer",
+        commands: PSM_SERVER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "psm::IPsmSession",
+        commands: PSM_SESSION_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "psm:manu::IPsmServer",
+        commands: PSM_MANU_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ro::IRoInterface",
+        commands: RO_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "ro:dmnt::IDebugMonitorInterface",
+        commands: RO_DMNT_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "set::ISettingsServer",
@@ -1414,6 +2765,22 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "sm::IUserInterface::tipc",
         commands: SM_USER_INTERFACE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "spl::ICryptoInterface",
+        commands: SPL_CRYPTO_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "spl::IEsInterface",
+        commands: SPL_ES_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "spl::IFsInterface",
+        commands: SPL_FS_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "spl::IGeneralInterface",
+        commands: SPL_GENERAL_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "spl::IRandomInterface",
@@ -1448,8 +2815,16 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
         commands: VI_APPLICATION_ROOT_SERVICE_CMDS,
     },
     InterfaceCatalogEntry {
+        interface: "vi::IManagerDisplayService",
+        commands: VI_MANAGER_DISPLAY_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
         interface: "vi::IManagerRootService",
         commands: VI_MANAGER_ROOT_SERVICE_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "vi::ISystemDisplayService",
+        commands: VI_SYSTEM_DISPLAY_SERVICE_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "vi::ISystemRootService",

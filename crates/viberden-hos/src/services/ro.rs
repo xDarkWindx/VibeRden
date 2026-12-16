@@ -443,7 +443,7 @@ mod tests {
 
     use super::*;
     use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
-    use crate::ipc::IpcRouter;
+    use crate::ipc::{IpcBridge, IpcRouter};
     use crate::services::test_harness::{
         MockGuestMem, build_cmif_req, make_kernel, open_direct_session, send_cmif,
     };

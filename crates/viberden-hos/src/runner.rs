@@ -3591,7 +3591,11 @@ mod tests {
 
     #[test]
     fn session_stop_request_stops_with_guest_fatal_or_applet_exit() {
-        let (mut m, main_h) = make_machine(Vec::new(), RunnerConfig::default());
+        let (mut m, main_h) = build_machine(
+            GuestVAddr::new(0x0800_0000),
+            MockRunnerEnv::new(),
+            RunnerConfig::default(),
+        );
 
         // No stop request -> continues.
         m.ipc.pending_stop_request = None;

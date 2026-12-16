@@ -3334,18 +3334,29 @@ fn resolve_swkbd_text(cfg: SwkbdParsedConfig, work_buf: Option<&[u8]>) -> String
     let mut text = work_buf
         .and_then(|buf| decode_swkbd_initial_string(buf, cfg))
         .unwrap_or_else(|| String::from("Player"));
-    let max_len = usize::try_from(cfg.max_text_length).unwrap_or(usize::MAX);
-    let min_len = usize::try_from(cfg.min_text_length).unwrap_or(0);
-    if max_len > 0 && text.chars().count() > max_len {
-        text = text.chars().take(max_len).collect();
-    }
-    let effective_min = if max_len > 0 {
-        min_len.min(max_len)
+    let max_buf_chars = if cfg.use_utf8 {
+        SWKBD_STRING_BUFFER_BYTES.saturating_sub(1)
     } else {
-        min_len
+        SWKBD_STRING_BUFFER_BYTES
+            .saturating_div(2)
+            .saturating_sub(1)
     };
-    while text.chars().count() < effective_min {
-        text.push('a');
+    let raw_max = usize::try_from(cfg.max_text_length).unwrap_or(max_buf_chars);
+    let max_len = if raw_max == 0 {
+        max_buf_chars
+    } else {
+        raw_max.min(max_buf_chars)
+    };
+    let min_len = usize::try_from(cfg.min_text_length)
+        .unwrap_or(max_buf_chars)
+        .min(max_len);
+    let char_count = text.chars().count();
+    if char_count > max_len {
+        text = text.chars().take(max_len).collect();
+    } else if char_count < min_len {
+        let pad = min_len.saturating_sub(char_count);
+        text.reserve(pad);
+        text.extend(std::iter::repeat_n('a', pad));
     }
     text
 }
@@ -3503,11 +3514,12 @@ impl LibraryAppletAccessor {
     }
 
     fn swkbd_config_and_work(&self) -> (SwkbdParsedConfig, Option<&[u8]>) {
+        // Horizon OS SWKBD input storages: [0] CommonArguments, [1] SwkbdConfig, [2] work buffer.
         let cfg = self
             .in_data
-            .front()
+            .get(1)
             .map_or_else(SwkbdParsedConfig::default, |b| parse_swkbd_config(b));
-        let work_buf = self.in_data.get(1).map(Vec::as_slice);
+        let work_buf = self.in_data.get(2).map(Vec::as_slice);
         (cfg, work_buf)
     }
 
@@ -4086,6 +4098,13 @@ fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
     let slice = bytes.get(offset..end)?;
     let arr: [u8; 8] = slice.try_into().ok()?;
     Some(i64::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
 }
 
 #[cfg(test)]
@@ -7718,7 +7737,7 @@ mod tests {
         let tmem_obj = kernel
             .objects_mut()
             .insert(KObject::TransferMemory(KTransferMemory {
-                address: BUF_A0_VA,
+                address: viberden_types::GuestVAddr::new(BUF_A0_VA),
                 size: ByteLen::new(4096),
                 permission: MemoryPermission::READ_WRITE,
             }))
@@ -8110,12 +8129,71 @@ mod tests {
         assert!(
             router
                 .gaps()
-                .entries()
+                .ranked_entries()
                 .iter()
                 .any(|e| e.key.gap_kind == ServiceGapKind::StubOkCommand
                     && e.key.cmd_id == 8
-                    && e.interface == Some("am::IDisplayController"))
+                    && e.key.service_name == "appletOE")
         );
+    }
+
+    fn build_cmif_req_with_move(
+        move_handles: &[u32],
+        cmd_id: u32,
+        raw_in: &[u8],
+    ) -> [u8; IPC_BUFFER_SIZE] {
+        use crate::ipc::wire::{
+            BufferCFlags, CMIF_ALIGNMENT_WORDS, CMIF_IN_MAGIC, CommandHeader, CommandType,
+        };
+
+        let mut words = Vec::<u32>::new();
+        words.push(0);
+        words.push(0);
+        if !move_handles.is_empty() {
+            let move_n = u32::try_from(move_handles.len()).expect("move_count");
+            words.push(move_n << 5);
+            words.extend_from_slice(move_handles);
+        }
+        let raw_start = words.len();
+        let pad_words =
+            (CMIF_ALIGNMENT_WORDS - (raw_start % CMIF_ALIGNMENT_WORDS)) % CMIF_ALIGNMENT_WORDS;
+        words.extend(std::iter::repeat_n(0, pad_words));
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&cmd_id.to_le_bytes());
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(raw_in);
+        while payload.len() % 4 != 0 {
+            payload.push(0);
+        }
+        for chunk in payload.chunks_exact(4) {
+            words.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        let post_pad = CMIF_ALIGNMENT_WORDS.saturating_sub(pad_words);
+        words.extend(std::iter::repeat_n(0, post_pad));
+        let data_size_words = u16::try_from(words.len().saturating_sub(raw_start)).expect("words");
+        let [w0, w1] = CommandHeader {
+            command_type: CommandType::Request,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: data_size_words,
+            c_descriptor_flags: BufferCFlags::Disabled,
+            enable_handle_descriptor: !move_handles.is_empty(),
+        }
+        .encode();
+        words[0] = w0;
+        words[1] = w1;
+        let mut out = [0u8; IPC_BUFFER_SIZE];
+        for (i, w) in words.iter().enumerate() {
+            let off = i * 4;
+            if off + 4 <= out.len() {
+                out[off..off + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        out
     }
 
     #[test]
@@ -8123,86 +8201,103 @@ mod tests {
         use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, resolve_move_session};
 
         let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
-        let lac = resolve_move_session(
-            &kernel,
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                proxy,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
-            )
-            .move_handles[0],
+        let lac_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
         );
+        let lac = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+
+        let create_populated_storage =
+            |router: &mut IpcRouter,
+             kernel: &mut KernelState,
+             mem: &mut MockGuestMem,
+             bytes: &[u8]|
+             -> u32 {
+                let st_resp = send_cmif(
+                    router,
+                    kernel,
+                    caller,
+                    lac,
+                    mem,
+                    &build_cmif_req(
+                        false,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        10,
+                        &i64::try_from(bytes.len()).expect("len").to_le_bytes(),
+                    ),
+                );
+                let st_gh = st_resp.move_handles[0];
+                let st_sess = resolve_move_session(kernel, st_gh);
+                let acc_resp = send_cmif(
+                    router,
+                    kernel,
+                    caller,
+                    st_sess,
+                    mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+                );
+                let acc_sess = resolve_move_session(kernel, acc_resp.move_handles[0]);
+                mem.write_raw(BUF_A0_VA, bytes);
+                let desc_a = [crate::ipc::wire::BufferDescriptorABW {
+                    address: BUF_A0_VA,
+                    size: bytes.len() as u64,
+                    flags: 0,
+                }];
+                assert_eq!(
+                    send_cmif(
+                        router,
+                        kernel,
+                        caller,
+                        acc_sess,
+                        mem,
+                        &build_cmif_req(
+                            false,
+                            &[],
+                            &[],
+                            &desc_a,
+                            &[],
+                            &[],
+                            10,
+                            &0_i64.to_le_bytes()
+                        ),
+                    )
+                    .result,
+                    ResultCode::SUCCESS
+                );
+                st_gh
+            };
 
         // Error Applet (0x1000) with ShowError (mode 0, 32-bit error_code = 0x0011_2233).
         let mut err_create = Vec::new();
         err_create.extend_from_slice(&(AppletId::Error as u32).to_le_bytes());
         err_create.extend_from_slice(&0_u32.to_le_bytes());
-        let err_acc = resolve_move_session(
-            &kernel,
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                lac,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &err_create),
-            )
-            .move_handles[0],
-        );
-        let err_st_gh = send_cmif(
+        let err_acc_resp = send_cmif(
             &mut router,
             &mut kernel,
             caller,
             lac,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &0x14_i64.to_le_bytes()),
-        )
-        .move_handles[0];
-        let err_st = resolve_move_session(&kernel, err_st_gh);
-        let err_st_acc = resolve_move_session(
-            &kernel,
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                err_st,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
-            )
-            .move_handles[0],
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &err_create),
         );
+        let err_acc = resolve_move_session(&kernel, err_acc_resp.move_handles[0]);
         let mut err_arg = [0u8; 0x14];
         err_arg[16..20].copy_from_slice(&0x0011_2233_u32.to_le_bytes());
-        mem.write_raw(BUF_A0_VA, &err_arg);
-        let desc_a_err = [crate::ipc::wire::BufferDescriptorABW {
-            address: BUF_A0_VA,
-            size: err_arg.len() as u64,
-            flags: 0,
-        }];
-        let mut write_raw = Vec::new();
-        write_raw.extend_from_slice(&0_i64.to_le_bytes());
-        assert_eq!(
-            send_cmif(
-                &mut router,
-                &mut kernel,
-                caller,
-                err_st_acc,
-                &mut mem,
-                &build_cmif_req(false, &[], &[], &desc_a_err, &[], &[], 10, &write_raw),
-            )
-            .result,
-            ResultCode::SUCCESS
-        );
+        let err_st_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &err_arg);
         let push_err = send_cmif(
             &mut router,
             &mut kernel,
             caller,
             err_acc,
             &mut mem,
-            &build_cmif_req(false, &[], &[err_st_gh], &[], &[], &[], 100, &[]),
+            &build_cmif_req_with_move(&[err_st_gh], 100, &[]),
         );
         assert_eq!(push_err.result, ResultCode::SUCCESS);
         assert_eq!(
@@ -8210,28 +8305,103 @@ mod tests {
             Some(0x0011_2233)
         );
 
-        // SWKBD: use_utf8 = true, max_text_length = 4, min_text_length = 6, initial_string = "Hi".
+        // SWKBD through real IPC: [common, cfg(use_utf8=1, max=4, min=6), work("Hi")] -> PushInData -> Start -> PopOutData.
+        let mut sw_create = Vec::new();
+        sw_create.extend_from_slice(&(AppletId::SoftwareKeyboard as u32).to_le_bytes());
+        sw_create.extend_from_slice(&0_u32.to_le_bytes());
+        let sw_acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &sw_create),
+        );
+        let sw_acc = resolve_move_session(&kernel, sw_acc_resp.move_handles[0]);
+
+        let common_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &[0u8; 0x20]);
         let mut cfg = vec![0u8; 0x3D4];
         cfg[0x3AC..0x3B0].copy_from_slice(&4_u32.to_le_bytes()); // max_text_length
         cfg[0x3B0..0x3B4].copy_from_slice(&6_u32.to_le_bytes()); // min_text_length
         cfg[0x3BD] = 1; // use_utf8
         cfg[0x3C0..0x3C4].copy_from_slice(&0_u32.to_le_bytes()); // initial_string_offset
         cfg[0x3C4..0x3C8].copy_from_slice(&2_u32.to_le_bytes()); // initial_string_length
-        let parsed = parse_swkbd_config(&cfg);
+        let cfg_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &cfg);
         let mut work = Vec::new();
         work.extend_from_slice(&u16::from(b'H').to_le_bytes());
         work.extend_from_slice(&u16::from(b'i').to_le_bytes());
-        let normal = build_swkbd_normal_output(parsed, Some(&work));
-        assert_eq!(normal.len(), 0x7D8);
-        assert_eq!(normal.get(0..4), Some(&0_u32.to_le_bytes()[..]));
-        // Clamped by max_text_length=4 -> effective_min=4 -> "Hiaa\0"
-        assert_eq!(normal.get(4..9), Some(b"Hiaa\0".as_slice()));
+        let work_gh = create_populated_storage(&mut router, &mut kernel, &mut mem, &work);
 
+        for gh in [common_gh, cfg_gh, work_gh] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sw_acc,
+                    &mut mem,
+                    &build_cmif_req_with_move(&[gh], 100, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sw_acc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let pop_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sw_acc,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+        );
+        assert_eq!(pop_resp.result, ResultCode::SUCCESS);
+        let out_st = resolve_move_session(&kernel, pop_resp.move_handles[0]);
+        let out_acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            out_st,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let out_acc = resolve_move_session(&kernel, out_acc_resp.move_handles[0]);
+        let desc_b = [crate::ipc::wire::BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 16,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                out_acc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &desc_b, &[], 11, &0_i64.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let out_bytes = mem.read_raw(BUF_B0_VA, 10);
+        assert_eq!(out_bytes.get(0..4), Some(&0_u32.to_le_bytes()[..]));
+        assert_eq!(out_bytes.get(4..9), Some(b"Hiaa\0".as_slice()));
+
+        let parsed = parse_swkbd_config(&cfg);
         let interactive = build_swkbd_interactive_output(parsed, Some(&work));
         assert_eq!(interactive.len(), 0x7DC);
         assert_eq!(interactive.get(0..8), Some(&5_u64.to_le_bytes()[..]));
         assert_eq!(interactive.get(8..13), Some(b"Hiaa\0".as_slice()));
-
-        let _ = BUF_B0_VA;
     }
 }

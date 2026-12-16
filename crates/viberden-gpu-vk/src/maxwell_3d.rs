@@ -636,6 +636,8 @@ impl Maxwell3dDeviceLimits {
             supports_geometry_shader: self.geometry_shader,
             supports_tessellation_shader: self.tessellation_shader,
             supports_multi_viewport: self.multi_viewport,
+            supports_demote_to_helper_invocation: self.shader_demote_to_helper_invocation,
+            supports_dual_src_blend: self.dual_src_blend,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }

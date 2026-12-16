@@ -744,22 +744,18 @@ fn remark_shared_fastmem_rw_dirty(
     let Ok(mirror) = binding.mirror.lock() else {
         return;
     };
-    for pa_page_idx in start_pa_page..end_pa_page {
-        let pa_page = PageIndex::new(pa_page_idx);
-        let Some(vas) = mirror.pa_to_vas.get(&pa_page) else {
-            continue;
-        };
-        let mut has_rw = false;
-        let mut tmp = Vec::new();
+    let mut tmp = Vec::new();
+    for (&pa_page, vas) in mirror
+        .pa_to_vas
+        .range(PageIndex::new(start_pa_page)..PageIndex::new(end_pa_page))
+    {
+        tmp.clear();
         vas.extend_into(&mut tmp);
-        for vpage in tmp {
-            if mirror.prot_table.subpage_protection(vpage) == Some(VmProtect::ReadWrite) {
-                has_rw = true;
-                break;
-            }
-        }
-        if has_rw {
-            let pa_aligned = GuestPAddr::new(pa_page_idx.saturating_mul(GUEST_PAGE_SIZE));
+        if tmp
+            .iter()
+            .any(|vpage| mirror.prot_table.subpage_protection(*vpage) == Some(VmProtect::ReadWrite))
+        {
+            let pa_aligned = GuestPAddr::new(pa_page.get().saturating_mul(GUEST_PAGE_SIZE));
             device_memory.mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
         }
     }

@@ -12,7 +12,6 @@ is {"log": [...], "error": traceback or null, ...}: an exception is written as "
 """
 import json
 import os
-import time
 import traceback
 
 import renderdoc as rd
@@ -86,42 +85,6 @@ class Replay:
                  'shader': [round(v, 4) for v in m.shaderOut.col.floatValue],
                  'post': [round(v, 4) for v in m.postMod.col.floatValue],
                  'flags': [n for n in HISTORY_FLAGS if getattr(m, n)]} for m in mods]
-
-
-def cmd_capture(job, result):
-    """Connects to the first running target with the RenderDoc layer and captures job["frames"] frames."""
-    ident = rd.EnumerateRemoteTargets('', 0)
-    if ident == 0:
-        raise RuntimeError('no running program with the RenderDoc layer (launch it with the renderdoc profile)')
-    control = rd.CreateTargetControl('', ident, 'viberden-rdc', True)
-    if control is None:
-        raise RuntimeError('could not connect to target %d (another client may hold it)' % ident)
-    result['target'] = {'name': control.GetTarget(), 'pid': control.GetPID()}
-    captures = []
-    deadline = time.time() + job.get('timeout', 120)
-    triggered = None
-    try:
-        while time.time() < deadline and len(captures) < job.get('frames', 1):
-            if not triggered and control.GetAPI():
-                triggered = int(time.time())
-                control.TriggerCapture(job.get('frames', 1))
-                result['log'].append('triggered on %s' % control.GetAPI())
-            msg = control.ReceiveMessage(None)
-            if msg.type == rd.TargetControlMessageType.NewCapture:
-                new = msg.newCapture
-                # On connect the target lists the captures it already made: keep only the ones of this trigger.
-                if triggered is None or new.timestamp < triggered:
-                    result['log'].append('skipped earlier capture %s' % new.path)
-                else:
-                    captures.append({'path': new.path, 'frame': new.frameNumber})
-            elif msg.type == rd.TargetControlMessageType.Disconnected:
-                raise RuntimeError('the target disconnected before the capture arrived')
-            time.sleep(0.05)
-    finally:
-        control.Shutdown()
-    if not captures:
-        raise RuntimeError('no capture within %s s (triggered: %s)' % (job.get('timeout', 120), triggered is not None))
-    result['captures'] = captures
 
 
 def cmd_actions(replay, job, result):
@@ -221,9 +184,6 @@ REPLAY_COMMANDS = {'actions': cmd_actions, 'draw': cmd_draw, 'history': cmd_hist
 
 
 def run(job, result):
-    if job['command'] == 'capture':
-        cmd_capture(job, result)
-        return
     command = REPLAY_COMMANDS[job['command']]
     cap = rd.OpenCaptureFile()
     try:

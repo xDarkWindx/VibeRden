@@ -4,11 +4,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Capture and inspect a RenderDoc capture of the emulator from the command line (docs/tools.md).
 
-Launch the emulator with the RenderDoc layer first:
-  tools\\windows\\viberden.ps1 run -Profile renderdoc -Game <path>
+Launch the emulator with the RenderDoc layer and the debug server first:
+  tools\\windows\\viberden.ps1 run -Profile renderdoc -DebugServer \\\\.\\pipe\\viberden -Game <path>
 
-  python -I tools/renderdoc/rdc.py capture [--frames N] [--timeout S]
-      triggers a capture in the running emulator; prints the .rdc path(s)
+  python -I tools/renderdoc/rdc.py capture --pipe \\\\.\\pipe\\viberden [--wait S]
+      captures the next guest frame of the running emulator (capture_rdc); prints the .rdc path
   python -I tools/renderdoc/rdc.py actions CAPTURE [--save-last PNG]
       every draw, dispatch, clear, copy, resolve and present with its outputs, and the textures (size, format)
   python -I tools/renderdoc/rdc.py draw CAPTURE EID [--save-textures DIR] [--disasm DIR]
@@ -20,7 +20,7 @@ Launch the emulator with the RenderDoc layer first:
   python -I tools/renderdoc/rdc.py script CAPTURE FILE [--arg KEY=VALUE ...]
       runs FILE inside the replay with ctl, rd, replay, job (job["args"]) and result; it fills result
 
-The result is JSON on stdout (--out FILE writes it there). Each command starts qrenderdoc.exe --python on
+The result is JSON on stdout (--out FILE writes it there). Each command but capture starts qrenderdoc.exe --python on
 tools/renderdoc/rdc_replay.py, which gets the job through the VIBERDEN_RDC_JOB variable; qrenderdoc: --qrenderdoc, else
 RENDERDOC_QRENDERDOC, else C:\\Program Files\\RenderDoc\\qrenderdoc.exe. Exit 0 with a result; 2 when the replay
 reported an error, wrote nothing or never started the script (the error is printed); 1 on a usage error.
@@ -39,6 +39,9 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "debug-server"))
+import ctl  # noqa: E402
+
 REPLAY_SCRIPT = HERE / "rdc_replay.py"
 DEFAULT_QRENDERDOC = r"C:\Program Files\RenderDoc\qrenderdoc.exe"
 
@@ -96,7 +99,7 @@ def parser():
         return sub.add_parser(name, help=help_text, parents=[common])
 
     c = add("capture", "capture the running emulator")
-    c.add_argument("--frames", type=int, default=1)
+    c.add_argument("--pipe", required=True, help="control pipe of the emulator")
     c.add_argument("--wait", type=float, default=120, help="seconds to wait for the capture (default 120)")
     a = add("actions", "list the actions and textures of a capture")
     a.add_argument("capture", type=existing_file)
@@ -124,11 +127,8 @@ def parser():
 
 def job_from_args(args, result_path):
     """The JSON job rdc_replay.py reads: the command's own fields, plus where to write the result."""
-    job = {"command": args.command, "result": str(result_path), "started": str(result_path) + ".started"}
-    if args.command == "capture":
-        job.update(frames=args.frames, timeout=args.wait)
-    else:
-        job["capture"] = args.capture
+    job = {"command": args.command, "result": str(result_path), "started": str(result_path) + ".started",
+           "capture": args.capture}
     if args.command == "actions" and args.save_last:
         job["save_last"] = str(Path(args.save_last).resolve())
     elif args.command == "draw":
@@ -181,8 +181,39 @@ def run_job(qrenderdoc, job, timeout, start_wait):
         return json.loads(result_path.read_text(encoding="utf-8"))
 
 
+def capture(client, wait, poll=0.2):
+    """Asks the emulator for a capture and waits for the file; returns the result, or raises RuntimeError."""
+    client.call("capture_rdc")
+    begin = time.monotonic()
+    while True:
+        progress = client.call("status").get("rdc_capture", {})
+        state = progress.get("state")
+        if state == "done":
+            return {"log": [], "error": None, "captures": [{"path": progress["path"]}]}
+        if state == "failed":
+            raise RuntimeError(progress.get("reason", "capture failed"))
+        if time.monotonic() - begin > wait:
+            raise RuntimeError(f"no capture within {wait:g} s (still {state}): is the game drawing?")
+        time.sleep(poll)
+
+
+def emit(result, out):
+    text = json.dumps(result, indent=1)
+    if out:
+        Path(out).write_text(text, encoding="utf-8")
+    else:
+        print(text)
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "capture":
+        try:
+            emit(capture(ctl.ControlClient(args.pipe), args.wait), args.out)
+        except (RuntimeError, ValueError) as e:
+            print(f"rdc: {e}", file=sys.stderr)
+            return 2
+        return 0
     try:
         qrenderdoc = find_qrenderdoc(args.qrenderdoc)
     except FileNotFoundError as e:
@@ -195,11 +226,7 @@ def main(argv=None):
         except RuntimeError as e:
             print(f"rdc: {e}", file=sys.stderr)
             return 2
-    text = json.dumps(result, indent=1)
-    if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
-    else:
-        print(text)
+    emit(result, args.out)
     if result.get("error"):
         print(f"rdc: the replay failed:\n{result['error']}", file=sys.stderr)
         return 2

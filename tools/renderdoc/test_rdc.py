@@ -53,10 +53,6 @@ class Jobs(unittest.TestCase):
     def job(self, *argv):
         return rdc.job_from_args(rdc.parser().parse_args(list(argv)), "R")
 
-    def test_capture(self):
-        self.assertEqual(self.job("capture", "--frames", "2", "--wait", "30"),
-                         {"command": "capture", "result": "R", "started": "R.started", "frames": 2, "timeout": 30.0})
-
     def test_history_and_walk(self):
         job = self.job("history", str(self.capture), "120337", "1,2", "3,4")
         self.assertEqual(job["resource"], "ResourceId::120337")
@@ -116,7 +112,7 @@ class Runs(unittest.TestCase):
 
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(rdc.subprocess, "Popen", FakeQrenderdoc), redirect_stdout(out), redirect_stderr(err):
-            code = rdc.main(["capture", "--qrenderdoc", str(self.qrenderdoc), *extra])
+            code = rdc.main(["actions", str(self.qrenderdoc), "--qrenderdoc", str(self.qrenderdoc), *extra])
         return code, out.getvalue(), err.getvalue(), procs
 
     def test_result_is_printed(self):
@@ -150,9 +146,35 @@ class Runs(unittest.TestCase):
         with mock.patch.object(rdc, "DEFAULT_QRENDERDOC", str(self.qrenderdoc)), \
                 mock.patch.dict(rdc.os.environ, {"RENDERDOC_QRENDERDOC": str(self.qrenderdoc)}), \
                 mock.patch.object(rdc.subprocess, "Popen", never), redirect_stderr(io.StringIO()) as err:
-            code = rdc.main(["capture", "--qrenderdoc", str(Path(self.tmp.name) / "none.exe")])
+            code = rdc.main(["actions", str(self.qrenderdoc), "--qrenderdoc", str(Path(self.tmp.name) / "none.exe")])
         self.assertEqual(code, 1)
         self.assertIn("qrenderdoc.exe not found", err.getvalue())
+
+
+class Capture(unittest.TestCase):
+    """The capture command against a stub of the emulator's control pipe."""
+
+    class Client:
+        def __init__(self, *states):
+            self.states, self.calls = list(states), []
+
+        def call(self, method):
+            self.calls.append(method)
+            if method == "capture_rdc":
+                return {"state": "requested"}
+            return {"rdc_capture": self.states.pop(0) if len(self.states) > 1 else self.states[0]}
+
+    def test_waits_for_the_file(self):
+        client = self.Client({"state": "requested"}, {"state": "capturing"}, {"state": "done", "path": "x.rdc"})
+        result = rdc.capture(client, 5, poll=0)
+        self.assertEqual(result["captures"], [{"path": "x.rdc"}])
+        self.assertEqual(client.calls, ["capture_rdc", "status", "status", "status"])
+
+    def test_failure_and_timeout_are_errors(self):
+        with self.assertRaisesRegex(RuntimeError, "not loaded"):
+            rdc.capture(self.Client({"state": "failed", "reason": "RenderDoc is not loaded"}), 5, poll=0)
+        with self.assertRaisesRegex(RuntimeError, "still requested"):
+            rdc.capture(self.Client({"state": "requested"}), 0, poll=0)
 
 
 if __name__ == "__main__":

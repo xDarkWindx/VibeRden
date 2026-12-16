@@ -32,6 +32,25 @@ pub const SET_INVALID_LANGUAGE: ResultCode = match ResultCode::from_parts(105, 6
 pub const DEFAULT_KEYBOARD_LAYOUT: u32 = 1;
 /// Maximum valid `KeyboardLayout` discriminant (`ChineseTraditional = 14`).
 const MAX_KEYBOARD_LAYOUT: u32 = 14;
+/// Exact wire byte size of `nn::kpr::KeyCodeMap` (`0x1000` bytes).
+pub const KEY_CODE_MAP_SIZE: usize = 0x1000;
+/// Exact wire byte size of `DeviceNickName` (`0x80` bytes).
+pub const DEVICE_NICKNAME_SIZE: usize = 0x80;
+/// Exact wire byte size of `EulaVersion` (`0x30` bytes).
+pub const EULA_VERSION_SIZE: usize = 0x30;
+/// Exact wire byte size of `TvSettings` (`0x20` bytes).
+pub const TV_SETTINGS_SIZE: usize = 0x20;
+/// Exact wire byte size of `BatteryLot` (`0x18` bytes).
+pub const BATTERY_LOT_SIZE: usize = 0x18;
+/// Exact wire byte size of `RebootlessSystemUpdateVersion` (`0x40` bytes).
+pub const REBOOTLESS_UPDATE_VERSION_SIZE: usize = 0x40;
+/// Exact wire byte size of `TimeZone::LocationName` (`0x24` bytes).
+pub const TIMEZONE_LOCATION_NAME_SIZE: usize = 0x24;
+/// Settings module `ResultNullPointer` (`module = 105, desc = 1261`).
+pub const SET_NULL_POINTER: ResultCode = match ResultCode::from_parts(105, 1261) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
 
 /// Canonical Horizon OS available language codes (18 languages; first 15 match pre-4.0
 /// `GetAvailableLanguageCodes`).
@@ -221,6 +240,11 @@ fn write_padded_ascii(dst: &mut [u8], offset: usize, max_len: usize, text: &str)
 /// Static command table for `set:sys::ISystemSettingsServer`.
 pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
+        cmd_id: 0,
+        name: "SetLanguageCode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 3,
         name: "GetFirmwareVersion",
         status: ServiceCmdStatus::Implemented,
@@ -238,6 +262,16 @@ pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 8,
         name: "SetLockScreenFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 21,
+        name: "GetEulaVersions",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22,
+        name: "SetEulaVersions",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -261,6 +295,36 @@ pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 37,
+        name: "GetSettingsItemValueSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 38,
+        name: "GetSettingsItemValue",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 39,
+        name: "GetTvSettings",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 40,
+        name: "SetTvSettings",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 43,
+        name: "GetAudioOutputMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 44,
+        name: "SetAudioOutputMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 45,
         name: "GetSpeakerAutoMuteFlag",
         status: ServiceCmdStatus::Implemented,
@@ -281,8 +345,53 @@ pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 53,
+        name: "GetDeviceTimeZoneLocationName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 54,
+        name: "SetDeviceTimeZoneLocationName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 62,
+        name: "GetDebugModeFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 63,
+        name: "GetPrimaryAlbumStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 64,
+        name: "SetPrimaryAlbumStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 67,
+        name: "GetBatteryLot",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 68,
         name: "GetSerialNumber",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 77,
+        name: "GetDeviceNickName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 79,
+        name: "GetProductModel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 90,
+        name: "GetMiiAuthorId",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -303,6 +412,21 @@ pub const SET_SYS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 137,
         name: "SetKeyboardLayout",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 149,
+        name: "GetRebootlessSystemUpdateVersion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 183,
+        name: "GetPlatformRegion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 187,
+        name: "GetTouchScreenMode",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -344,6 +468,31 @@ pub const SET_COMMANDS: &[ServiceCmdMeta] = &[
         name: "GetAvailableLanguageCodeCount2",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "GetKeyCodeMap",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "GetQuestFlag",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "GetKeyCodeMap2",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "GetDeviceNickName",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "GetKeyCodeMapByPort",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Mutable per-session `set:sys` settings state shared across `set:sys` client sessions.
@@ -363,6 +512,22 @@ pub struct SystemSettingsState {
     pub battery_percentage_flag: bool,
     /// Active keyboard layout discriminant (`DEFAULT_KEYBOARD_LAYOUT = 1`).
     pub keyboard_layout: u32,
+    /// Active system language code (`LANG_EN_US` by default).
+    pub language_code: u64,
+    /// Stored EULA version records (`0x30` bytes each).
+    pub eula_versions: Vec<[u8; EULA_VERSION_SIZE]>,
+    /// TV settings struct (`0x20` bytes).
+    pub tv_settings: [u8; TV_SETTINGS_SIZE],
+    /// Audio output modes indexed by `AudioOutputModeTarget` (`0..=5`).
+    pub audio_output_modes: [u32; 6],
+    /// Device timezone location name (`0x24` bytes, `"UTC"` by default).
+    pub device_time_zone_location_name: [u8; TIMEZONE_LOCATION_NAME_SIZE],
+    /// Primary album storage (`0` = Nand, `1` = SdCard).
+    pub primary_album_storage: u32,
+    /// Device nickname (`0x80` bytes, `"VibeRden"` by default).
+    pub device_nickname: [u8; DEVICE_NICKNAME_SIZE],
+    /// Touch screen mode (`1` = Standard).
+    pub touch_screen_mode: u32,
 }
 
 impl Default for SystemSettingsState {
@@ -375,6 +540,19 @@ impl SystemSettingsState {
     /// Creates a deterministic default [`SystemSettingsState`] with the given initial `color_set`.
     #[must_use]
     pub const fn new(color_set: ColorSetId) -> Self {
+        let mut tz = [0u8; TIMEZONE_LOCATION_NAME_SIZE];
+        tz[0] = b'U';
+        tz[1] = b'T';
+        tz[2] = b'C';
+        let mut nick = [0u8; DEVICE_NICKNAME_SIZE];
+        nick[0] = b'V';
+        nick[1] = b'i';
+        nick[2] = b'b';
+        nick[3] = b'e';
+        nick[4] = b'R';
+        nick[5] = b'd';
+        nick[6] = b'e';
+        nick[7] = b'n';
         Self {
             color_set,
             lock_screen_flag: false,
@@ -383,6 +561,14 @@ impl SystemSettingsState {
             quest_flag: 0,
             battery_percentage_flag: true,
             keyboard_layout: DEFAULT_KEYBOARD_LAYOUT,
+            language_code: LANG_EN_US,
+            eula_versions: Vec::new(),
+            tv_settings: [0u8; TV_SETTINGS_SIZE],
+            audio_output_modes: [0; 6],
+            device_time_zone_location_name: tz,
+            primary_album_storage: 1,
+            device_nickname: nick,
+            touch_screen_mode: 1,
         }
     }
 }
@@ -537,6 +723,173 @@ impl SystemSettingsServer {
         guard.keyboard_layout = layout;
         IpcResponse::ok()
     }
+
+    fn handle_set_language_code(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(code) = read_u64_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        g.language_code = code;
+        IpcResponse::ok()
+    }
+
+    fn handle_get_eula_versions(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let Ok(g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let max_entries = cap / EULA_VERSION_SIZE;
+        let count = g.eula_versions.len().min(max_entries);
+        let mut out_buf = Vec::with_capacity(count.saturating_mul(EULA_VERSION_SIZE));
+        for entry in g.eula_versions.iter().take(count) {
+            out_buf.extend_from_slice(entry);
+        }
+        let count_i32 = i32::try_from(count).unwrap_or(0);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: count_i32.to_le_bytes().to_vec(),
+            out_buffers_b: vec![(0, out_buf)],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_set_eula_versions(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(buf) = req.buffers_a.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let (chunks, rem) = buf.as_chunks::<EULA_VERSION_SIZE>();
+        if !rem.is_empty() {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Ok(mut g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        g.eula_versions = chunks.to_vec();
+        IpcResponse::ok()
+    }
+
+    fn handle_get_settings_item_value_size(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(cat_buf), Some(name_buf)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(val) = lookup_settings_item(decode_cstr(cat_buf), decode_cstr(name_buf)) else {
+            return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+        };
+        let size_u64 = u64::try_from(val.len()).unwrap_or(0);
+        IpcResponse::ok_raw(size_u64.to_le_bytes().to_vec())
+    }
+
+    fn handle_get_settings_item_value(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(cat_buf), Some(name_buf)) = (req.buffers_x.first(), req.buffers_x.get(1)) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        let Some(val) = lookup_settings_item(decode_cstr(cat_buf), decode_cstr(name_buf)) else {
+            return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+        };
+        if cap < val.len() {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let size_u64 = u64::try_from(val.len()).unwrap_or(0);
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: size_u64.to_le_bytes().to_vec(),
+            out_buffers_b: vec![(0, val.to_vec())],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_set_tv_settings(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(slice) = req.raw_in.get(..TV_SETTINGS_SIZE) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(arr) = <[u8; TV_SETTINGS_SIZE]>::try_from(slice) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        g.tv_settings = arr;
+        IpcResponse::ok()
+    }
+
+    fn handle_get_audio_output_mode(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(target) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(idx) = usize::try_from(target) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let Ok(g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let Some(&mode) = g.audio_output_modes.get(idx) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        IpcResponse::ok_raw(mode.to_le_bytes().to_vec())
+    }
+
+    fn handle_set_audio_output_mode(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let (Some(target), Some(mode)) = (read_u32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(idx) = usize::try_from(target) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        let Ok(mut g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let Some(slot) = g.audio_output_modes.get_mut(idx) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        *slot = mode;
+        IpcResponse::ok()
+    }
+
+    fn handle_set_device_time_zone_location_name(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(slice) = req.raw_in.get(..TIMEZONE_LOCATION_NAME_SIZE) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(arr) = <[u8; TIMEZONE_LOCATION_NAME_SIZE]>::try_from(slice) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        g.device_time_zone_location_name = arr;
+        IpcResponse::ok()
+    }
+
+    fn handle_get_device_nickname(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if cap < DEVICE_NICKNAME_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Ok(g) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: vec![(0, g.device_nickname.to_vec())],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
 }
 
 impl ServiceHandler for SystemSettingsServer {
@@ -554,10 +907,13 @@ impl ServiceHandler for SystemSettingsServer {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
+            0 => self.handle_set_language_code(req),
             3 => self.handle_get_firmware_version(req, true),
             4 => self.handle_get_firmware_version(req, false),
             7 => self.handle_get_flag(|s| u8::from(s.lock_screen_flag)),
             8 => self.handle_set_bool_flag(req, |s, v| s.lock_screen_flag = v),
+            21 => self.handle_get_eula_versions(req),
+            22 => self.handle_set_eula_versions(req),
             23 => match self.state.lock() {
                 Ok(g) => IpcResponse::ok_raw((g.color_set as u32).to_le_bytes().to_vec()),
                 Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
@@ -568,11 +924,54 @@ impl ServiceHandler for SystemSettingsServer {
                 Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
             },
             36 => self.handle_set_vibration_volume(req),
+            37 => self.handle_get_settings_item_value_size(req),
+            38 => self.handle_get_settings_item_value(req),
+            39 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.tv_settings.to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            40 => self.handle_set_tv_settings(req),
+            43 => self.handle_get_audio_output_mode(req),
+            44 => self.handle_set_audio_output_mode(req),
             45 => self.handle_get_flag(|s| u8::from(s.speaker_auto_mute_flag)),
             46 => self.handle_set_bool_flag(req, |s, v| s.speaker_auto_mute_flag = v),
             47 => self.handle_get_flag(|s| s.quest_flag),
             48 => self.handle_set_quest_flag(req),
+            53 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.device_time_zone_location_name.to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            54 => self.handle_set_device_time_zone_location_name(req),
+            62 => IpcResponse::ok_raw(vec![0_u8]),
+            63 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.primary_album_storage.to_le_bytes().to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
+            64 => {
+                let Some(val) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut g) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                g.primary_album_storage = val;
+                IpcResponse::ok()
+            }
+            67 => {
+                let mut lot = [0u8; BATTERY_LOT_SIZE];
+                write_padded_ascii(&mut lot, 0, BATTERY_LOT_SIZE, "BHACHZ0000000000");
+                IpcResponse::ok_raw(lot.to_vec())
+            }
             68 => IpcResponse::ok_raw(self.serial_number.to_vec()),
+            77 => self.handle_get_device_nickname(req),
+            79 => IpcResponse::ok_raw(1_u32.to_le_bytes().to_vec()),
+            90 => {
+                let mii_author_id: [u8; 16] = [
+                    0x56, 0x69, 0x62, 0x65, 0x52, 0x64, 0x65, 0x6E, 0x4D, 0x69, 0x69, 0x41, 0x75,
+                    0x74, 0x68, 0x01,
+                ];
+                IpcResponse::ok_raw(mii_author_id.to_vec())
+            }
             99 => self.handle_get_flag(|s| u8::from(s.battery_percentage_flag)),
             100 => self.handle_set_bool_flag(req, |s, v| s.battery_percentage_flag = v),
             136 => match self.state.lock() {
@@ -580,6 +979,16 @@ impl ServiceHandler for SystemSettingsServer {
                 Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
             },
             137 => self.handle_set_keyboard_layout(req),
+            149 => {
+                let mut ver = [0u8; REBOOTLESS_UPDATE_VERSION_SIZE];
+                write_padded_ascii(&mut ver, 0x20, 0x20, "0.0.0");
+                IpcResponse::ok_raw(ver.to_vec())
+            }
+            183 => IpcResponse::ok_raw(1_i32.to_le_bytes().to_vec()),
+            187 => match self.state.lock() {
+                Ok(g) => IpcResponse::ok_raw(g.touch_screen_mode.to_le_bytes().to_vec()),
+                Err(_) => IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            },
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -688,6 +1097,42 @@ impl SettingsServer {
             always_move_handles: false,
         }
     }
+
+    fn handle_get_key_code_map(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(SET_NULL_POINTER);
+        };
+        if cap < KEY_CODE_MAP_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: vec![(0, vec![0_u8; KEY_CODE_MAP_SIZE])],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_get_device_nickname(req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(&cap) = req.buffer_b_lens.first() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if cap < DEVICE_NICKNAME_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let mut nick = [0u8; DEVICE_NICKNAME_SIZE];
+        write_padded_ascii(&mut nick, 0, DEVICE_NICKNAME_SIZE, "VibeRden");
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: vec![(0, nick.to_vec())],
+            out_buffers_c: Vec::new(),
+            out_objects: Vec::new(),
+            always_move_handles: false,
+        }
+    }
 }
 
 impl ServiceHandler for SettingsServer {
@@ -718,6 +1163,15 @@ impl ServiceHandler for SettingsServer {
                 let count = i32::try_from(AVAILABLE_LANGUAGE_CODES.len()).unwrap_or(18);
                 IpcResponse::ok_raw(count.to_le_bytes().to_vec())
             }
+            7 | 9 => Self::handle_get_key_code_map(req),
+            8 => IpcResponse::ok_raw(vec![0_u8]),
+            11 => Self::handle_get_device_nickname(req),
+            12 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                Self::handle_get_key_code_map(req)
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -731,6 +1185,49 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..end)?;
     let arr: [u8; 4] = slice.try_into().ok()?;
     Some(u32::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
+}
+
+fn decode_cstr(bytes: &[u8]) -> &str {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    bytes
+        .get(..end)
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .unwrap_or("")
+}
+
+fn lookup_settings_item(category: &str, name: &str) -> Option<&'static [u8]> {
+    match (category, name) {
+        ("hbloader", "applet_heap_size") => Some(&[0, 0, 0, 0, 0, 0, 0, 0]),
+        ("hbloader", "applet_heap_reservation_size") => {
+            Some(&0x0860_0000_u64.to_le_bytes())
+        }
+        ("time", "notify_time_to_fs_interval_seconds") => Some(&[0x58, 0x02, 0x00, 0x00]),
+        ("time", "standard_network_clock_sufficient_accuracy_minutes") => {
+            Some(&[0xC0, 0xA8, 0x00, 0x00])
+        }
+        ("time", "standard_steady_clock_rtc_update_interval_minutes") => Some(&[5, 0, 0, 0]),
+        ("time", "standard_steady_clock_test_offset_minutes") => Some(&[0, 0, 0, 0]),
+        ("time", "standard_user_clock_initial_year") => Some(&[0xE9, 0x07, 0x00, 0x00]),
+        ("hid", "has_rail_interface" | "has_sio_mcu")
+        | ("hid_debug", "enables_debugpad" | "manages_devices" | "manages_touch_ic_i2c"
+            | "enables_rail" | "force_handheld") => Some(&[1]),
+        ("hid_debug", "emulate_future_device" | "emulate_mcu_hardware_error"
+            | "emulate_firmware_update_failure" | "ble_disabled" | "dscale_disabled"
+            | "touch_firmware_auto_update_disabled")
+        | ("mii", "is_db_test_mode_enabled")
+        | ("settings_debug", "is_debug_mode_enabled")
+        | ("err", "applet_auto_close") => Some(&[0]),
+        ("hid_debug", "failure_firmware_update") => Some(&[0, 0, 0, 0]),
+        ("hid_debug", "disabled_features_per_id") => Some(&[0_u8; 0xA8]),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1187,6 +1684,448 @@ mod tests {
             )
             .result,
             ResultCode::KERNEL_INVALID_ENUM_VALUE
+        );
+    }
+
+    #[test]
+    fn set_expanded_commands_7_8_9_11_12() {
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::BUF_B0_VA;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("set", || Box::new(SettingsServer::new()))
+            .expect("register set");
+
+        let (_gh_set, set_sess) = open_direct_session(&mut kernel, &mut router, "set");
+        let mut mem = MockGuestMem::new();
+
+        // set: 7/9/12 GetKeyCodeMap*, 8 GetQuestFlag, 11 GetDeviceNickName.
+        let b_map = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: KEY_CODE_MAP_SIZE as u64,
+            flags: 0,
+        }];
+        for cmd in [7_u32, 9] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    set_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &b_map, &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                set_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &b_map, &[], 12, &0_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                set_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 8, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+        let b_nick = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: DEVICE_NICKNAME_SIZE as u64,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                set_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &b_nick, &[], 11, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(mem.read_raw(BUF_B0_VA, 8).starts_with(b"VibeRden"));
+    }
+
+    #[test]
+    fn set_sys_expanded_eula_settings_item_tv_audio() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorX};
+        use crate::services::test_harness::{BUF_A0_VA, BUF_B0_VA, BUF_X0_VA, BUF_X1_VA};
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(SystemSettingsState::default()));
+        let st_clone = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("set:sys", move || {
+                Box::new(SystemSettingsServer::with_shared_state(
+                    FirmwareVersion::default(),
+                    Arc::clone(&st_clone),
+                    "XAW10000000000",
+                ))
+            })
+            .expect("register set:sys");
+
+        let (_gh_sys, sys_sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
+        let mut mem = MockGuestMem::new();
+
+        // 0: SetLanguageCode.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &LANG_PT_BR.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(state.lock().expect("lock").language_code, LANG_PT_BR);
+
+        // 21/22: EulaVersions.
+        let eula = [0xAA_u8; EULA_VERSION_SIZE];
+        mem.write_raw(BUF_A0_VA, &eula);
+        let a_eula = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: EULA_VERSION_SIZE as u64,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &a_eula, &[], &[], 22, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let b_eula = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: EULA_VERSION_SIZE as u64,
+            flags: 0,
+        }];
+        let r21 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b_eula, &[], 21, &[]),
+        );
+        assert_eq!(r21.result, ResultCode::SUCCESS);
+        assert_eq!(&r21.raw_out[..4], &1_i32.to_le_bytes());
+
+        // 37/38: GetSettingsItemValueSize / GetSettingsItemValue.
+        mem.write_raw(BUF_X0_VA, b"settings_debug\0");
+        mem.write_raw(BUF_X1_VA, b"is_debug_mode_enabled\0");
+        let x_descs = [
+            BufferDescriptorX {
+                address: BUF_X0_VA,
+                size: 15,
+                counter: 0,
+            },
+            BufferDescriptorX {
+                address: BUF_X1_VA,
+                size: 22,
+                counter: 0,
+            },
+        ];
+        let r37 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &x_descs, &[], &[], &[], 37, &[]),
+        );
+        assert_eq!(r37.result, ResultCode::SUCCESS);
+        assert_eq!(&r37.raw_out[..8], &1_u64.to_le_bytes());
+        let b_item = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 1,
+            flags: 0,
+        }];
+        let r38 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &x_descs, &[], &b_item, &[], 38, &[]),
+        );
+        assert_eq!(r38.result, ResultCode::SUCCESS);
+        assert_eq!(mem.read_raw(BUF_B0_VA, 1), vec![0]);
+    }
+
+    #[test]
+    fn set_sys_expanded_tv_and_audio_output_mode() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("set:sys", || Box::new(SystemSettingsServer::new()))
+            .expect("register set:sys");
+        let (_gh_sys, sys_sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
+        let mut mem = MockGuestMem::new();
+
+        // 39/40 TvSettings, 43/44 AudioOutputMode (including target 5).
+        let tv = [0x33_u8; TV_SETTINGS_SIZE];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 40, &tv),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 39, &[]),
+            )
+            .raw_out[..TV_SETTINGS_SIZE],
+            &tv
+        );
+
+        let mut aom_in = [0u8; 8];
+        aom_in[0..4].copy_from_slice(&5_u32.to_le_bytes());
+        aom_in[4..8].copy_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 44, &aom_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 43, &5_u32.to_le_bytes()),
+            )
+            .raw_out[..4],
+            &2_u32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn set_sys_expanded_tz_album_battery_nick_model_mii_region_touch() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("set:sys", || Box::new(SystemSettingsServer::new()))
+            .expect("register set:sys");
+        let (_gh_sys, sys_sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
+        let mut mem = MockGuestMem::new();
+
+        let mut tz_in = [0u8; TIMEZONE_LOCATION_NAME_SIZE];
+        tz_in[..10].copy_from_slice(b"Asia/Tokyo");
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 54, &tz_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 53, &[]),
+            )
+            .raw_out[..TIMEZONE_LOCATION_NAME_SIZE],
+            &tz_in
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 62, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 64, &0_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 63, &[]),
+            )
+            .raw_out[..4],
+            &0_u32.to_le_bytes()
+        );
+        assert!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 67, &[]),
+            )
+            .raw_out
+            .len()
+                >= BATTERY_LOT_SIZE
+        );
+    }
+
+    #[test]
+    fn set_sys_expanded_nick_model_mii_region_and_touch() {
+        use crate::ipc::wire::BufferDescriptorABW;
+        use crate::services::test_harness::BUF_B0_VA;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("set:sys", || Box::new(SystemSettingsServer::new()))
+            .expect("register set:sys");
+        let (_gh_sys, sys_sess) = open_direct_session(&mut kernel, &mut router, "set:sys");
+        let mut mem = MockGuestMem::new();
+
+        let b_nick = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: DEVICE_NICKNAME_SIZE as u64,
+            flags: 0,
+        }];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &b_nick, &[], 77, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 79, &[]),
+            )
+            .raw_out[..4],
+            &1_u32.to_le_bytes()
+        );
+        assert!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 90, &[]),
+            )
+            .raw_out
+            .len()
+                >= 16
+        );
+        let r149 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sys_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 149, &[]),
+        );
+        assert!(r149.raw_out.len() >= REBOOTLESS_UPDATE_VERSION_SIZE);
+        assert_eq!(&r149.raw_out[0x20..0x25], b"0.0.0");
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 183, &[]),
+            )
+            .raw_out[..4],
+            &1_i32.to_le_bytes()
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sys_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 187, &[]),
+            )
+            .raw_out[..4],
+            &1_u32.to_le_bytes()
         );
     }
 }

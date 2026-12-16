@@ -166,6 +166,16 @@ pub const PL_SHARED_FONT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "GetSharedFontInOrderOfPriorityForSystem",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 2000,
+        name: "GetBuiltInFontSharedMemory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2010,
+        name: "GetBuiltInFontData",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Returns deterministic non-overlapping default [`FontRegion`] descriptors for all 6 shared fonts.
@@ -493,6 +503,53 @@ impl SharedFontManager {
             always_move_handles: false,
         }
     }
+
+    fn handle_get_built_in_font_shared_memory(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let mut resp = self.handle_get_shared_memory_handle(ctx);
+        if resp.result != ResultCode::SUCCESS {
+            return resp;
+        }
+        let size_u32 = u32::try_from(PL_SHARED_MEMORY_SIZE).unwrap_or(u32::MAX);
+        resp.raw_out = size_u32.to_le_bytes().to_vec();
+        resp
+    }
+
+    fn handle_get_built_in_font_data(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        // Input: u8 type, bool option (2 bytes).
+        if req.raw_in.len() < 2 {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        let Some(&font_type_raw) = req.raw_in.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(mut guard) = self.state.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if guard.shared_memory_paddr().is_none() {
+            guard.record_unprovisioned_reject();
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+
+        let region = SharedFontType::from_u32(u32::from(font_type_raw))
+            .map(|ft| guard.region(ft))
+            .unwrap_or(FontRegion { offset: 0, size: 0 });
+        let available = region.size > 0
+            && (region.offset as usize)
+                .checked_add(region.size as usize)
+                .is_some_and(|end| end <= PL_SHARED_MEMORY_SIZE);
+
+        // Output: Out<bool> available (padded to 4-byte alignment) + Out<BuiltInFontDescriptor> (12B).
+        let mut raw_out = Vec::with_capacity(16);
+        raw_out.extend_from_slice(&[u8::from(available), 0, 0, 0]);
+        if available {
+            raw_out.extend_from_slice(&[font_type_raw, 0, 0, 0]);
+            raw_out.extend_from_slice(&region.offset.to_le_bytes());
+            raw_out.extend_from_slice(&region.size.to_le_bytes());
+        } else {
+            raw_out.extend_from_slice(&[0_u8; 12]);
+        }
+        IpcResponse::ok_raw(raw_out)
+    }
 }
 
 impl ServiceHandler for SharedFontManager {
@@ -516,6 +573,8 @@ impl ServiceHandler for SharedFontManager {
             3 => self.handle_get_shared_memory_offset(req),
             4 => self.handle_get_shared_memory_handle(ctx),
             5 | 6 => self.handle_get_shared_font_in_order_of_priority(req),
+            2000 => self.handle_get_built_in_font_shared_memory(ctx),
+            2010 => self.handle_get_built_in_font_data(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1059,5 +1118,119 @@ mod tests {
             st.set_regions(overflow_regions),
             Err(ResultCode::KERNEL_INVALID_SIZE)
         );
+    }
+
+    #[test]
+    fn built_in_font_commands_2000_and_2010() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(PlState::new()));
+        let st_clone = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("pl:u", move || {
+                Box::new(SharedFontManager::with_state(Arc::clone(&st_clone)))
+            })
+            .expect("register pl:u");
+        let (_gh, session) = open_direct_session(&mut kernel, &mut router, "pl:u");
+        let mut mem = MockGuestMem::new();
+
+        // Unprovisioned fails closed for both 2000 and 2010.
+        let r2000_unprov = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            session,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2000, &[]),
+        );
+        assert_eq!(r2000_unprov.result, ResultCode::KERNEL_INVALID_STATE);
+        let r2010_unprov = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            session,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2010, &[4, 1]),
+        );
+        assert_eq!(r2010_unprov.result, ResultCode::KERNEL_INVALID_STATE);
+
+        // Provision shared memory.
+        state
+            .lock()
+            .expect("lock")
+            .set_shared_memory_paddr(GuestPAddr::new(0x0200_0000))
+            .expect("paddr");
+
+        // 2000: GetBuiltInFontSharedMemory returns copy handle + PL_SHARED_MEMORY_SIZE.
+        let r2000 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            session,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2000, &[]),
+        );
+        assert_eq!(r2000.result, ResultCode::SUCCESS);
+        assert_eq!(r2000.copy_handles.len(), 1);
+        assert_eq!(
+            u32::from_le_bytes(r2000.raw_out[0..4].try_into().expect("size")),
+            u32::try_from(PL_SHARED_MEMORY_SIZE).expect("pl shm size")
+        );
+
+        // 2010: short raw_in fails with CMIF_INVALID_IN_RAW_SIZE (tested directly without CMIF padding).
+        let direct_mgr = SharedFontManager::with_state(Arc::clone(&state));
+        let short_req = IpcRequest {
+            is_tipc: false,
+            cmd_id: 2010,
+            caller_pid: None,
+            raw_in: &[0],
+            buffers_x: &[],
+            buffers_a: &[],
+            buffer_b_lens: &[],
+            buffer_c_lens: &[],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        };
+        assert_eq!(
+            direct_mgr.handle_get_built_in_font_data(&short_req).result,
+            ResultCode::CMIF_INVALID_IN_RAW_SIZE
+        );
+
+        // 2010: valid font type 4 (Korean) with option=true returns available=true + descriptor.
+        let r2010 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            session,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2010, &[4, 1]),
+        );
+        assert_eq!(r2010.result, ResultCode::SUCCESS);
+        assert!(r2010.raw_out.len() >= 16);
+        assert_eq!(r2010.raw_out[0], 1);
+        assert_eq!(r2010.raw_out[4], 4);
+        let expected_region = default_shared_font_regions()[4];
+        assert_eq!(
+            u32::from_le_bytes(r2010.raw_out[8..12].try_into().expect("offset")),
+            expected_region.offset
+        );
+        assert_eq!(
+            u32::from_le_bytes(r2010.raw_out[12..16].try_into().expect("size")),
+            expected_region.size
+        );
+
+        // 2010: out-of-range font type returns available=false and zeroed descriptor.
+        let r2010_oob = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            session,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2010, &[6, 0]),
+        );
+        assert_eq!(r2010_oob.result, ResultCode::SUCCESS);
+        assert_eq!(&r2010_oob.raw_out[..16], &[0_u8; 16]);
     }
 }

@@ -8,8 +8,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, OutObject, ServiceCmdMeta,
+    ServiceCmdStatus, ServiceHandler,
 };
 use crate::result::ResultCode;
 
@@ -31,6 +31,13 @@ pub const DEFAULT_USER_ID: [u8; USER_ID_SIZE] = [
 ];
 /// Deterministic default profile display name (`"VibeRden"`).
 pub const DEFAULT_PROFILE_NAME: &str = "VibeRden";
+/// Expected byte size of `StoreSaveDataThumbnail` input buffer (`0x24000`).
+pub const SAVE_DATA_THUMBNAIL_SIZE: usize = 0x24000;
+/// Deterministic minimal JPEG profile image returned by `IProfile::{GetImageSize, LoadImage}`.
+const DEFAULT_PROFILE_IMAGE: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+];
 
 /// Static command table for `acc:u0` (`IAccountServiceForApplication`).
 pub const ACC_U0_COMMANDS: &[ServiceCmdMeta] = &[
@@ -65,6 +72,11 @@ pub const ACC_U0_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 50,
+        name: "IsUserRegistrationRequestPermitted",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 51,
         name: "TrySelectUserWithoutInteractionDeprecated",
         status: ServiceCmdStatus::Implemented,
@@ -75,8 +87,28 @@ pub const ACC_U0_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 60,
+        name: "ListOpenContextStoredUsers",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 100,
         name: "InitializeApplicationInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "GetBaasAccountManagerForApplication",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 110,
+        name: "StoreSaveDataThumbnail",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 131,
+        name: "ListOpenContextStoredUsers",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -87,6 +119,11 @@ pub const ACC_U0_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 141,
         name: "ListQualifiedUsers",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 150,
+        name: "IsUserAccountSwitchLocked",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -129,6 +166,11 @@ pub const ACC_U1_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 50,
+        name: "IsUserRegistrationRequestPermitted",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 51,
         name: "TrySelectUserWithoutInteractionDeprecated",
         status: ServiceCmdStatus::Implemented,
@@ -136,6 +178,21 @@ pub const ACC_U1_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 52,
         name: "TrySelectUserWithoutInteraction",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "ListOpenContextStoredUsers",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 102,
+        name: "GetBaasAccountManagerForSystemService",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 110,
+        name: "StoreSaveDataThumbnail",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -155,6 +212,89 @@ pub const PROFILE_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 1,
         name: "GetBase",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "GetImageSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "LoadImage",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `acc::IManagerForApplication`.
+pub const MANAGER_FOR_APPLICATION_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "CheckAvailability",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetAccountId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "EnsureIdTokenCacheAsync",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "LoadIdTokenCacheDeprecated",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "LoadIdTokenCache",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 130,
+        name: "GetNintendoAccountUserResourceCacheForApplication",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 136,
+        name: "GetNintendoAccountUserResourceCache",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 160,
+        name: "StoreOpenContext",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `acc::IManagerForSystemService`.
+pub const MANAGER_FOR_SYSTEM_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "CheckAvailability",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetAccountId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "LoadIdTokenCacheDeprecated",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "LoadIdTokenCache",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 143,
+        name: "GetNetworkServiceLicenseCacheEx",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -318,6 +458,24 @@ impl AccountService {
         guard.app_info_initialized = true;
         IpcResponse::ok()
     }
+
+    fn handle_store_save_data_thumbnail(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        let Some(uid) = read_user_id(req.raw_in) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        if uid == [0u8; USER_ID_SIZE] {
+            return IpcResponse::err(ResultCode::ACC_INVALID_USER_ID);
+        }
+        let buf_len = req
+            .buffers_a
+            .first()
+            .or_else(|| req.buffers_x.first())
+            .map_or(0, Vec::len);
+        if buf_len != SAVE_DATA_THUMBNAIL_SIZE {
+            return IpcResponse::err(ResultCode::ACC_INVALID_ARRAY_LENGTH);
+        }
+        IpcResponse::ok()
+    }
 }
 
 impl ServiceHandler for AccountService {
@@ -384,9 +542,41 @@ impl ServiceHandler for AccountService {
                     always_move_handles: false,
                 }
             }
+            50 => IpcResponse::ok_raw(vec![0_u8]),
             100 | 140 | 160 if !self.is_u1 => self.handle_initialize_application_info(),
-            2 | 3 | 140 => self.handle_list_users(req),
-            141 if !self.is_u1 => self.handle_list_users(req),
+            101 if !self.is_u1 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(ManagerForApplication::new(
+                    self.service,
+                    Arc::clone(&self.state),
+                )))],
+                always_move_handles: false,
+            },
+            102 if self.is_u1 => {
+                let Some(uid) = read_user_id(req.raw_in) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if uid == [0u8; USER_ID_SIZE] {
+                    return IpcResponse::err(ResultCode::ACC_INVALID_USER_ID);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(
+                        ManagerForSystemService::new(self.service, uid),
+                    ))],
+                    always_move_handles: false,
+                }
+            }
+            110 => self.handle_store_save_data_thumbnail(req),
+            2 | 3 | 60 | 140 => self.handle_list_users(req),
+            131 | 141 if !self.is_u1 => self.handle_list_users(req),
+            150 if !self.is_u1 => IpcResponse::ok_raw(vec![0_u8]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -439,10 +629,251 @@ impl ServiceHandler for ProfileService {
                 };
                 IpcResponse::ok_raw(guard.encode_profile_base().to_vec())
             }
+            10 => {
+                let sz = u32::try_from(DEFAULT_PROFILE_IMAGE.len()).unwrap_or(0);
+                IpcResponse::ok_raw(sz.to_le_bytes().to_vec())
+            }
+            11 => {
+                let sz = u32::try_from(DEFAULT_PROFILE_IMAGE.len()).unwrap_or(0);
+                write_out_buffer_response(
+                    req,
+                    DEFAULT_PROFILE_IMAGE,
+                    DEFAULT_PROFILE_IMAGE.len(),
+                    sz.to_le_bytes().to_vec(),
+                )
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+}
+
+/// Horizon OS `acc::IManagerForApplication` sub-interface.
+#[derive(Debug)]
+pub struct ManagerForApplication {
+    service: &'static str,
+    state: Arc<Mutex<AccountState>>,
+}
+
+impl ManagerForApplication {
+    /// Creates an `acc::IManagerForApplication` bound to `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<AccountState>>) -> Self {
+        Self { service, state }
+    }
+
+    fn account_id(&self) -> Result<u64, ResultCode> {
+        let Ok(guard) = self.state.lock() else {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let bytes: [u8; 8] = guard.user_id[..8].try_into().unwrap_or([0; 8]);
+        Ok(u64::from_le_bytes(bytes))
+    }
+}
+
+impl ServiceHandler for ManagerForApplication {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "acc::IManagerForApplication"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        MANAGER_FOR_APPLICATION_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 | 160 => IpcResponse::ok(),
+            1 => match self.account_id() {
+                Ok(id) => IpcResponse::ok_raw(id.to_le_bytes().to_vec()),
+                Err(rc) => IpcResponse::err(rc),
+            },
+            2 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(AccAsyncContext::new(
+                    self.service,
+                )))],
+                always_move_handles: false,
+            },
+            3 => {
+                if req.buffer_b_lens.is_empty() && req.buffer_c_lens.is_empty() {
+                    return IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec());
+                }
+                let token = [0u8; 0x100];
+                let sz = u32::try_from(token.len()).unwrap_or(0);
+                write_out_buffer_response(req, &token, token.len(), sz.to_le_bytes().to_vec())
+            }
+            4 => {
+                let token = [0u8; 0x100];
+                let sz = u32::try_from(token.len()).unwrap_or(0);
+                write_out_buffer_response(req, &token, token.len(), sz.to_le_bytes().to_vec())
+            }
+            130 | 136 => {
+                let id = match self.account_id() {
+                    Ok(id) => id,
+                    Err(rc) => return IpcResponse::err(rc),
+                };
+                let nas_base = [0u8; 0x68];
+                let mut resp =
+                    write_out_buffer_response(req, &nas_base, 0x68, id.to_le_bytes().to_vec());
+                if resp.result == ResultCode::SUCCESS
+                    && let Some(&cap1) = req.buffer_b_lens.get(1)
+                {
+                    if cap1 > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                        return IpcResponse::err(ResultCode::ACC_INVALID_ARRAY_LENGTH);
+                    }
+                    resp.out_buffers_b.push((1, vec![0u8; cap1]));
+                }
+                resp
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `acc::IManagerForSystemService` sub-interface.
+#[derive(Debug)]
+pub struct ManagerForSystemService {
+    service: &'static str,
+    user_id: [u8; USER_ID_SIZE],
+}
+
+impl ManagerForSystemService {
+    /// Creates an `acc::IManagerForSystemService` bound to `user_id`.
+    #[must_use]
+    pub const fn new(service: &'static str, user_id: [u8; USER_ID_SIZE]) -> Self {
+        Self { service, user_id }
+    }
+}
+
+impl ServiceHandler for ManagerForSystemService {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "acc::IManagerForSystemService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        MANAGER_FOR_SYSTEM_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse::ok(),
+            1 => {
+                let bytes: [u8; 8] = self.user_id[..8].try_into().unwrap_or([0; 8]);
+                IpcResponse::ok_raw(u64::from_le_bytes(bytes).to_le_bytes().to_vec())
+            }
+            3 | 4 => IpcResponse::ok(),
+            143 => IpcResponse::ok_raw(vec![0u8; 16]),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+const ACC_ASYNC_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetSystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Cancel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "HasDone",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetResult",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+#[derive(Debug)]
+struct AccAsyncContext {
+    service: &'static str,
+    event: Option<viberden_types::KernelObjectHandle>,
+}
+
+impl AccAsyncContext {
+    const fn new(service: &'static str) -> Self {
+        Self {
+            service,
+            event: None,
+        }
+    }
+}
+
+impl ServiceHandler for AccAsyncContext {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "acc::IAsyncContext"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        ACC_ASYNC_CONTEXT_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let ev = if let Some(existing) = self.event {
+                    existing
+                } else {
+                    match ctx.create_owned_event(true) {
+                        Ok(h) => {
+                            self.event = Some(h);
+                            h
+                        }
+                        Err(rc) => return IpcResponse::err(rc),
+                    }
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(ev)],
+                    always_move_handles: false,
+                }
+            }
+            1 => IpcResponse::ok(),
+            2 => IpcResponse::ok_raw(vec![1_u8]),
+            3 => IpcResponse::ok_raw(ResultCode::SUCCESS.raw().to_le_bytes().to_vec()),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.event.take() {
+            let _ = ctx.release_service_ref(ev);
         }
     }
 }
@@ -833,5 +1264,310 @@ mod tests {
             crate::ipc::ServiceHandler::command_table(&prof_h),
             super::PROFILE_COMMANDS
         );
+    }
+
+    #[test]
+    fn acc_registration_stored_users_thumbnail_and_switch_lock() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hw_spec::PlatformFacts;
+
+        use super::{
+            AccountService, AccountState, DEFAULT_USER_ID, SAVE_DATA_THUMBNAIL_SIZE,
+            USER_ID_ARRAY_SIZE,
+        };
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(AccountState::new()));
+        let s0 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("acc:u0", move || {
+                Box::new(AccountService::new_u0(Arc::clone(&s0)))
+            })
+            .expect("register acc:u0");
+        let s1 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("acc:u1", move || {
+                Box::new(AccountService::new_u1(Arc::clone(&s1)))
+            })
+            .expect("register acc:u1");
+
+        let (_gh0, acc_u0) = open_direct_session(&mut kernel, &mut router, "acc:u0");
+        let (_gh1, acc_u1) = open_direct_session(&mut kernel, &mut router, "acc:u1");
+        let mut mem = MockGuestMem::new();
+
+        // 50: IsUserRegistrationRequestPermitted, 150: IsUserAccountSwitchLocked.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_u0,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 50, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_u0,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 150, &[]),
+            )
+            .raw_out[0],
+            0
+        );
+
+        // 60 / 131: ListOpenContextStoredUsers.
+        let b_users = [BufferDescriptorABW {
+            address: TEST_BUF_VA,
+            size: USER_ID_ARRAY_SIZE as u64,
+            flags: 0,
+        }];
+        for cmd in [60_u32, 131] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_u0,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &b_users, &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+
+        // 110: StoreSaveDataThumbnail on acc:u0 and acc:u1 (16-byte uid + SAVE_DATA_THUMBNAIL_SIZE).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_u0,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 110, &DEFAULT_USER_ID),
+            )
+            .result,
+            ResultCode::ACC_INVALID_ARRAY_LENGTH
+        );
+        let a_thumb = [BufferDescriptorABW {
+            address: TEST_BUF_VA,
+            size: SAVE_DATA_THUMBNAIL_SIZE as u64,
+            flags: 0,
+        }];
+        for sess in [acc_u0, acc_u1] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &a_thumb, &[], &[], 110, &DEFAULT_USER_ID),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    fn acc_baas_managers() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hw_spec::PlatformFacts;
+
+        use super::{AccountService, AccountState, DEFAULT_USER_ID};
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(AccountState::new()));
+        let s0 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("acc:u0", move || {
+                Box::new(AccountService::new_u0(Arc::clone(&s0)))
+            })
+            .expect("register acc:u0");
+        let s1 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("acc:u1", move || {
+                Box::new(AccountService::new_u1(Arc::clone(&s1)))
+            })
+            .expect("register acc:u1");
+
+        let (_gh0, acc_u0) = open_direct_session(&mut kernel, &mut router, "acc:u0");
+        let (_gh1, acc_u1) = open_direct_session(&mut kernel, &mut router, "acc:u1");
+        let mut mem = MockGuestMem::new();
+
+        // 101: GetBaasAccountManagerForApplication + cmds 0,1,2,3 (no-buffer & buffered),4,130,136,160.
+        let r101 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            acc_u0,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+        );
+        assert_eq!(r101.result, ResultCode::SUCCESS);
+        let mgr_sess = resolve_move_session(&kernel, r101.move_handles[0]);
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .raw_out
+            .len()
+                >= 8
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        // Cmd 3 without buffer returns 0 cleanly.
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+            )
+            .raw_out[..4],
+            &0_u32.to_le_bytes()
+        );
+        let b_tok = [BufferDescriptorABW {
+            address: TEST_BUF_VA,
+            size: 0x100,
+            flags: 0,
+        }];
+        for cmd in [3_u32, 4, 130, 136] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    mgr_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &b_tok, &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                mgr_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 160, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        // 102: GetBaasAccountManagerForSystemService on acc:u1.
+        let r102 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            acc_u1,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 102, &DEFAULT_USER_ID),
+        );
+        assert_eq!(r102.result, ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn acc_profile_image() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hw_spec::PlatformFacts;
+
+        use super::{AccountService, AccountState, DEFAULT_PROFILE_IMAGE, DEFAULT_USER_ID};
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(AccountState::new()));
+        router
+            .registry_mut()
+            .register("acc:u0", move || {
+                Box::new(AccountService::new_u0(Arc::clone(&state)))
+            })
+            .expect("register acc:u0");
+        let (_gh0, acc_u0) = open_direct_session(&mut kernel, &mut router, "acc:u0");
+        let mut mem = MockGuestMem::new();
+
+        // IProfile::{10: GetImageSize, 11: LoadImage}.
+        let r_prof = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            acc_u0,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 5, &DEFAULT_USER_ID),
+        );
+        let prof_sess = resolve_move_session(&kernel, r_prof.move_handles[0]);
+        let r_sz = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            prof_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]),
+        );
+        assert_eq!(r_sz.result, ResultCode::SUCCESS);
+        let img_sz = u32::from_le_bytes(r_sz.raw_out[..4].try_into().expect("u32")) as usize;
+        assert_eq!(img_sz, DEFAULT_PROFILE_IMAGE.len());
+        let b_img = [BufferDescriptorABW {
+            address: TEST_BUF_VA,
+            size: img_sz as u64,
+            flags: 0,
+        }];
+        let r_img = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            prof_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b_img, &[], 11, &[]),
+        );
+        assert_eq!(r_img.result, ResultCode::SUCCESS);
+        assert_eq!(mem.read_raw(TEST_BUF_VA, img_sz), DEFAULT_PROFILE_IMAGE);
     }
 }

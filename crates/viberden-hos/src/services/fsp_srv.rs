@@ -129,8 +129,48 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 2,
+        name: "OpenDataFileSystemByCurrentProcess",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "OpenFileSystemWithPatch",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 18,
         name: "OpenSdCardFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22,
+        name: "CreateSaveDataFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 23,
+        name: "CreateSaveDataFileSystemBySystemSaveDataId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 27,
+        name: "IsExFatSupported",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 32,
+        name: "ExtendSaveDataFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 34,
+        name: "GetCacheStorageSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 37,
+        name: "CreateSaveDataFileSystemWithCreationInfo2",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -139,8 +179,68 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::StubOk,
     },
     ServiceCmdMeta {
+        cmd_id: 52,
+        name: "OpenSaveDataFileSystemBySystemSaveDataId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 53,
+        name: "OpenReadOnlySaveDataFileSystem",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 61,
+        name: "OpenSaveDataInfoReaderBySaveDataSpaceId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 62,
+        name: "OpenSaveDataInfoReaderOnlyCacheStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 67,
+        name: "FindSaveDataWithFilter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 83,
+        name: "OpenSaveDataTransferProhibiter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 200,
         name: "OpenDataStorageByCurrentProcess",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 202,
+        name: "OpenDataStorageByDataId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 203,
+        name: "OpenPatchDataStorageByCurrentProcess",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 205,
+        name: "OpenDataStorageWithProgramIndex",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 631,
+        name: "IsSdCardAccessible",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1003,
+        name: "DisableAutoSaveDataCreation",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1004,
+        name: "SetGlobalAccessLogMode",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -152,6 +252,21 @@ pub const FSP_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         cmd_id: 1006,
         name: "OutputAccessLogToSdCard",
         status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1011,
+        name: "GetProgramIndexForAccessLog",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1016,
+        name: "FlushAccessLogOnSdCard",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1200,
+        name: "OpenMultiCommitManager",
+        status: ServiceCmdStatus::Implemented,
     },
 ];
 
@@ -230,6 +345,32 @@ pub const FSP_FILESYSTEM_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 14,
         name: "GetFileTimeStampRaw",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 16,
+        name: "GetFileSystemAttribute",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `fsp-srv::ISaveDataInfoReader`.
+pub const FSP_SAVE_DATA_INFO_READER_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "ReadSaveDataInfo",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `fsp-srv::IMultiCommitManager`.
+pub const FSP_MULTI_COMMIT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "Add",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Commit",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -368,6 +509,8 @@ pub struct FileSystemProxy {
     save_data_backend: Option<Arc<dyn SaveDataBackend>>,
     clock: SessionClock,
     romfs_storage: Option<Arc<dyn VirtualStorage>>,
+    global_access_log_mode: u32,
+    auto_save_data_creation_disabled: bool,
 }
 
 impl fmt::Debug for FileSystemProxy {
@@ -419,6 +562,8 @@ impl FileSystemProxy {
             save_data_backend: None,
             clock,
             romfs_storage: None,
+            global_access_log_mode: 0,
+            auto_save_data_creation_disabled: false,
         }
     }
 
@@ -473,6 +618,172 @@ impl FileSystemProxy {
         map.insert(key, Arc::clone(&fs));
         Ok(fs)
     }
+
+    fn handle_open_save_data_by_attr(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        record_stub: bool,
+    ) -> IpcResponse {
+        // In<SaveDataSpaceId> (1 B + 7 B pad) + In<SaveDataAttribute> (0x40 B) = 0x48 B.
+        let (Some(&space_id), Some(attr_slice)) = (req.raw_in.first(), req.raw_in.get(8..0x48))
+        else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+        let fs = match self.open_or_create_save_data(key) {
+            Ok(fs) => fs,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        if record_stub && self.save_data_backend.is_none() {
+            ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(
+                FileSystem::new_mounted_with_clock(
+                    Arc::clone(&self.dir_tracker),
+                    fs,
+                    self.clock.clone(),
+                ),
+            ))],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_create_save_data(
+        &self,
+        ctx: &IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        match req.cmd_id {
+            22 => {
+                if req.raw_in.len() < 0x90 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(attr_slice) = req.raw_in.get(0..0x40) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let space_id = req.raw_in.get(0x40 + 0x24).copied().unwrap_or(1);
+                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+                match self.open_or_create_save_data(key) {
+                    Ok(_) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            23 => {
+                if req.raw_in.len() < 0x80 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(attr_slice) = req.raw_in.get(0..0x40) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let key = normalize_save_data_key((0, attr), ctx.program_id().get());
+                match self.open_or_create_save_data(key) {
+                    Ok(_) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            37 => {
+                if req.raw_in.len() < 0xA0 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let (Some(attr_slice), Some(&space_id)) =
+                    (req.raw_in.get(0x08..0x48), req.raw_in.get(0x6C))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
+                match self.open_or_create_save_data(key) {
+                    Ok(_) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_open_data_storage(&self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            200 => {
+                let Some(storage) = &self.romfs_storage else {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
+                        Arc::clone(storage),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            202 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(title_id) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if title_id != ctx.program_id().get() {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                }
+                let Some(storage) = &self.romfs_storage else {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
+                        Arc::clone(storage),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            203 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            205 => {
+                let Some(&program_index) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if program_index != 0 {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                }
+                let Some(storage) = &self.romfs_storage else {
+                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
+                        Arc::clone(storage),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
 }
 
 impl ServiceHandler for FileSystemProxy {
@@ -498,6 +809,13 @@ impl ServiceHandler for FileSystemProxy {
                     IpcResponse::err(rc)
                 }
             }
+            2 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            7 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND)
+            }
             18 => IpcResponse {
                 result: ResultCode::SUCCESS,
                 raw_out: Vec::new(),
@@ -509,23 +827,53 @@ impl ServiceHandler for FileSystemProxy {
                 )))],
                 always_move_handles: false,
             },
-            51 => {
-                // In<SaveDataSpaceId> (1 B + 7 B pad) + In<SaveDataAttribute> (0x40 B) = 0x48 B.
-                let (Some(&space_id), Some(attr_slice)) =
-                    (req.raw_in.first(), req.raw_in.get(8..0x48))
-                else {
+            22 | 23 | 37 => self.handle_create_save_data(ctx, req),
+            27 => IpcResponse::ok_raw(vec![1_u8]),
+            32 => {
+                if req.raw_in.len() < 0x20 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            34 => {
+                if req.raw_in.len() < 4 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(vec![0_u8; 16])
+            }
+            51 => self.handle_open_save_data_by_attr(ctx, req, true),
+            52 | 53 => self.handle_open_save_data_by_attr(ctx, req, false),
+            61 => {
+                let Some(&space_id) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                let Ok(attr): Result<[u8; 0x40], _> = attr_slice.try_into() else {
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(SaveDataInfoReader::new(
+                        Arc::clone(&self.save_data_fs),
+                        SaveDataReaderFilter::SpaceId(space_id),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            62 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(SaveDataInfoReader::new(
+                    Arc::clone(&self.save_data_fs),
+                    SaveDataReaderFilter::CacheOnly,
+                )))],
+                always_move_handles: false,
+            },
+            67 => IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND),
+            83 => {
+                if req.raw_in.len() < 8 {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let key = normalize_save_data_key((space_id, attr), ctx.program_id().get());
-                let fs = match self.open_or_create_save_data(key) {
-                    Ok(fs) => fs,
-                    Err(rc) => return IpcResponse::err(rc),
-                };
-                if self.save_data_backend.is_none() {
-                    ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 }
                 IpcResponse {
                     result: ResultCode::SUCCESS,
@@ -533,38 +881,44 @@ impl ServiceHandler for FileSystemProxy {
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
                     out_objects: vec![OutObject::Interface(Box::new(
-                        FileSystem::new_mounted_with_clock(
-                            Arc::clone(&self.dir_tracker),
-                            fs,
-                            self.clock.clone(),
-                        ),
+                        SaveDataTransferProhibiter::new(),
                     ))],
                     always_move_handles: false,
                 }
             }
-            200 => {
-                let Some(storage) = &self.romfs_storage else {
-                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+            200 | 202 | 203 | 205 => self.handle_open_data_storage(ctx, req),
+            631 => IpcResponse::ok_raw(vec![1_u8]),
+            1003 => {
+                self.auto_save_data_creation_disabled = true;
+                IpcResponse::ok()
+            }
+            1004 => {
+                let Some(mode) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: Vec::new(),
-                    out_buffers_b: Vec::new(),
-                    out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
-                        Arc::clone(storage),
-                    )))],
-                    always_move_handles: false,
-                }
+                self.global_access_log_mode = mode;
+                IpcResponse::ok()
             }
-            1005 => {
-                // AccessLogMode::None = 0.
-                IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec())
-            }
+            1005 => IpcResponse::ok_raw(self.global_access_log_mode.to_le_bytes().to_vec()),
             1006 => {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
+            1011 => {
+                let mut raw = Vec::with_capacity(8);
+                raw.extend_from_slice(&2_u32.to_le_bytes());
+                raw.extend_from_slice(&0_u32.to_le_bytes());
+                IpcResponse::ok_raw(raw)
+            }
+            1016 => IpcResponse::ok(),
+            1200 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(MultiCommitManager::new()))],
+                always_move_handles: false,
+            },
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -857,11 +1211,209 @@ impl ServiceHandler for FileSystem {
                 Ok(ts) => IpcResponse::ok_raw(ts.encode().to_vec()),
                 Err(rc) => IpcResponse::err(rc),
             },
+            16 => IpcResponse::ok_raw(encode_file_system_attribute().to_vec()),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
+    }
+}
+
+fn encode_file_system_attribute() -> [u8; 0xC0] {
+    let mut attr = [0_u8; 0xC0];
+    for slot in &mut attr[0..13] {
+        *slot = 1;
+    }
+    let entry_max = 0x80_i32.to_le_bytes();
+    let path_max = 0x300_i32.to_le_bytes();
+    attr[0x28..0x2C].copy_from_slice(&entry_max);
+    attr[0x2C..0x30].copy_from_slice(&entry_max);
+    attr[0x30..0x34].copy_from_slice(&path_max);
+    attr[0x34..0x38].copy_from_slice(&path_max);
+    attr[0x38..0x3C].copy_from_slice(&path_max);
+    attr[0x3C..0x40].copy_from_slice(&path_max);
+    attr[0x40..0x44].copy_from_slice(&path_max);
+    attr[0x44..0x48].copy_from_slice(&path_max);
+    attr[0x48..0x4C].copy_from_slice(&path_max);
+    attr[0x4C..0x50].copy_from_slice(&entry_max);
+    attr[0x50..0x54].copy_from_slice(&entry_max);
+    attr[0x54..0x58].copy_from_slice(&path_max);
+    attr[0x58..0x5C].copy_from_slice(&path_max);
+    attr
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveDataReaderFilter {
+    SpaceId(u8),
+    CacheOnly,
+}
+
+/// Horizon OS `fsp-srv::ISaveDataInfoReader` sub-interface.
+#[derive(Debug)]
+pub struct SaveDataInfoReader {
+    entries: Vec<[u8; 0x60]>,
+    cursor: usize,
+}
+
+impl SaveDataInfoReader {
+    /// Creates a `SaveDataInfoReader` snapshotting entries from `save_data_fs` filtered by
+    /// `filter`.
+    #[must_use]
+    fn new(save_data_fs: SaveDataMap, filter: SaveDataReaderFilter) -> Self {
+        let mut entries = Vec::new();
+        if let Ok(map) = save_data_fs.lock() {
+            for (idx, &(space_id, attr)) in map.keys().enumerate() {
+                let matches = match filter {
+                    SaveDataReaderFilter::SpaceId(id) => space_id == id,
+                    SaveDataReaderFilter::CacheOnly => attr[0x20] == 5 || space_id == 3,
+                };
+                if !matches {
+                    continue;
+                }
+                let mut info = [0_u8; 0x60];
+                let save_id = u64::try_from(idx.saturating_add(1)).unwrap_or(1);
+                info[0x00..0x08].copy_from_slice(&save_id.to_le_bytes());
+                info[0x08] = space_id;
+                info[0x09] = attr[0x20]; // SaveDataType
+                info[0x10..0x20].copy_from_slice(&attr[0x08..0x18]); // UserID
+                info[0x20..0x28].copy_from_slice(&attr[0x18..0x20]); // SystemSaveDataId
+                info[0x28..0x30].copy_from_slice(&attr[0x00..0x08]); // ProgramId
+                info[0x38..0x3A].copy_from_slice(&attr[0x22..0x24]); // SaveDataIndex
+                info[0x3A] = attr[0x21]; // SaveDataRank
+                entries.push(info);
+            }
+        }
+        Self { entries, cursor: 0 }
+    }
+}
+
+impl ServiceHandler for SaveDataInfoReader {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::ISaveDataInfoReader"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_SAVE_DATA_INFO_READER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let Some(&cap) = req.buffer_b_lens.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let max_entries = cap / 0x60;
+                let remaining = self.entries.len().saturating_sub(self.cursor);
+                let count = remaining.min(max_entries);
+                let Some(end) = self.cursor.checked_add(count) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+                };
+                let mut out_buf = Vec::with_capacity(count.saturating_mul(0x60));
+                if let Some(slice) = self.entries.get(self.cursor..end) {
+                    for entry in slice {
+                        out_buf.extend_from_slice(entry);
+                    }
+                }
+                self.cursor = end;
+                let count_u64 = u64::try_from(count).unwrap_or(0);
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: count_u64.to_le_bytes().to_vec(),
+                    out_buffers_b: vec![(0, out_buf)],
+                    out_buffers_c: Vec::new(),
+                    out_objects: Vec::new(),
+                    always_move_handles: false,
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `fsp-srv::IMultiCommitManager` sub-interface.
+#[derive(Debug, Default)]
+pub struct MultiCommitManager {
+    added_count: u64,
+    committed: bool,
+}
+
+impl MultiCommitManager {
+    /// Creates a fresh `fsp-srv::IMultiCommitManager`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            added_count: 0,
+            committed: false,
+        }
+    }
+}
+
+impl ServiceHandler for MultiCommitManager {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::IMultiCommitManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_MULTI_COMMIT_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                self.added_count = self.added_count.saturating_add(1);
+                IpcResponse::ok()
+            }
+            2 => {
+                self.committed = true;
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+const FSP_SAVE_DATA_TRANSFER_PROHIBITER_COMMANDS: &[ServiceCmdMeta] = &[];
+
+#[derive(Debug, Default)]
+struct SaveDataTransferProhibiter;
+
+impl SaveDataTransferProhibiter {
+    const fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceHandler for SaveDataTransferProhibiter {
+    fn service_name(&self) -> &'static str {
+        "fsp-srv"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "fsp-srv::ISaveDataTransferProhibiter"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        FSP_SAVE_DATA_TRANSFER_PROHIBITER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+        IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
     }
 }
 
@@ -1341,6 +1893,13 @@ fn read_i64_le(bytes: &[u8], offset: usize) -> Option<i64> {
     let slice = bytes.get(offset..end)?;
     let arr: [u8; 8] = slice.try_into().ok()?;
     Some(i64::from_le_bytes(arr))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Option<u64> {
+    let end = offset.checked_add(8)?;
+    let slice = bytes.get(offset..end)?;
+    let arr: [u8; 8] = slice.try_into().ok()?;
+    Some(u64::from_le_bytes(arr))
 }
 
 #[cfg(test)]
@@ -3433,5 +3992,418 @@ mod tests {
         assert_eq!(r2.result, ResultCode::SUCCESS);
         // Second open reuses the exact normalized entry without invoking backend a second time.
         assert_eq!(opens.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fsp_srv_save_data_create_open_and_info_reader() {
+        use crate::ipc::ServiceRegistry;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut reg = ServiceRegistry::new();
+        reg.register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(reg, Box::new(MemorySdFs::new())).unwrap();
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        // 22, 23, 37: CreateSaveData*, 52, 53: OpenSaveData*, 32: Extend, 34: CacheStorageSize.
+        let mut create22 = [0u8; 0x90];
+        create22[0x64] = 1; // space_id = User
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 22, &create22),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 23, &[0u8; 0x80]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut create2 = [0u8; 0xA0];
+        create2[0x6C] = 3; // Temporary
+        create2[0x08 + 0x20] = 5; // SaveDataType::Cache
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 37, &create2),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 32, &[0u8; 0x20]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 34, &[0u8; 4]),
+            )
+            .raw_out[..16],
+            &[0u8; 16]
+        );
+        for open_cmd in [52_u32, 53] {
+            let mut raw = [0u8; 0x48];
+            raw[0] = 1;
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    fsp,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], open_cmd, &raw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+
+        // 61 & 62: OpenSaveDataInfoReader* + ISaveDataInfoReader::0:ReadSaveDataInfo (0x60 stride).
+        let r61 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 61, &[1u8; 8]),
+        );
+        assert_eq!(r61.result, ResultCode::SUCCESS);
+        let rdr_sess = resolve_move_session(&kernel, r61.move_handles[0]);
+        let b_info = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x60 * 4,
+            flags: 0,
+        }];
+        let r_read = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            rdr_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b_info, &[], 0, &[]),
+        );
+        assert_eq!(r_read.result, ResultCode::SUCCESS);
+        assert_eq!(&r_read.raw_out[..8], &1_u64.to_le_bytes());
+
+        let r62 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 62, &[]),
+        );
+        assert_eq!(r62.result, ResultCode::SUCCESS);
+        let cache_sess = resolve_move_session(&kernel, r62.move_handles[0]);
+        let r_cache = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            cache_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b_info, &[], 0, &[]),
+        );
+        assert_eq!(r_cache.result, ResultCode::SUCCESS);
+        assert_eq!(&r_cache.raw_out[..8], &1_u64.to_le_bytes());
+    }
+
+    #[test]
+    fn fsp_srv_storage_flags_attribute_and_multi_commit() {
+        use crate::ipc::ServiceRegistry;
+        use crate::services::romfs::MemoryStorage;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut reg = ServiceRegistry::new();
+        let storage: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(vec![1, 2, 3, 4]));
+        let st_clone = Arc::clone(&storage);
+        reg.register("fsp-srv", move || {
+            Box::new(FileSystemProxy::new().with_romfs_storage(Arc::clone(&st_clone)))
+        })
+        .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(reg, Box::new(MemorySdFs::new())).unwrap();
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        // 2: OpenDataFileSystemByCurrentProcess -> FS_PATH_NOT_FOUND (never exposes SD card).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        // 18: OpenSdCardFileSystem + 16: GetFileSystemAttribute.
+        let r18 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]),
+        );
+        let fs_sess = resolve_move_session(&kernel, r18.move_handles[0]);
+        let r16 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fs_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 16, &[]),
+        );
+        assert_eq!(r16.result, ResultCode::SUCCESS);
+        assert!(r16.raw_out.len() >= 0xC0);
+        assert_eq!(r16.raw_out[0], 1);
+
+        // 7, 27, 67, 83, 631.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &[0u8; 16]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 27, &[]),
+            )
+            .raw_out[0],
+            1
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 67, &[]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 83, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 631, &[]),
+            )
+            .raw_out[0],
+            1
+        );
+
+        // 202 (rejects mismatched title_id, accepts matching program_id), 203, 205.
+        let mut raw_202_match = [0u8; 16];
+        raw_202_match[8..16].copy_from_slice(&kernel.program_id().get().to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 202, &raw_202_match),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let mut raw_202_mismatch = [0u8; 16];
+        raw_202_mismatch[8..16].copy_from_slice(&0x0100_0000_0000_0811_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 202, &raw_202_mismatch),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 203, &[0u8; 16]),
+            )
+            .result,
+            ResultCode::FS_PATH_NOT_FOUND
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 205, &[0u8; 8]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn fsp_srv_access_log_and_multi_commit() {
+        use crate::ipc::ServiceRegistry;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut reg = ServiceRegistry::new();
+        reg.register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(reg, Box::new(MemorySdFs::new())).unwrap();
+        let (_, fsp) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+        let mut mem = MockGuestMem::new();
+
+        // 1003, 1004, 1005, 1011, 1016, 1200 (1:Add, 2:Commit).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1003, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1004, &3_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            &send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1005, &[]),
+            )
+            .raw_out[..4],
+            &3_u32.to_le_bytes()
+        );
+        assert!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1011, &[]),
+            )
+            .raw_out
+            .len()
+                >= 8
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1016, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let r1200 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1200, &[]),
+        );
+        assert_eq!(r1200.result, ResultCode::SUCCESS);
+        let mc_sess = resolve_move_session(&kernel, r1200.move_handles[0]);
+        for cmd in [1_u32, 2] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    mc_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
     }
 }

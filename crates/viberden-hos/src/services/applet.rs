@@ -24,6 +24,7 @@ use crate::ipc::{
     ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::acc::DEFAULT_USER_ID;
 use crate::services::set::LANG_EN_US;
 use crate::services::stubs::ApmState;
 use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
@@ -53,6 +54,120 @@ pub const AM_INVALID_OFFSET: ResultCode = match ResultCode::from_parts(128, 503)
     Some(rc) => rc,
     None => ResultCode::KERNEL_INVALID_ARGUMENT,
 };
+/// AM `ResultInvalidStorageType` (`module = 128, desc = 511`).
+pub const AM_INVALID_STORAGE_TYPE: ResultCode = match ResultCode::from_parts(128, 511) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_ARGUMENT,
+};
+/// AM `ResultFatalSectionCountImbalance` (`module = 128, desc = 512`).
+pub const AM_FATAL_SECTION_IMBALANCE: ResultCode = match ResultCode::from_parts(128, 512) {
+    Some(rc) => rc,
+    None => ResultCode::KERNEL_INVALID_STATE,
+};
+
+/// Horizon OS `AppletMessage::DetectShortPressingHomeButton` (`20`, `am_types.h`).
+pub const APPLET_MESSAGE_SHORT_PRESS_HOME_BUTTON: u32 = 20;
+/// Horizon OS `AppletMessage::StartupLogoDisappeared` (`95`, `am_types.h`).
+pub const APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED: u32 = 95;
+
+/// Horizon OS library applet identifiers (`Service::AM::AppletId`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppletId {
+    /// None (`0x00`).
+    None = 0x00,
+    /// Application (`0x01`).
+    Application = 0x01,
+    /// OverlayDisplay (`0x02`).
+    OverlayDisplay = 0x02,
+    /// QLaunch (`0x03`).
+    QLaunch = 0x03,
+    /// Starter (`0x04`).
+    Starter = 0x04,
+    /// Auth (`0x0A`).
+    Auth = 0x0A,
+    /// Cabinet (`0x0B`).
+    Cabinet = 0x0B,
+    /// Controller (`0x0C`).
+    Controller = 0x0C,
+    /// DataErase (`0x0D`).
+    DataErase = 0x0D,
+    /// Error (`0x0E`).
+    Error = 0x0E,
+    /// NetConnect (`0x0F`).
+    NetConnect = 0x0F,
+    /// ProfileSelect (`0x10`).
+    ProfileSelect = 0x10,
+    /// SoftwareKeyboard (`0x11`).
+    SoftwareKeyboard = 0x11,
+    /// MiiEdit (`0x12`).
+    MiiEdit = 0x12,
+    /// Web (`0x13`).
+    Web = 0x13,
+    /// Shop (`0x14`).
+    Shop = 0x14,
+    /// PhotoViewer (`0x15`).
+    PhotoViewer = 0x15,
+    /// Settings (`0x16`).
+    Settings = 0x16,
+    /// OfflineWeb (`0x17`).
+    OfflineWeb = 0x17,
+    /// LoginShare (`0x18`).
+    LoginShare = 0x18,
+    /// WebAuth (`0x19`).
+    WebAuth = 0x19,
+    /// MyPage (`0x1A`).
+    MyPage = 0x1A,
+    /// ControllerNative (`0x0100_000C`).
+    ControllerNative = 0x0100_000C,
+    /// SoftwareKeyboardNative (`0x0102_0011`).
+    SoftwareKeyboardNative = 0x0102_0011,
+}
+
+impl AppletId {
+    /// Decodes a raw `u32` wire applet ID into [`AppletId`] if recognized.
+    #[must_use]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0x00 => Some(Self::None),
+            0x01 => Some(Self::Application),
+            0x02 => Some(Self::OverlayDisplay),
+            0x03 => Some(Self::QLaunch),
+            0x04 => Some(Self::Starter),
+            0x0A => Some(Self::Auth),
+            0x0B => Some(Self::Cabinet),
+            0x0C => Some(Self::Controller),
+            0x0D => Some(Self::DataErase),
+            0x0E => Some(Self::Error),
+            0x0F => Some(Self::NetConnect),
+            0x10 => Some(Self::ProfileSelect),
+            0x11 => Some(Self::SoftwareKeyboard),
+            0x12 => Some(Self::MiiEdit),
+            0x13 => Some(Self::Web),
+            0x14 => Some(Self::Shop),
+            0x15 => Some(Self::PhotoViewer),
+            0x16 => Some(Self::Settings),
+            0x17 => Some(Self::OfflineWeb),
+            0x18 => Some(Self::LoginShare),
+            0x19 => Some(Self::WebAuth),
+            0x1A => Some(Self::MyPage),
+            0x0100_000C => Some(Self::ControllerNative),
+            0x0102_0011 => Some(Self::SoftwareKeyboardNative),
+            _ => None,
+        }
+    }
+
+    /// Maps native applet aliases (`ControllerNative`, `SoftwareKeyboardNative`) to their base
+    /// frontend [`AppletId`].
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        match self {
+            Self::ControllerNative => Self::Controller,
+            Self::SoftwareKeyboardNative => Self::SoftwareKeyboard,
+            other => other,
+        }
+    }
+}
 
 /// Horizon OS applet operation mode (`ICommonStateGetter::GetOperationMode`).
 #[repr(u8)]
@@ -196,6 +311,42 @@ pub struct AppletState {
     pub friend_invitation_channel: Vec<Vec<u8>>,
     /// LIFO notification storage channel.
     pub notification_channel: Vec<Vec<u8>>,
+    /// General channel storages pushed via `ICommonStateGetter::PushToGeneralChannel`.
+    pub general_channel: Vec<Vec<u8>>,
+    /// Active fatal section nesting depth (`ISelfController::EnterFatalSection` / `LeaveFatalSection`).
+    pub fatal_section_count: u32,
+    /// Whether application exit is locked (`ISelfController::LockExit` / `UnlockExit`).
+    pub exit_locked: bool,
+    /// Screenshot permission (`ISelfController::SetScreenShotPermission`).
+    pub screenshot_permission: u32,
+    /// Album image orientation (`ISelfController::SetAlbumImageOrientation`).
+    pub album_image_orientation: u32,
+    /// Whether applet handles request-to-display (`ISelfController::SetHandlesRequestToDisplay`).
+    pub handles_request_to_display: bool,
+    /// Whether `ISelfController::ApproveToDisplay` was called.
+    pub approved_to_display: bool,
+    /// Media playback state (`ISelfController::SetMediaPlaybackState` / `IApplicationFunctions::SetMediaPlaybackStateForApplication`).
+    pub media_playback_state: bool,
+    /// Album image taken notification flag (`ISelfController::SetAlbumImageTakenNotificationEnabled`).
+    pub album_image_taken_notification_enabled: bool,
+    /// Record volume muted flag (`ISelfController::SetRecordVolumeMuted`).
+    pub record_volume_muted: bool,
+    /// Whether long-pressing HOME is blocked (`BeginBlockingHomeButton*`).
+    pub home_button_long_pressed_blocked: bool,
+    /// Whether HOME double-click blocking is active (`BeginBlockingHomeButton`).
+    pub home_button_double_click_enabled: bool,
+    /// Game play recording state (`IApplicationFunctions::SetGamePlayRecordingState`).
+    pub game_play_recording_state: u32,
+    /// Crash report enabled flag (`IApplicationFunctions::EnableApplicationCrashReport`).
+    pub application_crash_report_enabled: bool,
+    /// Whether `IApplicationFunctions::PrepareForJit` was called.
+    pub jit_prepared: bool,
+    /// Applet window visibility (`IWindowController::SetAppletWindowVisibility`).
+    pub window_visible: bool,
+    /// Applet GPU time slice in nanoseconds (`IWindowController::SetAppletGpuTimeSlice`).
+    pub gpu_time_slice_ns: i64,
+    /// Shared library-applet launchable event (`ISelfController::GetLibraryAppletLaunchableEvent`).
+    library_applet_launchable_event: AppletSystemEventState,
     /// Shared per-session display state used by `ISelfController::CreateManagedDisplayLayer`.
     pub vi_state: Arc<Mutex<ViState>>,
     /// Shared per-session APM state updated by `ICommonStateGetter::SetCpuBoostMode`.
@@ -286,6 +437,28 @@ impl AppletState {
             preselected_user_channel: Vec::new(),
             friend_invitation_channel: Vec::new(),
             notification_channel: Vec::new(),
+            general_channel: Vec::new(),
+            fatal_section_count: 0,
+            exit_locked: false,
+            screenshot_permission: 0,
+            album_image_orientation: 0,
+            handles_request_to_display: false,
+            approved_to_display: false,
+            media_playback_state: false,
+            album_image_taken_notification_enabled: false,
+            record_volume_muted: false,
+            home_button_long_pressed_blocked: false,
+            home_button_double_click_enabled: false,
+            game_play_recording_state: 0,
+            application_crash_report_enabled: false,
+            jit_prepared: false,
+            window_visible: true,
+            gpu_time_slice_ns: 0,
+            library_applet_launchable_event: AppletSystemEventState {
+                focus_state_changed_pending: false,
+                handle: None,
+                holders: 0,
+            },
             vi_state,
             apm_state,
         }
@@ -462,6 +635,11 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 20,
+        name: "PushToGeneralChannel",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 30,
         name: "GetHomeButtonReaderLockAccessor",
         status: ServiceCmdStatus::Implemented,
@@ -537,6 +715,11 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 80,
+        name: "PerformSystemButtonPressingIfInFocus",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 100,
         name: "SetHandlingHomeButtonShortPressedEnabled",
         status: ServiceCmdStatus::Implemented,
@@ -544,6 +727,11 @@ pub const COMMON_STATE_GETTER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 120,
         name: "GetAppletLaunchedHistory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 130,
+        name: "EnableStartupLogoDisappearedMessage",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -634,6 +822,41 @@ pub const AUDIO_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
 /// Static command table for `am::ISelfController`.
 pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Exit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "LockExit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "UnlockExit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "EnterFatalSection",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "LeaveFatalSection",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "GetLibraryAppletLaunchableEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "SetScreenShotPermission",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 11,
         name: "SetOperationModeChangedNotification",
         status: ServiceCmdStatus::Implemented,
@@ -654,13 +877,48 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 15,
+        name: "SetScreenShotAppletIdentityInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 16,
         name: "SetOutOfFocusSuspendingEnabled",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 19,
+        name: "SetAlbumImageOrientation",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 40,
         name: "CreateManagedDisplayLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 44,
+        name: "CreateManagedDisplaySeparableLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 50,
+        name: "SetHandlesRequestToDisplay",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 51,
+        name: "ApproveToDisplay",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "OverrideAutoSleepTimeAndDimmingTime",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 61,
+        name: "SetMediaPlaybackState",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -674,6 +932,16 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 65,
+        name: "ReportUserIsActive",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 67,
+        name: "IsIlluminanceAvailable",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 68,
         name: "SetAutoSleepDisabled",
         status: ServiceCmdStatus::Implemented,
@@ -684,6 +952,11 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 72,
+        name: "SetInputDetectionPolicy",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 90,
         name: "GetAccumulatedSuspendedTickValue",
         status: ServiceCmdStatus::Implemented,
@@ -691,6 +964,21 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 91,
         name: "GetAccumulatedSuspendedTickChangedEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "SetAlbumImageTakenNotificationEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 120,
+        name: "SaveCurrentScreenshot",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 130,
+        name: "SetRecordVolumeMuted",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -707,6 +995,70 @@ pub const WINDOW_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "AcquireForegroundRights",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "ReleaseForegroundRights",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "RejectToChangeIntoBackground",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20,
+        name: "SetAppletWindowVisibility",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 21,
+        name: "SetAppletGpuTimeSlice",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::IDisplayController`.
+pub const DISPLAY_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "TakeScreenShotOfOwnLayer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20,
+        name: "ClearCaptureBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 22,
+        name: "AcquireLastApplicationCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 23,
+        name: "ReleaseLastApplicationCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 24,
+        name: "AcquireLastForegroundCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 25,
+        name: "ReleaseLastForegroundCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 26,
+        name: "AcquireCallerAppletCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 27,
+        name: "ReleaseCallerAppletCaptureSharedBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `am::IApplicationFunctions`.
@@ -714,6 +1066,11 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 1,
         name: "PopLaunchParameter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20,
+        name: "EnsureSaveData",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -727,8 +1084,113 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 23,
+        name: "GetDisplayVersion",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 25,
+        name: "ExtendSaveData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 26,
+        name: "GetSaveDataSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 27,
+        name: "CreateCacheStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 28,
+        name: "GetSaveDataSizeMax",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 29,
+        name: "GetCacheStorageMax",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 30,
+        name: "BeginBlockingHomeButtonShortAndLongPressed",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 31,
+        name: "EndBlockingHomeButtonShortAndLongPressed",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 32,
+        name: "BeginBlockingHomeButton",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 33,
+        name: "EndBlockingHomeButton",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 40,
         name: "NotifyRunning",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 50,
+        name: "GetPseudoDeviceId",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "SetMediaPlaybackStateForApplication",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 65,
+        name: "IsGamePlayRecordingSupported",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 66,
+        name: "InitializeGamePlayRecording",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 67,
+        name: "SetGamePlayRecordingState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 90,
+        name: "EnableApplicationCrashReport",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "InitializeApplicationCopyrightFrameBuffer",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "SetApplicationCopyrightImage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 102,
+        name: "SetApplicationCopyrightVisibility",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 110,
+        name: "QueryApplicationPlayStatistics",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 111,
+        name: "QueryApplicationPlayStatisticsByUid",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -776,21 +1238,173 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
         name: "GetHealthWarningDisappearedSystemEvent",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 1001,
+        name: "PrepareForJit",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `am::ILibraryAppletCreator`.
-pub const LIBRARY_APPLET_CREATOR_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
-    cmd_id: 10,
-    name: "CreateStorage",
-    status: ServiceCmdStatus::Implemented,
-}];
+pub const LIBRARY_APPLET_CREATOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "CreateLibraryApplet",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "CreateLibraryAppletEx",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "CreateStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "CreateTransferMemoryStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "CreateHandleStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::ILibraryAppletAccessor`.
+pub const LIBRARY_APPLET_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetAppletStateChangedEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "IsCompleted",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "Start",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 20,
+        name: "RequestExit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 25,
+        name: "Terminate",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 30,
+        name: "GetResult",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 50,
+        name: "SetOutOfFocusApplicationSuspendingEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "PresetLibraryAppletGpuTimeSliceZero",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 90,
+        name: "Unknown90",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "PushInData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "PopOutData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 103,
+        name: "PushInteractiveInData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 104,
+        name: "PopInteractiveOutData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 105,
+        name: "GetPopOutDataEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 106,
+        name: "GetPopInteractiveOutDataEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 110,
+        name: "NeedsToExitProcess",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 120,
+        name: "GetLibraryAppletInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 150,
+        name: "RequestForAppletToGetForeground",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 160,
+        name: "GetIndirectLayerConsumerHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 170,
+        name: "Unknown170",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
 
 /// Static command table for `am::IStorage`.
-pub const STORAGE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
-    cmd_id: 0,
-    name: "Open",
-    status: ServiceCmdStatus::Implemented,
-}];
+pub const STORAGE_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Open",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "OpenTransferStorage",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::ITransferStorageAccessor`.
+pub const TRANSFER_STORAGE_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetSize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
 
 /// Static command table for `am::IStorageAccessor`.
 pub const STORAGE_ACCESSOR_COMMANDS: &[ServiceCmdMeta] = &[
@@ -1011,10 +1625,7 @@ impl ServiceHandler for ApplicationProxy {
             1 => Box::new(SelfController::new(self.service, Arc::clone(&self.state))),
             2 => Box::new(WindowController::new(self.service, Arc::clone(&self.state))),
             3 => Box::new(AudioController::new(self.service, Arc::clone(&self.state))),
-            4 => Box::new(EmptyAppletSubInterface::new(
-                self.service,
-                "am::IDisplayController",
-            )),
+            4 => Box::new(DisplayController::new(self.service, Arc::clone(&self.state))),
             11 => Box::new(LibraryAppletCreator::new(self.service)),
             20 => Box::new(ApplicationFunctions::new(
                 self.service,
@@ -1324,6 +1935,25 @@ impl ServiceHandler for CommonStateGetter {
                 let initial = s.sleep_lock_acquired;
                 (&mut s.sleep_lock_event, initial)
             }),
+            20 => {
+                let Some(storage) = ctx
+                    .resolve_input_object_any(req, 0)
+                    .and_then(|any| any.downcast_ref::<AppletStorage>())
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
+                };
+                let Ok(data) = storage.snapshot_bytes() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.general_channel.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                guard.general_channel.push(data);
+                IpcResponse::ok()
+            }
             30 => self.make_lock_accessor(),
             31 | 32 => {
                 if read_u32_le(req.raw_in, 0).is_none() {
@@ -1356,10 +1986,41 @@ impl ServiceHandler for CommonStateGetter {
             ),
             66 => self.handle_set_cpu_boost_mode(req),
             68 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
+            80 => {
+                let Some(button_type) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if button_type == 1 && !guard.home_button_short_pressed_blocked {
+                    if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                        return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                    }
+                    guard
+                        .message_queue
+                        .push_back(APPLET_MESSAGE_SHORT_PRESS_HOME_BUTTON);
+                    guard.sync_system_event(ctx);
+                }
+                IpcResponse::ok()
+            }
             100 => {
                 self.handle_bool_state_cmd(req, |s, en| s.home_button_short_pressed_blocked = !en)
             }
             120 => Self::handle_applet_launched_history(req),
+            130 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.message_queue.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                guard
+                    .message_queue
+                    .push_back(APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED);
+                guard.sync_system_event(ctx);
+                IpcResponse::ok()
+            }
             200 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
             300 => IpcResponse::ok_raw(PLATFORM_REGION_GLOBAL.to_le_bytes().to_vec()),
             900 => self.handle_unit_state_cmd(|s| {
@@ -1609,6 +2270,7 @@ pub struct SelfController {
     state: Arc<Mutex<AppletState>>,
     created_layers: Vec<u64>,
     accumulated_suspended_tick_event: Option<KernelObjectHandle>,
+    library_applet_launchable_event: Option<KernelObjectHandle>,
 }
 
 impl SelfController {
@@ -1620,62 +2282,105 @@ impl SelfController {
             state,
             created_layers: Vec::new(),
             accumulated_suspended_tick_event: None,
+            library_applet_launchable_event: None,
         }
     }
-    fn handle_create_managed_display_layer(&mut self, ctx: &IpcContext<'_>) -> IpcResponse {
+
+    fn create_vi_layer(&mut self, ctx: &IpcContext<'_>) -> Result<u64, ResultCode> {
         let vi_state = {
             let Ok(guard) = self.state.lock() else {
-                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                return Err(ResultCode::KERNEL_INVALID_STATE);
             };
             guard.vi_state()
         };
         let layer_id = {
             let Ok(mut vi_guard) = vi_state.lock() else {
-                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                return Err(ResultCode::KERNEL_INVALID_STATE);
             };
-            match vi_guard.create_managed_layer(DEFAULT_DISPLAY_ID, ctx.process_id()) {
-                Ok(id) => id,
-                Err(rc) => return IpcResponse::err(rc),
-            }
+            vi_guard.create_managed_layer(DEFAULT_DISPLAY_ID, ctx.process_id())?
         };
         self.created_layers.push(layer_id);
-        IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec())
-    }
-}
-
-impl ServiceHandler for SelfController {
-    fn service_name(&self) -> &'static str {
-        self.service
+        Ok(layer_id)
     }
 
-    fn interface_name(&self) -> &'static str {
-        "am::ISelfController"
+    fn handle_create_managed_display_layer(&mut self, ctx: &IpcContext<'_>) -> IpcResponse {
+        match self.create_vi_layer(ctx) {
+            Ok(layer_id) => IpcResponse::ok_raw(layer_id.to_le_bytes().to_vec()),
+            Err(rc) => IpcResponse::err(rc),
+        }
     }
 
-    fn command_table(&self) -> &'static [ServiceCmdMeta] {
-        SELF_CONTROLLER_COMMANDS
+    fn handle_create_managed_display_separable_layer(
+        &mut self,
+        ctx: &IpcContext<'_>,
+    ) -> IpcResponse {
+        let layer_id = match self.create_vi_layer(ctx) {
+            Ok(id) => id,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let recording_layer_id = match self.create_vi_layer(ctx) {
+            Ok(id) => id,
+            Err(rc) => return IpcResponse::err(rc),
+        };
+        let mut raw_out = Vec::with_capacity(16);
+        raw_out.extend_from_slice(&layer_id.to_le_bytes());
+        raw_out.extend_from_slice(&recording_layer_id.to_le_bytes());
+        IpcResponse::ok_raw(raw_out)
     }
 
-    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_lifecycle_cmd(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            11 => {
-                let Some(&flag) = req.raw_in.first() else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
+            0 => IpcResponse::ok(),
+            1 | 2 => {
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.notifications.operation_mode_changed = flag != 0;
+                guard.exit_locked = req.cmd_id == 1;
                 IpcResponse::ok()
             }
-            12 => {
+            3 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.fatal_section_count = guard.fatal_section_count.saturating_add(1);
+                IpcResponse::ok()
+            }
+            4 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if guard.fatal_section_count == 0 {
+                    return IpcResponse::err(AM_FATAL_SECTION_IMBALANCE);
+                }
+                guard.fatal_section_count = guard.fatal_section_count.saturating_sub(1);
+                IpcResponse::ok()
+            }
+            10 => {
+                let Some(perm) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if perm > 2 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.screenshot_permission = perm;
+                IpcResponse::ok()
+            }
+            11 | 12 | 14 | 16 => {
                 let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.notifications.performance_mode_changed = flag != 0;
+                match req.cmd_id {
+                    11 => guard.notifications.operation_mode_changed = flag != 0,
+                    12 => guard.notifications.performance_mode_changed = flag != 0,
+                    14 => guard.notifications.restart_message_enabled = flag != 0,
+                    _ => guard.out_of_focus_suspending_enabled = flag != 0,
+                }
                 IpcResponse::ok()
             }
             13 => {
@@ -1695,27 +2400,52 @@ impl ServiceHandler for SelfController {
                 guard.sync_system_event(ctx);
                 IpcResponse::ok()
             }
-            14 => {
-                let Some(&enabled) = req.raw_in.first() else {
+            15 => IpcResponse::ok(),
+            19 => {
+                let Some(orientation) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.notifications.restart_message_enabled = enabled != 0;
+                guard.album_image_orientation = orientation;
                 IpcResponse::ok()
             }
-            16 => {
-                let Some(&enabled) = req.raw_in.first() else {
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_display_sleep_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            50 | 61 | 68 | 100 | 130 => {
+                let Some(&flag) = req.raw_in.first() else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 let Ok(mut guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
-                guard.out_of_focus_suspending_enabled = enabled != 0;
+                match req.cmd_id {
+                    50 => guard.handles_request_to_display = flag != 0,
+                    61 => guard.media_playback_state = flag != 0,
+                    68 => guard.power_flags.auto_sleep_disabled = flag != 0,
+                    100 => guard.album_image_taken_notification_enabled = flag != 0,
+                    _ => guard.record_volume_muted = flag != 0,
+                }
                 IpcResponse::ok()
             }
-            40 => self.handle_create_managed_display_layer(ctx),
+            51 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.approved_to_display = true;
+                IpcResponse::ok()
+            }
+            60 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
             62 => {
                 let Some(ext) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1735,21 +2465,51 @@ impl ServiceHandler for SelfController {
                 };
                 IpcResponse::ok_raw(guard.idle_time_detection_extension.to_le_bytes().to_vec())
             }
-            68 => {
-                let Some(&disabled) = req.raw_in.first() else {
-                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                };
-                let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                };
-                guard.power_flags.auto_sleep_disabled = disabled != 0;
-                IpcResponse::ok()
-            }
+            65 => IpcResponse::ok(),
+            67 => IpcResponse::ok_raw(vec![0]),
             69 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 IpcResponse::ok_raw(vec![u8::from(guard.power_flags.auto_sleep_disabled)])
+            }
+            72 | 120 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+}
+
+impl ServiceHandler for SelfController {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ISelfController"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        SELF_CONTROLLER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0..=4 | 10..=16 | 19 => self.handle_lifecycle_cmd(ctx, req),
+            9 => CommonStateGetter::acquire_shared_event(
+                &self.state,
+                &mut self.library_applet_launchable_event,
+                ctx,
+                |s| (&mut s.library_applet_launchable_event, true),
+            ),
+            40 => self.handle_create_managed_display_layer(ctx),
+            44 => self.handle_create_managed_display_separable_layer(ctx),
+            50 | 51 | 60..=63 | 65 | 67..=69 | 72 | 100 | 120 | 130 => {
+                self.handle_display_sleep_cmd(req)
             }
             90 => IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec()),
             91 => CommonStateGetter::get_or_create_event(
@@ -1764,6 +2524,12 @@ impl ServiceHandler for SelfController {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        CommonStateGetter::release_shared_event(
+            &self.state,
+            &mut self.library_applet_launchable_event,
+            ctx,
+            |s| &mut s.library_applet_launchable_event,
+        );
         if let Some(obj_h) = self.accumulated_suspended_tick_event.take() {
             let _ = ctx.release_service_ref(obj_h);
         }
@@ -1828,6 +2594,96 @@ impl ServiceHandler for WindowController {
                 guard.foreground_rights_acquired = true;
                 IpcResponse::ok()
             }
+            11 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.foreground_rights_acquired = false;
+                IpcResponse::ok()
+            }
+            12 => IpcResponse::ok(),
+            20 => {
+                let Some(&visible) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.window_visible = visible != 0;
+                IpcResponse::ok()
+            }
+            21 => {
+                let Some(slice_ns) = read_i64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.gpu_time_slice_ns = slice_ns;
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS `am::IDisplayController` sub-interface.
+#[derive(Debug)]
+pub struct DisplayController {
+    service: &'static str,
+    _state: Arc<Mutex<AppletState>>,
+}
+
+impl DisplayController {
+    /// Creates an `am::IDisplayController` bound to `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
+        Self {
+            service,
+            _state: state,
+        }
+    }
+
+    fn acquire_shared_buffer_reply() -> IpcResponse {
+        let mut raw_out = Vec::with_capacity(8);
+        raw_out.push(1); // was_written = true, fbshare_layer_index = 0
+        raw_out.resize(8, 0);
+        IpcResponse::ok_raw(raw_out)
+    }
+}
+
+impl ServiceHandler for DisplayController {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IDisplayController"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        DISPLAY_CONTROLLER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            8 => {
+                if req.raw_in.len() < 8 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            20 => {
+                if req.raw_in.len() < 12 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            22 | 24 | 26 => Self::acquire_shared_buffer_reply(),
+            23 | 25 | 27 => IpcResponse::ok(),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1915,6 +2771,158 @@ impl ApplicationFunctions {
         guard.user_channel.push(data);
         IpcResponse::ok()
     }
+
+    fn handle_save_and_cache_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            20 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
+            }
+            23 => {
+                let mut version = Vec::with_capacity(16);
+                version.extend_from_slice(b"1.0.0");
+                version.resize(16, 0);
+                IpcResponse::ok_raw(version)
+            }
+            25 => {
+                if req.raw_in.len() < 40 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
+            }
+            26 => {
+                if req.raw_in.len() < 24 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(vec![0u8; 16])
+            }
+            27 => {
+                if req.raw_in.len() < 24 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let mut raw_out = Vec::with_capacity(16);
+                raw_out.extend_from_slice(&1_u32.to_le_bytes()); // Nand
+                raw_out.resize(16, 0);
+                IpcResponse::ok_raw(raw_out)
+            }
+            28 => {
+                let mut raw_out = Vec::with_capacity(16);
+                raw_out.extend_from_slice(&0x0FFF_FFFF_u64.to_le_bytes());
+                raw_out.extend_from_slice(&0x0FFF_FFFF_u64.to_le_bytes());
+                IpcResponse::ok_raw(raw_out)
+            }
+            29 => IpcResponse::ok_raw(vec![0u8; 16]),
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_home_and_misc_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            30 | 32 => {
+                if read_i64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.home_button_short_pressed_blocked = true;
+                guard.home_button_long_pressed_blocked = true;
+                if req.cmd_id == 32 {
+                    guard.home_button_double_click_enabled = true;
+                }
+                IpcResponse::ok()
+            }
+            31 | 33 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.home_button_short_pressed_blocked = false;
+                guard.home_button_long_pressed_blocked = false;
+                if req.cmd_id == 33 {
+                    guard.home_button_double_click_enabled = false;
+                }
+                IpcResponse::ok()
+            }
+            50 => {
+                let aruid = {
+                    let Ok(guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    guard.aruid
+                };
+                let mut uuid = Vec::with_capacity(16);
+                uuid.extend_from_slice(&aruid.to_le_bytes());
+                uuid.extend_from_slice(&0x5642_5244_4E5F_4944_u64.to_le_bytes());
+                if let Some(b6) = uuid.get_mut(6) {
+                    *b6 = (*b6 & 0x0F) | 0x50;
+                }
+                if let Some(b8) = uuid.get_mut(8) {
+                    *b8 = (*b8 & 0x3F) | 0x80;
+                }
+                IpcResponse::ok_raw(uuid)
+            }
+            60 | 90 => {
+                let Some(&enabled) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if req.cmd_id == 60 {
+                    guard.media_playback_state = enabled != 0;
+                } else {
+                    guard.application_crash_report_enabled = enabled != 0;
+                }
+                IpcResponse::ok()
+            }
+            65 => IpcResponse::ok_raw(vec![0]),
+            66 => {
+                if read_i64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            67 => {
+                let Some(rec_state) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.game_play_recording_state = rec_state;
+                IpcResponse::ok()
+            }
+            100 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            101 => {
+                if req.raw_in.len() < 20 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            102 => {
+                if req.raw_in.is_empty() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            110 | 111 => IpcResponse::ok_raw(0_i32.to_le_bytes().to_vec()),
+            1001 => {
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.jit_prepared = true;
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
 }
 
 impl ServiceHandler for ApplicationFunctions {
@@ -1933,6 +2941,7 @@ impl ServiceHandler for ApplicationFunctions {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             1 => self.handle_pop_launch_parameter(req),
+            20 | 23 | 25..=29 => self.handle_save_and_cache_cmd(req),
             21 => {
                 let Ok(guard) = self.state.lock() else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -1948,6 +2957,9 @@ impl ServiceHandler for ApplicationFunctions {
                 };
                 guard.terminate_result = rc_raw;
                 IpcResponse::ok()
+            }
+            30..=33 | 50 | 60 | 65..=67 | 90 | 100..=102 | 110 | 111 | 1001 => {
+                self.handle_home_and_misc_cmd(req)
             }
             40 => {
                 let Ok(mut guard) = self.state.lock() else {
@@ -2009,7 +3021,7 @@ impl ServiceHandler for ApplicationFunctions {
     }
 }
 
-/// Horizon OS `am::ILibraryAppletCreator` sub-interface (`CreateStorage` cmd 10).
+/// Horizon OS `am::ILibraryAppletCreator` sub-interface.
 #[derive(Debug)]
 pub struct LibraryAppletCreator {
     service: &'static str,
@@ -2021,26 +3033,38 @@ impl LibraryAppletCreator {
     pub const fn new(service: &'static str) -> Self {
         Self { service }
     }
-}
 
-impl ServiceHandler for LibraryAppletCreator {
-    fn service_name(&self) -> &'static str {
-        self.service
-    }
-
-    fn interface_name(&self) -> &'static str {
-        "am::ILibraryAppletCreator"
-    }
-
-    fn command_table(&self) -> &'static [ServiceCmdMeta] {
-        LIBRARY_APPLET_CREATOR_COMMANDS
-    }
-
-    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        if req.cmd_id != 10 {
-            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-            return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+    fn handle_create_library_applet(&self, req: &IpcRequest<'_>, min_raw: usize) -> IpcResponse {
+        if req.raw_in.len() < min_raw {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         }
+        let Some(applet_id_raw) = read_u32_le(req.raw_in, 0) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(mode_raw) = read_u32_le(req.raw_in, 4) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Some(applet_id) = AppletId::from_u32(applet_id_raw) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        };
+        if mode_raw > 4 {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(LibraryAppletAccessor::new(
+                self.service,
+                applet_id,
+                mode_raw,
+            )))],
+            always_move_handles: false,
+        }
+    }
+
+    fn handle_create_storage(&self, req: &IpcRequest<'_>) -> IpcResponse {
         let Some(size) = read_i64_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
@@ -2062,13 +3086,347 @@ impl ServiceHandler for LibraryAppletCreator {
             always_move_handles: false,
         }
     }
+
+    fn handle_create_handle_storage(&self, req: &IpcRequest<'_>, size_offset: usize) -> IpcResponse {
+        let Some(size) = read_i64_le(req.raw_in, size_offset) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(len) = usize::try_from(size) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        };
+        if len == 0 || len > MAX_APPLET_STORAGE_BYTES {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(ResolvedHandle::Object(handle)) = req.copy_handles.first().copied() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_handle(
+                self.service,
+                vec![0u8; len],
+                handle,
+            )))],
+            always_move_handles: false,
+        }
+    }
 }
 
-/// Horizon OS `am::IStorage` sub-interface owning a bounded byte buffer.
+impl ServiceHandler for LibraryAppletCreator {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ILibraryAppletCreator"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        LIBRARY_APPLET_CREATOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => self.handle_create_library_applet(req, 8),
+            3 => self.handle_create_library_applet(req, 16),
+            10 => self.handle_create_storage(req),
+            11 => self.handle_create_handle_storage(req, 8),
+            12 => self.handle_create_handle_storage(req, 0),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Builds deterministic offline default output storage bytes for a frontend [`AppletId`].
+fn default_offline_applet_output(applet_id: AppletId) -> Vec<u8> {
+    match applet_id.normalized() {
+        AppletId::Error => vec![0u8; 0x1000],
+        AppletId::SoftwareKeyboard => {
+            // SwkbdResult::Ok (0_u32) + STRING_BUFFER_SIZE (0x7D4 bytes) = 0x7D8 bytes.
+            let mut out = Vec::with_capacity(0x7D8);
+            out.extend_from_slice(&0_u32.to_le_bytes());
+            let default_utf16: [u16; 6] = [
+                u16::from(b'P'),
+                u16::from(b'l'),
+                u16::from(b'a'),
+                u16::from(b'y'),
+                u16::from(b'e'),
+                u16::from(b'r'),
+            ];
+            for ch in default_utf16 {
+                out.extend_from_slice(&ch.to_le_bytes());
+            }
+            out.resize(0x7D8, 0);
+            out
+        }
+        AppletId::ProfileSelect => {
+            // UiReturnArg (0x18 bytes): result (0_u64) + uuid_selected (DEFAULT_USER_ID).
+            let mut out = Vec::with_capacity(0x18);
+            out.extend_from_slice(&0_u64.to_le_bytes());
+            out.extend_from_slice(&DEFAULT_USER_ID);
+            out
+        }
+        AppletId::Controller => {
+            // ControllerSupportResultInfo (0xC bytes): player_count = 1, selected_id = 0, result = Success (0).
+            let mut out = Vec::with_capacity(0xC);
+            out.push(1);
+            out.resize(0xC, 0);
+            out
+        }
+        AppletId::Web | AppletId::OfflineWeb => {
+            // WebCommonReturnValue (0x1010 bytes): exit_reason = 0, empty last_url.
+            vec![0u8; 0x1010]
+        }
+        AppletId::MiiEdit => {
+            // MiiEditAppletOutput (0x20 bytes): result = Success (0), index = 0.
+            vec![0u8; 0x20]
+        }
+        _ => vec![0u8; 0x100],
+    }
+}
+
+/// Horizon OS `am::ILibraryAppletAccessor` sub-interface with deterministic offline completion.
+#[derive(Debug)]
+pub struct LibraryAppletAccessor {
+    service: &'static str,
+    applet_id: AppletId,
+    library_applet_mode: u32,
+    is_completed: bool,
+    in_data: VecDeque<Vec<u8>>,
+    out_data: VecDeque<Vec<u8>>,
+    interactive_in_data: VecDeque<Vec<u8>>,
+    interactive_out_data: VecDeque<Vec<u8>>,
+    state_changed_event: Option<KernelObjectHandle>,
+    pop_out_data_event: Option<KernelObjectHandle>,
+    pop_interactive_out_data_event: Option<KernelObjectHandle>,
+    unknown_event: Option<KernelObjectHandle>,
+}
+
+impl LibraryAppletAccessor {
+    /// Creates an `am::ILibraryAppletAccessor` for `applet_id` and `library_applet_mode`.
+    #[must_use]
+    pub const fn new(service: &'static str, applet_id: AppletId, library_applet_mode: u32) -> Self {
+        Self {
+            service,
+            applet_id,
+            library_applet_mode,
+            is_completed: false,
+            in_data: VecDeque::new(),
+            out_data: VecDeque::new(),
+            interactive_in_data: VecDeque::new(),
+            interactive_out_data: VecDeque::new(),
+            state_changed_event: None,
+            pop_out_data_event: None,
+            pop_interactive_out_data_event: None,
+            unknown_event: None,
+        }
+    }
+
+    fn complete_offline(&mut self, ctx: &mut IpcContext<'_>) {
+        self.is_completed = true;
+        if self.out_data.is_empty() {
+            self.out_data
+                .push_back(default_offline_applet_output(self.applet_id));
+        }
+        if let Some(ev) = self.state_changed_event {
+            let _ = ctx.signal_event(ev);
+        }
+        if let Some(ev) = self.pop_out_data_event {
+            let _ = ctx.signal_event(ev);
+        }
+    }
+
+    fn get_or_create_signaled_event(
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+        signaled: bool,
+    ) -> IpcResponse {
+        let obj_h = match *slot {
+            Some(existing) => existing,
+            None => {
+                let Ok(created) = ctx.create_owned_event(signaled) else {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_HANDLES);
+                };
+                *slot = Some(created);
+                created
+            }
+        };
+        if signaled {
+            let _ = ctx.signal_event(obj_h);
+        }
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
+    fn pop_channel_storage(&self, data: Option<Vec<u8>>) -> IpcResponse {
+        let Some(bytes) = data else {
+            return IpcResponse::err(ResultCode::AM_NO_DATA_IN_CHANNEL);
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(Box::new(AppletStorage::from_data(
+                self.service,
+                bytes,
+            )))],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for LibraryAppletAccessor {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ILibraryAppletAccessor"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        LIBRARY_APPLET_ACCESSOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => Self::get_or_create_signaled_event(
+                &mut self.state_changed_event,
+                ctx,
+                self.is_completed,
+            ),
+            1 => IpcResponse::ok_raw(vec![u8::from(self.is_completed)]),
+            10 => {
+                self.complete_offline(ctx);
+                IpcResponse::ok()
+            }
+            20 | 25 => {
+                self.complete_offline(ctx);
+                IpcResponse::ok()
+            }
+            30 | 60 | 90 | 150 => IpcResponse::ok(),
+            50 => {
+                if req.raw_in.is_empty() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            100 => {
+                let Some(storage) = ctx
+                    .resolve_input_object_any(req, 0)
+                    .and_then(|any| any.downcast_ref::<AppletStorage>())
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
+                };
+                let Ok(data) = storage.snapshot_bytes() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if self.in_data.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                self.in_data.push_back(data);
+                IpcResponse::ok()
+            }
+            101 => {
+                let popped = self.out_data.pop_front();
+                if self.out_data.is_empty()
+                    && let Some(ev) = self.pop_out_data_event
+                {
+                    let _ = ctx.clear_event(ev);
+                }
+                self.pop_channel_storage(popped)
+            }
+            103 => {
+                let Some(storage) = ctx
+                    .resolve_input_object_any(req, 0)
+                    .and_then(|any| any.downcast_ref::<AppletStorage>())
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_OBJECT);
+                };
+                let Ok(data) = storage.snapshot_bytes() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if self.interactive_in_data.len() >= MAX_APPLET_CHANNEL_ITEMS {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                self.interactive_in_data.push_back(data);
+                if self.interactive_out_data.len() < MAX_APPLET_CHANNEL_ITEMS {
+                    self.interactive_out_data
+                        .push_back(default_offline_applet_output(self.applet_id));
+                }
+                if let Some(ev) = self.pop_interactive_out_data_event {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            104 => {
+                let popped = self.interactive_out_data.pop_front();
+                if self.interactive_out_data.is_empty()
+                    && let Some(ev) = self.pop_interactive_out_data_event
+                {
+                    let _ = ctx.clear_event(ev);
+                }
+                self.pop_channel_storage(popped)
+            }
+            105 => Self::get_or_create_signaled_event(
+                &mut self.pop_out_data_event,
+                ctx,
+                !self.out_data.is_empty(),
+            ),
+            106 => Self::get_or_create_signaled_event(
+                &mut self.pop_interactive_out_data_event,
+                ctx,
+                !self.interactive_out_data.is_empty(),
+            ),
+            110 => IpcResponse::ok_raw(vec![0]),
+            120 => {
+                let mut raw_out = Vec::with_capacity(8);
+                raw_out.extend_from_slice(&(self.applet_id as u32).to_le_bytes());
+                raw_out.extend_from_slice(&self.library_applet_mode.to_le_bytes());
+                IpcResponse::ok_raw(raw_out)
+            }
+            160 => IpcResponse::ok_raw(0xDEAD_BEEF_u64.to_le_bytes().to_vec()),
+            170 => Self::get_or_create_signaled_event(&mut self.unknown_event, ctx, false),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        for slot in [
+            &mut self.state_changed_event,
+            &mut self.pop_out_data_event,
+            &mut self.pop_interactive_out_data_event,
+            &mut self.unknown_event,
+        ] {
+            if let Some(obj_h) = slot.take() {
+                let _ = ctx.release_service_ref(obj_h);
+            }
+        }
+    }
+}
+
+/// Horizon OS `am::IStorage` sub-interface owning a bounded byte buffer or transfer-memory handle.
 #[derive(Debug)]
 pub struct AppletStorage {
     service: &'static str,
     data: Arc<Mutex<Vec<u8>>>,
+    transfer_handle: Option<KernelObjectHandle>,
 }
 
 impl AppletStorage {
@@ -2078,6 +3436,21 @@ impl AppletStorage {
         Self {
             service,
             data: Arc::new(Mutex::new(data)),
+            transfer_handle: None,
+        }
+    }
+
+    /// Creates a handle-backed `am::IStorage` (`CreateTransferMemoryStorage` / `CreateHandleStorage`).
+    #[must_use]
+    pub fn from_handle(
+        service: &'static str,
+        data: Vec<u8>,
+        transfer_handle: KernelObjectHandle,
+    ) -> Self {
+        Self {
+            service,
+            data: Arc::new(Mutex::new(data)),
+            transfer_handle: Some(transfer_handle),
         }
     }
 
@@ -2104,25 +3477,113 @@ impl ServiceHandler for AppletStorage {
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        if req.cmd_id != 0 {
-            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-            return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
-        }
-        IpcResponse {
-            result: ResultCode::SUCCESS,
-            raw_out: Vec::new(),
-            out_buffers_b: Vec::new(),
-            out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::Interface(Box::new(StorageAccessor::new(
-                self.service,
-                Arc::clone(&self.data),
-            )))],
-            always_move_handles: false,
+        match req.cmd_id {
+            0 => {
+                if self.transfer_handle.is_some() {
+                    return IpcResponse::err(AM_INVALID_STORAGE_TYPE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(StorageAccessor::new(
+                        self.service,
+                        Arc::clone(&self.data),
+                    )))],
+                    always_move_handles: false,
+                }
+            }
+            1 => {
+                let Some(handle) = self.transfer_handle else {
+                    return IpcResponse::err(AM_INVALID_STORAGE_TYPE);
+                };
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(
+                        TransferStorageAccessor::new(
+                            self.service,
+                            Arc::clone(&self.data),
+                            handle,
+                        ),
+                    ))],
+                    always_move_handles: false,
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
         }
     }
 
     fn as_any(&self) -> Option<&dyn Any> {
         Some(self)
+    }
+}
+
+/// Horizon OS `am::ITransferStorageAccessor` sub-interface (`GetSize`, `GetHandle`).
+#[derive(Debug)]
+pub struct TransferStorageAccessor {
+    service: &'static str,
+    data: Arc<Mutex<Vec<u8>>>,
+    transfer_handle: KernelObjectHandle,
+}
+
+impl TransferStorageAccessor {
+    /// Creates an `am::ITransferStorageAccessor` sharing `data` and `transfer_handle`.
+    #[must_use]
+    pub const fn new(
+        service: &'static str,
+        data: Arc<Mutex<Vec<u8>>>,
+        transfer_handle: KernelObjectHandle,
+    ) -> Self {
+        Self {
+            service,
+            data,
+            transfer_handle,
+        }
+    }
+}
+
+impl ServiceHandler for TransferStorageAccessor {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::ITransferStorageAccessor"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        TRANSFER_STORAGE_ACCESSOR_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let Ok(guard) = self.data.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        let Ok(size) = i64::try_from(guard.len()) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        match req.cmd_id {
+            0 => IpcResponse::ok_raw(size.to_le_bytes().to_vec()),
+            1 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: size.to_le_bytes().to_vec(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::CopyHandle(self.transfer_handle)],
+                always_move_handles: false,
+            },
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
     }
 }
 
@@ -2949,9 +4410,9 @@ mod tests {
             assert!(guard.running_notified);
         }
 
-        // Verify remaining empty-table sub-interfaces (4 Display, 1000 Debug) and unimplemented
-        // LibraryAppletCreator cmd 0; AudioController cmd 99 is unimplemented.
-        for sub_id in [lac_id, disp_id, dbg_id] {
+        // Verify remaining empty-table sub-interfaces (1000 Debug), unimplemented DisplayController
+        // cmd 0, and unimplemented LibraryAppletCreator cmd 99; AudioController cmd 99 is unimplemented.
+        for sub_id in [disp_id, dbg_id] {
             let call_resp = send_domain(
                 &mut router,
                 &mut kernel,
@@ -2962,6 +4423,15 @@ mod tests {
             );
             assert_eq!(call_resp.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
         }
+        let lac_unk = send_domain(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_domain_req(false, &[], CmifDomainCommand::SendMessage, lac_id, 99, &[]),
+        );
+        assert_eq!(lac_unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
         let audio_unk = send_domain(
             &mut router,
             &mut kernel,
@@ -4200,6 +5670,18 @@ mod tests {
                 st_sess,
                 &mut mem,
                 &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            AM_INVALID_STORAGE_TYPE
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                st_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
             )
             .result,
             ResultCode::KERNEL_NOT_IMPLEMENTED
@@ -5642,5 +7124,492 @@ mod tests {
             call(&mut router, &mut kernel, &mut mem, 1002, &[]).raw_out[0],
             0
         );
+    }
+
+    #[test]
+    fn library_applet_creator_and_offline_applets() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let lac_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
+        );
+        let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+
+        let cases: [(u32, usize); 6] = [
+            (AppletId::Error as u32, 0x1000),
+            (AppletId::SoftwareKeyboard as u32, 0x7D8),
+            (AppletId::ProfileSelect as u32, 0x18),
+            (AppletId::Controller as u32, 0xC),
+            (AppletId::Web as u32, 0x1010),
+            (AppletId::MiiEdit as u32, 0x20),
+        ];
+        for (idx, (applet_id, expected_out_len)) in cases.iter().enumerate() {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(&applet_id.to_le_bytes());
+            raw.extend_from_slice(&0_u32.to_le_bytes());
+            let cmd = if idx % 2 == 0 { 0 } else { 3 };
+            if cmd == 3 {
+                raw.extend_from_slice(&42_u64.to_le_bytes());
+            }
+            let acc_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                lac_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &raw),
+            );
+            assert_eq!(acc_resp.result, ResultCode::SUCCESS);
+            let acc_sess = resolve_move_session(&kernel, acc_resp.move_handles[0]);
+
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+                )
+                .raw_out
+                .first()
+                .copied(),
+                Some(0)
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+                )
+                .raw_out
+                .first()
+                .copied(),
+                Some(1)
+            );
+            let pop_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 101, &[]),
+            );
+            assert_eq!(pop_resp.result, ResultCode::SUCCESS);
+            let out_st = resolve_move_session(&kernel, pop_resp.move_handles[0]);
+            let out_acc_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                out_st,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            );
+            let out_acc = resolve_move_session(&kernel, out_acc_resp.move_handles[0]);
+            let sz_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                out_acc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            );
+            assert_eq!(
+                sz_resp.raw_out.get(0..8),
+                Some(i64::try_from(*expected_out_len).unwrap().to_le_bytes().as_slice())
+            );
+            router.reclaim_session(&mut kernel, acc_sess);
+        }
+    }
+
+    #[test]
+    fn library_applet_accessor_lifecycle_and_events() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let lac_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
+        );
+        let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(AppletId::SoftwareKeyboard as u32).to_le_bytes());
+        raw.extend_from_slice(&0_u32.to_le_bytes());
+        let acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &raw),
+        );
+        let acc_sess = resolve_move_session(&kernel, acc_resp.move_handles[0]);
+
+        for ev_cmd in [0_u32, 105, 106, 170] {
+            let r = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], ev_cmd, &[]),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(r.copy_handles.len(), 1);
+        }
+        let info = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            acc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 120, &[]),
+        );
+        assert_eq!(
+            info.raw_out.get(0..4),
+            Some((AppletId::SoftwareKeyboard as u32).to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 160, &[]),
+            )
+            .raw_out
+            .get(0..8),
+            Some(0xDEAD_BEEF_u64.to_le_bytes().as_slice())
+        );
+        for cmd_ok in [20_u32, 25, 30, 60, 90, 110, 150] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    acc_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd_ok, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 50, &[1]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn transfer_memory_storage_and_accessor() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let lac_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 11, &[]),
+        );
+        let lac_sess = resolve_move_session(&kernel, lac_resp.move_handles[0]);
+
+        let tmem_obj = kernel.create_event_object(false).expect("tmem placeholder");
+        let tmem_gh = kernel.insert_ipc_handle(tmem_obj).expect("insert_ipc_handle");
+        let mut raw_tmem = Vec::new();
+        raw_tmem.extend_from_slice(&1_u64.to_le_bytes());
+        raw_tmem.extend_from_slice(&4096_i64.to_le_bytes());
+        let tmem_st_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            lac_sess,
+            &mut mem,
+            &build_cmif_req(false, &[tmem_gh], &[], &[], &[], &[], 11, &raw_tmem),
+        );
+        assert_eq!(tmem_st_resp.result, ResultCode::SUCCESS);
+        let tmem_st_sess = resolve_move_session(&kernel, tmem_st_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                tmem_st_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .result,
+            AM_INVALID_STORAGE_TYPE
+        );
+        let t_acc_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            tmem_st_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(t_acc_resp.result, ResultCode::SUCCESS);
+        let t_acc_sess = resolve_move_session(&kernel, t_acc_resp.move_handles[0]);
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                t_acc_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+            )
+            .raw_out
+            .get(0..8),
+            Some(4096_i64.to_le_bytes().as_slice())
+        );
+        let gh_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            t_acc_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(gh_resp.result, ResultCode::SUCCESS);
+        assert_eq!(gh_resp.copy_handles.len(), 1);
+    }
+
+    #[test]
+    fn expanded_common_self_window_display_commands() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let open_sub = |router: &mut IpcRouter,
+                        kernel: &mut KernelState,
+                        mem: &mut MockGuestMem,
+                        cmd: u32| {
+            let r = send_cmif(
+                router,
+                kernel,
+                caller,
+                proxy,
+                mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            );
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            resolve_move_session(kernel, r.move_handles[0])
+        };
+
+        let csg = open_sub(&mut router, &mut kernel, &mut mem, 0);
+        let sc = open_sub(&mut router, &mut kernel, &mut mem, 1);
+        let wc = open_sub(&mut router, &mut kernel, &mut mem, 2);
+        let dc = open_sub(&mut router, &mut kernel, &mut mem, 4);
+
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 80, &1_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                csg,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 130, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            state.lock().expect("lock").message_queue.back().copied(),
+            Some(APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED)
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sc,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+            )
+            .result,
+            AM_FATAL_SECTION_IMBALANCE
+        );
+        for (cmd, raw) in [
+            (0_u32, [].as_slice()),
+            (1, &[]),
+            (2, &[]),
+            (3, &[]),
+            (4, &[]),
+            (9, &[]),
+            (10, &1_u32.to_le_bytes()),
+            (15, &[]),
+            (19, &2_u32.to_le_bytes()),
+            (44, &[]),
+            (50, &[1]),
+            (51, &[]),
+            (60, &[0u8; 16]),
+            (61, &[1]),
+            (65, &[]),
+            (67, &[]),
+            (72, &0_u32.to_le_bytes()),
+            (100, &[1]),
+            (120, &0_u32.to_le_bytes()),
+            (130, &[1]),
+        ] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sc,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        for (cmd, raw) in [
+            (11_u32, [].as_slice()),
+            (12, &[]),
+            (20, &[0]),
+            (21, &16_666_666_i64.to_le_bytes()),
+        ] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    wc,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+        for (cmd, raw) in [
+            (8_u32, [0u8; 8].as_slice()),
+            (20, &[0u8; 12]),
+            (22, &[]),
+            (23, &[]),
+            (24, &[]),
+            (25, &[]),
+            (26, &[]),
+            (27, &[]),
+        ] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    dc,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    fn expanded_application_functions_commands() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller, _state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let r = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 20, &[]),
+        );
+        assert_eq!(r.result, ResultCode::SUCCESS);
+        let af = resolve_move_session(&kernel, r.move_handles[0]);
+
+        for (cmd, raw) in [
+            (20_u32, [0u8; 16].as_slice()),
+            (23, &[]),
+            (25, &[0u8; 40]),
+            (26, &[0u8; 24]),
+            (27, &[0u8; 24]),
+            (28, &[]),
+            (29, &[]),
+            (30, &0_i64.to_le_bytes()),
+            (31, &[]),
+            (32, &0_i64.to_le_bytes()),
+            (33, &[]),
+            (50, &[]),
+            (60, &[1]),
+            (65, &[]),
+            (66, &0_i64.to_le_bytes()),
+            (67, &1_u32.to_le_bytes()),
+            (90, &[1]),
+            (100, &[0u8; 16]),
+            (101, &[0u8; 20]),
+            (102, &[1]),
+            (110, &[]),
+            (111, &[]),
+            (1001, &[]),
+        ] {
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    af,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+        }
     }
 }

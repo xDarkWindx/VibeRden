@@ -1354,6 +1354,36 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 60,
+        name: "ActivateSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 61,
+        name: "DeactivateSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 62,
+        name: "GetSixAxisSensorLifoHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 63,
+        name: "ActivateJoySixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 64,
+        name: "DeactivateJoySixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 65,
+        name: "GetJoySixAxisSensorLifoHandle",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 66,
         name: "StartSixAxisSensor",
         status: ServiceCmdStatus::Implemented,
@@ -1386,6 +1416,66 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 72,
         name: "ResetSixAxisSensorFusionParameters",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 79,
+        name: "SetGyroscopeZeroDriftMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 80,
+        name: "GetGyroscopeZeroDriftMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 81,
+        name: "ResetGyroscopeZeroDriftMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 82,
+        name: "IsSixAxisSensorAtRest",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 83,
+        name: "IsFirmwareUpdateAvailableForSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 84,
+        name: "EnableSixAxisSensorUnalteredPassthrough",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 85,
+        name: "IsSixAxisSensorUnalteredPassthroughEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 87,
+        name: "LoadSixAxisSensorCalibrationParameter",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 88,
+        name: "GetSixAxisSensorIcInformation",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 89,
+        name: "ResetIsSixAxisSensorDeviceNewlyAssigned",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 91,
+        name: "ActivateGesture",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 92,
+        name: "SetGestureOutputRanges",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -1459,6 +1549,21 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 125,
+        name: "MergeSingleJoyAsDualJoy",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 126,
+        name: "StartLrAssignmentMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 127,
+        name: "StopLrAssignmentMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 128,
         name: "SetNpadHandheldActivationMode",
         status: ServiceCmdStatus::Implemented,
@@ -1466,6 +1571,41 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 129,
         name: "GetNpadHandheldActivationMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 130,
+        name: "SwapNpadAssignment",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 131,
+        name: "IsUnintendedHomeButtonInputProtectionEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 132,
+        name: "EnableUnintendedHomeButtonInputProtection",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 133,
+        name: "SetNpadJoyAssignmentModeSingleWithDestination",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 134,
+        name: "SetNpadAnalogStickUseCenterClamp",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 135,
+        name: "SetNpadCaptureButtonAssignment",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 136,
+        name: "ClearNpadCaptureButtonAssignment",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -1504,8 +1644,108 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 207,
+        name: "SendVibrationGcErmCommand",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 208,
+        name: "GetActualVibrationGcErmCommand",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 209,
+        name: "BeginPermitVibrationSession",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 210,
+        name: "EndPermitVibrationSession",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 211,
+        name: "IsVibrationDeviceMounted",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 212,
+        name: "SendVibrationValueInBool",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 300,
+        name: "ActivateConsoleSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 301,
+        name: "StartConsoleSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 302,
+        name: "StopConsoleSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 303,
+        name: "ActivateSevenSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 304,
+        name: "StartSevenSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 305,
+        name: "StopSevenSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 306,
+        name: "InitializeSevenSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 307,
+        name: "FinalizeSevenSixAxisSensor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 310,
         name: "ResetSevenSixAxisSensorTimestamp",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 400,
+        name: "IsUsbFullKeyControllerEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1000,
+        name: "SetNpadCommunicationMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1001,
+        name: "GetNpadCommunicationMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1002,
+        name: "SetTouchScreenConfiguration",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1003,
+        name: "IsFirmwareUpdateNeededForNotification",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1004,
+        name: "SetTouchScreenResolution",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -1626,19 +1866,25 @@ pub const MAX_SIXAXIS_SENSOR_HANDLES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SixAxisSensorSessionState {
+    activated: bool,
     started: bool,
     fusion_enabled: bool,
     fusion_param1: f32,
     fusion_param2: f32,
+    zero_drift_mode: u32,
+    unaltered_passthrough: bool,
 }
 
 impl Default for SixAxisSensorSessionState {
     fn default() -> Self {
         Self {
+            activated: false,
             started: false,
             fusion_enabled: true,
             fusion_param1: HID_SIXAXIS_DEFAULT_FUSION_PARAM1,
             fusion_param2: HID_SIXAXIS_DEFAULT_FUSION_PARAM2,
+            zero_drift_mode: 1, // Standard
+            unaltered_passthrough: false,
         }
     }
 }
@@ -1651,12 +1897,16 @@ struct HidNpadConfigInner {
     npad_revision: u32,
     npad_joy_hold_type: u64,
     handheld_activation_mode: u64,
+    communication_mode: u64,
     active_devices_mask: u8,
     npad_deactivated: bool,
     player_connected: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
     player_styles: [HidNpadStyle; HID_NPAD_PLAYER_SLOT_COUNT],
     player_disconnected: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
     handheld_disconnected: bool,
+    unintended_home_protection: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
+    analog_stick_use_center_clamp: bool,
+    capture_button_assignment: u64,
 }
 
 impl Default for HidNpadConfigInner {
@@ -1670,12 +1920,16 @@ impl Default for HidNpadConfigInner {
             npad_revision: 0,
             npad_joy_hold_type: 0,       // Vertical
             handheld_activation_mode: 0, // Dual
+            communication_mode: 3,       // Default (NpadCommunicationMode::Default)
             active_devices_mask: 0,
             npad_deactivated: false,
             player_connected,
             player_styles: [HidNpadStyle::Fullkey; HID_NPAD_PLAYER_SLOT_COUNT],
             player_disconnected: [false; HID_NPAD_PLAYER_SLOT_COUNT],
             handheld_disconnected: false,
+            unintended_home_protection: [false; HID_NPAD_PLAYER_SLOT_COUNT],
+            analog_stick_use_center_clamp: false,
+            capture_button_assignment: 0,
         }
     }
 }
@@ -1793,10 +2047,17 @@ impl HidSharedState {
 pub struct HidServer {
     shared: Arc<HidSharedState>,
     vibration_permitted: bool,
+    permit_vibration_session_active: bool,
     vibration_values: BTreeMap<u32, VibrationValue>,
+    gc_erm_commands: BTreeMap<u32, u64>,
     sixaxis_sensors: BTreeMap<u32, SixAxisSensorSessionState>,
     seven_sixaxis_timestamp_resets: u64,
+    console_sixaxis_started: bool,
+    seven_sixaxis_initialized: bool,
+    seven_sixaxis_started: bool,
+    gesture_activated: bool,
     npad_style_update_event: Option<KernelObjectHandle>,
+    sixaxis_lifo_shm: Option<KernelObjectHandle>,
 }
 
 impl Default for HidServer {
@@ -1818,10 +2079,17 @@ impl HidServer {
         Self {
             shared,
             vibration_permitted: true,
+            permit_vibration_session_active: false,
             vibration_values: BTreeMap::new(),
+            gc_erm_commands: BTreeMap::new(),
             sixaxis_sensors: BTreeMap::new(),
             seven_sixaxis_timestamp_resets: 0,
+            console_sixaxis_started: false,
+            seven_sixaxis_initialized: false,
+            seven_sixaxis_started: false,
+            gesture_activated: false,
             npad_style_update_event: None,
+            sixaxis_lifo_shm: None,
         }
     }
 
@@ -2225,10 +2493,179 @@ impl HidServer {
                 };
                 IpcResponse::ok_raw(guard.handheld_activation_mode.to_le_bytes().to_vec())
             }
+            125..=127 | 130..=136 => self.handle_npad_extended_cmd(req),
+            1000..=1004 => self.handle_npad_comm_and_touch_cmd(req),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
+        }
+    }
+
+    fn handle_npad_comm_and_touch_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1000 => {
+                let (Some(_aruid), Some(mode)) =
+                    (read_u64_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.communication_mode = mode;
+                IpcResponse::ok()
+            }
+            1001 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Ok(guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                IpcResponse::ok_raw(guard.communication_mode.to_le_bytes().to_vec())
+            }
+            1002 => IpcResponse::ok(),
+            1003 => IpcResponse::ok_raw(vec![0]),
+            1004 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_npad_extended_cmd(&self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            125 => {
+                let (Some(npad1), Some(npad2)) =
+                    (read_u32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !is_valid_npad_id_type(npad1) || !is_valid_npad_id_type(npad2) {
+                    return IpcResponse::err(HID_INVALID_NPAD_ID);
+                }
+                IpcResponse::ok()
+            }
+            126 | 127 | 136 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                if req.cmd_id == 136 {
+                    let Ok(mut guard) = self.shared.inner.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    guard.capture_button_assignment = 0;
+                }
+                IpcResponse::ok()
+            }
+            130 => {
+                let (Some(npad1), Some(npad2)) =
+                    (read_u32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !is_valid_npad_id_type(npad1) || !is_valid_npad_id_type(npad2) {
+                    return IpcResponse::err(HID_INVALID_NPAD_ID);
+                }
+                if let (Ok(i1), Ok(i2)) = (usize::try_from(npad1), usize::try_from(npad2))
+                    && i1 < HID_NPAD_PLAYER_SLOT_COUNT
+                    && i2 < HID_NPAD_PLAYER_SLOT_COUNT
+                    && i1 != i2
+                    && let Ok(mut guard) = self.shared.inner.lock()
+                {
+                    guard.player_connected.swap(i1, i2);
+                    guard.player_styles.swap(i1, i2);
+                    guard.player_disconnected.swap(i1, i2);
+                    self.shared.bump_generation();
+                }
+                IpcResponse::ok()
+            }
+            131 => {
+                let Some(npad_id) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !is_valid_npad_id_type(npad_id) {
+                    return IpcResponse::err(HID_INVALID_NPAD_ID);
+                }
+                let enabled = if let Ok(idx) = usize::try_from(npad_id)
+                    && idx < HID_NPAD_PLAYER_SLOT_COUNT
+                {
+                    self.shared.inner.lock().is_ok_and(|g| {
+                        g.unintended_home_protection.get(idx).copied().unwrap_or(false)
+                    })
+                } else {
+                    false
+                };
+                IpcResponse::ok_raw(vec![u8::from(enabled)])
+            }
+            132 => {
+                let (Some(&flag), Some(npad_id)) =
+                    (req.raw_in.first(), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !is_valid_npad_id_type(npad_id) {
+                    return IpcResponse::err(HID_INVALID_NPAD_ID);
+                }
+                if let Ok(idx) = usize::try_from(npad_id)
+                    && idx < HID_NPAD_PLAYER_SLOT_COUNT
+                {
+                    let Ok(mut guard) = self.shared.inner.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    if let Some(slot) = guard.unintended_home_protection.get_mut(idx) {
+                        *slot = flag != 0;
+                    }
+                }
+                IpcResponse::ok()
+            }
+            133 => {
+                if req.raw_in.len() < 24 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let (Some(npad_id), Some(joy_device_type)) =
+                    (read_u32_le(req.raw_in, 0), read_u32_le(req.raw_in, 16))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !is_valid_npad_id_type(npad_id) {
+                    return IpcResponse::err(HID_INVALID_NPAD_ID);
+                }
+                if joy_device_type > 1 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                let mut raw_out = Vec::with_capacity(8);
+                raw_out.extend_from_slice(&0_u32.to_le_bytes()); // is_reassigned = false
+                raw_out.extend_from_slice(&npad_id.to_le_bytes());
+                IpcResponse::ok_raw(raw_out)
+            }
+            134 => {
+                let Some(&clamp) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.analog_stick_use_center_clamp = clamp != 0;
+                IpcResponse::ok()
+            }
+            135 => {
+                let (Some(_style_set), Some(button)) =
+                    (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 16))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                guard.capture_button_assignment = button;
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
     }
 
@@ -2255,8 +2692,58 @@ impl HidServer {
         Ok(self.sixaxis_sensors.entry(handle).or_default())
     }
 
+    fn handle_get_sixaxis_lifo_handle(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        if read_u32_le(req.raw_in, 0).is_none() {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        }
+        let obj_h = if let Some(existing) = self.sixaxis_lifo_shm {
+            existing
+        } else {
+            let Some(paddr) = ctx.hid_shared_memory_paddr() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            let shm = KSharedMemory {
+                paddr,
+                size: ByteLen::new(HID_SHARED_MEMORY_SIZE as u64),
+                owner_permission: MemoryPermission::READ_WRITE,
+                user_permission: MemoryPermission::READ,
+            };
+            match ctx.create_owned_shared_memory(shm) {
+                Ok(h) => {
+                    self.sixaxis_lifo_shm = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
     fn handle_sixaxis_cmd(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
+            60 | 61 | 63 | 64 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.activated = matches!(req.cmd_id, 60 | 63);
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
             66 | 67 => {
                 let Some(handle) = read_u32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -2362,6 +2849,206 @@ impl HidServer {
                     }
                     Err(rc) => IpcResponse::err(rc),
                 }
+            }
+            79..=85 | 87..=89 => self.handle_sixaxis_gyro_and_calib(req),
+            300..=307 | 310 => self.handle_console_and_seven_sixaxis(req),
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_sixaxis_gyro_and_calib(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            79 => {
+                let (Some(handle), Some(mode)) =
+                    (read_u32_le(req.raw_in, 0), read_u32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                if mode > 2 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_ENUM_VALUE);
+                }
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.zero_drift_mode = mode;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            80 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                let mode = self
+                    .sixaxis_sensors
+                    .get(&handle)
+                    .map_or(1, |s| s.zero_drift_mode);
+                IpcResponse::ok_raw(mode.to_le_bytes().to_vec())
+            }
+            81 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.zero_drift_mode = 1;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            82 | 83 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                IpcResponse::ok_raw(vec![u8::from(req.cmd_id == 82)])
+            }
+            84 => {
+                let (Some(&flag), Some(handle), Some(_aruid)) = (
+                    req.raw_in.first(),
+                    read_u32_le(req.raw_in, 4),
+                    read_u64_le(req.raw_in, 8),
+                ) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                match self.get_or_insert_sixaxis_mut(handle) {
+                    Ok(state) => {
+                        state.unaltered_passthrough = (flag & 1) != 0;
+                        IpcResponse::ok()
+                    }
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            85 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                let enabled = self
+                    .sixaxis_sensors
+                    .get(&handle)
+                    .is_some_and(|s| s.unaltered_passthrough);
+                IpcResponse::ok_raw(vec![u8::from(enabled)])
+            }
+            87 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                let Some(&out_len) = req.buffer_b_lens.first() else {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                if out_len < 0x744 {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: vec![(0, vec![0u8; 0x744])],
+                    out_buffers_c: Vec::new(),
+                    out_objects: Vec::new(),
+                    always_move_handles: false,
+                }
+            }
+            88 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                let Some(&out_len) = req.buffer_c_lens.first() else {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                };
+                if out_len < 0xC8 {
+                    return IpcResponse::err(ResultCode::HIPC_INVALID_MESSAGE);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: vec![(0, vec![0u8; 0xC8])],
+                    out_objects: Vec::new(),
+                    always_move_handles: false,
+                }
+            }
+            89 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::validate_sixaxis_handle(handle) {
+                    return IpcResponse::err(rc);
+                }
+                IpcResponse::ok()
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
+
+    fn handle_console_and_seven_sixaxis(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            300 | 303 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            301 | 302 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.console_sixaxis_started = req.cmd_id == 301;
+                IpcResponse::ok()
+            }
+            304 | 305 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.seven_sixaxis_started = req.cmd_id == 304;
+                IpcResponse::ok()
+            }
+            306 => {
+                let (Some(_aruid), Some(sz1), Some(sz2)) = (
+                    read_u64_le(req.raw_in, 0),
+                    read_u64_le(req.raw_in, 8),
+                    read_u64_le(req.raw_in, 16),
+                ) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if sz1 != 0x1000 || sz2 != 0x7F000 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+                }
+                if req.copy_handles.len() < 2 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+                }
+                self.seven_sixaxis_initialized = true;
+                IpcResponse::ok()
+            }
+            307 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.seven_sixaxis_initialized = false;
+                IpcResponse::ok()
             }
             310 => {
                 if req.raw_in.len() < 8 {
@@ -2513,10 +3200,21 @@ impl ServiceHandler for HidServer {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
-            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=124 | 128 | 129 => {
+            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=136 | 1000..=1004 => {
                 self.handle_npad_config(ctx, req)
             }
-            66..=72 | 310 => self.handle_sixaxis_cmd(req),
+            62 | 65 => self.handle_get_sixaxis_lifo_handle(ctx, req),
+            60 | 61 | 63 | 64 | 66..=72 | 79..=85 | 87..=89 | 300..=307 | 310 => {
+                self.handle_sixaxis_cmd(req)
+            }
+            91 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.gesture_activated = true;
+                IpcResponse::ok()
+            }
+            92 => IpcResponse::ok(),
             // GetVibrationDeviceInfo (200): returns 8-byte VibrationDeviceInfo (LinearResonantActuator, None).
             200 => {
                 if req.raw_in.len() < 4 {
@@ -2554,6 +3252,58 @@ impl ServiceHandler for HidServer {
             205 => IpcResponse::ok_raw(vec![u8::from(self.vibration_permitted)]),
             // SendVibrationValues (206): validates and stores batched per-device vibration state.
             206 => self.handle_send_vibration_values(req),
+            // SendVibrationGcErmCommand (207): stores GC ERM command for device handle (capped).
+            207 => {
+                let (Some(handle), Some(cmd)) =
+                    (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 16))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !self.gc_erm_commands.contains_key(&handle)
+                    && self.gc_erm_commands.len() >= MAX_ACTIVE_VIBRATION_DEVICES
+                {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                }
+                self.gc_erm_commands.insert(handle, cmd);
+                IpcResponse::ok()
+            }
+            // GetActualVibrationGcErmCommand (208): returns stored GC ERM command.
+            208 => {
+                let Some(handle) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let cmd = self.gc_erm_commands.get(&handle).copied().unwrap_or(0);
+                IpcResponse::ok_raw(cmd.to_le_bytes().to_vec())
+            }
+            // BeginPermitVibrationSession (209).
+            209 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                self.permit_vibration_session_active = true;
+                IpcResponse::ok()
+            }
+            // EndPermitVibrationSession (210).
+            210 => {
+                self.permit_vibration_session_active = false;
+                IpcResponse::ok()
+            }
+            // IsVibrationDeviceMounted (211): returns mounted = true.
+            211 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(vec![1])
+            }
+            // SendVibrationValueInBool (212).
+            212 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            // IsUsbFullKeyControllerEnabled (400): returns false.
+            400 => IpcResponse::ok_raw(vec![0]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -2563,6 +3313,9 @@ impl ServiceHandler for HidServer {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(obj_h) = self.npad_style_update_event.take() {
+            let _ = ctx.release_service_ref(obj_h);
+        }
+        if let Some(obj_h) = self.sixaxis_lifo_shm.take() {
             let _ = ctx.release_service_ref(obj_h);
         }
     }
@@ -6083,5 +6836,202 @@ mod tests {
             .result,
             ResultCode::CMIF_INVALID_IN_RAW_SIZE
         );
+    }
+
+    #[test]
+    fn hid_server_expanded_sixaxis_and_gesture() {
+        use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC};
+        use crate::services::test_harness::{BUF_B0_VA, BUF_C0_VA, HID_SHM_PADDR};
+
+        let mut env = HidTestEnv::new();
+        env.router.set_hid_shared_memory_paddr(Some(HID_SHM_PADDR));
+        let sixaxis_handle = u32::from_le_bytes([0, 0, 0, 0]);
+
+        for cmd in [60_u32, 61, 63, 64] {
+            assert_eq!(
+                env.cmd(cmd, &sixaxis_handle.to_le_bytes()).result,
+                ResultCode::SUCCESS
+            );
+        }
+        for cmd in [62_u32, 65] {
+            let r = env.cmd(cmd, &sixaxis_handle.to_le_bytes());
+            assert_eq!(r.result, ResultCode::SUCCESS);
+            assert_eq!(r.copy_handles.len(), 1);
+        }
+
+        let mut raw_79 = Vec::new();
+        raw_79.extend_from_slice(&sixaxis_handle.to_le_bytes());
+        raw_79.extend_from_slice(&2_u32.to_le_bytes());
+        assert_eq!(env.cmd(79, &raw_79).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(80, &sixaxis_handle.to_le_bytes()).raw_out.get(0..4),
+            Some(2_u32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            env.cmd(81, &sixaxis_handle.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.cmd(80, &sixaxis_handle.to_le_bytes()).raw_out.get(0..4),
+            Some(1_u32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            env.cmd(82, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            Some(1)
+        );
+        assert_eq!(
+            env.cmd(83, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            Some(0)
+        );
+
+        let mut raw_84 = Vec::new();
+        raw_84.extend_from_slice(&1_u32.to_le_bytes()); // flag at 0
+        raw_84.extend_from_slice(&sixaxis_handle.to_le_bytes()); // handle at 4
+        raw_84.extend_from_slice(&1_u64.to_le_bytes()); // aruid at 8
+        assert_eq!(env.cmd(84, &raw_84).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(85, &sixaxis_handle.to_le_bytes()).raw_out.first().copied(),
+            Some(1)
+        );
+
+        let b_desc = [BufferDescriptorABW {
+            size: 0x744,
+            address: BUF_B0_VA,
+            flags: 0,
+        }];
+        let r87 = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.hid_sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[], &[], &[], &b_desc, &[], 87, &sixaxis_handle.to_le_bytes()),
+        );
+        assert_eq!(r87.result, ResultCode::SUCCESS);
+
+        let c_desc = [BufferDescriptorC {
+            address: BUF_C0_VA,
+            size: 0xC8,
+        }];
+        let r88 = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.hid_sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &c_desc, 88, &sixaxis_handle.to_le_bytes()),
+        );
+        assert_eq!(r88.result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(89, &sixaxis_handle.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(env.cmd(91, &[0u8; 16]).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(92, &[]).result, ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn hid_server_expanded_npad_commands() {
+        let mut env = HidTestEnv::new();
+        let mut raw_pair = Vec::new();
+        raw_pair.extend_from_slice(&0_u32.to_le_bytes());
+        raw_pair.extend_from_slice(&1_u32.to_le_bytes());
+        raw_pair.extend_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(env.cmd(125, &raw_pair).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(130, &raw_pair).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(130, &raw_pair).result, ResultCode::SUCCESS);
+        for cmd in [126_u32, 127, 136] {
+            assert_eq!(env.cmd(cmd, &1_u64.to_le_bytes()).result, ResultCode::SUCCESS);
+        }
+
+        let mut raw_132 = Vec::new();
+        raw_132.extend_from_slice(&1_u32.to_le_bytes());
+        raw_132.extend_from_slice(&0_u32.to_le_bytes());
+        raw_132.extend_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(env.cmd(132, &raw_132).result, ResultCode::SUCCESS);
+
+        let mut raw_131 = Vec::new();
+        raw_131.extend_from_slice(&0_u32.to_le_bytes());
+        raw_131.extend_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(env.cmd(131, &raw_131).raw_out.first().copied(), Some(1));
+
+        let mut raw_133 = Vec::new();
+        raw_133.extend_from_slice(&0_u32.to_le_bytes()); // npad_id
+        raw_133.extend_from_slice(&0_u32.to_le_bytes()); // pad
+        raw_133.extend_from_slice(&1_u64.to_le_bytes()); // aruid
+        raw_133.extend_from_slice(&0_u32.to_le_bytes()); // joy_device_type
+        raw_133.extend_from_slice(&0_u32.to_le_bytes()); // pad
+        assert_eq!(env.cmd(133, &raw_133).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(134, &[1]).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(135, &[0u8; 24]).result, ResultCode::SUCCESS);
+
+        assert_eq!(
+            env.cmd(1001, &1_u64.to_le_bytes()).raw_out.get(0..8),
+            Some(3_u64.to_le_bytes().as_slice())
+        );
+        let mut raw_1000 = Vec::new();
+        raw_1000.extend_from_slice(&1_u64.to_le_bytes());
+        raw_1000.extend_from_slice(&2_u64.to_le_bytes());
+        assert_eq!(env.cmd(1000, &raw_1000).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(1001, &1_u64.to_le_bytes()).raw_out.get(0..8),
+            Some(2_u64.to_le_bytes().as_slice())
+        );
+        assert_eq!(env.cmd(1002, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(1003, &[]).raw_out.first().copied(), Some(0));
+        assert_eq!(env.cmd(1004, &[0u8; 16]).result, ResultCode::SUCCESS);
+    }
+
+    #[test]
+    fn hid_server_expanded_vibration_seven_sixaxis_and_usb() {
+        let mut env = HidTestEnv::new();
+
+        let mut raw_207 = Vec::with_capacity(24);
+        raw_207.extend_from_slice(&1_u32.to_le_bytes());
+        raw_207.resize(16, 0);
+        raw_207.extend_from_slice(&0xCAFE_BABE_u64.to_le_bytes());
+        assert_eq!(env.cmd(207, &raw_207).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(208, &1_u32.to_le_bytes()).raw_out.get(0..8),
+            Some(0xCAFE_BABE_u64.to_le_bytes().as_slice())
+        );
+        assert_eq!(env.cmd(209, &1_u64.to_le_bytes()).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(210, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(211, &1_u32.to_le_bytes()).raw_out.first().copied(),
+            Some(1)
+        );
+        assert_eq!(env.cmd(212, &[0u8; 16]).result, ResultCode::SUCCESS);
+
+        for (cmd, raw) in [
+            (300_u32, 1_u64.to_le_bytes().as_slice()),
+            (301, &[0u8; 16]),
+            (302, &[0u8; 16]),
+            (303, &1_u64.to_le_bytes()),
+            (304, &1_u64.to_le_bytes()),
+            (305, &1_u64.to_le_bytes()),
+            (307, &1_u64.to_le_bytes()),
+        ] {
+            assert_eq!(env.cmd(cmd, raw).result, ResultCode::SUCCESS);
+        }
+
+        let t1 = env.kernel.create_event_object(false).expect("t1");
+        let t2 = env.kernel.create_event_object(false).expect("t2");
+        let gh1 = env.kernel.insert_ipc_handle(t1).expect("g1");
+        let gh2 = env.kernel.insert_ipc_handle(t2).expect("g2");
+        let mut raw_306 = Vec::new();
+        raw_306.extend_from_slice(&1_u64.to_le_bytes());
+        raw_306.extend_from_slice(&0x1000_u64.to_le_bytes());
+        raw_306.extend_from_slice(&0x7F000_u64.to_le_bytes());
+        let r306 = send_cmif(
+            &mut env.router,
+            &mut env.kernel,
+            env.caller,
+            env.hid_sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[gh1, gh2], &[], &[], &[], &[], 306, &raw_306),
+        );
+        assert_eq!(r306.result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(400, &[]).raw_out.first().copied(), Some(0));
     }
 }

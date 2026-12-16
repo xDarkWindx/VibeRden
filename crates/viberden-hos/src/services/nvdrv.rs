@@ -788,6 +788,7 @@ enum OpenDevice {
     HostAsGpu(Box<NvHostAsGpuState>),
     HostGpu(Box<NvHostGpuState>),
     HostMultimedia(Box<NvHostMultimediaState>),
+    HostNvjpg { nvmap_fd: i32 },
 }
 
 /// Read-only view of a GPU channel's bound `/dev/nvhost-as-gpu` address space and `/dev/nvmap`
@@ -1258,6 +1259,9 @@ impl NvDrvState {
                     syncpt,
                 )))
             }
+            "/dev/nvhost-nvjpg" => OpenDevice::HostNvjpg {
+                nvmap_fd: INVALID_NVDRV_FD,
+            },
             _ => return Err(NvResult::FileOperationFailed),
         };
 
@@ -1273,7 +1277,8 @@ impl NvDrvState {
                 OpenDevice::Map
                 | OpenDevice::HostCtrl(_)
                 | OpenDevice::HostCtrlGpu
-                | OpenDevice::HostAsGpu(_) => {}
+                | OpenDevice::HostAsGpu(_)
+                | OpenDevice::HostNvjpg { .. } => {}
             }
             return Err(NvResult::ResourceError);
         };
@@ -1303,7 +1308,10 @@ impl NvDrvState {
                     self.nvmap.unpin(handle);
                 }
             }
-            OpenDevice::Map | OpenDevice::HostCtrl(_) | OpenDevice::HostCtrlGpu => {}
+            OpenDevice::Map
+            | OpenDevice::HostCtrl(_)
+            | OpenDevice::HostCtrlGpu
+            | OpenDevice::HostNvjpg { .. } => {}
         }
         (NvResult::Success, closed_gpu_backend)
     }
@@ -1328,9 +1336,10 @@ impl NvDrvState {
                 1..=3 => Ok(false),
                 _ => Err(NvResult::BadParameter),
             },
-            OpenDevice::Map | OpenDevice::HostAsGpu(_) | OpenDevice::HostMultimedia(_) => {
-                Err(NvResult::BadParameter)
-            }
+            OpenDevice::Map
+            | OpenDevice::HostAsGpu(_)
+            | OpenDevice::HostMultimedia(_)
+            | OpenDevice::HostNvjpg { .. } => Err(NvResult::BadParameter),
         }
     }
 
@@ -1361,6 +1370,7 @@ impl NvDrvState {
                 self.nvhost_multimedia_ioctl1(fd, ioctl, input, output),
                 None,
             ),
+            DeviceKind::NvHostNvjpg => (self.nvhost_nvjpg_ioctl1(fd, ioctl, input, output), None),
         };
         (res, Some(dev_tag.path()), pending)
     }
@@ -1399,7 +1409,8 @@ impl NvDrvState {
             DeviceKind::Map
             | DeviceKind::HostCtrl
             | DeviceKind::HostCtrlGpu
-            | DeviceKind::HostAsGpu => (NvResult::NotImplemented, None),
+            | DeviceKind::HostAsGpu
+            | DeviceKind::NvHostNvjpg => (NvResult::NotImplemented, None),
         };
         (res, Some(dev_tag.path()), pending)
     }
@@ -1427,7 +1438,8 @@ impl NvDrvState {
             | DeviceKind::HostGpu
             | DeviceKind::NvHostNvdec
             | DeviceKind::NvHostNvdec1
-            | DeviceKind::NvHostVic => NvResult::NotImplemented,
+            | DeviceKind::NvHostVic
+            | DeviceKind::NvHostNvjpg => NvResult::NotImplemented,
         };
         (res, Some(dev_tag.path()))
     }
@@ -1933,6 +1945,7 @@ impl NvDrvState {
                 store_fixed(output, &buf);
                 NvResult::NotSupported
             }
+            0x0C => self.as_modify_kind(fd, input, output),
             0x14 => self.as_remap(fd, input, output),
             _ => NvResult::NotImplemented,
         }
@@ -1953,6 +1966,47 @@ impl NvDrvState {
             0x08 => self.as_get_va_regions(fd, input, output, Some(inline_output)),
             _ => NvResult::NotImplemented,
         }
+    }
+
+    fn as_modify_kind(&self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        let buf = load_fixed::<32>(input);
+        let compressed_kind = u16::from_le_bytes([buf[0], buf[1]]);
+        let uncompressed_kind = u16::from_le_bytes([buf[2], buf[3]]);
+        let reserved = get_u32_le(&buf, 4);
+        let buffer_offset = get_u64_le(&buf, 8);
+        let size = get_u64_le(&buf, 16);
+        let mapping_base = get_u64_le(&buf, 24);
+        store_fixed(output, &buf);
+
+        if reserved != 0
+            || uncompressed_kind > 255
+            || (compressed_kind > 255 && compressed_kind != 0xFFFF)
+            || size == 0
+            || !size.is_multiple_of(NVDRV_PAGE_SIZE)
+        {
+            return NvResult::BadParameter;
+        }
+        let Some(address) = mapping_base.checked_add(buffer_offset) else {
+            return NvResult::BadParameter;
+        };
+        if !address.is_multiple_of(NVDRV_PAGE_SIZE) {
+            return NvResult::BadParameter;
+        }
+
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+            return NvResult::FileNotFound;
+        };
+        if !as_gpu.initialised {
+            return NvResult::BadParameter;
+        }
+        let Some((&map_start, mapping)) = as_gpu.mapping_map.range(..=address).next_back() else {
+            return NvResult::BadParameter;
+        };
+        let delta = address.saturating_sub(map_start);
+        if delta >= mapping.size || size > mapping.size.saturating_sub(delta) {
+            return NvResult::BadParameter;
+        }
+        NvResult::Success
     }
 
     fn as_bind_channel(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
@@ -3059,6 +3113,28 @@ impl NvDrvState {
         }
     }
 
+    fn nvhost_nvjpg_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> NvResult {
+        if ioctl.group != b'H' || ioctl.cmd != 0x01 {
+            return NvResult::NotImplemented;
+        }
+        if ioctl.is_out && output.len() < 4 {
+            return NvResult::InvalidSize;
+        }
+        let buf = load_fixed::<4>(input);
+        let fd_val = get_i32_le(&buf, 0);
+        if let Some(OpenDevice::HostNvjpg { nvmap_fd }) = self.open_fds.get_mut(&fd) {
+            *nvmap_fd = fd_val;
+        }
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
     fn nvhost_multimedia_ioctl2(
         &mut self,
         fd: i32,
@@ -3796,6 +3872,7 @@ enum DeviceKind {
     NvHostNvdec,
     NvHostNvdec1,
     NvHostVic,
+    NvHostNvjpg,
 }
 
 impl DeviceKind {
@@ -3809,6 +3886,7 @@ impl DeviceKind {
             Self::NvHostNvdec => "/dev/nvhost-nvdec",
             Self::NvHostNvdec1 => "/dev/nvhost-nvdec1",
             Self::NvHostVic => "/dev/nvhost-vic",
+            Self::NvHostNvjpg => "/dev/nvhost-nvjpg",
         }
     }
 }
@@ -3825,6 +3903,7 @@ const fn device_kind(dev: &OpenDevice) -> DeviceKind {
             MultimediaDeviceKind::Nvdec1 => DeviceKind::NvHostNvdec1,
             MultimediaDeviceKind::Vic => DeviceKind::NvHostVic,
         },
+        OpenDevice::HostNvjpg { .. } => DeviceKind::NvHostNvjpg,
     }
 }
 
@@ -4206,6 +4285,63 @@ impl ServiceHandler for NvDrvService {
         for (fd, backend_arc) in closed_gpu_fds {
             if let Ok(mut backend) = backend_arc.lock() {
                 backend.on_channel_close(fd);
+            }
+        }
+    }
+}
+
+/// Static command table for `nvmemp` (`nvdrv::NVMEMP`).
+pub const NVMEMP_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "Open",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetAruid",
+        status: ServiceCmdStatus::StubOk,
+    },
+];
+
+/// Horizon OS `nvmemp` service handler (`0:Open`, `1:GetAruid`).
+#[derive(Debug, Default)]
+pub struct NvMempService;
+
+impl NvMempService {
+    /// Creates a fresh `nvmemp` service handler.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceHandler for NvMempService {
+    fn service_name(&self) -> &'static str {
+        "nvmemp"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nvdrv::NVMEMP"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NVMEMP_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                ctx.record_stub_ok(self.interface_name(), 0);
+                IpcResponse::ok()
+            }
+            1 => {
+                ctx.record_stub_ok(self.interface_name(), 1);
+                IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
     }
@@ -9827,5 +9963,161 @@ mod tests {
                 .0,
             NvResult::Success.as_u32()
         );
+    }
+
+    #[test]
+    fn as_gpu_modify_kind_nvjpg_and_nvmemp() {
+        let mut env = NvTestEnv::new("nvdrv");
+        assert_eq!(env.initialize(), NvResult::Success.as_u32());
+
+        // 1. /dev/nvhost-as-gpu ioctl 0x0C ModifyKind.
+        let (as_fd, as_err) = env.open("/dev/nvhost-as-gpu");
+        assert_eq!(as_err, NvResult::Success.as_u32());
+        let (nvmap_fd, nvmap_err) = env.open("/dev/nvmap");
+        assert_eq!(nvmap_err, NvResult::Success.as_u32());
+
+        // AllocAsEx (0x09) + Create nvmap + MapBufferEx (0x06) so a mapping exists.
+        let mut alloc_as = [0u8; 40];
+        put_u32_le(&mut alloc_as, 8, DEFAULT_BIG_PAGE_SIZE);
+        assert_eq!(
+            env.ioctl1(
+                as_fd,
+                make_ioctl(b'A', 0x09, 40, true, true),
+                &alloc_as,
+                40
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let mut nvmap_create = [0u8; 8];
+        put_u32_le(&mut nvmap_create, 0, 0x1_0000);
+        let (res_c, out_c) = env.ioctl1(
+            nvmap_fd,
+            make_ioctl(0x01, 0x01, 8, true, true),
+            &nvmap_create,
+            8,
+        );
+        assert_eq!(res_c, NvResult::Success.as_u32());
+        let handle = get_u32_le(&out_c, 4);
+
+        let mut nvmap_alloc = [0u8; 24];
+        put_u32_le(&mut nvmap_alloc, 0, handle);
+        put_u32_le(&mut nvmap_alloc, 12, 0x1000);
+        assert_eq!(
+            env.ioctl1(
+                nvmap_fd,
+                make_ioctl(0x01, 0x04, 24, true, true),
+                &nvmap_alloc,
+                24
+            )
+            .0,
+            NvResult::Success.as_u32()
+        );
+
+        let mut map_ex = [0u8; 40];
+        put_u32_le(&mut map_ex, 8, handle);
+        put_u64_le(&mut map_ex, 24, 0x1_0000);
+        let (res_m, out_m) = env.ioctl1(
+            as_fd,
+            make_ioctl(b'A', 0x06, 40, true, true),
+            &map_ex,
+            40,
+        );
+        assert_eq!(res_m, NvResult::Success.as_u32());
+        let mapped_va = get_u64_le(&out_m, 32);
+
+        let modify_ioctl = make_ioctl(b'A', 0x0C, 32, true, true);
+        let mut mod_ok = [0u8; 32];
+        mod_ok[0..2].copy_from_slice(&0xFE_u16.to_le_bytes());
+        mod_ok[2..4].copy_from_slice(&0x00_u16.to_le_bytes());
+        put_u64_le(&mut mod_ok, 8, 0);
+        put_u64_le(&mut mod_ok, 16, 0x1000);
+        put_u64_le(&mut mod_ok, 24, mapped_va);
+        assert_eq!(
+            env.ioctl1(as_fd, modify_ioctl, &mod_ok, 32).0,
+            NvResult::Success.as_u32()
+        );
+
+        // Invalid: reserved != 0 -> BadParameter.
+        let mut mod_bad_res = mod_ok;
+        put_u32_le(&mut mod_bad_res, 4, 1);
+        assert_eq!(
+            env.ioctl1(as_fd, modify_ioctl, &mod_bad_res, 32).0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // Invalid: unmapped VA -> BadParameter.
+        let mut mod_unmapped = mod_ok;
+        put_u64_le(&mut mod_unmapped, 24, mapped_va.saturating_add(0x20_0000));
+        assert_eq!(
+            env.ioctl1(as_fd, modify_ioctl, &mod_unmapped, 32).0,
+            NvResult::BadParameter.as_u32()
+        );
+
+        // 2. /dev/nvhost-nvjpg SetNVMAPfd.
+        let (nvjpg_fd, nvjpg_err) = env.open("/dev/nvhost-nvjpg");
+        assert_eq!(nvjpg_err, NvResult::Success.as_u32());
+        let nvmap_iowr = make_ioctl(b'H', 0x01, 4, true, true);
+        assert_eq!(
+            env.ioctl1(nvjpg_fd, nvmap_iowr, &nvmap_fd.to_le_bytes(), 4)
+                .0,
+            NvResult::Success.as_u32()
+        );
+        {
+            let st = env.state.lock().expect("lock");
+            assert!(matches!(
+                st.open_fds.get(&nvjpg_fd),
+                Some(OpenDevice::HostNvjpg { nvmap_fd: fd }) if *fd == nvmap_fd
+            ));
+        }
+        assert_eq!(
+            env.ioctl1(nvjpg_fd, make_ioctl(b'H', 0x99, 4, true, true), &[0; 4], 4)
+                .0,
+            NvResult::NotImplemented.as_u32()
+        );
+
+        // 3. NvMempService ("nvmemp": 0:Open, 1:GetAruid).
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("nvmemp", || Box::new(NvMempService::new()))
+            .expect("register nvmemp");
+        let (gh, sess) = open_direct_session(&mut env.kernel, &mut router, "nvmemp");
+        let r0 = send_cmif(
+            &mut router,
+            &mut env.kernel,
+            env.caller,
+            sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        assert_eq!(r0.result, ResultCode::SUCCESS);
+        let r1 = send_cmif(
+            &mut router,
+            &mut env.kernel,
+            env.caller,
+            sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        assert_eq!(r1.result, ResultCode::SUCCESS);
+        assert_eq!(&r1.raw_out[..8], &0_u64.to_le_bytes());
+        let r_unk = send_cmif(
+            &mut router,
+            &mut env.kernel,
+            env.caller,
+            sess,
+            &mut env.mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 99, &[]),
+        );
+        assert_eq!(r_unk.result, ResultCode::KERNEL_NOT_IMPLEMENTED);
+
+        let svc = NvMempService::default();
+        assert_eq!(svc.service_name(), "nvmemp");
+        assert_eq!(svc.interface_name(), "nvdrv::NVMEMP");
+        assert_eq!(svc.command_table(), NVMEMP_COMMANDS);
+        router.reclaim_session(&mut env.kernel, sess);
+        let _ = env.kernel.handle_table_mut().remove(gh.raw());
     }
 }

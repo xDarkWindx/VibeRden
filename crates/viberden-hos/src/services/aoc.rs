@@ -28,6 +28,13 @@ pub const AOC_APPLICATION_RECORD_NOT_FOUND: ResultCode = match ResultCode::from_
     None => ResultCode::KERNEL_INVALID_ARGUMENT,
 };
 
+/// `NIMShop` `ResultNoPurchasedProductInfoAvailable` (`module = 164, desc = 400`).
+pub const AOC_NO_PURCHASED_PRODUCT_INFO_AVAILABLE: ResultCode =
+    match ResultCode::from_parts(164, 400) {
+        Some(rc) => rc,
+        None => ResultCode::KERNEL_INVALID_ARGUMENT,
+    };
+
 /// Static command table for `aoc::IAddOnContentManager` (`aoc:u`).
 pub const AOC_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
@@ -61,8 +68,57 @@ pub const AOC_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 11,
+        name: "NotifyMountAddOnContent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "NotifyUnmountAddOnContent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 50,
         name: "CheckAddOnContentMountStatus",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "CreateEcPurchasedEventManager",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 101,
+        name: "CreatePermanentEcPurchasedEventManager",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `aoc::IPurchaseEventManager`.
+pub const AOC_PURCHASE_EVENT_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "SetDefaultDeliveryTarget",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetDeliveryTarget",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetPurchasedEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "PopPurchasedProductInfo",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "PopPurchasedProductInfoWithUid",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -152,7 +208,15 @@ impl ServiceHandler for AddOnContentManager {
                 IpcResponse::ok()
             }
             8 | 10 => self.handle_list_changed_event(ctx),
-            50 => IpcResponse::ok(),
+            11 | 12 | 50 => IpcResponse::ok(),
+            100 | 101 => IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(PurchaseEventManager::new()))],
+                always_move_handles: false,
+            },
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -162,6 +226,82 @@ impl ServiceHandler for AddOnContentManager {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         if let Some(ev) = self.list_changed_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+    }
+}
+
+/// Horizon OS `aoc::IPurchaseEventManager` sub-interface.
+#[derive(Debug, Default)]
+pub struct PurchaseEventManager {
+    purchased_event: Option<KernelObjectHandle>,
+}
+
+impl PurchaseEventManager {
+    /// Creates a fresh `aoc::IPurchaseEventManager` sub-interface.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            purchased_event: None,
+        }
+    }
+
+    fn handle_get_purchased_event(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let ev = if let Some(existing) = self.purchased_event {
+            existing
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    self.purchased_event = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(ev)],
+            always_move_handles: false,
+        }
+    }
+}
+
+impl ServiceHandler for PurchaseEventManager {
+    fn service_name(&self) -> &'static str {
+        "aoc:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "aoc::IPurchaseEventManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        AOC_PURCHASE_EVENT_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse::ok(),
+            1 => {
+                if req.raw_in.len() < 8 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            2 => self.handle_get_purchased_event(ctx),
+            3 | 4 => IpcResponse::err(AOC_NO_PURCHASED_PRODUCT_INFO_AVAILABLE),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.purchased_event.take() {
             let _ = ctx.release_service_ref(ev);
         }
     }
@@ -398,5 +538,137 @@ mod tests {
         assert_eq!(mgr.service_name(), "aoc:u");
         assert_eq!(mgr.interface_name(), "aoc::IAddOnContentManager");
         assert_eq!(mgr.command_table(), AOC_MANAGER_COMMANDS);
+    }
+
+    #[test]
+    fn aoc_mount_notify_and_purchase_event_manager() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("aoc:u", || Box::new(AddOnContentManager::new()))
+            .expect("register aoc:u");
+        let (gh, sess) = open_direct_session(&mut kernel, &mut router, "aoc:u");
+        let mut mem = MockGuestMem::new();
+
+        // 11: NotifyMountAddOnContent, 12: NotifyUnmountAddOnContent.
+        for cmd in [11, 12] {
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+        }
+
+        // 100 & 101: CreateEcPurchasedEventManager / CreatePermanentEcPurchasedEventManager.
+        for create_cmd in [100, 101] {
+            let created = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], create_cmd, &[]),
+            );
+            assert_eq!(created.result, ResultCode::SUCCESS);
+            assert_eq!(created.move_handles.len(), 1);
+            let sub_gh = created.move_handles[0];
+            let sub_sess = crate::services::test_harness::resolve_move_session(&kernel, sub_gh);
+
+            // 0: SetDefaultDeliveryTarget.
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sub_sess,
+                    &mut mem,
+                    &build_cmif_req(true, &[], &[], &[], &[], &[], 0, &[]),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+            // 1: SetDeliveryTarget (requires 8-byte u64; trimmed CMIF data_words = 7 -> 4 raw bytes).
+            let mut short_delivery = build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[0u8; 4]);
+            let w1 = u32::from_le_bytes(short_delivery[4..8].try_into().expect("w1"));
+            let exact_w1 = (w1 & !0x3FF) | 7;
+            short_delivery[4..8].copy_from_slice(&exact_w1.to_le_bytes());
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sub_sess,
+                    &mut mem,
+                    &short_delivery,
+                )
+                .result,
+                ResultCode::CMIF_INVALID_IN_RAW_SIZE
+            );
+            assert_eq!(
+                send_cmif(
+                    &mut router,
+                    &mut kernel,
+                    caller,
+                    sub_sess,
+                    &mut mem,
+                    &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &42_u64.to_le_bytes()),
+                )
+                .result,
+                ResultCode::SUCCESS
+            );
+            // 2: GetPurchasedEvent.
+            let ev_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sub_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+            );
+            assert_eq!(ev_resp.result, ResultCode::SUCCESS);
+            assert_eq!(ev_resp.copy_handles.len(), 1);
+            let ResolvedHandle::Object(ev_obj) = kernel
+                .handle_table()
+                .resolve(ev_resp.copy_handles[0])
+                .expect("ev")
+            else {
+                panic!("expected event");
+            };
+            assert_eq!(kernel.service_ref_count(ev_obj), 1);
+
+            // 3 & 4: PopPurchasedProductInfo / WithUid -> AOC_NO_PURCHASED_PRODUCT_INFO_AVAILABLE.
+            for pop_cmd in [3, 4] {
+                assert_eq!(
+                    send_cmif(
+                        &mut router,
+                        &mut kernel,
+                        caller,
+                        sub_sess,
+                        &mut mem,
+                        &build_cmif_req(false, &[], &[], &[], &[], &[], pop_cmd, &[]),
+                    )
+                    .result,
+                    AOC_NO_PURCHASED_PRODUCT_INFO_AVAILABLE
+                );
+            }
+
+            // Reclaiming sub-session releases the owned event.
+            router.reclaim_session(&mut kernel, sub_sess);
+            let _ = kernel.handle_table_mut().remove(sub_gh);
+            assert_eq!(kernel.service_ref_count(ev_obj), 0);
+        }
+
+        let pem = PurchaseEventManager::default();
+        assert_eq!(pem.service_name(), "aoc:u");
+        assert_eq!(pem.interface_name(), "aoc::IPurchaseEventManager");
+        assert_eq!(pem.command_table(), AOC_PURCHASE_EVENT_MANAGER_COMMANDS);
+
+        router.reclaim_session(&mut kernel, sess);
+        let _ = kernel.handle_table_mut().remove(gh.raw());
     }
 }

@@ -89,8 +89,11 @@ fn stage_clean_workspace_checkout(dst: &Path) -> Res<()> {
             fs::copy(&src, dst.join(file)).map_err(|e| format!("copy {}: {e}", src.display()))?;
         }
     }
-    for dir in [".cargo", "crates", "xtask"] {
-        copy_dir_recursive(&real_root.join(dir), &dst.join(dir))?;
+    for dir in [".cargo", "crates", "third_party", "xtask"] {
+        let src = real_root.join(dir);
+        if src.exists() {
+            copy_dir_recursive(&src, &dst.join(dir))?;
+        }
     }
 
     run_ok(Command::new("git").args(["init", "-q"]).current_dir(dst))?;

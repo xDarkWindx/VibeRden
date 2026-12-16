@@ -9,6 +9,7 @@ use viberden_theme::{
 };
 
 use crate::assets::ThemeAssetCache;
+use crate::game_props::{GameMenuAction, game_context_menu};
 use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{
     paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
@@ -97,6 +98,7 @@ pub(crate) enum EmuAmpCommand {
     CycleOverlay,
     AddFolder,
     LaunchIndex(usize),
+    GameMenu(usize, GameMenuAction),
 }
 
 /// Renders the full `EmuAmp` Winamp-deck interface.
@@ -799,6 +801,10 @@ fn render_emuamp_playlist(
                         if resp.double_clicked() {
                             *selected_idx = Some(idx);
                             actions.push(EmuAmpCommand::LaunchIndex(idx));
+                        }
+                        if let Some(action) = game_context_menu(&resp, game) {
+                            *selected_idx = Some(idx);
+                            actions.push(EmuAmpCommand::GameMenu(idx, action));
                         }
                     }
                 });

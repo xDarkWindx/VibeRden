@@ -12,6 +12,10 @@ use viberden_theme::{
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
 use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, PlaylistSort, show_emuamp_view};
+use crate::game_props::{
+    GameMenuAction, GamePropsTab, GamePropsWindow, effective_runtime, game_mod_dir, game_save_dir,
+    open_in_file_manager,
+};
 use crate::gamepad::{
     GamepadPoller, format_input_source_label, merge_controller_inputs, sample_keyboard_input,
 };
@@ -56,6 +60,10 @@ pub(crate) struct VibeRdenApp {
     fullscreen: bool,
     status_banner: Option<String>,
     diagnostics: Vec<String>,
+    game_props: GamePropsWindow,
+    /// Runtime settings the running title was launched with (per-game overlay applied), reused
+    /// by restart so it keeps the same configuration.
+    active_runtime: Option<RuntimeSettings>,
 }
 
 impl std::fmt::Debug for VibeRdenApp {
@@ -133,6 +141,8 @@ impl VibeRdenApp {
             fullscreen: false,
             status_banner: load_err.or(runtime_load_err),
             diagnostics,
+            game_props: GamePropsWindow::default(),
+            active_runtime: None,
         }
     }
 
@@ -170,10 +180,19 @@ impl VibeRdenApp {
         self.diagnostics.extend(diags);
     }
 
-    fn launch_game_at(&mut self, idx: usize, ctx: &egui::Context) {
+    fn launch_game_at(&mut self, idx: usize, ctx: &egui::Context, with_custom: bool) {
         let Some(game) = self.games.get(idx).cloned() else {
             return;
         };
+        let runtime =
+            match effective_runtime(&self.runtime_settings, &self.user_dirs, &game, with_custom) {
+                Ok(rt) => rt,
+                Err(err) => {
+                    self.runner.push_error_line(&err);
+                    self.status_banner = Some(err);
+                    return;
+                }
+            };
         if matches!(game.kind, GameKind::Nsp | GameKind::Xci)
             && !self.validate_prod_keys_for_package()
         {
@@ -188,9 +207,66 @@ impl VibeRdenApp {
             game.update_path.as_deref(),
             game.dlc_path.as_deref(),
             &self.settings,
-            &self.runtime_settings,
+            &runtime,
             ctx,
         );
+        self.active_runtime = Some(runtime);
+    }
+
+    fn handle_game_menu(&mut self, idx: usize, action: GameMenuAction, ctx: &egui::Context) {
+        let Some(game) = self.games.get(idx).cloned() else {
+            return;
+        };
+        let tid = game.title_id.clone().unwrap_or_default();
+        let result = match action {
+            GameMenuAction::Launch => {
+                self.launch_game_at(idx, ctx, true);
+                Ok(())
+            }
+            GameMenuAction::LaunchWithoutCustomConfig => {
+                self.launch_game_at(idx, ctx, false);
+                Ok(())
+            }
+            GameMenuAction::OpenSaveDir => open_in_file_manager(&game_save_dir(
+                &self.settings,
+                &self.runtime_settings,
+                &self.user_dirs,
+                &tid,
+            )),
+            GameMenuAction::OpenModDir => {
+                // Pin the default mod root so the folder opened is the one launches load.
+                if self
+                    .runtime_settings
+                    .mod_dir
+                    .as_deref()
+                    .is_none_or(|d| d.trim().is_empty())
+                {
+                    self.runtime_settings.mod_dir =
+                        Some(self.user_dirs.mod_dir().to_string_lossy().into_owned());
+                    self.persist_settings();
+                }
+                open_in_file_manager(&game_mod_dir(&self.runtime_settings, &self.user_dirs, &tid))
+            }
+            GameMenuAction::CopyTitleId => {
+                ctx.copy_text(tid);
+                Ok(())
+            }
+            GameMenuAction::EditMetadata => self.game_props.open(
+                &game,
+                GamePropsTab::Metadata,
+                &self.runtime_settings,
+                &self.user_dirs,
+            ),
+            GameMenuAction::Configure => self.game_props.open(
+                &game,
+                GamePropsTab::Config,
+                &self.runtime_settings,
+                &self.user_dirs,
+            ),
+        };
+        if let Err(err) = result {
+            self.status_banner = Some(err);
+        }
     }
 
     fn validate_prod_keys_for_package(&mut self) -> bool {
@@ -238,6 +314,7 @@ impl VibeRdenApp {
             self.persist_settings();
             self.live_texture = None;
             self.show_console_log = false;
+            self.active_runtime = None;
             self.runner.launch(
                 &title,
                 &path,
@@ -492,8 +569,11 @@ impl eframe::App for VibeRdenApp {
                     }
                     EmuAmpCommand::RestartGame => {
                         self.live_texture = None;
-                        self.runner
-                            .restart(&self.settings, &self.runtime_settings, ctx);
+                        let runtime = self
+                            .active_runtime
+                            .clone()
+                            .unwrap_or_else(|| self.runtime_settings.clone());
+                        self.runner.restart(&self.settings, &runtime, ctx);
                     }
                     EmuAmpCommand::StopGame => {
                         self.live_texture = None;
@@ -504,7 +584,8 @@ impl eframe::App for VibeRdenApp {
                     EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
                     EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
                     EmuAmpCommand::AddFolder => self.add_folder_dialog(),
-                    EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx),
+                    EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
+                    EmuAmpCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
                 }
             }
         } else {
@@ -539,10 +620,16 @@ impl eframe::App for VibeRdenApp {
                     }
                     StandardCommand::RestartGame => {
                         self.live_texture = None;
-                        self.runner
-                            .restart(&self.settings, &self.runtime_settings, ctx);
+                        let runtime = self
+                            .active_runtime
+                            .clone()
+                            .unwrap_or_else(|| self.runtime_settings.clone());
+                        self.runner.restart(&self.settings, &runtime, ctx);
                     }
-                    StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx),
+                    StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
+                    StandardCommand::GameMenu(idx, action) => {
+                        self.handle_game_menu(idx, action, ctx);
+                    }
                 }
             }
             // Float overlay ONLY while a game is actively running; when idle it docks in Details.
@@ -582,6 +669,15 @@ impl eframe::App for VibeRdenApp {
             self.reload_themes(ctx);
         }
         if cfg_act.rescan_library {
+            self.rescan_library();
+        }
+        let props = self
+            .game_props
+            .show(ctx, &mut self.settings, &self.user_dirs);
+        if props.save_settings {
+            self.persist_settings();
+        }
+        if props.rescan_library {
             self.rescan_library();
         }
     }

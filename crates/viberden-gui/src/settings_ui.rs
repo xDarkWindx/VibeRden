@@ -161,7 +161,7 @@ pub(crate) fn show_settings_window(
     actions
 }
 
-fn render_graphics_section(
+pub(crate) fn render_graphics_section(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
     runtime: &mut RuntimeSettings,
@@ -416,7 +416,7 @@ fn render_graphics_aa_fullscreen_speed_rows(
     ui.end_row();
 }
 
-fn render_system_section(
+pub(crate) fn render_system_section(
     ui: &mut egui::Ui,
     runtime: &mut RuntimeSettings,
     actions: &mut SettingsActions,

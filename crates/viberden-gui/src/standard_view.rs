@@ -9,6 +9,7 @@ use viberden_theme::{
 };
 
 use crate::assets::ThemeAssetCache;
+use crate::game_props::{GameMenuAction, game_context_menu};
 use crate::library::{GameEntry, format_size, platform_label};
 use crate::nine_slice::{paint_contained_art, paint_live_video, to_color32, to_color32_alpha};
 use crate::overlay_view::paint_overlay_panel;
@@ -25,6 +26,7 @@ pub(crate) enum StandardCommand {
     AddFolder,
     OpenSettings,
     LaunchIndex(usize),
+    GameMenu(usize, GameMenuAction),
     StopGame,
     RestartGame,
     SaveSettings,
@@ -655,6 +657,10 @@ fn render_list_rows(
                     *selected_idx = Some(idx);
                     actions.push(StandardCommand::LaunchIndex(idx));
                 }
+                if let Some(action) = game_context_menu(&resp, game) {
+                    *selected_idx = Some(idx);
+                    actions.push(StandardCommand::GameMenu(idx, action));
+                }
                 ui.add_space(4.0);
             }
         });
@@ -745,6 +751,10 @@ fn render_grid_view(
                     if resp.double_clicked() {
                         actions.push(StandardCommand::LaunchIndex(idx));
                     }
+                    if let Some(action) = game_context_menu(&resp, game) {
+                        *selected_idx = Some(idx);
+                        actions.push(StandardCommand::GameMenu(idx, action));
+                    }
                 }
             });
         });
@@ -834,6 +844,10 @@ fn render_carousel_view(
                     }
                     if resp.double_clicked() {
                         actions.push(StandardCommand::LaunchIndex(idx));
+                    }
+                    if let Some(action) = game_context_menu(&resp, game) {
+                        *selected_idx = Some(idx);
+                        actions.push(StandardCommand::GameMenu(idx, action));
                     }
                 }
             });

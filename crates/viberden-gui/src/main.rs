@@ -5,6 +5,7 @@
 mod app;
 mod assets;
 mod emuamp_view;
+mod game_props;
 mod gamepad;
 mod library;
 mod metadata;

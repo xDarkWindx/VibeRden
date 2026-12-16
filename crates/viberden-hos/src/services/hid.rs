@@ -1724,6 +1724,11 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 525,
+        name: "SetPalmaBoostMode",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 1000,
         name: "SetNpadCommunicationMode",
         status: ServiceCmdStatus::Implemented,
@@ -2517,6 +2522,9 @@ impl HidServer {
             }
             125..=127 | 130..=136 => self.handle_npad_extended_cmd(req),
             1000..=1004 => self.handle_npad_comm_and_touch_cmd(req),
+            // SetPalmaBoostMode (Poké Ball Plus): succeeds with no Palma paired; the mode only
+            // matters to a connected Palma, which this session never has.
+            525 => IpcResponse::ok(),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -3224,7 +3232,7 @@ impl ServiceHandler for HidServer {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
-            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=136 | 1000..=1004 => {
+            1 | 21 | 31 | 100..=104 | 106..=109 | 120..=136 | 525 | 1000..=1004 => {
                 self.handle_npad_config(ctx, req)
             }
             62 | 65 => self.handle_get_sixaxis_lifo_handle(ctx, req),
@@ -7046,6 +7054,7 @@ mod tests {
         assert_eq!(env.cmd(1002, &[]).result, ResultCode::SUCCESS);
         assert_eq!(env.cmd(1003, &[]).raw_out.first().copied(), Some(0));
         assert_eq!(env.cmd(1004, &[0u8; 16]).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(525, &[1]).result, ResultCode::SUCCESS);
     }
 
     #[test]

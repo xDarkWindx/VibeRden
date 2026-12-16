@@ -10,6 +10,8 @@ repository.workspace = true
 test-fixtures = []
 
 [dependencies]
+ruzstd-zbic = { path = "../../third_party/ruzstd-zbic", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 viberden-hw-spec = { path = "../viberden-hw-spec" }
 viberden-memory-model = { path = "../viberden-memory-model" }
 viberden-types = { path = "../viberden-types" }

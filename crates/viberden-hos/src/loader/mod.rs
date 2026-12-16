@@ -83,6 +83,8 @@ pub enum LoaderError {
     UnsupportedCompression,
     /// LZ4 block stream is malformed (truncated token/literal/offset, invalid match distance, or overflow).
     Lz4Corrupt,
+    /// ZBIC (Nintendo zstd variant) segment is malformed or decompresses to the wrong size.
+    ZbicCorrupt,
     /// Decompressed LZ4 output length does not match the declared segment size.
     Lz4OutputSizeMismatch {
         /// Expected decompressed byte length.
@@ -128,6 +130,7 @@ impl fmt::Display for LoaderError {
             Self::InvalidField(msg) => write!(f, "invalid binary field: {msg}"),
             Self::UnsupportedCompression => f.write_str("unsupported compression algorithm"),
             Self::Lz4Corrupt => f.write_str("corrupt LZ4 block stream"),
+            Self::ZbicCorrupt => f.write_str("corrupt ZBIC segment stream"),
             Self::Lz4OutputSizeMismatch { expected, actual } => write!(
                 f,
                 "LZ4 output size mismatch: expected {expected}, got {actual}"

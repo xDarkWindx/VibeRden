@@ -2183,6 +2183,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
+name = "ruzstd-zbic"
+version = "0.9.1"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2778,6 +2788,7 @@ dependencies = [
  "libloading",
  "rfd",
  "viberden-build-info",
+ "viberden-hos",
  "viberden-policy",
  "viberden-session",
  "viberden-theme",
@@ -2788,6 +2799,8 @@ dependencies = [
 name = "viberden-hos"
 version = "0.1.0"
 dependencies = [
+ "ruzstd",
+ "ruzstd-zbic",
  "viberden-hw-spec",
  "viberden-memory-model",
  "viberden-types",

@@ -278,13 +278,27 @@ impl NsoImage {
 
         if self.header.is_segment_compressed(segment) {
             if self.header.is_zbic_compressed() {
-                return Err(LoaderError::UnsupportedCompression);
+                return decompress_zbic_segment(raw, expected_len);
             }
             decompress_lz4_block(raw, expected_len)
         } else {
             Ok(raw.to_vec())
         }
     }
+}
+
+/// Decompresses a ZBIC segment (Switch firmware 22.0.0+ zstd variant) that must produce exactly
+/// `expected_len` bytes.
+pub fn decompress_zbic_segment(src: &[u8], expected_len: usize) -> Result<Vec<u8>, LoaderError> {
+    let mut out = vec![0_u8; expected_len];
+    let mut decoder = ruzstd_zbic::decoding::FrameDecoder::new();
+    let written = decoder
+        .decode_all(src, &mut out)
+        .map_err(|_| LoaderError::ZbicCorrupt)?;
+    if written != expected_len {
+        return Err(LoaderError::ZbicCorrupt);
+    }
+    Ok(out)
 }
 
 /// Pure-Rust LZ4 raw block decompressor with strict output bounds and overflow checks.

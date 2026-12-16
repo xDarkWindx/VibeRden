@@ -5379,5 +5379,13 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
 
     let res_ff_kill = translate_maxwell_to_spirv(&ff_stream, &cfg_kill).unwrap();
     assert_spirv_val_ok("fs_front_facing_kill", &res_ff_kill.spirv);
-    assert_ne!(res_ff_kill.spirv, res_cond_kill.spirv);
+    let has_builtin = |spv: &[u32], builtin: u32| -> bool {
+        // OpDecorate (71, word_count=4 -> 0x0004_0047), <id>, BuiltIn (11), <builtin>
+        spv.windows(4)
+            .any(|w| w[0] == ((4 << 16) | 0x0047) && w[2] == 11 && w[3] == builtin)
+    };
+    assert!(has_builtin(&res_ff_kill.spirv, 17));
+    assert!(!has_builtin(&res_ff_kill.spirv, 23));
+    assert!(has_builtin(&res_cond_kill.spirv, 23));
+    assert!(!has_builtin(&res_cond_kill.spirv, 17));
 }

@@ -1079,5 +1079,22 @@ mod tests {
                 }
             )
         }));
+
+        // SURED with op=7 (XOR) at bits [26:24] must decode as AtomicOp::Xor (kills >> -> <<).
+        let sured_xor = sured_add_bit27 | (7u64 << 24);
+        let ir_xor = lower_stream(
+            &build_fs(&[sured_xor, enc_exit()]),
+            &TranslateConfig::default(),
+        )
+        .unwrap();
+        assert!(ir_xor.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
+            matches!(
+                i.inst,
+                Inst::ImageAtomicU32 {
+                    op: AtomicOp::Xor,
+                    ..
+                }
+            )
+        }));
     }
 }

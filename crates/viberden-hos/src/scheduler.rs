@@ -606,6 +606,7 @@ impl KernelScheduler {
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingMutex;
         t.current_core = None;
+        t.wait_result = ResultCode::SUCCESS;
         t.wait_index = None;
         t.waiting_mutex_addr = Some(mutex_addr);
         t.waiting_mutex_owner = effective_owner;
@@ -633,6 +634,7 @@ impl KernelScheduler {
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
         t.current_core = None;
+        t.wait_result = ResultCode::SUCCESS;
         t.wait_index = None;
         t.waiting_condvar_addr = Some(condvar_addr);
         t.waiting_mutex_addr = Some(mutex_addr);
@@ -830,6 +832,7 @@ impl KernelScheduler {
         let t = get_thread_mut(objects, thread)?;
         t.state = ThreadState::WaitingCondVar;
         t.current_core = None;
+        t.wait_result = ResultCode::SUCCESS;
         t.wait_index = None;
         t.waiting_condvar_addr = Some(addr);
         t.waiting_mutex_addr = None;
@@ -1858,6 +1861,12 @@ mod tests {
             .as_thread_mut()
             .unwrap()
             .wait_index = Some(1);
+        objects
+            .get_mut(t1)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_result = ResultCode::KERNEL_TIMED_OUT;
         sched
             .block_on_mutex(
                 &mut objects,
@@ -1871,6 +1880,10 @@ mod tests {
             objects.get(t1).unwrap().as_thread().unwrap().wait_index,
             None
         );
+        assert_eq!(
+            objects.get(t1).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
 
         objects
             .get_mut(t2)
@@ -1878,6 +1891,12 @@ mod tests {
             .as_thread_mut()
             .unwrap()
             .wait_index = Some(2);
+        objects
+            .get_mut(t2)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .wait_result = ResultCode::KERNEL_TIMED_OUT;
         sched
             .block_on_condvar(
                 &mut objects,
@@ -1892,7 +1911,32 @@ mod tests {
             objects.get(t2).unwrap().as_thread().unwrap().wait_index,
             None
         );
+        assert_eq!(
+            objects.get(t2).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
         assert_eq!(sched.next_wake_tick(&objects), Some(500));
+
+        let t3 = sched
+            .create_thread(&mut objects, make_params(30, 2, 0b1111))
+            .unwrap();
+        sched.start_thread(&mut objects, t3).unwrap();
+        {
+            let th = objects.get_mut(t3).unwrap().as_thread_mut().unwrap();
+            th.wait_index = Some(3);
+            th.wait_result = ResultCode::KERNEL_TIMED_OUT;
+        }
+        sched
+            .block_on_address_arbiter(&mut objects, t3, GuestVAddr::new(0x2000_0008), None)
+            .unwrap();
+        assert_eq!(
+            objects.get(t3).unwrap().as_thread().unwrap().wait_index,
+            None
+        );
+        assert_eq!(
+            objects.get(t3).unwrap().as_thread().unwrap().wait_result,
+            ResultCode::SUCCESS
+        );
     }
 
     #[test]

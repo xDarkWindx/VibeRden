@@ -1133,28 +1133,23 @@ pub fn build_live_a64_thread_context(
     pending: PendingSvcWriteback,
 ) -> [u8; 0x320] {
     let mut live_ctx = base_ctx.clone();
-    match pending {
-        PendingSvcWriteback::None => {}
-        PendingSvcWriteback::WaitSync => {
-            let (wait_result, wait_index) = kernel
-                .objects()
-                .get(target)
-                .ok()
-                .and_then(KObject::as_thread)
-                .map_or((ResultCode::SUCCESS, None), |t| {
-                    (t.wait_result, t.wait_index)
-                });
-            let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
-            let _ = live_ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
-        }
-        PendingSvcWriteback::ResultOnly => {
-            let wait_result = kernel
-                .objects()
-                .get(target)
-                .ok()
-                .and_then(KObject::as_thread)
-                .map_or(ResultCode::SUCCESS, |t| t.wait_result);
-            let _ = live_ctx.set_gpr(0, u64::from(wait_result.raw()));
+    if pending != PendingSvcWriteback::None
+        && let Some(t) = kernel
+            .objects()
+            .get(target)
+            .ok()
+            .and_then(KObject::as_thread)
+        && t.state == ThreadState::Runnable
+    {
+        match pending {
+            PendingSvcWriteback::None => {}
+            PendingSvcWriteback::WaitSync => {
+                let _ = live_ctx.set_gpr(0, u64::from(t.wait_result.raw()));
+                let _ = live_ctx.set_gpr(1, u64::from(t.wait_index.unwrap_or(u32::MAX)));
+            }
+            PendingSvcWriteback::ResultOnly => {
+                let _ = live_ctx.set_gpr(0, u64::from(t.wait_result.raw()));
+            }
         }
     }
     encode_a64_thread_context(&live_ctx)
@@ -3628,5 +3623,63 @@ mod tests {
                 .unwrap(),
             Some(StopReason::AppletExit)
         );
+    }
+
+    #[test]
+    fn build_live_a64_thread_context_applies_pending_writeback_only_when_runnable() {
+        use super::build_live_a64_thread_context;
+        use crate::kernel_objects::ThreadState;
+
+        let (mut m, main_h) = build_machine(
+            GuestVAddr::new(0x0800_0000),
+            MockRunnerEnv::new(),
+            RunnerConfig::default(),
+        );
+        let mut base_ctx = CpuContext::default();
+        assert!(base_ctx.set_gpr(0, 0xAAAA_BBBB));
+        assert!(base_ctx.set_gpr(1, 0xCCCC_DDDD));
+
+        // While blocked (WaitingSync), pending writeback must NOT overwrite X0/X1.
+        {
+            let t = m
+                .kernel
+                .objects_mut()
+                .get_mut(main_h)
+                .unwrap()
+                .as_thread_mut()
+                .unwrap();
+            t.state = ThreadState::WaitingSync;
+            t.wait_result = ResultCode::KERNEL_TIMED_OUT;
+            t.wait_index = Some(2);
+        }
+        let blocked_buf = build_live_a64_thread_context(
+            &m.kernel,
+            main_h,
+            &base_ctx,
+            PendingSvcWriteback::WaitSync,
+        );
+        let blocked_x0 = u64::from_le_bytes(blocked_buf[0..8].try_into().unwrap());
+        let blocked_x1 = u64::from_le_bytes(blocked_buf[8..16].try_into().unwrap());
+        assert_eq!(blocked_x0, 0xAAAA_BBBB);
+        assert_eq!(blocked_x1, 0xCCCC_DDDD);
+
+        // Once Runnable, pending writeback applies wait_result/wait_index to X0/X1.
+        m.kernel
+            .objects_mut()
+            .get_mut(main_h)
+            .unwrap()
+            .as_thread_mut()
+            .unwrap()
+            .state = ThreadState::Runnable;
+        let runnable_buf = build_live_a64_thread_context(
+            &m.kernel,
+            main_h,
+            &base_ctx,
+            PendingSvcWriteback::WaitSync,
+        );
+        let runnable_x0 = u64::from_le_bytes(runnable_buf[0..8].try_into().unwrap());
+        let runnable_x1 = u64::from_le_bytes(runnable_buf[8..16].try_into().unwrap());
+        assert_eq!(runnable_x0, u64::from(ResultCode::KERNEL_TIMED_OUT.raw()));
+        assert_eq!(runnable_x1, 2);
     }
 }

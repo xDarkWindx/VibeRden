@@ -714,21 +714,19 @@ where
 
         if let Some(ts) = self.threads.get(&target)
             && ts.pending_writeback != PendingSvcWriteback::None
-        {
-            let (wait_result, wait_index) = self
+            && let Some(t) = self
                 .kernel
                 .objects()
                 .get(target)
                 .ok()
                 .and_then(KObject::as_thread)
-                .map_or((ResultCode::SUCCESS, None), |t| {
-                    (t.wait_result, t.wait_index)
-                });
+            && t.state == ThreadState::Runnable
+        {
             apply_pending_writeback_a32(
                 &mut live_ctx,
                 ts.pending_writeback,
-                wait_result,
-                wait_index,
+                t.wait_result,
+                t.wait_index,
             );
         }
 

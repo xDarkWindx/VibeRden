@@ -34,6 +34,18 @@
         PolicyTokens = @('gpu_threading=verify', 'read_trap=verify')
         Env          = @{}
     }
+    resident = @{
+        Description  = 'GPU Residency: keep eligible textures and render surfaces resident on device (gpu_residency=resident)'
+        StatsTokens  = @()
+        PolicyTokens = @('gpu_residency=resident')
+        Env          = @{}
+    }
+    'resident-verify' = @{
+        Description  = 'GPU Residency verification oracle against exact reference (gpu_residency=verify, benchmark_valid=false)'
+        StatsTokens  = @('verify')
+        PolicyTokens = @('gpu_residency=verify')
+        Env          = @{}
+    }
     renderdoc = @{
         Description  = 'Enable RenderDoc Vulkan capture layer'
         StatsTokens  = @()

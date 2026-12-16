@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
-use viberden_policy::{MemoryLayoutMode, PresentFilterMode};
+use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PresentFilterMode};
 use viberden_session::{
     AspectRatioMode, ControllerStyle, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,
     MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage,
@@ -107,7 +107,7 @@ pub(crate) fn show_settings_window(
                 SettingsTab::Graphics => {
                     ui.heading("Gráficos e Apresentação (Vulkan 1.3)");
                     ui.add_space(4.0);
-                    render_graphics_section(ui, runtime, &mut actions);
+                    render_graphics_section(ui, settings, runtime, &mut actions);
                 }
                 SettingsTab::System => {
                     ui.heading("Sistema e Região (HOS)");
@@ -163,6 +163,7 @@ pub(crate) fn show_settings_window(
 
 fn render_graphics_section(
     ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
     runtime: &mut RuntimeSettings,
     actions: &mut SettingsActions,
 ) {
@@ -190,6 +191,8 @@ fn render_graphics_section(
                 }
             });
             ui.end_row();
+
+            render_gpu_residency_row(ui, settings, actions);
 
             ui.label("Escala de Resolução:");
             ui.horizontal(|ui| {
@@ -303,6 +306,40 @@ fn render_graphics_section(
 
             render_graphics_aa_fullscreen_speed_rows(ui, runtime, actions);
         });
+}
+
+fn render_gpu_residency_row(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    actions: &mut SettingsActions,
+) {
+    ui.label("Residência GPU:");
+    ui.vertical(|ui| {
+        egui::ComboBox::from_id_salt("cfg_gpu_residency")
+            .selected_text(gpu_residency_label(settings.gpu_residency))
+            .show_ui(ui, |ui| {
+                for &mode in GpuResidencyMode::ALL {
+                    if ui
+                        .selectable_value(
+                            &mut settings.gpu_residency,
+                            mode,
+                            gpu_residency_label(mode),
+                        )
+                        .changed()
+                    {
+                        actions.save_settings = true;
+                    }
+                }
+            });
+        ui.label(
+            RichText::new(
+                "Resident: mantém superfícies na GPU (rápido / experimental) • Verify: compara vs Exact (benchmark_valid=false)",
+            )
+            .small()
+            .color(Color32::from_rgb(150, 155, 168)),
+        );
+    });
+    ui.end_row();
 }
 
 fn render_graphics_aa_fullscreen_speed_rows(
@@ -1649,6 +1686,16 @@ pub(crate) const fn cpu_label(backend: GuiCpuBackend) -> &'static str {
     }
 }
 
+/// Friendly label for [`GpuResidencyMode`].
+#[must_use]
+pub(crate) const fn gpu_residency_label(mode: GpuResidencyMode) -> &'static str {
+    match mode {
+        GpuResidencyMode::Exact => "Exact (Padrão / Referência)",
+        GpuResidencyMode::Resident => "Resident (Rápido / Experimental)",
+        GpuResidencyMode::Verify => "Verify (Oráculo vs Exact)",
+    }
+}
+
 /// Friendly label for [`MemoryLayoutMode`].
 #[must_use]
 pub(crate) const fn mem_layout_label(mode: MemoryLayoutMode) -> &'static str {
@@ -1827,6 +1874,7 @@ mod tests {
 
         for (tab, expected_needle) in [
             (SettingsTab::Appearance, "Tema da Interface:"),
+            (SettingsTab::Graphics, "Residência GPU:"),
             (SettingsTab::Filesystem, "Cartão SD (--sd-dir):"),
             (SettingsTab::Library, "+ Adicionar pasta de jogos"),
             (SettingsTab::Controls, "Tipo de Controle (Player 1):"),

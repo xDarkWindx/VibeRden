@@ -83,7 +83,7 @@ pub(crate) const fn canonical_resident_color_format(vk_format: vk::Format) -> vk
 /// while keeping incompatible formats distinct (`[B3]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct ResidentSurfaceKey {
-    pub(crate) phys_ranges: Vec<(u64, u64)>,
+    pub(crate) phys_ranges: Arc<[(u64, u64)]>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) bpp_bytes: u32,
@@ -92,7 +92,7 @@ pub(crate) struct ResidentSurfaceKey {
     pub(crate) is_depth_stencil: bool,
     pub(crate) canonical_format: vk::Format,
     /// Raw Maxwell guest ZETA format code (`None` for Color RTs), distinguishing e.g.
-    /// `Z24UnormS8Uint` (`0x11`) from `S8Z24Unorm` (`0x14`) when mapped to the same host `VkFormat` (`#383 [D2]`).
+    /// `Z24UnormS8Uint` (`0x14`) from `S8Z24Unorm` (`0x16`) when mapped to the same host `VkFormat` (`#383 [D2]`, `#392 [D6]`).
     pub(crate) zeta_guest_format: Option<u32>,
 }
 
@@ -466,7 +466,7 @@ mod tests {
 
     fn dummy_key(phys_start: u64, len: u64, is_depth_stencil: bool) -> ResidentSurfaceKey {
         ResidentSurfaceKey {
-            phys_ranges: vec![(phys_start, len)],
+            phys_ranges: Arc::from([(phys_start, len)]),
             width: 64,
             height: 64,
             bpp_bytes: 4,
@@ -561,7 +561,7 @@ mod tests {
 
         let dirty = table.find_dirty_keys(None);
         assert_eq!(dirty.len(), 1);
-        assert_eq!(dirty[0].phys_ranges, vec![(0x1000, 256)]);
+        assert_eq!(dirty[0].phys_ranges.as_ref(), &[(0x1000, 256)]);
     }
 
     #[test]

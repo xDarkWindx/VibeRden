@@ -2364,6 +2364,8 @@ struct DrawTransient {
     pending_textures: Vec<(ResidentTextureKey, ResidentTextureImage)>,
     transient_textures: Vec<ResidentTextureImage>,
     feedback_images: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    retained_pipelines: Vec<Arc<Maxwell3dVkPipeline>>,
+    retired_samplers: Vec<vk::Sampler>,
     desc_pool: vk::DescriptorPool,
 }
 
@@ -2380,6 +2382,8 @@ impl DrawTransient {
             pending_textures: Vec::new(),
             transient_textures: Vec::new(),
             feedback_images: Vec::new(),
+            retained_pipelines: Vec::new(),
+            retired_samplers: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
         }
     }
@@ -2395,6 +2399,9 @@ impl DrawTransient {
         self.transient_textures
             .append(&mut other.transient_textures);
         self.feedback_images.append(&mut other.feedback_images);
+        self.retained_pipelines
+            .append(&mut other.retained_pipelines);
+        self.retired_samplers.append(&mut other.retired_samplers);
     }
 
     fn destroy(self, ctx: &VkHeadlessContext) {
@@ -2402,6 +2409,12 @@ impl DrawTransient {
             if self.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
                 unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+            }
+            for sampler in self.retired_samplers {
+                if sampler != vk::Sampler::null() {
+                    // SAFETY: Caller ensures GPU work referencing `sampler` has completed.
+                    unsafe { dev.destroy_sampler(sampler, None) };
+                }
             }
             for tex in self.retired_textures {
                 tex.destroy(dev);
@@ -5516,6 +5529,13 @@ pub(crate) struct ResidentBlit2dReq<'a> {
     pub(crate) filter: vk::Filter,
 }
 
+/// Outcome of [`Maxwell3dVkSession::mark_resident_surface_clean`] after landing a dirty surface.
+pub(crate) enum MarkCleanOutcome {
+    Cleaned,
+    StillDirtyMismatch,
+    NotFound,
+}
+
 /// `(dst_image_id, dst_producer_gen, newly_dirty, dirty_surface_count)` returned by resident 2D blit.
 pub(crate) type ResidentBlit2dResult = (u64, u64, bool, u64);
 
@@ -5766,6 +5786,7 @@ pub struct Maxwell3dVkSession {
     pending_cb: Option<vk::CommandBuffer>,
     pending_transient: DrawTransient,
     pending_ops: u32,
+    resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
@@ -6002,6 +6023,7 @@ impl Maxwell3dVkSession {
             pending_cb: None,
             pending_transient: DrawTransient::empty(),
             pending_ops: 0,
+            resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
             pool,
             fence_seq: GpuFenceSeq::ZERO,
@@ -6020,6 +6042,12 @@ impl Maxwell3dVkSession {
     #[must_use]
     pub const fn sample_count(&self) -> Maxwell3dSampleCount {
         self.sample_count
+    }
+
+    /// Cumulative resident command-buffer batch flushes submitted by this session.
+    #[must_use]
+    pub(crate) const fn resident_batch_flushes(&self) -> u64 {
+        self.resident_batch_flushes
     }
 
     /// Native guest target dimensions `(width, height)` configured on this session.
@@ -6213,7 +6241,6 @@ impl Maxwell3dVkSession {
         formats: &[MaxwellRtFormat],
         depth_format: Option<MaxwellDepthFormat>,
     ) -> Res<()> {
-        self.flush_pending_batch()?;
         if formats.is_empty() || formats.len() > MAX_COLOR_ATTACHMENTS {
             return Err(E::RecorderStateViolation("invalid_mrt_count"));
         }
@@ -6253,6 +6280,7 @@ impl Maxwell3dVkSession {
             self.native_height = height;
             return Ok(());
         }
+        self.flush_pending_batch()?;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let mut new_targets: Option<Vec<MaxwellColorTarget>> = None;
@@ -6463,9 +6491,15 @@ impl Maxwell3dVkSession {
                 .map(|(k, _)| *k)
         {
             if let Some(removed) = self.sampler_cache.remove(&evict_key) {
-                // SAFETY: `removed.sampler` is not referenced by `bound_textures` and all prior draws
-                // have completed via `submit_and_wait`.
-                unsafe { dev.destroy_sampler(removed.sampler, None) };
+                if self.pending_cb.is_some() {
+                    self.pending_transient
+                        .retired_samplers
+                        .push(removed.sampler);
+                } else {
+                    // SAFETY: `removed.sampler` is not referenced by any pending command buffer and
+                    // all prior draws have completed via `submit_and_wait`.
+                    unsafe { dev.destroy_sampler(removed.sampler, None) };
+                }
             }
         }
         let sampler_info = cfg.to_vk_create_info(
@@ -6899,15 +6933,35 @@ impl Maxwell3dVkSession {
         }
     }
 
-    fn commit_pending_coherence(&mut self) {
-        for (key, epoch, stamps) in self.pending_coherence_commits.drain(..) {
+    fn apply_coherence_with_rollback(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        epoch: Option<u64>,
+        stamps: &Arc<[(PageIndex, ContentEpoch)]>,
+    ) {
+        if epoch.is_none() && stamps.is_empty() {
+            return;
+        }
+        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+            self.pending_coherence_commits.push((
+                key.clone(),
+                entry.region_write_epoch,
+                Arc::clone(&entry.page_stamps),
+            ));
+            if epoch.is_some() {
+                entry.region_write_epoch = epoch;
+            }
+            if !stamps.is_empty() {
+                entry.page_stamps = Arc::clone(stamps);
+            }
+        }
+    }
+
+    fn rollback_pending_coherence(&mut self) {
+        for (key, prev_epoch, prev_stamps) in self.pending_coherence_commits.drain(..).rev() {
             if let Some(entry) = self.resident_surfaces.get_mut(&key) {
-                if epoch.is_some() {
-                    entry.region_write_epoch = epoch;
-                }
-                if !stamps.is_empty() {
-                    entry.page_stamps = stamps;
-                }
+                entry.region_write_epoch = prev_epoch;
+                entry.page_stamps = prev_stamps;
             }
         }
     }
@@ -6916,11 +6970,12 @@ impl Maxwell3dVkSession {
         let Some(cb) = self.pending_cb.take() else {
             return Ok(());
         };
+        self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         let submit_res = self.submit_and_wait(cb);
         if submit_res.is_ok() {
-            self.commit_pending_coherence();
-        } else {
             self.pending_coherence_commits.clear();
+        } else {
+            self.rollback_pending_coherence();
         }
         let transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         if let Some(ctx) = self.context.as_ref() {
@@ -10035,7 +10090,7 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)
     }
 
-    pub(crate) fn resident_surface_snapshots(&self) -> Vec<ResidentSurfaceSnapshot> {
+    pub(crate) fn resident_surface_snapshots(&self) -> Arc<[ResidentSurfaceSnapshot]> {
         self.resident_surfaces
             .values()
             .map(|e| ResidentSurfaceSnapshot {
@@ -10047,7 +10102,8 @@ impl Maxwell3dVkSession {
                 footprint_bytes: e.footprint_bytes,
                 last_used_seq: e.last_used_seq,
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .into()
     }
 
     pub(crate) fn resident_dirty_surface_count(&self) -> u64 {
@@ -10066,18 +10122,21 @@ impl Maxwell3dVkSession {
         expected_producer_gen: u64,
         fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
         fresh_region_write_epoch: Option<u64>,
-    ) -> bool {
-        if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id)
-            && entry.producer_gen == expected_producer_gen
-        {
-            entry.dirty_on_gpu = false;
-            if !fresh_page_stamps.is_empty() {
-                entry.page_stamps = fresh_page_stamps;
-                entry.region_write_epoch = fresh_region_write_epoch;
+    ) -> MarkCleanOutcome {
+        if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
+            if entry.producer_gen == expected_producer_gen {
+                entry.dirty_on_gpu = false;
+                if !fresh_page_stamps.is_empty() {
+                    entry.page_stamps = fresh_page_stamps;
+                    entry.region_write_epoch = fresh_region_write_epoch;
+                }
+                return MarkCleanOutcome::Cleaned;
             }
-            return true;
+            if entry.dirty_on_gpu {
+                return MarkCleanOutcome::StillDirtyMismatch;
+            }
         }
-        false
+        MarkCleanOutcome::NotFound
     }
 
     pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
@@ -10665,23 +10724,11 @@ impl Maxwell3dVkSession {
             return Err(e);
         }
 
-        if let Some(c) = color_req
-            && (c.region_write_epoch.is_some() || !c.page_stamps.is_empty())
-        {
-            self.pending_coherence_commits.push((
-                c.key.clone(),
-                c.region_write_epoch,
-                Arc::clone(&c.page_stamps),
-            ));
+        if let Some(c) = color_req {
+            self.apply_coherence_with_rollback(&c.key, c.region_write_epoch, &c.page_stamps);
         }
-        if let Some(z) = zeta_req
-            && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
-        {
-            self.pending_coherence_commits.push((
-                z.key.clone(),
-                z.region_write_epoch,
-                Arc::clone(&z.page_stamps),
-            ));
+        if let Some(z) = zeta_req {
+            self.apply_coherence_with_rollback(&z.key, z.region_write_epoch, &z.page_stamps);
         }
 
         let can_defer = self.can_defer_current_op(force_flush, false, vk::DescriptorPool::null());
@@ -11407,6 +11454,7 @@ impl Maxwell3dVkSession {
                 unsafe { dev.cmd_begin_rendering(cb, &info) };
                 // SAFETY: `cb` is inside dynamic rendering and `p.pipeline` belongs to `dev`.
                 unsafe { dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, p.pipeline) };
+                transient.retained_pipelines.push(Arc::clone(p));
                 // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
                 unsafe { dev.cmd_set_viewport(cb, 0, &[eff_vp]) };
                 // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
@@ -11453,22 +11501,10 @@ impl Maxwell3dVkSession {
             self.insert_resident_texture(key, img, &mut transient.retired_textures);
         }
         for rt in &req.rts {
-            if rt.region_write_epoch.is_some() || !rt.page_stamps.is_empty() {
-                self.pending_coherence_commits.push((
-                    rt.key.clone(),
-                    rt.region_write_epoch,
-                    Arc::clone(&rt.page_stamps),
-                ));
-            }
+            self.apply_coherence_with_rollback(&rt.key, rt.region_write_epoch, &rt.page_stamps);
         }
-        if let Some(ref z) = req.zeta
-            && (z.region_write_epoch.is_some() || !z.page_stamps.is_empty())
-        {
-            self.pending_coherence_commits.push((
-                z.key.clone(),
-                z.region_write_epoch,
-                Arc::clone(&z.page_stamps),
-            ));
+        if let Some(ref z) = req.zeta {
+            self.apply_coherence_with_rollback(&z.key, z.region_write_epoch, &z.page_stamps);
         }
 
         let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
@@ -11485,14 +11521,15 @@ impl Maxwell3dVkSession {
             (Vec::new(), Vec::new())
         } else {
             let submit_res = if let Some(cb) = self.pending_cb.take() {
+                self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
                 self.submit_and_wait(cb)
             } else {
                 Ok(())
             };
             if submit_res.is_ok() {
-                self.commit_pending_coherence();
-            } else {
                 self.pending_coherence_commits.clear();
+            } else {
+                self.rollback_pending_coherence();
             }
             let readbacks = submit_res.and_then(|()| {
                 if zero_draw {
@@ -11569,7 +11606,26 @@ impl Maxwell3dVkSession {
         &mut self,
         req: &ResidentBlit2dReq<'_>,
         force_flush: bool,
-    ) -> Res<ResidentBlit2dResult> {
+    ) -> Res<Option<ResidentBlit2dResult>> {
+        if req.src_key != req.dst_key
+            && crate::resident_surfaces::ranges_overlap(
+                &req.src_key.phys_ranges,
+                &req.dst_key.phys_ranges,
+            )
+        {
+            return Ok(None);
+        }
+        if self
+            .resident_surfaces
+            .get(&req.src_key)
+            .is_some_and(|e| e.base_format != req.src_vk_format)
+            || self
+                .resident_surfaces
+                .get(&req.dst_key)
+                .is_some_and(|e| e.base_format != req.dst_vk_format)
+        {
+            return Ok(None);
+        }
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
         let protected_keys = [req.src_key.clone(), req.dst_key.clone()];
@@ -11815,20 +11871,16 @@ impl Maxwell3dVkSession {
             return Err(e);
         }
 
-        if req.src_region_write_epoch.is_some() || !req.src_page_stamps.is_empty() {
-            self.pending_coherence_commits.push((
-                req.src_key.clone(),
-                req.src_region_write_epoch,
-                Arc::clone(&req.src_page_stamps),
-            ));
-        }
-        if req.dst_region_write_epoch.is_some() || !req.dst_page_stamps.is_empty() {
-            self.pending_coherence_commits.push((
-                req.dst_key.clone(),
-                req.dst_region_write_epoch,
-                Arc::clone(&req.dst_page_stamps),
-            ));
-        }
+        self.apply_coherence_with_rollback(
+            &req.src_key,
+            req.src_region_write_epoch,
+            &req.src_page_stamps,
+        );
+        self.apply_coherence_with_rollback(
+            &req.dst_key,
+            req.dst_region_write_epoch,
+            &req.dst_page_stamps,
+        );
 
         let can_defer = self.can_defer_current_op(force_flush, false, vk::DescriptorPool::null());
         self.pending_transient.merge_from(transient);
@@ -11846,7 +11898,7 @@ impl Maxwell3dVkSession {
         dst_entry.producer_gen = dst_entry.producer_gen.saturating_add(1);
         let (image_id, producer_gen) = (dst_entry.image_id, dst_entry.producer_gen);
         let dirty_count = self.resident_surfaces.dirty_count();
-        Ok((image_id, producer_gen, newly_dirty, dirty_count))
+        Ok(Some((image_id, producer_gen, newly_dirty, dirty_count)))
     }
 
     #[expect(
@@ -12118,6 +12170,9 @@ impl Maxwell3dVkSession {
         let Some(ctx) = self.context.as_ref() else {
             return WaitOutcome::Completed;
         };
+        let leftover_transient =
+            std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+        leftover_transient.destroy(ctx);
         let Ok((_, dev)) = dev_handles(ctx) else {
             return WaitOutcome::Completed;
         };

@@ -363,11 +363,22 @@ fn collect_required_compute_cbuf_slots(
     slots
 }
 
+#[cfg(test)]
 fn fetch_compute_cbufs(
     resources: &viberden_shader::ResourceInfo,
     bindless_cb_slot: u32,
     qmd_cbufs: &[QmdConstBuffer; 8],
     bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<(ShaderStage, u32, Vec<u8>)>, GpuExecError> {
+    fetch_compute_cbufs_with_counter(resources, bindless_cb_slot, qmd_cbufs, bus, None)
+}
+
+fn fetch_compute_cbufs_with_counter(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+    qmd_cbufs: &[QmdConstBuffer; 8],
+    bus: &mut dyn GpuMemoryBus,
+    mut zero_cbuf_counter: Option<&mut u64>,
 ) -> Result<Vec<(ShaderStage, u32, Vec<u8>)>, GpuExecError> {
     let needed = collect_required_compute_cbuf_slots(
         &resources.cbufs,
@@ -379,28 +390,42 @@ fn fetch_compute_cbufs(
     let dynamic_mask = resources.dynamic_cbuf_mask;
     let mut out = Vec::with_capacity(needed.len());
     for (slot, min_bytes) in needed {
-        let idx = usize::try_from(slot)
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_cbuf_slot_oob"))?;
-        let cb = qmd_cbufs
-            .get(idx)
-            .ok_or(GpuExecError::InvalidSurface("kepler_compute_cbuf_slot_oob"))?;
-        if !cb.valid || cb.address.get() == 0 || cb.size == 0 {
-            return Err(GpuExecError::InvalidSurface(
-                "kepler_compute_unbound_const_buffer",
-            ));
-        }
+        let min_aligned = min_bytes.max(16).div_ceil(16).saturating_mul(16);
+        let bound = usize::try_from(slot)
+            .ok()
+            .and_then(|idx| qmd_cbufs.get(idx))
+            .filter(|cb| cb.valid && cb.address.get() != 0 && cb.size > 0);
+        let Some(cb) = bound else {
+            if let Some(c) = zero_cbuf_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            let clamped_len = usize::try_from(min_aligned)
+                .unwrap_or(MAX_COMPUTE_CBUF_BYTES)
+                .clamp(16, MAX_COMPUTE_CBUF_BYTES);
+            out.push((ShaderStage::Compute, slot, vec![0u8; clamped_len]));
+            continue;
+        };
         let is_dynamic = ((dynamic_mask >> slot) & 1) != 0;
         let requested = if is_dynamic {
-            cb.size
+            u64::from(cb.size).min(65536)
         } else {
-            min_bytes.min(cb.size)
+            u64::from(min_aligned).min(u64::from(cb.size))
         };
-        let clamped_len = usize::try_from(requested)
+        let buf_len = if is_dynamic {
+            requested.max(u64::from(min_aligned))
+        } else {
+            u64::from(min_aligned)
+        };
+        let clamped_len = usize::try_from(buf_len)
             .unwrap_or(MAX_COMPUTE_CBUF_BYTES)
             .clamp(16, MAX_COMPUTE_CBUF_BYTES);
-        let read_len = clamped_len.min(usize::try_from(cb.size).unwrap_or(clamped_len));
+        let read_len = usize::try_from(requested)
+            .unwrap_or(clamped_len)
+            .min(clamped_len);
         let mut data = vec![0u8; clamped_len];
-        if let Some(dst) = data.get_mut(..read_len) {
+        if read_len > 0
+            && let Some(dst) = data.get_mut(..read_len)
+        {
             bus.read_gpu(cb.address, dst)?;
         }
         out.push((ShaderStage::Compute, slot, data));
@@ -1963,6 +1988,7 @@ pub struct VkKeplerComputeSink {
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
     null_texture_bindings: u64,
+    zero_cbuf_bindings: u64,
     translation_cache:
         HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, viberden_shader::TranslateResult)>,
     translation_cache_seq: u64,
@@ -2020,6 +2046,7 @@ impl VkKeplerComputeSink {
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
             null_texture_bindings: 0,
+            zero_cbuf_bindings: 0,
             translation_cache: HashMap::new(),
             translation_cache_seq: 0,
             translation_cache_hits: 0,
@@ -2300,11 +2327,12 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         let code = fetch_maxwell_sass_bundles(snapshot.program_address, bus)?;
         let tr = self.translate_compute_cached(&snapshot.qmd, &code)?;
 
-        let cbufs = fetch_compute_cbufs(
+        let cbufs = fetch_compute_cbufs_with_counter(
             &tr.resources,
             snapshot.bindless_cb_slot,
             &snapshot.qmd.constant_buffers,
             bus,
+            Some(&mut self.zero_cbuf_bindings),
         )?;
 
         let mut ssbo_acc = StageSsboAcc::default();
@@ -2939,10 +2967,8 @@ mod tests {
             max_byte_offset: 12,
         });
         assert_eq!(
-            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
-            Err(GpuExecError::InvalidSurface(
-                "kepler_compute_unbound_const_buffer"
-            ))
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap()[0].2,
+            vec![0u8; 16]
         );
         bus.write_bytes(0x1_0000, &[0xAB; 64]);
         qmd.constant_buffers[0] = QmdConstBuffer {
@@ -3167,10 +3193,8 @@ mod tests {
             valid: false,
         };
         assert_eq!(
-            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
-            Err(GpuExecError::InvalidSurface(
-                "kepler_compute_unbound_const_buffer"
-            ))
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap()[0].2,
+            vec![0u8; 16]
         );
         qmd.constant_buffers[0] = QmdConstBuffer {
             address: GpuVAddr::new(0),
@@ -3178,18 +3202,14 @@ mod tests {
             valid: true,
         };
         assert_eq!(
-            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
-            Err(GpuExecError::InvalidSurface(
-                "kepler_compute_unbound_const_buffer"
-            ))
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap()[0].2,
+            vec![0u8; 16]
         );
         qmd.constant_buffers[0].address = GpuVAddr::new(0x1_0000);
         qmd.constant_buffers[0].size = 0;
         assert_eq!(
-            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus),
-            Err(GpuExecError::InvalidSurface(
-                "kepler_compute_unbound_const_buffer"
-            ))
+            fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap()[0].2,
+            vec![0u8; 16]
         );
         qmd.constant_buffers[1] = QmdConstBuffer {
             address: GpuVAddr::new(0x1_0000),

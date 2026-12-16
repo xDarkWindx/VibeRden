@@ -3198,6 +3198,7 @@ pub struct VkMaxwell3dSink {
     ssbo_cap_logs: Vec<String>,
     texture_cache: TextureDecodeCache,
     null_texture_bindings: Arc<AtomicU64>,
+    zero_cbuf_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
@@ -3262,6 +3263,7 @@ impl VkMaxwell3dSink {
             ssbo_cap_logs: Vec::new(),
             texture_cache: TextureDecodeCache::default(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
+            zero_cbuf_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
@@ -3857,6 +3859,7 @@ fn vk_err_to_exec_err(err: &VkBackendError) -> GpuExecError {
     }
 }
 
+#[cfg(test)]
 fn fetch_stage_cbufs(
     stage: ShaderStage,
     bindings: &[CbufBinding],
@@ -3865,39 +3868,64 @@ fn fetch_stage_cbufs(
     bus: &mut dyn GpuMemoryBus,
     out: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
 ) -> Result<(), GpuExecError> {
+    fetch_stage_cbufs_with_counter(stage, bindings, dynamic_cbuf_mask, stage_cbufs, bus, out, None)
+}
+
+fn fetch_stage_cbufs_with_counter(
+    stage: ShaderStage,
+    bindings: &[CbufBinding],
+    dynamic_cbuf_mask: u32,
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    bus: &mut dyn GpuMemoryBus,
+    out: &mut Vec<(ShaderStage, u32, Vec<u8>)>,
+    zero_cbuf_counter: Option<&AtomicU64>,
+) -> Result<(), GpuExecError> {
     for cbuf in bindings {
-        let slot_idx = usize::try_from(cbuf.binding)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_slot_oob"))?;
-        let bound = stage_cbufs
-            .get(slot_idx)
-            .and_then(|c| *c)
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_cbuf"))?;
         let min_bytes = u64::from(cbuf.max_byte_offset / 16)
             .saturating_add(1)
-            .saturating_mul(16);
+            .saturating_mul(16)
+            .max(16);
+        let bound = usize::try_from(cbuf.binding)
+            .ok()
+            .and_then(|idx| stage_cbufs.get(idx).copied().flatten())
+            .filter(|b| b.address.get() != 0 && b.size > 0);
+        let Some(bound) = bound else {
+            if let Some(c) = zero_cbuf_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            let len_usize = usize::try_from(min_bytes).map_err(|_| GpuExecError::LimitExceeded {
+                field: "max_surface_bytes",
+                actual: usize::MAX,
+                limit: DEFAULT_MAX_SURFACE_BYTES,
+            })?;
+            check_surface_limit(len_usize)?;
+            out.push((stage, cbuf.binding, vec![0u8; len_usize]));
+            continue;
+        };
         let is_dynamic = 1u32
             .checked_shl(cbuf.binding)
             .is_some_and(|bit| (dynamic_cbuf_mask & bit) != 0);
-        let read_bytes = if is_dynamic {
-            if u64::from(bound.size) > min_bytes {
-                return Err(GpuExecError::InvalidSurface(
-                    "maxwell3d_dynamic_cbuf_exceeds_coverage",
-                ));
-            }
-            u64::from(bound.size)
+        let (read_bytes, buf_bytes) = if is_dynamic {
+            let read_len = u64::from(bound.size).min(65536);
+            (read_len, read_len.max(min_bytes))
         } else {
-            if min_bytes > u64::from(bound.size) {
-                return Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"));
-            }
-            min_bytes
+            (min_bytes.min(u64::from(bound.size)), min_bytes)
         };
-        let len_usize = usize::try_from(min_bytes)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))?;
-        let read_usize = usize::try_from(read_bytes)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))?;
+        let len_usize = usize::try_from(buf_bytes).map_err(|_| GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: usize::MAX,
+            limit: DEFAULT_MAX_SURFACE_BYTES,
+        })?;
+        let read_usize = usize::try_from(read_bytes).map_err(|_| GpuExecError::LimitExceeded {
+            field: "max_surface_bytes",
+            actual: usize::MAX,
+            limit: DEFAULT_MAX_SURFACE_BYTES,
+        })?;
         check_surface_limit(len_usize)?;
         let mut data = vec![0u8; len_usize];
-        if let Some(dst) = data.get_mut(..read_usize) {
+        if read_usize > 0
+            && let Some(dst) = data.get_mut(..read_usize)
+        {
             bus.read_gpu(bound.address, dst)?;
         }
         out.push((stage, cbuf.binding, data));
@@ -5280,23 +5308,26 @@ fn fetch_all_draw_cbufs(
     fs_tr: &viberden_shader::TranslateResult,
     cmd: &Maxwell3dDrawSnapshot,
     bus: &mut dyn GpuMemoryBus,
+    zero_cbuf_counter: &AtomicU64,
 ) -> Result<Vec<(ShaderStage, u32, Vec<u8>)>, GpuExecError> {
     let mut cbufs = Vec::new();
-    fetch_stage_cbufs(
+    fetch_stage_cbufs_with_counter(
         ShaderStage::Vertex,
         &vs_tr.resources.cbufs,
         vs_tr.resources.dynamic_cbuf_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         bus,
         &mut cbufs,
+        Some(zero_cbuf_counter),
     )?;
-    fetch_stage_cbufs(
+    fetch_stage_cbufs_with_counter(
         ShaderStage::Fragment,
         &fs_tr.resources.cbufs,
         fs_tr.resources.dynamic_cbuf_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
         bus,
         &mut cbufs,
+        Some(zero_cbuf_counter),
     )?;
     Ok(cbufs)
 }
@@ -5706,7 +5737,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fixed_point_size_bits =
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs)?;
 
-        let cbufs = fetch_all_draw_cbufs(&vs_tr, &fs_tr, cmd, bus)?;
+        let cbufs = fetch_all_draw_cbufs(&vs_tr, &fs_tr, cmd, bus, &self.zero_cbuf_bindings)?;
         let fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
@@ -7906,12 +7937,11 @@ mod tests {
             )
             .is_err()
         );
-        // Reject unimplemented format (0x16), invalid component combo (A8B8G8R8+Float), 1D buffer, zero address.
+        // Reject unimplemented format (0x16), invalid component combo (A8B8G8R8+Float), 1D buffer.
         let mut bad_tics = [
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1),
             make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 6), // Texture1DBuffer
-            make_tic_a8b8g8r8(0, 8, 2, false, 32, 1),      // zero addr
         ];
         bad_tics[0][0] = (bad_tics[0][0] & !0x7F) | 0x16; // unsupported format
         bad_tics[1][0] = (bad_tics[1][0] & !(7 << 7)) | (7 << 7); // A8B8G8R8 + Float
@@ -7936,6 +7966,26 @@ mod tests {
                 .is_err()
             );
         }
+        // Zero addr TIC binds a valid 1x1 null texture (0, 0, 0, 1).
+        bus.write_words(header_va, &make_tic_a8b8g8r8(0, 8, 2, false, 32, 1));
+        let null_res = fetch_maxwell_textures_2d(
+            ShaderStage::Fragment,
+            &[Texture2dBinding {
+                binding: b0,
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+                target: TexTarget::Color2D,
+            }],
+            &cbufs,
+            0,
+            false,
+            header_pool,
+            sampler_pool,
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!((null_res[0].width, null_res[0].height), (1, 1));
+        assert_eq!(null_res[0].pixels.as_ref(), &[0u8, 0, 0, 255]);
 
         // Non-identity swizzle is now decoded into vk::ComponentSwizzle (Wave 22C);
         // MSAA != 1x1 and sparse TICs still fail closed.
@@ -8026,10 +8076,10 @@ mod tests {
         rt.address = GpuVAddr::ZERO;
         assert!(rt_pixel_width_and_format(&rt).is_err());
 
-        // fetch_stage_cbufs: min_bytes > bound.size fails, min_bytes < bound.size succeeds
+        // fetch_stage_cbufs: bound.size < min_bytes zero-pads tail; unbound slot returns zero-filled min_bytes.
         bus.map_zero(cb_va, 32);
         let mut out_cbufs = Vec::new();
-        assert_eq!(
+        assert!(
             fetch_stage_cbufs(
                 ShaderStage::Fragment,
                 &[CbufBinding {
@@ -8038,12 +8088,31 @@ mod tests {
                     max_byte_offset: 0
                 }],
                 0,
-                &cbufs, // size=4 < min_bytes=16
+                &cbufs, // size=4 < min_bytes=16 -> zero-padded to 16
                 &mut bus,
                 &mut out_cbufs,
-            ),
-            Err(GpuExecError::InvalidSurface("maxwell3d_cbuf_too_small"))
+            )
+            .is_ok()
         );
+        assert_eq!(out_cbufs[0].2.len(), 16);
+        out_cbufs.clear();
+        assert!(
+            fetch_stage_cbufs(
+                ShaderStage::Fragment,
+                &[CbufBinding {
+                    binding: 1,
+                    descriptor_binding: 1,
+                    max_byte_offset: 0
+                }],
+                0,
+                &cbufs, // unbound slot -> zero-filled 16 bytes
+                &mut bus,
+                &mut out_cbufs,
+            )
+            .is_ok()
+        );
+        assert_eq!(out_cbufs[0].2, vec![0u8; 16]);
+        out_cbufs.clear();
 
         cbufs[0].as_mut().unwrap().size = 32; // size=32 > min_bytes=16
         assert!(
@@ -13980,14 +14049,14 @@ mod tests {
             &0xDEAD_BEEFu32.to_le_bytes()
         );
 
-        // Oversized dynamic cbufs (min_bytes + 1 and 0x5000): fail closed without silent truncation.
+        // Dynamic cbufs > min_bytes read bound.size.min(65536) without aborting.
         for oversized in [0x4001u32, 0x5000u32] {
             cbufs[2] = Some(Maxwell3dConstBufferBinding {
                 address: GpuVAddr::new(cb_va),
                 size: oversized,
             });
             dyn_cbufs.clear();
-            let err = fetch_stage_cbufs(
+            fetch_stage_cbufs(
                 ShaderStage::Fragment,
                 &binding,
                 1u32 << 2,
@@ -13995,11 +14064,8 @@ mod tests {
                 &mut bus,
                 &mut dyn_cbufs,
             )
-            .unwrap_err();
-            assert_eq!(
-                err,
-                GpuExecError::InvalidSurface("maxwell3d_dynamic_cbuf_exceeds_coverage")
-            );
+            .unwrap();
+            assert_eq!(dyn_cbufs[0].2.len(), usize::try_from(oversized).unwrap());
         }
     }
 
@@ -14260,13 +14326,6 @@ mod tests {
                 u32::from_le_bytes(raw[12..16].try_into().unwrap()),
             ])
         }
-
-        fn assert_rt_untouched(&self) {
-            let raw = self.bus.read_bytes(self.rt_va, 16);
-            for chunk in raw.as_chunks::<4>().0 {
-                assert_eq!(u32::from_le_bytes(*chunk), self.rt_sentinel);
-            }
-        }
     }
 
     #[test]
@@ -14318,35 +14377,37 @@ mod tests {
             cb_va,
             rt_sentinel: 0x1122_3344,
         };
-        let err_exceeds = GpuExecError::InvalidSurface("maxwell3d_dynamic_cbuf_exceeds_coverage");
-
-        // Case 1: bound.size = 0x5000, dynamic LDC.B32 at 0x4000 -> Err, RT untouched.
+        // Case 1: bound.size = 0x5000, dynamic LDC.B32 at 0x4000 -> succeeds (reads bound.size.min(65536)).
         let c1_fs = [
             enc_mov32i(4, 0x4000),
             enc_ldc_reg(0, 4, 0, 0, 4),
+            enc_mov32i(1, 0),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1),
             enc_exit(),
         ];
-        assert_eq!(h.run_case(1, &c1_fs, 0x5000), Err(err_exceeds));
-        h.assert_rt_untouched();
+        assert!(h.run_case(1, &c1_fs, 0x5000).is_ok());
 
-        // Case 2: bound.size = 0x5000, dynamic LDC.B64 at 0x3FFC -> Err, RT untouched.
+        // Case 2: bound.size = 0x5000, dynamic LDC.B64 at 0x3FFC -> succeeds.
         let c2_fs = [
             enc_mov32i(4, 0x3FFC),
             enc_ldc_reg(0, 4, 0, 0, 5),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1),
             enc_exit(),
         ];
-        assert_eq!(h.run_case(2, &c2_fs, 0x5000), Err(err_exceeds));
-        h.assert_rt_untouched();
+        assert!(h.run_case(2, &c2_fs, 0x5000).is_ok());
 
-        // Case 3: bound.size = 0x5000, static c[0][0x10] + dynamic LDC.B32 -> Err, RT untouched.
+        // Case 3: bound.size = 0x5000, static c[0][0x10] + dynamic LDC.B32 -> succeeds.
         let c3_fs = [
             enc_ldc_reg(0, 255, 0, 0x0010, 4),
             enc_mov32i(4, 0x3FF0),
             enc_ldc_reg(1, 4, 0, 0, 4),
+            enc_mov32i(2, 0),
+            enc_mov32i(3, 1),
             enc_exit(),
         ];
-        assert_eq!(h.run_case(3, &c3_fs, 0x5000), Err(err_exceeds));
-        h.assert_rt_untouched();
+        assert!(h.run_case(3, &c3_fs, 0x5000).is_ok());
 
         // Case 4: bound.size = 0x4000, dynamic LDC.B32 at 0x3FF0 (hit) and 0x4000 (OOB -> 0).
         let c4_fs = [
@@ -14389,9 +14450,8 @@ mod tests {
             [val_3ff0, val_page4, 0, val_page4]
         );
 
-        // Case 7: bound.size = 0x5000, static c[0][0x4000] + dynamic LDC.B32 -> Err, RT untouched.
-        assert_eq!(h.run_case(7, &c6_fs, 0x5000), Err(err_exceeds));
-        h.assert_rt_untouched();
+        // Case 7: bound.size = 0x5000, static c[0][0x4000] + dynamic LDC.B32 -> succeeds.
+        assert!(h.run_case(7, &c6_fs, 0x5000).is_ok());
 
         let report = h.sink.finish().unwrap();
         assert_eq!(report.error_count, 0);

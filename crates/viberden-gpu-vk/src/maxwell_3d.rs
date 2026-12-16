@@ -5177,6 +5177,7 @@ pub(crate) struct FusedDrawRequest<'a> {
     pub initial_rt_pixels: &'a [Vec<u8>],
     pub depth_format: MaxwellDepthFormat,
     pub initial_depth: Option<&'a [u8]>,
+    pub(crate) depth_u24_high_byte_zeroed: bool,
     pub initial_stencil: Option<&'a [u8]>,
     pub textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
     pub desc: &'a Maxwell3dDrawDesc<'a>,
@@ -7727,6 +7728,7 @@ impl Maxwell3dVkSession {
         let ds_upload = self.prepare_fused_depth_stencil_uploads(
             req.depth_format,
             req.initial_depth,
+            req.depth_u24_high_byte_zeroed,
             req.initial_stencil,
         )?;
         let mut transient = DrawTransient::empty();
@@ -7910,7 +7912,14 @@ impl Maxwell3dVkSession {
                 cur_depth_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             }
             if native_1x {
-                self.record_fused_readbacks_in_cb(dev, cb, &readback_plan, cur_depth_layout)?;
+                self.record_fused_readbacks_in_cb(
+                    dev,
+                    cb,
+                    &readback_plan,
+                    cur_depth_layout,
+                    !zero_draw,
+                    req.initial_rt_pixels.len(),
+                )?;
                 if readback_plan.depth_rb.is_some() || readback_plan.stencil_rb.is_some() {
                     cur_depth_layout = Lay::TRANSFER_SRC_OPTIMAL;
                 }
@@ -7969,6 +7978,7 @@ impl Maxwell3dVkSession {
         &mut self,
         depth_format: MaxwellDepthFormat,
         initial_depth: Option<&[u8]>,
+        depth_u24_high_byte_zeroed: bool,
         initial_stencil: Option<&[u8]>,
     ) -> Res<FusedDsUpload> {
         if (initial_depth.is_some() || initial_stencil.is_some())
@@ -7985,20 +7995,20 @@ impl Maxwell3dVkSession {
         if let Some(depth_bytes) = initial_depth {
             let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
             let expected_u64 = validate_depth_upload_bytes(d, depth_format, depth_bytes.len())?;
-            let converted;
-            let host_bytes: &[u8] = match depth_format {
-                MaxwellDepthFormat::D32SfloatS8Uint => depth_bytes,
+            let host_bytes: std::borrow::Cow<'_, [u8]> = match depth_format {
+                MaxwellDepthFormat::D32SfloatS8Uint => std::borrow::Cow::Borrowed(depth_bytes),
                 MaxwellDepthFormat::D24UnormS8Uint => {
-                    converted = if emulated_d24 {
-                        encode_u24_le_to_f32_le(depth_bytes)
+                    if emulated_d24 {
+                        std::borrow::Cow::Owned(encode_u24_le_to_f32_le(depth_bytes))
+                    } else if depth_u24_high_byte_zeroed {
+                        std::borrow::Cow::Borrowed(depth_bytes)
                     } else {
                         let mut masked = depth_bytes.to_vec();
                         for chunk in masked.as_chunks_mut::<4>().0 {
                             chunk[3] = 0;
                         }
-                        masked
-                    };
-                    &converted
+                        std::borrow::Cow::Owned(masked)
+                    }
                 }
             };
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -8009,7 +8019,7 @@ impl Maxwell3dVkSession {
                 BufUse::TRANSFER_SRC,
                 false,
             )?;
-            buf.write_host(ctx, host_bytes)?;
+            buf.write_host(ctx, &host_bytes)?;
             depth_uploaded = true;
         }
         if let Some(stencil_bytes) = initial_stencil {
@@ -8535,6 +8545,8 @@ impl Maxwell3dVkSession {
         cb: vk::CommandBuffer,
         plan: &FusedReadbackPlan,
         depth_layout: Lay,
+        drew: bool,
+        uploaded_rt_count: usize,
     ) -> Res<()> {
         for &(idx, rb_u64, _) in &plan.color_targets {
             let t = self.targets.get(idx).ok_or_else(finished_err)?;
@@ -8543,11 +8555,16 @@ impl Maxwell3dVkSession {
                 .get(idx)
                 .and_then(|s| s.as_ref())
                 .ok_or_else(finished_err)?;
+            let cur_layout = if drew || idx < uploaded_rt_count {
+                Lay::COLOR_ATTACHMENT_OPTIMAL
+            } else {
+                t.layout
+            };
             cmd_image_barrier(
                 dev,
                 cb,
                 t.image,
-                Lay::COLOR_ATTACHMENT_OPTIMAL,
+                cur_layout,
                 Lay::TRANSFER_SRC_OPTIMAL,
             )?;
             let copy = [vk::BufferImageCopy::default()
@@ -20390,6 +20407,7 @@ mod tests {
                 initial_rt_pixels: &[init_color],
                 depth_format: MaxwellDepthFormat::D32SfloatS8Uint,
                 initial_depth: Some(&init_depth),
+                depth_u24_high_byte_zeroed: false,
                 initial_stencil: Some(&init_stencil),
                 textures: &[],
                 desc: &desc,

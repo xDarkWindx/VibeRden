@@ -66,7 +66,8 @@
     lido pelo VS, `linked_tsc` com `sampler_pool.limit = 0`, RT/depth de dimensões diferentes,
     código de erro recuperável HOS), **emule exatamente a semântica real do hardware/HOS** (ler `0`,
     clampar, no-op, textura nula, `ResultCode` recuperável) — nunca invente aborto mais rígido
-    que o Switch real (some contador de diagnóstico se útil, sem derrubar o jogo).
+    que o Switch real (some contador de diagnóstico quando útil — exposto no resumo da sessão
+    quando existir — sem derrubar o jogo).
   - *Fail-closed* explícito no log aplica-se a **feature realmente não implementada no emulador**
     (opcode Maxwell desconhecido, modo/formato Vulkan ausente, comando IPC com efeito real sem
     contrato).

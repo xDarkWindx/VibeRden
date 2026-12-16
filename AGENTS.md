@@ -29,7 +29,8 @@ implementadas no emulador** (opcode desconhecido, formato/modo Vulkan ausente, c
 contrato) e para proteger o host contra UB/`panic!`/overflow/VUID. Quando o jogo envia estado sujo,
 OOB ou omisso que o hardware Tegra/HOS real tolera e define (ler `0`, clampar, no-op, textura nula,
 erro recuperável HOS), **simule o comportamento real do Switch** — nunca invente um aborto mais
-rígido que o hardware real (registre contador de diagnóstico se útil, sem derrubar o jogo).
+rígido que o hardware real (registre contador de diagnóstico quando útil — exposto no resumo da
+sessão quando existir — sem derrubar o jogo).
 
 **Causa raiz, nunca remendo (*quickfix*):** ao investigar bugs, falhas de teste, divergências ou
 regressões, identifique e corrija sempre a **causa raiz** no ponto onde o defeito nasce (contrato,

@@ -343,13 +343,8 @@ mod tests {
             })
         ));
         let vote_vtg = build_fs(&[(0x50E0u64 << 48) | PRED_PT, enc_exit()]);
-        assert!(matches!(
-            translate_maxwell_to_spirv(&vote_vtg, &cfg32),
-            Err(ShaderError::UnsupportedFeature {
-                detail: "VOTE (vtg) not supported",
-                ..
-            })
-        ));
+        let vote_vtg_res = translate_maxwell_to_spirv(&vote_vtg, &cfg32).unwrap();
+        assert_eq!(vote_vtg_res.stats.unknown_opcodes_mitigated, 1);
 
         // SHFL IDX/UP/DOWN/BFLY (imm + reg) on Wave32 and Wave64.
         let shfl_stream = build_fs(&[

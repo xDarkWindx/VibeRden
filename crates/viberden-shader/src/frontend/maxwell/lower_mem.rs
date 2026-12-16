@@ -299,6 +299,72 @@ impl LowerCtx<'_> {
         let desc = decode_stg(raw, offset)?;
         let (cbuf_binding, cbuf_byte_offset, byte_offset) =
             self.resolve_ssbo_addr(desc.addr, offset)?;
+        if matches!(
+            desc.size,
+            GlobalMemSize::U8 | GlobalMemSize::S8 | GlobalMemSize::U16 | GlobalMemSize::S16
+        ) {
+            let bit_cnt = if matches!(desc.size, GlobalMemSize::U8 | GlobalMemSize::S8) {
+                8u32
+            } else {
+                16u32
+            };
+            let mask_imm = if bit_cnt == 8 { 0xFFu32 } else { 0xFFFFu32 };
+            let val = self.read_u32(desc.data_reg);
+            let align_mask = self.const_u32(!3u32);
+            let aligned_off = self.emit(Some(IrType::U32), Inst::BitAnd(byte_offset, align_mask));
+            let addr_lo = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding: cbuf_binding,
+                    byte_offset: cbuf_byte_offset,
+                },
+            );
+            let eff_byte = self.emit(Some(IrType::U32), Inst::IAdd(byte_offset, addr_lo));
+            let c3 = self.const_u32(3);
+            let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(eff_byte, c3));
+            let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+            let mask_v = self.const_u32(mask_imm);
+            let val_masked = self.emit(Some(IrType::U32), Inst::BitAnd(val, mask_v));
+            let set_bits = self.emit(Some(IrType::U32), Inst::Shl(val_masked, bit_off));
+            let shifted_mask = self.emit(Some(IrType::U32), Inst::Shl(mask_v, bit_off));
+            let clear_mask = self.emit(Some(IrType::U32), Inst::BitNot(shifted_mask));
+            let in_bounds = self.emit(
+                Some(IrType::U1),
+                Inst::SsboInBounds {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset: aligned_off,
+                    width_bytes: 4,
+                },
+            );
+            let effective_guard = match guard {
+                Some(g) => Some(self.emit(Some(IrType::U1), Inst::LogicalAnd(g, in_bounds))),
+                None => Some(in_bounds),
+            };
+            self.emit_predicated_side_effect(effective_guard, |ctx| {
+                ctx.emit(
+                    Some(IrType::U32),
+                    Inst::AtomicGlobalU32 {
+                        cbuf_binding,
+                        cbuf_byte_offset,
+                        byte_offset: aligned_off,
+                        op: AtomicOp::And,
+                        value: clear_mask,
+                    },
+                );
+                ctx.emit(
+                    Some(IrType::U32),
+                    Inst::AtomicGlobalU32 {
+                        cbuf_binding,
+                        cbuf_byte_offset,
+                        byte_offset: aligned_off,
+                        op: AtomicOp::Or,
+                        value: set_bits,
+                    },
+                );
+            });
+            return Ok(());
+        }
         let words: u8 = match desc.size {
             GlobalMemSize::B32 => 1,
             GlobalMemSize::B64 => 2,
@@ -306,7 +372,7 @@ impl LowerCtx<'_> {
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "sub-32-bit STG store not supported",
+                    detail: "unsupported STG width",
                 });
             }
         };
@@ -454,10 +520,12 @@ impl LowerCtx<'_> {
             (_, GlobalAtomOp::Or) => AtomicOp::Or,
             (_, GlobalAtomOp::Xor) => AtomicOp::Xor,
             (_, GlobalAtomOp::Exch) => AtomicOp::Exchange,
+            (_, GlobalAtomOp::Inc) => AtomicOp::Inc,
+            (_, GlobalAtomOp::Dec) => AtomicOp::Dec,
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "unsupported global atomic operation (INC/DEC/SAFEADD)",
+                    detail: "unsupported global atomic operation (SAFEADD)",
                 });
             }
         };
@@ -527,6 +595,18 @@ impl LowerCtx<'_> {
         }
     }
 
+    fn local_or_shared_byte_offset(&mut self, raw: u64) -> ValueId {
+        let off_reg = reg_field(raw, 8);
+        let raw_off = u32::try_from((raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
+        if usize::from(off_reg) == REG_RZ {
+            return self.const_u32(raw_off);
+        }
+        let rel = (raw_off << 8).cast_signed() >> 8;
+        let base = self.read_u32(off_reg);
+        let imm = self.const_u32(rel.cast_unsigned());
+        self.emit(Some(IrType::U32), Inst::IAdd(base, imm))
+    }
+
     fn local_or_shared_word_offset(&mut self, raw: u64) -> ValueId {
         let off_reg = reg_field(raw, 8);
         let raw_off = u32::try_from((raw >> 20) & 0x00FF_FFFF).unwrap_or(0);
@@ -554,18 +634,46 @@ impl LowerCtx<'_> {
                 detail: "LDS shared memory load only valid in compute stage",
             });
         }
-        let words: u8 = match (raw >> 48) & 7 {
+        let size = (raw >> 48) & 7;
+        let dest = reg_field(raw, 0);
+        if size <= 3 {
+            let byte_off = self.local_or_shared_byte_offset(raw);
+            let c2 = self.const_u32(2);
+            let word_index = self.emit(Some(IrType::U32), Inst::ShrU(byte_off, c2));
+            let inst = if is_shared {
+                Inst::LoadSharedU32 { word_index }
+            } else {
+                Inst::LoadLocalMemU32 { word_index }
+            };
+            let word = self.emit(Some(IrType::U32), inst);
+            let c3 = self.const_u32(3);
+            let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(byte_off, c3));
+            let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+            let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
+            let signed = (size & 1) != 0;
+            let val = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: word,
+                    offset: bit_off,
+                    count: bit_cnt,
+                    signed,
+                },
+            );
+            self.write_u32(dest, val, guard);
+            return Ok(());
+        }
+        let words: u8 = match size {
             4 => 1, // B32
             5 => 2, // B64
             6 => 4, // B128
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "sub-32-bit or invalid LDL/LDS width not supported",
+                    detail: "invalid LDL/LDS width not supported",
                 });
             }
         };
-        let dest = reg_field(raw, 0);
         if !dest.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
@@ -599,18 +707,77 @@ impl LowerCtx<'_> {
                 detail: "STS shared memory store only valid in compute stage",
             });
         }
-        let words: u8 = match (raw >> 48) & 7 {
+        let size = (raw >> 48) & 7;
+        let src = reg_field(raw, 0);
+        if size <= 3 {
+            let bit_cnt = if size < 2 { 8u32 } else { 16u32 };
+            let mask_imm = if bit_cnt == 8 { 0xFFu32 } else { 0xFFFFu32 };
+            let val = self.read_u32(src);
+            let byte_off = self.local_or_shared_byte_offset(raw);
+            let c2 = self.const_u32(2);
+            let word_index = self.emit(Some(IrType::U32), Inst::ShrU(byte_off, c2));
+            let c3 = self.const_u32(3);
+            let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(byte_off, c3));
+            let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+            if is_shared {
+                let mask_v = self.const_u32(mask_imm);
+                let val_masked = self.emit(Some(IrType::U32), Inst::BitAnd(val, mask_v));
+                let set_bits = self.emit(Some(IrType::U32), Inst::Shl(val_masked, bit_off));
+                let shifted_mask = self.emit(Some(IrType::U32), Inst::Shl(mask_v, bit_off));
+                let clear_mask = self.emit(Some(IrType::U32), Inst::BitNot(shifted_mask));
+                self.emit_predicated_side_effect(guard, |ctx| {
+                    ctx.emit(
+                        Some(IrType::U32),
+                        Inst::AtomicSharedU32 {
+                            word_index,
+                            op: AtomicOp::And,
+                            value: clear_mask,
+                        },
+                    );
+                    ctx.emit(
+                        Some(IrType::U32),
+                        Inst::AtomicSharedU32 {
+                            word_index,
+                            op: AtomicOp::Or,
+                            value: set_bits,
+                        },
+                    );
+                });
+            } else {
+                let cnt_v = self.const_u32(bit_cnt);
+                self.emit_predicated_side_effect(guard, |ctx| {
+                    let word = ctx.emit(Some(IrType::U32), Inst::LoadLocalMemU32 { word_index });
+                    let updated = ctx.emit(
+                        Some(IrType::U32),
+                        Inst::BitFieldInsert {
+                            base: word,
+                            insert: val,
+                            offset: bit_off,
+                            count: cnt_v,
+                        },
+                    );
+                    ctx.emit(
+                        None,
+                        Inst::StoreLocalMemU32 {
+                            word_index,
+                            value: updated,
+                        },
+                    );
+                });
+            }
+            return Ok(());
+        }
+        let words: u8 = match size {
             4 => 1, // B32
             5 => 2, // B64
             6 => 4, // B128
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "sub-32-bit or invalid STL/STS width not supported",
+                    detail: "invalid STL/STS width not supported",
                 });
             }
         };
-        let src = reg_field(raw, 0);
         if !src.is_multiple_of(words) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
@@ -697,6 +864,8 @@ impl LowerCtx<'_> {
                     AtomicOp::UMax
                 }
             }
+            3 => AtomicOp::Inc,
+            4 => AtomicOp::Dec,
             5 => AtomicOp::And,
             6 => AtomicOp::Or,
             7 => AtomicOp::Xor,
@@ -1589,5 +1758,21 @@ mod tests {
             ),
             Err(ShaderError::UnsupportedFeature { detail, .. }) if detail.contains("high register")
         ));
+    }
+
+    #[test]
+    fn sub32_stg_ldl_stl_lds_sts_and_inc_dec_atomics() {
+        let cfg = TranslateConfig::default();
+        // LDL.U8 / STL.U8 / LDS.U16 / STS.U16 / ATOMS.INC
+        let ldl_u8 = (0xEF40u64 << 48) | (0u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let stl_u8 = (0xEF50u64 << 48) | (0u64 << 48) | (1u64 << 20) | PRED_PT | (255u64 << 8) | 1;
+        let lds_u16 = (0xEF48u64 << 48) | (2u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8) | 2;
+        let sts_u16 = (0xEF58u64 << 48) | (2u64 << 48) | (2u64 << 20) | PRED_PT | (255u64 << 8) | 2;
+        let atoms_inc = (0xEC00u64 << 48) | (3u64 << 52) | PRED_PT | (255u64 << 8) | 3;
+        let mut prog = lower_comp(&[ldl_u8, stl_u8, lds_u16, sts_u16, atoms_inc, EXIT], &cfg).unwrap();
+        let mut budget = crate::ir::IrPassBudget::new(4096);
+        crate::ir::collect_resources(&mut prog, &mut budget).unwrap();
+        let spv = crate::emit_spirv_with_config(&prog, &cfg.device_caps, &cfg).unwrap();
+        crate::validate_spirv_structure(&spv).unwrap();
     }
 }

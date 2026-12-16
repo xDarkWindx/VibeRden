@@ -150,10 +150,10 @@ impl LowerCtx<'_> {
         let int_fmt = (raw >> 10) & 3;
         let fp_rounding = (raw >> 39) & 3;
         let selector = (raw >> 41) & 3;
-        if ((raw >> 47) & 1) != 0 || float_fmt != 2 || int_fmt == 3 {
+        if ((raw >> 47) & 1) != 0 || (float_fmt != 1 && float_fmt != 2) || int_fmt == 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "I2F CC, non-F32 dest, or 64-bit int source not supported",
+                detail: "I2F CC, unsupported float dest, or 64-bit int source not supported",
             });
         }
         if (int_fmt == 1 && (selector == 1 || selector == 3)) || (int_fmt == 2 && selector != 0) {
@@ -255,7 +255,13 @@ impl LowerCtx<'_> {
                 negated
             };
         }
-        self.write_f32(dest, val, guard);
+        if float_fmt == 1 {
+            let zero_f = self.const_f32(0.0);
+            let packed = self.emit(Some(IrType::U32), Inst::PackHalf2x16(val, zero_f));
+            self.write_u32(dest, packed, guard);
+        } else {
+            self.write_f32(dest, val, guard);
+        }
         Ok(())
     }
 
@@ -284,10 +290,10 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst_fmt = (raw >> 8) & 3;
         let src_fmt = (raw >> 10) & 3;
-        if ((raw >> 47) & 1) != 0 || dst_fmt != 2 || src_fmt != 2 {
+        if ((raw >> 47) & 1) != 0 || dst_fmt == 3 || (src_fmt != 1 && src_fmt != 2) {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "F2I CC or non-32-bit width not supported",
+                detail: "F2I CC or unsupported source/dest width not supported",
             });
         }
         let dest = reg_field(raw, 0);
@@ -297,17 +303,29 @@ impl LowerCtx<'_> {
         // (verified against uam/nv50_ir_emit_gm107 and live amberlith 0x5cb0218000001a00).
         let neg = ((raw >> 45) & 1) != 0;
         let abs = ((raw >> 49) & 1) != 0;
+        let f32_src = if src_fmt == 1 {
+            let raw_u32 = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(src));
+            self.emit(
+                Some(IrType::F32),
+                Inst::UnpackHalf2x16 {
+                    packed: raw_u32,
+                    high: false,
+                },
+            )
+        } else {
+            src
+        };
         // Detect NaN via integer bit inspection BEFORE FP modifiers, rounding, clamping, or
         // upper-bound compares so drivers compiling SPIR-V under nnan fast-math (e.g. AMD LLPC
         // without SignedZeroInfNanPreserve) cannot fold the check away or poison downstream ops.
         let zero_f = self.const_f32(0.0f32);
-        let is_nan = self.is_nan_f32(src);
+        let is_nan = self.is_nan_f32(f32_src);
         let non_nan = self.emit(
             Some(IrType::F32),
             Inst::Select {
                 cond: is_nan,
                 if_true: zero_f,
-                if_false: src,
+                if_false: f32_src,
                 ty: IrType::F32,
             },
         );
@@ -325,7 +343,23 @@ impl LowerCtx<'_> {
         };
         // Clamp out-of-range floats BEFORE OpConvertFToS/U (SPIR-V UB otherwise),
         // then saturate values >= 2^31 (signed) or >= 2^32 (unsigned) to MAX_INT/MAX_UINT.
-        let res = if is_signed {
+        let res = if dst_fmt != 2 {
+            let (min_f, max_f) = match (dst_fmt, is_signed) {
+                (0, true) => (-128.0f32, 127.0f32),
+                (0, false) => (0.0f32, 255.0f32),
+                (1, true) => (-32768.0f32, 32767.0f32),
+                _ => (0.0f32, 65535.0f32),
+            };
+            let min_val = self.const_f32(min_f);
+            let max_val = self.const_f32(max_f);
+            let clamped_lo = self.emit(Some(IrType::F32), Inst::FMax(safe, min_val));
+            let clamped = self.emit(Some(IrType::F32), Inst::FMin(clamped_lo, max_val));
+            if is_signed {
+                self.emit(Some(IrType::U32), Inst::ConvertFToS(clamped))
+            } else {
+                self.emit(Some(IrType::U32), Inst::ConvertFToU(clamped))
+            }
+        } else if is_signed {
             // -2^31 and 0x1.fffffep30f (2^31 - 128, largest f32 strictly < 2^31).
             let min_val = self.const_f32(f32::from_bits(0xCF00_0000));
             let max_safe = self.const_f32(f32::from_bits(0x4EFF_FFFF));

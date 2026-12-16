@@ -104,6 +104,14 @@ pub enum SysVal {
     WorkgroupId(u8),
     /// Invocation ID (`S2R SR_INVOCATION_ID = 17` -> `BuiltIn InvocationId`, TCS/GS).
     InvocationId,
+    /// Fragment front-facing (`ALD 0x3FC` -> `BuiltIn FrontFacing`, `-1` / `0`).
+    FrontFacing,
+    /// Fragment sample ID (`PIXLD MyIndex` -> `BuiltIn SampleId` + `Capability SampleRateShading`).
+    SampleId,
+    /// Fragment helper invocation (`S2R SR_THREAD_KILL = 19` -> `BuiltIn HelperInvocation`, `-1` / `0`).
+    HelperInvocation,
+    /// Tessellation patch vertices in (`S2R SR_INVOCATION_INFO = 29` -> `BuiltIn PatchVertices`).
+    PatchVertices,
 }
 
 /// Comparison predicate for `CmpF32` and `CmpU32`.
@@ -130,6 +138,8 @@ pub enum AtomicOp {
     Xor,
     Exchange,
     F32Add,
+    Inc,
+    Dec,
 }
 
 /// Memory barrier scope (`MEMBAR.CTA` vs `MEMBAR.GL`/`MEMBAR.SYS`).
@@ -307,6 +317,11 @@ pub enum Inst {
         attr: AttrId,
         vertex: ValueId,
     },
+    /// Indexed generic attribute load (`ALD`/`IPA` with non-`RZ` index register).
+    LoadAttrIndexed {
+        byte_offset: ValueId,
+        vertex: Option<ValueId>,
+    },
     StoreAttr {
         attr: AttrId,
         value: ValueId,
@@ -399,6 +414,23 @@ pub enum Inst {
         component: u8,
         dref: Option<ValueId>,
         offset: [Option<ValueId>; 3],
+    },
+    /// Texture gather with 4x2 `PTP` constant offsets (`TLD4.PTP` -> `OpImageGather` with `ConstOffsets`).
+    GatherTexPtp {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
+        component: u8,
+        dref: Option<ValueId>,
+        ptp_offsets: [[i32; 2]; 4],
+    },
+    /// Queries texture mipmap LOD (`TMML`/`TMML_b` -> `OpImageQueryLod`), returning `Vec4F32` `(lod_x, lod_y, 0, 0)`.
+    QueryTexLod {
+        cbuf_binding: Option<u32>,
+        cbuf_byte_offset: u32,
+        target: TexTarget,
+        coords: [Option<ValueId>; 4],
     },
     /// Explicit-gradient texture sample (`TXD`/`TXD_b` for 1D/Array1D/2D/Array2D/3D/Cube + aoffi).
     SampleTexGrad {
@@ -709,6 +741,7 @@ pub enum TexTarget {
     Color2D,
     ColorArray2D,
     Color2DMs,
+    ColorArray2DMs,
     Color3D,
     ColorCube,
     ColorArrayCube,
@@ -720,7 +753,7 @@ impl TexTarget {
     pub const fn spirv_dim(self) -> u32 {
         match self {
             Self::Color1D | Self::ColorArray1D => 0,
-            Self::Color2D | Self::ColorArray2D | Self::Color2DMs => 1,
+            Self::Color2D | Self::ColorArray2D | Self::Color2DMs | Self::ColorArray2DMs => 1,
             Self::Color3D => 2,
             Self::ColorCube | Self::ColorArrayCube => 3,
         }
@@ -731,14 +764,17 @@ impl TexTarget {
     pub const fn is_arrayed(self) -> bool {
         matches!(
             self,
-            Self::ColorArray1D | Self::ColorArray2D | Self::ColorArrayCube
+            Self::ColorArray1D
+                | Self::ColorArray2D
+                | Self::ColorArray2DMs
+                | Self::ColorArrayCube
         )
     }
 
     /// True when the SPIR-V `OpTypeImage` `MS` operand is `1`.
     #[must_use]
     pub const fn is_ms(self) -> bool {
-        matches!(self, Self::Color2DMs)
+        matches!(self, Self::Color2DMs | Self::ColorArray2DMs)
     }
 
     /// Number of spatial coordinate components (excluding array layer): `1`, `2`, or `3`.
@@ -746,7 +782,7 @@ impl TexTarget {
     pub const fn spatial_dims(self) -> u8 {
         match self {
             Self::Color1D | Self::ColorArray1D => 1,
-            Self::Color2D | Self::ColorArray2D | Self::Color2DMs => 2,
+            Self::Color2D | Self::ColorArray2D | Self::Color2DMs | Self::ColorArray2DMs => 2,
             Self::Color3D | Self::ColorCube | Self::ColorArrayCube => 3,
         }
     }
@@ -757,7 +793,7 @@ impl TexTarget {
         match self {
             Self::Color1D => 1,
             Self::ColorArray1D | Self::Color2D | Self::Color2DMs => 2,
-            Self::ColorArray2D | Self::Color3D | Self::ColorCube => 3,
+            Self::ColorArray2D | Self::ColorArray2DMs | Self::Color3D | Self::ColorCube => 3,
             Self::ColorArrayCube => 4,
         }
     }
@@ -858,6 +894,7 @@ pub struct IrProgram {
     pub geometry: Option<GeometryInfo>,
     pub tess_control: Option<TessControlInfo>,
     pub tess_eval: Option<TessEvalInfo>,
+    pub compute_local_size: [u32; 3],
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
@@ -877,6 +914,7 @@ impl IrProgram {
             geometry: None,
             tess_control: None,
             tess_eval: None,
+            compute_local_size: [1, 1, 1],
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),

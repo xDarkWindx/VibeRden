@@ -61,6 +61,8 @@ const fn decode_suatom_op(
         } else {
             AtomicOp::UMax
         }),
+        3 => Ok(AtomicOp::Inc),
+        4 => Ok(AtomicOp::Dec),
         5 => Ok(AtomicOp::And),
         6 => Ok(AtomicOp::Or),
         7 => Ok(AtomicOp::Xor),
@@ -263,10 +265,19 @@ impl LowerCtx<'_> {
         }
         let is_bound = ((raw >> 51) & 1) != 0;
         let is_typed = ((raw >> 52) & 1) != 0;
-        if is_typed && ((raw >> 23) & 1) != 0 {
+        let byte_address = is_typed && ((raw >> 23) & 1) != 0;
+        let dim = decode_surface_dim(raw >> 33, offset)?;
+        let size_bits = (raw >> 20) & 7;
+        if byte_address
+            && (self.header.stage != crate::contract::ShaderStage::Compute
+                || !is_bound
+                || size_bits != 4
+                || dim != StorageImageDim::Dim2D
+                || cache != 0)
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "SUST.D.BA byte-addressed mode not supported",
+                detail: "SUST.D.BA byte-addressed mode requires Compute bound 2D B32 WB",
             });
         }
         if !is_typed && !self.device_caps.supports_storage_image_write_without_format {
@@ -275,7 +286,6 @@ impl LowerCtx<'_> {
                 detail: "SUST.P requires DeviceCaps::supports_storage_image_write_without_format",
             });
         }
-        let dim = decode_surface_dim(raw >> 33, offset)?;
         let data_reg = reg_field(raw, 0);
         let zero = self.const_u32(0);
         let (format, data) = if is_typed {
@@ -412,6 +422,54 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn lower_sured(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 49) & 3) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "SURED non-IGN clamp mode not supported",
+            });
+        }
+        let size = (raw >> 20) & 7;
+        let is_signed = match size {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "SURED only supports 32-bit U32/S32 atomics",
+                });
+            }
+        };
+        let op = decode_suatom_op(raw >> 24, is_signed, offset)?;
+        let dim = decode_surface_dim(raw >> 33, offset)?;
+        let is_bound = ((raw >> 51) & 1) != 0;
+        let handle = self.resolve_surface_handle(raw, is_bound, offset)?;
+        let coords = self.read_surface_coords(reg_field(raw, 8), dim);
+        let value = self.read_u32(reg_field(raw, 0));
+        let format = if is_signed {
+            StorageImageFormat::R32i
+        } else {
+            StorageImageFormat::R32ui
+        };
+        let atom_inst = Inst::ImageAtomicU32 {
+            handle,
+            dim,
+            format,
+            coords,
+            op,
+            value,
+        };
+        self.emit_predicated_side_effect(guard, |ctx| {
+            ctx.emit(Some(IrType::U32), atom_inst);
+        });
+        Ok(())
+    }
+
     pub(super) fn lower_surface_op(
         &mut self,
         opcode: MaxwellOpcode,
@@ -422,6 +480,7 @@ impl LowerCtx<'_> {
         match opcode {
             MaxwellOpcode::Suld => self.lower_suld(raw, guard, off),
             MaxwellOpcode::Sust => self.lower_sust(raw, guard, off),
+            MaxwellOpcode::Sured => self.lower_sured(raw, guard, off),
             MaxwellOpcode::Suatom => self.lower_suatom(raw, guard, off),
             MaxwellOpcode::SuatomCas => Err(ShaderError::UnsupportedFeature {
                 offset: off,
@@ -508,6 +567,8 @@ mod tests {
             (1, true, AtomicOp::SMin),
             (2, false, AtomicOp::UMax),
             (2, true, AtomicOp::SMax),
+            (3, false, AtomicOp::Inc),
+            (4, false, AtomicOp::Dec),
             (5, false, AtomicOp::And),
             (6, false, AtomicOp::Or),
             (7, false, AtomicOp::Xor),
@@ -515,7 +576,6 @@ mod tests {
         ] {
             assert_eq!(decode_suatom_op(op, signed, 0).unwrap(), exp);
         }
-        assert!(decode_suatom_op(3, false, 0).is_err());
         assert!(decode_suatom_op(9, false, 0).is_err());
 
         assert_eq!(StorageImageFormat::Rgba32f.spirv_format(), 1);
@@ -584,7 +644,7 @@ mod tests {
         let suld_bad_cache =
             (0xEB00u64 << 48) | (1u64 << 52) | (1u64 << 51) | (3u64 << 33) | (2u64 << 24) | PRED_PT;
         let sust_p_empty = (0xEB20u64 << 48) | (1u64 << 51) | (3u64 << 33) | PRED_PT;
-        let sust_d_ba =
+        let sust_d_ba_bad =
             (0xEB20u64 << 48) | (1u64 << 52) | (1u64 << 51) | (1u64 << 23) | (3u64 << 33) | PRED_PT;
         let suatom_bad_sz = (0xEA00u64 << 48) | (2u64 << 51) | (3u64 << 33) | PRED_PT;
         let suatom_bad_clamp = (0xEA00u64 << 48) | (1u64 << 49) | (3u64 << 33) | PRED_PT;
@@ -594,7 +654,7 @@ mod tests {
             suld_p_unaligned,
             suld_bad_cache,
             sust_p_empty,
-            sust_d_ba,
+            sust_d_ba_bad,
             suatom_bad_sz,
             suatom_bad_clamp,
             suld_unresolved_bindless,

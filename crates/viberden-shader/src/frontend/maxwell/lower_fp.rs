@@ -311,11 +311,53 @@ impl LowerCtx<'_> {
                     rhs: op_b,
                 },
             ),
+            7 => {
+                let num_a = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Eq,
+                        ordered: true,
+                        lhs: op_a,
+                        rhs: op_a,
+                    },
+                );
+                let num_b = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Eq,
+                        ordered: true,
+                        lhs: op_b,
+                        rhs: op_b,
+                    },
+                );
+                self.emit(Some(IrType::U1), Inst::LogicalAnd(num_a, num_b))
+            }
+            8 => {
+                let nan_a = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Ne,
+                        ordered: false,
+                        lhs: op_a,
+                        rhs: op_a,
+                    },
+                );
+                let nan_b = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Ne,
+                        ordered: false,
+                        lhs: op_b,
+                        rhs: op_b,
+                    },
+                );
+                self.emit(Some(IrType::U1), Inst::LogicalOr(nan_a, nan_b))
+            }
             15 => self.const_bool(true),
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
-                    detail: "FP NaN/NUM compare op not supported",
+                    detail: "FP compare op out of range",
                 });
             }
         };

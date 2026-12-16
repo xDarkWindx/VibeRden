@@ -40,6 +40,85 @@ impl LowerCtx<'_> {
         offset: u32,
     ) -> Result<(), ShaderError> {
         let dest = reg_field(raw, 0);
+        match (raw >> 20) & 0xFF {
+            18 => {
+                let bits = if self.y_negate {
+                    (-1.0f32).to_bits()
+                } else {
+                    1.0f32.to_bits()
+                };
+                let val = self.const_u32(bits);
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
+            29 => {
+                let val = match self.header.stage {
+                    ShaderStage::Geometry => {
+                        let verts = self
+                            .program
+                            .geometry
+                            .map_or(3, |g| g.input_topology.vertex_count());
+                        self.const_u32(verts << 16)
+                    }
+                    ShaderStage::TessControl | ShaderStage::TessEval => {
+                        let pv = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::PatchVertices));
+                        let c16 = self.const_u32(16);
+                        self.emit(Some(IrType::U32), Inst::Shl(pv, c16))
+                    }
+                    _ => {
+                        self.unknown_mitigated = self.unknown_mitigated.saturating_add(1);
+                        self.const_u32(0x00FF_0000)
+                    }
+                };
+                self.write_u32(dest, val, guard);
+                return Ok(());
+            }
+            32 => {
+                if self.header.stage != ShaderStage::Compute {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "S2R TID/CTAID only valid in compute stage",
+                    });
+                }
+                let tx = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadSysVal(SysVal::LocalInvocationId(0)),
+                );
+                let ty = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadSysVal(SysVal::LocalInvocationId(1)),
+                );
+                let tz = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadSysVal(SysVal::LocalInvocationId(2)),
+                );
+                let c16 = self.const_u32(16);
+                let c8 = self.const_u32(8);
+                let c26 = self.const_u32(26);
+                let c6 = self.const_u32(6);
+                let xy = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldInsert {
+                        base: tx,
+                        insert: ty,
+                        offset: c16,
+                        count: c8,
+                    },
+                );
+                let xyz = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldInsert {
+                        base: xy,
+                        insert: tz,
+                        offset: c26,
+                        count: c6,
+                    },
+                );
+                self.write_u32(dest, xyz, guard);
+                return Ok(());
+            }
+            _ => {}
+        }
         let sv = match (raw >> 20) & 0xFF {
             0 => SysVal::SubgroupLocalInvocationId,
             17 => {
@@ -53,6 +132,15 @@ impl LowerCtx<'_> {
                     });
                 }
                 SysVal::InvocationId
+            }
+            19 => {
+                if self.header.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "S2R SR_THREAD_KILL only valid in fragment stage",
+                    });
+                }
+                SysVal::HelperInvocation
             }
             56 => SysVal::SubgroupEqMask,
             57 => SysVal::SubgroupLtMask,
@@ -241,7 +329,7 @@ impl LowerCtx<'_> {
                 None,
                 None,
             ],
-            TexTarget::ColorArray2D => [
+            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => [
                 Some(self.read_f32(reg.saturating_add(1))),
                 Some(self.read_f32(reg.saturating_add(2))),
                 Some(self.read_array_layer_f32(reg)),
@@ -277,7 +365,7 @@ impl LowerCtx<'_> {
                 None,
                 None,
             ],
-            TexTarget::ColorArray2D => [
+            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => [
                 Some(self.read_u32(reg.saturating_add(1))),
                 Some(self.read_u32(reg.saturating_add(2))),
                 Some(self.read_array_layer_u32(reg)),
@@ -731,67 +819,13 @@ impl LowerCtx<'_> {
         self.store_swizzled_result(sample, false, is_f16, dest_a, dest_b, mask, guard, offset)
     }
 
-    pub(super) fn lower_txd(
+    fn read_txd_coords_and_derivs(
         &mut self,
-        raw: u64,
-        is_bindless: bool,
-        guard: Option<ValueId>,
-        offset: u32,
-    ) -> Result<(), ShaderError> {
-        let tex_type = (raw >> 28) & 7;
-        let aoffi = ((raw >> 35) & 1) != 0;
-        let lc = ((raw >> 50) & 1) != 0;
-        let sparse_pred = (raw >> 51) & 7;
-        if lc || sparse_pred != 7 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "TXD does not support lod_clamp or sparse predicate",
-            });
-        }
-        let target = match tex_type {
-            0 => TexTarget::Color1D,
-            1 => TexTarget::ColorArray1D,
-            2 => TexTarget::Color2D,
-            3 => TexTarget::ColorArray2D,
-            _ => {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset,
-                    detail: "TXD only supports 1D/Array1D/2D/Array2D targets",
-                });
-            }
-        };
-        let mut base_reg = reg_field(raw, 8);
-        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
-            let handle = self.read_u32(base_reg);
-            base_reg = base_reg.saturating_add(1);
-            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
-            (Some(binding), byte_off)
-        } else {
-            (
-                None,
-                u32::try_from((raw >> 36) & 0x1FFF)
-                    .unwrap_or(0)
-                    .saturating_mul(4),
-            )
-        };
-        let deriv_reg = reg_field(raw, 20);
-        // Fast path for plain 2D non-offset TXD (preserves existing IR shape).
-        if target == TexTarget::Color2D && !aoffi {
-            let grad = Inst::SampleTex2dGrad {
-                cbuf_binding,
-                cbuf_byte_offset,
-                coord_u: self.read_f32(base_reg),
-                coord_v: self.read_f32(base_reg.saturating_add(1)),
-                ddx_x: self.read_f32(deriv_reg),
-                ddx_y: self.read_f32(deriv_reg.saturating_add(2)),
-                ddy_x: self.read_f32(deriv_reg.saturating_add(1)),
-                ddy_y: self.read_f32(deriv_reg.saturating_add(3)),
-            };
-            let sample = self.emit(Some(IrType::Vec4F32), grad);
-            self.store_masked_result(sample, false, reg_field(raw, 0), (raw >> 31) & 0x0F, guard);
-            return Ok(());
-        }
-        let (coords, last_reg, ddx, ddy) = match target {
+        target: TexTarget,
+        base_reg: u8,
+        deriv_reg: u8,
+    ) -> ([Option<ValueId>; 4], u8, [Option<ValueId>; 3], [Option<ValueId>; 3]) {
+        match target {
             TexTarget::Color1D => (
                 [Some(self.read_f32(base_reg)), None, None, None],
                 base_reg.saturating_add(1),
@@ -827,7 +861,7 @@ impl LowerCtx<'_> {
                     None,
                 ],
             ),
-            _ => {
+            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
                 let last = base_reg.saturating_add(2);
                 let layer = self.read_array_layer_f32(last);
                 (
@@ -850,7 +884,135 @@ impl LowerCtx<'_> {
                     ],
                 )
             }
+            TexTarget::Color3D | TexTarget::ColorCube => (
+                [
+                    Some(self.read_f32(base_reg)),
+                    Some(self.read_f32(base_reg.saturating_add(1))),
+                    Some(self.read_f32(base_reg.saturating_add(2))),
+                    None,
+                ],
+                base_reg.saturating_add(3),
+                [
+                    Some(self.read_f32(deriv_reg)),
+                    Some(self.read_f32(deriv_reg.saturating_add(2))),
+                    Some(self.read_f32(deriv_reg.saturating_add(4))),
+                ],
+                [
+                    Some(self.read_f32(deriv_reg.saturating_add(1))),
+                    Some(self.read_f32(deriv_reg.saturating_add(3))),
+                    Some(self.read_f32(deriv_reg.saturating_add(5))),
+                ],
+            ),
+            TexTarget::ColorArrayCube => {
+                let last = base_reg.saturating_add(3);
+                let layer = self.read_array_layer_f32(last);
+                (
+                    [
+                        Some(self.read_f32(base_reg)),
+                        Some(self.read_f32(base_reg.saturating_add(1))),
+                        Some(self.read_f32(base_reg.saturating_add(2))),
+                        Some(layer),
+                    ],
+                    last,
+                    [
+                        Some(self.read_f32(deriv_reg)),
+                        Some(self.read_f32(deriv_reg.saturating_add(2))),
+                        Some(self.read_f32(deriv_reg.saturating_add(4))),
+                    ],
+                    [
+                        Some(self.read_f32(deriv_reg.saturating_add(1))),
+                        Some(self.read_f32(deriv_reg.saturating_add(3))),
+                        Some(self.read_f32(deriv_reg.saturating_add(5))),
+                    ],
+                )
+            }
+            TexTarget::Color2DMs => (
+                [
+                    Some(self.read_f32(base_reg)),
+                    Some(self.read_f32(base_reg.saturating_add(1))),
+                    None,
+                    None,
+                ],
+                base_reg.saturating_add(2),
+                [
+                    Some(self.read_f32(deriv_reg)),
+                    Some(self.read_f32(deriv_reg.saturating_add(2))),
+                    None,
+                ],
+                [
+                    Some(self.read_f32(deriv_reg.saturating_add(1))),
+                    Some(self.read_f32(deriv_reg.saturating_add(3))),
+                    None,
+                ],
+            ),
+        }
+    }
+
+    pub(super) fn lower_txd(
+        &mut self,
+        raw: u64,
+        is_bindless: bool,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let tex_type = (raw >> 28) & 7;
+        let aoffi = ((raw >> 35) & 1) != 0;
+        let lc = ((raw >> 50) & 1) != 0;
+        let sparse_pred = (raw >> 51) & 7;
+        if lc || sparse_pred != 7 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TXD does not support lod_clamp or sparse predicate",
+            });
+        }
+        let target = match tex_type {
+            0 => TexTarget::Color1D,
+            1 => TexTarget::ColorArray1D,
+            2 => TexTarget::Color2D,
+            3 => TexTarget::ColorArray2D,
+            4 => TexTarget::Color3D,
+            6 => TexTarget::ColorCube,
+            7 => TexTarget::ColorArrayCube,
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TXD does not support Array3D target",
+                });
+            }
         };
+        let mut base_reg = reg_field(raw, 8);
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+            let handle = self.read_u32(base_reg);
+            base_reg = base_reg.saturating_add(1);
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
+        } else {
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
+        };
+        let deriv_reg = reg_field(raw, 20);
+        // Fast path for plain 2D non-offset TXD (preserves existing IR shape).
+        if target == TexTarget::Color2D && !aoffi {
+            let grad = Inst::SampleTex2dGrad {
+                cbuf_binding,
+                cbuf_byte_offset,
+                coord_u: self.read_f32(base_reg),
+                coord_v: self.read_f32(base_reg.saturating_add(1)),
+                ddx_x: self.read_f32(deriv_reg),
+                ddx_y: self.read_f32(deriv_reg.saturating_add(2)),
+                ddy_x: self.read_f32(deriv_reg.saturating_add(1)),
+                ddy_y: self.read_f32(deriv_reg.saturating_add(3)),
+            };
+            let sample = self.emit(Some(IrType::Vec4F32), grad);
+            self.store_masked_result(sample, false, reg_field(raw, 0), (raw >> 31) & 0x0F, guard);
+            return Ok(());
+        }
+        let (coords, last_reg, ddx, ddy) =
+            self.read_txd_coords_and_derivs(target, base_reg, deriv_reg);
         let tex_offset = if aoffi {
             // Vibeden texture_gradient.cpp:45-51: without lc, 4-bit signed offsets start at bit 16.
             let packed = self.read_u32(last_reg);
@@ -871,6 +1033,119 @@ impl LowerCtx<'_> {
             },
         );
         self.store_masked_result(sample, false, reg_field(raw, 0), (raw >> 31) & 0x0F, guard);
+        Ok(())
+    }
+
+    pub(super) fn lower_tmml(
+        &mut self,
+        raw: u64,
+        is_bindless: bool,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if self.header.stage != crate::contract::ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TMML only valid in fragment stage",
+            });
+        }
+        let mask = (raw >> 31) & 0x0F;
+        if (mask & 0b1100) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TMML BA results not supported",
+            });
+        }
+        let target = decode_tex_target((raw >> 28) & 7, offset)?;
+        if target.is_ms() {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "TMML not valid on multisampled textures",
+            });
+        }
+        let meta_reg = reg_field(raw, 20);
+        let (cbuf_binding, cbuf_byte_offset) = if is_bindless {
+            let handle = self.read_u32(meta_reg);
+            let (binding, byte_off) = self.resolve_bindless_cbuf(handle, offset)?;
+            (Some(binding), byte_off)
+        } else {
+            (
+                None,
+                u32::try_from((raw >> 36) & 0x1FFF)
+                    .unwrap_or(0)
+                    .saturating_mul(4),
+            )
+        };
+        let coord_reg = reg_field(raw, 8);
+        let coords = match target {
+            TexTarget::Color1D => [Some(self.read_f32(coord_reg)), None, None, None],
+            TexTarget::ColorArray1D => [Some(self.read_f32(coord_reg.saturating_add(1))), None, None, None],
+            TexTarget::Color2D | TexTarget::Color2DMs => [
+                Some(self.read_f32(coord_reg)),
+                Some(self.read_f32(coord_reg.saturating_add(1))),
+                None,
+                None,
+            ],
+            TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => [
+                Some(self.read_f32(coord_reg.saturating_add(1))),
+                Some(self.read_f32(coord_reg.saturating_add(2))),
+                None,
+                None,
+            ],
+            TexTarget::Color3D | TexTarget::ColorCube => [
+                Some(self.read_f32(coord_reg)),
+                Some(self.read_f32(coord_reg.saturating_add(1))),
+                Some(self.read_f32(coord_reg.saturating_add(2))),
+                None,
+            ],
+            TexTarget::ColorArrayCube => [
+                Some(self.read_f32(coord_reg.saturating_add(1))),
+                Some(self.read_f32(coord_reg.saturating_add(2))),
+                Some(self.read_f32(coord_reg.saturating_add(3))),
+                None,
+            ],
+        };
+        let sample = self.emit(
+            Some(IrType::Vec4F32),
+            Inst::QueryTexLod {
+                cbuf_binding,
+                cbuf_byte_offset,
+                target,
+                coords,
+            },
+        );
+        let scale256 = self.const_f32(256.0);
+        let mask16 = self.const_u32(0xFFFF);
+        let mut dest = reg_field(raw, 0);
+        for element in 0u8..2u8 {
+            if ((mask >> element) & 1) == 0 {
+                continue;
+            }
+            let val = self.emit(
+                Some(IrType::F32),
+                Inst::Vec4ExtractF32 {
+                    vec: sample,
+                    component: element ^ 1,
+                },
+            );
+            let scaled = self.emit(Some(IrType::F32), Inst::FMul(val, scale256));
+            let fixed = if element == 0 {
+                let lo = self.const_f32(-32768.0);
+                let hi = self.const_f32(32767.0);
+                let cl = self.emit(Some(IrType::F32), Inst::FMax(scaled, lo));
+                let ch = self.emit(Some(IrType::F32), Inst::FMin(cl, hi));
+                self.emit(Some(IrType::U32), Inst::ConvertFToS(ch))
+            } else {
+                let lo = self.const_f32(0.0);
+                let hi = self.const_f32(65535.0);
+                let cl = self.emit(Some(IrType::F32), Inst::FMax(scaled, lo));
+                let ch = self.emit(Some(IrType::F32), Inst::FMin(cl, hi));
+                self.emit(Some(IrType::U32), Inst::ConvertFToU(ch))
+            };
+            let packed = self.emit(Some(IrType::U32), Inst::BitAnd(fixed, mask16));
+            self.write_u32(dest, packed, guard);
+            dest = dest.saturating_add(1);
+        }
         Ok(())
     }
 
@@ -1065,19 +1340,22 @@ impl LowerCtx<'_> {
             });
         }
         let target = if multisample {
-            if base_target != TexTarget::Color2D {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset,
-                    detail: "TLD.MS only supports 2D multisample target",
-                });
-            }
             if has_lod {
                 return Err(ShaderError::UnsupportedFeature {
                     offset,
                     detail: "TLD.MS does not support explicit LOD",
                 });
             }
-            TexTarget::Color2DMs
+            match base_target {
+                TexTarget::Color2D => TexTarget::Color2DMs,
+                TexTarget::ColorArray2D => TexTarget::ColorArray2DMs,
+                _ => {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset,
+                        detail: "TLD.MS only supports 2D/Array2D multisample target",
+                    });
+                }
+            }
         } else {
             if matches!(
                 base_target,
@@ -1173,10 +1451,10 @@ impl LowerCtx<'_> {
         } else {
             (u8::try_from((raw >> 56) & 3).unwrap_or(0), (raw >> 54) & 3)
         };
-        if sparse_pred != 7 || offset_type >= 2 {
+        if sparse_pred != 7 || offset_type == 3 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "TLD4 does not support PTP offsets or sparse predicate",
+                detail: "TLD4 does not support sparse predicate or invalid offset_type",
             });
         }
         if matches!(
@@ -1202,6 +1480,55 @@ impl LowerCtx<'_> {
                     .saturating_mul(4),
             )
         };
+        if offset_type == 2 {
+            // TLD4.PTP: 4x2 6-bit signed offsets packed in two consecutive registers.
+            let packed1 = self.read_u32(meta_reg);
+            let packed2 = self.read_u32(meta_reg.saturating_add(1));
+            meta_reg = meta_reg.saturating_add(2);
+            let dref = if dc {
+                Some(self.read_f32(meta_reg))
+            } else {
+                None
+            };
+            let coords = self.read_float_tex_coords(reg_field(raw, 8), target);
+            let sext6 = |w: u32, shift: u32| -> i32 {
+                let v = i32::try_from((w >> shift) & 0x3F).unwrap_or(0);
+                (v << 26) >> 26
+            };
+            let r1 = self.resolve_u32_under_guard(packed1, guard);
+            let r2 = self.resolve_u32_under_guard(packed2, guard);
+            let c1_opt = match self.program.get_inst(r1).map(|n| &n.inst) {
+                Some(Inst::ConstU32(c)) => Some(*c),
+                _ => None,
+            };
+            let c2_opt = match self.program.get_inst(r2).map(|n| &n.inst) {
+                Some(Inst::ConstU32(c)) => Some(*c),
+                _ => None,
+            };
+            let (Some(c1), Some(c2)) = (c1_opt, c2_opt) else {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "TLD4.PTP requires compile-time constant offsets",
+                });
+            };
+            let inst = Inst::GatherTexPtp {
+                cbuf_binding,
+                cbuf_byte_offset,
+                target,
+                coords,
+                component,
+                dref,
+                ptp_offsets: [
+                    [sext6(c1, 0), sext6(c1, 8)],
+                    [sext6(c1, 16), sext6(c1, 24)],
+                    [sext6(c2, 0), sext6(c2, 8)],
+                    [sext6(c2, 16), sext6(c2, 24)],
+                ],
+            };
+            let sample = self.emit(Some(IrType::Vec4F32), inst);
+            self.store_masked_result(sample, false, reg_field(raw, 0), (raw >> 31) & 0x0F, guard);
+            return Ok(());
+        }
         // TRAP (Vibeden texture_gather.cpp:82-104): gather AOFFI is 6-bit signed at byte lanes [5:0], [13:8].
         let tex_offset = if offset_type == 1 {
             let packed = self.read_u32(meta_reg);
@@ -1715,9 +2042,11 @@ mod tests {
                 .count(),
             3
         );
+        // TXD 3D (4) now succeeds.
+        assert!(lower_fs(&[(txd_2d & !(7u64 << 28)) | (4u64 << 28), EXIT]).is_ok());
         for bad in [
             txd_2d | (1u64 << 50),                   // lc
-            (txd_2d & !(7u64 << 28)) | (4u64 << 28), // 3D
+            (txd_2d & !(7u64 << 28)) | (5u64 << 28), // Array3D
             txd_2d & !(7u64 << 51),                  // sparse_pred != 7
         ] {
             assert!(matches!(

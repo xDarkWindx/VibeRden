@@ -133,10 +133,46 @@ impl LowerCtx<'_> {
         )
     }
 
+    fn extract_int_half(&mut self, value: ValueId, half: u64, offset: u32) -> Result<ValueId, ShaderError> {
+        match half {
+            0 => Ok(value),
+            1 => {
+                let c0 = self.const_u32(0);
+                let c16 = self.const_u32(16);
+                Ok(self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: value,
+                        offset: c0,
+                        count: c16,
+                        signed: false,
+                    },
+                ))
+            }
+            2 => {
+                let c16 = self.const_u32(16);
+                Ok(self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: value,
+                        offset: c16,
+                        count: c16,
+                        signed: false,
+                    },
+                ))
+            }
+            _ => Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "IADD3_reg invalid half-operand selector",
+            }),
+        }
+    }
+
     fn lower_iadd3(
         &mut self,
         raw: u64,
         mut op_b: ValueId,
+        shift: u64,
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
@@ -149,6 +185,14 @@ impl LowerCtx<'_> {
         let dest = reg_field(raw, 0);
         let mut op_a = self.read_u32(reg_field(raw, 8));
         let mut op_c = self.read_u32(reg_field(raw, 39));
+        if shift != 0 {
+            let half_a = (raw >> 35) & 3;
+            let half_b = (raw >> 33) & 3;
+            let half_c = (raw >> 31) & 3;
+            op_a = self.extract_int_half(op_a, half_a, offset)?;
+            op_b = self.extract_int_half(op_b, half_b, offset)?;
+            op_c = self.extract_int_half(op_c, half_c, offset)?;
+        }
         let zero = self.const_u32(0);
         if ((raw >> 51) & 1) != 0 {
             op_a = self.emit(Some(IrType::U32), Inst::ISub(zero, op_a));
@@ -160,7 +204,45 @@ impl LowerCtx<'_> {
             op_c = self.emit(Some(IrType::U32), Inst::ISub(zero, op_c));
         }
         let ab = self.emit(Some(IrType::U32), Inst::IAdd(op_a, op_b));
-        let abc = self.emit(Some(IrType::U32), Inst::IAdd(ab, op_c));
+        let lhs_2 = match shift {
+            0 => ab,
+            1 => {
+                // 33-bit RS IADD3 edge case: carry into bit 32 becomes bit 16 after >> 16.
+                let carry = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Lt,
+                        signed: false,
+                        lhs: ab,
+                        rhs: op_a,
+                    },
+                );
+                let c16 = self.const_u32(16);
+                let shifted = self.emit(Some(IrType::U32), Inst::ShrU(ab, c16));
+                let c_hi = self.const_u32(0x1_0000);
+                let shifted_with_carry = self.emit(Some(IrType::U32), Inst::IAdd(shifted, c_hi));
+                self.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond: carry,
+                        if_true: shifted_with_carry,
+                        if_false: shifted,
+                        ty: IrType::U32,
+                    },
+                )
+            }
+            2 => {
+                let c16 = self.const_u32(16);
+                self.emit(Some(IrType::U32), Inst::Shl(ab, c16))
+            }
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "IADD3_reg invalid shift mode",
+                });
+            }
+        };
+        let abc = self.emit(Some(IrType::U32), Inst::IAdd(lhs_2, op_c));
         self.write_u32(dest, abc, guard);
         Ok(())
     }
@@ -327,19 +409,58 @@ impl LowerCtx<'_> {
                 self.lower_iadd(raw, b, guard, off)?;
             }
             MaxwellOpcode::Iadd3Reg | MaxwellOpcode::Iadd3Cbuf | MaxwellOpcode::Iadd3Imm => {
-                if opcode == MaxwellOpcode::Iadd3Reg && ((raw >> 31) & 0xFF) != 0 {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: off,
-                        detail: "IADD3_reg shift or half-operand modifiers not supported",
-                    });
-                }
                 let form = match opcode {
                     MaxwellOpcode::Iadd3Reg => SrcForm::Reg,
                     MaxwellOpcode::Iadd3Cbuf => SrcForm::Cbuf,
                     _ => SrcForm::Imm20,
                 };
                 let b = self.read_src_u32(form, raw, off)?;
-                self.lower_iadd3(raw, b, guard, off)?;
+                let shift = if opcode == MaxwellOpcode::Iadd3Reg {
+                    let half_a = (raw >> 35) & 3;
+                    let half_b = (raw >> 33) & 3;
+                    let half_c = (raw >> 31) & 3;
+                    let s = (raw >> 37) & 3;
+                    if s == 3 || half_a == 3 || half_b == 3 || half_c == 3 {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "IADD3_reg invalid shift or half-operand modifier",
+                        });
+                    }
+                    if s == 0 && (half_a != 0 || half_b != 0 || half_c != 0) {
+                        // Half selectors apply even when shift == 0.
+                        let dest = reg_field(raw, 0);
+                        let mut op_a = self.read_u32(reg_field(raw, 8));
+                        let mut op_b = b;
+                        let mut op_c = self.read_u32(reg_field(raw, 39));
+                        op_a = self.extract_int_half(op_a, half_a, off)?;
+                        op_b = self.extract_int_half(op_b, half_b, off)?;
+                        op_c = self.extract_int_half(op_c, half_c, off)?;
+                        let zero = self.const_u32(0);
+                        if ((raw >> 51) & 1) != 0 {
+                            op_a = self.emit(Some(IrType::U32), Inst::ISub(zero, op_a));
+                        }
+                        if ((raw >> 50) & 1) != 0 {
+                            op_b = self.emit(Some(IrType::U32), Inst::ISub(zero, op_b));
+                        }
+                        if ((raw >> 49) & 1) != 0 {
+                            op_c = self.emit(Some(IrType::U32), Inst::ISub(zero, op_c));
+                        }
+                        if ((raw >> 47) & 1) != 0 || ((raw >> 48) & 1) != 0 {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "IADD3 CC/X not supported",
+                            });
+                        }
+                        let ab = self.emit(Some(IrType::U32), Inst::IAdd(op_a, op_b));
+                        let abc = self.emit(Some(IrType::U32), Inst::IAdd(ab, op_c));
+                        self.write_u32(dest, abc, guard);
+                        return Ok(());
+                    }
+                    s
+                } else {
+                    0
+                };
+                self.lower_iadd3(raw, b, shift, guard, off)?;
             }
             MaxwellOpcode::LopReg | MaxwellOpcode::LopCbuf | MaxwellOpcode::LopImm => {
                 let form = match opcode {

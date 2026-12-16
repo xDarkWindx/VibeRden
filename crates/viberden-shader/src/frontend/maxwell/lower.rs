@@ -109,6 +109,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) header: &'a MaxwellHeader,
     pub(super) device_caps: DeviceCaps,
     pub(super) user_clip_enable: u8,
+    pub(super) y_negate: bool,
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     zero_u32: ValueId,
@@ -141,6 +142,7 @@ impl<'a> LowerCtx<'a> {
             header,
             device_caps,
             user_clip_enable: 0,
+            y_negate: false,
             program,
             cur_block: entry,
             zero_u32,
@@ -175,6 +177,7 @@ impl<'a> LowerCtx<'a> {
             header,
             device_caps,
             user_clip_enable: 0,
+            y_negate: false,
             program,
             cur_block: entry,
             zero_u32: ValueId(0),
@@ -941,7 +944,11 @@ impl LowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let (raw, off) = (word.raw, word.offset);
         match opcode {
-            MaxwellOpcode::Nop => Ok(()),
+            MaxwellOpcode::Nop | MaxwellOpcode::Depbar => Ok(()),
+            MaxwellOpcode::Ram | MaxwellOpcode::Sam | MaxwellOpcode::VoteVtg => {
+                self.unknown_mitigated = self.unknown_mitigated.saturating_add(1);
+                Ok(())
+            }
             MaxwellOpcode::Exit => self.lower_exit(raw, guard, off),
             MaxwellOpcode::Kil => self.lower_kil(raw, guard, off),
             MaxwellOpcode::Bra => self.lower_bra(word, guard, branch_targets),
@@ -952,6 +959,8 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::Ldc => self.lower_mov_or_ldc(opcode, raw, guard, off),
             MaxwellOpcode::Ald
             | MaxwellOpcode::Ast
+            | MaxwellOpcode::Al2p
+            | MaxwellOpcode::Pixld
             | MaxwellOpcode::Isberd
             | MaxwellOpcode::Ipa
             | MaxwellOpcode::OutReg
@@ -959,10 +968,6 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::OutImm => self.lower_attr_op(opcode, raw, guard, off),
             MaxwellOpcode::S2r => self.lower_s2r(raw, guard, off),
             MaxwellOpcode::Vote => self.lower_vote(raw, guard, off),
-            MaxwellOpcode::VoteVtg => Err(ShaderError::UnsupportedFeature {
-                offset: off,
-                detail: "VOTE (vtg) not supported",
-            }),
             MaxwellOpcode::Shfl => {
                 self.lower_shfl(raw, guard);
                 Ok(())
@@ -980,8 +985,11 @@ impl LowerCtx<'_> {
             MaxwellOpcode::TxdB => self.lower_txd(raw, true, guard, off),
             MaxwellOpcode::Txq => self.lower_txq(raw, false, guard, off),
             MaxwellOpcode::TxqB => self.lower_txq(raw, true, guard, off),
+            MaxwellOpcode::Tmml => self.lower_tmml(raw, false, guard, off),
+            MaxwellOpcode::TmmlB => self.lower_tmml(raw, true, guard, off),
             MaxwellOpcode::Suld
             | MaxwellOpcode::Sust
+            | MaxwellOpcode::Sured
             | MaxwellOpcode::Suatom
             | MaxwellOpcode::SuatomCas => self.lower_surface_op(opcode, raw, guard, off),
             MaxwellOpcode::Ldg => self.lower_ldg(raw, guard, off),
@@ -1039,6 +1047,25 @@ impl LowerCtx<'_> {
             | MaxwellOpcode::F2fReg
             | MaxwellOpcode::F2fCbuf
             | MaxwellOpcode::F2fImm => self.lower_fp_op(opcode, raw, guard, off),
+            MaxwellOpcode::DaddReg
+            | MaxwellOpcode::DaddCbuf
+            | MaxwellOpcode::DaddImm
+            | MaxwellOpcode::DmulReg
+            | MaxwellOpcode::DmulCbuf
+            | MaxwellOpcode::DmulImm
+            | MaxwellOpcode::DfmaReg
+            | MaxwellOpcode::DfmaRc
+            | MaxwellOpcode::DfmaCr
+            | MaxwellOpcode::DfmaImm
+            | MaxwellOpcode::DmnmxReg
+            | MaxwellOpcode::DmnmxCbuf
+            | MaxwellOpcode::DmnmxImm
+            | MaxwellOpcode::DsetReg
+            | MaxwellOpcode::DsetCbuf
+            | MaxwellOpcode::DsetImm
+            | MaxwellOpcode::DsetpReg
+            | MaxwellOpcode::DsetpCbuf
+            | MaxwellOpcode::DsetpImm => self.lower_fp64_op(opcode, raw, guard, off),
             MaxwellOpcode::Hadd2Reg
             | MaxwellOpcode::Hadd2Cbuf
             | MaxwellOpcode::Hadd2Imm
@@ -1172,13 +1199,16 @@ pub fn lower_maxwell(
         out.program.geometry = geometry_info;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
+        out.program.compute_local_size = config.compute_local_size;
         return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
+    ctx.y_negate = config.lower_left_frag_coord_height_bits.is_some();
     ctx.program.geometry = geometry_info;
     ctx.program.tess_control = tess_control_info;
     ctx.program.tess_eval = tess_eval_info;
+    ctx.program.compute_local_size = config.compute_local_size;
 
     // Pre-scan forward BRA targets; fail closed on duplicate or overlapping structured merges.
     // For forward BRAs in ascending offset order, `word.offset < end && end <= target_off`
@@ -1501,8 +1531,8 @@ mod tests {
             (0xE240u64 << 48) | PT | 0x05,               // BRA flow_test != 0x0F
             (0x5C68u64 << 48) | (1u64 << 47) | PT,       // FMUL CC
             (0x5C68u64 << 48) | (1u64 << 41) | PT,       // FMUL scale != 0
-            (0x5CC0u64 << 48) | (1u64 << 37) | PT,       // IADD3_reg shift != 0
-            (0x5CC0u64 << 48) | (1u64 << 31) | PT,       // IADD3_reg half_c != 0
+            (0x5CC0u64 << 48) | (3u64 << 37) | PT,       // IADD3_reg invalid shift == 3
+            (0x5CC0u64 << 48) | (3u64 << 31) | PT,       // IADD3_reg invalid half_c == 3
             (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 43) | PT, // LOP X
             (0x5C40u64 << 48) | (7u64 << 48) | (1u64 << 47) | PT, // LOP CC
             (0x5C40u64 << 48) | (2u64 << 48) | PT,       // LOP dest_pred != 7
@@ -1663,14 +1693,20 @@ mod tests {
             .is_ok()
         );
 
+        // Supported indexed and .O loads succeed.
+        for &(hdr, insn) in &[(&vs_hdr, ald_indexed), (&vs_hdr, ald_o), (&fs_hdr, ald_o)] {
+            assert!(
+                lower_maxwell(hdr, &pack_bundles(&[insn, exit_pt()]), &cfg).is_ok(),
+                "expected ok for stage={:?} insn=0x{insn:016x}",
+                hdr.stage
+            );
+        }
+
         // Invalid combinations fail closed.
         for &(hdr, insn) in &[
             (&vs_hdr, ald_pos),     // VS ALD Position (VUID-Position-Position-04319)
-            (&vs_hdr, ald_indexed), // VS ALD indexed (index_reg != RZ)
             (&vs_hdr, ald_patch),   // VS ALD patch (bit 31)
-            (&vs_hdr, ald_o),       // VS ALD.O (bit 32)
             (&vs_hdr, ipa_gen0),    // VS IPA
-            (&fs_hdr, ald_o),       // FS ALD.O (bit 32)
             (&fs_hdr, ast_pos),     // FS AST Position (VUID-Position-Position-04318)
             (&fs_hdr, ast_gen0),    // FS AST Generic
         ] {
@@ -2277,11 +2313,21 @@ mod tests {
                 .any(|n| n.inst == Inst::ConstU32(4))
         );
 
-        // Fail-closed: non-default mode (IS=1), unaligned B64 dest (R1), sub-32-bit size (2), OOB bank (18).
+        // Sub-32-bit LDC (size=2, U16) now succeeds.
+        assert!(
+            lower_maxwell(
+                &fs_hdr,
+                &pack_bundles(&[(ldc_b32 & !(7u64 << 48)) | (2u64 << 48), exit_pt()]),
+                &cfg
+            )
+            .is_ok()
+        );
+
+        // Fail-closed: IL mode (1), unaligned B64 dest (R1), reserved size (6), OOB bank (18).
         for bad in [
             ldc_b32 | (1u64 << 44),
             (ldc_b64 & !0xFF) | 1,
-            (ldc_b32 & !(7u64 << 48)) | (2u64 << 48),
+            (ldc_b32 & !(7u64 << 48)) | (6u64 << 48),
             (ldc_b32 & !(0x1Fu64 << 36)) | (18u64 << 36),
         ] {
             assert!(matches!(

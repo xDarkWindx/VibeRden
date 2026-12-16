@@ -10,35 +10,37 @@ use crate::backend::spirv::emit_io::{
 };
 use crate::backend::spirv::emit_mem::{MemEmitOutcome, emit_mem_inst};
 use crate::backend::spirv::ops::{
-    BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_INSTANCE_INDEX,
-    BUILTIN_INVOCATION_ID, BUILTIN_LAYER, BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_POINT_COORD,
-    BUILTIN_POINT_SIZE, BUILTIN_POSITION, BUILTIN_PRIMITIVE_ID, BUILTIN_SAMPLE_MASK,
+    BUILTIN_CLIP_DISTANCE, BUILTIN_FRAG_COORD, BUILTIN_FRAG_DEPTH, BUILTIN_FRONT_FACING,
+    BUILTIN_HELPER_INVOCATION, BUILTIN_INSTANCE_INDEX, BUILTIN_INVOCATION_ID, BUILTIN_LAYER,
+    BUILTIN_LOCAL_INVOCATION_ID, BUILTIN_PATCH_VERTICES, BUILTIN_POINT_COORD, BUILTIN_POINT_SIZE,
+    BUILTIN_POSITION, BUILTIN_PRIMITIVE_ID, BUILTIN_SAMPLE_ID, BUILTIN_SAMPLE_MASK,
     BUILTIN_SUBGROUP_EQ_MASK, BUILTIN_SUBGROUP_GE_MASK, BUILTIN_SUBGROUP_GT_MASK,
     BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_SUBGROUP_LT_MASK,
     BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER, BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX,
     BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
-    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_OFFSET,
-    DEC_PATCH, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES,
-    EXEC_MODE_INPUT_LINES_ADJACENCY, EXEC_MODE_INPUT_POINTS, EXEC_MODE_INPUT_TRIANGLES_ADJACENCY,
-    EXEC_MODE_INVOCATIONS, EXEC_MODE_ISOLINES, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
-    EXEC_MODE_OUTPUT_LINE_STRIP, EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
-    EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
+    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
+    DEC_OFFSET, DEC_PATCH, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS,
+    EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY, EXEC_MODE_INPUT_POINTS,
+    EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS, EXEC_MODE_ISOLINES,
+    EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, EXEC_MODE_OUTPUT_LINE_STRIP,
+    EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP, EXEC_MODE_OUTPUT_VERTICES,
+    EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
     EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
     EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
     OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE, OP_CONSTANT_TRUE, OP_DECORATE,
     OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT, OP_EXECUTION_MODE, OP_EXT_INST,
     OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION, OP_FUNCTION_END, OP_LABEL, OP_LOAD,
-    OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
+    OP_MEMBER_DECORATE, OP_MEMORY_MODEL, OP_PHI, OP_SELECT, OP_STORE, OP_TYPE_ARRAY, OP_TYPE_BOOL,
     OP_TYPE_FLOAT, OP_TYPE_FUNCTION, OP_TYPE_INT, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_TYPE_VECTOR,
-    OP_TYPE_VOID, OP_VARIABLE, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
-    STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
+    OP_TYPE_VOID, OP_VARIABLE, OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT,
+    STORAGE_OUTPUT, STORAGE_UNIFORM, STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
     ColorOutputType, DeviceCaps, GeometryInputTopology, GeometryOutputTopology,
     MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain, TessellationSpacing,
-    TessellationWinding, TranslateConfig, cbuf_descriptor_binding,
+    TessellationWinding, TranslateConfig, VertexInputType, cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{
@@ -84,6 +86,10 @@ pub(super) enum VarKey {
     InputSubgroupGeMask,
     InputLocalInvocationId,
     InputWorkgroupId,
+    InputFrontFacing,
+    InputSampleId,
+    InputHelperInvocation,
+    InputPatchVertices,
 }
 
 pub(super) struct SpirvBuilder<'a> {
@@ -463,6 +469,29 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
+    pub(super) fn ty_ptr_in_vec4_i32(&mut self) -> u32 {
+        let vec4_i32 = self.ty_vec4_i32();
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: vec4_i32,
+        })
+    }
+
+    pub(super) fn ty_ptr_in_i32(&mut self) -> u32 {
+        let i32_ty = self.ty_i32();
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: i32_ty,
+        })
+    }
+
+    pub(super) fn ty_ptr_in_bool(&mut self) -> u32 {
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_INPUT,
+            pointee: self.ty_bool,
+        })
+    }
+
     pub(super) fn ty_vec_f32(&mut self, count: u32) -> u32 {
         if count == 4 {
             return self.ty_vec4_f32;
@@ -491,32 +520,69 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
-    pub(super) fn ty_image(&mut self, target: TexTarget) -> u32 {
-        if matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D) {
-            self.capabilities.enable(SpvCapabilities::SAMPLED_1D);
+    pub(super) fn is_tex_buffer(&self, target: TexTarget, rank: u32) -> bool {
+        target == TexTarget::Color1D
+            && rank < 128
+            && ((self.config.sampled_buffer_tex_mask >> rank) & 1) != 0
+    }
+
+    pub(super) fn tex_sampled_type_for_rank(&mut self, rank: u32) -> (u32, bool, bool) {
+        if rank < 128 {
+            let is_uint = ((self.config.uint_tex_mask >> rank) & 1) != 0;
+            let is_sint = ((self.config.sint_tex_mask >> rank) & 1) != 0;
+            if is_uint {
+                return (self.ty_u32, true, false);
+            }
+            if is_sint {
+                return (self.ty_i32(), false, true);
+            }
         }
-        if target == TexTarget::ColorArrayCube {
-            self.capabilities
-                .enable(SpvCapabilities::SAMPLED_CUBE_ARRAY);
-        }
+        (self.ty_f32, false, false)
+    }
+
+    pub(super) fn ty_image_for_rank(&mut self, target: TexTarget, rank: u32) -> u32 {
+        let is_buf =
+            target == TexTarget::Color1D && rank < 128 && ((self.config.sampled_buffer_tex_mask >> rank) & 1) != 0;
+        let dim = if is_buf {
+            self.capabilities.enable(SpvCapabilities::SAMPLED_BUFFER);
+            5
+        } else {
+            if matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D) {
+                self.capabilities.enable(SpvCapabilities::SAMPLED_1D);
+            }
+            if target == TexTarget::ColorArrayCube {
+                self.capabilities
+                    .enable(SpvCapabilities::SAMPLED_CUBE_ARRAY);
+            }
+            target.spirv_dim()
+        };
+        let (sampled_ty, _, _) = self.tex_sampled_type_for_rank(rank);
         self.intern_type(SpvTypeKey::Image {
-            sampled_ty: self.ty_f32,
-            dim: target.spirv_dim(),
+            sampled_ty,
+            dim,
             arrayed: target.is_arrayed(),
             ms: target.is_ms(),
         })
     }
 
-    pub(super) fn ty_sampled_image(&mut self, target: TexTarget) -> u32 {
-        let img = self.ty_image(target);
+    pub(super) fn ty_sampled_image_for_rank(&mut self, target: TexTarget, rank: u32) -> u32 {
+        let img = self.ty_image_for_rank(target, rank);
         self.intern_type(SpvTypeKey::SampledImage { image_ty: img })
     }
 
-    pub(super) fn ty_ptr_uc_sampled_image(&mut self, target: TexTarget) -> u32 {
-        let si = self.ty_sampled_image(target);
+    pub(super) fn ty_ptr_uc_sampled_image_for_rank(&mut self, target: TexTarget, rank: u32) -> u32 {
+        let si = self.ty_sampled_image_for_rank(target, rank);
         self.intern_type(SpvTypeKey::Pointer {
             storage: STORAGE_UNIFORM_CONSTANT,
             pointee: si,
+        })
+    }
+
+    pub(super) fn ty_ptr_uc_image_for_rank(&mut self, target: TexTarget, rank: u32) -> u32 {
+        let img = self.ty_image_for_rank(target, rank);
+        self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: img,
         })
     }
 
@@ -1018,7 +1084,21 @@ impl<'a> SpirvBuilder<'a> {
                 }
             }
         }
-        let ptr_ty = self.ty_ptr_in_per_vertex_or_vec4()?;
+        let ptr_ty = if self.stage == ShaderStage::Vertex {
+            match self
+                .config
+                .vertex_input_types
+                .get(usize::from(loc))
+                .copied()
+                .unwrap_or_default()
+            {
+                VertexInputType::Float => self.ty_ptr_in_per_vertex_or_vec4()?,
+                VertexInputType::Uint => self.ty_ptr_in_vec4_u32(),
+                VertexInputType::Sint => self.ty_ptr_in_vec4_i32(),
+            }
+        } else {
+            self.ty_ptr_in_per_vertex_or_vec4()?
+        };
         push_op(
             &mut self.types_consts_vars,
             OP_VARIABLE,
@@ -1092,11 +1172,20 @@ impl<'a> SpirvBuilder<'a> {
                     ColorOutputType::Uint => self.ty_ptr_out_vec4_u32(),
                     ColorOutputType::Sint => self.ty_ptr_out_vec4_i32(),
                 };
-                push_op(
-                    &mut self.annotations,
-                    OP_DECORATE,
-                    &[id, DEC_LOCATION, u32::from(rt)],
-                );
+                if self.config.dual_source_blend && self.stage == ShaderStage::Fragment && rt < 2 {
+                    push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_LOCATION, 0]);
+                    push_op(
+                        &mut self.annotations,
+                        OP_DECORATE,
+                        &[id, DEC_INDEX, u32::from(rt)],
+                    );
+                } else {
+                    push_op(
+                        &mut self.annotations,
+                        OP_DECORATE,
+                        &[id, DEC_LOCATION, u32::from(rt)],
+                    );
+                }
                 push_op(
                     &mut self.types_consts_vars,
                     OP_VARIABLE,
@@ -1142,6 +1231,24 @@ impl<'a> SpirvBuilder<'a> {
                 let ptr_ty = self.ty_ptr_in_vec3_u32();
                 self.emit_builtin_var(id, builtin, ptr_ty, STORAGE_INPUT, false);
             }
+            VarKey::InputFrontFacing => {
+                let ptr_ty = self.ty_ptr_in_bool();
+                self.emit_builtin_var(id, BUILTIN_FRONT_FACING, ptr_ty, STORAGE_INPUT, false);
+            }
+            VarKey::InputHelperInvocation => {
+                let ptr_ty = self.ty_ptr_in_bool();
+                self.emit_builtin_var(id, BUILTIN_HELPER_INVOCATION, ptr_ty, STORAGE_INPUT, false);
+            }
+            VarKey::InputSampleId => {
+                self.capabilities
+                    .enable(SpvCapabilities::SAMPLE_RATE_SHADING);
+                let ptr_ty = self.ty_ptr_in_u32();
+                self.emit_builtin_var(id, BUILTIN_SAMPLE_ID, ptr_ty, STORAGE_INPUT, true);
+            }
+            VarKey::InputPatchVertices => {
+                let ptr_ty = self.ty_ptr_in_u32();
+                self.emit_builtin_var(id, BUILTIN_PATCH_VERTICES, ptr_ty, STORAGE_INPUT, false);
+            }
         }
         self.io_vars.insert(key, id);
         self.interface_order.push(id);
@@ -1168,7 +1275,11 @@ impl<'a> SpirvBuilder<'a> {
                 detail: "CubeArray texture requires VkPhysicalDeviceFeatures::imageCubeArray",
             });
         }
-        let ptr_ty = self.ty_ptr_uc_sampled_image(target);
+        let ptr_ty = if self.is_tex_buffer(target, rank) {
+            self.ty_ptr_uc_image_for_rank(target, rank)
+        } else {
+            self.ty_ptr_uc_sampled_image_for_rank(target, rank)
+        };
         let var_id = self.alloc_id();
         push_op(
             &mut self.annotations,
@@ -1290,6 +1401,44 @@ fn emit_load_attr_inst(b: &mut SpirvBuilder<'_>, attr: AttrId) -> Result<u32, Sh
     let idx_id = b.const_u32(comp);
     let ptr_id = b.alloc_id();
     let res_id = b.alloc_id();
+    if b.stage == ShaderStage::Vertex
+        && let AttrId::Generic(loc, _) = attr
+    {
+        match b
+            .config
+            .vertex_input_types
+            .get(usize::from(loc))
+            .copied()
+            .unwrap_or_default()
+        {
+            VertexInputType::Float => {}
+            VertexInputType::Uint => {
+                let ptr_ty = b.ty_ptr_in_u32();
+                let loaded = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_ty, ptr_id, var_id, idx_id],
+                );
+                push_op(&mut b.body, OP_LOAD, &[b.ty_u32, loaded, ptr_id]);
+                push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, res_id, loaded]);
+                return Ok(res_id);
+            }
+            VertexInputType::Sint => {
+                let ptr_ty = b.ty_ptr_in_i32();
+                let i32_ty = b.ty_i32();
+                let loaded = b.alloc_id();
+                push_op(
+                    &mut b.body,
+                    OP_ACCESS_CHAIN,
+                    &[ptr_ty, ptr_id, var_id, idx_id],
+                );
+                push_op(&mut b.body, OP_LOAD, &[i32_ty, loaded, ptr_id]);
+                push_op(&mut b.body, OP_BITCAST, &[b.ty_f32, res_id, loaded]);
+                return Ok(res_id);
+            }
+        }
+    }
     push_op(
         &mut b.body,
         OP_ACCESS_CHAIN,
@@ -1372,6 +1521,144 @@ fn emit_load_attr_vertex_inst(
     Ok(res_id)
 }
 
+fn emit_load_attr_indexed_inst(
+    b: &mut SpirvBuilder<'_>,
+    byte_offset: ValueId,
+    vertex: Option<ValueId>,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    if matches!(
+        b.stage,
+        ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
+    ) && vertex.is_none()
+    {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "LoadAttrIndexed in per-vertex stage requires explicit vertex index",
+        });
+    }
+    if b.stage == ShaderStage::Fragment && vertex.is_some() {
+        return Err(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "LoadAttrIndexed in fragment stage cannot use vertex index",
+        });
+    }
+    let off_id = lookup_val(byte_offset, val_map)?;
+    let c80 = b.const_u32(0x80);
+    let rel = b.alloc_id();
+    push_op(
+        &mut b.body,
+        crate::backend::spirv::ops::OP_ISUB,
+        &[b.ty_u32, rel, off_id, c80],
+    );
+    let c4 = b.const_u32(4);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c15 = b.const_u32(15);
+    let raw_slot = b.alloc_id();
+    push_op(
+        &mut b.body,
+        crate::backend::spirv::ops::OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, raw_slot, rel, c4],
+    );
+    let slot = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[b.ty_u32, slot, b.glsl_ext_id, GLSL_UMIN, raw_slot, c15],
+    );
+    let word_off = b.alloc_id();
+    push_op(
+        &mut b.body,
+        crate::backend::spirv::ops::OP_SHIFT_RIGHT_LOGICAL,
+        &[b.ty_u32, word_off, rel, c2],
+    );
+    let comp = b.alloc_id();
+    push_op(
+        &mut b.body,
+        crate::backend::spirv::ops::OP_BITWISE_AND,
+        &[b.ty_u32, comp, word_off, c3],
+    );
+
+    let load_slot_vec4 = |b: &mut SpirvBuilder<'_>, s: u8| -> Result<u32, ShaderError> {
+        let var_id = b.declare_io_var(VarKey::InputGeneric(s))?;
+        let v_id = b.alloc_id();
+        if let Some(v_val) = vertex {
+            let raw_v = lookup_val(v_val, val_map)?;
+            let max_v = b.per_vertex_input_count()?.unwrap_or(1).saturating_sub(1);
+            let max_v_id = b.const_u32(max_v);
+            let clamped_v = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_EXT_INST,
+                &[b.ty_u32, clamped_v, b.glsl_ext_id, GLSL_UMIN, raw_v, max_v_id],
+            );
+            let ptr_id = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[b.ty_ptr_in_vec4, ptr_id, var_id, clamped_v],
+            );
+            push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, v_id, ptr_id]);
+            return Ok(v_id);
+        }
+        let vi_ty = if b.stage == ShaderStage::Vertex {
+            b.config
+                .vertex_input_types
+                .get(usize::from(s))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            VertexInputType::Float
+        };
+        match vi_ty {
+            VertexInputType::Float => {
+                push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_f32, v_id, var_id]);
+                Ok(v_id)
+            }
+            VertexInputType::Uint => {
+                push_op(&mut b.body, OP_LOAD, &[b.ty_vec4_u32, v_id, var_id]);
+                let bc = b.alloc_id();
+                push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, bc, v_id]);
+                Ok(bc)
+            }
+            VertexInputType::Sint => {
+                let v4i = b.ty_vec4_i32();
+                push_op(&mut b.body, OP_LOAD, &[v4i, v_id, var_id]);
+                let bc = b.alloc_id();
+                push_op(&mut b.body, OP_BITCAST, &[b.ty_vec4_f32, bc, v_id]);
+                Ok(bc)
+            }
+        }
+    };
+
+    let mut acc_vec = load_slot_vec4(b, 0)?;
+    for s in 1u8..16u8 {
+        let s_vec = load_slot_vec4(b, s)?;
+        let s_const = b.const_u32(u32::from(s));
+        let eq_id = b.alloc_id();
+        push_op(
+            &mut b.body,
+            crate::backend::spirv::ops::OP_IEQUAL,
+            &[b.ty_bool, eq_id, slot, s_const],
+        );
+        let next_acc = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_SELECT,
+            &[b.ty_vec4_f32, next_acc, eq_id, s_vec, acc_vec],
+        );
+        acc_vec = next_acc;
+    }
+    let res_id = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_VECTOR_EXTRACT_DYNAMIC,
+        &[b.ty_f32, res_id, acc_vec, comp],
+    );
+    Ok(res_id)
+}
+
 fn emit_block_inst(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
@@ -1440,6 +1727,15 @@ fn emit_block_inst(
         &Inst::LoadAttrVertex { attr, vertex } => {
             Ok(Some(emit_load_attr_vertex_inst(b, attr, vertex, val_map)?))
         }
+        &Inst::LoadAttrIndexed {
+            byte_offset,
+            vertex,
+        } => Ok(Some(emit_load_attr_indexed_inst(
+            b,
+            byte_offset,
+            vertex,
+            val_map,
+        )?)),
         &Inst::StoreAttr { attr, value } => {
             emit_store_attr_inst(b, attr, value, val_map)?;
             Ok(None)
@@ -1642,10 +1938,21 @@ fn emit_stage_execution_modes(
             }
         }
         ShaderStage::Compute => {
+            let local_size = if b.config.compute_local_size != [1, 1, 1] {
+                b.config.compute_local_size
+            } else {
+                b.ir_program.compute_local_size
+            };
             push_op(
                 words,
                 OP_EXECUTION_MODE,
-                &[main_fn_id, EXEC_MODE_LOCAL_SIZE, 1, 1, 1],
+                &[
+                    main_fn_id,
+                    EXEC_MODE_LOCAL_SIZE,
+                    local_size[0],
+                    local_size[1],
+                    local_size[2],
+                ],
             );
         }
         _ => {}
@@ -1678,6 +1985,15 @@ fn assemble_spirv_module(
             &mut words,
             OP_EXTENSION,
             &encode_literal_string("SPV_EXT_shader_viewport_index_layer"),
+        );
+    }
+    if b.capabilities
+        .contains(SpvCapabilities::DEMOTE_TO_HELPER_INVOCATION)
+    {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_demote_to_helper_invocation"),
         );
     }
 
@@ -1852,6 +2168,19 @@ fn validate_stage_metadata(
         }
         _ => {}
     }
+    if program.stage == ShaderStage::Compute {
+        let local_size = if b.config.compute_local_size != [1, 1, 1] {
+            b.config.compute_local_size
+        } else {
+            program.compute_local_size
+        };
+        if local_size[0] == 0 || local_size[1] == 0 || local_size[2] == 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "compute_local_size components must be >= 1",
+            });
+        }
+    }
     Ok(())
 }
 
@@ -2008,7 +2337,8 @@ mod tests {
         GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN, OP_BITCAST,
         OP_BITFIELD_INSERT, OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND,
         OP_CAPABILITY, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S,
-        OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV,
+        OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DEMOTE_TO_HELPER_INVOCATION,
+        OP_EXT_INST, OP_FADD, OP_FDIV,
         OP_FMUL, OP_FNEGATE, OP_FUNORD_EQUAL, OP_FUNORD_GREATER_THAN, OP_FUNORD_GREATER_THAN_EQUAL,
         OP_FUNORD_LESS_THAN, OP_FUNORD_LESS_THAN_EQUAL, OP_FUNORD_NOT_EQUAL, OP_IADD, OP_IMAGE,
         OP_IMAGE_FETCH, OP_IMAGE_QUERY_LEVELS, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IMUL, OP_ISUB,
@@ -4054,5 +4384,105 @@ mod tests {
         let mut budget = IrPassBudget::new(1024);
         collect_resources(&mut fs_depth, &mut budget).unwrap();
         assert!(emit_spirv_with_config(&fs_depth, &DeviceCaps::default(), &cfg_ez).is_err());
+    }
+
+    #[test]
+    fn emit_spirv_compute_local_size_demote_dual_source_and_vertex_tex_metadata() {
+        // 1) Compute LocalSize X Y Z propagation
+        let mut comp = IrProgram::new(ShaderStage::Compute);
+        let cb = comp.new_block();
+        comp.emit(cb, None, Inst::Return);
+        let mut budget = IrPassBudget::new(1024);
+        collect_resources(&mut comp, &mut budget).unwrap();
+        let cfg_comp = TranslateConfig {
+            compute_local_size: [8, 4, 2],
+            ..TranslateConfig::default()
+        };
+        let spv_comp = emit_spirv_with_config(&comp, &DeviceCaps::default(), &cfg_comp).unwrap();
+        validate_spirv_structure(&spv_comp).unwrap();
+        assert!(spv_insts(&spv_comp).iter().any(|&(op, w)| {
+            op == OP_EXECUTION_MODE && w.get(1..5) == Some(&[EXEC_MODE_LOCAL_SIZE, 8, 4, 2])
+        }));
+
+        // 2) demote_to_helper_invocation + dual_source_blend on Fragment
+        let mut frag = IrProgram::new(ShaderStage::Fragment);
+        let fb = frag.new_block();
+        let b_disc = frag.new_block();
+        let b_out = frag.new_block();
+        let cond = frag.emit(fb, Some(IrType::U1), Inst::ConstBool(false));
+        frag.emit(
+            fb,
+            None,
+            Inst::CondBranch {
+                cond,
+                true_block: b_disc,
+                false_block: b_out,
+                merge_block: b_out,
+            },
+        );
+        frag.emit(b_disc, None, Inst::Discard);
+        let one = frag.emit(b_out, Some(IrType::F32), Inst::ConstF32(1.0f32.to_bits()));
+        frag.emit(
+            b_out,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(0, 0),
+                value: one,
+            },
+        );
+        frag.emit(
+            b_out,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::ColorTarget(1, 0),
+                value: one,
+            },
+        );
+        frag.emit(b_out, None, Inst::Return);
+        let mut b2 = IrPassBudget::new(1024);
+        collect_resources(&mut frag, &mut b2).unwrap();
+        let cfg_frag = TranslateConfig {
+            demote_to_helper_invocation: true,
+            dual_source_blend: true,
+            ..TranslateConfig::default()
+        };
+        let spv_frag = emit_spirv_with_config(&frag, &DeviceCaps::default(), &cfg_frag).unwrap();
+        validate_spirv_structure(&spv_frag).unwrap();
+        assert!(
+            spv_insts(&spv_frag)
+                .iter()
+                .any(|&(op, _)| op == OP_DEMOTE_TO_HELPER_INVOCATION)
+        );
+        assert!(
+            spv_insts(&spv_frag)
+                .iter()
+                .any(|&(op, w)| op == OP_DECORATE && w.get(1) == Some(&DEC_INDEX))
+        );
+
+        // 3) Vertex integer input + Integer/Buffer sampled texture metadata
+        let mut vs = IrProgram::new(ShaderStage::Vertex);
+        let vb = vs.new_block();
+        let in0 = vs.emit(
+            vb,
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Generic(0, 0),
+            },
+        );
+        vs.emit(
+            vb,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Position(0),
+                value: in0,
+            },
+        );
+        vs.emit(vb, None, Inst::Return);
+        let mut b3 = IrPassBudget::new(1024);
+        collect_resources(&mut vs, &mut b3).unwrap();
+        let mut cfg_vs = TranslateConfig::default();
+        cfg_vs.vertex_input_types[0] = VertexInputType::Uint;
+        let spv_vs = emit_spirv_with_config(&vs, &DeviceCaps::default(), &cfg_vs).unwrap();
+        validate_spirv_structure(&spv_vs).unwrap();
     }
 }

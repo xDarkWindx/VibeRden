@@ -185,11 +185,20 @@ pub fn collect_resources(
                 | Inst::SampleTex { .. }
                 | Inst::FetchTex { .. }
                 | Inst::GatherTex { .. }
+                | Inst::GatherTexPtp { .. }
+                | Inst::QueryTexLod { .. }
                 | Inst::SampleTexGrad { .. } => {
                     record_tex_inst(&node.inst, &mut tex_keys)?;
                 }
                 Inst::LoadAttr { attr } | Inst::LoadAttrVertex { attr, .. } => {
                     inputs.insert(attr);
+                }
+                Inst::LoadAttrIndexed { .. } => {
+                    for slot in 0..16 {
+                        for comp in 0..4 {
+                            inputs.insert(AttrId::Generic(slot, comp));
+                        }
+                    }
                 }
                 Inst::StoreAttr { attr, .. } | Inst::StoreAttrVertex { attr, .. } => {
                     outputs.insert(attr);
@@ -480,6 +489,18 @@ fn record_tex_inst(
             ..
         }
         | Inst::GatherTex {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        }
+        | Inst::GatherTexPtp {
+            cbuf_binding,
+            cbuf_byte_offset,
+            target,
+            ..
+        }
+        | Inst::QueryTexLod {
             cbuf_binding,
             cbuf_byte_offset,
             target,

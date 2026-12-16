@@ -272,64 +272,84 @@ impl LowerCtx<'_> {
                 let src_reg = reg_field(raw, 8);
                 let mode = (raw >> 44) & 3;
                 let size = (raw >> 48) & 7;
-                if mode != 0 {
+                if mode != 0 && mode != 2 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "LDC non-default addressing mode not supported",
+                        detail: "LDC IL/ISL addressing mode not supported",
                     });
                 }
-                let binding = u32::try_from((raw >> 36) & 0x1F).unwrap_or(0);
+                if size > 5 {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "LDC invalid size encoding",
+                    });
+                }
+                let imm_binding = u32::try_from((raw >> 36) & 0x1F).unwrap_or(0);
+                let dest = reg_field(raw, 0);
+                if size == 5 && !dest.is_multiple_of(2) && usize::from(src_reg) != REG_RZ {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "unaligned LDC B64 destination register",
+                    });
+                }
+                if mode == 2 {
+                    // LDC.IS: segmented cbuf addressing (bank = imm_binding + addr[31:16], off = addr[15:0]).
+                    let imm16 = u16::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
+                    let imm_sext = i32::from(imm16.cast_signed()).cast_unsigned();
+                    if usize::from(src_reg) == REG_RZ {
+                        let bank = imm_binding.saturating_add(imm_sext >> 16);
+                        let byte_offset = imm_sext & 0xFFFF;
+                        if bank >= 18 {
+                            return Err(ShaderError::UnsupportedFeature {
+                                offset: off,
+                                detail: "LDC out-of-range binding or unaligned offset",
+                            });
+                        }
+                        self.emit_ldc_static(dest, bank, byte_offset, size, guard, off)?;
+                    } else {
+                        let base = self.read_u32(src_reg);
+                        let addr = if imm_sext == 0 {
+                            base
+                        } else {
+                            let imm_v = self.const_u32(imm_sext);
+                            self.emit(Some(IrType::U32), Inst::IAdd(base, imm_v))
+                        };
+                        let c0 = self.const_u32(0);
+                        let c16 = self.const_u32(16);
+                        let seg_idx = self.emit(
+                            Some(IrType::U32),
+                            Inst::BitFieldExtract {
+                                base: addr,
+                                offset: c16,
+                                count: c16,
+                                signed: false,
+                            },
+                        );
+                        let imm_b = self.const_u32(imm_binding);
+                        let dyn_bank = self.emit(Some(IrType::U32), Inst::IAdd(seg_idx, imm_b));
+                        let dyn_off = self.emit(
+                            Some(IrType::U32),
+                            Inst::BitFieldExtract {
+                                base: addr,
+                                offset: c0,
+                                count: c16,
+                                signed: false,
+                            },
+                        );
+                        self.emit_ldc_segmented_dynamic(dest, dyn_bank, dyn_off, size, guard)?;
+                    }
+                    return Ok(());
+                }
+                let binding = imm_binding;
                 if binding >= 18 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
                         detail: "LDC out-of-range binding or unaligned offset",
                     });
                 }
-                let dest = reg_field(raw, 0);
                 if usize::from(src_reg) == REG_RZ {
                     let byte_offset = u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
-                    if !byte_offset.is_multiple_of(4) {
-                        return Err(ShaderError::UnsupportedFeature {
-                            offset: off,
-                            detail: "LDC out-of-range binding or unaligned offset",
-                        });
-                    }
-                    match size {
-                        4 => {
-                            let v = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbuf {
-                                    binding,
-                                    byte_offset,
-                                },
-                            );
-                            self.write_u32(dest, v, guard);
-                        }
-                        5 => {
-                            let v0 = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbuf {
-                                    binding,
-                                    byte_offset,
-                                },
-                            );
-                            let v1 = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbuf {
-                                    binding,
-                                    byte_offset: byte_offset.saturating_add(4),
-                                },
-                            );
-                            self.write_u32(dest, v0, guard);
-                            self.write_u32(dest.saturating_add(1), v1, guard);
-                        }
-                        _ => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "LDC sub-32-bit size",
-                            });
-                        }
-                    }
+                    self.emit_ldc_static(dest, binding, byte_offset, size, guard, off)?;
                 } else {
                     let imm16 = u16::try_from((raw >> 20) & 0xFFFF).unwrap_or(0);
                     let imm_sext = i32::from(imm16.cast_signed()).cast_unsigned();
@@ -340,50 +360,7 @@ impl LowerCtx<'_> {
                         let imm_v = self.const_u32(imm_sext);
                         self.emit(Some(IrType::U32), Inst::IAdd(base, imm_v))
                     };
-                    match size {
-                        4 => {
-                            let v = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbufDynamic {
-                                    binding,
-                                    byte_offset: addr,
-                                },
-                            );
-                            self.write_u32(dest, v, guard);
-                        }
-                        5 => {
-                            if !dest.is_multiple_of(2) {
-                                return Err(ShaderError::UnsupportedFeature {
-                                    offset: off,
-                                    detail: "unaligned LDC B64 destination register",
-                                });
-                            }
-                            let v0 = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbufDynamic {
-                                    binding,
-                                    byte_offset: addr,
-                                },
-                            );
-                            let c4 = self.const_u32(4);
-                            let addr4 = self.emit(Some(IrType::U32), Inst::IAdd(addr, c4));
-                            let v1 = self.emit(
-                                Some(IrType::U32),
-                                Inst::LoadCbufDynamic {
-                                    binding,
-                                    byte_offset: addr4,
-                                },
-                            );
-                            self.write_u32(dest, v0, guard);
-                            self.write_u32(dest.saturating_add(1), v1, guard);
-                        }
-                        _ => {
-                            return Err(ShaderError::UnsupportedFeature {
-                                offset: off,
-                                detail: "LDC sub-32-bit size",
-                            });
-                        }
-                    }
+                    self.emit_ldc_dynamic(dest, binding, addr, size, guard);
                 }
             }
             _ => {}
@@ -401,6 +378,8 @@ impl LowerCtx<'_> {
         match opcode {
             MaxwellOpcode::Ald => self.lower_ald(raw, guard, off)?,
             MaxwellOpcode::Ast => self.lower_ast(raw, guard, off)?,
+            MaxwellOpcode::Al2p => self.lower_al2p(raw, guard, off)?,
+            MaxwellOpcode::Pixld => self.lower_pixld(raw, guard, off)?,
             MaxwellOpcode::Isberd => self.lower_isberd(raw, guard, off)?,
             MaxwellOpcode::Ipa => self.lower_ipa(raw, guard, off)?,
             MaxwellOpcode::OutReg | MaxwellOpcode::OutCbuf | MaxwellOpcode::OutImm => {
@@ -467,23 +446,360 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
+    fn emit_ldc_static(
+        &mut self,
+        dest: u8,
+        binding: u32,
+        byte_offset: u32,
+        size: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        if size >= 4 && !byte_offset.is_multiple_of(4) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "LDC out-of-range binding or unaligned offset",
+            });
+        }
+        match size {
+            0..=3 => {
+                let aligned_off = byte_offset & !3;
+                let word = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding,
+                        byte_offset: aligned_off,
+                    },
+                );
+                let bit_off = self.const_u32((byte_offset & 3).saturating_mul(8));
+                let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
+                let signed = (size & 1) != 0;
+                let v = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: word,
+                        offset: bit_off,
+                        count: bit_cnt,
+                        signed,
+                    },
+                );
+                self.write_u32(dest, v, guard);
+            }
+            4 => {
+                let v = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding,
+                        byte_offset,
+                    },
+                );
+                self.write_u32(dest, v, guard);
+            }
+            _ => {
+                let v0 = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding,
+                        byte_offset,
+                    },
+                );
+                let v1 = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbuf {
+                        binding,
+                        byte_offset: byte_offset.saturating_add(4),
+                    },
+                );
+                self.write_u32(dest, v0, guard);
+                self.write_u32(dest.saturating_add(1), v1, guard);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_ldc_dynamic(
+        &mut self,
+        dest: u8,
+        binding: u32,
+        addr: ValueId,
+        size: u64,
+        guard: Option<ValueId>,
+    ) {
+        match size {
+            0..=3 => {
+                let mask = self.const_u32(!3u32);
+                let aligned_addr = self.emit(Some(IrType::U32), Inst::BitAnd(addr, mask));
+                let word = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbufDynamic {
+                        binding,
+                        byte_offset: aligned_addr,
+                    },
+                );
+                let c3 = self.const_u32(3);
+                let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(addr, c3));
+                let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+                let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
+                let signed = (size & 1) != 0;
+                let v = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: word,
+                        offset: bit_off,
+                        count: bit_cnt,
+                        signed,
+                    },
+                );
+                self.write_u32(dest, v, guard);
+            }
+            4 => {
+                let v = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbufDynamic {
+                        binding,
+                        byte_offset: addr,
+                    },
+                );
+                self.write_u32(dest, v, guard);
+            }
+            _ => {
+                let v0 = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbufDynamic {
+                        binding,
+                        byte_offset: addr,
+                    },
+                );
+                let c4 = self.const_u32(4);
+                let addr4 = self.emit(Some(IrType::U32), Inst::IAdd(addr, c4));
+                let v1 = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbufDynamic {
+                        binding,
+                        byte_offset: addr4,
+                    },
+                );
+                self.write_u32(dest, v0, guard);
+                self.write_u32(dest.saturating_add(1), v1, guard);
+            }
+        }
+    }
+
+    fn emit_ldc_segmented_dynamic(
+        &mut self,
+        dest: u8,
+        dyn_bank: ValueId,
+        addr: ValueId,
+        size: u64,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        let mask = self.const_u32(!3u32);
+        let aligned_addr = if size < 4 {
+            self.emit(Some(IrType::U32), Inst::BitAnd(addr, mask))
+        } else {
+            addr
+        };
+        let mut acc0 = self.const_u32(0);
+        let mut acc1 = self.const_u32(0);
+        let c4 = self.const_u32(4);
+        let addr4 = if size == 5 {
+            Some(self.emit(Some(IrType::U32), Inst::IAdd(addr, c4)))
+        } else {
+            None
+        };
+        for bank in 0..crate::contract::MAX_UBOS_PER_STAGE {
+            let b_const = self.const_u32(bank);
+            let is_bank = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: crate::ir::CmpOp::Eq,
+                    signed: false,
+                    lhs: dyn_bank,
+                    rhs: b_const,
+                },
+            );
+            let w0 = self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbufDynamic {
+                    binding: bank,
+                    byte_offset: aligned_addr,
+                },
+            );
+            acc0 = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: is_bank,
+                    if_true: w0,
+                    if_false: acc0,
+                    ty: IrType::U32,
+                },
+            );
+            if let Some(a4) = addr4 {
+                let w1 = self.emit(
+                    Some(IrType::U32),
+                    Inst::LoadCbufDynamic {
+                        binding: bank,
+                        byte_offset: a4,
+                    },
+                );
+                acc1 = self.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond: is_bank,
+                        if_true: w1,
+                        if_false: acc1,
+                        ty: IrType::U32,
+                    },
+                );
+            }
+        }
+        if size < 4 {
+            let c3 = self.const_u32(3);
+            let byte_lane = self.emit(Some(IrType::U32), Inst::BitAnd(addr, c3));
+            let bit_off = self.emit(Some(IrType::U32), Inst::Shl(byte_lane, c3));
+            let bit_cnt = self.const_u32(if size < 2 { 8 } else { 16 });
+            let signed = (size & 1) != 0;
+            let v = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: acc0,
+                    offset: bit_off,
+                    count: bit_cnt,
+                    signed,
+                },
+            );
+            self.write_u32(dest, v, guard);
+        } else if size == 4 {
+            self.write_u32(dest, acc0, guard);
+        } else {
+            self.write_u32(dest, acc0, guard);
+            self.write_u32(dest.saturating_add(1), acc1, guard);
+        }
+        Ok(())
+    }
+
+    fn lower_al2p(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
+        let bitsize = (raw >> 47) & 3;
+        if bitsize != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "AL2P non-B32 bitsize not supported",
+            });
+        }
+        let dest = reg_field(raw, 0);
+        let index_reg = reg_field(raw, 8);
+        let raw_off = u32::try_from((raw >> 20) & 0x7FF).unwrap_or(0);
+        let signed_off = if (raw_off & 0x400) != 0 {
+            raw_off | 0xFFFF_F800
+        } else {
+            raw_off
+        };
+        let base = self.read_u32(index_reg);
+        let res = if signed_off == 0 {
+            base
+        } else {
+            let imm = self.const_u32(signed_off);
+            self.emit(Some(IrType::U32), Inst::IAdd(base, imm))
+        };
+        self.write_u32(dest, res, guard);
+        Ok(())
+    }
+
+    fn lower_pixld(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        off: u32,
+    ) -> Result<(), ShaderError> {
+        if self.header.stage != ShaderStage::Fragment {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "PIXLD only valid in fragment stage",
+            });
+        }
+        let dest_pred = (raw >> 45) & 7;
+        let mode = (raw >> 31) & 7;
+        if dest_pred != 7 || mode != 5 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "PIXLD only supports MyIndex (SampleId) mode",
+            });
+        }
+        let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SampleId));
+        self.write_u32(reg_field(raw, 0), val, guard);
+        Ok(())
+    }
+
     fn lower_ald(&mut self, raw: u64, guard: Option<ValueId>, off: u32) -> Result<(), ShaderError> {
         let index_reg = reg_field(raw, 8);
         let vertex_reg = reg_field(raw, 39);
         let patch = ((raw >> 31) & 1) != 0;
         let output_read = ((raw >> 32) & 1) != 0;
-        if usize::from(index_reg) != REG_RZ
-            || (patch && self.header.stage != ShaderStage::TessEval)
-            || output_read
-        {
+        if output_read {
             return Err(ShaderError::UnsupportedFeature {
                 offset: off,
-                detail: "ALD indexed, patch, or output-read (.O) load",
+                detail: "ALD.O output-read not supported",
             });
         }
-        let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
+        if patch && self.header.stage != ShaderStage::TessEval {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: off,
+                detail: "ALD.P patch load only valid in tessellation evaluation stage",
+            });
+        }
         let elems = u32::try_from(((raw >> 47) & 3).saturating_add(1)).unwrap_or(1);
         let dest = reg_field(raw, 0);
+        if usize::from(index_reg) != REG_RZ {
+            if patch {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: off,
+                    detail: "ALD.P indexed patch read not supported",
+                });
+            }
+            let raw_off = u32::try_from((raw >> 20) & 0x7FF).unwrap_or(0);
+            let signed_off = if (raw_off & 0x400) != 0 {
+                raw_off | 0xFFFF_F800
+            } else {
+                raw_off
+            };
+            let idx_val = self.read_u32(index_reg);
+            let base_addr = if signed_off == 0 {
+                idx_val
+            } else {
+                let imm = self.const_u32(signed_off);
+                self.emit(Some(IrType::U32), Inst::IAdd(idx_val, imm))
+            };
+            let vertex = if matches!(
+                self.header.stage,
+                ShaderStage::Geometry | ShaderStage::TessControl | ShaderStage::TessEval
+            ) {
+                Some(if usize::from(vertex_reg) == REG_RZ {
+                    self.const_u32(0)
+                } else {
+                    self.read_u32(vertex_reg)
+                })
+            } else {
+                None
+            };
+            for e in 0..elems {
+                let byte_offset = if e == 0 {
+                    base_addr
+                } else {
+                    let delta = self.const_u32(e.saturating_mul(4));
+                    self.emit(Some(IrType::U32), Inst::IAdd(base_addr, delta))
+                };
+                let val = self.emit(
+                    Some(IrType::F32),
+                    Inst::LoadAttrIndexed {
+                        byte_offset,
+                        vertex,
+                    },
+                );
+                self.write_f32(dest.saturating_add(u8::try_from(e).unwrap_or(0)), val, guard);
+            }
+            return Ok(());
+        }
+        let base_off = u32::try_from((raw >> 20) & 0x3FF).unwrap_or(0);
         for e in 0..elems {
             let byte_off = base_off.saturating_add(e.saturating_mul(4));
             let reg = dest.saturating_add(u8::try_from(e).unwrap_or(0));
@@ -512,6 +828,16 @@ impl LowerCtx<'_> {
                         });
                     }
                     let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::VertexIndex));
+                    self.write_u32(reg, val, guard);
+                }
+                0x3FC => {
+                    if self.header.stage != ShaderStage::Fragment {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: off,
+                            detail: "ALD FrontFace only valid in fragment stage",
+                        });
+                    }
+                    let val = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::FrontFacing));
                     self.write_u32(reg, val, guard);
                 }
                 _ => {
@@ -812,12 +1138,7 @@ impl LowerCtx<'_> {
         }
         let idx_flag = ((raw >> 38) & 1) != 0;
         let index_reg = reg_field(raw, 8);
-        if idx_flag && usize::from(index_reg) != REG_RZ {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: off,
-                detail: "IPA indexed varying",
-            });
-        }
+        let is_indexed = idx_flag && usize::from(index_reg) != REG_RZ;
         let sample_mode = (raw >> 52) & 3;
         if sample_mode != 0 {
             return Err(ShaderError::UnsupportedFeature {
@@ -832,31 +1153,49 @@ impl LowerCtx<'_> {
                 detail: "IPA SC interpolation_mode not supported",
             });
         }
-        let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
-        let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
-        if matches!(
-            attr,
-            AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
-        ) {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: off,
-                detail: "IPA PointSize/Layer/ViewportIndex/PrimitiveId not valid in fragment stage",
-            });
-        }
-        let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-        if let AttrId::Generic(slot, comp) = attr {
-            self.record_fragment_generic_imap(slot, comp, off)?;
-            if self.program.resources.input_generic_imap.get(&slot) == Some(&PixelImap::Perspective)
-            {
-                let pos_w = self.emit(
-                    Some(IrType::F32),
-                    Inst::LoadAttr {
-                        attr: AttrId::Position(3),
-                    },
-                );
-                val = self.emit(Some(IrType::F32), Inst::FMul(val, pos_w));
+        let mut val = if is_indexed {
+            let byte_offset = self.read_u32(index_reg);
+            self.emit(
+                Some(IrType::F32),
+                Inst::LoadAttrIndexed {
+                    byte_offset,
+                    vertex: None,
+                },
+            )
+        } else {
+            let attr_word = u32::try_from((raw >> 30) & 0xFF).unwrap_or(0);
+            if attr_word.saturating_mul(4) == 0x3FC {
+                let ff_u32 = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::FrontFacing));
+                self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(ff_u32))
+            } else {
+                let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
+                if matches!(
+                    attr,
+                    AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
+                ) {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: off,
+                        detail: "IPA PointSize/Layer/ViewportIndex/PrimitiveId not valid in fragment stage",
+                    });
+                }
+                let mut v = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                if let AttrId::Generic(slot, comp) = attr {
+                    self.record_fragment_generic_imap(slot, comp, off)?;
+                    if self.program.resources.input_generic_imap.get(&slot)
+                        == Some(&PixelImap::Perspective)
+                    {
+                        let pos_w = self.emit(
+                            Some(IrType::F32),
+                            Inst::LoadAttr {
+                                attr: AttrId::Position(3),
+                            },
+                        );
+                        v = self.emit(Some(IrType::F32), Inst::FMul(v, pos_w));
+                    }
+                }
+                v
             }
-        }
+        };
         if interp_mode == 1 {
             let mult = self.read_f32(reg_field(raw, 20));
             val = self.emit(Some(IrType::F32), Inst::FMul(val, mult));

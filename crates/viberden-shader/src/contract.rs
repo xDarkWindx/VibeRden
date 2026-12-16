@@ -742,6 +742,26 @@ impl TessellationConfig {
     }
 }
 
+/// Host Vulkan vertex attribute component type for `Vertex` stage `Generic` inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VertexInputType {
+    #[default]
+    Float,
+    Uint,
+    Sint,
+}
+
+impl VertexInputType {
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Float => 0,
+            Self::Uint => 1,
+            Self::Sint => 2,
+        }
+    }
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[expect(
     clippy::struct_excessive_bools,
@@ -795,6 +815,24 @@ pub struct TranslateConfig {
     pub user_clip_enable: u8,
     /// Tessellation control/evaluation pipeline state (domain, spacing, winding, point mode, output vertices).
     pub tessellation: TessellationConfig,
+    /// Compute workgroup local size `[X, Y, Z]` emitted via `OpExecutionMode %main LocalSize`.
+    /// Default `[1, 1, 1]`.
+    pub compute_local_size: [u32; 3],
+    /// When `true` on a Fragment shader, `Inst::Discard` emits `OpDemoteToHelperInvocation`
+    /// (`SPV_EXT_demote_to_helper_invocation`) + `OpReturn` instead of `OpKill`. Default `false`.
+    pub demote_to_helper_invocation: bool,
+    /// When `true` on a Fragment shader, `ColorTarget(0, _)` and `ColorTarget(1, _)` both emit
+    /// `Location 0` with `Index 0` and `Index 1` respectively for dual-source blending. Default `false`.
+    pub dual_source_blend: bool,
+    /// Per-location (`0..32`) Vertex stage generic input type (`Float`/`Uint`/`Sint`).
+    /// Default `[VertexInputType::Float; 32]`.
+    pub vertex_input_types: [VertexInputType; 32],
+    /// Bitmask of texture binding ranks (`0..128`) whose sampled type is unsigned 32-bit integer (`u32`).
+    pub uint_tex_mask: u128,
+    /// Bitmask of texture binding ranks (`0..128`) whose sampled type is signed 32-bit integer (`i32`).
+    pub sint_tex_mask: u128,
+    /// Bitmask of texture binding ranks (`0..128`) that are sampled buffer textures (`Dim = Buffer`).
+    pub sampled_buffer_tex_mask: u128,
 }
 
 impl Default for TranslateConfig {
@@ -818,6 +856,13 @@ impl Default for TranslateConfig {
             geometry_input_topology: GeometryInputTopology::Triangles,
             user_clip_enable: 0,
             tessellation: TessellationConfig::default(),
+            compute_local_size: [1, 1, 1],
+            demote_to_helper_invocation: false,
+            dual_source_blend: false,
+            vertex_input_types: [VertexInputType::Float; 32],
+            uint_tex_mask: 0,
+            sint_tex_mask: 0,
+            sampled_buffer_tex_mask: 0,
         }
     }
 }
@@ -978,7 +1023,9 @@ impl ShaderCacheKey {
                     .wrapping_add(
                         u64::from(config.lower_left_frag_coord_height_bits.is_some()) << 3,
                     )
-                    .wrapping_add(u64::from(config.mandated_early_z) << 4);
+                    .wrapping_add(u64::from(config.mandated_early_z) << 4)
+                    .wrapping_add(u64::from(config.demote_to_helper_invocation) << 5)
+                    .wrapping_add(u64::from(config.dual_source_blend) << 6);
                 if frag_flags != 0 {
                     hasher.write_u64(frag_flags);
                 }
@@ -1009,6 +1056,17 @@ impl ShaderCacheKey {
                 if config.user_clip_enable != 0 {
                     hasher.write_u64(u64::from(config.user_clip_enable));
                 }
+                if config
+                    .vertex_input_types
+                    .iter()
+                    .any(|&t| t != VertexInputType::Float)
+                {
+                    let mut packed_vi = 0u64;
+                    for (i, &ty) in config.vertex_input_types.iter().enumerate() {
+                        packed_vi |= u64::from(ty.as_u8()) << (i & 31).wrapping_mul(2);
+                    }
+                    hasher.write_u64(packed_vi);
+                }
             }
             ShaderStage::TessControl | ShaderStage::TessEval => {
                 hasher.write_u64(config.tessellation.packed().wrapping_add(1));
@@ -1016,7 +1074,16 @@ impl ShaderCacheKey {
             ShaderStage::Geometry => {
                 hasher.write_u64(u64::from(config.geometry_input_topology.as_u8()).wrapping_add(1));
             }
-            _ => hasher.write_u64(0),
+            ShaderStage::Compute => {
+                if config.compute_local_size != [1, 1, 1] {
+                    hasher.write_u64(u64::from(config.compute_local_size[0]));
+                    hasher.write_u64(u64::from(config.compute_local_size[1]));
+                    hasher.write_u64(u64::from(config.compute_local_size[2]));
+                } else {
+                    hasher.write_u64(0);
+                }
+            }
+            ShaderStage::Task | ShaderStage::Mesh => hasher.write_u64(0),
         }
         if config.unnormalized_tex_mask != 0 {
             let lo =
@@ -1024,6 +1091,19 @@ impl ShaderCacheKey {
             let hi = u64::try_from(config.unnormalized_tex_mask >> 64).unwrap_or(0);
             hasher.write_u64(lo);
             hasher.write_u64(hi);
+        }
+        for (tag, mask) in [
+            (1u64, config.uint_tex_mask),
+            (2u64, config.sint_tex_mask),
+            (3u64, config.sampled_buffer_tex_mask),
+        ] {
+            if mask != 0 {
+                hasher.write_u64(tag);
+                let lo = u64::try_from(mask & u128::from(u64::MAX)).unwrap_or(0);
+                let hi = u64::try_from(mask >> 64).unwrap_or(0);
+                hasher.write_u64(lo);
+                hasher.write_u64(hi);
+            }
         }
         Self(hasher.finish())
     }

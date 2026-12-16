@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -61,14 +61,17 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 40) & 1) != 0 || ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        if ((raw >> 47) & 1) != 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "SHR BREV/XMODE/CC not supported",
+                detail: "SHR CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
-        let base = self.read_u32(reg_field(raw, 8));
+        let mut base = self.read_u32(reg_field(raw, 8));
+        if ((raw >> 40) & 1) != 0 {
+            base = self.emit(Some(IrType::U32), Inst::BitReverse(base));
+        }
         let is_wrapped = ((raw >> 39) & 1) != 0;
         let is_signed = ((raw >> 48) & 1) != 0;
         let mask31 = self.const_u32(31);
@@ -513,6 +516,248 @@ impl LowerCtx<'_> {
         self.write_u32(reg_field(raw, 0), res, guard);
         Ok(())
     }
+
+    fn extract_video_operand(
+        &mut self,
+        value: ValueId,
+        width: u64,
+        selector: u32,
+        signed: bool,
+    ) -> ValueId {
+        match width {
+            0 | 1 => {
+                let off = self.const_u32(selector.saturating_mul(8));
+                let cnt = self.const_u32(8);
+                self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: value,
+                        offset: off,
+                        count: cnt,
+                        signed,
+                    },
+                )
+            }
+            2 => {
+                let off = self.const_u32(selector.saturating_mul(16));
+                let cnt = self.const_u32(16);
+                self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: value,
+                        offset: off,
+                        count: cnt,
+                        signed,
+                    },
+                )
+            }
+            _ => value,
+        }
+    }
+
+    pub(super) fn lower_vmad(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 47) & 1) != 0
+            || ((raw >> 55) & 1) != 0
+            || ((raw >> 51) & 3) != 0
+            || ((raw >> 53) & 1) != 0
+            || ((raw >> 54) & 1) != 0
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "VMAD CC/SAT/SCALE/NEG not supported",
+            });
+        }
+        let is_b_reg = ((raw >> 50) & 1) != 0;
+        let src_a = self.read_u32(reg_field(raw, 8));
+        let src_b = if is_b_reg {
+            self.read_u32(reg_field(raw, 20))
+        } else {
+            self.const_u32(u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0))
+        };
+        let src_c = self.read_u32(reg_field(raw, 39));
+        let a_width = (raw >> 37) & 3;
+        let b_width = if is_b_reg { (raw >> 29) & 3 } else { 2 };
+        let a_sel = u32::try_from((raw >> 36) & 3).unwrap_or(0);
+        let b_sel = if is_b_reg {
+            u32::try_from((raw >> 28) & 3).unwrap_or(0)
+        } else {
+            0
+        };
+        let a_signed = ((raw >> 48) & 1) != 0;
+        let b_signed = ((raw >> 49) & 1) != 0;
+        let op_a = self.extract_video_operand(src_a, a_width, a_sel, a_signed);
+        let op_b = self.extract_video_operand(src_b, b_width, b_sel, b_signed);
+        let prod = self.emit(Some(IrType::U32), Inst::IMul(op_a, op_b));
+        let res = self.emit(Some(IrType::U32), Inst::IAdd(prod, src_c));
+        self.write_u32(reg_field(raw, 0), res, guard);
+        Ok(())
+    }
+
+    pub(super) fn lower_vmnmx(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 47) & 1) != 0 || ((raw >> 55) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "VMNMX CC/SAT not supported",
+            });
+        }
+        let op = (raw >> 51) & 7;
+        if op != 5 && op != 6 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "VMNMX only supports MIN/MAX op",
+            });
+        }
+        let is_b_reg = ((raw >> 50) & 1) != 0;
+        let src_a = self.read_u32(reg_field(raw, 8));
+        let src_b = if is_b_reg {
+            self.read_u32(reg_field(raw, 20))
+        } else {
+            self.const_u32(u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0))
+        };
+        let src_c = self.read_u32(reg_field(raw, 39));
+        let a_width = (raw >> 37) & 3;
+        let b_width = if is_b_reg { (raw >> 29) & 3 } else { 2 };
+        let a_sel = u32::try_from((raw >> 36) & 3).unwrap_or(0);
+        let b_sel = if is_b_reg {
+            u32::try_from((raw >> 28) & 3).unwrap_or(0)
+        } else {
+            0
+        };
+        let a_signed = ((raw >> 48) & 1) != 0;
+        let b_signed = ((raw >> 49) & 1) != 0;
+        let op_a = self.extract_video_operand(src_a, a_width, a_sel, a_signed);
+        let op_b = self.extract_video_operand(src_b, b_width, b_sel, b_signed);
+        let mx = ((raw >> 56) & 1) != 0;
+        let lhs = match (mx, b_signed) {
+            (true, true) => self.emit(Some(IrType::U32), Inst::SMax(op_a, op_b)),
+            (true, false) => self.emit(Some(IrType::U32), Inst::UMax(op_a, op_b)),
+            (false, true) => self.emit(Some(IrType::U32), Inst::SMin(op_a, op_b)),
+            (false, false) => self.emit(Some(IrType::U32), Inst::UMin(op_a, op_b)),
+        };
+        let dest_signed = ((raw >> 54) & 1) != 0;
+        let res = match (op, dest_signed) {
+            (5, true) => self.emit(Some(IrType::U32), Inst::SMin(lhs, src_c)),
+            (5, false) => self.emit(Some(IrType::U32), Inst::UMin(lhs, src_c)),
+            (6, true) => self.emit(Some(IrType::U32), Inst::SMax(lhs, src_c)),
+            _ => self.emit(Some(IrType::U32), Inst::UMax(lhs, src_c)),
+        };
+        self.write_u32(reg_field(raw, 0), res, guard);
+        Ok(())
+    }
+
+    pub(super) fn lower_vsetp(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let is_b_reg = ((raw >> 50) & 1) != 0;
+        let src_a = self.read_u32(reg_field(raw, 8));
+        let src_b = if is_b_reg {
+            self.read_u32(reg_field(raw, 20))
+        } else {
+            self.const_u32(u32::try_from((raw >> 20) & 0xFFFF).unwrap_or(0))
+        };
+        let a_width = (raw >> 37) & 3;
+        let b_width = if is_b_reg { (raw >> 29) & 3 } else { 2 };
+        let a_sel = u32::try_from((raw >> 36) & 3).unwrap_or(0);
+        let b_sel = if is_b_reg {
+            u32::try_from((raw >> 28) & 3).unwrap_or(0)
+        } else {
+            0
+        };
+        let a_signed = ((raw >> 48) & 1) != 0;
+        let b_signed = ((raw >> 49) & 1) != 0;
+        let op_a = self.extract_video_operand(src_a, a_width, a_sel, a_signed);
+        let op_b = self.extract_video_operand(src_b, b_width, b_sel, b_signed);
+        let cmp_raw = (raw >> 43) & 0x1F;
+        let cmp_val = match cmp_raw {
+            0 => self.const_bool(false),
+            1 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            2 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Eq,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            3 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Le,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            16 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Gt,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            17 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            18 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ge,
+                    signed: b_signed,
+                    lhs: op_a,
+                    rhs: op_b,
+                },
+            ),
+            19 => self.const_bool(true),
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset,
+                    detail: "unsupported VSETP compare op",
+                });
+            }
+        };
+        let not_cmp = self.emit(Some(IrType::U1), Inst::LogicalNot(cmp_val));
+        let bop = (raw >> 45) & 3;
+        let pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
+        let neg_pred = ((raw >> 42) & 1) != 0;
+        let pred_b = self.read_pred(pred_idx, neg_pred);
+        let res_a = self.combine_pred(cmp_val, pred_b, bop, offset)?;
+        let res_b = self.combine_pred(not_cmp, pred_b, bop, offset)?;
+        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
+        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
+        self.write_pred(dest_a, res_a, guard);
+        self.write_pred(dest_b, res_b, guard);
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -894,5 +1139,18 @@ mod tests {
         assert!(bi.iter().any(|i| matches!(i, Inst::UMin(_, _))));
         assert!(bi.iter().any(|i| matches!(i, Inst::BitFieldInsert { .. })));
         assert!(bi.iter().any(|i| matches!(i, Inst::Select { .. })));
+    }
+
+    #[test]
+    fn shr_brev_xmode_and_vmad_vmnmx_vsetp() {
+        let shr_brev = (0x5C28u64 << 48) | (1u64 << 40) | (1u64 << 43) | (2u64 << 20) | PT | (1u64 << 8);
+        let vmad_imm = (0x5F00u64 << 48) | (3u64 << 39) | (2u64 << 37) | (5u64 << 20) | PT | (1u64 << 8);
+        let vmnmx_min = (0x3A00u64 << 48) | (5u64 << 51) | (3u64 << 39) | (2u64 << 37) | (4u64 << 20) | PT | (1u64 << 8);
+        let vsetp_eq = (0x50F0u64 << 48) | (2u64 << 43) | (7u64 << 39) | (2u64 << 37) | (4u64 << 20) | PT | (1u64 << 8) | 0x0F;
+        let ir = lower_fs(&[shr_brev, vmad_imm, vmnmx_min, vsetp_eq, EXIT]).unwrap();
+        assert!(ir.iter().any(|i| matches!(i, Inst::BitReverse(_))));
+        assert!(ir.iter().any(|i| matches!(i, Inst::IMul(_, _))));
+        assert!(ir.iter().any(|i| matches!(i, Inst::UMin(_, _))));
+        assert!(ir.iter().any(|i| matches!(i, Inst::CmpU32 { op: CmpOp::Eq, .. })));
     }
 }

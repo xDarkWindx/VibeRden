@@ -9,15 +9,16 @@ use crate::backend::spirv::ops::{
     DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_DESCRIPTOR_SET, DEC_NON_READABLE,
     DEC_NON_WRITABLE, DEC_OFFSET, OP_ACCESS_CHAIN, OP_ARRAY_LENGTH, OP_ATOMIC_AND,
     OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_EXCHANGE, OP_ATOMIC_FADD_EXT, OP_ATOMIC_IADD,
-    OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN, OP_ATOMIC_XOR,
-    OP_BITCAST, OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT,
-    OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_IMAGE_READ, OP_IMAGE_TEXEL_POINTER,
-    OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_MEMBER_DECORATE,
-    OP_MEMORY_BARRIER, OP_PHI, OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL,
-    OP_STORE, OP_TYPE_POINTER, OP_TYPE_STRUCT, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN,
-    OP_ULESS_THAN_EQUAL, OP_VARIABLE, SCOPE_DEVICE, SCOPE_INVOCATION, SCOPE_WORKGROUP,
-    SEMANTICS_ACQ_REL_ALL, SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE,
-    STORAGE_PRIVATE, STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
+    OP_ATOMIC_LOAD, OP_ATOMIC_OR, OP_ATOMIC_SMAX, OP_ATOMIC_SMIN, OP_ATOMIC_UMAX, OP_ATOMIC_UMIN,
+    OP_ATOMIC_XOR, OP_BITCAST, OP_BITWISE_AND, OP_BRANCH, OP_BRANCH_CONDITIONAL,
+    OP_COMPOSITE_CONSTRUCT, OP_CONTROL_BARRIER, OP_DECORATE, OP_IADD, OP_IEQUAL, OP_IMAGE_READ,
+    OP_IMAGE_TEXEL_POINTER, OP_IMAGE_WRITE, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND,
+    OP_LOGICAL_OR, OP_LOOP_MERGE, OP_MEMBER_DECORATE, OP_MEMORY_BARRIER, OP_PHI, OP_SELECT,
+    OP_SELECTION_MERGE, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_TYPE_POINTER,
+    OP_TYPE_STRUCT, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
+    OP_VARIABLE, SCOPE_DEVICE, SCOPE_INVOCATION, SCOPE_WORKGROUP, SEMANTICS_ACQ_REL_ALL,
+    SEMANTICS_ACQ_REL_WORKGROUP, SEMANTICS_NONE, STORAGE_IMAGE, STORAGE_PRIVATE,
+    STORAGE_STORAGE_BUFFER, STORAGE_UNIFORM_CONSTANT, STORAGE_WORKGROUP, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{ShaderError, ShaderStage};
@@ -422,14 +423,14 @@ fn emit_ssbo_word_index_checked(
     Ok((word_idx, in_bounds))
 }
 
-fn emit_guarded_u32<F>(
+fn emit_guarded_u32_cfg<F>(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
     cond: u32,
     emit_body: F,
 ) -> u32
 where
-    F: FnOnce(&mut SpirvBuilder<'_>) -> u32,
+    F: FnOnce(&mut SpirvBuilder<'_>, &mut u32) -> u32,
 {
     let pre_lbl = *cur_label;
     let then_lbl = b.alloc_id();
@@ -441,7 +442,8 @@ where
         &[cond, then_lbl, merge_lbl],
     );
     push_op(&mut b.body, OP_LABEL, &[then_lbl]);
-    let val = emit_body(b);
+    let mut then_cur = then_lbl;
+    let val = emit_body(b, &mut then_cur);
     push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
     push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
     let zero_id = b.const_u32(0);
@@ -449,10 +451,22 @@ where
     push_op(
         &mut b.body,
         OP_PHI,
-        &[b.ty_u32, res, val, then_lbl, zero_id, pre_lbl],
+        &[b.ty_u32, res, val, then_cur, zero_id, pre_lbl],
     );
     *cur_label = merge_lbl;
     res
+}
+
+fn emit_guarded_u32<F>(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    cond: u32,
+    emit_body: F,
+) -> u32
+where
+    F: FnOnce(&mut SpirvBuilder<'_>) -> u32,
+{
+    emit_guarded_u32_cfg(b, cur_label, cond, |b, _| emit_body(b))
 }
 
 fn emit_guarded_void<F>(b: &mut SpirvBuilder<'_>, cur_label: &mut u32, cond: u32, emit_body: F)
@@ -477,7 +491,7 @@ where
 /// Emits a bounds-checked read or atomic on a fixed-size `Private` or `Workgroup` u32 array.
 /// Out-of-bounds indices (`word_index >= word_count`) skip the memory access and return `0`
 /// without touching `arr[word_count - 1]`.
-fn emit_guarded_array_read<F>(
+fn emit_guarded_array_read_cfg<F>(
     b: &mut SpirvBuilder<'_>,
     cur_label: &mut u32,
     var_id: u32,
@@ -487,7 +501,7 @@ fn emit_guarded_array_read<F>(
     emit_op: F,
 ) -> u32
 where
-    F: FnOnce(&mut SpirvBuilder<'_>, u32) -> u32,
+    F: FnOnce(&mut SpirvBuilder<'_>, &mut u32, u32) -> u32,
 {
     let pre_lbl = *cur_label;
     let limit_id = b.const_u32(word_count);
@@ -516,7 +530,8 @@ where
         OP_ACCESS_CHAIN,
         &[ptr_elem, elem_ptr, var_id, word_index_id],
     );
-    let loaded = emit_op(b, elem_ptr);
+    let mut then_cur = then_lbl;
+    let loaded = emit_op(b, &mut then_cur, elem_ptr);
     push_op(&mut b.body, OP_BRANCH, &[merge_lbl]);
     push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
     let zero_id = b.const_u32(0);
@@ -524,10 +539,146 @@ where
     push_op(
         &mut b.body,
         OP_PHI,
-        &[b.ty_u32, res, loaded, then_lbl, zero_id, pre_lbl],
+        &[b.ty_u32, res, loaded, then_cur, zero_id, pre_lbl],
     );
     *cur_label = merge_lbl;
     res
+}
+
+fn emit_guarded_array_read<F>(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    var_id: u32,
+    word_count: u32,
+    storage: u32,
+    word_index_id: u32,
+    emit_op: F,
+) -> u32
+where
+    F: FnOnce(&mut SpirvBuilder<'_>, u32) -> u32,
+{
+    emit_guarded_array_read_cfg(b, cur_label, var_id, word_count, storage, word_index_id, |b, _, ptr| {
+        emit_op(b, ptr)
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared CAS loop emitter for Global/Shared/Image INC and DEC atomics"
+)]
+fn emit_atomic_inc_dec_loop(
+    b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
+    elem_ty: u32,
+    ptr_id: u32,
+    scope_id: u32,
+    sem_id: u32,
+    limit_u32: u32,
+    is_inc: bool,
+) -> u32 {
+    let pre_lbl = *cur_label;
+    let init_val = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_ATOMIC_LOAD,
+        &[elem_ty, init_val, ptr_id, scope_id, sem_id],
+    );
+    let hdr_lbl = b.alloc_id();
+    let body_lbl = b.alloc_id();
+    let cont_lbl = b.alloc_id();
+    let merge_lbl = b.alloc_id();
+    push_op(&mut b.body, OP_BRANCH, &[hdr_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[hdr_lbl]);
+    let cur_old = b.alloc_id();
+    let prev_cas = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[elem_ty, cur_old, init_val, pre_lbl, prev_cas, cont_lbl],
+    );
+    push_op(&mut b.body, OP_LOOP_MERGE, &[merge_lbl, cont_lbl, 0]);
+    push_op(&mut b.body, OP_BRANCH, &[body_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[body_lbl]);
+    let old_u32 = if elem_ty == b.ty_u32 {
+        cur_old
+    } else {
+        let bc = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, bc, cur_old]);
+        bc
+    };
+    let zero_u32 = b.const_u32(0);
+    let one_u32 = b.const_u32(1);
+    let next_u32 = if is_inc {
+        let ge_lim = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_UGREATER_THAN_EQUAL,
+            &[b.ty_bool, ge_lim, old_u32, limit_u32],
+        );
+        let inc_v = b.alloc_id();
+        push_op(&mut b.body, OP_IADD, &[b.ty_u32, inc_v, old_u32, one_u32]);
+        let res = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_SELECT,
+            &[b.ty_u32, res, ge_lim, zero_u32, inc_v],
+        );
+        res
+    } else {
+        let is_zero = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_IEQUAL,
+            &[b.ty_bool, is_zero, old_u32, zero_u32],
+        );
+        let gt_lim = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_UGREATER_THAN,
+            &[b.ty_bool, gt_lim, old_u32, limit_u32],
+        );
+        let wrap = b.alloc_id();
+        push_op(&mut b.body, OP_LOGICAL_OR, &[b.ty_bool, wrap, is_zero, gt_lim]);
+        let dec_v = b.alloc_id();
+        push_op(&mut b.body, OP_ISUB, &[b.ty_u32, dec_v, old_u32, one_u32]);
+        let res = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_SELECT,
+            &[b.ty_u32, res, wrap, limit_u32, dec_v],
+        );
+        res
+    };
+    let next_val = if elem_ty == b.ty_u32 {
+        next_u32
+    } else {
+        let bc = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[elem_ty, bc, next_u32]);
+        bc
+    };
+    push_op(
+        &mut b.body,
+        OP_ATOMIC_COMPARE_EXCHANGE,
+        &[
+            elem_ty, prev_cas, ptr_id, scope_id, sem_id, sem_id, next_val, cur_old,
+        ],
+    );
+    let done = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_IEQUAL,
+        &[b.ty_bool, done, prev_cas, cur_old],
+    );
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[done, merge_lbl, cont_lbl],
+    );
+    push_op(&mut b.body, OP_LABEL, &[cont_lbl]);
+    push_op(&mut b.body, OP_BRANCH, &[hdr_lbl]);
+    push_op(&mut b.body, OP_LABEL, &[merge_lbl]);
+    *cur_label = merge_lbl;
+    old_u32
 }
 
 /// Emits a bounds-checked store on a fixed-size `Private` or `Workgroup` u32 array.
@@ -584,7 +735,7 @@ fn atomic_u32_opcode(op: AtomicOp) -> Option<u16> {
         AtomicOp::Or => Some(OP_ATOMIC_OR),
         AtomicOp::Xor => Some(OP_ATOMIC_XOR),
         AtomicOp::Exchange => Some(OP_ATOMIC_EXCHANGE),
-        AtomicOp::F32Add => None,
+        AtomicOp::F32Add | AtomicOp::Inc | AtomicOp::Dec => None,
     }
 }
 
@@ -632,6 +783,20 @@ fn emit_global_atomic_u32(
                 &[b.ty_u32, res, elem_ptr, scope_id, sem_id, val_id],
             );
             res
+        }));
+    }
+
+    if matches!(op, AtomicOp::Inc | AtomicOp::Dec) {
+        let (_, ptr_elem) = b.ensure_ssbo_u32_types();
+        let is_inc = op == AtomicOp::Inc;
+        return Ok(emit_guarded_u32_cfg(b, cur_label, in_bounds, |b, cur| {
+            let elem_ptr = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[ptr_elem, elem_ptr, ssbo_var, zero_id, word_idx],
+            );
+            emit_atomic_inc_dec_loop(b, cur, b.ty_u32, elem_ptr, scope_id, sem_id, val_id, is_inc)
         }));
     }
 
@@ -899,15 +1064,32 @@ fn emit_shared_atomic_inst(
                 val_map,
                 "shared memory atomic outside Compute stage",
             )?;
+            let val_id = lookup_val(value, val_map)?;
+            let scope_id = b.const_u32(SCOPE_WORKGROUP);
+            let sem_id = b.const_u32(SEMANTICS_NONE);
+            if matches!(op, AtomicOp::Inc | AtomicOp::Dec) {
+                let is_inc = op == AtomicOp::Inc;
+                let res = emit_guarded_array_read_cfg(
+                    b,
+                    cur_label,
+                    arr_var,
+                    word_count,
+                    STORAGE_WORKGROUP,
+                    idx_id,
+                    |b, cur, elem_ptr| {
+                        emit_atomic_inc_dec_loop(
+                            b, cur, b.ty_u32, elem_ptr, scope_id, sem_id, val_id, is_inc,
+                        )
+                    },
+                );
+                return Ok(MemEmitOutcome::HandledValue(res));
+            }
             let Some(spv_op) = atomic_u32_opcode(op) else {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: 0,
                     detail: "shared memory F32 atomic add",
                 });
             };
-            let val_id = lookup_val(value, val_map)?;
-            let scope_id = b.const_u32(SCOPE_WORKGROUP);
-            let sem_id = b.const_u32(SEMANTICS_NONE);
             let res = emit_guarded_array_read(
                 b,
                 cur_label,
@@ -1133,6 +1315,7 @@ fn emit_storage_image_coords(
 
 fn emit_storage_image_inst(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<MemEmitOutcome, ShaderError> {
@@ -1228,13 +1411,14 @@ fn emit_storage_image_inst(
             op,
             value,
             ..
-        } => emit_storage_image_atomic(b, handle, coords, op, value, val_map),
+        } => emit_storage_image_atomic(b, cur_label, handle, coords, op, value, val_map),
         _ => Ok(MemEmitOutcome::NotMem),
     }
 }
 
 fn emit_storage_image_atomic(
     b: &mut SpirvBuilder<'_>,
+    cur_label: &mut u32,
     handle: crate::ir::StorageImageHandle,
     coords: [ValueId; 3],
     op: AtomicOp,
@@ -1266,6 +1450,21 @@ fn emit_storage_image_atomic(
         &[ptr_ty, texel_ptr, var_id, coord_id, sample_0],
     );
     let raw_val = lookup_val(value, val_map)?;
+    let scope_id = b.const_u32(SCOPE_DEVICE);
+    let sem_id = b.const_u32(SEMANTICS_NONE);
+    if matches!(op, AtomicOp::Inc | AtomicOp::Dec) {
+        let res_u32 = emit_atomic_inc_dec_loop(
+            b,
+            cur_label,
+            elem_ty,
+            texel_ptr,
+            scope_id,
+            sem_id,
+            raw_val,
+            op == AtomicOp::Inc,
+        );
+        return Ok(MemEmitOutcome::HandledValue(res_u32));
+    }
     let op_val = if elem_ty == b.ty_u32 {
         raw_val
     } else {
@@ -1283,15 +1482,13 @@ fn emit_storage_image_atomic(
         AtomicOp::Or => OP_ATOMIC_OR,
         AtomicOp::Xor => OP_ATOMIC_XOR,
         AtomicOp::Exchange => OP_ATOMIC_EXCHANGE,
-        AtomicOp::F32Add => {
+        AtomicOp::F32Add | AtomicOp::Inc | AtomicOp::Dec => {
             return Err(ShaderError::UnsupportedFeature {
                 offset: 0,
                 detail: "SUATOM F32Add not supported",
             });
         }
     };
-    let scope_id = b.const_u32(SCOPE_DEVICE);
-    let sem_id = b.const_u32(SEMANTICS_NONE);
     let res_raw = b.alloc_id();
     push_op(
         &mut b.body,
@@ -1318,7 +1515,7 @@ pub(super) fn emit_mem_inst(
     match emit_global_mem_inst(b, cur_label, inst, val_map)? {
         MemEmitOutcome::NotMem => {
             match emit_local_shared_barrier_inst(b, cur_label, inst, val_map)? {
-                MemEmitOutcome::NotMem => emit_storage_image_inst(b, inst, val_map),
+                MemEmitOutcome::NotMem => emit_storage_image_inst(b, cur_label, inst, val_map),
                 handled => Ok(handled),
             }
         }

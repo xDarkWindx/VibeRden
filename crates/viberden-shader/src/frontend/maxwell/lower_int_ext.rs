@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{LowerCtx, SrcForm, reg_field};
+use crate::frontend::maxwell::lower::{LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
@@ -106,8 +106,84 @@ impl LowerCtx<'_> {
                 let c = self.read_cbuf_u32(raw, off)?;
                 self.lower_imad(raw, (b, c), guard, off)?;
             }
+            MaxwellOpcode::Cset => self.lower_cset(raw, guard, off)?,
+            MaxwellOpcode::Csetp => self.lower_csetp(raw, guard, off)?,
+            MaxwellOpcode::Vmad => self.lower_vmad(raw, guard, off)?,
+            MaxwellOpcode::Vmnmx => self.lower_vmnmx(raw, guard, off)?,
+            MaxwellOpcode::Vsetp => self.lower_vsetp(raw, guard, off)?,
             _ => {}
         }
+        Ok(())
+    }
+
+    fn eval_cset_flow_test(&mut self, cc_test: u64, offset: u32) -> Result<ValueId, ShaderError> {
+        match cc_test {
+            0x00 | 0x10 => Ok(self.const_bool(false)),
+            0x0F | 0x1F => Ok(self.const_bool(true)),
+            _ => Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "CSET/CSETP non-T/F condition code test not supported",
+            }),
+        }
+    }
+
+    fn lower_cset(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        if ((raw >> 47) & 1) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset,
+                detail: "CSET CC not supported",
+            });
+        }
+        let cc_test = (raw >> 8) & 0x1F;
+        let cc_val = self.eval_cset_flow_test(cc_test, offset)?;
+        let pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
+        let neg_pred = ((raw >> 42) & 1) != 0;
+        let pred_b = self.read_pred(pred_idx, neg_pred);
+        let cond = self.combine_pred(cc_val, pred_b, (raw >> 45) & 3, offset)?;
+        let pass_bits = if ((raw >> 44) & 1) != 0 {
+            0x3F80_0000u32
+        } else {
+            0xFFFF_FFFFu32
+        };
+        let pass = self.const_u32(pass_bits);
+        let zero = self.const_u32(0);
+        let res = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond,
+                if_true: pass,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        self.write_u32(reg_field(raw, 0), res, guard);
+        Ok(())
+    }
+
+    fn lower_csetp(
+        &mut self,
+        raw: u64,
+        guard: Option<ValueId>,
+        offset: u32,
+    ) -> Result<(), ShaderError> {
+        let cc_test = (raw >> 8) & 0x1F;
+        let cc_val = self.eval_cset_flow_test(cc_test, offset)?;
+        let not_cc = self.emit(Some(IrType::U1), Inst::LogicalNot(cc_val));
+        let bop = (raw >> 45) & 3;
+        let pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
+        let neg_pred = ((raw >> 42) & 1) != 0;
+        let pred_b = self.read_pred(pred_idx, neg_pred);
+        let res_a = self.combine_pred(cc_val, pred_b, bop, offset)?;
+        let res_b = self.combine_pred(not_cc, pred_b, bop, offset)?;
+        let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
+        let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
+        self.write_pred(dest_a, res_a, guard);
+        self.write_pred(dest_b, res_b, guard);
         Ok(())
     }
 
@@ -1061,5 +1137,16 @@ mod tests {
                 Err(ShaderError::UnsupportedFeature { .. })
             ));
         }
+    }
+
+    #[test]
+    fn cset_and_csetp_lowering() {
+        let cset_t = (0x5098u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 1;
+        let cset_bf_f = (0x5098u64 << 48) | (1u64 << 44) | (7u64 << 39) | PT | 2;
+        let csetp_t = (0x50A0u64 << 48) | (7u64 << 39) | PT | (0x0Fu64 << 8) | 0x0F;
+        let ir = lower_fs(&[cset_t, cset_bf_f, csetp_t, EXIT]).unwrap();
+        assert!(ir.iter().any(|(_, i)| *i == Inst::ConstU32(0xFFFF_FFFF)));
+        assert!(ir.iter().any(|(_, i)| *i == Inst::ConstU32(0x3F80_0000)));
+        assert!(ir.iter().any(|(_, i)| matches!(i, Inst::LogicalNot(_))));
     }
 }

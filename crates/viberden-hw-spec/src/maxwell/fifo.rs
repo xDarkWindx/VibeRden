@@ -640,4 +640,48 @@ mod tests {
         assert_eq!(rel4, SemaphoreReleaseSize::Bytes4);
         assert_eq!(rel4.byte_len(), ByteLen::new(4));
     }
+
+    #[test]
+    fn subdevice_mask_and_legacy_method_header_boundaries() {
+        use super::SubDeviceMaskOp;
+        assert_eq!(
+            SubDeviceMaskOp::decode((1u32 << 16) | (0x5Au32 << 4)),
+            Some(SubDeviceMaskOp::Set(0x5A))
+        );
+        assert_eq!(
+            SubDeviceMaskOp::decode((2u32 << 16) | (0xA5u32 << 4)),
+            Some(SubDeviceMaskOp::Store(0xA5))
+        );
+        assert_eq!(
+            SubDeviceMaskOp::decode(3u32 << 16),
+            Some(SubDeviceMaskOp::Use)
+        );
+        assert_eq!(SubDeviceMaskOp::decode(0x0000_00F0), None);
+        assert_eq!(SubDeviceMaskOp::decode((1u32 << 29) | (1u32 << 16)), None);
+
+        let max_legacy = MethodHeader {
+            method: 0x7FF,
+            subchannel: 7,
+            arg_or_count: 0x7FF,
+            mode: SubmissionMode::IncreasingOld,
+        };
+        let encoded = max_legacy.encode().expect("exact 11-bit max must encode");
+        assert_eq!(MethodHeader::decode(encoded), Ok(max_legacy));
+        assert_eq!(
+            MethodHeader {
+                method: 0x800,
+                ..max_legacy
+            }
+            .encode(),
+            None
+        );
+        assert_eq!(
+            MethodHeader {
+                arg_or_count: 0x800,
+                ..max_legacy
+            }
+            .encode(),
+            None
+        );
+    }
 }

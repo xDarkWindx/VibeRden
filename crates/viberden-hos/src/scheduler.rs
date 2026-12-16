@@ -1212,8 +1212,9 @@ fn resolve_set_core_mask(
 ) -> Result<(u8, u64), ResultCode> {
     // The process ideal core is the main thread's default core (core 0 for applications).
     const PROCESS_IDEAL_CORE: u8 = 0;
+    const PROCESS_CORE_MASK: u64 = 0b1; // bit for PROCESS_IDEAL_CORE (core 0)
     if ideal_core == IDEAL_CORE_USE_PROCESS_VALUE {
-        return Ok((PROCESS_IDEAL_CORE, 1u64 << PROCESS_IDEAL_CORE));
+        return Ok((PROCESS_IDEAL_CORE, PROCESS_CORE_MASK));
     }
     if affinity_mask & !valid_core_mask(core_count) != 0 {
         return Err(ResultCode::KERNEL_INVALID_CORE_ID);
@@ -1252,7 +1253,12 @@ mod tests {
             resolve_set_core_mask(1, 0b1_0000, 0, 4),
             Err(ResultCode::KERNEL_INVALID_CORE_ID)
         );
-        // NoUpdate keeps the ideal core when allowed, else takes the mask's highest core.
+        // NoUpdate keeps the ideal core when allowed (even when not the highest bit), else takes
+        // the mask's highest core.
+        assert_eq!(
+            resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 1, 4),
+            Ok((1, 0b0110))
+        );
         assert_eq!(
             resolve_set_core_mask(IDEAL_CORE_NO_UPDATE, 0b0110, 2, 4),
             Ok((2, 0b0110))

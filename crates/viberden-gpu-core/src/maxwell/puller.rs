@@ -2291,4 +2291,22 @@ mod tests {
             MaxwellFrontError::IllegalPullerMethod(puller_method::ILLEGAL)
         );
     }
+
+    #[test]
+    fn subdevice_mask_bit0_clear_with_bit1_set_still_masks_methods() {
+        let ch = test_channel(1);
+        let mut puller = new_test_puller(PullerLimits::default());
+        let mut out = Vec::new();
+        // SET_SUB_DEVICE_MASK (TERT_OP=1) with mask=0b10 (bit 0 clear, bit 1 set) must mask off
+        // sub-device 0 even though `0b10 ^ 1 != 0`.
+        let set_mask_2 = (1u32 << 16) | (0b10u32 << 4);
+        let mut words = vec![set_mask_2];
+        push_inc(&mut words, 0, puller_method::MEM_OP_B, &[1]);
+        puller
+            .push_words(ch, WorkSeq::new(1), &words, &mut out)
+            .expect("masked method should be consumed cleanly");
+        puller.finish_submit().expect("submit complete");
+        assert_eq!(out.len(), 0);
+        assert_eq!(puller.counters().methods_masked, 1);
+    }
 }

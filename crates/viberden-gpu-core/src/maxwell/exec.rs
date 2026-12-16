@@ -396,7 +396,7 @@ pub fn swizzle_subrect(
     src_linear: &[u8],
     rect: BlockLinearSubrect,
 ) -> Result<(), GpuExecError> {
-    transfer_block_linear_subrect(true, dst_tiled, src_linear, rect)
+    transfer_block_linear_subrect::<true>(dst_tiled, src_linear, rect)
 }
 
 /// Copies a Tegra X1 block-linear subrectangle into a linear buffer (`Vibeden@e6822ae5`
@@ -406,11 +406,225 @@ pub fn unswizzle_subrect(
     src_tiled: &[u8],
     rect: BlockLinearSubrect,
 ) -> Result<(), GpuExecError> {
-    transfer_block_linear_subrect(false, dst_linear, src_tiled, rect)
+    transfer_block_linear_subrect::<false>(dst_linear, src_tiled, rect)
 }
 
-fn transfer_block_linear_subrect(
-    to_tiled: bool,
+#[derive(Debug, Clone, Copy)]
+struct BlockLinearLayout {
+    height_shift: u32,
+    depth_shift: u32,
+    x_shift: u32,
+    gob_x_stride: usize,
+    gob_row_bytes: usize,
+    slice_bytes: usize,
+    height_mask: usize,
+    depth_mask: usize,
+}
+
+impl BlockLinearLayout {
+    fn new(surface: BlockLinearSurfaceDesc) -> Result<Self, GpuExecError> {
+        if surface.block_height_log2 > MAX_BLOCK_LOG2 || surface.block_depth_log2 > MAX_BLOCK_LOG2
+        {
+            return Err(GpuExecError::InvalidSurface(
+                "block-linear log2 exceeds hardware maximum 5",
+            ));
+        }
+
+        let height_shift = u32::from(surface.block_height_log2);
+        let depth_shift = u32::from(surface.block_depth_log2);
+        let x_shift = GOB_SIZE_SHIFT
+            .wrapping_add(height_shift)
+            .wrapping_add(depth_shift);
+        let gob_x_stride = 1_usize
+            .checked_shl(x_shift)
+            .ok_or(GpuExecError::InvalidSurface("block_size shift overflow"))?;
+
+        let gobs_x = usize::try_from(u64::from(surface.width_bytes).div_ceil(GOB_SIZE_X as u64))
+            .map_err(|_| GpuExecError::InvalidSurface("gobs_x exceeds usize"))?;
+        let gob_row_bytes = gobs_x
+            .checked_shl(x_shift)
+            .ok_or(GpuExecError::InvalidSurface("block_size shift overflow"))?;
+        let block_lines = (GOB_SIZE_Y as u64).wrapping_shl(height_shift);
+        let blocks_y = usize::try_from(u64::from(surface.height).div_ceil(block_lines))
+            .map_err(|_| GpuExecError::InvalidSurface("blocks_y exceeds usize"))?;
+        let slice_bytes = blocks_y
+            .checked_mul(gob_row_bytes)
+            .ok_or(GpuExecError::InvalidSurface("slice_size overflow"))?;
+
+        let height_mask = 1_usize.wrapping_shl(height_shift).wrapping_sub(1);
+        let depth_mask = 1_usize.wrapping_shl(depth_shift).wrapping_sub(1);
+
+        Ok(Self {
+            height_shift,
+            depth_shift,
+            x_shift,
+            gob_x_stride,
+            gob_row_bytes,
+            slice_bytes,
+            height_mask,
+            depth_mask,
+        })
+    }
+
+    fn z_offset(self, z: u32) -> Result<usize, GpuExecError> {
+        let z_usize =
+            usize::try_from(z).map_err(|_| GpuExecError::InvalidSurface("z exceeds usize"))?;
+        z_usize
+            .wrapping_shr(self.depth_shift)
+            .checked_mul(self.slice_bytes)
+            .and_then(|v| {
+                v.checked_add(
+                    (z_usize & self.depth_mask)
+                        .wrapping_shl(GOB_SIZE_SHIFT.wrapping_add(self.height_shift)),
+                )
+            })
+            .ok_or(GpuExecError::InvalidSurface("offset_z overflow"))
+    }
+
+    fn y_base_offset(self, y: u32) -> Result<usize, GpuExecError> {
+        let y_usize =
+            usize::try_from(y).map_err(|_| GpuExecError::InvalidSurface("y exceeds usize"))?;
+        let gob_y = y_usize >> 3;
+        let y_offset = gob_y
+            .wrapping_shr(self.height_shift)
+            .checked_mul(self.gob_row_bytes)
+            .and_then(|v| v.checked_add((gob_y & self.height_mask).wrapping_shl(GOB_SIZE_SHIFT)))
+            .ok_or(GpuExecError::InvalidSurface("offset_y overflow"))?;
+        let intra_gob_y = ((y_usize & 0x01) << 4) | ((y_usize & 0x06) << 5);
+        y_offset
+            .checked_add(intra_gob_y)
+            .ok_or(GpuExecError::InvalidSurface("offset_y overflow"))
+    }
+}
+
+#[inline]
+fn copy_atom<const TO_TILED: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lin_pos: usize,
+    tiled_off: usize,
+    len: usize,
+) -> Result<(), GpuExecError> {
+    let lin_end = lin_pos
+        .checked_add(len)
+        .ok_or(GpuExecError::InvalidSurface("linear offset overflow"))?;
+    let tiled_end = tiled_off
+        .checked_add(len)
+        .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+    if TO_TILED {
+        let src_slice = src
+            .get(lin_pos..lin_end)
+            .ok_or(GpuExecError::InvalidSurface("linear source out of bounds"))?;
+        let dst_slice = dst
+            .get_mut(tiled_off..tiled_end)
+            .ok_or(GpuExecError::InvalidSurface("tiled dest out of bounds"))?;
+        dst_slice.copy_from_slice(src_slice);
+    } else {
+        let src_slice = src
+            .get(tiled_off..tiled_end)
+            .ok_or(GpuExecError::InvalidSurface("tiled source out of bounds"))?;
+        let dst_slice = dst
+            .get_mut(lin_pos..lin_end)
+            .ok_or(GpuExecError::InvalidSurface("linear dest out of bounds"))?;
+        dst_slice.copy_from_slice(src_slice);
+    }
+    Ok(())
+}
+
+#[inline]
+fn copy_unaligned_atom<const TO_TILED: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    lin_pos: usize,
+    x: usize,
+    remaining: usize,
+    base_zy: usize,
+    x_shift: u32,
+) -> Result<usize, GpuExecError> {
+    let run = 16_usize.wrapping_sub(x & 15).min(remaining);
+    let x_gob = (x >> 6)
+        .checked_shl(x_shift)
+        .ok_or(GpuExecError::InvalidSurface("offset_x overflow"))?;
+    let x_off = x_gob
+        .wrapping_add(x & 0x0F)
+        .wrapping_add((x & 0x10) << 1)
+        .wrapping_add((x & 0x20) << 3);
+    let tiled_off = base_zy
+        .checked_add(x_off)
+        .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+    copy_atom::<TO_TILED>(dst, src, lin_pos, tiled_off, run)?;
+    Ok(run)
+}
+
+fn copy_scanline<const TO_TILED: bool>(
+    dst: &mut [u8],
+    src: &[u8],
+    origin_x_bytes: usize,
+    extent_x_bytes: usize,
+    base_zy: usize,
+    x_shift: u32,
+    gob_x_stride: usize,
+) -> Result<(), GpuExecError> {
+    let mut x = origin_x_bytes;
+    let mut lin_pos = 0_usize;
+    let mut remaining = extent_x_bytes;
+
+    // Unaligned head: step by 16-byte GOB atoms until 64-byte GOB-aligned or < 64 B left.
+    while (x & 0x3F) != 0 && remaining >= 64 {
+        let run =
+            copy_unaligned_atom::<TO_TILED>(dst, src, lin_pos, x, remaining, base_zy, x_shift)?;
+        lin_pos = lin_pos.wrapping_add(run);
+        x = x.wrapping_add(run);
+        remaining = remaining.wrapping_sub(run);
+    }
+
+    // 64-byte GOB-aligned fast path: copy 4 contiguous 16-byte GOB atoms per step.
+    if x.is_multiple_of(64) && remaining >= 64 {
+        let x_gob = (x >> 6)
+            .checked_shl(x_shift)
+            .ok_or(GpuExecError::InvalidSurface("offset_x overflow"))?;
+        let mut gob_base = base_zy
+            .checked_add(x_gob)
+            .ok_or(GpuExecError::InvalidSurface("gob_base overflow"))?;
+        while remaining >= 64 {
+            copy_atom::<TO_TILED>(dst, src, lin_pos, gob_base, 16)?;
+            let off1 = gob_base
+                .checked_add(32)
+                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(16), off1, 16)?;
+            let off2 = gob_base
+                .checked_add(256)
+                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(32), off2, 16)?;
+            let off3 = gob_base
+                .checked_add(288)
+                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(48), off3, 16)?;
+
+            lin_pos = lin_pos.wrapping_add(64);
+            x = x.wrapping_add(64);
+            remaining = remaining.wrapping_sub(64);
+            if remaining >= 64 {
+                gob_base = gob_base
+                    .checked_add(gob_x_stride)
+                    .ok_or(GpuExecError::InvalidSurface("gob_base overflow"))?;
+            }
+        }
+    }
+
+    // Tail: finish remaining < 64 bytes with the 16-byte atom loop.
+    while remaining > 0 {
+        let run =
+            copy_unaligned_atom::<TO_TILED>(dst, src, lin_pos, x, remaining, base_zy, x_shift)?;
+        lin_pos = lin_pos.wrapping_add(run);
+        x = x.wrapping_add(run);
+        remaining = remaining.wrapping_sub(run);
+    }
+
+    Ok(())
+}
+
+fn transfer_block_linear_subrect<const TO_TILED: bool>(
     dst: &mut [u8],
     src: &[u8],
     rect: BlockLinearSubrect,
@@ -444,14 +658,20 @@ fn transfer_block_linear_subrect(
         ));
     }
 
+    let layout = BlockLinearLayout::new(surf)?;
     let mut unprocessed_lines = rect.num_lines;
     let max_lines_per_slice = surf.height.saturating_sub(rect.origin_y);
     let extent_y = rect.num_lines.min(max_lines_per_slice);
     let pitch = usize::try_from(rect.pitch_linear)
         .map_err(|_| GpuExecError::InvalidSurface("pitch exceeds usize"))?;
+    let origin_x = usize::try_from(rect.origin_x_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("origin_x_bytes exceeds usize"))?;
+    let extent_x = usize::try_from(rect.extent_x_bytes)
+        .map_err(|_| GpuExecError::InvalidSurface("extent_x_bytes exceeds usize"))?;
 
     for z in rect.origin_z..surf.depth {
         let lines_in_y = unprocessed_lines.min(extent_y);
+        let z_offset = layout.z_offset(z)?;
         for line in 0..lines_in_y {
             let y = rect
                 .origin_y
@@ -468,38 +688,45 @@ fn transfer_block_linear_subrect(
                     .and_then(|base| base.checked_add(line))
                     .ok_or(GpuExecError::InvalidSurface("linear row overflow"))?
             };
-            let linear_row = usize::try_from(linear_row_u32)
+            let linear_row_idx = usize::try_from(linear_row_u32)
                 .map_err(|_| GpuExecError::InvalidSurface("linear row exceeds usize"))?;
-            let linear_row_off = linear_row
+            let linear_row_off = linear_row_idx
                 .checked_mul(pitch)
                 .ok_or(GpuExecError::InvalidSurface("linear row offset overflow"))?;
+            let linear_row_end = linear_row_off
+                .checked_add(extent_x)
+                .ok_or(GpuExecError::InvalidSurface("linear offset overflow"))?;
 
-            for col in 0..rect.extent_x_bytes {
-                let x_byte = rect.origin_x_bytes.wrapping_add(col);
-                let tiled_off = block_linear_byte_offset(surf, x_byte, y, z)?;
-                let col_usize = usize::try_from(col)
-                    .map_err(|_| GpuExecError::InvalidSurface("col exceeds usize"))?;
-                let lin_off = linear_row_off
-                    .checked_add(col_usize)
-                    .ok_or(GpuExecError::InvalidSurface("linear offset overflow"))?;
+            let base_zy = z_offset
+                .checked_add(layout.y_base_offset(y)?)
+                .ok_or(GpuExecError::InvalidSurface("base_zy overflow"))?;
 
-                if to_tiled {
-                    let byte = *src
-                        .get(lin_off)
-                        .ok_or(GpuExecError::InvalidSurface("linear source out of bounds"))?;
-                    let slot = dst
-                        .get_mut(tiled_off)
-                        .ok_or(GpuExecError::InvalidSurface("tiled dest out of bounds"))?;
-                    *slot = byte;
-                } else {
-                    let byte = *src
-                        .get(tiled_off)
-                        .ok_or(GpuExecError::InvalidSurface("tiled source out of bounds"))?;
-                    let slot = dst
-                        .get_mut(lin_off)
-                        .ok_or(GpuExecError::InvalidSurface("linear dest out of bounds"))?;
-                    *slot = byte;
-                }
+            if TO_TILED {
+                let linear_row = src
+                    .get(linear_row_off..linear_row_end)
+                    .ok_or(GpuExecError::InvalidSurface("linear source out of bounds"))?;
+                copy_scanline::<true>(
+                    dst,
+                    linear_row,
+                    origin_x,
+                    extent_x,
+                    base_zy,
+                    layout.x_shift,
+                    layout.gob_x_stride,
+                )?;
+            } else {
+                let linear_row = dst
+                    .get_mut(linear_row_off..linear_row_end)
+                    .ok_or(GpuExecError::InvalidSurface("linear dest out of bounds"))?;
+                copy_scanline::<false>(
+                    linear_row,
+                    src,
+                    origin_x,
+                    extent_x,
+                    base_zy,
+                    layout.x_shift,
+                    layout.gob_x_stride,
+                )?;
             }
         }
         unprocessed_lines = unprocessed_lines.saturating_sub(lines_in_y);
@@ -6681,5 +6908,250 @@ mod tests {
             .unwrap();
         assert_eq!(stats_ok.blits_2d, 1);
         assert_eq!(stats_ok.blits_2d_cpu_fallback, 0);
+    }
+
+    fn verify_subrect_against_oracle(rect: BlockLinearSubrect, tiled_len: usize, linear_len: usize) {
+        let pre_tiled: Vec<u8> = (0..tiled_len)
+            .map(|i| ((i * 73 + 91) & 0xFF) as u8)
+            .collect();
+        let src_linear: Vec<u8> = (0..linear_len)
+            .map(|i| ((i * 131 + 17) & 0xFF) as u8)
+            .collect();
+        let pre_linear: Vec<u8> = (0..linear_len)
+            .map(|i| ((i * 59 + 3) & 0xFF) as u8)
+            .collect();
+
+        let mut oracle_tiled = pre_tiled.clone();
+        let mut oracle_linear = pre_linear.clone();
+
+        let surf = rect.surface;
+        let mut unprocessed = rect.num_lines;
+        let max_lines = surf.height.saturating_sub(rect.origin_y);
+        let extent_y = rect.num_lines.min(max_lines);
+        for z in rect.origin_z..surf.depth {
+            let lines_in_y = unprocessed.min(extent_y);
+            for line in 0..lines_in_y {
+                let y = rect.origin_y + line;
+                let linear_row = if rect.reverse_linear_rows {
+                    (unprocessed - line - 1) as usize
+                } else {
+                    ((z - rect.origin_z) * surf.height + line) as usize
+                };
+                let linear_row_off = linear_row * (rect.pitch_linear as usize);
+                for col in 0..rect.extent_x_bytes {
+                    let tiled_off =
+                        block_linear_byte_offset(surf, rect.origin_x_bytes + col, y, z).unwrap();
+                    let lin_off = linear_row_off + (col as usize);
+                    oracle_tiled[tiled_off] = src_linear[lin_off];
+                }
+            }
+            unprocessed -= lines_in_y;
+            if unprocessed == 0 {
+                break;
+            }
+        }
+        assert_eq!(unprocessed, 0);
+
+        let mut actual_tiled = pre_tiled;
+        swizzle_subrect(&mut actual_tiled, &src_linear, rect).unwrap();
+        assert_eq!(actual_tiled, oracle_tiled, "swizzle mismatch for {rect:?}");
+
+        // Build expected unswizzle output from `oracle_tiled` into `oracle_linear`.
+        let mut unprocessed_un = rect.num_lines;
+        for z in rect.origin_z..surf.depth {
+            let lines_in_y = unprocessed_un.min(extent_y);
+            for line in 0..lines_in_y {
+                let y = rect.origin_y + line;
+                let linear_row = if rect.reverse_linear_rows {
+                    (unprocessed_un - line - 1) as usize
+                } else {
+                    ((z - rect.origin_z) * surf.height + line) as usize
+                };
+                let linear_row_off = linear_row * (rect.pitch_linear as usize);
+                for col in 0..rect.extent_x_bytes {
+                    let tiled_off =
+                        block_linear_byte_offset(surf, rect.origin_x_bytes + col, y, z).unwrap();
+                    let lin_off = linear_row_off + (col as usize);
+                    oracle_linear[lin_off] = oracle_tiled[tiled_off];
+                }
+            }
+            unprocessed_un -= lines_in_y;
+            if unprocessed_un == 0 {
+                break;
+            }
+        }
+
+        let mut actual_linear = pre_linear;
+        unswizzle_subrect(&mut actual_linear, &oracle_tiled, rect).unwrap();
+        assert_eq!(
+            actual_linear, oracle_linear,
+            "unswizzle mismatch for {rect:?}"
+        );
+    }
+
+    #[test]
+    fn fast_block_linear_subrect_matches_oracle_x_origins_and_widths() {
+        let surf = BlockLinearSurfaceDesc {
+            width_bytes: 384,
+            height: 16,
+            depth: 1,
+            block_height_log2: 1,
+            block_depth_log2: 0,
+        };
+        let tiled_len = block_linear_footprint_bytes(
+            surf.width_bytes,
+            surf.height,
+            surf.depth,
+            surf.block_height_log2,
+            surf.block_depth_log2,
+        )
+        .unwrap()
+        .get() as usize;
+
+        for origin_x in [0_u32, 1, 7, 15, 16, 17, 31, 32, 48, 63] {
+            for extent_x in [1_u32, 5, 15, 16, 17, 63, 64, 65, 130, 256] {
+                for reverse in [false, true] {
+                    let pitch = extent_x + 19;
+                    let num_lines = 5;
+                    let linear_len = (num_lines as usize) * (pitch as usize);
+                    verify_subrect_against_oracle(
+                        BlockLinearSubrect {
+                            surface: surf,
+                            origin_x_bytes: origin_x,
+                            origin_y: 3,
+                            origin_z: 0,
+                            extent_x_bytes: extent_x,
+                            num_lines,
+                            pitch_linear: pitch,
+                            reverse_linear_rows: reverse,
+                        },
+                        tiled_len,
+                        linear_len,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_block_linear_subrect_matches_oracle_3d_slices_and_block_log2() {
+        for bh in 0_u8..=5 {
+            for bd in 0_u8..=2 {
+                let surf = BlockLinearSurfaceDesc {
+                    width_bytes: 192,
+                    height: 12,
+                    depth: 4,
+                    block_height_log2: bh,
+                    block_depth_log2: bd,
+                };
+                let tiled_len = block_linear_footprint_bytes(
+                    surf.width_bytes,
+                    surf.height,
+                    surf.depth,
+                    bh,
+                    bd,
+                )
+                .unwrap()
+                .get() as usize;
+
+                for origin_y in 0_u32..=9 {
+                    let origin_z = origin_y % 3;
+                    let max_rows_in_rect = (surf.depth - origin_z) * (surf.height - origin_y);
+                    let num_lines = 11_u32.min(max_rows_in_rect);
+                    let extent_x = 97;
+                    let pitch = extent_x + 13;
+                    let per_slice = surf.height - origin_y;
+                    let slices_touched = num_lines.div_ceil(per_slice);
+                    let max_linear_rows = if origin_y % 2 == 1 {
+                        num_lines
+                    } else {
+                        slices_touched * surf.height
+                    };
+                    let linear_len = (max_linear_rows as usize) * (pitch as usize);
+                    verify_subrect_against_oracle(
+                        BlockLinearSubrect {
+                            surface: surf,
+                            origin_x_bytes: (origin_y * 7) % 64,
+                            origin_y,
+                            origin_z,
+                            extent_x_bytes: extent_x,
+                            num_lines,
+                            pitch_linear: pitch,
+                            reverse_linear_rows: origin_y % 2 == 1,
+                        },
+                        tiled_len,
+                        linear_len,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_block_linear_subrect_rejects_short_buffers_and_invalid_log2() {
+        let surf = BlockLinearSurfaceDesc {
+            width_bytes: 128,
+            height: 8,
+            depth: 1,
+            block_height_log2: 0,
+            block_depth_log2: 0,
+        };
+        let rect = BlockLinearSubrect {
+            surface: surf,
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: 128,
+            num_lines: 8,
+            pitch_linear: 128,
+            reverse_linear_rows: false,
+        };
+        let full_tiled_len = block_linear_footprint_bytes(128, 8, 1, 0, 0).unwrap().get() as usize;
+        let full_linear_len = 1024_usize;
+
+        let mut short_tiled = vec![0_u8; full_tiled_len - 1];
+        let full_linear = vec![0_u8; full_linear_len];
+        assert!(matches!(
+            swizzle_subrect(&mut short_tiled, &full_linear, rect),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+        assert!(matches!(
+            unswizzle_subrect(&mut vec![0_u8; full_linear_len], &short_tiled, rect),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+
+        let mut full_tiled = vec![0_u8; full_tiled_len];
+        let short_linear = vec![0_u8; full_linear_len - 1];
+        assert!(matches!(
+            swizzle_subrect(&mut full_tiled, &short_linear, rect),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+        assert!(matches!(
+            unswizzle_subrect(&mut vec![0_u8; full_linear_len - 1], &full_tiled, rect),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+
+        let bad_bh = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                block_height_log2: 6,
+                ..surf
+            },
+            ..rect
+        };
+        assert!(matches!(
+            swizzle_subrect(&mut full_tiled, &full_linear, bad_bh),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
+        let bad_depth = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                block_depth_log2: 6,
+                ..surf
+            },
+            ..rect
+        };
+        assert!(matches!(
+            unswizzle_subrect(&mut vec![0_u8; full_linear_len], &full_tiled, bad_depth),
+            Err(GpuExecError::InvalidSurface(_))
+        ));
     }
 }

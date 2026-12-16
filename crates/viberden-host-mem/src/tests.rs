@@ -6196,3 +6196,66 @@ fn w30_shared_fastmem_direct_write_is_marked_dirty_on_map_and_zeroed_by_kernel_z
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+#[test]
+fn w30_zero_physical_keeps_rw_fastmem_page_dirty_for_subsequent_zero() {
+    let hp = probe_host_page_size().unwrap();
+    let dram_bytes =
+        ByteLen::new(probe_allocation_granularity().unwrap().max(hp.get()).saturating_mul(2));
+    let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+    let cfg = HostMemoryConfig {
+        dram_bytes,
+        host_page_size: hp,
+        rewatch: PageRewatchConfig::Always,
+        read_trap_mode: ReadTrapMode::Owner,
+        write_log_max_writers: 4,
+        write_log_capacity_per_writer: 64,
+        max_land_revalidation_retries: 4,
+    };
+    let host = HostMemory::with_fastmem(
+        cfg,
+        dev_mem,
+        FlatGuestMap::new(),
+        NoopProducerLander,
+        Arc::clone(&arena),
+    )
+    .unwrap();
+    let hle = WriterId::HleService(0);
+    host.register_writer(hle).unwrap();
+
+    let va = GuestVAddr::new(0);
+    let pa = GuestPAddr::new(0);
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    host.apply_va_backing_change(
+        &[(pa, page_len)],
+        &[VaBackingUpdate {
+            va_start: va,
+            len: page_len,
+            mapping: Some((pa, GuestPagePerms::READ_WRITE)),
+        }],
+        MappingEpoch::new(1),
+        |tr| tr.prepare_map_pages(va, pa, 1, GuestPagePerms::READ_WRITE),
+        |_, prep| {
+            let _ = prep.commit();
+        },
+    )
+    .unwrap();
+
+    // First zero on active RW fastmem page must keep the page dirty.
+    host.kernel_zero_physical_range(pa, page_len, hle, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
+    // Simulate a direct JIT fastmem store after the first zero.
+    arena.write_committed(va.get(), &[0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    // Second zero must NOT skip the page and must zero the JIT-written bytes back to 0.
+    host.kernel_zero_physical_range(pa, page_len, hle, KernelZeroKind::HeapGrowthZero)
+        .unwrap();
+
+    let mut check = [0xFFu8; 4];
+    host.read_physical_bytes(pa, &mut check).unwrap();
+    assert_eq!(check, [0_u8; 4]);
+
+    let _ = host.drain_write_log(|_| ControlFlow::Continue(()));
+    host.unregister_writer(hle).unwrap();
+    host.begin_shutdown();
+    host.drain_and_close();
+}

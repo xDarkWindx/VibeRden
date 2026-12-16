@@ -86,6 +86,12 @@ pub static WIRE_METHODS: &[WireMethodSpec] = &[
         mutates_guest: false,
     },
     WireMethodSpec {
+        name: "capture_rdc",
+        summary: "Capture the next guest frame with RenderDoc; progress is in `status`",
+        requires_running: true,
+        mutates_guest: false,
+    },
+    WireMethodSpec {
         name: "reject_shaders",
         summary: "Live-reject or restore listed 64-bit shader hashes",
         requires_running: true,
@@ -156,6 +162,8 @@ pub enum WireCommand {
     },
     /// Dump a shader package by hash or GPU VA.
     DumpShader(ShaderDumpTarget),
+    /// Capture the next guest frame with `RenderDoc`.
+    CaptureRdc,
     /// Reject or restore listed 64-bit shader hashes.
     RejectShaders {
         /// Non-empty list of 64-bit shader hashes.
@@ -385,6 +393,7 @@ fn decode_command(
         "pause" => Ok(WireCommand::Pause),
         "resume" => Ok(WireCommand::Resume),
         "reset" => Ok(WireCommand::Reset),
+        "capture_rdc" => Ok(WireCommand::CaptureRdc),
         "quit" => Ok(WireCommand::Quit),
         "schema" => Ok(WireCommand::Schema),
         other => Err(ControlError::UnknownCommand(String::from(other))),
@@ -931,7 +940,7 @@ mod tests {
         assert!(!schema.contains("[,"));
         assert!(!schema.contains("}{"));
         assert_eq!(schema.matches("},{").count(), WIRE_METHODS.len() - 1);
-        assert_eq!(WIRE_METHODS.len(), 15);
+        assert_eq!(WIRE_METHODS.len(), 16);
         for expected in [
             "status",
             "screenshot",
@@ -941,6 +950,7 @@ mod tests {
             "gaps",
             "read_mem",
             "dump_shader",
+            "capture_rdc",
             "reject_shaders",
             "effective_policies",
             "pause",
@@ -1025,6 +1035,11 @@ mod tests {
                 WireCommand::Reset,
             ),
             ("{\"id\":6,\"method\":\"quit\"}", Some(6), WireCommand::Quit),
+            (
+                "{\"id\":7,\"method\":\"capture_rdc\"}",
+                Some(7),
+                WireCommand::CaptureRdc,
+            ),
             (
                 "{\"id\":7,\"method\":\"schema\"}",
                 Some(7),

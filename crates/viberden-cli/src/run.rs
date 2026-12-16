@@ -1564,6 +1564,11 @@ impl CliMaxwellGpuBackend {
             pipeline_cache_path: verified_cache_path,
         });
         sink_3d.set_failed_shader_dump_dir(failed_shader_dump_dir);
+        sink_3d.set_rdc_capture(
+            live_control
+                .as_ref()
+                .map(|live| Arc::clone(&live.rdc_capture)),
+        );
         let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
             validation: vk_validation,
@@ -7661,6 +7666,9 @@ fn install_vi_present_hook(
     let diag_cb = Arc::clone(gpu_diag);
     let log_cb = opts.session_log.clone();
     let live_cb = opts.control.map(|(live, _)| Arc::clone(live));
+    if let Some(live) = &live_cb {
+        live.rdc_attached.store(true, Ordering::Release);
+    }
     let input_cb = opts.live_input.clone();
     let trace_cb = opts.trace_recorder.clone();
     let stream_frames = input_cb
@@ -7675,6 +7683,7 @@ fn install_vi_present_hook(
             let steps = live_cb.as_ref().map_or(0, |live| {
                 live.frames_presented
                     .store(info.frame_number, Ordering::Relaxed);
+                live.rdc_capture.on_guest_present();
                 live.steps.load(Ordering::Relaxed)
             });
             // Snapshot `gpu_diag` and drop its lock BEFORE reading guest memory or locking `input_cb`.

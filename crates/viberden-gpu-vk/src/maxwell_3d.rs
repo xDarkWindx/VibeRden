@@ -6560,6 +6560,13 @@ impl Maxwell3dVkSession {
         self.submit_and_wait(cb)
     }
 
+    /// Vulkan instance of this session, while its context is alive.
+    pub(crate) fn vk_instance(&self) -> Option<&ash::Instance> {
+        self.context
+            .as_ref()
+            .and_then(crate::VkHeadlessContext::raw_instance)
+    }
+
     /// Invalidates the offscreen depth/stencil attachment so a reused session bound to a different
     /// guest `ZETA` VA cannot read stale depth or stencil contents.
     pub fn invalidate_depth_target(&mut self) {

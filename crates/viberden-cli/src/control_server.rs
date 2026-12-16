@@ -21,6 +21,7 @@ use viberden_control::protocol::{ControlError, ControlLimits, ReadMemSpace};
 use viberden_control::wire::{
     WireCommand, WireRequest, WireResponse, decode_request_line, encode_response_line, schema_json,
 };
+use viberden_gpu_vk::{RdcCapture, RdcCaptureState};
 
 /// Maximum queued input commands buffered by the control server before rejecting with `queue_full`.
 const MAX_PENDING_INPUTS: usize = 256;
@@ -40,6 +41,10 @@ pub(crate) struct LiveControlMetrics {
     pub(crate) hid_attached: AtomicBool,
     pub(crate) log_tail_attached: AtomicBool,
     pub(crate) gaps_attached: AtomicBool,
+    /// `RenderDoc` capture request, shared with the present hook and the 3D sink.
+    pub(crate) rdc_capture: Arc<RdcCapture>,
+    /// Set once a 3D sink and the present hook can serve `rdc_capture`.
+    pub(crate) rdc_attached: AtomicBool,
 }
 
 impl LiveControlMetrics {
@@ -141,6 +146,19 @@ fn json_escape(raw: &str) -> String {
     out
 }
 
+fn rdc_status_json(state: &RdcCaptureState) -> String {
+    match state {
+        RdcCaptureState::Done(path) => {
+            format!("{{\"state\":\"done\",\"path\":\"{}\"}}", json_escape(path))
+        }
+        RdcCaptureState::Failed(reason) => format!(
+            "{{\"state\":\"failed\",\"reason\":\"{}\"}}",
+            json_escape(reason)
+        ),
+        other => format!("{{\"state\":\"{}\"}}", other.name()),
+    }
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
@@ -195,6 +213,27 @@ fn dispatch_log_tail(
     }
 }
 
+fn dispatch_capture_rdc(id: Option<u64>, live: &LiveControlMetrics) -> WireResponse {
+    if !live.rdc_attached.load(Ordering::Acquire) {
+        return WireResponse::from_control_error(
+            id,
+            &ControlError::NotImplemented("capture_rdc requires a running 3D session"),
+        );
+    }
+    if !live.rdc_capture.request() {
+        return WireResponse::from_control_error(
+            id,
+            &ControlError::InvalidRequest(String::from("a capture is already pending")),
+        );
+    }
+    // Recording and writing the file stall the guest: the run is no longer a measurement.
+    live.benchmark_valid.store(false, Ordering::Release);
+    WireResponse::Ok {
+        id,
+        result_json: String::from("{\"state\":\"requested\"}"),
+    }
+}
+
 /// Dispatches a single validated [`WireRequest`] against `state` and returns a [`WireResponse`].
 pub(crate) fn dispatch_wire_request(
     req: WireRequest,
@@ -220,11 +259,12 @@ pub(crate) fn dispatch_wire_request(
             let benchmark_valid = guard.live.benchmark_valid.load(Ordering::Acquire);
             let dirty = guard.live.dirty.load(Ordering::Acquire);
             let result_json = format!(
-                "{{\"status\":\"{}\",\"steps\":{steps},\"total_steps\":{steps},\"frames_presented\":{frames},\"svc_breaks\":{svc_breaks},\"unmapped_faults\":{unmapped_faults},\"oom_alloc_failures\":{oom_alloc_failures},\"gpu_device_errors\":{gpu_device_errors},\"verify_mismatches\":{verify_mismatches},\"benchmark_valid\":{benchmark_valid},\"dirty\":{dirty},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{}}}",
+                "{{\"status\":\"{}\",\"steps\":{steps},\"total_steps\":{steps},\"frames_presented\":{frames},\"svc_breaks\":{svc_breaks},\"unmapped_faults\":{unmapped_faults},\"oom_alloc_failures\":{oom_alloc_failures},\"gpu_device_errors\":{gpu_device_errors},\"verify_mismatches\":{verify_mismatches},\"benchmark_valid\":{benchmark_valid},\"dirty\":{dirty},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{},\"rdc_capture\":{}}}",
                 json_escape(&guard.status_label),
                 guard.pending_inputs.len(),
                 guard.allow_read_mem,
-                guard.quit_requested.load(Ordering::Acquire)
+                guard.quit_requested.load(Ordering::Acquire),
+                rdc_status_json(&guard.live.rdc_capture.state())
             );
             WireResponse::Ok { id, result_json }
         }
@@ -315,6 +355,7 @@ pub(crate) fn dispatch_wire_request(
                 Err(err) => WireResponse::from_control_error(id, &err),
             }
         }
+        WireCommand::CaptureRdc => dispatch_capture_rdc(id, &guard.live),
         WireCommand::Schema => WireResponse::Ok {
             id,
             result_json: schema_json(),
@@ -899,6 +940,34 @@ mod tests {
                 _ => Ok(0),
             }
         }
+    }
+
+    #[test]
+    fn capture_rdc_needs_a_3d_session_and_reports_progress_in_status() {
+        let live = Arc::new(LiveControlMetrics::default());
+        live.benchmark_valid.store(true, Ordering::Release);
+        let shared = Mutex::new(ControlSessionState::new(
+            String::new(),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(&live),
+        ));
+        let call = |method: &str| {
+            let mut out = Vec::new();
+            let request = format!("{{\"id\":1,\"method\":\"{method}\"}}\n");
+            handle_client_stream(Cursor::new(request.as_bytes()), &mut out, &shared).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(call("capture_rdc").contains("\"code\":\"not_implemented\""));
+        assert!(live.benchmark_valid.load(Ordering::Acquire));
+
+        live.rdc_attached.store(true, Ordering::Release);
+        assert!(call("status").contains("\"rdc_capture\":{\"state\":\"idle\"}"));
+        assert!(call("capture_rdc").contains("\"state\":\"requested\""));
+        assert!(!live.benchmark_valid.load(Ordering::Acquire));
+        assert!(call("capture_rdc").contains("\"code\":\"invalid_request\""));
+        live.rdc_capture.on_guest_present();
+        assert!(call("status").contains("\"rdc_capture\":{\"state\":\"starting\"}"));
     }
 
     #[test]

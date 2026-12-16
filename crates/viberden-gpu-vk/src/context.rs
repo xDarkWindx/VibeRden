@@ -979,6 +979,11 @@ pub struct VkHeadlessContext {
 }
 
 impl VkHeadlessContext {
+    /// Vulkan instance, until the context is torn down.
+    pub(crate) fn raw_instance(&self) -> Option<&ash::Instance> {
+        self.handles.as_ref().map(|h| &h.instance)
+    }
+
     /// Initializes a Vulkan 1.3 headless context (preferring `VK_EXT_headless_surface` and falling
     /// back to a hidden borderless `VK_KHR_win32_surface` window on Windows).
     pub fn new(config: &VkHeadlessConfig) -> Res<Self> {

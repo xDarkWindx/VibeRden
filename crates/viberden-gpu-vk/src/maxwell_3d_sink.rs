@@ -62,6 +62,8 @@ use crate::maxwell_3d_state::{
     PolygonMode, PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
     f32_to_z24,
 };
+use crate::rdc_capture::{RdcCapture, RdcCaptureStep};
+use crate::renderdoc_api::RenderDocApi;
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
 /// Maximum Maxwell SASS code bytes fetched after the 80-byte SPH header (`64 KiB`).
@@ -2874,6 +2876,7 @@ enum WorkerMsg {
         req: Box<WorkerDrawReq>,
         reply: SyncSender<WorkerDrawReply>,
     },
+    RdcCapture(Arc<RdcCapture>, RdcCaptureStep),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
@@ -2897,6 +2900,8 @@ fn map_worker_storage_images(
 }
 
 struct WorkerState {
+    /// The capture `RenderDoc` is recording, so the end of the session still closes it.
+    recording: Option<Arc<RdcCapture>>,
     config: VkMaxwell3dSinkConfig,
     #[cfg(test)]
     allow_d24_unorm_s8: bool,
@@ -3206,6 +3211,39 @@ impl WorkerState {
         ))
     }
 
+    fn handle_rdc_capture(&mut self, capture: &Arc<RdcCapture>, step: RdcCaptureStep) {
+        // Without a session there is no device to capture yet: the step stays due.
+        let Some(instance) = self
+            .session
+            .as_ref()
+            .and_then(Maxwell3dVkSession::vk_instance)
+        else {
+            return;
+        };
+        let api = RenderDocApi::find();
+        match step {
+            RdcCaptureStep::Start => match api.and_then(|api| api.start(instance)) {
+                Ok(()) => {
+                    capture.started();
+                    self.recording = Some(Arc::clone(capture));
+                }
+                Err(reason) => capture.finished(Err(reason)),
+            },
+            RdcCaptureStep::End => {
+                capture.finished(api.and_then(|api| api.end(instance)));
+                self.recording = None;
+            }
+        }
+    }
+
+    fn close_rdc_capture(&mut self) {
+        if let Some(capture) = self.recording.take()
+            && capture.is_recording()
+        {
+            self.handle_rdc_capture(&capture, RdcCaptureStep::End);
+        }
+    }
+
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -3234,7 +3272,9 @@ impl WorkerState {
                     let res = self.handle_draw(&req);
                     let _ = reply.send(res);
                 }
+                WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
                 WorkerMsg::Shutdown { reply } => {
+                    self.close_rdc_capture();
                     self.save_pipeline_cache_if_configured();
                     let res = match self.session.take() {
                         Some(session) => session.finish(),
@@ -3245,6 +3285,7 @@ impl WorkerState {
                 }
             }
         }
+        self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
@@ -3267,6 +3308,7 @@ struct CachedShaderTranslation {
 /// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
 pub struct VkMaxwell3dSink {
+    rdc_capture: Option<Arc<RdcCapture>>,
     config: VkMaxwell3dSinkConfig,
     #[cfg(test)]
     allow_d24_unorm_s8: bool,
@@ -3337,6 +3379,7 @@ impl VkMaxwell3dSink {
         let translate_config =
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
         Self {
+            rdc_capture: None,
             config,
             #[cfg(test)]
             allow_d24_unorm_s8: true,
@@ -3741,6 +3784,24 @@ impl VkMaxwell3dSink {
             .clone()
     }
 
+    /// Attaches the session's `RenderDoc` capture request (`capture_rdc`).
+    pub fn set_rdc_capture(&mut self, capture: Option<Arc<RdcCapture>>) {
+        self.rdc_capture = capture;
+    }
+
+    /// Opens or closes a requested capture before the next operation is sent to the owner thread.
+    fn step_rdc_capture(&mut self) {
+        if let Some(capture) = self.rdc_capture.as_ref()
+            && let Some(step) = capture.step_due()
+        {
+            let msg = WorkerMsg::RdcCapture(Arc::clone(capture), step);
+            // A dead worker is reported by the operation that follows.
+            if let Ok(worker) = self.ensure_worker() {
+                let _ = worker.send(msg);
+            }
+        }
+    }
+
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
@@ -3769,6 +3830,7 @@ impl VkMaxwell3dSink {
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
                     let state = WorkerState {
+                        recording: None,
                         config: cfg,
                         #[cfg(test)]
                         allow_d24_unorm_s8,
@@ -3947,6 +4009,7 @@ impl VkMaxwell3dSink {
         initial_rt_pixels: Option<Vec<u8>>,
         clear_rect: Option<Maxwell3dScissor>,
     ) -> Result<Vec<u8>, GpuExecError> {
+        self.step_rdc_capture();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::Clear {
             target,
@@ -6120,6 +6183,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         });
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.step_rdc_capture();
         let send_res = self.ensure_worker()?.send(WorkerMsg::Draw {
             req,
             reply: reply_tx,

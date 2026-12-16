@@ -16,7 +16,9 @@ pub(crate) mod maxwell_3d_pool;
 pub mod maxwell_3d_sink;
 pub mod maxwell_3d_state;
 pub mod present_passes;
+pub mod rdc_capture;
 pub mod recorder;
+pub(crate) mod renderdoc_api;
 pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
@@ -72,6 +74,7 @@ pub use present_passes::{
     PresentPassExecutor, PresentPassRecipe, background_clear_rgba_f32, build_push_constants,
     intermediate_step_extent, recipe_for_step, validate_chain_extents,
 };
+pub use rdc_capture::{RdcCapture, RdcCaptureState};
 pub use recorder::{DrawBindMask, OpenPassState, RecordedAction, RecorderState};
 pub use seams::{
     BASELINE_DEVICE_EXTENSIONS, BASELINE_INSTANCE_EXTENSIONS, GlobalDrainReason,

@@ -17,8 +17,9 @@ use std::thread::{self, JoinHandle};
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
 use viberden_gpu_core::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, GpuExecError,
-    GpuMemoryBus, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_SURFACE_BYTES, Fermi2dBlitSink,
+    Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
+    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDescriptorPool,
     Maxwell3dDrawSink, Maxwell3dDrawSnapshot, Maxwell3dIndexBufferSnapshot, Maxwell3dLogicOpState,
     Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
     Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
@@ -40,6 +41,10 @@ use viberden_shader::{
 };
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
+use crate::fermi_2d_sink::{
+    compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
+    validate_fermi2d_format_class_pair, write_fermi2d_surface_layer,
+};
 use crate::kepler_compute_sink::{
     StorageImageWriteback, compute_tic_guest_footprint, validate_compute_tic_view,
     validate_storage_image_format_compat, write_storage_image_readback_to_bus,
@@ -50,12 +55,13 @@ use crate::maxwell_3d::{
     Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    PipelineCacheIdentity, ResidentClearColorReq, ResidentClearResult, ResidentClearZetaReq,
-    ResidentDrawOutput, ResidentDrawRequest, ResidentRtAttachmentReq, ResidentSurfaceReadbackBytes,
-    ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq,
-    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk, map_rt_format_to_vk,
-    map_tic_format_to_vk, map_zeta_format_to_host_depth, save_pipeline_cache_to_disk,
-    tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
+    PipelineCacheIdentity, ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq,
+    ResidentClearResult, ResidentClearZetaReq, ResidentDrawOutput, ResidentDrawRequest,
+    ResidentRtAttachmentReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot,
+    ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, is_astc_2d_tic_format,
+    is_bc_vk_format, load_pipeline_cache_from_disk, map_rt_format_to_vk, map_tic_format_to_vk,
+    map_zeta_format_to_host_depth, save_pipeline_cache_to_disk, tic_format_aspect,
+    translate_config_for_rts, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
@@ -2340,6 +2346,7 @@ struct ResidentTexLookupCtx<'a> {
     snapshots: &'a [ResidentSurfaceSnapshot],
     active_write_ranges: &'a [(u64, u64)],
     land_handle: VkMaxwell3dLandHandle,
+    phys_range_cache: &'a mut PhysRangeCache,
     out_bindings: Vec<(ResidentTexBinding, bool)>,
     out_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     as_tex_hits: &'a AtomicU64,
@@ -2376,14 +2383,14 @@ fn try_resolve_resident_tex_binding(
     let Ok(vk_format) = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb) else {
         return Ok(false);
     };
-    let mut phys_ranges = Vec::new();
-    bus.resolve_gpu_physical_ranges(tic.address, ByteLen::new(footprint), &mut phys_ranges)?;
-    normalize_phys_ranges(&mut phys_ranges);
+    let phys_ranges = ctx
+        .phys_range_cache
+        .resolve(tic.address, ByteLen::new(footprint), bus)?;
     if phys_ranges.is_empty() {
         return Ok(false);
     }
     for snap in ctx.snapshots {
-        if snap.key.phys_ranges != phys_ranges {
+        if snap.key.phys_ranges.as_slice() != phys_ranges.as_ref() {
             continue;
         }
         if snap.key.width != tic.width || snap.key.height != tic.height {
@@ -3707,6 +3714,26 @@ struct WorkerResidentClearZetaReq {
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
+struct WorkerResidentBlit2dReq {
+    target: ActiveSessionKey,
+    src_key: ResidentSurfaceKey,
+    src_vk_format: vk::Format,
+    initial_src: Option<Vec<u8>>,
+    src_packing_meta: ResidentSurfacePackingMeta,
+    src_region_write_epoch: Option<u64>,
+    src_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    dst_key: ResidentSurfaceKey,
+    dst_vk_format: vk::Format,
+    initial_dst: Option<Vec<u8>>,
+    dst_packing_meta: ResidentSurfacePackingMeta,
+    dst_region_write_epoch: Option<u64>,
+    dst_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    src_offsets: [vk::Offset3D; 2],
+    dst_offsets: [vk::Offset3D; 2],
+    filter: vk::Filter,
+    force_flush: bool,
+}
+
 struct WorkerResidentDrawReq {
     target: ActiveSessionKey,
     rts: Vec<ResidentRtAttachmentReq>,
@@ -3772,11 +3799,20 @@ enum WorkerMsg {
         target: ActiveSessionKey,
         color: Option<Box<WorkerResidentClearColorReq>>,
         zeta: Option<Box<WorkerResidentClearZetaReq>>,
+        force_flush: bool,
         reply: SyncSender<Result<ResidentClearResult, VkBackendError>>,
     },
     ResidentDraw {
         req: Box<WorkerResidentDrawReq>,
+        force_flush: bool,
         reply: SyncSender<Result<ResidentDrawOutput, VkBackendError>>,
+    },
+    ResidentBlit2d {
+        req: Box<WorkerResidentBlit2dReq>,
+        reply: SyncSender<Result<ResidentBlit2dResult, VkBackendError>>,
+    },
+    FlushPendingBatch {
+        reply: SyncSender<Result<(), VkBackendError>>,
     },
     ReadbackDirtySurfaces {
         phys_ranges: Option<Vec<(u64, u64)>>,
@@ -4130,6 +4166,9 @@ impl WorkerState {
     }
 
     fn handle_rdc_capture(&mut self, capture: &Arc<RdcCapture>, step: RdcCaptureStep) {
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.flush_pending_batch();
+        }
         // Without a session there is no device to capture yet: the step stays due.
         let Some(instance) = self
             .session
@@ -4167,6 +4206,7 @@ impl WorkerState {
         target: &ActiveSessionKey,
         color: Option<&WorkerResidentClearColorReq>,
         zeta: Option<&WorkerResidentClearZetaReq>,
+        force_flush: bool,
     ) -> Result<ResidentClearResult, VkBackendError> {
         let session = self.ensure_session(target)?;
         let c_arg = color.map(|c| ResidentClearColorReq {
@@ -4193,7 +4233,7 @@ impl WorkerState {
             page_stamps: z.page_stamps.clone(),
         });
         let (cid, zid, dirty_count) =
-            session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref())?;
+            session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref(), force_flush)?;
         self.dirty_surface_count
             .store(dirty_count, Ordering::Release);
         Ok((cid, zid, dirty_count))
@@ -4202,6 +4242,7 @@ impl WorkerState {
     fn handle_resident_draw(
         &mut self,
         req: &mut WorkerResidentDrawReq,
+        force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
         let session = self.ensure_session(&req.target)?;
         let textures: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)> = req
@@ -4274,19 +4315,22 @@ impl WorkerState {
             req.vs_pretranslated.clone(),
             req.fs_pretranslated.clone(),
             || {
-                session.execute_resident_draw(&ResidentDrawRequest {
-                    rts,
-                    zeta,
-                    resident_textures,
-                    normal_textures: &textures,
-                    desc: &desc,
-                    tessellation: None,
-                    extra_blend_states: extra_blends,
-                    ssbos: &ssbo_refs,
-                    shared_ssbos: &shared_ssbo_refs,
-                    storage_images: &si_refs,
-                    kind,
-                })
+                session.execute_resident_draw(
+                    &ResidentDrawRequest {
+                        rts,
+                        zeta,
+                        resident_textures,
+                        normal_textures: &textures,
+                        desc: &desc,
+                        tessellation: None,
+                        extra_blend_states: extra_blends,
+                        ssbos: &ssbo_refs,
+                        shared_ssbos: &shared_ssbo_refs,
+                        storage_images: &si_refs,
+                        kind,
+                    },
+                    force_flush,
+                )
             },
         )?;
         let dirty_surface_count = out.dirty_surface_count;
@@ -4302,6 +4346,39 @@ impl WorkerState {
         self.oob_vertex_index_draws
             .store(oob_draws, Ordering::Relaxed);
         Ok(out)
+    }
+
+    fn handle_resident_blit_2d(
+        &mut self,
+        req: WorkerResidentBlit2dReq,
+    ) -> Result<ResidentBlit2dResult, VkBackendError> {
+        let res = self.ensure_session(&req.target).and_then(|session| {
+            session.resident_blit_2d(
+                &ResidentBlit2dReq {
+                    src_key: req.src_key,
+                    src_vk_format: req.src_vk_format,
+                    initial_src: req.initial_src.as_deref(),
+                    src_packing_meta: req.src_packing_meta,
+                    src_region_write_epoch: req.src_region_write_epoch,
+                    src_page_stamps: req.src_page_stamps,
+                    dst_key: req.dst_key,
+                    dst_vk_format: req.dst_vk_format,
+                    initial_dst: req.initial_dst.as_deref(),
+                    dst_packing_meta: req.dst_packing_meta,
+                    dst_region_write_epoch: req.dst_region_write_epoch,
+                    dst_page_stamps: req.dst_page_stamps,
+                    src_offsets: req.src_offsets,
+                    dst_offsets: req.dst_offsets,
+                    filter: req.filter,
+                },
+                req.force_flush,
+            )
+        });
+        if let Ok(out) = &res {
+            self.dirty_surface_count.store(out.3, Ordering::Release);
+        }
+        self.mirror_epoch.fetch_add(1, Ordering::Release);
+        res
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -4344,21 +4421,43 @@ impl WorkerState {
                     target,
                     color,
                     zeta,
+                    force_flush,
                     reply,
                 } => {
-                    let res =
-                        self.handle_resident_clear(&target, color.as_deref(), zeta.as_deref());
+                    let res = self.handle_resident_clear(
+                        &target,
+                        color.as_deref(),
+                        zeta.as_deref(),
+                        force_flush,
+                    );
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
                     let _ = reply.send(res);
                 }
-                WorkerMsg::ResidentDraw { mut req, reply } => {
-                    let res = self.handle_resident_draw(&mut req);
+                WorkerMsg::ResidentDraw {
+                    mut req,
+                    force_flush,
+                    reply,
+                } => {
+                    let res = self.handle_resident_draw(&mut req, force_flush);
                     self.mirror_epoch.fetch_add(1, Ordering::Release);
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::ResidentBlit2d { req, reply } => {
+                    let res = self.handle_resident_blit_2d(*req);
+                    let _ = reply.send(res);
+                }
+                WorkerMsg::FlushPendingBatch { reply } => {
+                    let res = match self.session.as_mut() {
+                        Some(s) => s.flush_pending_batch(),
+                        None => Ok(()),
+                    };
                     let _ = reply.send(res);
                 }
                 WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
                     let res = match self.session.as_mut() {
-                        Some(s) => s.readback_dirty_resident_surfaces(phys_ranges.as_deref()),
+                        Some(s) => s.flush_pending_batch().and_then(|()| {
+                            s.readback_dirty_resident_surfaces(phys_ranges.as_deref())
+                        }),
                         None => Ok(Vec::new()),
                     };
                     let _ = reply.send(res);
@@ -4395,7 +4494,9 @@ impl WorkerState {
                 }
                 WorkerMsg::ReadbackResidentSurface { key, reply } => {
                     let res = match self.session.as_mut() {
-                        Some(s) => s.readback_resident_surface_by_key(&key),
+                        Some(s) => s
+                            .flush_pending_batch()
+                            .and_then(|()| s.readback_resident_surface_by_key(&key)),
                         None => Ok(None),
                     };
                     let _ = reply.send(res);
@@ -4496,9 +4597,54 @@ pub struct VkMaxwell3dSink {
     resident_rt_feedback_copies: Arc<AtomicU64>,
     rt_verify_mismatches: Arc<AtomicU64>,
     rt_verify_skipped: Arc<AtomicU64>,
+    resident_2d_blits: Arc<AtomicU64>,
+    phys_range_cache: PhysRangeCache,
     mirror_epoch: Arc<AtomicU64>,
     cached_snapshots: Vec<ResidentSurfaceSnapshot>,
     cached_mirror_epoch: u64,
+}
+
+const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 512;
+
+type PhysRangeList = Arc<[(u64, u64)]>;
+
+#[derive(Default)]
+struct PhysRangeCache {
+    gmmu_gen: Option<u64>,
+    host_epoch: Option<u64>,
+    entries: HashMap<(u64, u64), PhysRangeList>,
+}
+
+impl PhysRangeCache {
+    fn resolve(
+        &mut self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        bus: &dyn GpuMemoryBus,
+    ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
+        let cur_gmmu = bus.gmmu_mapping_generation();
+        let cur_host = bus.host_mapping_epoch();
+        if self.gmmu_gen != cur_gmmu || self.host_epoch != cur_host {
+            self.entries.clear();
+            self.gmmu_gen = cur_gmmu;
+            self.host_epoch = cur_host;
+        }
+        let key = (gpu_va.get(), len.get());
+        if let Some(cached) = self.entries.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let mut phys_ranges = Vec::new();
+        bus.resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
+        normalize_phys_ranges(&mut phys_ranges);
+        let arc: Arc<[(u64, u64)]> = Arc::from(phys_ranges);
+        if cur_gmmu.is_some() || cur_host.is_some() {
+            if self.entries.len() >= MAX_PHYS_RANGE_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+            self.entries.insert(key, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
 }
 
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
@@ -4697,6 +4843,10 @@ impl VkMaxwell3dLandHandle {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "packs Color RT, Depth/Stencil ZETA, and Fermi2d surfaces back to guest layout"
+)]
 fn pack_dirty_surface_for_guest(rb: &DirtySurfaceReadback) -> Result<Vec<u8>, GpuExecError> {
     match &rb.packing_meta {
         ResidentSurfacePackingMeta::Color { rt, .. } => {
@@ -4815,6 +4965,78 @@ fn pack_dirty_surface_for_guest(rb: &DirtySurfaceReadback) -> Result<Vec<u8>, Gp
                 }
             }
         }
+        ResidentSurfacePackingMeta::Fermi2d { surface, bpp_bytes } => {
+            let row_bytes = surface
+                .width
+                .checked_mul(*bpp_bytes)
+                .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+            let row_usize = usize::try_from(row_bytes)
+                .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+            let h_usize = usize::try_from(surface.height)
+                .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+            match surface.layout {
+                Fermi2dSurfaceLayout::Linear { pitch } => {
+                    let pitch_usize = usize::try_from(pitch)
+                        .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+                    if pitch_usize == row_usize {
+                        Ok(rb.color_or_depth_bytes.clone())
+                    } else {
+                        let total = pitch_usize
+                            .checked_mul(h_usize)
+                            .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+                        let mut out = vec![0u8; total];
+                        for y in 0..h_usize {
+                            let src_start = y.saturating_mul(row_usize);
+                            let dst_start = y.saturating_mul(pitch_usize);
+                            let copy_len = row_usize
+                                .min(rb.color_or_depth_bytes.len().saturating_sub(src_start))
+                                .min(out.len().saturating_sub(dst_start));
+                            if let (Some(src), Some(dst)) = (
+                                rb.color_or_depth_bytes
+                                    .get(src_start..src_start.saturating_add(copy_len)),
+                                out.get_mut(dst_start..dst_start.saturating_add(copy_len)),
+                            ) {
+                                dst.copy_from_slice(src);
+                            }
+                        }
+                        Ok(out)
+                    }
+                }
+                Fermi2dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                } => {
+                    let footprint = block_linear_footprint_bytes(
+                        row_bytes,
+                        surface.height,
+                        1,
+                        block_height_log2,
+                        block_depth_log2,
+                    )?;
+                    let foot_usize = usize::try_from(footprint.get())
+                        .map_err(|_| GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+                    let mut swizzled = vec![0u8; foot_usize];
+                    let rect = BlockLinearSubrect {
+                        surface: BlockLinearSurfaceDesc {
+                            width_bytes: row_bytes,
+                            height: surface.height,
+                            depth: 1,
+                            block_height_log2,
+                            block_depth_log2,
+                        },
+                        origin_x_bytes: 0,
+                        origin_y: 0,
+                        origin_z: 0,
+                        extent_x_bytes: row_bytes,
+                        num_lines: surface.height,
+                        pitch_linear: row_bytes,
+                        reverse_linear_rows: false,
+                    };
+                    swizzle_subrect(&mut swizzled, &rb.color_or_depth_bytes, rect)?;
+                    Ok(swizzled)
+                }
+            }
+        }
     }
 }
 
@@ -4899,10 +5121,292 @@ impl VkMaxwell3dSink {
             resident_rt_feedback_copies: Arc::new(AtomicU64::new(0)),
             rt_verify_mismatches: Arc::new(AtomicU64::new(0)),
             rt_verify_skipped: Arc::new(AtomicU64::new(0)),
+            resident_2d_blits: Arc::new(AtomicU64::new(0)),
+            phys_range_cache: PhysRangeCache::default(),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Vec::new(),
             cached_mirror_epoch: 0,
         }
+    }
+
+    /// Returns cumulative resident GPU-to-GPU 2D blits executed via [`Self::try_resident_blit_2d`].
+    #[must_use]
+    pub fn resident_2d_blits(&self) -> u64 {
+        self.resident_2d_blits.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any deferred resident command-buffer batch on the Vulkan worker thread.
+    pub fn flush_pending_batch(&mut self) -> Result<(), GpuExecError> {
+        if self.worker.is_none() {
+            return Ok(());
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self
+            .ensure_worker()?
+            .send(WorkerMsg::FlushPendingBatch { reply: reply_tx });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        self.finish_worker_reply(reply_rx.recv())
+    }
+
+    /// Returns `true` if `op` is eligible for resident GPU-to-GPU 2D blit execution.
+    #[must_use]
+    pub fn can_execute_resident_2d_blit(&self, op: &Maxwell2dBlitOp) -> bool {
+        if self.config.residency_mode == GpuResidencyMode::Exact {
+            return false;
+        }
+        if op.src.depth != 1 || op.dst.depth != 1 || op.src.layer != 0 || op.dst.layer != 0 {
+            return false;
+        }
+        let (Ok((src_fmt, _)), Ok((dst_fmt, _))) = (
+            map_fermi2d_format_to_vk(op.src.format),
+            map_fermi2d_format_to_vk(op.dst.format),
+        ) else {
+            return false;
+        };
+        validate_fermi2d_format_class_pair(src_fmt, dst_fmt).is_ok()
+            && compute_fermi2d_blit_regions(op).is_ok()
+    }
+
+    /// Executes `op` GPU-to-GPU over [`ResidentSurfaceTable`] when eligible, returning `Ok(true)`,
+    /// or `Ok(false)` to fall back to the standalone 2D path.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "orchestrates resident 2D blit with alias pre-landing, RO arming, and Verify oracle"
+    )]
+    pub fn try_resident_blit_2d(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<bool, GpuExecError> {
+        self.step_rdc_capture();
+        if !self.can_execute_resident_2d_blit(op) {
+            return Ok(false);
+        }
+        let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
+            return Ok(true);
+        };
+        let (src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
+        let (dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
+        let (src_key, src_footprint) = build_fermi2d_resident_key(
+            &op.src,
+            src_vk_format,
+            src_bpp,
+            &mut self.phys_range_cache,
+            bus,
+        )?;
+        let (dst_key, dst_footprint) = build_fermi2d_resident_key(
+            &op.dst,
+            dst_vk_format,
+            dst_bpp,
+            &mut self.phys_range_cache,
+            bus,
+        )?;
+
+        let target = ActiveSessionKey {
+            width: dst_key.width.max(1),
+            height: dst_key.height.max(1),
+            formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
+            depth_format: None,
+            sample_count: Maxwell3dSampleCount::S1,
+        };
+        let mut snapshots = self.query_resident_surfaces(&target)?;
+        let target_keys = [&src_key, &dst_key];
+        self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+
+        let src_snap = snapshots.iter().find(|s| s.key == src_key);
+        let src_hit = src_snap.is_some_and(|s| {
+            s.dirty_on_gpu
+                || (!s.page_stamps.is_empty()
+                    && ((s.region_write_epoch.is_some()
+                        && bus.region_write_epoch_for_gpu_range(
+                            op.src.address,
+                            ByteLen::new(src_footprint),
+                        ) == s.region_write_epoch)
+                        || bus.validate_gpu_page_epochs_for_range(
+                            op.src.address,
+                            ByteLen::new(src_footprint),
+                            &s.page_stamps,
+                        )))
+        });
+        let mut src_page_stamps: Arc<[(PageIndex, ContentEpoch)]> = Arc::from([]);
+        let initial_src = if src_hit {
+            self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+            if let Ok(Some(stamps)) =
+                bus.arm_ro_gpu_range(op.src.address, ByteLen::new(src_footprint))
+            {
+                src_page_stamps = Arc::from(stamps);
+            }
+            Some(read_fermi2d_surface_layer(&op.src, src_bpp, bus)?)
+        };
+        let src_region_write_epoch = if src_hit {
+            None
+        } else {
+            bus.region_write_epoch_for_gpu_range(op.src.address, ByteLen::new(src_footprint))
+        };
+
+        let dst_snap = snapshots.iter().find(|s| s.key == dst_key);
+        let dst_hit = dst_snap.is_some_and(|s| {
+            s.dirty_on_gpu
+                || (!s.page_stamps.is_empty()
+                    && ((s.region_write_epoch.is_some()
+                        && bus.region_write_epoch_for_gpu_range(
+                            op.dst.address,
+                            ByteLen::new(dst_footprint),
+                        ) == s.region_write_epoch)
+                        || bus.validate_gpu_page_epochs_for_range(
+                            op.dst.address,
+                            ByteLen::new(dst_footprint),
+                            &s.page_stamps,
+                        )))
+        });
+        let mut dst_page_stamps: Arc<[(PageIndex, ContentEpoch)]> = Arc::from([]);
+        let initial_dst = if dst_hit {
+            self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            self.resident_rt_misses.fetch_add(1, Ordering::Relaxed);
+            if let Ok(Some(stamps)) =
+                bus.arm_ro_gpu_range(op.dst.address, ByteLen::new(dst_footprint))
+            {
+                dst_page_stamps = Arc::from(stamps);
+            }
+            Some(read_fermi2d_surface_layer(&op.dst, dst_bpp, bus)?)
+        };
+        let dst_region_write_epoch = if dst_hit {
+            None
+        } else {
+            bus.region_write_epoch_for_gpu_range(op.dst.address, ByteLen::new(dst_footprint))
+        };
+
+        let filter = match op.filter {
+            Fermi2dFilter::Point => vk::Filter::NEAREST,
+            Fermi2dFilter::Bilinear => vk::Filter::LINEAR,
+        };
+        let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
+        let verify_pre = if is_verify {
+            let s_px = match initial_src {
+                Some(ref px) => px.clone(),
+                None => self
+                    .readback_resident_surface_for_verify(&src_key)?
+                    .map_or_else(Vec::new, |(c, _)| c),
+            };
+            let d_px = match initial_dst {
+                Some(ref px) => px.clone(),
+                None => self
+                    .readback_resident_surface_for_verify(&dst_key)?
+                    .map_or_else(Vec::new, |(c, _)| c),
+            };
+            Some((s_px, d_px))
+        } else {
+            None
+        };
+
+        let dst_phys = dst_key.phys_ranges.clone();
+        let dst_key_verify = dst_key.clone();
+        let req = Box::new(WorkerResidentBlit2dReq {
+            target,
+            src_key,
+            src_vk_format,
+            initial_src,
+            src_packing_meta: ResidentSurfacePackingMeta::Fermi2d {
+                surface: op.src,
+                bpp_bytes: src_bpp,
+            },
+            src_region_write_epoch,
+            src_page_stamps,
+            dst_key,
+            dst_vk_format,
+            initial_dst,
+            dst_packing_meta: ResidentSurfacePackingMeta::Fermi2d {
+                surface: op.dst,
+                bpp_bytes: dst_bpp,
+            },
+            dst_region_write_epoch,
+            dst_page_stamps,
+            src_offsets,
+            dst_offsets,
+            filter,
+            force_flush: is_verify,
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentBlit2d {
+            req,
+            reply: reply_tx,
+        });
+        if send_res.is_err() {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        let (dst_img_id, _dst_gen, newly_dirty, dirty_count) =
+            self.finish_worker_reply(reply_rx.recv())?;
+        self.dirty_surface_count
+            .store(dirty_count, Ordering::Release);
+        self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+        if newly_dirty {
+            let work_seq = self.next_work_seq();
+            bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)?;
+        }
+
+        if let Some((pre_src, pre_dst)) = verify_pre {
+            // Compare resident GPU blit result against exact standalone Fermi 2D GPU blit.
+            struct VerifyBlitBus {
+                mem: BTreeMap<u64, u8>,
+            }
+            impl GpuMemoryBus for VerifyBlitBus {
+                fn read_gpu(
+                    &mut self,
+                    gpu_va: GpuVAddr,
+                    dst: &mut [u8],
+                ) -> Result<(), GpuExecError> {
+                    for (i, b) in dst.iter_mut().enumerate() {
+                        let va = gpu_va.get().wrapping_add(u64::try_from(i).unwrap_or(0));
+                        *b = self.mem.get(&va).copied().unwrap_or(0);
+                    }
+                    Ok(())
+                }
+                fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+                    for (i, &b) in src.iter().enumerate() {
+                        let va = gpu_va.get().wrapping_add(u64::try_from(i).unwrap_or(0));
+                        self.mem.insert(va, b);
+                    }
+                    Ok(())
+                }
+                fn increment_syncpoint(&mut self, _id: u32) -> Result<(), GpuExecError> {
+                    Ok(())
+                }
+                fn timestamp_ns(&self) -> u64 {
+                    0
+                }
+            }
+            let mut vbus = VerifyBlitBus {
+                mem: BTreeMap::new(),
+            };
+            write_fermi2d_surface_layer(&op.src, src_bpp, &pre_src, &mut vbus)?;
+            write_fermi2d_surface_layer(&op.dst, dst_bpp, &pre_dst, &mut vbus)?;
+            let mut exact_sink = crate::fermi_2d_sink::VkFermi2dSink::new(
+                crate::fermi_2d_sink::VkFermi2dSinkConfig {
+                    validation: self.config.validation,
+                    ..crate::fermi_2d_sink::VkFermi2dSinkConfig::default()
+                },
+            );
+            if exact_sink.blit_2d(op, &mut vbus).is_ok() {
+                let exact_dst = read_fermi2d_surface_layer(&op.dst, dst_bpp, &mut vbus)?;
+                if let Some((res_dst, _)) =
+                    self.readback_resident_surface_for_verify(&dst_key_verify)?
+                    && exact_dst != res_dst
+                {
+                    self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let _ = exact_sink.finish();
+        }
+        Ok(true)
     }
 
     /// Returns a cloneable [`VkMaxwell3dLandHandle`] for on-demand landing of dirty resident surfaces.
@@ -7715,7 +8219,12 @@ impl VkMaxwell3dSink {
                 if effective_mask != physical_mask {
                     return self.exact_clear(cmd, bus);
                 }
-                Some(build_rt_resident_key(&rt, fmt, bus)?)
+                Some(build_rt_resident_key(
+                    &rt,
+                    fmt,
+                    &mut self.phys_range_cache,
+                    bus,
+                )?)
             } else {
                 None
             }
@@ -7728,7 +8237,12 @@ impl VkMaxwell3dSink {
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
             let zfmt = decode_supported_zeta_format(zeta.format)?;
             let host_depth_fmt = map_zeta_host_depth(zfmt)?;
-            Some(build_zeta_resident_key(&zeta, host_depth_fmt.to_vk(), bus)?)
+            Some(build_zeta_resident_key(
+                &zeta,
+                host_depth_fmt.to_vk(),
+                &mut self.phys_range_cache,
+                bus,
+            )?)
         } else {
             None
         };
@@ -7793,8 +8307,11 @@ impl VkMaxwell3dSink {
                     }
                 };
                 let vk_format = map_rt_format_to_vk(fmt);
-                let region_write_epoch =
-                    bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(footprint));
+                let region_write_epoch = if is_hit {
+                    None
+                } else {
+                    bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(footprint))
+                };
                 if self.config.residency_mode == GpuResidencyMode::Verify && is_full_rect {
                     color_key_for_verify = Some((key.clone(), clear_color));
                 }
@@ -7859,8 +8376,11 @@ impl VkMaxwell3dSink {
                     (d, s)
                 }
             };
-            let region_write_epoch =
-                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint));
+            let region_write_epoch = if is_hit {
+                None
+            } else {
+                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint))
+            };
             zeta_req = Some(Box::new(WorkerResidentClearZetaReq {
                 key,
                 depth_format: host_depth_fmt,
@@ -7878,11 +8398,13 @@ impl VkMaxwell3dSink {
         let color_phys = color_req.as_ref().map(|c| c.key.phys_ranges.clone());
         let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
 
+        let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClear {
             target: target.clone(),
             color: color_req,
             zeta: zeta_req,
+            force_flush,
             reply: reply_tx,
         });
         if send_res.is_err() {
@@ -7894,10 +8416,10 @@ impl VkMaxwell3dSink {
             .store(dirty_count, Ordering::Release);
 
         let work_seq = self.next_work_seq();
-        if let (Some((img_id, _)), Some(phys)) = (color_id, color_phys) {
+        if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
             bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
         }
-        if let (Some((img_id, _)), Some(phys)) = (zeta_id, zeta_phys) {
+        if let (Some((img_id, _, true)), Some(phys)) = (zeta_id, zeta_phys) {
             bus.mark_gpu_image_producer_ranges(img_id, &phys, work_seq)?;
         }
 
@@ -8092,7 +8614,7 @@ impl VkMaxwell3dSink {
         let mut rt_keys = Vec::with_capacity(ctx.rts.len());
         let mut active_write_ranges = Vec::new();
         for (rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
-            let (key, footprint) = build_rt_resident_key(rt, fmt, bus)?;
+            let (key, footprint) = build_rt_resident_key(rt, fmt, &mut self.phys_range_cache, bus)?;
             active_write_ranges.extend_from_slice(&key.phys_ranges);
             rt_keys.push((key, footprint, *rt, fmt));
         }
@@ -8101,7 +8623,12 @@ impl VkMaxwell3dSink {
             let zeta = cmd
                 .zeta
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-            let (key, footprint) = build_zeta_resident_key(&zeta, depth_format.to_vk(), bus)?;
+            let (key, footprint) = build_zeta_resident_key(
+                &zeta,
+                depth_format.to_vk(),
+                &mut self.phys_range_cache,
+                bus,
+            )?;
             // Any ZETA bound as DEPTH_STENCIL_ATTACHMENT_OPTIMAL (even read-only) requires
             // FeedbackCopy when sampled by the shader to avoid layout/feedback hazard (`[B2]`).
             active_write_ranges.extend_from_slice(&key.phys_ranges);
@@ -8123,6 +8650,7 @@ impl VkMaxwell3dSink {
             snapshots: &snapshots,
             active_write_ranges: &active_write_ranges,
             land_handle,
+            phys_range_cache: &mut self.phys_range_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &self.resident_rt_as_tex_hits,
@@ -8240,8 +8768,11 @@ impl VkMaxwell3dSink {
                 Some(px)
             };
             let vk_format = map_rt_format_to_vk(*fmt);
-            let region_write_epoch =
-                bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint));
+            let region_write_epoch = if is_hit {
+                None
+            } else {
+                bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint))
+            };
             resident_rts.push(ResidentRtAttachmentReq {
                 key: key.clone(),
                 vk_format,
@@ -8299,8 +8830,11 @@ impl VkMaxwell3dSink {
                 }
                 (d, s)
             };
-            let region_write_epoch =
-                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint));
+            let region_write_epoch = if is_hit {
+                None
+            } else {
+                bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint))
+            };
             Some(ResidentZetaAttachmentReq {
                 key: key.clone(),
                 depth_format,
@@ -8401,6 +8935,7 @@ impl VkMaxwell3dSink {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
             req,
+            force_flush: is_verify,
             reply: reply_tx,
         });
         if send_res.is_err() {
@@ -8412,11 +8947,13 @@ impl VkMaxwell3dSink {
             .store(out.dirty_surface_count, Ordering::Release);
 
         let work_seq = self.next_work_seq();
-        for ((img_id, _), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
-            bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
+        for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
+            if *newly_dirty {
+                bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
+            }
         }
-        if let (Some((img_id, _)), Some((z_key, _, _))) = (out.zeta_id, zeta_key_info.as_ref())
-            && (depth_state.write_enable || ctx.stencil_state.enable)
+        if let (Some((img_id, _, true)), Some((z_key, _, _))) =
+            (out.zeta_id, zeta_key_info.as_ref())
         {
             bus.mark_gpu_image_producer_ranges(img_id, &z_key.phys_ranges, work_seq)?;
         }
@@ -8562,6 +9099,7 @@ impl VkMaxwell3dSink {
 fn build_rt_resident_key(
     rt: &Maxwell3dRenderTarget,
     format: MaxwellRtFormat,
+    phys_cache: &mut PhysRangeCache,
     bus: &dyn GpuMemoryBus,
 ) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
     let (pixel_width, _) = rt_pixel_width_and_format(rt)?;
@@ -8585,13 +9123,11 @@ fn build_rt_resident_key(
         )?
         .get(),
     };
-    let mut phys_ranges = Vec::new();
-    bus.resolve_gpu_physical_ranges(rt.address, ByteLen::new(footprint), &mut phys_ranges)?;
-    normalize_phys_ranges(&mut phys_ranges);
+    let phys_ranges = phys_cache.resolve(rt.address, ByteLen::new(footprint), bus)?;
     let vk_format = map_rt_format_to_vk(format);
     Ok((
         ResidentSurfaceKey {
-            phys_ranges,
+            phys_ranges: phys_ranges.to_vec(),
             width: pixel_width,
             height: rt.height,
             bpp_bytes: bpp,
@@ -8608,6 +9144,7 @@ fn build_rt_resident_key(
 fn build_zeta_resident_key(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
     depth_vk_format: vk::Format,
+    phys_cache: &mut PhysRangeCache,
     bus: &dyn GpuMemoryBus,
 ) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
     let (zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
@@ -8627,12 +9164,10 @@ fn build_zeta_resident_key(
         )?
         .get(),
     };
-    let mut phys_ranges = Vec::new();
-    bus.resolve_gpu_physical_ranges(zeta.address, ByteLen::new(footprint), &mut phys_ranges)?;
-    normalize_phys_ranges(&mut phys_ranges);
+    let phys_ranges = phys_cache.resolve(zeta.address, ByteLen::new(footprint), bus)?;
     Ok((
         ResidentSurfaceKey {
-            phys_ranges,
+            phys_ranges: phys_ranges.to_vec(),
             width: zeta.width,
             height: zeta.height,
             bpp_bytes: bpp,
@@ -8641,6 +9176,50 @@ fn build_zeta_resident_key(
             is_depth_stencil: true,
             canonical_format: depth_vk_format,
             zeta_guest_format: Some(zeta.format),
+        },
+        footprint,
+    ))
+}
+
+fn build_fermi2d_resident_key(
+    surf: &Fermi2dSurface,
+    vk_format: vk::Format,
+    bpp: u32,
+    phys_cache: &mut PhysRangeCache,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(ResidentSurfaceKey, u64), GpuExecError> {
+    let row_bytes = surf
+        .width
+        .checked_mul(bpp)
+        .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?;
+    let footprint = match surf.layout {
+        Fermi2dSurfaceLayout::Linear { pitch } => u64::from(pitch)
+            .checked_mul(u64::from(surf.height))
+            .ok_or(GpuExecError::InvalidSurface("fermi2d_size_overflow"))?,
+        Fermi2dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            surf.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let phys_ranges = phys_cache.resolve(surf.address, ByteLen::new(footprint), bus)?;
+    Ok((
+        ResidentSurfaceKey {
+            phys_ranges: phys_ranges.to_vec(),
+            width: surf.width,
+            height: surf.height,
+            bpp_bytes: bpp,
+            layout: ResidentSurfaceLayout::from_fermi2d_layout(surf.layout),
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: canonical_resident_color_format(vk_format),
+            zeta_guest_format: None,
         },
         footprint,
     ))
@@ -24720,10 +25299,12 @@ mod tests {
             .unwrap();
         let tic = super::TicDescriptor::decode(tic_rt0).unwrap();
         let rt1_write_ranges = vec![(rt1_va + 0x4_0000_0000, rt_bytes as u64)];
+        let mut phys_cache = super::PhysRangeCache::default();
         let mut lookup_direct = super::ResidentTexLookupCtx {
             snapshots: &snapshots,
             active_write_ranges: &rt1_write_ranges,
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -24748,6 +25329,7 @@ mod tests {
             snapshots: &snapshots,
             active_write_ranges: &rt0_write_ranges,
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -25025,10 +25607,12 @@ mod tests {
 
         // 1. Sample while black -> populates TextureDecodeCache with black.
         let snaps1 = sink.query_resident_surfaces(&session_key).unwrap();
+        let mut phys_cache = super::PhysRangeCache::default();
         let mut ctx1 = super::ResidentTexLookupCtx {
             snapshots: &snaps1,
             active_write_ranges: &[],
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -25060,6 +25644,7 @@ mod tests {
             snapshots: &snaps2,
             active_write_ranges: &[],
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -25095,6 +25680,7 @@ mod tests {
             snapshots: &snaps3,
             active_write_ranges: &[],
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -25493,10 +26079,12 @@ mod tests {
         tic_words[7] = 1;
         let tic = super::TicDescriptor::decode(tic_words).unwrap();
         assert_eq!(tic.res_min_mip_level, 1);
+        let mut phys_cache = super::PhysRangeCache::default();
         let mut ctx = super::ResidentTexLookupCtx {
             snapshots: &snaps,
             active_write_ranges: &[],
             land_handle: sink.land_handle(),
+            phys_range_cache: &mut phys_cache,
             out_bindings: Vec::new(),
             out_guest_ranges: Vec::new(),
             as_tex_hits: &sink.resident_rt_as_tex_hits,
@@ -25769,6 +26357,278 @@ mod tests {
         assert!(sink.resident_rt_as_tex_hits() > 0);
         assert_eq!(sink.rt_verify_skipped(), 0);
         assert_eq!(sink.rt_verify_mismatches(), 0);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_blit_2d_stays_on_gpu_and_matches_exact_with_zero_landings() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dBlitSink, Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect,
+            Fermi2dSurface, Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (w, h) = (16u32, 16u32);
+        let (src_va, dst_va) = (0x0040_0000u64, 0x0041_0000u64);
+        let bytes = (w * h * 4) as usize;
+
+        let make_surf = |va: u64| Fermi2dSurface {
+            address: GpuVAddr::new(va),
+            width: w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: 0xCF,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let op = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: make_surf(src_va),
+            dst: make_surf(dst_va),
+            src_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            dst_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+        let mut src_px = vec![0u8; bytes];
+        for (i, px) in src_px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [u8::try_from(i % 256).unwrap(), 0x40, 0x80, 0xFF];
+        }
+
+        let mut exact_bus = ResidentTestBus::new(0x7_0000_0000);
+        exact_bus.inner.write_bytes(src_va, &src_px);
+        exact_bus.inner.map_zero(dst_va, bytes);
+        let mut exact_2d =
+            crate::fermi_2d_sink::VkFermi2dSink::new(crate::fermi_2d_sink::VkFermi2dSinkConfig {
+                validation: true,
+                ..crate::fermi_2d_sink::VkFermi2dSinkConfig::default()
+            });
+        exact_2d.blit_2d(&op, &mut exact_bus).unwrap();
+        let mut exact_dst = vec![0u8; bytes];
+        exact_bus
+            .read_gpu(GpuVAddr::new(dst_va), &mut exact_dst)
+            .unwrap();
+        assert_eq!(exact_2d.finish().unwrap().error_count, 0);
+
+        let mut res_bus = ResidentTestBus::new(0x7_0000_0000);
+        res_bus.inner.write_bytes(src_va, &src_px);
+        res_bus.inner.map_zero(dst_va, bytes);
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(sink.try_resident_blit_2d(&op, &mut res_bus).unwrap());
+        assert_eq!(sink.resident_2d_blits(), 1);
+        assert_eq!(res_bus.land_calls, 0);
+        assert_eq!(sink.land_handle().dirty_surface_count(), 1);
+
+        let landed = sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut res_bus)
+            .unwrap();
+        assert_eq!(landed, 1);
+        let mut res_dst = vec![0u8; bytes];
+        res_bus
+            .read_gpu(GpuVAddr::new(dst_va), &mut res_dst)
+            .unwrap();
+        assert_eq!(res_dst, exact_dst);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_blit_2d_self_overlap_copy_passes_vl() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+            Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (w, h) = (16u32, 16u32);
+        let va = 0x0042_0000u64;
+        let bytes = (w * h * 4) as usize;
+        let surf = Fermi2dSurface {
+            address: GpuVAddr::new(va),
+            width: w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: 0xCF,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let op = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: surf,
+            dst: surf,
+            src_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            dst_rect: Fermi2dRect {
+                x0: 4,
+                y0: 4,
+                x1: 12,
+                y1: 12,
+            },
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+        let mut bus = ResidentTestBus::new(0x8_0000_0000);
+        bus.inner.write_bytes(va, &vec![0x5Au8; bytes]);
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(sink.try_resident_blit_2d(&op, &mut bus).unwrap());
+        assert_eq!(sink.resident_2d_blits(), 1);
+        assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn resident_batched_multi_draw_clear_blit_matches_exact_and_flushes_on_readback() {
+        use viberden_gpu_core::maxwell::{
+            Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
+            Fermi2dSurfaceLayout, Maxwell2dBlitOp,
+        };
+        let (w, h) = (16u32, 16u32);
+        let (rt_va, dst_va) = (0x0044_0000u64, 0x0045_0000u64);
+        let bytes = (w * h * 4) as usize;
+
+        let mut bus = ResidentTestBus::new(0x9_0000_0000);
+        bus.inner.map_zero(rt_va, bytes);
+        bus.inner.map_zero(dst_va, bytes);
+
+        let rt = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt_va),
+            width: w * 4,
+            height: h,
+            depth: 1,
+            format: 0xD5,
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(bytes as u64)).unwrap(),
+        };
+        let clear_cmd = Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: [1.0, 0.5, 0.25, 1.0],
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        let make_surf = |va: u64| Fermi2dSurface {
+            address: GpuVAddr::new(va),
+            width: w,
+            height: h,
+            depth: 1,
+            layer: 0,
+            format: 0xCF,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: w * 4 },
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "WritePos is internal to viberden-memory-model"
+        )]
+        let pos = Default::default();
+        let blit_op = Maxwell2dBlitOp {
+            pos,
+            channel: viberden_types::ChannelHandle::from_raw_parts(1, 1).unwrap(),
+            reads: Vec::new(),
+            guest_memory_writes: Vec::new(),
+            operation: Fermi2dOperation::SrcCopy,
+            filter: Fermi2dFilter::Point,
+            origin: Fermi2dOrigin::Center,
+            src: make_surf(rt_va),
+            dst: make_surf(dst_va),
+            src_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            dst_rect: Fermi2dRect {
+                x0: 0,
+                y0: 0,
+                x1: w,
+                y1: h,
+            },
+            clip_rect: None,
+            src_x0: 0,
+            src_y0: 0,
+            du_dx: 1 << 32,
+            dv_dy: 1 << 32,
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        // Batched clear + blit stay deferred in one CB until explicit landing/readback flushes them.
+        sink.clear(&clear_cmd, &mut bus).unwrap();
+        assert!(sink.try_resident_blit_2d(&blit_op, &mut bus).unwrap());
+        assert_eq!(bus.mark_calls, 2);
+        assert_eq!(bus.land_calls, 0);
+
+        let landed = sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut bus)
+            .unwrap();
+        assert_eq!(landed, 2);
+        let mut rt_out = vec![0u8; bytes];
+        let mut dst_out = vec![0u8; bytes];
+        bus.read_gpu(GpuVAddr::new(rt_va), &mut rt_out).unwrap();
+        bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_out).unwrap();
+        assert_eq!(dst_out, rt_out);
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 }

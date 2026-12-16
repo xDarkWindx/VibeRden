@@ -368,6 +368,10 @@ impl VkUploadStreamRing {
         self.region_fences.fill(0);
     }
 
+    pub(crate) const fn remaining_before_wrap(&self) -> u64 {
+        self.size_bytes.saturating_sub(self.cursor)
+    }
+
     pub(crate) fn try_alloc(
         &mut self,
         bytes: &[u8],

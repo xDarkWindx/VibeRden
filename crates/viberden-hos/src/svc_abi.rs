@@ -453,7 +453,7 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
             Ok(SvcOutcome::Continue)
         }
         SvcId::CreateTransferMemory => {
-            handle_create_transfer_memory(spec, &ins, caller, ctx, kernel);
+            handle_create_transfer_memory(spec, &ins, caller, ctx, kernel, host)?;
             Ok(SvcOutcome::Continue)
         }
         SvcId::CreateThread => handle_create_thread(
@@ -521,19 +521,20 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         | SvcId::GetInfo
         | SvcId::GetResourceLimitLimitValue
         | SvcId::GetResourceLimitCurrentValue
-        | SvcId::SynchronizePreemptionState => Ok(dispatch_misc_abi(
-            spec, &ins, caller, ctx, kernel, hle_mem, ipc,
-        )),
+        | SvcId::SynchronizePreemptionState => dispatch_misc_abi(
+            spec, &ins, caller, ctx, kernel, hle_mem, host, ipc,
+        ),
     }
 }
 
-fn handle_create_transfer_memory<R: SvcRegFile>(
+fn handle_create_transfer_memory<R: SvcRegFile, H: SvcHostOps>(
     spec: &SvcAbiSpec,
     ins: &[u64; 6],
     caller: KernelObjectHandle,
     ctx: &mut R,
     kernel: &mut KernelState,
-) {
+    host: &mut H,
+) -> Result<(), H::Error> {
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::CreateTransferMemory {
@@ -543,6 +544,9 @@ fn handle_create_transfer_memory<R: SvcRegFile>(
         },
         None,
     );
+    if let Some(batch) = resp.mapping_batch {
+        host.publish_batch(&batch)?;
+    }
     if let SvcPayload::Handle(gh) = resp.payload {
         write_svc_outputs(
             spec,
@@ -552,6 +556,7 @@ fn handle_create_transfer_memory<R: SvcRegFile>(
     } else {
         ctx.set_result_code(resp.result);
     }
+    Ok(())
 }
 
 fn dispatch_thread_abi<R: SvcRegFile>(
@@ -947,19 +952,20 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
         .map_or(SvcOutcome::Continue, SvcOutcome::SessionStopped)
 }
 
-fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
+fn dispatch_misc_abi<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     spec: &SvcAbiSpec,
     ins: &[u64; 6],
     caller: KernelObjectHandle,
     ctx: &mut R,
     kernel: &mut KernelState,
     hle_mem: &mut dyn GuestMemoryAccess,
+    host: &mut H,
     ipc: &mut I,
-) -> SvcOutcome {
+) -> Result<SvcOutcome, H::Error> {
     match spec.id {
         SvcId::ExitProcess => {
             let _ = kernel.dispatch_svc(caller, SvcRequest::ExitProcess, None);
-            SvcOutcome::ProcessExited
+            Ok(SvcOutcome::ProcessExited)
         }
         SvcId::CloseHandle => {
             let resp = kernel.dispatch_svc(
@@ -969,14 +975,17 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
                 },
                 None,
             );
+            if let Some(batch) = resp.mapping_batch {
+                host.publish_batch(&batch)?;
+            }
             write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
             match resp.effect {
                 SvcEffect::SessionClosed { session } => {
                     ipc.reclaim_session(kernel, session);
-                    SvcOutcome::Continue
+                    Ok(SvcOutcome::Continue)
                 }
-                SvcEffect::ThreadReclaimed { thread } => SvcOutcome::ThreadReclaimed { thread },
-                _ => SvcOutcome::Continue,
+                SvcEffect::ThreadReclaimed { thread } => Ok(SvcOutcome::ThreadReclaimed { thread }),
+                _ => Ok(SvcOutcome::Continue),
             }
         }
         SvcId::GetSystemTick => {
@@ -984,11 +993,11 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             if let SvcPayload::U64(tick) = resp.payload {
                 write_svc_outputs(spec, ctx, &[tick]);
             }
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::ConnectToNamedPort => {
             handle_connect_to_named_port(spec, ins, caller, ctx, kernel, hle_mem, ipc);
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::GetProcessId => {
             let resp = kernel.dispatch_svc(
@@ -1003,12 +1012,12 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             } else {
                 ctx.set_result_code(resp.result);
             }
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
-        SvcId::Break => handle_break_svc(ins, caller, kernel, hle_mem, ipc),
+        SvcId::Break => Ok(handle_break_svc(ins, caller, kernel, hle_mem, ipc)),
         SvcId::OutputDebugString => {
             handle_output_debug_string(spec, ins, caller, ctx, kernel, hle_mem);
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::GetInfo => {
             let resp = kernel.dispatch_svc(
@@ -1025,7 +1034,7 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             } else {
                 ctx.set_result_code(resp.result);
             }
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::GetResourceLimitLimitValue => {
             let resp = kernel.dispatch_svc(
@@ -1041,7 +1050,7 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             } else {
                 ctx.set_result_code(resp.result);
             }
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::GetResourceLimitCurrentValue => {
             let resp = kernel.dispatch_svc(
@@ -1057,13 +1066,13 @@ fn dispatch_misc_abi<R: SvcRegFile, I: IpcBridge>(
             } else {
                 ctx.set_result_code(resp.result);
             }
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
         SvcId::SynchronizePreemptionState => {
             let _ = kernel.dispatch_svc(caller, SvcRequest::SynchronizePreemptionState, None);
-            SvcOutcome::Continue
+            Ok(SvcOutcome::Continue)
         }
-        _ => SvcOutcome::Continue,
+        _ => Ok(SvcOutcome::Continue),
     }
 }
 

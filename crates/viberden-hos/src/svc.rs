@@ -1850,12 +1850,30 @@ impl KernelState {
         size: ByteLen,
         permission: MemoryPermission,
     ) -> SvcResponse {
-        if size.get() == 0 {
+        if (addr.get() & GUEST_PAGE_MASK) != 0 {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+        if size.is_zero() || (size.get() & GUEST_PAGE_MASK) != 0 {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Some(end) = addr.get().checked_add(size.get()) else {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if end > self.page_table.address_limit() {
+            return SvcResponse::err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
         }
         if !permission.is_valid_user_reprotect() {
             return SvcResponse::err(ResultCode::KERNEL_INVALID_NEW_MEMORY_PERMISSION);
         }
+
+        let batch = match self
+            .page_table
+            .lock_transfer_memory_source(addr, size, permission)
+        {
+            Ok(b) => b,
+            Err(e) => return SvcResponse::err(e.to_result_code()),
+        };
+
         let Ok(obj_h) = self
             .objects
             .insert(KObject::TransferMemory(KTransferMemory {
@@ -1864,15 +1882,25 @@ impl KernelState {
                 permission,
             }))
         else {
+            let _ = self.page_table.unlock_transfer_memory_source(addr, size);
             return SvcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
         };
-        match self.insert_guest_handle(obj_h) {
-            Ok(gh) => SvcResponse::ok(SvcPayload::Handle(gh)),
+        let gh = match self.insert_guest_handle(obj_h) {
+            Ok(gh) => gh,
             Err(e) => {
                 let _ = self.objects.remove(obj_h);
-                SvcResponse::err(e.to_result_code())
+                let _ = self.page_table.unlock_transfer_memory_source(addr, size);
+                return SvcResponse::err(e.to_result_code());
             }
+        };
+        if let Err(e) = self.published_page_table.apply_batch(&batch) {
+            let _ = self.handle_table.remove(gh.raw());
+            let _ = self.object_ref_counts.remove(&obj_h);
+            let _ = self.objects.remove(obj_h);
+            let _ = self.page_table.unlock_transfer_memory_source(addr, size);
+            return SvcResponse::err(e.to_result_code());
         }
+        SvcResponse::ok_with_batch(SvcPayload::Handle(gh), batch)
     }
 
     fn dispatch_thread_svc(&mut self, caller: KernelObjectHandle, req: &SvcRequest) -> SvcResponse {
@@ -2422,12 +2450,12 @@ impl KernelState {
             return SvcResponse::ok(SvcPayload::None);
         }
 
-        let effect = self.reclaim_unreferenced_object(obj_h);
+        let (effect, mapping_batch) = self.reclaim_unreferenced_object(obj_h);
         SvcResponse {
             result: ResultCode::SUCCESS,
             payload: SvcPayload::None,
             effect,
-            mapping_batch: None,
+            mapping_batch,
         }
     }
 
@@ -2436,11 +2464,15 @@ impl KernelState {
     /// Returns [`SvcEffect::SessionClosed`] when a `KClientSession` is reclaimed,
     /// [`SvcEffect::ThreadReclaimed`] when an unstarted (`ThreadState::Created`) `KThread` is
     /// reclaimed, and [`SvcEffect::None`] otherwise.
-    fn reclaim_unreferenced_object(&mut self, obj_h: KernelObjectHandle) -> SvcEffect {
+    fn reclaim_unreferenced_object(
+        &mut self,
+        obj_h: KernelObjectHandle,
+    ) -> (SvcEffect, Option<MappingChangeBatch>) {
         let mut reclaim_object = false;
         let mut decrement_port = None;
         let mut decrement_thread_quota = false;
         let mut release_paired_readable = None;
+        let mut unlock_transfer_mem = None;
         let mut effect = SvcEffect::None;
 
         match self.objects.get(obj_h) {
@@ -2453,8 +2485,9 @@ impl KernelState {
                 reclaim_object = true;
                 release_paired_readable = Some(w.readable_event);
             }
-            Ok(KObject::TransferMemory(_)) => {
+            Ok(KObject::TransferMemory(trmem)) => {
                 reclaim_object = true;
+                unlock_transfer_mem = Some((trmem.address, trmem.size));
                 let _ = self.mapped_transfer_memories.remove(&obj_h);
             }
             Ok(
@@ -2490,8 +2523,18 @@ impl KernelState {
         if let Some(read_obj) = release_paired_readable {
             let _ = self.release_service_ref(read_obj);
         }
+        let mapping_batch = if let Some((addr, size)) = unlock_transfer_mem {
+            if let Ok(batch) = self.page_table.unlock_transfer_memory_source(addr, size) {
+                let _ = self.published_page_table.apply_batch(&batch);
+                Some(batch)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        effect
+        (effect, mapping_batch)
     }
 
     fn handle_connect_to_named_port(&mut self, name: &str) -> SvcResponse {
@@ -6052,6 +6095,158 @@ mod tests {
                     handle: tmem_gh.raw(),
                     addr: dst_va,
                     size: ByteLen::new(0x1000),
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn create_transfer_memory_validates_range_locks_and_unlocks_on_close() {
+        use crate::memory_types::MemoryAttribute;
+        use crate::page_table::{HOS_REGION_ALIGNMENT, ZeroedPhysicalReceipt};
+        use viberden_memory_model::KernelZeroKind;
+        use viberden_types::GuestPAddr;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let heap_va = k.page_table().heap_region().start;
+        let growth = k
+            .dispatch_svc(
+                main_t,
+                SvcRequest::SetHeapSize {
+                    size: ByteLen::new(HOS_REGION_ALIGNMENT),
+                },
+                None,
+            )
+            .effect;
+        let SvcEffect::HeapGrowthRequired { target_size, .. } = growth else {
+            panic!("expected HeapGrowthRequired");
+        };
+        let mut paddr_cursor = 0x8000_0000_u64;
+        let resv = k
+            .page_table_mut()
+            .begin_heap_growth(target_size, |delta| {
+                let p = GuestPAddr::new(paddr_cursor);
+                paddr_cursor = paddr_cursor.saturating_add(delta.get());
+                Some(p)
+            })
+            .unwrap();
+        let receipt = ZeroedPhysicalReceipt {
+            paddr: resv.inner.paddr,
+            len: resv.inner.len,
+            kind: KernelZeroKind::HeapGrowthZero,
+        };
+        let (_, commit_batch) = k.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+        k.published_page_table_mut()
+            .apply_batch(&commit_batch)
+            .unwrap();
+
+        // Validation order: unaligned addr, zero/unaligned size, overflow/limit.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateTransferMemory {
+                    addr: GuestVAddr::new(heap_va.get() + 0x100),
+                    size: ByteLen::new(0x1000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateTransferMemory {
+                    addr: heap_va,
+                    size: ByteLen::ZERO,
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateTransferMemory {
+                    addr: heap_va,
+                    size: ByteLen::new(0x1800),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateTransferMemory {
+                    addr: GuestVAddr::new(u64::MAX - 0xFFF),
+                    size: ByteLen::new(0x2000),
+                    permission: MemoryPermission::READ,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // Creating TransferMemory locks the source range and applies READ permission.
+        let create_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::CreateTransferMemory {
+                addr: heap_va,
+                size: ByteLen::new(0x2000),
+                permission: MemoryPermission::READ,
+            },
+            None,
+        );
+        assert_eq!(create_resp.result, ResultCode::SUCCESS);
+        let SvcPayload::Handle(tmem_gh) = create_resp.payload else {
+            panic!("expected transfer memory handle");
+        };
+        let (locked_info, _) = k.page_table().query_memory(heap_va);
+        assert_eq!(locked_info.attribute, MemoryAttribute::LOCKED);
+        assert_eq!(locked_info.permission, MemoryPermission::READ);
+
+        // SetHeapSize shrink is blocked while TransferMemory holds LOCKED on the range.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetHeapSize {
+                    size: ByteLen::ZERO,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_CURRENT_MEMORY
+        );
+
+        // Closing the TransferMemory handle unlocks the source range and restores READ_WRITE.
+        let close_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::CloseHandle {
+                handle: tmem_gh.raw(),
+            },
+            None,
+        );
+        assert_eq!(close_resp.result, ResultCode::SUCCESS);
+        let (unlocked_info, _) = k.page_table().query_memory(heap_va);
+        assert_eq!(unlocked_info.attribute, MemoryAttribute::NONE);
+        assert_eq!(unlocked_info.permission, MemoryPermission::READ_WRITE);
+
+        // SetHeapSize shrink now succeeds cleanly.
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetHeapSize {
+                    size: ByteLen::ZERO,
                 },
                 None,
             )

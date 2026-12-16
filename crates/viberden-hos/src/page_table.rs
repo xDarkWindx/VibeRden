@@ -2111,6 +2111,119 @@ impl KPageTable {
         Ok(runs)
     }
 
+    /// Validates `[addr, addr + size)` and locks it (`MemoryAttribute::LOCKED`, saving
+    /// `original_permission` and applying `perm`) for `svcCreateTransferMemory`.
+    pub fn lock_transfer_memory_source(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        perm: MemoryPermission,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            let eligible_state = matches!(
+                run.region.state,
+                MemoryState::Normal | MemoryState::CodeData | MemoryState::AliasCodeData
+            );
+            if !eligible_state
+                || run.region.permission != MemoryPermission::READ_WRITE
+                || run.region.attribute != MemoryAttribute::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end));
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.original_permission = entry.permission;
+                entry.permission = perm;
+                entry.attribute = entry.attribute.with(MemoryAttribute::LOCKED);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: perm,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
+    /// Unlocks a previously locked `KTransferMemory` source range `[addr, addr + size)`,
+    /// clearing `MemoryAttribute::LOCKED` and restoring `original_permission`.
+    pub fn unlock_transfer_memory_source(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        let runs = self.collect_mapped_runs(start, end)?;
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end));
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start)
+                && entry.attribute.contains(MemoryAttribute::LOCKED)
+            {
+                let restored = if entry.original_permission != MemoryPermission::NONE {
+                    entry.original_permission
+                } else {
+                    MemoryPermission::READ_WRITE
+                };
+                entry.attribute = entry.attribute.without(MemoryAttribute::LOCKED);
+                entry.permission = restored;
+                entry.original_permission = MemoryPermission::NONE;
+                va_updates.push(VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(run.va_start),
+                    len: ByteLen::new(run.len),
+                    paddr: run.paddr,
+                    perms: restored,
+                });
+                physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+            }
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
     /// Maps physical runs from a `KTransferMemory` object at `[addr, addr + total_size)` with
     /// `state` (`Transferred` or `SharedTransferred`) and `permission`.
     pub fn map_transfer_memory(
@@ -2128,6 +2241,25 @@ impl KPageTable {
                 addr,
                 len: ByteLen::ZERO,
             });
+        }
+        for run in runs {
+            if run.len.is_zero() {
+                return Err(PageTableError::EmptyRange);
+            }
+            if (run.len.get() & GUEST_PAGE_MASK) != 0 {
+                return Err(PageTableError::MisalignedSize {
+                    size: run.len,
+                    required_align: GUEST_PAGE_SIZE,
+                });
+            }
+            if (run.paddr.get() & GUEST_PAGE_MASK) != 0
+                || run.paddr.get().checked_add(run.len.get()).is_none()
+            {
+                return Err(PageTableError::PhysicalOverflow {
+                    paddr: run.paddr,
+                    len: run.len,
+                });
+            }
         }
         let total_bytes = runs
             .iter()
@@ -5055,5 +5187,78 @@ mod tests {
         published.apply_batch(&unmap_batch).unwrap();
         let (free_info, _) = pt.query_memory(tmem_va);
         assert_eq!(free_info.state(), Some(MemoryState::Free));
+    }
+
+    #[test]
+    fn map_transfer_memory_validates_all_runs_before_mutating_regions() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        let tmem_va = pt.kernel_map_region().end().unwrap();
+        let epoch_before = pt.epoch();
+        let regions_before = pt.stats().region_count;
+
+        let bad_runs = [
+            VaTranslation {
+                paddr: GuestPAddr::new(0x9000_0000),
+                len: ByteLen::new(0x1000),
+                permission: MemoryPermission::READ_WRITE,
+                epoch: epoch_before,
+            },
+            VaTranslation {
+                paddr: GuestPAddr::new(0x9000_1000),
+                len: ByteLen::ZERO,
+                permission: MemoryPermission::READ_WRITE,
+                epoch: epoch_before,
+            },
+        ];
+        assert!(matches!(
+            pt.map_transfer_memory(
+                tmem_va,
+                &bad_runs,
+                MemoryState::Transferred,
+                MemoryPermission::READ_WRITE,
+            ),
+            Err(PageTableError::EmptyRange)
+        ));
+        assert_eq!(pt.epoch(), epoch_before);
+        assert_eq!(pt.stats().region_count, regions_before);
+        assert_eq!(pt.query_memory(tmem_va).0.state(), Some(MemoryState::Free));
+
+        let unaligned_paddr = [VaTranslation {
+            paddr: GuestPAddr::new(0x9000_0800),
+            len: ByteLen::new(0x1000),
+            permission: MemoryPermission::READ_WRITE,
+            epoch: epoch_before,
+        }];
+        assert!(matches!(
+            pt.map_transfer_memory(
+                tmem_va,
+                &unaligned_paddr,
+                MemoryState::Transferred,
+                MemoryPermission::READ_WRITE,
+            ),
+            Err(PageTableError::PhysicalOverflow { .. })
+        ));
+        assert_eq!(pt.epoch(), epoch_before);
+
+        let overflow_paddr = [VaTranslation {
+            paddr: GuestPAddr::new(u64::MAX - 0xFFF),
+            len: ByteLen::new(0x2000),
+            permission: MemoryPermission::READ_WRITE,
+            epoch: epoch_before,
+        }];
+        assert!(matches!(
+            pt.map_transfer_memory(
+                tmem_va,
+                &overflow_paddr,
+                MemoryState::Transferred,
+                MemoryPermission::READ_WRITE,
+            ),
+            Err(PageTableError::PhysicalOverflow { .. })
+        ));
+        assert_eq!(pt.epoch(), epoch_before);
     }
 }

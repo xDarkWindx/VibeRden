@@ -112,7 +112,9 @@ impl Fx {
             n.set_video_backend(Arc::new(Synthetic));
             for (slot, &(id, preference, size)) in pools.iter().enumerate() {
                 let memory_id = n.nvmap_mut().create_handle_u64(size).unwrap();
-                let va = heap.get() + 0x10000 * (slot as u64 + 1);
+                let va = heap.get().saturating_add(
+                    0x10000_u64.saturating_mul(u64::try_from(slot).unwrap().saturating_add(1)),
+                );
                 assert_eq!(n.nvmap_mut().alloc_native(memory_id, va), NvResult::Success);
                 entries.push(NativeImageEntry {
                     id,

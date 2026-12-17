@@ -4092,6 +4092,15 @@ fn session_needs_recreate_for_samples(
     current != target
 }
 
+fn should_publish_resident_snapshot(
+    is_err: bool,
+    session_recreated: bool,
+    before_rev: Option<u64>,
+    after_rev: Option<u64>,
+) -> bool {
+    is_err || session_recreated || after_rev != before_rev
+}
+
 impl WorkerState {
     fn save_pipeline_cache_if_configured(&self) {
         let (Some(path), Some(session)) = (
@@ -4124,9 +4133,45 @@ impl WorkerState {
         }
     }
 
+    fn sync_depth_diagnostics(&self, emulated_d24_override: Option<bool>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        self.depth_reconfigures
+            .store(session.depth_reconfigure_count(), Ordering::Relaxed);
+        self.d24_emulated_via_d32_count
+            .store(session.d24_emulated_via_d32_count(), Ordering::Relaxed);
+        if let Some(is_emu) = emulated_d24_override {
+            self.d24_emulated_via_d32.store(is_emu, Ordering::Relaxed);
+        }
+        let session_logs = session.depth_fallback_logs();
+        if !session_logs.is_empty() {
+            let mut logs = self
+                .depth_fallback_logs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            merge_depth_fallback_logs(&mut logs, session_logs);
+        }
+    }
+
     fn ensure_session(
         &mut self,
         target: &ActiveSessionKey,
+    ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        self.ensure_session_inner(target, true)
+    }
+
+    fn ensure_session_resident(
+        &mut self,
+        target: &ActiveSessionKey,
+    ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
+        self.ensure_session_inner(target, false)
+    }
+
+    fn ensure_session_inner(
+        &mut self,
+        target: &ActiveSessionKey,
+        reconfigure: bool,
     ) -> Result<&mut Maxwell3dVkSession, VkBackendError> {
         let first_fmt = *target
             .formats
@@ -4140,6 +4185,7 @@ impl WorkerState {
                 let _ = old.finish()?;
             }
             self.mirror_epoch.fetch_add(1, Ordering::Release);
+            self.publish_dirty_surfaces();
         }
         if self.config.resolution_scale != ResolutionScale::Native {
             return Err(VkBackendError::UnsupportedPacket(
@@ -4182,9 +4228,15 @@ impl WorkerState {
                 }
                 session_cfg.initial_pipeline_cache = blob;
             }
-            session_cfg.depth_format = target
-                .depth_format
-                .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
+            // Resident mode uses `depth_target` only as an unused dummy attachment when ZETA is
+            // unbound, so keep it on native D32S8 rather than triggering D24 emulation on dummy creation.
+            session_cfg.depth_format = if reconfigure {
+                target
+                    .depth_format
+                    .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint)
+            } else {
+                MaxwellDepthFormat::D32SfloatS8Uint
+            };
             session_cfg.sample_count = target.sample_count;
             session_cfg.residency_mode = self.config.residency_mode;
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
@@ -4205,33 +4257,29 @@ impl WorkerState {
             self.session = Some(session);
             self.sync_swapchain_stats();
         }
-        let session = self
-            .session
+        if reconfigure {
+            let emulated_d24 = {
+                let session =
+                    self.session
+                        .as_mut()
+                        .ok_or(VkBackendError::RecorderStateViolation(
+                            "missing_active_vk_session",
+                        ))?;
+                session.reconfigure_targets(
+                    target.width,
+                    target.height,
+                    &target.formats,
+                    target.depth_format,
+                )?;
+                session.is_d24_emulated_via_d32()
+            };
+            self.sync_depth_diagnostics(Some(emulated_d24));
+        }
+        self.session
             .as_mut()
             .ok_or(VkBackendError::RecorderStateViolation(
                 "missing_active_vk_session",
-            ))?;
-        session.reconfigure_targets(
-            target.width,
-            target.height,
-            &target.formats,
-            target.depth_format,
-        )?;
-        self.depth_reconfigures
-            .store(session.depth_reconfigure_count(), Ordering::Relaxed);
-        self.d24_emulated_via_d32_count
-            .store(session.d24_emulated_via_d32_count(), Ordering::Relaxed);
-        self.d24_emulated_via_d32
-            .store(session.is_d24_emulated_via_d32(), Ordering::Relaxed);
-        let session_logs = session.depth_fallback_logs();
-        if !session_logs.is_empty() {
-            let mut logs = self
-                .depth_fallback_logs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            merge_depth_fallback_logs(&mut logs, session_logs);
-        }
-        Ok(session)
+            ))
     }
 
     fn handle_clear(
@@ -4420,7 +4468,7 @@ impl WorkerState {
         zeta: Option<&WorkerResidentClearZetaReq>,
         force_flush: bool,
     ) -> Result<ResidentClearResult, VkBackendError> {
-        let session = self.ensure_session(target)?;
+        let session = self.ensure_session_resident(target)?;
         let c_arg = color.map(|c| ResidentClearColorReq {
             key: c.key.clone(),
             vk_format: c.vk_format,
@@ -4446,6 +4494,11 @@ impl WorkerState {
         });
         let (cid, zid, dirty_count) =
             session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref(), force_flush)?;
+        let emulated_d24 = zeta.map(|z| {
+            z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
+                && !session.device_limits().d24_unorm_s8_supported
+        });
+        self.sync_depth_diagnostics(emulated_d24);
         Ok((cid, zid, dirty_count))
     }
 
@@ -4454,7 +4507,7 @@ impl WorkerState {
         req: &mut WorkerResidentDrawReq,
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
-        let session = self.ensure_session(&req.target)?;
+        let session = self.ensure_session_resident(&req.target)?;
         let textures: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)> = req
             .normal_textures
             .iter()
@@ -4518,6 +4571,7 @@ impl WorkerState {
         let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
         let rts = std::mem::take(&mut req.rts);
         let zeta = req.zeta.take();
+        let zeta_depth_fmt = zeta.as_ref().map(|z| z.depth_format);
         let resident_textures = std::mem::take(&mut req.resident_textures);
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
@@ -4546,12 +4600,17 @@ impl WorkerState {
         let pipelines_evicted = session.pipelines_evicted();
         let ssbo_dirty = session.ssbo_conservative_dirty_bytes();
         let oob_draws = session.oob_vertex_index_draws();
+        let emulated_d24 = zeta_depth_fmt.is_some_and(|df| {
+            df == MaxwellDepthFormat::D24UnormS8Uint
+                && !session.device_limits().d24_unorm_s8_supported
+        });
         self.pipelines_evicted
             .store(pipelines_evicted, Ordering::Relaxed);
         self.ssbo_conservative_dirty_bytes
             .store(ssbo_dirty, Ordering::Relaxed);
         self.oob_vertex_index_draws
             .store(oob_draws, Ordering::Relaxed);
+        self.sync_depth_diagnostics(Some(emulated_d24));
         Ok(out)
     }
 
@@ -4559,14 +4618,8 @@ impl WorkerState {
         &mut self,
         req: WorkerResidentBlit2dReq,
     ) -> Result<Option<ResidentBlit2dResult>, VkBackendError> {
-        // Reuse the active session without reconfiguring render targets so alternating 3D draws
-        // and 2D blits share the same command-buffer batch instead of flushing on every transition.
-        let session = if let Some(ref mut s) = self.session {
-            s
-        } else {
-            self.ensure_session(&req.target)?
-        };
-        let res = session.resident_blit_2d(
+        let session = self.ensure_session_resident(&req.target)?;
+        session.resident_blit_2d(
             &ResidentBlit2dReq {
                 src_key: req.src_key,
                 src_vk_format: req.src_vk_format,
@@ -4585,13 +4638,23 @@ impl WorkerState {
                 filter: req.filter,
             },
             req.force_flush,
-        );
+        )
+    }
+
+    fn current_snapshot_rev(&self) -> Option<u64> {
+        self.session
+            .as_ref()
+            .map(|s| s.resident_surfaces().snapshot_revision())
+    }
+
+    fn finish_resident_op(&self, before_rev: Option<u64>, before_epoch: u64, is_err: bool) {
         self.sync_resident_batch_flushes();
-        if matches!(res, Ok(Some(_))) {
+        let after_rev = self.current_snapshot_rev();
+        let session_recreated = self.mirror_epoch.load(Ordering::Relaxed) != before_epoch;
+        if should_publish_resident_snapshot(is_err, session_recreated, before_rev, after_rev) {
             self.mirror_epoch.fetch_add(1, Ordering::Release);
             self.publish_dirty_surfaces();
         }
-        res
     }
 
     fn sync_resident_batch_flushes(&self) {
@@ -4723,11 +4786,13 @@ impl WorkerState {
     }
 
     fn handle_flush_pending_batch(&mut self) -> Result<(), VkBackendError> {
+        let before_rev = self.current_snapshot_rev();
+        let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
         let res = match self.session.as_mut() {
             Some(s) => s.flush_pending_batch(),
             None => Ok(()),
         };
-        self.sync_resident_batch_flushes();
+        self.finish_resident_op(before_rev, before_epoch, res.is_err());
         res
     }
 
@@ -4759,9 +4824,12 @@ impl WorkerState {
     fn handle_msg(&mut self, msg: WorkerMsg) -> bool {
         match msg {
             WorkerMsg::QueryDeviceCaps { target, reply } => {
-                let res = self
-                    .ensure_session(&target)
-                    .map(|s| s.device_limits().to_shader_device_caps());
+                let res = if self.config.residency_mode == GpuResidencyMode::Exact {
+                    self.ensure_session(&target)
+                } else {
+                    self.ensure_session_resident(&target)
+                }
+                .map(|s| s.device_limits().to_shader_device_caps());
                 let _ = reply.send(res);
             }
             WorkerMsg::Clear {
@@ -4797,15 +4865,15 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_clear(
                     &target,
                     color.as_deref(),
                     zeta.as_deref(),
                     force_flush,
                 );
-                self.sync_resident_batch_flushes();
-                self.mirror_epoch.fetch_add(1, Ordering::Release);
-                self.publish_dirty_surfaces();
+                self.finish_resident_op(before_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentDraw {
@@ -4813,14 +4881,18 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
-                self.sync_resident_batch_flushes();
-                self.mirror_epoch.fetch_add(1, Ordering::Release);
-                self.publish_dirty_surfaces();
+                self.finish_resident_op(before_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
-                let _ = reply.send(self.handle_resident_blit_2d(*req));
+                let before_rev = self.current_snapshot_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self.handle_resident_blit_2d(*req);
+                self.finish_resident_op(before_rev, before_epoch, res.is_err());
+                let _ = reply.send(res);
             }
             WorkerMsg::FlushPendingBatch { reply } => {
                 let _ = reply.send(self.handle_flush_pending_batch());
@@ -9571,6 +9643,7 @@ impl VkMaxwell3dSink {
             };
             resident_rts.push(ResidentRtAttachmentReq {
                 key: key.clone(),
+                rt_format: *fmt,
                 vk_format,
                 initial_pixels,
                 packing_meta: ResidentSurfacePackingMeta::Color {
@@ -28227,5 +28300,527 @@ mod tests {
             (128, 128)
         );
         win.destroy();
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end mixed-RT, depth-only, and high-water dummy growth parity test"
+    )]
+    fn resident_mixed_rt_formats_sizes_and_depth_only_zero_flushes_and_exact_parity() {
+        let (rt64_va, rt32_va, rt96_va, zeta64_va, prog_va, vb_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+            0x0050_0000u64,
+            0x0060_0000u64,
+        );
+        let rt64_bytes = 64 * 64 * 4;
+        let rt32_bytes = 32 * 32 * 8; // R16G16B16A16Float = 8 BPP
+        let rt96_bytes = 96 * 96 * 4;
+        let zeta64_bytes = 64 * 64 * 4;
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let make_solid_fs = |rgba: [f32; 4]| {
+            build_shader_stream(
+                MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+                &[
+                    enc_mov32i(0, rgba[0].to_bits()),
+                    enc_mov32i(1, rgba[1].to_bits()),
+                    enc_mov32i(2, rgba[2].to_bits()),
+                    enc_mov32i(3, rgba[3].to_bits()),
+                    enc_exit(),
+                ],
+            )
+        };
+        let fs_green = make_solid_fs([0.0, 1.0, 0.0, 1.0]);
+        let fs_half_blue = make_solid_fs([0.0, 0.0, 1.0, 0.5]);
+        let fs_hdr = make_solid_fs([0.75, 0.25, 0.5, 1.0]);
+
+        let make_tri_vb = |z: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(3 * 16);
+            for (x, y) in [
+                (-1.0_f32, -1.0_f32),
+                (3.0_f32, -1.0_f32),
+                (-1.0_f32, 3.0_f32),
+            ] {
+                for f in [x, y, z, 1.0_f32] {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            out
+        };
+        let vb_near = make_tri_vb(0.25);
+        let vb_mid = make_tri_vb(0.5);
+
+        let setup_bus = |bus: &mut ResidentTestBus| {
+            bus.inner.map_zero(rt64_va, rt64_bytes);
+            bus.inner.map_zero(rt32_va, rt32_bytes);
+            bus.inner.map_zero(rt96_va, rt96_bytes);
+            bus.inner.map_zero(zeta64_va, zeta64_bytes);
+            bus.inner.write_bytes(prog_va, &vs);
+            bus.inner.write_bytes(prog_va + 0x400, &fs_green);
+            bus.inner.write_bytes(prog_va + 0x800, &fs_half_blue);
+            bus.inner.write_bytes(prog_va + 0xC00, &fs_hdr);
+            bus.inner.write_bytes(vb_va, &vb_near);
+            bus.inner.write_bytes(vb_va + 0x100, &vb_mid);
+        };
+
+        let rt64 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt64_va),
+            width: 64 * 4,
+            height: 64,
+            depth: 1,
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt64_va), ByteLen::new(rt64_bytes as u64))
+                .unwrap(),
+        };
+        let rt32_f16 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt32_va),
+            width: 32 * 8,
+            height: 32,
+            depth: 1,
+            format: MaxwellRtFormat::R16G16B16A16Float.raw(),
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt32_va), ByteLen::new(rt32_bytes as u64))
+                .unwrap(),
+        };
+        let rt96 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt96_va),
+            width: 96 * 4,
+            height: 96,
+            depth: 1,
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt96_va), ByteLen::new(rt96_bytes as u64))
+                .unwrap(),
+        };
+        let zeta64 = viberden_gpu_core::Maxwell3dZetaTarget {
+            address: GpuVAddr::new(zeta64_va),
+            width: 64,
+            height: 64,
+            depth: 1,
+            format: 0x14, // S8Z24Unorm -> D24UnormS8Uint
+            layout: Maxwell3dSurfaceLayout::Linear,
+            enabled: true,
+            range: GpuVAddrRange::new(GpuVAddr::new(zeta64_va), ByteLen::new(zeta64_bytes as u64))
+                .unwrap(),
+        };
+
+        let make_clear = |rt: Option<Maxwell3dRenderTarget>,
+                          zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+                          color: [f32; 4],
+                          depth: Option<f32>| {
+            Maxwell3dClearSnapshot {
+                rt_index: 0,
+                layer: 0,
+                rt,
+                zeta,
+                clear_color: color,
+                clear_color_bits: [0; 4],
+                clear_depth: depth.unwrap_or(1.0),
+                clear_stencil: 0,
+                clear_r: rt.is_some(),
+                clear_g: rt.is_some(),
+                clear_b: rt.is_some(),
+                clear_a: rt.is_some(),
+                clear_z: depth.is_some(),
+                clear_s: depth.is_some(),
+                scissor: None,
+                window_origin: Maxwell3dWindowOrigin::default(),
+                surface_clip: Maxwell3dSurfaceClip::default(),
+                framebuffer_srgb: false,
+            }
+        };
+
+        let make_draw = |rt: Option<Maxwell3dRenderTarget>,
+                         zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+                         w: u16,
+                         h: u16,
+                         fs_off: u64,
+                         vb_off: u64,
+                         blend_enable: bool,
+                         depth_enable: bool| {
+            let mut cmd = sample_draw_snapshot(rt.unwrap_or(rt64));
+            if let Some(r) = rt {
+                cmd.rt0 = Some(r);
+                cmd.render_targets = vec![Some(r)];
+            } else {
+                cmd.rt0 = None;
+                cmd.render_targets = Vec::new();
+            }
+            cmd.zeta = zeta;
+            cmd.depth_state.test_enable = depth_enable;
+            cmd.depth_state.write_enable = depth_enable;
+            cmd.depth_state.compare_func = 0x201; // Less
+            cmd.blend_state.enable = blend_enable;
+            cmd.blend_state.src_color_factor = 0x5; // SrcAlpha
+            cmd.blend_state.dst_color_factor = 0x6; // OneMinusSrcAlpha
+            cmd.blend_state.src_alpha_factor = 2; // One
+            cmd.blend_state.dst_alpha_factor = 1; // Zero
+            cmd.blend_states[0] = cmd.blend_state;
+            cmd.vertex_program.gpu_va = GpuVAddr::new(prog_va);
+            cmd.fragment_program.gpu_va = GpuVAddr::new(prog_va + fs_off);
+            let vb_addr = vb_va + vb_off;
+            cmd.vertex_streams = vec![Maxwell3dVertexStream {
+                index: 0,
+                gpu_va: GpuVAddr::new(vb_addr),
+                limit: GpuVAddr::new(vb_addr + 47),
+                stride: 16,
+                divisor: 0,
+                instanced: false,
+                range: GpuVAddrRange::new(GpuVAddr::new(vb_addr), ByteLen::new(48)).unwrap(),
+            }];
+            cmd.vertex_attribs = vec![Maxwell3dVertexAttrib {
+                location: 0,
+                stream: 0,
+                offset: 0,
+                format: 7,
+                size: 0x01,
+                bgra: false,
+                constant: false,
+            }];
+            cmd.viewport.scale = [f32::from(w) * 0.5, f32::from(h) * 0.5, 1.0];
+            cmd.viewport.translate = [f32::from(w) * 0.5, f32::from(h) * 0.5, 0.0];
+            cmd.viewport.clip.width = w;
+            cmd.viewport.clip.height = h;
+            cmd.scissor.max_x = w;
+            cmd.scissor.max_y = h;
+            cmd
+        };
+
+        let clear_64_z = make_clear(Some(rt64), Some(zeta64), [1.0, 0.0, 0.0, 1.0], Some(0.75));
+        let draw_64_z = make_draw(Some(rt64), Some(zeta64), 64, 64, 0x400, 0x100, false, true);
+        let clear_32_f16 = make_clear(Some(rt32_f16), None, [0.0, 0.0, 0.0, 1.0], None);
+        let draw_32_f16 = make_draw(Some(rt32_f16), None, 32, 32, 0xC00, 0x0, false, false);
+        let draw_64_blend_noz = make_draw(Some(rt64), None, 64, 64, 0x800, 0x0, true, false);
+
+        // 1. Run mixed-format, mixed-size sequence on Exact oracle.
+        let mut exact_bus = ResidentTestBus::new(0xE_0000_0000);
+        setup_bus(&mut exact_bus);
+        let mut exact_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Exact,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        exact_sink.clear(&clear_64_z, &mut exact_bus).unwrap();
+        exact_sink.draw(&draw_64_z, &mut exact_bus).unwrap();
+        exact_sink.clear(&clear_32_f16, &mut exact_bus).unwrap();
+        exact_sink.draw(&draw_32_f16, &mut exact_bus).unwrap();
+        exact_sink.draw(&draw_64_blend_noz, &mut exact_bus).unwrap();
+        let exact_report = exact_sink.finish().unwrap();
+        assert_eq!(exact_report.error_count, 0, "{:?}", exact_report.messages);
+
+        let mut exact_rt64 = vec![0u8; rt64_bytes];
+        let mut exact_rt32 = vec![0u8; rt32_bytes];
+        let mut exact_zeta64 = vec![0u8; zeta64_bytes];
+        exact_bus
+            .read_gpu(GpuVAddr::new(rt64_va), &mut exact_rt64)
+            .unwrap();
+        exact_bus
+            .read_gpu(GpuVAddr::new(rt32_va), &mut exact_rt32)
+            .unwrap();
+        exact_bus
+            .read_gpu(GpuVAddr::new(zeta64_va), &mut exact_zeta64)
+            .unwrap();
+
+        // 2. Run the exact same mixed-format, mixed-size sequence in Resident mode.
+        let mut res_bus = ResidentTestBus::new(0xE_1000_0000);
+        setup_bus(&mut res_bus);
+        let mut res_sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        res_sink.clear(&clear_64_z, &mut res_bus).unwrap();
+        res_sink.draw(&draw_64_z, &mut res_bus).unwrap();
+        res_sink.clear(&clear_32_f16, &mut res_bus).unwrap();
+        res_sink.draw(&draw_32_f16, &mut res_bus).unwrap();
+        res_sink.draw(&draw_64_blend_noz, &mut res_bus).unwrap();
+
+        // Zero spurious flushes across 64x64 RGBA8+D24S8 -> 32x32 RGBA16F(no-Z) -> 64x64 RGBA8(no-Z)!
+        assert_eq!(
+            res_sink.resident_batch_flushes(),
+            0,
+            "switching RT sizes/formats must not flush the pending resident batch"
+        );
+
+        let landed = res_sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut res_bus)
+            .unwrap();
+        assert_eq!(landed, 3);
+        assert_eq!(res_sink.resident_batch_flushes(), 1);
+
+        let mut res_rt64 = vec![0u8; rt64_bytes];
+        let mut res_rt32 = vec![0u8; rt32_bytes];
+        let mut res_zeta64 = vec![0u8; zeta64_bytes];
+        res_bus
+            .read_gpu(GpuVAddr::new(rt64_va), &mut res_rt64)
+            .unwrap();
+        res_bus
+            .read_gpu(GpuVAddr::new(rt32_va), &mut res_rt32)
+            .unwrap();
+        res_bus
+            .read_gpu(GpuVAddr::new(zeta64_va), &mut res_zeta64)
+            .unwrap();
+        assert_eq!(res_rt64, exact_rt64);
+        assert_eq!(res_rt32, exact_rt32);
+        assert_eq!(res_zeta64, exact_zeta64);
+
+        // 3. Depth-only draw (no color RT) into 64x64 D24S8 at z=0.25 (< 0.5) must batch with 0 flushes.
+        let draw_depth_only = make_draw(None, Some(zeta64), 64, 64, 0x400, 0x0, false, true);
+        res_sink.draw(&draw_depth_only, &mut res_bus).unwrap();
+        assert_eq!(res_sink.resident_batch_flushes(), 1);
+
+        // 4. Grow-only dummy depth target: drawing to a larger 96x96 RT with no depth grows dummy depth
+        //    once, then alternating 96x96 -> 32x32 -> 64x64 -> 96x96 produces ZERO additional flushes.
+        let clear_96 = make_clear(Some(rt96), None, [0.25, 0.5, 0.75, 1.0], None);
+        let draw_96_noz = make_draw(Some(rt96), None, 96, 96, 0x400, 0x0, false, false);
+        res_sink.clear(&clear_96, &mut res_bus).unwrap();
+        res_sink.draw(&draw_96_noz, &mut res_bus).unwrap();
+        let flushes_after_grow = res_sink.resident_batch_flushes();
+        assert_eq!(
+            flushes_after_grow, 2,
+            "one grow-only flush for 96x96 dummy depth"
+        );
+
+        res_sink.draw(&draw_32_f16, &mut res_bus).unwrap();
+        res_sink.draw(&draw_64_blend_noz, &mut res_bus).unwrap();
+        res_sink.draw(&draw_96_noz, &mut res_bus).unwrap();
+        res_sink.draw(&draw_depth_only, &mut res_bus).unwrap();
+        assert_eq!(
+            res_sink.resident_batch_flushes(),
+            flushes_after_grow,
+            "once dummy targets reach 96x96 high-water mark, alternating sizes/formats must not flush"
+        );
+
+        res_sink
+            .land_handle()
+            .land_all_dirty_surfaces(&mut res_bus)
+            .unwrap();
+        let mut landed_z = vec![0u8; 4];
+        res_bus
+            .read_gpu(GpuVAddr::new(zeta64_va), &mut landed_z)
+            .unwrap();
+        let z24 = u32::from_le_bytes(landed_z.try_into().unwrap()) >> 8;
+        assert_eq!(
+            z24,
+            super::f32_to_z24(0.25_f32),
+            "depth-only draw must update resident ZETA to z=0.25"
+        );
+
+        let res_report = res_sink.finish().unwrap();
+        assert_eq!(res_report.error_count, 0, "{:?}", res_report.messages);
+        assert_eq!(res_report.warning_count, 0, "{:?}", res_report.messages);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sets up two resident RTs and verifies steady-state mirror_epoch stability across clears, draws, landing, and re-dirtying"
+    )]
+    fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
+        let (rt0_va, rt1_va, prog_va, vb_va) = (
+            0x0010_0000u64,
+            0x0020_0000u64,
+            0x0030_0000u64,
+            0x0040_0000u64,
+        );
+        let rt0_bytes = 32 * 32 * 4;
+        let rt1_bytes = 16 * 16 * 8;
+
+        let vs = build_shader_stream(
+            MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]),
+            &[enc_ald(0, 0x80, 3), enc_ast(0, 0x70, 3), enc_exit()],
+        );
+        let fs = build_shader_stream(
+            MaxwellHeader::synthetic_fragment(&[], 0xF, false),
+            &[
+                enc_mov32i(0, 0.25_f32.to_bits()),
+                enc_mov32i(1, 0.5_f32.to_bits()),
+                enc_mov32i(2, 0.75_f32.to_bits()),
+                enc_mov32i(3, 1.0_f32.to_bits()),
+                enc_exit(),
+            ],
+        );
+        let mut vb = Vec::with_capacity(48);
+        for (x, y) in [
+            (-1.0_f32, -1.0_f32),
+            (3.0_f32, -1.0_f32),
+            (-1.0_f32, 3.0_f32),
+        ] {
+            for f in [x, y, 0.0_f32, 1.0_f32] {
+                vb.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let mut bus = ResidentTestBus::new(0xF_0000_0000);
+        bus.inner.map_zero(rt0_va, rt0_bytes);
+        bus.inner.map_zero(rt1_va, rt1_bytes);
+        bus.inner.write_bytes(prog_va, &vs);
+        bus.inner.write_bytes(prog_va + 0x400, &fs);
+        bus.inner.write_bytes(vb_va, &vb);
+
+        let rt0 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt0_va),
+            width: 32 * 4,
+            height: 32,
+            depth: 1,
+            format: MaxwellRtFormat::A8B8G8R8Unorm.raw(),
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt0_va), ByteLen::new(rt0_bytes as u64))
+                .unwrap(),
+        };
+        let rt1 = Maxwell3dRenderTarget {
+            slot: 0,
+            address: GpuVAddr::new(rt1_va),
+            width: 16 * 8,
+            height: 16,
+            depth: 1,
+            format: MaxwellRtFormat::R16G16B16A16Float.raw(),
+            layout: Maxwell3dSurfaceLayout::Linear,
+            range: GpuVAddrRange::new(GpuVAddr::new(rt1_va), ByteLen::new(rt1_bytes as u64))
+                .unwrap(),
+        };
+        let make_clear = |rt: Maxwell3dRenderTarget, c: [f32; 4]| Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(rt),
+            zeta: None,
+            clear_color: c,
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor: None,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        };
+        let make_draw = |rt: Maxwell3dRenderTarget, w: u16, h: u16| {
+            let mut cmd = sample_draw_snapshot(rt);
+            cmd.vertex_program.gpu_va = GpuVAddr::new(prog_va);
+            cmd.fragment_program.gpu_va = GpuVAddr::new(prog_va + 0x400);
+            cmd.vertex_streams = vec![Maxwell3dVertexStream {
+                index: 0,
+                gpu_va: GpuVAddr::new(vb_va),
+                limit: GpuVAddr::new(vb_va + 47),
+                stride: 16,
+                divisor: 0,
+                instanced: false,
+                range: GpuVAddrRange::new(GpuVAddr::new(vb_va), ByteLen::new(48)).unwrap(),
+            }];
+            cmd.vertex_attribs = vec![Maxwell3dVertexAttrib {
+                location: 0,
+                stream: 0,
+                offset: 0,
+                format: 7,
+                size: 0x01,
+                bgra: false,
+                constant: false,
+            }];
+            cmd.viewport.scale = [f32::from(w) * 0.5, f32::from(h) * 0.5, 1.0];
+            cmd.viewport.translate = [f32::from(w) * 0.5, f32::from(h) * 0.5, 0.0];
+            cmd.viewport.clip.width = w;
+            cmd.viewport.clip.height = h;
+            cmd.scissor.max_x = w;
+            cmd.scissor.max_y = h;
+            cmd
+        };
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: viberden_policy::GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+
+        // Cold clears insert RT0 and RT1 and mark both dirty; one subsequent draw warms the cache.
+        sink.clear(&make_clear(rt0, [1.0, 0.0, 0.0, 1.0]), &mut bus)
+            .unwrap();
+        sink.clear(&make_clear(rt1, [0.0, 1.0, 0.0, 1.0]), &mut bus)
+            .unwrap();
+        let draw_rt0 = make_draw(rt0, 32, 32);
+        let draw_rt1 = make_draw(rt1, 16, 16);
+        sink.draw(&draw_rt0, &mut bus).unwrap();
+
+        let steady_epoch = sink.mirror_epoch.load(Ordering::Acquire);
+        assert_eq!(sink.cached_mirror_epoch, steady_epoch);
+
+        // Steady-state alternating clears and draws on already-dirty RTs must NOT bump mirror_epoch.
+        for _ in 0..8 {
+            sink.clear(&make_clear(rt0, [0.2, 0.4, 0.6, 1.0]), &mut bus)
+                .unwrap();
+            sink.draw(&draw_rt0, &mut bus).unwrap();
+            sink.clear(&make_clear(rt1, [0.6, 0.4, 0.2, 1.0]), &mut bus)
+                .unwrap();
+            sink.draw(&draw_rt1, &mut bus).unwrap();
+        }
+        assert_eq!(
+            sink.mirror_epoch.load(Ordering::Acquire),
+            steady_epoch,
+            "steady-state ops on already-dirty resident RTs must not invalidate cached snapshots"
+        );
+        assert_eq!(sink.cached_mirror_epoch, steady_epoch);
+        assert_eq!(sink.resident_batch_flushes(), 0);
+
+        // Landing marks surfaces clean -> mirror_epoch MUST advance.
+        assert_eq!(
+            sink.land_handle()
+                .land_all_dirty_surfaces(&mut bus)
+                .unwrap(),
+            2
+        );
+        let epoch_after_land = sink.mirror_epoch.load(Ordering::Acquire);
+        assert!(epoch_after_land > steady_epoch);
+
+        // Re-clearing a now-clean RT transitions dirty_on_gpu false -> true -> mirror_epoch MUST advance.
+        sink.clear(&make_clear(rt0, [0.5, 0.5, 0.5, 1.0]), &mut bus)
+            .unwrap();
+        assert!(sink.mirror_epoch.load(Ordering::Acquire) > epoch_after_land);
+
+        // Pure snapshot-publish predicate covers error, session recreation, and revision change.
+        assert!(!super::should_publish_resident_snapshot(
+            false,
+            false,
+            Some(5),
+            Some(5)
+        ));
+        assert!(super::should_publish_resident_snapshot(
+            true,
+            false,
+            Some(5),
+            Some(5)
+        ));
+        assert!(super::should_publish_resident_snapshot(
+            false,
+            true,
+            Some(5),
+            Some(5)
+        ));
+        assert!(super::should_publish_resident_snapshot(
+            false,
+            false,
+            Some(5),
+            Some(6)
+        ));
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(report.warning_count, 0, "{:?}", report.messages);
     }
 }

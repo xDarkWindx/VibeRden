@@ -5585,7 +5585,7 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) view_type: vk::ImageViewType,
 }
 
-const MAX_BATCHED_RESIDENT_OPS: u32 = 16;
+const MAX_BATCHED_RESIDENT_OPS: u32 = 64;
 const MIN_BATCH_RING_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 
 type PendingCoherenceCommit = (
@@ -5679,6 +5679,7 @@ type ZetaUploadBufs = (
 /// Per-RT attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentRtAttachmentReq {
     pub(crate) key: ResidentSurfaceKey,
+    pub(crate) rt_format: MaxwellRtFormat,
     pub(crate) vk_format: vk::Format,
     pub(crate) initial_pixels: Option<Vec<u8>>,
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
@@ -5914,6 +5915,7 @@ pub struct Maxwell3dVkSession {
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_surfaces: ResidentSurfaceTable,
+    format_blend_cache: HashMap<vk::Format, bool>,
     unkeyed_texture_seq: u64,
     sampler_cache: HashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
     sampler_seq: u64,
@@ -6135,6 +6137,8 @@ impl Maxwell3dVkSession {
             &mut d24_emulated_via_d32_count,
             &mut depth_fallback_logs,
         );
+        let mut format_blend_cache = HashMap::new();
+        format_blend_cache.insert(target.vk_format, target.supports_blend);
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -6153,6 +6157,7 @@ impl Maxwell3dVkSession {
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_surfaces: ResidentSurfaceTable::default(),
+            format_blend_cache,
             unkeyed_texture_seq: 0,
             sampler_cache: HashMap::new(),
             sampler_seq: 0,
@@ -6400,17 +6405,20 @@ impl Maxwell3dVkSession {
             let t0 = self.targets.first().ok_or_else(finished_err)?;
             (t0.width, t0.height)
         };
-        let cur_depth_fmt = self.depth_target.as_ref().ok_or_else(finished_err)?.format;
+        let (cur_depth_w, cur_depth_h, cur_depth_fmt) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.width, d.height, d.format)
+        };
         let desired_depth_fmt = depth_format.unwrap_or(cur_depth_fmt);
+        let (render_w, render_h) =
+            scale_session_extent(width, height, self.resolution_scale, &self.device_limits)?;
         let formats_match = self.targets.len() == formats.len()
             && self
                 .targets
                 .iter()
                 .zip(formats.iter())
-                .all(|(t, &f)| t.rt_format == f);
-        let (render_w, render_h) =
-            scale_session_extent(width, height, self.resolution_scale, &self.device_limits)?;
-        let (color_changed, depth_changed) = target_reconfigure_flags(
+                .all(|(t, &f)| t.rt_format == f && t.width == render_w && t.height == render_h);
+        let (color_changed, mut depth_changed) = target_reconfigure_flags(
             cur_w,
             cur_h,
             render_w,
@@ -6419,6 +6427,9 @@ impl Maxwell3dVkSession {
             cur_depth_fmt,
             desired_depth_fmt,
         );
+        if cur_depth_w != render_w || cur_depth_h != render_h {
+            depth_changed = true;
+        }
         if !color_changed && !depth_changed {
             self.native_width = width;
             self.native_height = height;
@@ -6488,6 +6499,141 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    fn cached_rt_format_supports_blend(&mut self, rt_format: MaxwellRtFormat) -> Res<bool> {
+        let vk_format = map_rt_format_to_vk(rt_format);
+        if let Some(&supports_blend) = self.format_blend_cache.get(&vk_format) {
+            return Ok(supports_blend);
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let supports_blend = verify_color_target_format_supported(ctx, vk_format)?;
+        self.format_blend_cache.insert(vk_format, supports_blend);
+        Ok(supports_blend)
+    }
+
+    /// Monotonically grows `self.targets[0]` so a depth-only resident draw has a dummy color
+    /// attachment at least `(needed_w, needed_h)` without flushing when already large enough.
+    fn ensure_dummy_color_at_least(&mut self, needed_w: u32, needed_h: u32) -> Res<()> {
+        let (cur_w, cur_h, rt_format) = {
+            let t0 = self.targets.first().ok_or_else(finished_err)?;
+            (t0.width, t0.height, t0.rt_format)
+        };
+        if cur_w >= needed_w && cur_h >= needed_h {
+            return Ok(());
+        }
+        let new_w = cur_w.max(needed_w);
+        let new_h = cur_h.max(needed_h);
+        let max_dim = self.device_limits.max_image_dimension_2d;
+        if new_w == 0 || new_h == 0 || new_w > max_dim || new_h > max_dim {
+            return Err(E::RecorderStateViolation("invalid_maxwell_target_extent"));
+        }
+        self.flush_pending_batch()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let new_target =
+            MaxwellColorTarget::create(ctx, new_w, new_h, rt_format, self.sample_count)?;
+        if let Some(old) = self.targets.first_mut() {
+            let prev = std::mem::replace(old, new_target);
+            prev.destroy(dev);
+        } else {
+            new_target.destroy(dev);
+            return Err(finished_err());
+        }
+        Ok(())
+    }
+
+    /// Monotonically grows `self.depth_target` so a resident draw with no ZETA has a dummy
+    /// depth-stencil attachment at least `(needed_w, needed_h)` without flushing when already large enough.
+    fn ensure_dummy_depth_at_least(&mut self, needed_w: u32, needed_h: u32) -> Res<()> {
+        let (cur_w, cur_h, depth_format) = {
+            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (d.width, d.height, d.format)
+        };
+        if cur_w >= needed_w && cur_h >= needed_h {
+            return Ok(());
+        }
+        let new_w = cur_w.max(needed_w);
+        let new_h = cur_h.max(needed_h);
+        let max_dim = self.device_limits.max_image_dimension_2d;
+        if new_w == 0 || new_h == 0 || new_w > max_dim || new_h > max_dim {
+            return Err(E::RecorderStateViolation("invalid_maxwell_target_extent"));
+        }
+        self.flush_pending_batch()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let new_depth =
+            MaxwellDepthTarget::create(ctx, new_w, new_h, depth_format, self.sample_count)?;
+        if let Some(old_depth) = self.depth_target.replace(new_depth) {
+            old_depth.destroy(dev);
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pipeline lookup takes explicit attachment formats, shader stages, and rasterizer state"
+    )]
+    fn get_or_compile_pipeline_for_formats(
+        &mut self,
+        target_formats: &[(MaxwellRtFormat, bool)],
+        depth_format: MaxwellDepthFormat,
+        emulated_d24: bool,
+        vs_bytecode: &[u8],
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: RasterizerState,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        let _ = self.context.as_ref().ok_or_else(finished_err)?;
+        if target_formats.is_empty() {
+            return Err(finished_err());
+        }
+        let max_att = usize::try_from(self.device_limits.max_color_attachments)
+            .unwrap_or(MAX_COLOR_ATTACHMENTS)
+            .min(MAX_COLOR_ATTACHMENTS);
+        if target_formats.len() > max_att {
+            return Err(E::UnsupportedDeviceFeature(
+                "maxwell3d_max_color_attachments_exceeded",
+            ));
+        }
+        if blend_states.len() != target_formats.len() {
+            return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
+        }
+        let mut formats_only = Vec::with_capacity(target_formats.len());
+        for (&(rt_format, supports_blend), &blend) in target_formats.iter().zip(blend_states.iter())
+        {
+            validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
+            formats_only.push(rt_format);
+        }
+        let pipe = self.pool.get_or_compile(
+            vs_bytecode,
+            tessellation.map(|t| t.tcs_bytecode),
+            tessellation.map(|t| t.tes_bytecode),
+            gs_bytecode,
+            fs_bytecode,
+            &formats_only,
+            depth_format,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+        )?;
+        record_d24_early_z_unquantized_fallback(
+            emulated_d24,
+            depth_state,
+            rasterizer_state,
+            &mut self.d24_early_z_unquantized_fallback_count,
+            &mut self.depth_fallback_logs,
+        );
+        Ok(pipe)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal pipeline lookup takes all optional shader stages and rasterizer state"
@@ -6505,44 +6651,33 @@ impl Maxwell3dVkSession {
         blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
-        let _ = self.context.as_ref().ok_or_else(finished_err)?;
         if self.targets.is_empty() {
             return Err(finished_err());
         }
-        if blend_states.len() != self.targets.len() {
-            return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
-        }
-        let mut target_formats = Vec::with_capacity(self.targets.len());
-        for (target, &blend) in self.targets.iter().zip(blend_states.iter()) {
-            validate_rt_blend_support(blend.enable, target.rt_format, target.supports_blend)?;
-            target_formats.push(target.rt_format);
-        }
-        let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;
-        let depth_format = depth_ref.format;
-        let emulated_d24 = depth_ref.emulated_d24_via_d32;
-        let pipe = self.pool.get_or_compile(
-            vs_bytecode,
-            tessellation.map(|t| t.tcs_bytecode),
-            tessellation.map(|t| t.tes_bytecode),
-            gs_bytecode,
-            fs_bytecode,
+        let target_formats: Vec<(MaxwellRtFormat, bool)> = self
+            .targets
+            .iter()
+            .map(|t| (t.rt_format, t.supports_blend))
+            .collect();
+        let (depth_format, emulated_d24) = {
+            let depth_ref = self.depth_target.as_ref().ok_or_else(finished_err)?;
+            (depth_ref.format, depth_ref.emulated_d24_via_d32)
+        };
+        self.get_or_compile_pipeline_for_formats(
             &target_formats,
             depth_format,
+            emulated_d24,
+            vs_bytecode,
+            tessellation,
+            gs_bytecode,
+            fs_bytecode,
             topology,
             vertex_layout,
             depth_state,
             stencil_state,
             blend_states,
             rasterizer_state,
-        )?;
-        record_d24_early_z_unquantized_fallback(
-            emulated_d24,
-            depth_state,
-            rasterizer_state,
-            &mut self.d24_early_z_unquantized_fallback_count,
-            &mut self.depth_fallback_logs,
-        );
-        Ok(pipe)
+        )
     }
 
     /// Uploads a generalized Maxwell texture (1D/2D/3D/Array/Cube, mipmaps, BC1–BC7, swizzle,
@@ -7086,27 +7221,45 @@ impl Maxwell3dVkSession {
         if epoch.is_none() && stamps.is_empty() {
             return;
         }
+        let mut changed = false;
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
-            self.pending_coherence_commits.push((
-                key.clone(),
-                entry.region_write_epoch,
-                Arc::clone(&entry.page_stamps),
-            ));
-            if epoch.is_some() {
-                entry.region_write_epoch = epoch;
+            let epoch_changed = epoch.is_some() && entry.region_write_epoch != epoch;
+            let stamps_changed =
+                !stamps.is_empty() && entry.page_stamps.as_ref() != stamps.as_ref();
+            if epoch_changed || stamps_changed {
+                self.pending_coherence_commits.push((
+                    key.clone(),
+                    entry.region_write_epoch,
+                    Arc::clone(&entry.page_stamps),
+                ));
+                if epoch_changed {
+                    entry.region_write_epoch = epoch;
+                }
+                if stamps_changed {
+                    entry.page_stamps = Arc::clone(stamps);
+                }
+                changed = true;
             }
-            if !stamps.is_empty() {
-                entry.page_stamps = Arc::clone(stamps);
-            }
+        }
+        if changed {
+            self.resident_surfaces.mark_snapshot_changed();
         }
     }
 
     fn rollback_pending_coherence(&mut self) {
+        let mut changed = false;
         for (key, prev_epoch, prev_stamps) in self.pending_coherence_commits.drain(..).rev() {
-            if let Some(entry) = self.resident_surfaces.get_mut(&key) {
+            if let Some(entry) = self.resident_surfaces.get_mut(&key)
+                && (entry.region_write_epoch != prev_epoch
+                    || entry.page_stamps.as_ref() != prev_stamps.as_ref())
+            {
                 entry.region_write_epoch = prev_epoch;
                 entry.page_stamps = prev_stamps;
+                changed = true;
             }
+        }
+        if changed {
+            self.resident_surfaces.mark_snapshot_changed();
         }
     }
 
@@ -10271,20 +10424,32 @@ impl Maxwell3dVkSession {
         fresh_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
         fresh_region_write_epoch: Option<u64>,
     ) -> MarkCleanOutcome {
+        let mut changed = false;
+        let mut outcome = MarkCleanOutcome::NotFound;
         if let Some(entry) = self.resident_surfaces.find_by_image_id_mut(image_id) {
             if entry.producer_gen == expected_producer_gen {
-                entry.dirty_on_gpu = false;
+                if entry.dirty_on_gpu {
+                    entry.dirty_on_gpu = false;
+                    changed = true;
+                }
                 if !fresh_page_stamps.is_empty() {
+                    if entry.page_stamps.as_ref() != fresh_page_stamps.as_ref()
+                        || entry.region_write_epoch != fresh_region_write_epoch
+                    {
+                        changed = true;
+                    }
                     entry.page_stamps = fresh_page_stamps;
                     entry.region_write_epoch = fresh_region_write_epoch;
                 }
-                return MarkCleanOutcome::Cleaned;
-            }
-            if entry.dirty_on_gpu {
-                return MarkCleanOutcome::StillDirtyMismatch;
+                outcome = MarkCleanOutcome::Cleaned;
+            } else if entry.dirty_on_gpu {
+                outcome = MarkCleanOutcome::StillDirtyMismatch;
             }
         }
-        MarkCleanOutcome::NotFound
+        if changed {
+            self.resident_surfaces.mark_snapshot_changed();
+        }
+        outcome
     }
 
     fn wait_swapchain_idle(&mut self) -> Res<()> {
@@ -10554,11 +10719,18 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
             entry.packing_meta = packing_meta;
-            if clear_coherence {
+            let mut cleared = false;
+            if clear_coherence
+                && (entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty())
+            {
                 entry.region_write_epoch = None;
                 entry.page_stamps = Arc::from([]);
+                cleared = true;
             }
             self.resident_surfaces.touch(key);
+            if cleared {
+                self.resident_surfaces.mark_snapshot_changed();
+            }
             return Ok(());
         }
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
@@ -10640,11 +10812,18 @@ impl Maxwell3dVkSession {
     ) -> Res<()> {
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
             entry.packing_meta = packing_meta;
-            if clear_coherence {
+            let mut cleared = false;
+            if clear_coherence
+                && (entry.region_write_epoch.is_some() || !entry.page_stamps.is_empty())
+            {
                 entry.region_write_epoch = None;
                 entry.page_stamps = Arc::from([]);
+                cleared = true;
             }
             self.resident_surfaces.touch(key);
+            if cleared {
+                self.resident_surfaces.mark_snapshot_changed();
+            }
             return Ok(());
         }
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
@@ -10659,11 +10838,16 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        let (vk_format, _) = resolve_host_depth_vk_format(
+        let (vk_format, emulated_d24) = resolve_host_depth_vk_format(
             depth_format,
             self.device_limits.d24_unorm_s8_supported,
             self.device_limits.d32_sfloat_s8_supported,
         )?;
+        record_depth_fallback_if_emulated(
+            emulated_d24,
+            &mut self.d24_emulated_via_d32_count,
+            &mut self.depth_fallback_logs,
+        );
         let footprint_bytes = usize::try_from(
             u64::from(key.width)
                 .saturating_mul(u64::from(key.height))
@@ -11144,6 +11328,7 @@ impl Maxwell3dVkSession {
             self.flush_pending_batch()?;
         }
 
+        let mut any_newly_dirty = false;
         let color_id = if let Some((ref key, _, _, _, _)) = color_info {
             let entry = self
                 .resident_surfaces
@@ -11152,6 +11337,7 @@ impl Maxwell3dVkSession {
             let newly_dirty = !entry.dirty_on_gpu;
             entry.dirty_on_gpu = true;
             entry.producer_gen = entry.producer_gen.saturating_add(1);
+            any_newly_dirty |= newly_dirty;
             Some((entry.image_id, entry.producer_gen, newly_dirty))
         } else {
             None
@@ -11164,10 +11350,14 @@ impl Maxwell3dVkSession {
             let newly_dirty = !entry.dirty_on_gpu;
             entry.dirty_on_gpu = true;
             entry.producer_gen = entry.producer_gen.saturating_add(1);
+            any_newly_dirty |= newly_dirty;
             Some((entry.image_id, entry.producer_gen, newly_dirty))
         } else {
             None
         };
+        if any_newly_dirty {
+            self.resident_surfaces.mark_snapshot_changed();
+        }
         let dirty_count = self.resident_surfaces.dirty_count();
         Ok((color_id, zeta_id, dirty_count))
     }
@@ -11477,14 +11667,58 @@ impl Maxwell3dVkSession {
             }
         }
 
-        let pipe = if zero_draw {
-            None
+        let (pipe, eff_vp) = if zero_draw {
+            (None, vk_vp)
         } else {
+            let mut render_w = u32::MAX;
+            let mut render_h = u32::MAX;
+            for rt in &req.rts {
+                render_w = render_w.min(rt.key.width);
+                render_h = render_h.min(rt.key.height);
+            }
+            if let Some(ref z) = req.zeta {
+                render_w = render_w.min(z.key.width);
+                render_h = render_h.min(z.key.height);
+            }
+            if render_w == u32::MAX || render_h == u32::MAX {
+                return Err(E::RecorderStateViolation("resident_draw_empty_render_area"));
+            }
+            if req.rts.is_empty() {
+                self.ensure_dummy_color_at_least(render_w, render_h)?;
+            }
+            if req.zeta.is_none() {
+                self.ensure_dummy_depth_at_least(render_w, render_h)?;
+            }
+            let target_formats = if req.rts.is_empty() {
+                let t0 = self.targets.first().ok_or_else(finished_err)?;
+                vec![(t0.rt_format, t0.supports_blend)]
+            } else {
+                let mut fmts = Vec::with_capacity(req.rts.len());
+                for rt in &req.rts {
+                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                    fmts.push((rt.rt_format, supports_blend));
+                }
+                fmts
+            };
+            let (depth_format, emulated_d24) = if let Some(ref z) = req.zeta {
+                let (_, emu) = resolve_host_depth_vk_format(
+                    z.depth_format,
+                    self.device_limits.d24_unorm_s8_supported,
+                    self.device_limits.d32_sfloat_s8_supported,
+                )?;
+                (z.depth_format, emu)
+            } else {
+                let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+                (d.format, d.emulated_d24_via_d32)
+            };
             let mut blend_states =
                 Vec::with_capacity(req.extra_blend_states.len().saturating_add(1));
             blend_states.push(req.desc.blend_state);
             blend_states.extend_from_slice(req.extra_blend_states);
-            Some(self.get_or_compile_pipeline(
+            let p = self.get_or_compile_pipeline_for_formats(
+                &target_formats,
+                depth_format,
+                emulated_d24,
                 req.desc.vs_bytecode,
                 req.tessellation,
                 req.desc.gs_bytecode,
@@ -11495,17 +11729,14 @@ impl Maxwell3dVkSession {
                 req.desc.stencil_state,
                 &blend_states,
                 req.desc.rasterizer_state,
-            )?)
+            )?;
+            let eff_vp = effective_vk_viewport_for_depth_clamp(
+                vk_vp,
+                emulated_d24,
+                req.desc.rasterizer_state.depth_clamp_enable,
+            );
+            (Some(p), eff_vp)
         };
-        let emulated_d24 = self
-            .depth_target
-            .as_ref()
-            .is_some_and(|d| d.emulated_d24_via_d32);
-        let eff_vp = effective_vk_viewport_for_depth_clamp(
-            vk_vp,
-            emulated_d24,
-            req.desc.rasterizer_state.depth_clamp_enable,
-        );
 
         let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
@@ -11837,9 +12068,10 @@ impl Maxwell3dVkSession {
                     };
                     (d_att, s_att)
                 } else {
-                    let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+                    let d = self.depth_target.as_mut().ok_or_else(finished_err)?;
                     if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
                         cmd_depth_barrier_to_attachment(dev, cb, d.image, d.layout);
+                        d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
                     }
                     let d_att = Some(
                         vk::RenderingAttachmentInfo::default()
@@ -11985,13 +12217,7 @@ impl Maxwell3dVkSession {
             self.pending_ops = 0;
             readbacks?
         };
-        if req.zeta.is_none()
-            && pipe.is_some()
-            && let Some(d) = self.depth_target.as_mut()
-        {
-            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        }
-
+        let mut any_newly_dirty = false;
         let mut rt_ids = Vec::with_capacity(req.rts.len());
         if !zero_draw && !req.desc.rasterizer_state.rasterizer_discard_enable {
             for rt in &req.rts {
@@ -12002,6 +12228,7 @@ impl Maxwell3dVkSession {
                 let newly_dirty = !entry.dirty_on_gpu;
                 entry.dirty_on_gpu = true;
                 entry.producer_gen = entry.producer_gen.saturating_add(1);
+                any_newly_dirty |= newly_dirty;
                 rt_ids.push((entry.image_id, entry.producer_gen, newly_dirty));
             }
         }
@@ -12018,10 +12245,14 @@ impl Maxwell3dVkSession {
             let newly_dirty = !entry.dirty_on_gpu;
             entry.dirty_on_gpu = true;
             entry.producer_gen = entry.producer_gen.saturating_add(1);
+            any_newly_dirty |= newly_dirty;
             Some((entry.image_id, entry.producer_gen, newly_dirty))
         } else {
             None
         };
+        if any_newly_dirty {
+            self.resident_surfaces.mark_snapshot_changed();
+        }
 
         Ok(ResidentDrawOutput {
             rt_ids,
@@ -12330,6 +12561,9 @@ impl Maxwell3dVkSession {
         dst_entry.dirty_on_gpu = true;
         dst_entry.producer_gen = dst_entry.producer_gen.saturating_add(1);
         let (image_id, producer_gen) = (dst_entry.image_id, dst_entry.producer_gen);
+        if newly_dirty {
+            self.resident_surfaces.mark_snapshot_changed();
+        }
         let dirty_count = self.resident_surfaces.dirty_count();
         Ok(Some((image_id, producer_gen, newly_dirty, dirty_count)))
     }

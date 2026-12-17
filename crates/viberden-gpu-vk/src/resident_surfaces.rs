@@ -335,6 +335,7 @@ pub(crate) struct ResidentSurfaceTable {
     total_bytes: usize,
     seq: u64,
     next_image_id: u64,
+    snapshot_revision: u64,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -353,9 +354,21 @@ impl ResidentSurfaceTable {
             total_bytes: 0,
             seq: 0,
             next_image_id: 1,
+            snapshot_revision: 0,
             max_bytes,
             max_entries,
         }
+    }
+
+    /// Monotonic revision bumped whenever table membership or snapshot-visible metadata changes.
+    #[must_use]
+    pub(crate) const fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision
+    }
+
+    /// Marks snapshot-visible surface metadata as changed so sink-side caches refresh.
+    pub(crate) fn mark_snapshot_changed(&mut self) {
+        self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -530,6 +543,9 @@ impl ResidentSurfaceTable {
                 evicted.push(removed);
             }
         }
+        if !evicted.is_empty() {
+            self.mark_snapshot_changed();
+        }
         evicted
     }
 
@@ -553,6 +569,9 @@ impl ResidentSurfaceTable {
                 removed.push(entry);
             }
         }
+        if !removed.is_empty() {
+            self.mark_snapshot_changed();
+        }
         removed
     }
 
@@ -569,6 +588,9 @@ impl ResidentSurfaceTable {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
                 evicted.push(removed);
             }
+        }
+        if !evicted.is_empty() {
+            self.mark_snapshot_changed();
         }
         evicted
     }
@@ -589,15 +611,20 @@ impl ResidentSurfaceTable {
         entry.last_used_seq = self.next_seq();
         self.total_bytes = self.total_bytes.saturating_add(entry.footprint_bytes);
         self.entries.insert(entry.key.clone(), entry);
+        self.mark_snapshot_changed();
         retired
     }
 
     /// Destroys all resident surface views, images, and memory allocations.
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
+        let had_entries = !self.entries.is_empty();
         for (_, entry) in self.entries.drain() {
             entry.destroy(dev);
         }
         self.total_bytes = 0;
+        if had_entries {
+            self.mark_snapshot_changed();
+        }
     }
 }
 
@@ -931,5 +958,80 @@ mod tests {
         // Empty or all-zero-length inner ranges are never covered.
         assert!(!ranges_cover(&[(0x1000, 0x2000)], &[]));
         assert!(!ranges_cover(&[(0x1000, 0x2000)], &[(0x1000, 0)]));
+    }
+
+    #[test]
+    fn snapshot_revision_tracks_membership_and_explicit_changes_only() {
+        let mut table = ResidentSurfaceTable::with_limits(600, 3);
+        assert_eq!(table.snapshot_revision(), 0);
+
+        // No-op operations on an empty table must not bump snapshot_revision.
+        let missing = dummy_key(0x9000, 256, false);
+        assert!(table.evict_for(100, &[]).is_empty());
+        assert!(
+            table
+                .evict_by_keys(std::slice::from_ref(&missing))
+                .is_empty()
+        );
+        assert!(table.remove_clean_overlapping(&missing).is_empty());
+        table.touch(&missing);
+        assert_eq!(table.snapshot_revision(), 0);
+
+        // Insert bumps revision.
+        let e1 = dummy_entry(0x1000, 256, 300, false, 1, false);
+        let k1 = e1.key.clone();
+        assert!(table.insert_or_replace(e1, &[]).is_empty());
+        let rev_after_ins1 = table.snapshot_revision();
+        assert!(rev_after_ins1 > 0);
+
+        // Touching an existing entry must NOT bump snapshot_revision.
+        table.touch(&k1);
+        assert_eq!(table.snapshot_revision(), rev_after_ins1);
+
+        // Replacing same key bumps revision.
+        let e1_rep = dummy_entry(0x1000, 256, 300, false, 2, false);
+        assert_eq!(table.insert_or_replace(e1_rep, &[]).len(), 1);
+        let rev_after_rep = table.snapshot_revision();
+        assert!(rev_after_rep > rev_after_ins1);
+
+        // Explicit metadata change bumps revision.
+        table.mark_snapshot_changed();
+        let rev_after_mark = table.snapshot_revision();
+        assert_eq!(rev_after_mark, rev_after_rep.wrapping_add(1));
+
+        // Insert dirty entry + no-op evictions against dirty/protected entries keep revision stable.
+        let e2 = dummy_entry(0x2000, 256, 300, true, 3, false);
+        let k2 = e2.key.clone();
+        assert!(table.insert_or_replace(e2, &[]).is_empty());
+        let rev_after_ins2 = table.snapshot_revision();
+        assert!(rev_after_ins2 > rev_after_mark);
+        assert!(table.evict_by_keys(std::slice::from_ref(&k2)).is_empty());
+        assert!(table.evict_for(300, std::slice::from_ref(&k1)).is_empty());
+        assert!(table.remove_clean_overlapping(&k1).is_empty());
+        assert_eq!(table.snapshot_revision(), rev_after_ins2);
+
+        // Real eviction via evict_for bumps revision.
+        assert_eq!(table.evict_for(400, &[]).len(), 1);
+        let rev_after_evict_for = table.snapshot_revision();
+        assert!(rev_after_evict_for > rev_after_ins2);
+
+        // Real removal via remove_clean_overlapping bumps revision.
+        let e3 = dummy_entry(0x3000, 256, 200, false, 4, false);
+        let k3 = e3.key.clone();
+        assert!(table.insert_or_replace(e3, &[]).is_empty());
+        let rev_after_ins3 = table.snapshot_revision();
+        let mut k3_alt = k3;
+        k3_alt.canonical_format = vk::Format::A2B10G10R10_UNORM_PACK32;
+        assert_eq!(table.remove_clean_overlapping(&k3_alt).len(), 1);
+        let rev_after_remove_overlap = table.snapshot_revision();
+        assert!(rev_after_remove_overlap > rev_after_ins3);
+
+        // Real eviction via evict_by_keys bumps revision.
+        let e4 = dummy_entry(0x4000, 256, 200, false, 5, false);
+        let k4 = e4.key.clone();
+        assert!(table.insert_or_replace(e4, &[]).is_empty());
+        let rev_after_ins4 = table.snapshot_revision();
+        assert_eq!(table.evict_by_keys(&[k4]).len(), 1);
+        assert!(table.snapshot_revision() > rev_after_ins4);
     }
 }

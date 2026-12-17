@@ -1000,6 +1000,10 @@ fn fetch_compute_storage_images_inner(
             tic_index,
             bus,
         )?;
+        if TicDescriptor::is_null_header(&tic_words) {
+            reqs.push(make_null_compute_storage_image(img)?);
+            continue;
+        }
         let tic = TicDescriptor::decode(tic_words).map_err(|spec_err| {
             if let Some(slot) = last_err.as_deref_mut() {
                 *slot = Some(format!(
@@ -1135,6 +1139,50 @@ fn fetch_compute_storage_images_inner(
 }
 
 type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(GpuVAddrRange, bool)>);
+
+/// A 1x1 zero storage image for a null TIC: reads return zero and writes are discarded (no
+/// writeback entry), matching the GPU for an unbound / null image descriptor.
+fn make_null_compute_storage_image(
+    img: &StorageImageBinding,
+) -> Result<ComputeStorageImageReq, GpuExecError> {
+    let target = match img.dim {
+        StorageImageDim::Dim1D => TexTarget::Color1D,
+        StorageImageDim::Array1D => TexTarget::ColorArray1D,
+        StorageImageDim::Dim2D => TexTarget::Color2D,
+        StorageImageDim::Array2D => TexTarget::ColorArray2D,
+        StorageImageDim::Dim3D => TexTarget::Color3D,
+        StorageImageDim::Buffer1D => {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_dim",
+            });
+        }
+    };
+    let (vk_format, bpp) = match img.format {
+        StorageImageFormat::Unknown | StorageImageFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, 4),
+        StorageImageFormat::R8ui => (vk::Format::R8_UINT, 1),
+        StorageImageFormat::R8i => (vk::Format::R8_SINT, 1),
+        StorageImageFormat::R16ui => (vk::Format::R16_UINT, 2),
+        StorageImageFormat::R16i => (vk::Format::R16_SINT, 2),
+        StorageImageFormat::R32ui => (vk::Format::R32_UINT, 4),
+        StorageImageFormat::R32i => (vk::Format::R32_SINT, 4),
+        StorageImageFormat::R32f => (vk::Format::R32_SFLOAT, 4),
+        StorageImageFormat::Rg32ui => (vk::Format::R32G32_UINT, 8),
+        StorageImageFormat::Rgba16f => (vk::Format::R16G16B16A16_SFLOAT, 8),
+        StorageImageFormat::Rgba32f => (vk::Format::R32G32B32A32_SFLOAT, 16),
+        StorageImageFormat::Rgba32ui => (vk::Format::R32G32B32A32_UINT, 16),
+    };
+    Ok(ComputeStorageImageReq {
+        binding: img.binding,
+        target,
+        vk_format,
+        width: 1,
+        height: 1,
+        depth: 1,
+        array_layers: 1,
+        writable: img.writable,
+        pixels: vec![0u8; bpp],
+    })
+}
 
 fn make_null_compute_texture(
     binding: u32,
@@ -1304,7 +1352,7 @@ fn fetch_compute_textures_2d_inner(
             tic_index,
             bus,
         )?;
-        if tic_words == [0u32; 8] {
+        if TicDescriptor::is_null_header(&tic_words) {
             if let Some(c) = null_tex_counter.as_deref_mut() {
                 *c = c.saturating_add(1);
             }
@@ -4436,6 +4484,57 @@ mod tests {
         res.dynamic_cbuf_mask = 1;
         let dyn_cb = fetch_compute_cbufs(&res, 0, &qmd.constant_buffers, &mut bus).unwrap();
         assert_eq!(dyn_cb[0].2.len(), 64);
+    }
+
+    #[test]
+    fn null_tic_header_binds_zero_storage_image_without_writeback() {
+        use viberden_shader::ir::{StorageImageFormat, StorageImageHandle};
+
+        // FE: TIC slot 0 holds NVN's null header (format 0, address 0, swizzle bits only). The GPU
+        // reads zero and drops writes; the dispatch must not abort.
+        let mut bus = SparseBus::default();
+        let header_va = 0x2_0000u64;
+        bus.map_zero(header_va, 64);
+        let null_words = [0x0002_4900u32, 0, 0x0060_0000, 0, 0, 0, 0, 0];
+        for (i, w) in null_words.iter().enumerate() {
+            bus.write_bytes(header_va + 4 * i as u64, &w.to_le_bytes());
+        }
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 1,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(0x2_1000),
+                limit: 1,
+            },
+            local_memory_base: GpuVAddr::new(0),
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: true,
+        };
+        let img = StorageImageBinding {
+            binding: 1504,
+            handle: StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::R32ui,
+            readable: true,
+            writable: true,
+        };
+        let cbufs = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
+        let (reqs, writebacks, ranges) =
+            fetch_compute_storage_images(&[img], &cbufs, &snap, &mut bus).unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].vk_format, vk::Format::R32_UINT);
+        assert_eq!((reqs[0].width, reqs[0].height), (1, 1));
+        assert_eq!(reqs[0].pixels, vec![0u8; 4]);
+        assert!(writebacks.is_empty() && ranges.is_empty());
     }
 
     #[test]

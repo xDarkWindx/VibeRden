@@ -3291,7 +3291,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
             continue;
         }
         let header_words = read_descriptor_words(header_pool, header_id, bus)?;
-        if header_words == [0u32; 8] {
+        if TicDescriptor::is_null_header(&header_words) {
             if let Some(c) = null_tex_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }

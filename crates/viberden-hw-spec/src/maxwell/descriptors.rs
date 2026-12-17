@@ -541,6 +541,14 @@ pub struct TicDescriptor {
 }
 
 impl TicDescriptor {
+    /// True for a null texture header: format field `0` names no texture format, which is what
+    /// NVN writes into unused pool slots (address `0`, only swizzle/layout bits set). The GPU
+    /// reads zero from such a view and drops writes, so it binds as a null view, not an error.
+    #[must_use]
+    pub const fn is_null_header(words: &[u32; 8]) -> bool {
+        bits_u32::<0, 7>(words[0]) == 0
+    }
+
     /// Decodes an 8-word (32-byte) Maxwell TIC entry, failing closed on any reserved enum or
     /// 32-bit buffer width overflow.
     pub fn decode(words: [u32; 8]) -> Result<Self, MaxwellSpecError> {
@@ -878,6 +886,14 @@ mod tests {
         assert_eq!(h.tsc_id, 0x345);
         assert_eq!(TextureHandle::decode_pair(raw, false), (0x000A_BCDE, 0x345));
         assert_eq!(TextureHandle::decode_pair(raw, true), (raw, raw));
+    }
+
+    #[test]
+    fn null_header_is_format_zero() {
+        // NVN null slot: format 0, address 0, only swizzle and BlockLinear layout bits set.
+        assert!(TicDescriptor::is_null_header(&[0x0002_4900, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
+        assert!(TicDescriptor::is_null_header(&[0; 8]));
+        assert!(!TicDescriptor::is_null_header(&[0x0002_4908, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
     }
 
     #[test]

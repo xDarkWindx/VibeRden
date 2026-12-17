@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -82,6 +82,7 @@ pub(crate) struct ControlSessionState {
     pub(crate) gaps_json: String,
     pub(crate) allow_read_mem: bool,
     pub(crate) pending_inputs: VecDeque<InputCommand>,
+    pub(crate) pending_inputs_len: Arc<AtomicUsize>,
     pub(crate) quit_requested: Arc<AtomicBool>,
     pub(crate) live: Arc<LiveControlMetrics>,
     pub(crate) mem_snapshot: Vec<(u64, Vec<u8>)>,
@@ -102,10 +103,33 @@ impl ControlSessionState {
             gaps_json: String::from("{\"overflow\":0,\"entries\":[]}"),
             allow_read_mem,
             pending_inputs: VecDeque::new(),
+            pending_inputs_len: Arc::new(AtomicUsize::new(0)),
             quit_requested,
             live,
             mem_snapshot: Vec::new(),
         }
+    }
+
+    pub(crate) fn push_pending_input(&mut self, cmd: InputCommand) {
+        self.pending_inputs.push_back(cmd);
+        // Publish enqueue with `Ordering::Release` so the guest-thread `Relaxed` fast-path check
+        // observes non-zero depth without holding the `ControlSessionState` mutex.
+        self.pending_inputs_len.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn extend_pending_inputs(&mut self, cmds: Vec<InputCommand>) -> usize {
+        let count = cmds.len();
+        if count > 0 {
+            self.pending_inputs.extend(cmds);
+            self.pending_inputs_len.fetch_add(count, Ordering::Release);
+        }
+        count
+    }
+
+    pub(crate) fn pop_pending_input(&mut self) -> Option<InputCommand> {
+        let cmd = self.pending_inputs.pop_front()?;
+        self.pending_inputs_len.fetch_sub(1, Ordering::Release);
+        Some(cmd)
     }
 
     fn read_mem_snapshot(&self, space: ReadMemSpace, len: usize) -> Result<Vec<u8>, ControlError> {
@@ -234,12 +258,52 @@ fn dispatch_capture_rdc(id: Option<u64>, live: &LiveControlMetrics) -> WireRespo
     }
 }
 
+fn format_status_json(guard: &ControlSessionState) -> String {
+    let steps = guard.live.steps.load(Ordering::Relaxed);
+    let frames = guard.live.frames_presented.load(Ordering::Relaxed);
+    let svc_breaks = guard.live.svc_breaks.load(Ordering::Relaxed);
+    let unmapped_faults = guard.live.unmapped_faults.load(Ordering::Relaxed);
+    let oom_alloc_failures = guard.live.oom_alloc_failures.load(Ordering::Relaxed);
+    let gpu_device_errors = guard.live.gpu_device_errors.load(Ordering::Relaxed);
+    let verify_mismatches = guard.live.verify_mismatches.load(Ordering::Relaxed);
+    let benchmark_valid = guard.live.benchmark_valid.load(Ordering::Acquire);
+    let dirty = guard.live.dirty.load(Ordering::Acquire);
+    format!(
+        "{{\"status\":\"{}\",\"steps\":{steps},\"total_steps\":{steps},\"frames_presented\":{frames},\"svc_breaks\":{svc_breaks},\"unmapped_faults\":{unmapped_faults},\"oom_alloc_failures\":{oom_alloc_failures},\"gpu_device_errors\":{gpu_device_errors},\"verify_mismatches\":{verify_mismatches},\"benchmark_valid\":{benchmark_valid},\"dirty\":{dirty},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{},\"rdc_capture\":{}}}",
+        json_escape(&guard.status_label),
+        guard.pending_inputs.len(),
+        guard.allow_read_mem,
+        guard.quit_requested.load(Ordering::Acquire),
+        rdc_status_json(&guard.live.rdc_capture.state())
+    )
+}
+
 /// Dispatches a single validated [`WireRequest`] against `state` and returns a [`WireResponse`].
 pub(crate) fn dispatch_wire_request(
     req: WireRequest,
     state: &Mutex<ControlSessionState>,
 ) -> WireResponse {
     let id = req.id;
+    match req.command {
+        WireCommand::Schema => {
+            return WireResponse::Ok {
+                id,
+                result_json: schema_json(),
+            };
+        }
+        WireCommand::Screenshot
+        | WireCommand::DumpShader(_)
+        | WireCommand::RejectShaders { .. }
+        | WireCommand::Pause
+        | WireCommand::Resume
+        | WireCommand::Reset => {
+            return WireResponse::from_control_error(
+                id,
+                &ControlError::NotImplemented("command not supported in headless CLI mode"),
+            );
+        }
+        _ => {}
+    }
     let Ok(mut guard) = state.lock() else {
         return WireResponse::Err {
             id,
@@ -248,26 +312,10 @@ pub(crate) fn dispatch_wire_request(
         };
     };
     match req.command {
-        WireCommand::Status => {
-            let steps = guard.live.steps.load(Ordering::Relaxed);
-            let frames = guard.live.frames_presented.load(Ordering::Relaxed);
-            let svc_breaks = guard.live.svc_breaks.load(Ordering::Relaxed);
-            let unmapped_faults = guard.live.unmapped_faults.load(Ordering::Relaxed);
-            let oom_alloc_failures = guard.live.oom_alloc_failures.load(Ordering::Relaxed);
-            let gpu_device_errors = guard.live.gpu_device_errors.load(Ordering::Relaxed);
-            let verify_mismatches = guard.live.verify_mismatches.load(Ordering::Relaxed);
-            let benchmark_valid = guard.live.benchmark_valid.load(Ordering::Acquire);
-            let dirty = guard.live.dirty.load(Ordering::Acquire);
-            let result_json = format!(
-                "{{\"status\":\"{}\",\"steps\":{steps},\"total_steps\":{steps},\"frames_presented\":{frames},\"svc_breaks\":{svc_breaks},\"unmapped_faults\":{unmapped_faults},\"oom_alloc_failures\":{oom_alloc_failures},\"gpu_device_errors\":{gpu_device_errors},\"verify_mismatches\":{verify_mismatches},\"benchmark_valid\":{benchmark_valid},\"dirty\":{dirty},\"pending_inputs\":{},\"allow_read_mem\":{},\"quit_requested\":{},\"rdc_capture\":{}}}",
-                json_escape(&guard.status_label),
-                guard.pending_inputs.len(),
-                guard.allow_read_mem,
-                guard.quit_requested.load(Ordering::Acquire),
-                rdc_status_json(&guard.live.rdc_capture.state())
-            );
-            WireResponse::Ok { id, result_json }
-        }
+        WireCommand::Status => WireResponse::Ok {
+            id,
+            result_json: format_status_json(&guard),
+        },
         WireCommand::EffectivePolicies => {
             let result_json = format!("\"{}\"", json_escape(&guard.effective_policies));
             WireResponse::Ok { id, result_json }
@@ -302,7 +350,7 @@ pub(crate) fn dispatch_wire_request(
                     },
                 );
             }
-            guard.pending_inputs.push_back(cmd);
+            guard.push_pending_input(cmd);
             WireResponse::Ok {
                 id,
                 result_json: format!("{{\"queued\":1,\"depth\":{}}}", guard.pending_inputs.len()),
@@ -324,8 +372,7 @@ pub(crate) fn dispatch_wire_request(
                     },
                 );
             }
-            let count = cmds.len();
-            guard.pending_inputs.extend(cmds);
+            let count = guard.extend_pending_inputs(cmds);
             WireResponse::Ok {
                 id,
                 result_json: format!(
@@ -356,10 +403,6 @@ pub(crate) fn dispatch_wire_request(
             }
         }
         WireCommand::CaptureRdc => dispatch_capture_rdc(id, &guard.live),
-        WireCommand::Schema => WireResponse::Ok {
-            id,
-            result_json: schema_json(),
-        },
         WireCommand::Quit => {
             guard.quit_requested.store(true, Ordering::Release);
             WireResponse::Ok {
@@ -367,7 +410,8 @@ pub(crate) fn dispatch_wire_request(
                 result_json: String::from("{\"quit_requested\":true}"),
             }
         }
-        WireCommand::Screenshot
+        WireCommand::Schema
+        | WireCommand::Screenshot
         | WireCommand::DumpShader(_)
         | WireCommand::RejectShaders { .. }
         | WireCommand::Pause
@@ -462,12 +506,15 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
     let max_read = u64::try_from(limits.max_line_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(3);
+    // Clone `quit_requested` once per client connection so the read/dispatch loop checks the
+    // atomic directly instead of acquiring `ControlSessionState`'s mutex 3 times per RPC.
+    let quit_requested = state
+        .lock()
+        .map(|g| Arc::clone(&g.quit_requested))
+        .map_err(|_| String::from("control state mutex poisoned"))?;
     let mut raw = Vec::new();
     loop {
-        if state
-            .lock()
-            .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire))
-        {
+        if quit_requested.load(Ordering::Acquire) {
             break;
         }
         raw.clear();
@@ -475,10 +522,7 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
             Ok(n) => n,
             Err(err) if is_retryable_io_kind(err.kind()) => continue,
             Err(err) => {
-                if state
-                    .lock()
-                    .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire))
-                {
+                if quit_requested.load(Ordering::Acquire) {
                     break;
                 }
                 return Err(format!("control stream read error: {err}"));
@@ -517,10 +561,8 @@ pub(crate) fn handle_client_stream<R: BufRead, W: Write>(
             ),
         };
         let encoded = encode_response_line(&response);
-        let quit_after_response = matches!(response, WireResponse::Ok { .. })
-            && state
-                .lock()
-                .is_ok_and(|g| g.quit_requested.load(Ordering::Acquire));
+        let quit_after_response =
+            matches!(response, WireResponse::Ok { .. }) && quit_requested.load(Ordering::Acquire);
         let write_result = writeln!(writer, "{encoded}").and_then(|()| writer.flush());
         if let Err(err) = write_result {
             if quit_after_response
@@ -566,14 +608,14 @@ pub(crate) fn validate_control_pipe_path(path: &Path) -> Result<String, String> 
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "Win32 local Named Pipe FFI with PIPE_REJECT_REMOTE_CLIENTS and CancelSynchronousIo"
+    reason = "Win32 local Named Pipe FFI with PIPE_REJECT_REMOTE_CLIENTS, handle reuse, and CancelSynchronousIo"
 )]
 mod win_pipe {
     use std::ffi::OsStr;
-    use std::fs::File;
-    use std::io;
+    use std::io::{self, Read, Write};
+    use std::marker::PhantomData;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use std::os::windows::io::RawHandle;
     use std::ptr;
 
     type Handle = *mut core::ffi::c_void;
@@ -582,6 +624,7 @@ mod win_pipe {
     const PIPE_OPEN_MODE: u32 = 0x0008_0003;
     /// `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS`.
     const PIPE_MODE: u32 = 0x0000_0008;
+    const ERROR_BROKEN_PIPE: i32 = 109;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const PIPE_BUFFER_BYTES: u32 = 65_536;
 
@@ -598,6 +641,22 @@ mod win_pipe {
             lp_security_attributes: *mut core::ffi::c_void,
         ) -> Handle;
         fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut core::ffi::c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
+        fn FlushFileBuffers(h_file: Handle) -> i32;
+        fn ReadFile(
+            h_file: Handle,
+            lp_buffer: *mut core::ffi::c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: Handle,
+            lp_buffer: *const core::ffi::c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
         fn CancelSynchronousIo(h_thread: Handle) -> i32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetLastError() -> u32;
@@ -614,6 +673,135 @@ mod win_pipe {
 
     // SAFETY: Win32 named pipe `HANDLE` is an OS kernel handle safe to move to the server thread.
     unsafe impl Send for LocalPipeListener {}
+
+    pub(super) struct PipeReader<'a> {
+        handle: Handle,
+        _borrow: PhantomData<&'a LocalPipeListener>,
+    }
+
+    pub(super) struct PipeWriter<'a> {
+        handle: Handle,
+        _borrow: PhantomData<&'a LocalPipeListener>,
+    }
+
+    impl Read for PipeReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let to_read = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let mut bytes_read = 0_u32;
+            // SAFETY: `self.handle` is a valid connected Win32 Named Pipe handle owned by
+            // `LocalPipeListener` for `'a`; `buf` is valid for `to_read` writable bytes;
+            // `bytes_read` is a valid stack pointer; `lp_overlapped` is null (synchronous).
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    buf.as_mut_ptr().cast(),
+                    to_read,
+                    &raw mut bytes_read,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_BROKEN_PIPE) {
+                    return Ok(0);
+                }
+                return Err(err);
+            }
+            usize::try_from(bytes_read)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "pipe read count overflow"))
+        }
+    }
+
+    impl Write for PipeWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let to_write = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let mut written = 0_u32;
+            // SAFETY: `self.handle` is a valid connected Win32 Named Pipe handle owned by
+            // `LocalPipeListener` for `'a`; `buf` is valid for `to_write` readable bytes;
+            // `written` is a valid stack pointer; `lp_overlapped` is null (synchronous).
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    buf.as_ptr().cast(),
+                    to_write,
+                    &raw mut written,
+                    ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            usize::try_from(written).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "pipe write count overflow")
+            })
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            // `WriteFile` writes directly into the kernel Named Pipe buffer; do not call
+            // `FlushFileBuffers` here because it blocks until the client drains the pipe.
+            Ok(())
+        }
+    }
+
+    /// Guard for an active client session on a reused [`LocalPipeListener`] handle.
+    pub(super) struct ConnectedPipe<'a> {
+        listener: &'a mut LocalPipeListener,
+        disconnected: bool,
+    }
+
+    impl ConnectedPipe<'_> {
+        pub(super) fn split(&self) -> (PipeReader<'_>, PipeWriter<'_>) {
+            (
+                PipeReader {
+                    handle: self.listener.handle,
+                    _borrow: PhantomData,
+                },
+                PipeWriter {
+                    handle: self.listener.handle,
+                    _borrow: PhantomData,
+                },
+            )
+        }
+
+        pub(super) fn disconnect(mut self) -> Result<(), String> {
+            let handle = self.listener.handle;
+            self.disconnected = true;
+            // Drain any unread server response (e.g. `LineTooLong`) before resetting the pipe;
+            // if the client already closed (EOF), `FlushFileBuffers` returns immediately.
+            // SAFETY: `handle` is an owned valid Win32 Named Pipe server handle.
+            let _ = unsafe { FlushFileBuffers(handle) };
+            // SAFETY: `handle` is an owned valid Win32 Named Pipe server handle being reset for
+            // the next sequential `ConnectNamedPipe` call.
+            let ok = unsafe { DisconnectNamedPipe(handle) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                return Err(format!("DisconnectNamedPipe failed: {err}"));
+            }
+            Ok(())
+        }
+
+        /// Skips `DisconnectNamedPipe` during final server shutdown so `CloseHandle` (in
+        /// `Drop for LocalPipeListener`) preserves unread outbound bytes such as a `quit` ACK
+        /// instead of discarding them with `ERROR_PIPE_NOT_CONNECTED`.
+        pub(super) fn abandon_for_shutdown(mut self) {
+            self.disconnected = true;
+        }
+    }
+
+    impl Drop for ConnectedPipe<'_> {
+        fn drop(&mut self) {
+            if !self.disconnected && self.listener.handle != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.listener.handle` is an owned valid Win32 Named Pipe server handle.
+                let _ = unsafe { DisconnectNamedPipe(self.listener.handle) };
+            }
+        }
+    }
 
     impl LocalPipeListener {
         pub(super) fn bind(pipe_name: &str) -> Result<Self, String> {
@@ -639,7 +827,8 @@ mod win_pipe {
             Ok(Self { handle })
         }
 
-        pub(super) fn accept_one(mut self) -> Result<File, String> {
+        /// Blocks until a local client connects to this reusable Named Pipe server handle.
+        pub(super) fn connect(&mut self) -> Result<ConnectedPipe<'_>, String> {
             let handle = self.handle;
             // SAFETY: `handle` is an owned valid Win32 Named Pipe handle; overlapped is null (blocking).
             let ok = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) };
@@ -650,10 +839,15 @@ mod win_pipe {
                     return Err(format!("ConnectNamedPipe failed with Win32 error {code}"));
                 }
             }
-            self.handle = INVALID_HANDLE_VALUE;
-            // SAFETY: ownership of the valid connected Win32 pipe `HANDLE` transfers uniquely to `File`.
-            let file = unsafe { File::from_raw_handle(handle as RawHandle) };
-            Ok(file)
+            Ok(ConnectedPipe {
+                listener: self,
+                disconnected: false,
+            })
+        }
+
+        #[cfg(test)]
+        pub(super) fn raw_handle_addr(&self) -> usize {
+            self.handle as usize
         }
     }
 
@@ -699,28 +893,65 @@ impl ControlServerHandle {
             let loop_done = Arc::clone(&finished);
             let thread = thread::spawn(move || {
                 let res = (|| -> Result<(), String> {
-                    let mut next_listener = Some(first_listener);
+                    // Reuse a single Named Pipe server handle across sequential clients via
+                    // `DisconnectNamedPipe` + `ConnectNamedPipe`, recreating only if the OS
+                    // reports an unrecoverable handle error.
+                    let mut listener = first_listener;
+                    let mut recreate_retries = 0_u8;
                     while !loop_quit.load(Ordering::Acquire) {
-                        let listener = match next_listener.take() {
-                            Some(l) => l,
-                            None => win_pipe::LocalPipeListener::bind(&loop_pipe)?,
-                        };
-                        let file = match listener.accept_one() {
-                            Ok(f) => f,
+                        let mut recreate_err: Option<String> = None;
+                        let mut fatal_err: Option<String> = None;
+                        let mut need_recreate = false;
+                        match listener.connect() {
+                            Ok(conn) => {
+                                recreate_retries = 0;
+                                if loop_quit.load(Ordering::Acquire) {
+                                    conn.abandon_for_shutdown();
+                                    break;
+                                }
+                                let stream_res = {
+                                    let (reader, writer) = conn.split();
+                                    handle_client_stream(BufReader::new(reader), writer, &state)
+                                };
+                                if loop_quit.load(Ordering::Acquire) {
+                                    // Preserve any unread `quit` ACK bytes in the kernel pipe
+                                    // buffer by closing the handle on loop exit rather than
+                                    // calling `DisconnectNamedPipe`.
+                                    conn.abandon_for_shutdown();
+                                    break;
+                                }
+                                let disconnect_res = conn.disconnect();
+                                if let Err(err) = stream_res {
+                                    fatal_err = Some(err);
+                                } else if disconnect_res.is_err() {
+                                    need_recreate = true;
+                                }
+                            }
                             Err(err) => {
                                 if loop_quit.load(Ordering::Acquire) {
                                     break;
                                 }
-                                return Err(err);
+                                if recreate_retries >= 1 {
+                                    fatal_err = Some(err);
+                                } else {
+                                    recreate_retries = recreate_retries.saturating_add(1);
+                                    recreate_err = Some(err);
+                                    need_recreate = true;
+                                }
                             }
-                        };
-                        if loop_quit.load(Ordering::Acquire) {
-                            break;
                         }
-                        let writer = file
-                            .try_clone()
-                            .map_err(|err| format!("failed to clone pipe handle: {err}"))?;
-                        handle_client_stream(BufReader::new(file), writer, &state)?;
+                        if let Some(err) = fatal_err {
+                            return Err(err);
+                        }
+                        if need_recreate {
+                            drop(listener);
+                            listener = match win_pipe::LocalPipeListener::bind(&loop_pipe) {
+                                Ok(l) => l,
+                                Err(bind_err) => {
+                                    return Err(recreate_err.unwrap_or(bind_err));
+                                }
+                            };
+                        }
                     }
                     Ok(())
                 })();
@@ -1098,7 +1329,7 @@ mod tests {
             let mut g = shared.lock().unwrap();
             let template = g.pending_inputs.front().copied().unwrap();
             while g.pending_inputs.len() + 1 < super::MAX_PENDING_INPUTS {
-                g.pending_inputs.push_back(template);
+                g.push_pending_input(template);
             }
         }
         let boundary_reqs = concat!(
@@ -1250,15 +1481,18 @@ mod tests {
             assert!(script_err.contains("broken"));
             assert!(String::from_utf8(out_script).unwrap().contains("\"id\":99"));
 
-            // Verify `accept_one` handles `ERROR_PIPE_CONNECTED` and `Drop` releases OS handle.
+            // Verify `connect` handles `ERROR_PIPE_CONNECTED` and `Drop` releases the OS handle.
             let pre_pipe = format!(r"\\.\pipe\viberden-pre-{}-{seq}", std::process::id());
-            let pre_listener = super::win_pipe::LocalPipeListener::bind(&pre_pipe).unwrap();
-            let _pre_client = OpenOptions::new()
+            let mut pre_listener = super::win_pipe::LocalPipeListener::bind(&pre_pipe).unwrap();
+            let pre_client = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&pre_pipe)
                 .unwrap();
-            let _pre_server = pre_listener.accept_one().unwrap();
+            let pre_conn = pre_listener.connect().unwrap();
+            drop(pre_client);
+            pre_conn.disconnect().unwrap();
+            drop(pre_listener);
 
             let drop_pipe = format!(r"\\.\pipe\viberden-drop-{}-{seq}", std::process::id());
             {
@@ -1415,5 +1649,110 @@ mod tests {
             "err={err}"
         );
         assert!(!quit.load(Ordering::Acquire));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_control_server_reuses_named_pipe_across_sequential_clients() {
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\viberden-reuse-{}-{seq}", std::process::id());
+        let quit = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(LiveControlMetrics::default());
+        live.hid_attached.store(true, Ordering::Release);
+        let state = Arc::new(Mutex::new(ControlSessionState::new(
+            String::from("[Policy] effective: reuse"),
+            false,
+            Arc::clone(&quit),
+            Arc::clone(&live),
+        )));
+        let pending_len = Arc::clone(&state.lock().unwrap().pending_inputs_len);
+        let mut server = ControlServerHandle::spawn(
+            Path::new(&pipe_name),
+            Arc::clone(&state),
+            Arc::clone(&quit),
+        )
+        .unwrap();
+
+        for client_idx in 1..=4_u64 {
+            let mut sock_opt = None;
+            for _ in 0..40_usize {
+                if let Ok(f) = OpenOptions::new().read(true).write(true).open(&pipe_name) {
+                    sock_opt = Some(f);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let mut client = sock_opt.expect("sequential client must connect to reused pipe");
+            let mut reader = BufReader::new(client.try_clone().unwrap());
+            writeln!(
+                client,
+                "{{\"id\":{client_idx},\"method\":\"input\",\"params\":{{\"buttons\":[\"A\"],\"frames\":1}}}}"
+            )
+            .unwrap();
+            client.flush().unwrap();
+            let mut resp = String::new();
+            reader.read_line(&mut resp).unwrap();
+            assert!(
+                resp.contains(&format!("\"id\":{client_idx}"))
+                    && resp.contains(&format!("\"depth\":{client_idx}")),
+                "unexpected response on client {client_idx}: {resp}"
+            );
+            assert_eq!(
+                pending_len.load(Ordering::Acquire),
+                usize::try_from(client_idx).unwrap()
+            );
+        }
+
+        // Drain via `pop_pending_input` and confirm `pending_inputs_len` returns to 0.
+        {
+            let mut g = state.lock().unwrap();
+            for _ in 0..4 {
+                assert!(g.pop_pending_input().is_some());
+            }
+            assert!(g.pop_pending_input().is_none());
+        }
+        assert_eq!(pending_len.load(Ordering::Acquire), 0);
+
+        server.shutdown();
+        assert_eq!(server.last_error(), None);
+
+        // Also directly assert `LocalPipeListener` keeps the exact same OS `HANDLE` across
+        // sequential `DisconnectNamedPipe` + `ConnectNamedPipe` rounds.
+        let handle_pipe = format!(
+            r"\\.\pipe\viberden-handle-reuse-{}-{seq}",
+            std::process::id()
+        );
+        let mut listener = super::win_pipe::LocalPipeListener::bind(&handle_pipe).unwrap();
+        let initial_handle = listener.raw_handle_addr();
+        for round in 1..=2_u32 {
+            let client_pipe = handle_pipe.clone();
+            let client_thread = std::thread::spawn(move || {
+                let mut sock_opt = None;
+                for _ in 0..40_usize {
+                    if let Ok(f) = OpenOptions::new().read(true).write(true).open(&client_pipe) {
+                        sock_opt = Some(f);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let mut pre_client = sock_opt.expect("reused pipe must accept client");
+                writeln!(pre_client, "ping-{round}").unwrap();
+                pre_client.flush().unwrap();
+                let mut reply = String::new();
+                BufReader::new(&mut pre_client)
+                    .read_line(&mut reply)
+                    .unwrap();
+                assert_eq!(reply.trim(), format!("pong-{round}"));
+            });
+            let conn = listener.connect().unwrap();
+            let (mut r, mut w) = conn.split();
+            let mut req_msg = String::new();
+            BufReader::new(&mut r).read_line(&mut req_msg).unwrap();
+            assert_eq!(req_msg.trim(), format!("ping-{round}"));
+            writeln!(w, "pong-{round}").unwrap();
+            client_thread.join().unwrap();
+            conn.disconnect().unwrap();
+            assert_eq!(listener.raw_handle_addr(), initial_handle);
+        }
     }
 }

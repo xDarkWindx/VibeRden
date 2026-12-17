@@ -5078,6 +5078,126 @@ mod tests {
             ctx.gpr(0).unwrap(),
             u64::from(ResultCode::KERNEL_INVALID_CURRENT_MEMORY.raw())
         );
+
+        // Valid mapped 2 MiB user buffer succeeds (no artificial 1 MiB cap; Step 1 reads only
+        // MAX_HIPC_WIRE_FRAME_BYTES = 8 KiB).
+        let mut frame_8k = vec![0u8; crate::ipc::MAX_HIPC_WIRE_FRAME_BYTES];
+        frame_8k[..frame.len()].copy_from_slice(&frame);
+        mem.write_raw(heap_va, &frame_8k);
+        let two_mib = crate::page_table::HOS_REGION_ALIGNMENT;
+        assert_eq!(two_mib, 2 * 1024 * 1024);
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, two_mib));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ctx.gpr(0).unwrap(), 0);
+        let mut resp_2m = vec![0u8; 0x200];
+        mem.read_bytes(heap_va, &mut resp_2m).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(resp_2m[16..20].try_into().unwrap()),
+            CMIF_OUT_MAGIC
+        );
+        assert_eq!(&resp_2m[32..32 + large_payload.len()], &large_payload[..]);
+
+        // Zero size -> KERNEL_INVALID_SIZE.
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, 0));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_SIZE.raw())
+        );
+
+        // Misaligned address -> KERNEL_INVALID_ADDRESS.
+        assert!(ctx.set_gpr(0, heap_va.get() + 0x100));
+        assert!(ctx.set_gpr(1, 0x1000));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_ADDRESS.raw())
+        );
+
+        // Misaligned size -> KERNEL_INVALID_SIZE.
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, 0x1800));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_SIZE.raw())
+        );
+
+        // Unmapped tail page past 2 MiB mapped heap -> KERNEL_INVALID_CURRENT_MEMORY.
+        assert!(ctx.set_gpr(0, heap_va.get()));
+        assert!(ctx.set_gpr(1, two_mib + 0x1000));
+        assert!(ctx.set_gpr(2, sess_handle));
+        handle_svc(
+            u16::from(SvcId::SendSyncRequestWithUserBuffer.as_u8()),
+            main_t,
+            tls,
+            &mut ctx,
+            &mut kernel,
+            &mut mem,
+            &mut host,
+            &mut ipc,
+            &mut tls_alloc,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.gpr(0).unwrap(),
+            u64::from(ResultCode::KERNEL_INVALID_CURRENT_MEMORY.raw())
+        );
     }
 
     #[test]

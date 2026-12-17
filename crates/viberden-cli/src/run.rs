@@ -14,8 +14,8 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Instant;
 
 use viberden_cpu_interp::{InterpA32, InterpA64};
@@ -4037,11 +4037,41 @@ fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
     )
 }
 
+fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
+    format!(
+        "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={}\n",
+        diag.buffer_copy_limit_rejections,
+        diag.out_buffer_b_truncations,
+        diag.out_buffer_c_truncations,
+        diag.max_out_buffer_b_bytes,
+        diag.max_storage_read_bytes,
+        diag.max_storage_write_bytes,
+        diag.storage_stream_reads,
+        diag.storage_stream_read_bytes,
+        diag.storage_stream_writes,
+        diag.storage_stream_write_bytes,
+        diag.streaming_partial_write_faults
+    )
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct ActiveHidSources {
     xinput: bool,
     remote_npad: bool,
     remote_kb: bool,
+}
+
+fn copy_hid_shm_range(
+    src: &[u8],
+    dst: &mut [u8],
+    range: viberden_hos::services::hid::HidShmDirtyRange,
+) {
+    if let Some(end) = range.offset.checked_add(range.len)
+        && let (Some(src_slice), Some(dst_slice)) =
+            (src.get(range.offset..end), dst.get_mut(range.offset..end))
+    {
+        dst_slice.copy_from_slice(src_slice);
+    }
 }
 
 /// Single authoritative HID shared-memory publisher synchronizing per-session
@@ -4055,6 +4085,12 @@ struct HidShmPublisher {
     last_published_npad: Option<viberden_hos::HidInputSample>,
     last_keyboard: Option<viberden_hos::HidKeyboardSample>,
     shm_write_errors: u64,
+    /// Forces the next write to publish the full 256 KiB SHM block (true initially, on config
+    /// transitions, and after any write error).
+    full_sync_needed: bool,
+    /// Set after a partial multi-range write fails so the next publish self-heals guest SHM with
+    /// the authoritative full 256 KiB mirror even if the input returned to its pre-error state.
+    needs_recovery_flush: bool,
 }
 
 impl HidShmPublisher {
@@ -4062,12 +4098,14 @@ impl HidShmPublisher {
         let applied_cfg = viberden_hos::HidNpadPublicationConfig::default();
         Self {
             hid_mirror: viberden_hos::encode_hid_shared_memory_for_config(applied_cfg),
-            hid_staging: Vec::with_capacity(viberden_hos::services::HID_SHARED_MEMORY_SIZE),
+            hid_staging: vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE],
             applied_cfg,
             current_live_npad: None,
             last_published_npad: None,
             last_keyboard: None,
             shm_write_errors: 0,
+            full_sync_needed: true,
+            needs_recovery_flush: false,
         }
     }
 
@@ -4079,30 +4117,32 @@ impl HidShmPublisher {
         self.shm_write_errors
     }
 
-    fn publish_with_writer<E>(
+    fn commit_published_targets(
         &mut self,
-        hid_state: Option<&viberden_hos::HidSharedState>,
+        next_cfg: viberden_hos::HidNpadPublicationConfig,
         target_npad: Option<viberden_hos::HidInputSample>,
-        target_kb: Option<viberden_hos::HidKeyboardSample>,
-        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> Result<bool, E> {
-        let config_dirty = hid_state.is_some_and(|s| s.generation() != self.applied_generation());
-        let effective_npad = target_npad.or(self.current_live_npad);
-        let npad_changed =
-            target_npad.is_some_and(|sample| self.last_published_npad != Some(sample));
-        let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
-        if !config_dirty && !npad_changed && pending_kb.is_none() {
-            return Ok(false);
+        kb_pushed: Option<viberden_hos::HidKeyboardSample>,
+    ) {
+        self.applied_cfg = next_cfg;
+        if let Some(sample) = target_npad {
+            self.current_live_npad = Some(sample);
+            self.last_published_npad = Some(sample);
         }
-        let next_cfg = if config_dirty {
-            hid_state.map_or(
-                self.applied_cfg,
-                viberden_hos::HidSharedState::publication_config,
-            )
-        } else {
-            self.applied_cfg
-        };
-        // Stage into a scratch copy so failed SHM writes never poison hid_mirror or applied_cfg.
+        if let Some(kb) = kb_pushed {
+            self.last_keyboard = Some(kb);
+        }
+    }
+
+    fn publish_full_with_range_writer<E>(
+        &mut self,
+        next_cfg: viberden_hos::HidNpadPublicationConfig,
+        target_npad: Option<viberden_hos::HidInputSample>,
+        effective_npad: Option<viberden_hos::HidInputSample>,
+        npad_changed: bool,
+        pending_kb: Option<viberden_hos::HidKeyboardSample>,
+        mut write_shm_range: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        // Stage into a full scratch copy so failed SHM writes never poison hid_mirror or applied_cfg.
         self.hid_staging.clone_from(&self.hid_mirror);
         let npad_mutated = viberden_hos::apply_hid_npad_publication(
             &mut self.hid_staging,
@@ -4113,23 +4153,157 @@ impl HidShmPublisher {
         );
         let kb_pushed = pending_kb
             .filter(|&kb| viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb));
-        let wrote = npad_mutated || kb_pushed.is_some();
+        let wrote = npad_mutated || kb_pushed.is_some() || self.needs_recovery_flush;
         if wrote {
-            if let Err(err) = write_shm(&self.hid_staging) {
+            if let Err(err) = write_shm_range(0, &self.hid_staging) {
                 self.shm_write_errors = self.shm_write_errors.saturating_add(1);
+                self.full_sync_needed = true;
                 return Err(err);
             }
             std::mem::swap(&mut self.hid_mirror, &mut self.hid_staging);
+            self.full_sync_needed = false;
+            self.needs_recovery_flush = false;
         }
-        self.applied_cfg = next_cfg;
-        if let Some(sample) = target_npad {
-            self.current_live_npad = Some(sample);
-            self.last_published_npad = Some(sample);
-        }
-        if let Some(kb) = kb_pushed {
-            self.last_keyboard = Some(kb);
-        }
+        self.commit_published_targets(next_cfg, target_npad, kb_pushed);
         Ok(wrote)
+    }
+
+    fn publish_incremental_with_range_writer<E>(
+        &mut self,
+        target_npad: Option<viberden_hos::HidInputSample>,
+        effective_npad: Option<viberden_hos::HidInputSample>,
+        npad_changed: bool,
+        pending_kb: Option<viberden_hos::HidKeyboardSample>,
+        mut write_shm_range: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        use viberden_hos::services::hid::{
+            HID_KEYBOARD_SHM_RANGE, HidShmDirtyRange, apply_hid_npad_sample_dirty_ranges,
+        };
+        if self.hid_staging.len() != viberden_hos::services::HID_SHARED_MEMORY_SIZE {
+            self.hid_staging
+                .resize(viberden_hos::services::HID_SHARED_MEMORY_SIZE, 0);
+        }
+        let mut dirty_ranges: [Option<HidShmDirtyRange>; 3] = [None; 3];
+        if npad_changed {
+            for entry_idx in [
+                viberden_hos::services::HID_NPAD_PLAYER1_ENTRY_IDX,
+                viberden_hos::services::HID_NPAD_HANDHELD_ENTRY_IDX,
+            ] {
+                if let Some(range) = self.applied_cfg.active_lifo_range(entry_idx) {
+                    copy_hid_shm_range(&self.hid_mirror, &mut self.hid_staging, range);
+                }
+            }
+            let (npad_ranges, _) = apply_hid_npad_sample_dirty_ranges(
+                &mut self.hid_staging,
+                self.applied_cfg,
+                effective_npad.unwrap_or_default(),
+            );
+            dirty_ranges[0] = npad_ranges[0];
+            dirty_ranges[1] = npad_ranges[1];
+        }
+        let kb_pushed = if let Some(kb) = pending_kb {
+            copy_hid_shm_range(
+                &self.hid_mirror,
+                &mut self.hid_staging,
+                HID_KEYBOARD_SHM_RANGE,
+            );
+            if viberden_hos::push_hid_keyboard_sample(&mut self.hid_staging, kb) {
+                dirty_ranges[2] = Some(HID_KEYBOARD_SHM_RANGE);
+                Some(kb)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut wrote_any = false;
+        for range in dirty_ranges.into_iter().flatten() {
+            let Some(end) = range.offset.checked_add(range.len) else {
+                continue;
+            };
+            let Some(slice) = self.hid_staging.get(range.offset..end) else {
+                continue;
+            };
+            if let Err(err) = write_shm_range(range.offset, slice) {
+                self.shm_write_errors = self.shm_write_errors.saturating_add(1);
+                self.full_sync_needed = true;
+                if wrote_any {
+                    self.needs_recovery_flush = true;
+                }
+                return Err(err);
+            }
+            wrote_any = true;
+        }
+        if wrote_any {
+            for range in dirty_ranges.into_iter().flatten() {
+                copy_hid_shm_range(&self.hid_staging, &mut self.hid_mirror, range);
+            }
+        }
+        self.commit_published_targets(self.applied_cfg, target_npad, kb_pushed);
+        Ok(wrote_any)
+    }
+
+    fn publish_with_range_writer<E>(
+        &mut self,
+        hid_state: Option<&viberden_hos::HidSharedState>,
+        target_npad: Option<viberden_hos::HidInputSample>,
+        target_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm_range: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let config_dirty = hid_state.is_some_and(|s| s.generation() != self.applied_generation());
+        let effective_npad = target_npad.or(self.current_live_npad);
+        let npad_changed =
+            target_npad.is_some_and(|sample| self.last_published_npad != Some(sample));
+        let pending_kb = target_kb.filter(|&kb| self.last_keyboard != Some(kb));
+        if !config_dirty && !npad_changed && pending_kb.is_none() && !self.needs_recovery_flush {
+            return Ok(false);
+        }
+        if self.full_sync_needed || config_dirty || self.needs_recovery_flush {
+            let next_cfg = if config_dirty {
+                hid_state.map_or(
+                    self.applied_cfg,
+                    viberden_hos::HidSharedState::publication_config,
+                )
+            } else {
+                self.applied_cfg
+            };
+            return self.publish_full_with_range_writer(
+                next_cfg,
+                target_npad,
+                effective_npad,
+                npad_changed,
+                pending_kb,
+                write_shm_range,
+            );
+        }
+        self.publish_incremental_with_range_writer(
+            target_npad,
+            effective_npad,
+            npad_changed,
+            pending_kb,
+            write_shm_range,
+        )
+    }
+
+    fn publish_with_writer<E>(
+        &mut self,
+        hid_state: Option<&viberden_hos::HidSharedState>,
+        target_npad: Option<viberden_hos::HidInputSample>,
+        target_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        // Full-buffer callback callers (config sync and full-snapshot tests) require one
+        // 256 KiB write at offset 0.
+        self.full_sync_needed = true;
+        let mut write_once = Some(write_shm);
+        self.publish_with_range_writer(hid_state, target_npad, target_kb, |_offset, slice| {
+            if let Some(f) = write_once.take() {
+                f(slice)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     fn sync_config_with_writer<E>(
@@ -4578,22 +4752,465 @@ impl Drop for FrameStreamPresentPipeline {
     }
 }
 
+/// Outbound `VRFR` frame sink abstraction moved onto the background presenter thread.
+trait FrameStreamSink: Send {
+    fn send_frame(
+        &mut self,
+        hdr: crate::frame_stream::FrameStreamHeader,
+        rgba: &[u8],
+    ) -> Result<crate::frame_stream::FrameSendOutcome, std::io::Error>;
+    fn is_disconnected(&self) -> bool;
+    fn frames_sent(&self) -> u64;
+    fn frames_dropped(&self) -> u64;
+    fn send_errors(&self) -> u64;
+}
+
+impl FrameStreamSink for crate::frame_stream::FrameStreamWriter {
+    fn send_frame(
+        &mut self,
+        hdr: crate::frame_stream::FrameStreamHeader,
+        rgba: &[u8],
+    ) -> Result<crate::frame_stream::FrameSendOutcome, std::io::Error> {
+        Self::send_frame(self, hdr, rgba)
+    }
+
+    fn is_disconnected(&self) -> bool {
+        Self::is_disconnected(self)
+    }
+
+    fn frames_sent(&self) -> u64 {
+        Self::frames_sent(self)
+    }
+
+    fn frames_dropped(&self) -> u64 {
+        Self::frames_dropped(self)
+    }
+
+    fn send_errors(&self) -> u64 {
+        Self::send_errors(self)
+    }
+}
+
+enum PresentFramePayload {
+    /// Raw Tegra X1 block-linear surface bytes read from guest RAM; unswizzle + normalize run
+    /// strictly on the background presenter thread.
+    Tiled {
+        info: viberden_hos::PresentedFrameInfo,
+        tiled: Vec<u8>,
+        tiled_size: usize,
+    },
+    /// Already-normalized RGBA8888 pixel buffer.
+    #[cfg(test)]
+    Rgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+impl PresentFramePayload {
+    fn into_buf(self) -> Vec<u8> {
+        match self {
+            Self::Tiled { tiled, .. } => tiled,
+            #[cfg(test)]
+            Self::Rgba { rgba, .. } => rgba,
+        }
+    }
+}
+
+struct PendingPresentFrame {
+    payload: PresentFramePayload,
+    frame_index: u64,
+    steps: u64,
+    draws_3d: u32,
+    clears_3d: u32,
+}
+
+#[derive(Default)]
+struct PresentMailboxState {
+    pending: Option<PendingPresentFrame>,
+    in_flight: bool,
+    closed: bool,
+    mailbox_drops: u64,
+    frames_sent: u64,
+    sender_drops: u64,
+    frame_decode_errors: u64,
+    present_pass_errors: u64,
+    last_present_pass_error: Option<String>,
+    send_errors: u64,
+    #[cfg(test)]
+    test_paused: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PresenterStatsSnapshot {
+    frames_sent: u64,
+    frames_dropped: u64,
+    frame_decode_errors: u64,
+    present_pass_errors: u64,
+    last_present_pass_error: Option<String>,
+    send_errors: u64,
+}
+
+/// Bounded 2-buffer pool shared between guest producer and presenter worker to eliminate steady-state
+/// multi-MiB framebuffer heap allocations. Never locked while `PresentMailboxState` is held.
+#[derive(Default)]
+struct PresentBufferRecycler {
+    pool: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PresentBufferRecycler {
+    const MAX_BUFFERS: usize = 2;
+
+    fn take(&self) -> Vec<u8> {
+        self.pool
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop())
+            .unwrap_or_default()
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        buf.clear();
+        let mut overflow = None;
+        if let Ok(mut guard) = self.pool.lock() {
+            if guard.len() < Self::MAX_BUFFERS {
+                guard.push(buf);
+            } else {
+                overflow = Some(buf);
+            }
+        }
+        // Any excess buffer is deallocated strictly outside the pool lock.
+        drop(overflow);
+    }
+
+    #[cfg(test)]
+    fn has_allocated_buffer(&self) -> bool {
+        self.pool
+            .lock()
+            .is_ok_and(|g| g.iter().any(|buf| buf.capacity() > 0))
+    }
+}
+
+struct PresentFrameResult {
+    decode_error: bool,
+    present_pass_error: Option<String>,
+}
+
+fn process_one_present_frame<S: FrameStreamSink>(
+    frame: PendingPresentFrame,
+    writer: &mut S,
+    present_pipeline: &mut Option<FrameStreamPresentPipeline>,
+    decode_scratch: &mut crate::frame_stream::FrameDecodeScratch,
+    recycler: &PresentBufferRecycler,
+) -> PresentFrameResult {
+    let PendingPresentFrame {
+        payload,
+        frame_index,
+        steps,
+        draws_3d,
+        clears_3d,
+    } = frame;
+    let (width, height, rgba_is_scratch, returned_buf) = match payload {
+        PresentFramePayload::Tiled {
+            info,
+            tiled,
+            tiled_size,
+        } => {
+            let decoded = tiled.get(..tiled_size).and_then(|slice| {
+                crate::frame_stream::decode_presented_rgba8_into(
+                    info,
+                    slice,
+                    &mut decode_scratch.linear,
+                    &mut decode_scratch.rgba,
+                )
+            });
+            // Return the tiled capture buffer to the guest recycler immediately after unswizzle.
+            recycler.recycle(tiled);
+            let Some((out_w, out_h)) = decoded else {
+                return PresentFrameResult {
+                    decode_error: true,
+                    present_pass_error: None,
+                };
+            };
+            (out_w, out_h, true, None)
+        }
+        #[cfg(test)]
+        PresentFramePayload::Rgba {
+            width,
+            height,
+            rgba,
+        } => (width, height, false, Some(rgba)),
+    };
+    let rgba_slice: &[u8] = if rgba_is_scratch {
+        &decode_scratch.rgba
+    } else {
+        returned_buf.as_deref().unwrap_or(&[])
+    };
+    let hdr = crate::frame_stream::FrameStreamHeader {
+        width,
+        height,
+        frame_index,
+        steps,
+        draws_3d,
+        clears_3d,
+    };
+    let mut present_pass_error = None;
+    if let Some(pipeline) = present_pipeline.as_mut() {
+        match pipeline.process_rgba8(rgba_slice, width, height) {
+            Ok(processed) => {
+                let _ = writer.send_frame(hdr, &processed);
+            }
+            Err(err) => {
+                present_pass_error = Some(err);
+            }
+        }
+    } else {
+        let _ = writer.send_frame(hdr, rgba_slice);
+    }
+    if let Some(buf) = returned_buf {
+        recycler.recycle(buf);
+    }
+    PresentFrameResult {
+        decode_error: false,
+        present_pass_error,
+    }
+}
+
+fn is_mailbox_paused(state: &PresentMailboxState) -> bool {
+    #[cfg(test)]
+    {
+        state.test_paused
+    }
+    #[cfg(not(test))]
+    {
+        let _ = state;
+        false
+    }
+}
+
+fn run_presenter_worker<S: FrameStreamSink>(
+    mailbox: &Arc<(Mutex<PresentMailboxState>, Condvar)>,
+    recycler: &Arc<PresentBufferRecycler>,
+    mut writer: S,
+    mut present_pipeline: Option<FrameStreamPresentPipeline>,
+) {
+    let mut decode_scratch = crate::frame_stream::FrameDecodeScratch::default();
+    let (lock, cvar) = &**mailbox;
+    loop {
+        let next_frame = {
+            let Ok(mut state) = lock.lock() else {
+                break;
+            };
+            while !state.closed && (state.pending.is_none() || is_mailbox_paused(&state)) {
+                let Ok(guard) = cvar.wait(state) else {
+                    return;
+                };
+                state = guard;
+            }
+            if is_mailbox_paused(&state) && state.closed {
+                let leftover = state.pending.take();
+                drop(state);
+                if let Some(old) = leftover {
+                    recycler.recycle(old.payload.into_buf());
+                }
+                break;
+            }
+            if let Some(frame) = state.pending.take() {
+                if state.closed && writer.is_disconnected() {
+                    drop(state);
+                    recycler.recycle(frame.payload.into_buf());
+                    break;
+                }
+                state.in_flight = true;
+                frame
+            } else {
+                break;
+            }
+        };
+
+        let result = process_one_present_frame(
+            next_frame,
+            &mut writer,
+            &mut present_pipeline,
+            &mut decode_scratch,
+            recycler.as_ref(),
+        );
+
+        if let Ok(mut state) = lock.lock() {
+            state.frames_sent = writer.frames_sent();
+            state.sender_drops = writer.frames_dropped();
+            state.send_errors = writer.send_errors();
+            if result.decode_error {
+                state.frame_decode_errors = state.frame_decode_errors.saturating_add(1);
+            }
+            if let Some(err) = result.present_pass_error {
+                state.present_pass_errors = state.present_pass_errors.saturating_add(1);
+                state.last_present_pass_error = Some(err);
+            }
+            state.in_flight = false;
+            cvar.notify_all();
+        }
+    }
+    if let Ok(mut state) = lock.lock() {
+        state.frames_sent = writer.frames_sent();
+        state.sender_drops = writer.frames_dropped();
+        state.send_errors = writer.send_errors();
+        state.in_flight = false;
+        cvar.notify_all();
+    }
+}
+
+/// Dedicated background presenter fed by a 1-slot latest-frame mailbox so VI Present unswizzle,
+/// Vulkan `PresentPassExecutor`, and TCP `VRFR` writes never block the guest execution thread.
+struct AsyncFramePresenter {
+    mailbox: Arc<(Mutex<PresentMailboxState>, Condvar)>,
+    recycler: Arc<PresentBufferRecycler>,
+    join: Option<std::thread::JoinHandle<()>>,
+    #[cfg(test)]
+    present_pipeline_worker_alive: Option<Arc<AtomicBool>>,
+}
+
+impl AsyncFramePresenter {
+    fn spawn<S: FrameStreamSink + 'static>(
+        writer: S,
+        present_pipeline: Option<FrameStreamPresentPipeline>,
+    ) -> Result<Self, String> {
+        #[cfg(test)]
+        let present_pipeline_worker_alive = present_pipeline
+            .as_ref()
+            .map(|p| Arc::clone(&p.worker_alive));
+        let mailbox = Arc::new((Mutex::new(PresentMailboxState::default()), Condvar::new()));
+        let recycler = Arc::new(PresentBufferRecycler::default());
+        let mailbox_bg = Arc::clone(&mailbox);
+        let recycler_bg = Arc::clone(&recycler);
+        let join = std::thread::Builder::new()
+            .name(String::from("viberden-frame-presenter"))
+            .spawn(move || {
+                run_presenter_worker(&mailbox_bg, &recycler_bg, writer, present_pipeline);
+            })
+            .map_err(|err| format!("failed to spawn frame presenter thread: {err}"))?;
+        Ok(Self {
+            mailbox,
+            recycler,
+            join: Some(join),
+            #[cfg(test)]
+            present_pipeline_worker_alive,
+        })
+    }
+
+    fn take_buffer(&self) -> Vec<u8> {
+        self.recycler.take()
+    }
+
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        self.recycler.recycle(buf);
+    }
+
+    fn post(&self, frame: PendingPresentFrame) {
+        let (lock, cvar) = &*self.mailbox;
+        let displaced = {
+            let Ok(mut state) = lock.lock() else {
+                drop(frame);
+                return;
+            };
+            if state.closed {
+                Some(frame)
+            } else {
+                let prev = state.pending.replace(frame);
+                if prev.is_some() {
+                    state.mailbox_drops = state.mailbox_drops.saturating_add(1);
+                }
+                cvar.notify_one();
+                prev
+            }
+        };
+        // Return any displaced buffer to the recycler strictly OUTSIDE the mailbox lock.
+        if let Some(old) = displaced {
+            self.recycler.recycle(old.payload.into_buf());
+        }
+    }
+
+    fn finish(&mut self) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cvar.notify_all();
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+
+    fn snapshot_stats(&self) -> PresenterStatsSnapshot {
+        let (lock, _) = &*self.mailbox;
+        lock.lock().map_or_else(
+            |_| PresenterStatsSnapshot::default(),
+            |state| PresenterStatsSnapshot {
+                frames_sent: state.frames_sent,
+                frames_dropped: state.mailbox_drops.saturating_add(state.sender_drops),
+                frame_decode_errors: state.frame_decode_errors,
+                present_pass_errors: state.present_pass_errors,
+                last_present_pass_error: state.last_present_pass_error.clone(),
+                send_errors: state.send_errors,
+            },
+        )
+    }
+
+    #[cfg(test)]
+    fn set_paused_for_test(&self, paused: bool) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut state) = lock.lock() {
+            state.test_paused = paused;
+            cvar.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_idle_for_test(&self) {
+        let (lock, cvar) = &*self.mailbox;
+        let Some(deadline) = Instant::now().checked_add(std::time::Duration::from_secs(5)) else {
+            return;
+        };
+        if let Ok(mut state) = lock.lock() {
+            while state.pending.is_some() || state.in_flight {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                match cvar.wait_timeout(state, rem) {
+                    Ok((guard, timeout)) => {
+                        state = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AsyncFramePresenter {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 struct LiveInputHub {
     gamepad: crate::gamepad::GamepadSelection,
     layout: crate::gamepad::GamepadLayout,
     xinput: Option<crate::gamepad::XInputPoller>,
-    frame_client: Option<crate::frame_stream::FrameStreamClient>,
-    present_pipeline: Option<FrameStreamPresentPipeline>,
-    decode_scratch: crate::frame_stream::FrameDecodeScratch,
+    frame_input: Option<crate::frame_stream::FrameStreamInputReader>,
+    frame_presenter: Option<AsyncFramePresenter>,
     publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
     control_state: Option<Arc<Mutex<ControlSessionState>>>,
+    pending_inputs_len: Option<Arc<AtomicUsize>>,
     active_control_hold: Option<(viberden_hos::HidInputSample, Instant)>,
     device_poll: DevicePoll,
     control_hold_needs_release: bool,
     frame_decode_errors: u64,
-    present_pass_errors: u64,
-    last_present_pass_error: Option<String>,
     disconnect_logged: bool,
 }
 
@@ -4608,24 +5225,30 @@ impl LiveInputHub {
         effective_present_filter: viberden_policy::PresentFilterMode,
     ) -> Result<Option<Self>, String> {
         let gamepad = log_args.effective_gamepad();
-        let frame_client = match log_args.frame_tcp {
-            Some(addr) => Some(crate::frame_stream::FrameStreamClient::connect(addr)?),
+        let frame_split = match log_args.frame_tcp {
+            Some(addr) => Some(crate::frame_stream::FrameStreamClient::connect(addr)?.split()),
             None => None,
         };
-        if gamepad == crate::gamepad::GamepadSelection::Off && frame_client.is_none() {
+        if gamepad == crate::gamepad::GamepadSelection::Off && frame_split.is_none() {
             return Ok(None);
         }
         let mut effective_display = log_args.display;
         effective_display.present_filter = effective_present_filter;
-        let present_pipeline =
-            if frame_client.is_some() && display_uses_present_pass_chain(&effective_display) {
-                Some(FrameStreamPresentPipeline::open(
-                    log_args.gpu.clone(),
-                    effective_display,
-                )?)
-            } else {
-                None
-            };
+        let (frame_input, frame_presenter) = match frame_split {
+            Some((reader, writer)) => {
+                let present_pipeline = if display_uses_present_pass_chain(&effective_display) {
+                    Some(FrameStreamPresentPipeline::open(
+                        log_args.gpu.clone(),
+                        effective_display,
+                    )?)
+                } else {
+                    None
+                };
+                let presenter = AsyncFramePresenter::spawn(writer, present_pipeline)?;
+                (Some(reader), Some(presenter))
+            }
+            None => (None, None),
+        };
         let xinput = if gamepad == crate::gamepad::GamepadSelection::Off {
             None
         } else {
@@ -4635,39 +5258,40 @@ impl LiveInputHub {
             gamepad,
             layout: log_args.gamepad_layout,
             xinput,
-            frame_client,
-            present_pipeline,
-            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            frame_input,
+            frame_presenter,
             publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
             control_state: None,
+            pending_inputs_len: None,
             active_control_hold: None,
             device_poll: DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
-            present_pass_errors: 0,
-            last_present_pass_error: None,
             disconnect_logged: false,
         }))
     }
 
     const fn has_frame_client(&self) -> bool {
-        self.frame_client.is_some()
+        self.frame_input.is_some()
     }
 
-    const fn is_frame_stream_disconnected(&self) -> bool {
-        match self.frame_client.as_ref() {
-            Some(client) => client.is_disconnected(),
-            None => true,
+    fn is_frame_stream_disconnected(&self) -> bool {
+        self.frame_input
+            .as_ref()
+            .is_none_or(crate::frame_stream::FrameStreamInputReader::is_disconnected)
+    }
+
+    fn take_present_buffer(&self) -> Vec<u8> {
+        self.frame_presenter
+            .as_ref()
+            .map_or_else(Vec::new, AsyncFramePresenter::take_buffer)
+    }
+
+    fn recycle_present_buffer(&self, buf: Vec<u8>) {
+        if let Some(presenter) = self.frame_presenter.as_ref() {
+            presenter.recycle_buffer(buf);
         }
-    }
-
-    fn take_decode_scratch(&mut self) -> crate::frame_stream::FrameDecodeScratch {
-        std::mem::take(&mut self.decode_scratch)
-    }
-
-    fn restore_decode_scratch(&mut self, scratch: crate::frame_stream::FrameDecodeScratch) {
-        self.decode_scratch = scratch;
     }
 
     fn record_frame_decode_error(&mut self) {
@@ -4675,41 +5299,103 @@ impl LiveInputHub {
     }
 
     fn take_unlogged_disconnect_reason(&mut self) -> Option<String> {
-        let client = self.frame_client.as_ref()?;
-        if !client.is_disconnected() || self.disconnect_logged {
+        let input = self.frame_input.as_ref()?;
+        if !input.is_disconnected() || self.disconnect_logged {
             return None;
         }
         self.disconnect_logged = true;
         Some(
-            client
+            input
                 .disconnect_reason()
-                .unwrap_or("disconnected")
-                .to_owned(),
+                .unwrap_or_else(|| String::from("disconnected")),
         )
     }
 
+    fn finish_present_stream(&mut self) {
+        if let Some(presenter) = self.frame_presenter.as_mut() {
+            presenter.finish();
+        }
+    }
+
     fn frame_stream_diagnostics(&self) -> FrameStreamDiagnostics {
-        let (frames_sent, frames_dropped, send_errors, disconnect_events) =
-            self.frame_client.as_ref().map_or((0, 0, 0, 0), |c| {
-                (
-                    c.frames_sent(),
-                    c.frames_dropped(),
-                    c.send_errors(),
-                    c.disconnect_events(),
-                )
-            });
+        let stats = self
+            .frame_presenter
+            .as_ref()
+            .map_or_default(AsyncFramePresenter::snapshot_stats);
+        let disconnect_events = self.frame_input.as_ref().map_or(
+            0,
+            crate::frame_stream::FrameStreamInputReader::disconnect_events,
+        );
         FrameStreamDiagnostics {
-            frames_sent,
-            frames_dropped,
-            frame_decode_errors: self.frame_decode_errors,
-            present_pass_errors: self.present_pass_errors,
-            last_present_pass_error: self.last_present_pass_error.clone(),
-            send_errors,
+            frames_sent: stats.frames_sent,
+            frames_dropped: stats.frames_dropped,
+            frame_decode_errors: self
+                .frame_decode_errors
+                .saturating_add(stats.frame_decode_errors),
+            present_pass_errors: stats.present_pass_errors,
+            last_present_pass_error: stats.last_present_pass_error,
+            send_errors: stats.send_errors,
             disconnect_events,
             shm_write_errors: self.publisher.shm_write_errors(),
         }
     }
 
+    #[cfg(test)]
+    fn wait_present_idle_for_test(&self) {
+        if let Some(presenter) = self.frame_presenter.as_ref() {
+            presenter.wait_idle_for_test();
+        }
+    }
+
+    #[cfg(test)]
+    fn has_recycled_present_buffer_for_test(&self) -> bool {
+        self.frame_presenter
+            .as_ref()
+            .is_some_and(|p| p.recycler.has_allocated_buffer())
+    }
+
+    #[cfg(test)]
+    fn present_pipeline_worker_alive_for_test(&self) -> Option<Arc<AtomicBool>> {
+        self.frame_presenter
+            .as_ref()
+            .and_then(|p| p.present_pipeline_worker_alive.as_ref().map(Arc::clone))
+    }
+
+    fn apply_polled_samples_with_state_and_range_writer<E>(
+        &mut self,
+        hid_state: Option<&viberden_hos::HidSharedState>,
+        xinput_sample: Option<viberden_hos::HidInputSample>,
+        remote_npad: Option<viberden_hos::HidInputSample>,
+        remote_kb: Option<viberden_hos::HidKeyboardSample>,
+        write_shm_range: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) {
+        let target_npad = match (xinput_sample, remote_npad) {
+            (Some(local), Some(remote)) => Some(crate::gamepad::merge_hid_samples(local, remote)),
+            (Some(local), None) => Some(local),
+            (None, Some(remote)) => Some(remote),
+            (None, None) => (self.active_sources.xinput || self.active_sources.remote_npad)
+                .then(viberden_hos::HidInputSample::default),
+        };
+        let target_kb = match remote_kb {
+            Some(kb) => Some(kb),
+            None => self
+                .active_sources
+                .remote_kb
+                .then(viberden_hos::HidKeyboardSample::default),
+        };
+        if self
+            .publisher
+            .publish_with_range_writer(hid_state, target_npad, target_kb, write_shm_range)
+            .is_err()
+        {
+            return;
+        }
+        self.active_sources.xinput = xinput_sample.is_some();
+        self.active_sources.remote_npad = remote_npad.is_some();
+        self.active_sources.remote_kb = remote_kb.is_some();
+    }
+
+    #[cfg(test)]
     fn apply_polled_samples_with_state_and_writer<E>(
         &mut self,
         hid_state: Option<&viberden_hos::HidSharedState>,
@@ -4762,11 +5448,14 @@ impl LiveInputHub {
     }
 
     fn attach_control(&mut self, ctrl_state: Arc<Mutex<ControlSessionState>>) {
+        self.pending_inputs_len = ctrl_state
+            .lock()
+            .ok()
+            .map(|guard| Arc::clone(&guard.pending_inputs_len));
         self.control_state = Some(ctrl_state);
     }
 
-    fn poll_control_input(&mut self) -> Option<viberden_hos::HidInputSample> {
-        let now = Instant::now();
+    fn poll_control_input(&mut self, now: Instant) -> Option<viberden_hos::HidInputSample> {
         if let Some((sample, deadline)) = self.active_control_hold {
             if now < deadline {
                 return Some(sample);
@@ -4778,21 +5467,33 @@ impl LiveInputHub {
             self.control_hold_needs_release = false;
             return Some(viberden_hos::HidInputSample::default());
         }
-        if let Some(ctrl_arc) = self.control_state.as_ref()
-            && let Ok(mut guard) = ctrl_arc.try_lock()
-            && let Some(cmd) = guard.pending_inputs.pop_front()
-        {
-            let sample = input_command_to_hid_sample(cmd);
-            let dur = match cmd.hold {
-                viberden_control::input::InputDuration::Frames(f) => {
-                    std::time::Duration::from_micros(u64::from(f).saturating_mul(16_667))
-                }
-                viberden_control::input::InputDuration::Milliseconds(ms) => {
-                    std::time::Duration::from_millis(u64::from(ms))
-                }
-            };
-            self.active_control_hold = Some((sample, now.checked_add(dur).unwrap_or(now)));
-            return Some(sample);
+        if let Some(ctrl_arc) = self.control_state.as_ref() {
+            // `PRINCIPLES.md` relaxed-atomic contract: observing a stale `0` for at most one
+            // quantum poll under `Ordering::Relaxed` is explicitly tolerated because control
+            // inputs are host-asynchronous and will be drained on the next poll without loss.
+            // Enqueues increment with `Ordering::Release` and pops decrement under the lock.
+            if self
+                .pending_inputs_len
+                .as_ref()
+                .is_some_and(|len| len.load(Ordering::Relaxed) == 0)
+            {
+                return None;
+            }
+            if let Ok(mut guard) = ctrl_arc.try_lock()
+                && let Some(cmd) = guard.pop_pending_input()
+            {
+                let sample = input_command_to_hid_sample(cmd);
+                let dur = match cmd.hold {
+                    viberden_control::input::InputDuration::Frames(f) => {
+                        std::time::Duration::from_micros(u64::from(f).saturating_mul(16_667))
+                    }
+                    viberden_control::input::InputDuration::Milliseconds(ms) => {
+                        std::time::Duration::from_millis(u64::from(ms))
+                    }
+                };
+                self.active_control_hold = Some((sample, now.checked_add(dur).unwrap_or(now)));
+                return Some(sample);
+            }
         }
         None
     }
@@ -4806,8 +5507,8 @@ impl LiveInputHub {
         let now = Instant::now();
         if self.device_poll.next_remote.is_none_or(|due| now >= due) {
             self.device_poll.next_remote = now.checked_add(DevicePoll::ACTIVE_INTERVAL);
-            if let Some(client) = self.frame_client.as_mut() {
-                let _ = client.poll_inputs();
+            if let Some(input) = self.frame_input.as_mut() {
+                let _ = input.poll_inputs();
             }
         }
         if let Some(poller) = self.xinput.as_ref()
@@ -4823,10 +5524,10 @@ impl LiveInputHub {
         }
         let xinput_sample = self.device_poll.xinput;
         let frame_remote_npad = self
-            .frame_client
+            .frame_input
             .as_ref()
-            .and_then(crate::frame_stream::FrameStreamClient::latest_npad);
-        let control_npad = self.poll_control_input();
+            .and_then(crate::frame_stream::FrameStreamInputReader::latest_npad);
+        let control_npad = self.poll_control_input(now);
         let remote_npad = match (frame_remote_npad, control_npad) {
             (Some(a), Some(b)) => Some(crate::gamepad::merge_hid_samples(a, b)),
             (Some(a), None) => Some(a),
@@ -4834,21 +5535,54 @@ impl LiveInputHub {
             (None, None) => None,
         };
         let remote_kb = self
-            .frame_client
+            .frame_input
             .as_ref()
-            .and_then(crate::frame_stream::FrameStreamClient::latest_keyboard);
-        self.apply_polled_samples_with_state_and_writer(
+            .and_then(crate::frame_stream::FrameStreamInputReader::latest_keyboard);
+        self.apply_polled_samples_with_state_and_range_writer(
             hid_state,
             xinput_sample,
             remote_npad,
             remote_kb,
-            |buf| host.write_physical_bytes(hid_paddr, buf, WriterId::HleService(0)),
+            |offset, slice| {
+                let off_u64 = u64::try_from(offset).unwrap_or(u64::MAX);
+                host.write_physical_bytes(
+                    GuestPAddr::new(hid_paddr.get().saturating_add(off_u64)),
+                    slice,
+                    WriterId::HleService(0),
+                )
+            },
         );
     }
 
+    fn submit_tiled_present_frame(
+        &self,
+        info: viberden_hos::PresentedFrameInfo,
+        tiled: Vec<u8>,
+        tiled_size: usize,
+        steps: u64,
+        draws_3d: u64,
+        clears_3d: u64,
+    ) {
+        let Some(presenter) = self.frame_presenter.as_ref() else {
+            return;
+        };
+        presenter.post(PendingPresentFrame {
+            payload: PresentFramePayload::Tiled {
+                info,
+                tiled,
+                tiled_size,
+            },
+            frame_index: info.frame_number,
+            steps,
+            draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
+            clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
+        });
+    }
+
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "sends decoded RGBA8 framebuffer and frame telemetry in one VRFR packet"
+        reason = "posts decoded RGBA8 framebuffer and frame telemetry to async presenter mailbox"
     )]
     fn send_present_frame(
         &mut self,
@@ -4860,30 +5594,23 @@ impl LiveInputHub {
         draws_3d: u64,
         clears_3d: u64,
     ) {
-        let Some(client) = self.frame_client.as_mut() else {
+        let Some(presenter) = self.frame_presenter.as_ref() else {
             return;
         };
-        let hdr = crate::frame_stream::FrameStreamHeader {
-            width,
-            height,
+        let mut buf = presenter.take_buffer();
+        buf.clear();
+        buf.extend_from_slice(rgba);
+        presenter.post(PendingPresentFrame {
+            payload: PresentFramePayload::Rgba {
+                width,
+                height,
+                rgba: buf,
+            },
             frame_index,
             steps,
             draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
             clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
-        };
-        if let Some(pipeline) = self.present_pipeline.as_mut() {
-            match pipeline.process_rgba8(rgba, width, height) {
-                Ok(processed) => {
-                    let _ = client.send_frame(hdr, &processed);
-                }
-                Err(err) => {
-                    self.present_pass_errors = self.present_pass_errors.saturating_add(1);
-                    self.last_present_pass_error = Some(err);
-                }
-            }
-            return;
-        }
-        let _ = client.send_frame(hdr, rgba);
+        });
     }
 }
 
@@ -5137,7 +5864,7 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
                 if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
@@ -5326,7 +6053,7 @@ where
             |progress| {
                 watch.on_quantum();
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
-                    let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
                 if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
@@ -5847,6 +6574,7 @@ fn build_run_report(
         break_events: kernel.break_events().to_vec(),
         service_gaps: ipc.gaps().clone(),
         gpu_counters: ipc.gpu_counters(),
+        ipc_diag: ipc.ipc_diag_stats(),
     }
 }
 
@@ -6629,7 +7357,7 @@ where
             if progress.total_steps.is_multiple_of(256)
                 && let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref())
             {
-                let _ = p.maybe_emit_at(Instant::now(), progress, &gpu_diag, log_arc);
+                let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
             }
             if let Some((live, quit)) = opts.control {
                 live.steps.store(progress.total_steps, Ordering::Relaxed);
@@ -8484,6 +9212,18 @@ impl PeriodicStatsState {
         }
     }
 
+    fn maybe_emit(
+        &mut self,
+        progress: viberden_hos::RunnerQuantumProgress,
+        gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
+        session_log: &Arc<Mutex<SessionLogWriter>>,
+    ) -> bool {
+        if !self.selection.is_enabled() {
+            return false;
+        }
+        self.maybe_emit_at(Instant::now(), progress, gpu_diag, session_log)
+    }
+
     fn maybe_emit_at(
         &mut self,
         now: Instant,
@@ -8550,12 +9290,15 @@ fn resolve_nvmap_framebuffer_va(
     handle.guest_va.checked_add(offset_u64).map(GuestVAddr::new)
 }
 
-fn read_and_decode_presented_frame_into(
+/// Snapshots the raw Tegra X1 block-linear presented framebuffer from guest memory into `tiled`
+/// (reusing its capacity) so unswizzling, present passes, and TCP writes can run off the guest
+/// thread without risking guest overwrites.
+fn read_presented_tiled_frame_into(
     host: &CliHostMemory,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     info: viberden_hos::PresentedFrameInfo,
-    scratch: &mut crate::frame_stream::FrameDecodeScratch,
-) -> Option<(u32, u32)> {
+    tiled: &mut Vec<u8>,
+) -> Option<usize> {
     let tiled_size = crate::frame_stream::presented_frame_tiled_size(info)?;
     let guest_va = {
         let nv_guard = nvdrv_state.lock().ok()?;
@@ -8569,12 +9312,23 @@ fn read_and_decode_presented_frame_into(
     {
         return None;
     }
-    scratch.tiled.resize(tiled_size, 0);
+    tiled.resize(tiled_size, 0);
     let mut guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
     guard
-        .read_bytes(guest_va, scratch.tiled.get_mut(..tiled_size)?)
+        .read_bytes(guest_va, tiled.get_mut(..tiled_size)?)
         .ok()?;
     drop(guard);
+    Some(tiled_size)
+}
+
+#[cfg(test)]
+fn read_and_decode_presented_frame_into(
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+    scratch: &mut crate::frame_stream::FrameDecodeScratch,
+) -> Option<(u32, u32)> {
+    let tiled_size = read_presented_tiled_frame_into(host, nvdrv_state, info, &mut scratch.tiled)?;
     crate::frame_stream::decode_presented_rgba8_into(
         info,
         scratch.tiled.get(..tiled_size)?,
@@ -8818,39 +9572,39 @@ fn install_vi_present_hook(
             let mut disconnect_warning: Option<String> = None;
             let mut undecodable: Option<String> = None;
             if stream_frames {
-                let maybe_scratch = input_cb.as_ref().and_then(|arc| {
-                    let mut hub = arc.lock().ok()?;
+                let maybe_buf = input_cb.as_ref().and_then(|arc| {
+                    let hub = arc.lock().ok()?;
                     if hub.is_frame_stream_disconnected() {
                         return None;
                     }
-                    Some(hub.take_decode_scratch())
+                    Some(hub.take_present_buffer())
                 });
-                if let Some(mut scratch) = maybe_scratch {
-                    // Read & unswizzle guest framebuffer BEFORE locking `input_cb`!
-                    let decoded = read_and_decode_presented_frame_into(
+                if let Some(mut tiled_buf) = maybe_buf {
+                    // Snapshot raw tiled guest framebuffer BEFORE locking `input_cb`; unswizzle,
+                    // Vulkan present passes, and TCP writes happen strictly on the presenter thread.
+                    let captured = read_presented_tiled_frame_into(
                         host_cb.as_ref(),
                         &nvdrv_cb,
                         info,
-                        &mut scratch,
+                        &mut tiled_buf,
                     );
                     if let Some(input_arc) = &input_cb
                         && let Ok(mut hub) = input_arc.lock()
                     {
-                        if let Some((out_w, out_h)) = decoded {
-                            hub.send_present_frame(
-                                out_w,
-                                out_h,
-                                &scratch.rgba,
-                                info.frame_number,
+                        if let Some(tiled_size) = captured {
+                            hub.submit_tiled_present_frame(
+                                info,
+                                tiled_buf,
+                                tiled_size,
                                 steps,
                                 total_draws,
                                 total_clears,
                             );
                         } else {
+                            hub.recycle_present_buffer(tiled_buf);
                             hub.record_frame_decode_error();
                             undecodable = Some(describe_undecodable_frame(info));
                         }
-                        hub.restore_decode_scratch(scratch);
                         disconnect_warning = hub.take_unlogged_disconnect_reason();
                     }
                 }
@@ -8928,10 +9682,14 @@ fn log_run_stop(
             line.push_str(" note=\"guest never presented a frame\"");
         }
     }
-    if let Err(err) = writer
-        .write_config_line(&line)
-        .and_then(|()| writer.flush())
+    let mut write_res = writer.write_config_line(&line);
+    if write_res.is_ok()
+        && let Some(report) = report
     {
+        let ipc_line = format_ipc_diag_summary_line(&report.ipc_diag);
+        write_res = writer.write_config_line(&format!("[Stop] {}", ipc_line.trim_end()));
+    }
+    if let Err(err) = write_res.and_then(|()| writer.flush()) {
         writer.record_deferred_error(err);
     }
 }
@@ -9062,7 +9820,9 @@ fn write_unclean_crash_diagnostics(
         diag.nvdec_errors,
         diag.vic_submits,
         diag.vic_errors
-    ))
+    ))?;
+    let ipc_line = format_ipc_diag_summary_line(&report.ipc_diag);
+    writer.write_config_line(&format!("[Crash] {}", ipc_line.trim_end()))
 }
 
 fn finish_run_session_artifacts(
@@ -9131,6 +9891,8 @@ fn finish_run_session_artifacts(
                 summary.gpu_exec_diag.ssbo_alias_rejects
             ),
         )?;
+        let ipc_line = format_ipc_diag_summary_line(&summary.report.ipc_diag);
+        writer.write_config_line(ipc_line.trim_end())?;
         writer.finish(&health)?;
         if let Some(err) = writer.take_deferred_error() {
             return Err(err);
@@ -9994,6 +10756,7 @@ fn format_final_run_output(
     };
     if !args.json {
         text.push_str(&format_service_diag_summary_line(service_diag));
+        text.push_str(&format_ipc_diag_summary_line(&report.ipc_diag));
         if let Some(fm) = fastmem_diag {
             text.push_str(&format_fastmem_diag_summary_line(fm));
         }
@@ -10011,8 +10774,9 @@ fn format_final_run_output(
     if !args.json
         && args.log.frame_tcp.is_some()
         && let Some(input_arc) = live_input_summary
-        && let Ok(hub) = input_arc.lock()
+        && let Ok(mut hub) = input_arc.lock()
     {
+        hub.finish_present_stream();
         let diag = hub.frame_stream_diagnostics();
         text.push_str(&format_frame_stream_summary_line(&diag));
     }
@@ -12295,6 +13059,7 @@ mod tests {
                 nvdrv_gpfifo_submits_rejected: 3,
                 nvdrv_gpfifo_entries_rejected: 11,
             },
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let json = super::format_run_report_json(
             &resolved,
@@ -12448,6 +13213,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let mut zero_gpu = super::CliGpuExecDiagnostics::new(false);
         zero_gpu.pipelines_evicted = 9;
@@ -17199,6 +17965,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let vk_val_diag = super::CliGpuExecDiagnostics::new(true);
@@ -17357,6 +18124,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let mut dump_err_diag = clean_diag.clone();
@@ -19023,7 +19791,7 @@ mod tests {
     ) {
         for _ in 0..50 {
             let mut g = hub.lock().unwrap();
-            let _ = g.frame_client.as_mut().unwrap().poll_inputs();
+            let _ = g.frame_input.as_mut().unwrap().poll_inputs();
             if g.is_frame_stream_disconnected() {
                 break;
             }
@@ -19170,6 +19938,8 @@ mod tests {
             handle1,
             0,
         );
+        // Wait for frame 1 to leave the 1-slot mailbox before posting frame 2.
+        hub.lock().unwrap().wait_present_idle_for_test();
         test_prealloc_and_queue_4x2(
             &booted.vi_state,
             binder_id,
@@ -19177,6 +19947,7 @@ mod tests {
             handle2,
             crate::frame_stream::TRANSFORM_FLIP_V,
         );
+        hub.lock().unwrap().wait_present_idle_for_test();
         // Unknown nvmap handle: must NOT send a 1x1 black placeholder, increments frame_decode_errors.
         test_prealloc_and_queue_4x2(
             &booted.vi_state,
@@ -19187,21 +19958,26 @@ mod tests {
         );
 
         let frames = rx_thread.join().unwrap();
-        assert_eq!(frames.len(), 2);
-        assert_eq!(frames[0], (4, 2, 1, expected1_rgba));
-        assert_eq!(frames[1], (4, 2, 2, expected2_flipv));
+        assert_eq!(
+            frames,
+            vec![(4, 2, 1, expected1_rgba), (4, 2, 2, expected2_flipv)]
+        );
 
-        let diag = hub.lock().unwrap().frame_stream_diagnostics();
-        assert_eq!(diag.frames_sent, 2);
-        assert_eq!(diag.frame_decode_errors, 1);
-        assert_eq!(diag.frames_dropped, 0);
-        assert_eq!(diag.send_errors, 0);
-        {
+        let diag = {
             let h = hub.lock().unwrap();
-            assert!(h.decode_scratch.tiled.capacity() > 0);
-            assert!(h.decode_scratch.linear.capacity() > 0);
-            assert!(h.decode_scratch.rgba.capacity() > 0);
-        }
+            h.wait_present_idle_for_test();
+            assert!(h.has_recycled_present_buffer_for_test());
+            h.frame_stream_diagnostics()
+        };
+        assert_eq!(
+            (
+                diag.frames_sent,
+                diag.frame_decode_errors,
+                diag.frames_dropped,
+                diag.send_errors
+            ),
+            (2, 1, 0, 0)
+        );
         assert_eq!(
             super::format_frame_stream_summary_line(&diag),
             "frame_stream: frames_sent=2 frames_dropped=0 frame_decode_errors=1 present_pass_errors=0 send_errors=0 disconnect_events=0 shm_write_errors=0\n"
@@ -19216,18 +19992,16 @@ mod tests {
             gamepad: crate::gamepad::GamepadSelection::Off,
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
-            frame_client: None,
-            present_pipeline: None,
-            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            frame_input: None,
+            frame_presenter: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
+            pending_inputs_len: None,
             active_control_hold: None,
             device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
-            present_pass_errors: 0,
-            last_present_pass_error: None,
             disconnect_logged: false,
         };
         let local_a = viberden_hos::HidInputSample {
@@ -19504,18 +20278,16 @@ mod tests {
             gamepad: crate::gamepad::GamepadSelection::Off,
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
-            frame_client: None,
-            present_pipeline: None,
-            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            frame_input: None,
+            frame_presenter: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
+            pending_inputs_len: None,
             active_control_hold: None,
             device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
-            present_pass_errors: 0,
-            last_present_pass_error: None,
             disconnect_logged: false,
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
@@ -19699,6 +20471,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: viberden_hos::ipc::ServiceGapReport::new(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let clean_diag = super::CliGpuExecDiagnostics::new(false);
         let summary = super::RunArtifactSummary {
@@ -20177,18 +20950,16 @@ mod tests {
             gamepad: crate::gamepad::GamepadSelection::Off,
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
-            frame_client: None,
-            present_pipeline: None,
-            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            frame_input: None,
+            frame_presenter: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
+            pending_inputs_len: None,
             active_control_hold: None,
             device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
-            present_pass_errors: 0,
-            last_present_pass_error: None,
             disconnect_logged: false,
         }
     }
@@ -20551,18 +21322,16 @@ mod tests {
             gamepad: crate::gamepad::GamepadSelection::Off,
             layout: crate::gamepad::GamepadLayout::Nintendo,
             xinput: None,
-            frame_client: None,
-            present_pipeline: None,
-            decode_scratch: crate::frame_stream::FrameDecodeScratch::default(),
+            frame_input: None,
+            frame_presenter: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
+            pending_inputs_len: None,
             active_control_hold: None,
             device_poll: super::DevicePoll::default(),
             control_hold_needs_release: false,
             frame_decode_errors: 0,
-            present_pass_errors: 0,
-            last_present_pass_error: None,
             disconnect_logged: false,
         }
     }
@@ -23834,7 +24603,11 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert!(no_tcp_hub.present_pipeline.is_none());
+        assert!(
+            no_tcp_hub
+                .present_pipeline_worker_alive_for_test()
+                .is_none()
+        );
 
         let accept_thread = std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
@@ -23856,16 +24629,14 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let worker_alive = std::sync::Arc::clone(
-            &hub.present_pipeline
-                .as_ref()
-                .expect("present_pipeline active")
-                .worker_alive,
-        );
+        let worker_alive = hub
+            .present_pipeline_worker_alive_for_test()
+            .expect("present_pipeline active");
         assert!(worker_alive.load(Ordering::Acquire));
         let white_16x16 = vec![255u8; 16 * 16 * 4];
         hub.send_present_frame(16, 16, &white_16x16, 1, 10, 1, 1);
         let received = accept_thread.join().unwrap().unwrap();
+        hub.wait_present_idle_for_test();
         let diag = hub.frame_stream_diagnostics();
         assert_eq!(diag.frames_sent, 1);
         assert_eq!(diag.frame_decode_errors, 0);
@@ -24357,6 +25128,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         report.svc_histogram.insert(0x21, 7);
         report.svc_histogram.insert(0x26, 1);
@@ -24587,6 +25359,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         finish_run_session_artifacts(
             &empty_args,
@@ -24629,6 +25402,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: ServiceGapReport::new(),
             gpu_counters: HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         finish_run_session_artifacts(
             &clean_args,
@@ -25094,14 +25868,17 @@ mod tests {
         report.gpu_counters.vi_queued_frames = 0;
         super::log_run_stop(Some(&log), "quit_requested", Some(&report));
         super::log_run_stop(Some(&log), "verify_diverged", None);
-        // `log` is still alive and unfinished: all 3 lines must already be readable.
+        // `log` is still alive and unfinished: all 5 lines (3 `[Stop] reason=...` + 2 `[Stop] ipc_diag: ...`)
+        // must already be readable on disk.
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert!(lines[0].starts_with("[Stop] reason=quit_requested steps=4200 "));
         assert!(lines[0].ends_with("frames_queued=3 frames_displayed=2"));
-        assert!(lines[1].ends_with("note=\"guest never presented a frame\""));
-        assert_eq!(lines[2], "[Stop] reason=verify_diverged");
+        assert!(lines[1].starts_with("[Stop] ipc_diag: "));
+        assert!(lines[2].ends_with("note=\"guest never presented a frame\""));
+        assert!(lines[3].starts_with("[Stop] ipc_diag: "));
+        assert_eq!(lines[4], "[Stop] reason=verify_diverged");
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -25514,6 +26291,7 @@ mod tests {
             break_events: Vec::new(),
             service_gaps: ServiceGapReport::default(),
             gpu_counters: viberden_hos::runner::HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
         let mut text = String::new();
         super::append_text_gpu_exec_diag(&mut text, &report, Some(&gpu_diag));
@@ -25534,5 +26312,279 @@ mod tests {
             true,
         );
         assert_eq!(health.verify_mismatches, 9);
+    }
+
+    #[test]
+    fn format_ipc_diag_summary_line_formats_all_fields() {
+        let diag = viberden_hos::IpcDiagStats {
+            buffer_copy_limit_rejections: 1,
+            out_buffer_b_truncations: 2,
+            out_buffer_c_truncations: 3,
+            max_out_buffer_b_bytes: 4096,
+            max_storage_read_bytes: 65_536,
+            max_storage_write_bytes: 32_768,
+            storage_stream_reads: 11,
+            storage_stream_read_bytes: 1_048_576,
+            storage_stream_writes: 7,
+            storage_stream_write_bytes: 524_288,
+            streaming_partial_write_faults: 4,
+        };
+        assert_eq!(
+            super::format_ipc_diag_summary_line(&diag),
+            "ipc_diag: copy_limit_rejects=1 b_trunc=2 c_trunc=3 max_b=4096 max_storage_read=65536 max_storage_write=32768 stream_reads=11 stream_read_bytes=1048576 stream_writes=7 stream_write_bytes=524288 partial_write_faults=4\n"
+        );
+    }
+
+    #[test]
+    fn async_present_mailbox_overwrites_unconsumed_frames_counts_drops_and_shuts_down_cleanly() {
+        type DeliveredFrames = std::sync::Arc<std::sync::Mutex<Vec<(u64, Vec<u8>)>>>;
+        struct RecordingSink {
+            delivered: DeliveredFrames,
+            frames_sent: u64,
+        }
+
+        impl super::FrameStreamSink for RecordingSink {
+            fn send_frame(
+                &mut self,
+                hdr: crate::frame_stream::FrameStreamHeader,
+                rgba: &[u8],
+            ) -> Result<crate::frame_stream::FrameSendOutcome, std::io::Error> {
+                self.frames_sent = self.frames_sent.saturating_add(1);
+                if let Ok(mut g) = self.delivered.lock() {
+                    g.push((hdr.frame_index, rgba.to_vec()));
+                }
+                Ok(crate::frame_stream::FrameSendOutcome::Sent)
+            }
+
+            fn is_disconnected(&self) -> bool {
+                false
+            }
+
+            fn frames_sent(&self) -> u64 {
+                self.frames_sent
+            }
+
+            fn frames_dropped(&self) -> u64 {
+                0
+            }
+
+            fn send_errors(&self) -> u64 {
+                0
+            }
+        }
+
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = RecordingSink {
+            delivered: std::sync::Arc::clone(&delivered),
+            frames_sent: 0,
+        };
+        let mut presenter = super::AsyncFramePresenter::spawn(sink, None).unwrap();
+        presenter.set_paused_for_test(true);
+
+        // Post 3 frames while the worker is paused: producer must never block, 2 older frames are
+        // overwritten/dropped, and displaced buffers are recycled outside the mailbox lock.
+        for frame_idx in 1..=3_u64 {
+            let mut buf = presenter.take_buffer();
+            buf.clear();
+            buf.extend_from_slice(&[u8::try_from(frame_idx).unwrap(), 0xAA, 0xBB, 0xFF]);
+            presenter.post(super::PendingPresentFrame {
+                payload: super::PresentFramePayload::Rgba {
+                    width: 1,
+                    height: 1,
+                    rgba: buf,
+                },
+                frame_index: frame_idx,
+                steps: frame_idx * 100,
+                draws_3d: 1,
+                clears_3d: 0,
+            });
+        }
+
+        let mid_stats = presenter.snapshot_stats();
+        assert_eq!(mid_stats.frames_dropped, 2);
+        assert_eq!(mid_stats.frames_sent, 0);
+        assert!(presenter.recycler.has_allocated_buffer());
+
+        // Unpause and shut down cleanly: worker delivers the latest frame (frame 3) and joins.
+        presenter.set_paused_for_test(false);
+        presenter.finish();
+
+        let final_stats = presenter.snapshot_stats();
+        assert_eq!(final_stats.frames_sent, 1);
+        assert_eq!(final_stats.frames_dropped, 2);
+        assert_eq!(final_stats.send_errors, 0);
+        let rx = delivered.lock().unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0], (3, vec![3, 0xAA, 0xBB, 0xFF]));
+    }
+
+    #[test]
+    fn hid_shm_publisher_dirty_range_writes_match_full_sync_and_self_heal_partial_errors() {
+        let mut pub_inc = super::HidShmPublisher::new();
+        let mut pub_full = super::HidShmPublisher::new();
+        let mut guest_inc = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+        let mut guest_full = vec![0_u8; viberden_hos::services::HID_SHARED_MEMORY_SIZE];
+
+        let s1 = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::A,
+            left_x: 12_000,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let s2 = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::B | viberden_hos::npad_button::X,
+            right_y: -25_000,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let kb1 = viberden_hos::HidKeyboardSample {
+            modifier: 0x01,
+            keys: [1_u64 << 4, 0, 0, 0],
+        };
+
+        // 1. First write MUST be full 256 KiB at offset 0.
+        let mut first_spans = Vec::new();
+        assert_eq!(
+            pub_inc.publish_with_range_writer(None, Some(s1), None, |off, slice| {
+                first_spans.push((off, slice.len()));
+                guest_inc[off..off + slice.len()].copy_from_slice(slice);
+                Ok::<(), ()>(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            first_spans,
+            vec![(0, viberden_hos::services::HID_SHARED_MEMORY_SIZE)]
+        );
+        pub_full
+            .publish_with_writer(None, Some(s1), None, |buf| {
+                guest_full.copy_from_slice(buf);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(guest_inc, guest_full);
+
+        // 2. Subsequent sample-only update writes ONLY dirty ranges (< 4 KiB) and matches full SHM byte-for-byte.
+        let mut inc_spans = Vec::new();
+        assert_eq!(
+            pub_inc.publish_with_range_writer(None, Some(s2), Some(kb1), |off, slice| {
+                inc_spans.push((off, slice.len()));
+                guest_inc[off..off + slice.len()].copy_from_slice(slice);
+                Ok::<(), ()>(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(inc_spans.len(), 3);
+        let inc_bytes: usize = inc_spans.iter().map(|&(_, len)| len).sum();
+        assert!(inc_bytes > 0 && inc_bytes < 4096, "inc_bytes={inc_bytes}");
+        pub_full
+            .publish_with_writer(None, Some(s2), Some(kb1), |buf| {
+                guest_full.copy_from_slice(buf);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(guest_inc, guest_full);
+
+        // 3. Partial multi-range error: range 1 writes to guest, range 2 fails -> mirror unchanged,
+        //    shm_write_errors incremented, and next publish (even returning to s2/kb1!) forces full 256 KiB heal.
+        let mirror_before_err = pub_inc.hid_mirror.clone();
+        let mut attempt = 0_u32;
+        let s3 = viberden_hos::HidInputSample {
+            buttons: viberden_hos::npad_button::Y,
+            ..viberden_hos::HidInputSample::default()
+        };
+        let kb2 = viberden_hos::HidKeyboardSample {
+            modifier: 0x04,
+            keys: [1_u64 << 9, 0, 0, 0],
+        };
+        assert_eq!(
+            pub_inc.publish_with_range_writer(None, Some(s3), Some(kb2), |off, slice| {
+                attempt += 1;
+                if attempt == 1 {
+                    guest_inc[off..off + slice.len()].copy_from_slice(slice);
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }),
+            Err(())
+        );
+        assert_eq!(pub_inc.shm_write_errors(), 1);
+        assert_eq!(pub_inc.hid_mirror, mirror_before_err);
+        // Guest SHM is temporarily dirty from range 1, diverged from authoritative mirror.
+        assert_ne!(guest_inc, guest_full);
+
+        let mut heal_spans = Vec::new();
+        assert_eq!(
+            pub_inc.publish_with_range_writer(None, Some(s2), Some(kb1), |off, slice| {
+                heal_spans.push((off, slice.len()));
+                guest_inc[off..off + slice.len()].copy_from_slice(slice);
+                Ok::<(), ()>(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            heal_spans,
+            vec![(0, viberden_hos::services::HID_SHARED_MEMORY_SIZE)]
+        );
+        assert_eq!(guest_inc, guest_full);
+
+        // 4. Config change forces full 256 KiB fallback again.
+        let hid_state = viberden_hos::HidSharedState::new();
+        assert!(hid_state.set_player_slot(
+            0,
+            true,
+            viberden_hos::services::hid::HidNpadStyle::JoyDual,
+        ));
+        let mut cfg_spans = Vec::new();
+        assert_eq!(
+            pub_inc.publish_with_range_writer(Some(&hid_state), None, None, |off, slice| {
+                cfg_spans.push((off, slice.len()));
+                guest_inc[off..off + slice.len()].copy_from_slice(slice);
+                Ok::<(), ()>(())
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            cfg_spans,
+            vec![(0, viberden_hos::services::HID_SHARED_MEMORY_SIZE)]
+        );
+    }
+
+    #[test]
+    fn live_input_hub_pending_inputs_len_fast_path_skips_lock_when_empty_and_drains_when_populated()
+    {
+        let quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live = std::sync::Arc::new(super::LiveControlMetrics::default());
+        let ctrl_state = std::sync::Arc::new(std::sync::Mutex::new(
+            super::ControlSessionState::new(String::from("test"), false, quit, live),
+        ));
+        let pending_len = std::sync::Arc::clone(&ctrl_state.lock().unwrap().pending_inputs_len);
+        let mut hub = make_offline_live_hub();
+        hub.attach_control(std::sync::Arc::clone(&ctrl_state));
+
+        // 1. With `pending_inputs_len == 0`, holding `ctrl_state` locked must not matter because
+        //    `poll_control_input` returns immediately on the relaxed atomic check without `try_lock`.
+        let now = std::time::Instant::now();
+        {
+            let _held = ctrl_state.lock().unwrap();
+            assert_eq!(pending_len.load(Ordering::Relaxed), 0);
+            assert_eq!(hub.poll_control_input(now), None);
+        }
+
+        // 2. Enqueue via `push_pending_input` -> atomic increments to 1 -> `poll_control_input`
+        //    drains immediately and decrements `pending_inputs_len` back to 0.
+        let cmd = viberden_control::input::InputCommand {
+            player: 0,
+            buttons: viberden_control::input::ButtonMask::A,
+            left_stick: None,
+            right_stick: None,
+            hold: viberden_control::input::InputDuration::Milliseconds(50),
+        };
+        ctrl_state.lock().unwrap().push_pending_input(cmd);
+        assert_eq!(pending_len.load(Ordering::Acquire), 1);
+        let sample = hub
+            .poll_control_input(now)
+            .expect("queued control input must drain immediately");
+        assert_eq!(sample.buttons, viberden_hos::npad_button::A);
+        assert_eq!(pending_len.load(Ordering::Acquire), 0);
     }
 }

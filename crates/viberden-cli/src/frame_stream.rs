@@ -11,6 +11,8 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use viberden_gpu_core::maxwell::{
@@ -82,6 +84,7 @@ pub(crate) enum FrameSendOutcome {
 /// Reusable scratch buffers for zero-steady-state-allocation VI framebuffer decoding.
 #[derive(Debug, Default)]
 pub(crate) struct FrameDecodeScratch {
+    #[cfg(test)]
     pub(crate) tiled: Vec<u8>,
     pub(crate) linear: Vec<u8>,
     pub(crate) rgba: Vec<u8>,
@@ -460,60 +463,138 @@ fn drain_rx_nonblocking<R: Read>(
     None
 }
 
-/// Non-blocking loopback TCP client for streaming `VRFR` frames and receiving `VRIN`/`VRKB`.
-pub(crate) struct FrameStreamClient {
+#[derive(Debug, Default)]
+struct DisconnectDetail {
+    disconnect_events: u64,
+    disconnect_reason: Option<String>,
+}
+
+/// Shared disconnect state coordinated between [`FrameStreamInputReader`] (guest thread) and
+/// [`FrameStreamWriter`] (background presenter thread).
+#[derive(Debug, Default)]
+struct StreamDisconnectState {
+    disconnected: AtomicBool,
+    detail: Mutex<DisconnectDetail>,
+}
+
+impl StreamDisconnectState {
+    fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
+    }
+
+    fn mark_disconnected(&self, reason: impl Into<String>) {
+        if !self.disconnected.swap(true, Ordering::AcqRel)
+            && let Ok(mut guard) = self.detail.lock()
+        {
+            guard.disconnect_events = guard.disconnect_events.saturating_add(1);
+            guard.disconnect_reason = Some(reason.into());
+        }
+    }
+
+    fn disconnect_events(&self) -> u64 {
+        self.detail.lock().map_or(0, |g| g.disconnect_events)
+    }
+
+    fn disconnect_reason(&self) -> Option<String> {
+        self.detail
+            .lock()
+            .ok()
+            .and_then(|g| g.disconnect_reason.clone())
+    }
+}
+
+/// Non-blocking inbound `VRIN` / `VRKB` reader half of a split [`FrameStreamClient`].
+pub(crate) struct FrameStreamInputReader {
     stream: TcpStream,
-    /// Rest of the last frame the peer has not accepted yet.
-    tx_tail: Vec<u8>,
     rx_buf: Vec<u8>,
     latest_npad: Option<HidInputSample>,
     latest_keyboard: Option<HidKeyboardSample>,
-    disconnected: bool,
-    disconnect_events: u64,
-    disconnect_reason: Option<String>,
-    frames_sent: u64,
-    frames_dropped: u64,
-    send_errors: u64,
+    disconnect: Arc<StreamDisconnectState>,
 }
 
-impl FrameStreamClient {
-    /// Connects to a loopback `front-gui` frame server with a short bounded timeout.
-    pub(crate) fn connect(addr: SocketAddr) -> Result<Self, String> {
-        if !addr.ip().is_loopback() {
-            return Err(format!("refusing non-loopback frame-tcp address `{addr}`"));
-        }
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| format!("failed to connect `--frame-tcp` to {addr}: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        stream
-            .set_nonblocking(true)
-            .map_err(|e| format!("failed to configure non-blocking `--frame-tcp`: {e}"))?;
-        Ok(Self {
-            stream,
-            tx_tail: Vec::new(),
-            rx_buf: Vec::with_capacity(256),
-            latest_npad: None,
-            latest_keyboard: None,
-            disconnected: false,
-            disconnect_events: 0,
-            disconnect_reason: None,
-            frames_sent: 0,
-            frames_dropped: 0,
-            send_errors: 0,
-        })
-    }
-
-    fn mark_disconnected(&mut self, reason: impl Into<String>) {
-        if !self.disconnected {
-            self.disconnected = true;
-            self.disconnect_events = self.disconnect_events.saturating_add(1);
-            self.disconnect_reason = Some(reason.into());
-        }
+impl FrameStreamInputReader {
+    fn clear_on_disconnect(&mut self) {
         self.latest_npad = None;
         self.latest_keyboard = None;
         self.rx_buf.clear();
     }
 
+    fn mark_disconnected(&mut self, reason: impl Into<String>) {
+        self.disconnect.mark_disconnected(reason);
+        self.clear_on_disconnect();
+    }
+
+    /// Drains any available `VRIN` / `VRKB` packets without blocking (bounded per poll by
+    /// [`MAX_INBOUND_BYTES_PER_POLL`]) and returns decoded updates.
+    pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
+        if self.disconnect.is_disconnected() {
+            self.clear_on_disconnect();
+            return Vec::new();
+        }
+        match FrameStreamClient::poll_inputs_from_reader(
+            &mut self.stream,
+            &mut self.rx_buf,
+            &mut self.latest_npad,
+            &mut self.latest_keyboard,
+        ) {
+            Ok(out) => out,
+            Err(reason) => {
+                self.mark_disconnected(reason);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Returns the most recent `VRIN` sample received, or `None` once disconnected.
+    #[must_use]
+    pub(crate) fn latest_npad(&self) -> Option<HidInputSample> {
+        if self.disconnect.is_disconnected() {
+            return None;
+        }
+        self.latest_npad
+    }
+
+    /// Returns the most recent `VRKB` keyboard sample received, or `None` once disconnected.
+    #[must_use]
+    pub(crate) fn latest_keyboard(&self) -> Option<HidKeyboardSample> {
+        if self.disconnect.is_disconnected() {
+            return None;
+        }
+        self.latest_keyboard
+    }
+
+    /// Returns `true` if either half of the TCP stream has been marked disconnected.
+    #[must_use]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnect.is_disconnected()
+    }
+
+    /// Returns the number of disconnect transitions recorded (`0` or `1`).
+    #[must_use]
+    pub(crate) fn disconnect_events(&self) -> u64 {
+        self.disconnect.disconnect_events()
+    }
+
+    /// Returns the recorded disconnect reason, if disconnected.
+    #[must_use]
+    pub(crate) fn disconnect_reason(&self) -> Option<String> {
+        self.disconnect.disconnect_reason()
+    }
+}
+
+/// Non-blocking outbound `VRFR` frame writer half of a split [`FrameStreamClient`], designed to
+/// live exclusively on the background presenter thread.
+pub(crate) struct FrameStreamWriter {
+    stream: TcpStream,
+    /// Rest of the last frame the peer has not accepted yet.
+    tx_tail: Vec<u8>,
+    disconnect: Arc<StreamDisconnectState>,
+    frames_sent: u64,
+    frames_dropped: u64,
+    send_errors: u64,
+}
+
+impl FrameStreamWriter {
     fn record_send_result(
         &mut self,
         res: Result<FrameSendOutcome, (io::Error, String)>,
@@ -529,7 +610,7 @@ impl FrameStreamClient {
             }
             Err((err, reason)) => {
                 let _ = self.stream.shutdown(Shutdown::Both);
-                self.mark_disconnected(reason);
+                self.disconnect.mark_disconnected(reason);
                 self.send_errors = self.send_errors.saturating_add(1);
                 Err(err)
             }
@@ -544,7 +625,7 @@ impl FrameStreamClient {
         hdr: FrameStreamHeader,
         rgba: &[u8],
     ) -> Result<FrameSendOutcome, io::Error> {
-        if self.disconnected {
+        if self.disconnect.is_disconnected() {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "frame-tcp disconnected",
@@ -572,6 +653,98 @@ impl FrameStreamClient {
         self.record_send_result(res)
     }
 
+    /// Returns `true` if either half of the TCP stream has been marked disconnected.
+    #[must_use]
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.disconnect.is_disconnected()
+    }
+
+    /// Returns the number of complete `VRFR` frames sent.
+    #[must_use]
+    pub(crate) const fn frames_sent(&self) -> u64 {
+        self.frames_sent
+    }
+
+    /// Returns the number of `VRFR` frames dropped due to pre-write backpressure.
+    #[must_use]
+    pub(crate) const fn frames_dropped(&self) -> u64 {
+        self.frames_dropped
+    }
+
+    /// Returns the number of `VRFR` send errors (partial-write timeout or transport error).
+    #[must_use]
+    pub(crate) const fn send_errors(&self) -> u64 {
+        self.send_errors
+    }
+}
+
+/// Non-blocking loopback TCP client for streaming `VRFR` frames and receiving `VRIN`/`VRKB`.
+pub(crate) struct FrameStreamClient {
+    reader: FrameStreamInputReader,
+    writer: FrameStreamWriter,
+}
+
+impl FrameStreamClient {
+    /// Connects to a loopback `front-gui` frame server with a short bounded timeout.
+    pub(crate) fn connect(addr: SocketAddr) -> Result<Self, String> {
+        if !addr.ip().is_loopback() {
+            return Err(format!("refusing non-loopback frame-tcp address `{addr}`"));
+        }
+        let rx_stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|e| format!("failed to connect `--frame-tcp` to {addr}: {e}"))?;
+        let _ = rx_stream.set_nodelay(true);
+        rx_stream
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to configure non-blocking `--frame-tcp`: {e}"))?;
+        let tx_stream = rx_stream
+            .try_clone()
+            .map_err(|e| format!("failed to clone `--frame-tcp` socket: {e}"))?;
+        let disconnect = Arc::new(StreamDisconnectState::default());
+        Ok(Self {
+            reader: FrameStreamInputReader {
+                stream: rx_stream,
+                rx_buf: Vec::with_capacity(256),
+                latest_npad: None,
+                latest_keyboard: None,
+                disconnect: Arc::clone(&disconnect),
+            },
+            writer: FrameStreamWriter {
+                stream: tx_stream,
+                tx_tail: Vec::new(),
+                disconnect,
+                frames_sent: 0,
+                frames_dropped: 0,
+                send_errors: 0,
+            },
+        })
+    }
+
+    /// Splits this client into independent inbound-input and outbound-frame halves sharing only
+    /// disconnect state, so the guest thread can poll inputs without contending on frame writes.
+    pub(crate) fn split(self) -> (FrameStreamInputReader, FrameStreamWriter) {
+        (self.reader, self.writer)
+    }
+
+    #[cfg(test)]
+    fn record_send_result(
+        &mut self,
+        res: Result<FrameSendOutcome, (io::Error, String)>,
+    ) -> Result<FrameSendOutcome, io::Error> {
+        self.writer.record_send_result(res)
+    }
+
+    /// Sends a `VRFR` header + RGBA payload using strictly non-blocking writes bounded by
+    /// [`FRAME_WRITE_BUDGET`]. Drops the frame cleanly while the peer is backpressured; disconnects
+    /// only on a transport error.
+    #[cfg(test)]
+    pub(crate) fn send_frame(
+        &mut self,
+        hdr: FrameStreamHeader,
+        rgba: &[u8],
+    ) -> Result<FrameSendOutcome, io::Error> {
+        self.writer.send_frame(hdr, rgba)
+    }
+
     fn append_rx_bytes_to(rx_buf: &mut Vec<u8>, chunk: &[u8]) {
         rx_buf.extend_from_slice(chunk);
         let drop_n = rx_buf.len().saturating_sub(MAX_INBOUND_RING_BYTES);
@@ -580,7 +753,7 @@ impl FrameStreamClient {
 
     #[cfg(test)]
     fn append_rx_bytes(&mut self, chunk: &[u8]) {
-        Self::append_rx_bytes_to(&mut self.rx_buf, chunk);
+        Self::append_rx_bytes_to(&mut self.reader.rx_buf, chunk);
     }
 
     fn parse_rx_packets(
@@ -637,70 +810,65 @@ impl FrameStreamClient {
 
     /// Drains any available `VRIN` / `VRKB` packets without blocking (bounded per poll by
     /// [`MAX_INBOUND_BYTES_PER_POLL`]) and returns decoded updates.
+    #[cfg(test)]
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
-        if self.disconnected {
-            return Vec::new();
-        }
-        match Self::poll_inputs_from_reader(
-            &mut self.stream,
-            &mut self.rx_buf,
-            &mut self.latest_npad,
-            &mut self.latest_keyboard,
-        ) {
-            Ok(out) => out,
-            Err(reason) => {
-                self.mark_disconnected(reason);
-                Vec::new()
-            }
-        }
+        self.reader.poll_inputs()
     }
 
     /// Returns the most recent `VRIN` sample received, if any.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) const fn latest_npad(&self) -> Option<HidInputSample> {
-        self.latest_npad
+    pub(crate) fn latest_npad(&self) -> Option<HidInputSample> {
+        self.reader.latest_npad()
     }
 
     /// Returns the most recent `VRKB` keyboard sample received, if any.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) const fn latest_keyboard(&self) -> Option<HidKeyboardSample> {
-        self.latest_keyboard
+    pub(crate) fn latest_keyboard(&self) -> Option<HidKeyboardSample> {
+        self.reader.latest_keyboard()
     }
 
     /// Returns `true` if the TCP stream has been marked disconnected.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) const fn is_disconnected(&self) -> bool {
-        self.disconnected
+    pub(crate) fn is_disconnected(&self) -> bool {
+        self.reader.is_disconnected()
     }
 
     /// Returns the number of disconnect transitions recorded (`0` or `1`).
+    #[cfg(test)]
     #[must_use]
-    pub(crate) const fn disconnect_events(&self) -> u64 {
-        self.disconnect_events
+    pub(crate) fn disconnect_events(&self) -> u64 {
+        self.reader.disconnect_events()
     }
 
     /// Returns the recorded disconnect reason, if disconnected.
+    #[cfg(test)]
     #[must_use]
-    pub(crate) fn disconnect_reason(&self) -> Option<&str> {
-        self.disconnect_reason.as_deref()
+    pub(crate) fn disconnect_reason(&self) -> Option<String> {
+        self.reader.disconnect_reason()
     }
 
     /// Returns the number of complete `VRFR` frames sent.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn frames_sent(&self) -> u64 {
-        self.frames_sent
+        self.writer.frames_sent()
     }
 
     /// Returns the number of `VRFR` frames dropped due to pre-write backpressure.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn frames_dropped(&self) -> u64 {
-        self.frames_dropped
+        self.writer.frames_dropped()
     }
 
     /// Returns the number of `VRFR` send errors (partial-write timeout or transport error).
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn send_errors(&self) -> u64 {
-        self.send_errors
+        self.writer.send_errors()
     }
 }
 
@@ -889,11 +1057,11 @@ mod tests {
         // Deterministic ring-buffer cap boundary check (exact cap keeps prefix; +1 byte evicts).
         client.append_rx_bytes(b"VRIN");
         client.append_rx_bytes(&vec![0xFF_u8; MAX_INBOUND_RING_BYTES - 4]);
-        assert_eq!(client.rx_buf.len(), MAX_INBOUND_RING_BYTES);
-        assert_eq!(&client.rx_buf[..4], b"VRIN");
+        assert_eq!(client.reader.rx_buf.len(), MAX_INBOUND_RING_BYTES);
+        assert_eq!(&client.reader.rx_buf[..4], b"VRIN");
         client.append_rx_bytes(&[0xEE_u8]);
-        assert_eq!(client.rx_buf.len(), MAX_INBOUND_RING_BYTES);
-        assert_eq!(&client.rx_buf[..3], b"RIN");
+        assert_eq!(client.reader.rx_buf.len(), MAX_INBOUND_RING_BYTES);
+        assert_eq!(&client.reader.rx_buf[..3], b"RIN");
 
         let (rx_hdr, rx_px) = server.join().unwrap();
         assert_eq!(rx_hdr, encode_vrfr_header(hdr));
@@ -1677,7 +1845,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(client.latest_keyboard(), Some(pressed_kb));
-        assert_eq!(client.rx_buf.len(), 0);
+        assert_eq!(client.reader.rx_buf.len(), 0);
 
         send_burst_tx.send(()).unwrap();
         burst_ready_rx.recv().unwrap();
@@ -1706,7 +1874,7 @@ mod tests {
             291
         );
         assert_eq!(client.latest_keyboard(), Some(neutral_kb));
-        assert_eq!(client.rx_buf.len(), 0);
+        assert_eq!(client.reader.rx_buf.len(), 0);
         assert!(!client.is_disconnected());
 
         let _ = close_tx.send(());

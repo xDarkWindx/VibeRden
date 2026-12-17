@@ -1305,6 +1305,9 @@ pub fn build_cmif_response_with_max_bytes(
         }
     }
 
+    if data_words_usize > 0x03FF {
+        return Err(WireError::ResponseTooLarge);
+    }
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
     let cmd_hdr = CommandHeader {
         command_type: CommandType::Invalid,
@@ -1431,6 +1434,9 @@ pub fn build_tipc_response_with_max_bytes(
         }
     }
 
+    if data_words_usize > 0x03FF {
+        return Err(WireError::ResponseTooLarge);
+    }
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
     let cmd_hdr = CommandHeader {
         command_type: CommandType::Invalid,

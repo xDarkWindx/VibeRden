@@ -842,6 +842,7 @@ where
             break_events: self.kernel.break_events().to_vec(),
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
+            ipc_diag: self.ipc.ipc_diag_stats(),
         }
     }
 }

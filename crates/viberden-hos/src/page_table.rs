@@ -2365,6 +2365,55 @@ impl KPageTable {
         })
     }
 
+    /// Returns `true` when at least one `Mapped` region exists in this page table.
+    ///
+    /// Every live guest process always has mapped regions (code, stack, heap, TLS). Pure service
+    /// unit tests using synthetic `MockGuestMem` fixtures may leave the page table empty.
+    #[must_use]
+    pub fn has_mapped_regions(&self) -> bool {
+        self.regions
+            .values()
+            .any(|region| region.backing == RegionBacking::Mapped)
+    }
+
+    /// Validates that every byte in `[addr, addr + len)` is backed by live `RegionBacking::Mapped`
+    /// regions possessing `required` permissions without address overflow or exceeding
+    /// [`Self::address_limit`].
+    ///
+    /// Accepts arbitrary unaligned byte ranges (such as HIPC `A`/`B` buffer descriptors) and
+    /// performs zero heap allocations.
+    pub fn validate_mapped_permission(
+        &self,
+        addr: GuestVAddr,
+        len: ByteLen,
+        required: MemoryPermission,
+    ) -> Result<(), PageTableError> {
+        let Some(end) = addr.get().checked_add(len.get()) else {
+            return Err(PageTableError::AddressOverflow { addr, len });
+        };
+        if end > self.address_limit() {
+            return Err(PageTableError::InvalidCurrentMemory { addr, len });
+        }
+        if len.is_zero() {
+            return Ok(());
+        }
+        let mut cursor = addr.get();
+        while cursor < end {
+            let Some((&r_start, &region)) = self.regions.range(..=cursor).next_back() else {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len });
+            };
+            let r_end = r_start.saturating_add(region.len);
+            if r_end <= cursor
+                || region.backing != RegionBacking::Mapped
+                || !region.permission.contains(required)
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len });
+            }
+            cursor = r_end.min(end);
+        }
+        Ok(())
+    }
+
     /// Validates `[addr, addr + size)` for `svcSendSyncRequestWithUserBuffer`
     /// (`Normal`/`CodeData`/`AliasCodeData`, `READ_WRITE`, `attribute == NONE`).
     pub fn validate_ipc_user_buffer(
@@ -5301,5 +5350,118 @@ mod tests {
             pt.validate_map_physical_memory(alias_va, ByteLen::new(GUEST_PAGE_SIZE * 3)),
             Err(PageTableError::InvalidCurrentMemory { .. })
         ));
+    }
+
+    #[test]
+    fn validate_mapped_permission_checks_contiguity_permissions_pending_zero_and_overflow() {
+        let mut pt = KPageTable::new(
+            default_config(PlatformFacts::SWITCH1, DramLayout::Gb4),
+            MappingEpochClock::new(),
+        )
+        .unwrap();
+        assert!(!pt.has_mapped_regions());
+
+        let base = pt.heap_region().start;
+        let page = ByteLen::new(GUEST_PAGE_SIZE);
+        // Map page 0 as READ_WRITE and page 1 as READ only.
+        let r0 = pt
+            .reserve_fresh_pages(
+                base,
+                GuestPAddr::new(0x8000_0000),
+                page,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::HeapGrowthZero,
+            )
+            .unwrap();
+        // While PendingZero, has_mapped_regions is still false and validation rejects.
+        assert!(!pt.has_mapped_regions());
+        assert!(matches!(
+            pt.validate_mapped_permission(base, page, MemoryPermission::READ),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        pt.commit_fresh_pages(
+            r0,
+            ZeroedPhysicalReceipt {
+                paddr: GuestPAddr::new(0x8000_0000),
+                len: page,
+                kind: KernelZeroKind::HeapGrowthZero,
+            },
+        )
+        .unwrap();
+        assert!(pt.has_mapped_regions());
+
+        let page1 = GuestVAddr::new(base.get() + GUEST_PAGE_SIZE);
+        let r1 = pt
+            .reserve_fresh_pages(
+                page1,
+                GuestPAddr::new(0x8000_1000),
+                page,
+                MemoryState::Normal,
+                MemoryPermission::READ,
+                KernelZeroKind::HeapGrowthZero,
+            )
+            .unwrap();
+        pt.commit_fresh_pages(
+            r1,
+            ZeroedPhysicalReceipt {
+                paddr: GuestPAddr::new(0x8000_1000),
+                len: page,
+                kind: KernelZeroKind::HeapGrowthZero,
+            },
+        )
+        .unwrap();
+
+        // Unaligned sub-range spanning page 0 (RW) into page 1 (RO): READ ok, WRITE rejected.
+        let span_va = GuestVAddr::new(base.get() + 0x123);
+        let span_len = ByteLen::new(GUEST_PAGE_SIZE);
+        assert!(
+            pt.validate_mapped_permission(span_va, span_len, MemoryPermission::READ)
+                .is_ok()
+        );
+        assert!(matches!(
+            pt.validate_mapped_permission(span_va, span_len, MemoryPermission::WRITE),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        // Unaligned WRITE wholly inside page 0 succeeds.
+        assert!(
+            pt.validate_mapped_permission(
+                span_va,
+                ByteLen::new(GUEST_PAGE_SIZE - 0x123),
+                MemoryPermission::WRITE,
+            )
+            .is_ok()
+        );
+        // Extending 1 byte past page 1 into unmapped space fails.
+        assert!(matches!(
+            pt.validate_mapped_permission(
+                base,
+                ByteLen::new(GUEST_PAGE_SIZE * 2 + 1),
+                MemoryPermission::READ,
+            ),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        // Overflow & past address_limit fail closed.
+        assert!(matches!(
+            pt.validate_mapped_permission(
+                GuestVAddr::new(u64::MAX - 8),
+                ByteLen::new(16),
+                MemoryPermission::READ,
+            ),
+            Err(PageTableError::AddressOverflow { .. })
+        ));
+        assert!(matches!(
+            pt.validate_mapped_permission(
+                GuestVAddr::new(pt.address_limit()),
+                ByteLen::new(1),
+                MemoryPermission::READ,
+            ),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
+        // Zero-length within address_limit succeeds.
+        assert!(
+            pt.validate_mapped_permission(base, ByteLen::ZERO, MemoryPermission::WRITE)
+                .is_ok()
+        );
     }
 }

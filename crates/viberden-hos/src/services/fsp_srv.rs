@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
-    IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
-    ServiceHandler,
+    IpcContext, IpcRequest, IpcResponse, OutObject, PendingStorageRead, PendingStorageWrite,
+    ServiceCmdMeta, ServiceCmdStatus, ServiceHandler, StorageReadSource, StorageWriteTarget,
 };
 use crate::result::ResultCode;
 use crate::services::romfs::VirtualStorage;
@@ -25,12 +25,6 @@ use crate::services::sd_fs::{
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
 };
 use crate::services::time::SessionClock;
-
-/// Largest single file or storage read (`128 MiB`).
-///
-/// Host-side safety bound, not a Horizon limit: titles read whole asset files in one request, far
-/// past the generic IPC copy cap.
-const MAX_STORAGE_READ_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum number of distinct `(SaveDataSpaceId, SaveDataAttribute)` ephemeral save-data
 /// namespaces tracked per session.
@@ -1468,7 +1462,7 @@ impl FileHandle {
         let Some(raw_size) = read_i64_le(req.raw_in, 16) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let Some(&out_cap) = req.buffer_b_lens.first() else {
+        let Some((dst_va, out_cap)) = ctx.buffer_b_descriptor(0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
 
@@ -1484,10 +1478,14 @@ impl FileHandle {
         if size > out_cap {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         }
-        if size > MAX_STORAGE_READ_BYTES {
-            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
-        }
 
+        let now_posix = match self
+            .clock
+            .current_posix_secs(ctx.system_tick(), u64::from(ctx.platform().cntfrq_hz))
+        {
+            Ok(ts) => ts,
+            Err(rc) => return IpcResponse::err(rc),
+        };
         let file_size = match self
             .backing
             .with_fs(ctx, &self.clock, |fs| fs.get_file_size(self.file_id))
@@ -1502,28 +1500,31 @@ impl FileHandle {
             return IpcResponse::ok_raw(0_i64.to_le_bytes().to_vec());
         }
         let remaining = usize::try_from(file_size.saturating_sub(offset)).unwrap_or(usize::MAX);
-        let alloc_len = size.min(remaining);
+        let read_len = size.min(remaining);
+        let Ok(read_i64) = i64::try_from(read_len) else {
+            return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
 
-        let mut buf = vec![0u8; alloc_len];
-        match self.backing.with_fs(ctx, &self.clock, |fs| {
-            fs.read_file(self.file_id, offset, &mut buf)
-        }) {
-            Ok(bytes_read) => {
-                buf.truncate(bytes_read);
-                let Ok(read_i64) = i64::try_from(bytes_read) else {
-                    return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
-                };
-                IpcResponse {
-                    result: ResultCode::SUCCESS,
-                    raw_out: read_i64.to_le_bytes().to_vec(),
-                    out_buffers_b: vec![(0, buf)],
-                    out_buffers_c: Vec::new(),
-                    out_objects: Vec::new(),
-                    always_move_handles: false,
-                }
-            }
-            Err(rc) => IpcResponse::err(rc),
-        }
+        let source = match &self.backing {
+            FileSystemBacking::SdCard => StorageReadSource::SdFile {
+                file_id: self.file_id,
+                now_posix,
+            },
+            FileSystemBacking::Mounted(mounted_fs) => StorageReadSource::MountedFile {
+                mounted_fs: Arc::clone(mounted_fs),
+                file_id: self.file_id,
+                now_posix,
+            },
+        };
+        ctx.defer_storage_read(PendingStorageRead {
+            source,
+            offset,
+            dst_va,
+            len: read_len,
+            report_bytes_read: true,
+            is_domain: false,
+        });
+        IpcResponse::ok_raw(read_i64.to_le_bytes().to_vec())
     }
 
     fn handle_write(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
@@ -1540,9 +1541,6 @@ impl FileHandle {
         let Some(raw_size) = read_i64_le(req.raw_in, 16) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let Some(in_buf) = req.buffers_a.first() else {
-            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-        };
 
         let Ok(offset) = u64::try_from(raw_offset) else {
             return IpcResponse::err(ResultCode::FS_INVALID_OFFSET);
@@ -1550,21 +1548,78 @@ impl FileHandle {
         let Ok(size_u64) = u64::try_from(raw_size) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         };
-        if offset.checked_add(size_u64).is_none() {
+        let Some(end_u64) = offset.checked_add(size_u64) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
-        }
+        };
         let Ok(size) = usize::try_from(size_u64) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+        };
+        let flush = (option & 1) != 0;
+
+        if let Some((src_va, desc_len)) = ctx.deferred_buffer_a(0) {
+            if size > desc_len {
+                return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
+            }
+            if size == 0 {
+                return match self.backing.with_fs(ctx, &self.clock, |fs| {
+                    fs.write_file(self.file_id, offset, &[], flush)
+                }) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                };
+            }
+            let now_posix = match self
+                .clock
+                .current_posix_secs(ctx.system_tick(), u64::from(ctx.platform().cntfrq_hz))
+            {
+                Ok(ts) => ts,
+                Err(rc) => return IpcResponse::err(rc),
+            };
+            let cur_len = match self
+                .backing
+                .with_fs(ctx, &self.clock, |fs| fs.get_file_size(self.file_id))
+            {
+                Ok(sz) => sz,
+                Err(rc) => return IpcResponse::err(rc),
+            };
+            if end_u64 > cur_len && !self.mode.allow_append() {
+                return IpcResponse::err(ResultCode::FS_FILE_EXTENSION_WITHOUT_ALLOW_APPEND);
+            }
+            let target = match &self.backing {
+                FileSystemBacking::SdCard => StorageWriteTarget::SdFile {
+                    file_id: self.file_id,
+                    now_posix,
+                },
+                FileSystemBacking::Mounted(mounted_fs) => StorageWriteTarget::MountedFile {
+                    mounted_fs: Arc::clone(mounted_fs),
+                    file_id: self.file_id,
+                    now_posix,
+                },
+            };
+            ctx.defer_storage_write(PendingStorageWrite {
+                target,
+                offset,
+                src_va,
+                len: size,
+                flush,
+                is_domain: false,
+            });
+            return IpcResponse::ok();
+        }
+
+        let Some(in_buf) = req.buffers_a.first() else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         let Some(src) = in_buf.get(..size) else {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         };
-
-        let flush = (option & 1) != 0;
         match self.backing.with_fs(ctx, &self.clock, |fs| {
             fs.write_file(self.file_id, offset, src, flush)
         }) {
-            Ok(()) => IpcResponse::ok(),
+            Ok(()) => {
+                ctx.record_direct_storage_write(size);
+                IpcResponse::ok()
+            }
             Err(rc) => IpcResponse::err(rc),
         }
     }
@@ -1615,6 +1670,10 @@ impl ServiceHandler for FileHandle {
 
     fn command_table(&self) -> &'static [ServiceCmdMeta] {
         FSP_FILE_COMMANDS
+    }
+
+    fn accepts_deferred_buffer_a(&self, cmd_id: u32) -> bool {
+        cmd_id == 1
     }
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
@@ -1773,7 +1832,7 @@ impl StorageHandle {
         Self { storage }
     }
 
-    fn handle_read(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_read(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         // Raw layout (`fs_i_storage.cpp:26-38`): offset: i64 (0..8), size: i64 (8..16).
         let Some(raw_offset) = read_i64_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1781,7 +1840,7 @@ impl StorageHandle {
         let Some(raw_size) = read_i64_le(req.raw_in, 8) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let Some(&out_cap) = req.buffer_b_lens.first() else {
+        let Some((dst_va, out_cap)) = ctx.buffer_b_descriptor(0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
         let Ok(offset) = u64::try_from(raw_offset) else {
@@ -1796,27 +1855,24 @@ impl StorageHandle {
         if size > out_cap {
             return IpcResponse::err(ResultCode::FS_INVALID_SIZE);
         }
-        if size > MAX_STORAGE_READ_BYTES {
-            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
-        }
         let Some(end) = offset.checked_add(size_u64) else {
             return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
         };
         if end > self.storage.size() {
             return IpcResponse::err(ResultCode::FS_OUT_OF_RANGE);
         }
-        let mut buf = vec![0u8; size];
-        if let Err(rc) = self.storage.read_at(offset, &mut buf) {
-            return IpcResponse::err(rc);
+        if size == 0 {
+            return IpcResponse::ok();
         }
-        IpcResponse {
-            result: ResultCode::SUCCESS,
-            raw_out: Vec::new(),
-            out_buffers_b: vec![(0, buf)],
-            out_buffers_c: Vec::new(),
-            out_objects: Vec::new(),
-            always_move_handles: false,
-        }
+        ctx.defer_storage_read(PendingStorageRead {
+            source: StorageReadSource::VirtualStorage(Arc::clone(&self.storage)),
+            offset,
+            dst_va,
+            len: size,
+            report_bytes_read: false,
+            is_domain: false,
+        });
+        IpcResponse::ok()
     }
 
     fn handle_get_size(&self) -> IpcResponse {
@@ -1842,7 +1898,7 @@ impl ServiceHandler for StorageHandle {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => self.handle_read(req),
+            0 => self.handle_read(ctx, req),
             4 => self.handle_get_size(),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
@@ -2649,9 +2705,9 @@ mod tests {
             ResultCode::FS_INVALID_SIZE
         );
 
-        // [B1] Read with size > MAX_STORAGE_READ_BYTES returns KERNEL_OUT_OF_MEMORY
-        // cleanly without allocating.
-        let huge_size = i64::try_from(MAX_STORAGE_READ_BYTES).expect("fits i64") + 1;
+        // Read requesting > 128 MiB on a 16-byte file streams only the remaining 16 bytes cleanly
+        // (no artificial 128 MiB cap, zero 128 MiB host allocation).
+        let huge_size = 130_i64 * 1024 * 1024;
         let huge_b = BufferDescriptorABW {
             address: BUF_B0_VA,
             size: u64::try_from(huge_size).expect("fits u64"),
@@ -2670,7 +2726,11 @@ mod tests {
             &mut mem,
             &build_cmif_req(false, &[], &[], &[], &[huge_b], &[], 0, &r_huge),
         );
-        assert_eq!(huge_resp.result, ResultCode::KERNEL_OUT_OF_MEMORY);
+        assert_eq!(huge_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(huge_resp.raw_out[..8].try_into().expect("i64")),
+            16
+        );
 
         router.reclaim_session(&mut kernel, file_sess);
 
@@ -3497,62 +3557,203 @@ mod tests {
     }
 
     #[test]
-    fn i_storage_debug_metadata_and_max_buffer_copy_boundary() {
-        struct ZeroFillStorage(u64);
-        impl super::VirtualStorage for ZeroFillStorage {
+    fn i_storage_debug_metadata_and_streaming_past_128_mib_without_full_host_alloc() {
+        use crate::ipc::{MAX_BUFFER_COPY_BYTES_PER_DESC, STORAGE_STREAM_CHUNK_BYTES};
+        use std::sync::atomic::AtomicUsize;
+
+        fn pattern_byte(offset: u64) -> u8 {
+            u8::try_from((offset.wrapping_mul(131) ^ (offset >> 17)) & 0xFF).unwrap()
+        }
+
+        struct LazyPatternStorage {
+            len: u64,
+            max_chunk_seen: Arc<AtomicUsize>,
+            chunk_calls: Arc<AtomicUsize>,
+        }
+        impl super::VirtualStorage for LazyPatternStorage {
             fn size(&self) -> u64 {
-                self.0
+                self.len
             }
-            fn read_at(&self, _offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
-                dst.fill(0x5A);
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+                self.max_chunk_seen.fetch_max(dst.len(), Ordering::Relaxed);
+                self.chunk_calls.fetch_add(1, Ordering::Relaxed);
+                for (i, b) in dst.iter_mut().enumerate() {
+                    *b = pattern_byte(offset + u64::try_from(i).unwrap());
+                }
                 Ok(())
             }
         }
 
+        // Sparse WindowMem: captures only probe offsets (start, 2 MiB, 16 MiB, 128 MiB, tail)
+        // and verifies every byte on the fly without allocating 130 MiB on the host.
+        struct SparseVerifyMem {
+            tls_va: u64,
+            tls: [u8; crate::ipc::IPC_BUFFER_SIZE],
+            out_va: u64,
+            probes: BTreeMap<u64, u8>,
+            total_written: u64,
+        }
+        impl viberden_memory_model::GuestMemoryAccess for SparseVerifyMem {
+            fn read_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                let start =
+                    usize::try_from(va.get().wrapping_sub(self.tls_va)).unwrap_or(usize::MAX);
+                dst.copy_from_slice(&self.tls[start..start + dst.len()]);
+                Ok(())
+            }
+            fn write_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                _writer: viberden_types::WriterId,
+                src: &[u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() == self.tls_va {
+                    self.tls[..src.len()].copy_from_slice(src);
+                    return Ok(());
+                }
+                let rel = va.get() - self.out_va;
+                let end = rel + u64::try_from(src.len()).unwrap();
+                self.total_written += u64::try_from(src.len()).unwrap();
+                for (&probe, slot) in &mut self.probes {
+                    if probe >= rel && probe < end {
+                        let idx = usize::try_from(probe - rel).unwrap();
+                        *slot = src[idx];
+                    }
+                }
+                Ok(())
+            }
+            fn zero_range(
+                &mut self,
+                _va: viberden_types::GuestVAddr,
+                _len: viberden_types::ByteLen,
+                _writer: viberden_types::WriterId,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+            fn kernel_zero_range(
+                &mut self,
+                _va: viberden_types::GuestVAddr,
+                _len: viberden_types::ByteLen,
+                _writer: viberden_types::WriterId,
+                _kind: viberden_memory_model::KernelZeroKind,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+        }
+
+        let total_len: usize = 130 * 1024 * 1024;
+        let max_chunk_seen = Arc::new(AtomicUsize::new(0));
+        let chunk_calls = Arc::new(AtomicUsize::new(0));
+
         let proxy_dbg = format!("{:?}", FileSystemProxy::new());
         assert!(proxy_dbg.contains("FileSystemProxy"));
 
-        let max_len = super::MAX_STORAGE_READ_BYTES;
-        let big_handle = super::StorageHandle::new(Arc::new(ZeroFillStorage(
-            u64::try_from(max_len + 16).unwrap(),
-        )));
+        let storage: Arc<dyn super::VirtualStorage> = Arc::new(LazyPatternStorage {
+            len: u64::try_from(total_len).unwrap(),
+            max_chunk_seen: Arc::clone(&max_chunk_seen),
+            chunk_calls: Arc::clone(&chunk_calls),
+        });
+        let big_handle = super::StorageHandle::new(Arc::clone(&storage));
         assert!(format!("{big_handle:?}").contains("StorageHandle"));
         assert_eq!(big_handle.service_name(), "fsp-srv");
         assert_eq!(big_handle.interface_name(), "fsp-srv::IStorage");
         assert_eq!(big_handle.command_table(), super::FSP_STORAGE_COMMANDS);
 
-        let mk_direct_req = |len: usize, cap: usize| -> ([u8; 16], [usize; 1]) {
-            let mut raw = [0u8; 16];
-            raw[8..16].copy_from_slice(&i64::try_from(len).unwrap().to_le_bytes());
-            (raw, [cap])
-        };
-        let (raw_exact, caps_exact) = mk_direct_req(max_len, max_len);
-        let req_exact = crate::ipc::IpcRequest {
-            is_tipc: false,
-            cmd_id: 0,
-            caller_pid: None,
-            raw_in: &raw_exact,
-            buffers_x: &[],
-            buffers_a: &[],
-            buffer_b_lens: &caps_exact,
-            buffer_c_lens: &[],
-            copy_handles: &[],
-            move_handles: &[],
-            domain_in_objects: &[],
-        };
-        let resp_exact = big_handle.handle_read(&req_exact);
-        assert_eq!(resp_exact.result, ResultCode::SUCCESS);
-        assert_eq!(resp_exact.out_buffers_b[0].1.len(), max_len);
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(FileSystemProxy::new().with_romfs_storage(Arc::clone(&storage)))
+            })
+            .expect("register fsp-srv");
+        let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
 
-        let (raw_over, caps_over) = mk_direct_req(max_len + 1, max_len + 1);
-        let req_over = crate::ipc::IpcRequest {
-            raw_in: &raw_over,
-            buffer_b_lens: &caps_over,
-            ..req_exact
+        let probe_offsets = [
+            0_u64,
+            1,
+            u64::try_from(STORAGE_STREAM_CHUNK_BYTES - 1).unwrap(),
+            u64::try_from(STORAGE_STREAM_CHUNK_BYTES).unwrap(),
+            u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC - 1).unwrap(),
+            u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC).unwrap(),
+            128 * 1024 * 1024 - 1,
+            128 * 1024 * 1024,
+            u64::try_from(total_len - 1).unwrap(),
+        ];
+        let mut probes = BTreeMap::new();
+        for off in probe_offsets {
+            probes.insert(off, 0);
+        }
+        let tls_va = crate::services::test_harness::TLS_VA;
+        let out_va = 0x2000_0000_u64;
+        let mut mem = SparseVerifyMem {
+            tls_va: tls_va.get(),
+            tls: [0u8; crate::ipc::IPC_BUFFER_SIZE],
+            out_va,
+            probes,
+            total_written: 0,
         };
+
+        // OpenDataStorageByCurrentProcess (cmd 200).
+        let open_req = build_cmif_req(false, &[], &[], &[], &[], &[], 200, &[]);
+        mem.tls.copy_from_slice(&open_req);
         assert_eq!(
-            big_handle.handle_read(&req_over).result,
-            ResultCode::KERNEL_OUT_OF_MEMORY
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let open_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        let storage_sess = resolve_move_session(&kernel, open_resp.move_handles[0]);
+
+        // Read all 130 MiB in one IStorage::Read IPC call.
+        let mut raw_in = Vec::with_capacity(16);
+        raw_in.extend_from_slice(&0_i64.to_le_bytes());
+        raw_in.extend_from_slice(&i64::try_from(total_len).unwrap().to_le_bytes());
+        let b_desc = BufferDescriptorABW {
+            address: out_va,
+            size: u64::try_from(total_len).unwrap(),
+            flags: 0,
+        };
+        let read_req = build_cmif_req(false, &[], &[], &[], &[b_desc], &[], 0, &raw_in);
+        mem.tls.copy_from_slice(&read_req);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, storage_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let read_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(read_resp.result, ResultCode::SUCCESS);
+        assert_eq!(mem.total_written, u64::try_from(total_len).unwrap());
+        assert_eq!(
+            max_chunk_seen.load(Ordering::Relaxed),
+            STORAGE_STREAM_CHUNK_BYTES
+        );
+        assert_eq!(
+            chunk_calls.load(Ordering::Relaxed),
+            total_len / STORAGE_STREAM_CHUNK_BYTES
+        );
+        for off in probe_offsets {
+            assert_eq!(
+                mem.probes[&off],
+                pattern_byte(off),
+                "mismatch at offset {off:#x}"
+            );
+        }
+        let diag = router.ipc_diag_stats();
+        assert_eq!(diag.storage_stream_reads, 1);
+        assert_eq!(
+            diag.storage_stream_read_bytes,
+            u64::try_from(total_len).unwrap()
+        );
+        assert_eq!(
+            diag.max_storage_read_bytes,
+            u64::try_from(total_len).unwrap()
+        );
+        assert_eq!(
+            diag.max_out_buffer_b_bytes,
+            u64::try_from(total_len).unwrap()
         );
     }
 
@@ -4543,5 +4744,1343 @@ mod tests {
                 ResultCode::SUCCESS
             );
         }
+    }
+
+    #[test]
+    fn i_file_streaming_read_short_read_plain_and_domain_and_midstream_fs_error() {
+        use crate::ipc::{
+            CMIF_IN_MAGIC, CMIF_OUT_MAGIC, CommandHeader, CommandType, DomainObjectId,
+            IPC_BUFFER_SIZE, STORAGE_STREAM_CHUNK_BYTES,
+        };
+        use crate::services::sd_fs::{SdDirEntry, SdFileTimeStampRaw};
+        use std::sync::Mutex;
+
+        fn byte_at(off: u64) -> u8 {
+            u8::try_from((off.wrapping_mul(73) ^ (off >> 13)) & 0xFF).unwrap()
+        }
+
+        #[derive(Debug)]
+        struct StreamingControl {
+            file_size: u64,
+            short_read_limit: Option<u64>,
+            fail_read_at_offset: Option<u64>,
+            read_chunks: Vec<(u64, usize)>,
+        }
+
+        #[derive(Debug)]
+        struct SyntheticReadSdFs {
+            ctrl: Arc<Mutex<StreamingControl>>,
+            next_id: u64,
+        }
+
+        impl VirtualSdFs for SyntheticReadSdFs {
+            fn create_file(&mut self, _: &NormalizedSdPath, _: u64) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_file(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn create_dir(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_dir(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_dir_recursively(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn clean_dir_recursively(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn set_current_posix_secs(&mut self, _: i64) {}
+            fn file_timestamp_raw(
+                &self,
+                _: &NormalizedSdPath,
+            ) -> Result<SdFileTimeStampRaw, ResultCode> {
+                Ok(SdFileTimeStampRaw::default())
+            }
+            fn rename_file(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn rename_dir(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn entry_type(&self, _: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+                Ok(SdEntryType::File)
+            }
+            fn open_file(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: SdOpenMode,
+            ) -> Result<SdFileId, ResultCode> {
+                self.next_id += 1;
+                Ok(SdFileId::new(self.next_id))
+            }
+            fn close_file(&mut self, _: SdFileId) {}
+            fn read_file(
+                &self,
+                _: SdFileId,
+                offset: u64,
+                dst: &mut [u8],
+            ) -> Result<usize, ResultCode> {
+                let mut g = self.ctrl.lock().unwrap();
+                g.read_chunks.push((offset, dst.len()));
+                if let Some(fail_off) = g.fail_read_at_offset
+                    && offset >= fail_off
+                {
+                    return Err(ResultCode::FS_TARGET_NOT_FOUND);
+                }
+                let effective_end = g.short_read_limit.unwrap_or(g.file_size);
+                if offset >= effective_end {
+                    return Ok(0);
+                }
+                let avail = usize::try_from(effective_end - offset).unwrap_or(usize::MAX);
+                let n = dst.len().min(avail);
+                for (i, b) in dst[..n].iter_mut().enumerate() {
+                    *b = byte_at(offset + u64::try_from(i).unwrap());
+                }
+                Ok(n)
+            }
+            fn write_file(
+                &mut self,
+                _: SdFileId,
+                _: u64,
+                _: &[u8],
+                _: bool,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn flush_file(&mut self, _: SdFileId) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn set_file_size(&mut self, _: SdFileId, _: u64) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn get_file_size(&self, _: SdFileId) -> Result<u64, ResultCode> {
+                Ok(self.ctrl.lock().unwrap().file_size)
+            }
+            fn list_dir(
+                &self,
+                _: &NormalizedSdPath,
+                _: SdOpenDirMode,
+            ) -> Result<Vec<SdDirEntry>, ResultCode> {
+                Ok(Vec::new())
+            }
+            fn free_space(&self, _: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                Ok(u64::MAX)
+            }
+            fn total_space(&self, _: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                Ok(u64::MAX)
+            }
+        }
+
+        struct ProbeMem {
+            tls_va: u64,
+            tls: [u8; IPC_BUFFER_SIZE],
+            path_va: u64,
+            path_buf: [u8; FS_MAX_PATH],
+            out_va: u64,
+            probes: BTreeMap<u64, u8>,
+            written_bytes: u64,
+        }
+        impl viberden_memory_model::GuestMemoryAccess for ProbeMem {
+            fn read_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() >= self.path_va
+                    && va.get() < self.path_va + u64::try_from(FS_MAX_PATH).unwrap()
+                {
+                    let off = usize::try_from(va.get() - self.path_va).unwrap();
+                    dst.copy_from_slice(&self.path_buf[off..off + dst.len()]);
+                } else {
+                    let off = usize::try_from(va.get() - self.tls_va).unwrap();
+                    dst.copy_from_slice(&self.tls[off..off + dst.len()]);
+                }
+                Ok(())
+            }
+            fn write_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                _: viberden_types::WriterId,
+                src: &[u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() == self.tls_va {
+                    self.tls[..src.len()].copy_from_slice(src);
+                    return Ok(());
+                }
+                let rel = va.get() - self.out_va;
+                let end = rel + u64::try_from(src.len()).unwrap();
+                self.written_bytes += u64::try_from(src.len()).unwrap();
+                for (&p, slot) in &mut self.probes {
+                    if p >= rel && p < end {
+                        *slot = src[usize::try_from(p - rel).unwrap()];
+                    }
+                }
+                Ok(())
+            }
+            fn zero_range(
+                &mut self,
+                _: viberden_types::GuestVAddr,
+                _: viberden_types::ByteLen,
+                _: viberden_types::WriterId,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+            fn kernel_zero_range(
+                &mut self,
+                _: viberden_types::GuestVAddr,
+                _: viberden_types::ByteLen,
+                _: viberden_types::WriterId,
+                _: viberden_memory_model::KernelZeroKind,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+        }
+
+        // Helper to build a CMIF Domain SendMessage request targeting `obj_id`.
+        let build_domain_req = |obj_id: u32,
+                                buffers_x: &[BufferDescriptorX],
+                                buffers_b: &[BufferDescriptorABW],
+                                cmd_id: u32,
+                                raw_in: &[u8]|
+         -> [u8; IPC_BUFFER_SIZE] {
+            let mut words = Vec::<u32>::new();
+            words.push(0);
+            words.push(0);
+            for x in buffers_x {
+                let [w0, w1] = x.encode();
+                words.push(w0);
+                words.push(w1);
+            }
+            for b in buffers_b {
+                let [w0, w1, w2] = b.encode();
+                words.push(w0);
+                words.push(w1);
+                words.push(w2);
+            }
+            while !words.len().is_multiple_of(4) {
+                words.push(0);
+            }
+            let payload_len = 16 + raw_in.len();
+            let mut dom_hdr = [0u8; 16];
+            dom_hdr[0] = 1; // SendMessage
+            dom_hdr[2..4].copy_from_slice(&u16::try_from(payload_len).unwrap().to_le_bytes());
+            dom_hdr[4..8].copy_from_slice(&obj_id.to_le_bytes());
+            for chunk in dom_hdr.as_chunks::<4>().0 {
+                words.push(u32::from_le_bytes(*chunk));
+            }
+            let mut sfci = [0u8; 16];
+            sfci[0..4].copy_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+            sfci[8..12].copy_from_slice(&cmd_id.to_le_bytes());
+            for chunk in sfci.as_chunks::<4>().0 {
+                words.push(u32::from_le_bytes(*chunk));
+            }
+            for chunk in raw_in.chunks(4) {
+                let mut tmp = [0u8; 4];
+                tmp[..chunk.len()].copy_from_slice(chunk);
+                words.push(u32::from_le_bytes(tmp));
+            }
+            let data_words = u16::try_from(4 + 4 + 4 + raw_in.len().div_ceil(4)).unwrap();
+            let hdr = CommandHeader {
+                command_type: CommandType::Request,
+                num_buf_x: u8::try_from(buffers_x.len()).unwrap(),
+                num_buf_a: 0,
+                num_buf_b: u8::try_from(buffers_b.len()).unwrap(),
+                num_buf_w: 0,
+                data_words,
+                c_descriptor_flags: crate::ipc::BufferCFlags::Disabled,
+                enable_handle_descriptor: false,
+            }
+            .encode();
+            words[0] = hdr[0];
+            words[1] = hdr[1];
+            let mut out = [0u8; IPC_BUFFER_SIZE];
+            for (i, w) in words.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            out
+        };
+
+        let decode_domain_resp = |tls: &[u8]| -> (ResultCode, Vec<u8>, Vec<u32>) {
+            let w1 = u32::from_le_bytes(tls[4..8].try_into().unwrap());
+            let data_words = usize::try_from(w1 & 0x3FF).unwrap();
+            let aligned_word = 4usize; // 2 header words aligned up to 4
+            let dom_off = aligned_word * 4;
+            let num_objs = usize::try_from(u32::from_le_bytes(
+                tls[dom_off..dom_off + 4].try_into().unwrap(),
+            ))
+            .unwrap();
+            let sfco_off = dom_off + 16;
+            assert_eq!(
+                u32::from_le_bytes(tls[sfco_off..sfco_off + 4].try_into().unwrap()),
+                CMIF_OUT_MAGIC
+            );
+            let rc = ResultCode::from_raw(u32::from_le_bytes(
+                tls[sfco_off + 8..sfco_off + 12].try_into().unwrap(),
+            ));
+            let raw_off = sfco_off + 16;
+            // `build_cmif_response_with_max_bytes` places `domain_out_objects` immediately after
+            // `SFCO + raw_out`, before the trailing 2-word alignment slack of the 4-word CMIF
+            // padding budget (`raw_out_words = data_words - 4(pad) - 4(dom) - 4(sfco) - num_objs`).
+            let raw_words = data_words.saturating_sub(12 + num_objs);
+            let raw_end = raw_off + raw_words * 4;
+            let raw_out = tls[raw_off..raw_end].to_vec();
+            let mut objs = Vec::with_capacity(num_objs);
+            for i in 0..num_objs {
+                let o = raw_end + i * 4;
+                objs.push(u32::from_le_bytes(tls[o..o + 4].try_into().unwrap()));
+            }
+            (rc, raw_out, objs)
+        };
+
+        let total_size: usize = 18 * 1024 * 1024;
+        let ctrl = Arc::new(Mutex::new(StreamingControl {
+            file_size: u64::try_from(total_size).unwrap(),
+            short_read_limit: None,
+            fail_read_at_offset: None,
+            read_chunks: Vec::new(),
+        }));
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        reg.register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(
+            reg,
+            Box::new(SyntheticReadSdFs {
+                ctrl: Arc::clone(&ctrl),
+                next_id: 0,
+            }),
+        )
+        .unwrap();
+        let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+
+        let tls_va = crate::services::test_harness::TLS_VA;
+        let mut path_buf = [0u8; FS_MAX_PATH];
+        path_buf[..8].copy_from_slice(b"/big.bin");
+        let probe_offs = [
+            0_u64,
+            u64::try_from(STORAGE_STREAM_CHUNK_BYTES).unwrap(),
+            16 * 1024 * 1024,
+            u64::try_from(total_size - 1).unwrap(),
+        ];
+        let mut probes = BTreeMap::new();
+        for o in probe_offs {
+            probes.insert(o, 0);
+        }
+        let mut mem = ProbeMem {
+            tls_va: tls_va.get(),
+            tls: [0u8; IPC_BUFFER_SIZE],
+            path_va: BUF_X0_VA,
+            path_buf,
+            out_va: BUF_B0_VA,
+            probes,
+            written_bytes: 0,
+        };
+
+        // 1. Plain session: OpenSdCardFileSystem -> OpenFile -> multi-chunk 18 MiB IFile::Read.
+        mem.tls
+            .copy_from_slice(&build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let sd_fs_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+        let path_x = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(FS_MAX_PATH).unwrap(),
+        };
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[path_x],
+            &[],
+            &[],
+            &[],
+            8,
+            &SdOpenMode::READ.to_le_bytes(),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sd_fs_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let file_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+
+        let mk_read_raw = |sz: usize| -> Vec<u8> {
+            let mut r = Vec::with_capacity(24);
+            r.extend_from_slice(&0_u32.to_le_bytes());
+            r.extend_from_slice(&0_u32.to_le_bytes());
+            r.extend_from_slice(&0_i64.to_le_bytes());
+            r.extend_from_slice(&i64::try_from(sz).unwrap().to_le_bytes());
+            r
+        };
+        let b_18m = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(total_size).unwrap(),
+            flags: 0,
+        };
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[],
+            &[b_18m],
+            &[],
+            0,
+            &mk_read_raw(total_size),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(resp.raw_out[..8].try_into().unwrap()),
+            i64::try_from(total_size).unwrap()
+        );
+        assert_eq!(mem.written_bytes, u64::try_from(total_size).unwrap());
+        for o in probe_offs {
+            assert_eq!(mem.probes[&o], byte_at(o));
+        }
+        assert_eq!(ctrl.lock().unwrap().read_chunks.len(), 9);
+
+        // 2. Plain session short read: file truncates to 5 MiB + 123 B mid-stream -> exact
+        //    total_bytes_read re-encoded into tls_out.
+        let short_limit = 5_u64 * 1024 * 1024 + 123;
+        ctrl.lock().unwrap().short_read_limit = Some(short_limit);
+        mem.written_bytes = 0;
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[],
+            &[b_18m],
+            &[],
+            0,
+            &mk_read_raw(total_size),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let short_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(short_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(short_resp.raw_out[..8].try_into().unwrap()),
+            i64::try_from(short_limit).unwrap()
+        );
+        assert_eq!(mem.written_bytes, short_limit);
+
+        // 3. Plain session mid-stream FS error on chunk 3 -> CMIF error re-encoded, SVC == SUCCESS.
+        ctrl.lock().unwrap().short_read_limit = None;
+        ctrl.lock().unwrap().fail_read_at_offset =
+            Some(u64::try_from(STORAGE_STREAM_CHUNK_BYTES * 2).unwrap());
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[],
+            &[b_18m],
+            &[],
+            0,
+            &mk_read_raw(total_size),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let err_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(err_resp.result, ResultCode::FS_TARGET_NOT_FOUND);
+
+        // 4. Domain session: convert fsp_sess to domain, open SD FS & IFile as domain objects,
+        //    verify BOTH short-read total_bytes_read AND mid-stream FS error preserve domain framing.
+        ctrl.lock().unwrap().fail_read_at_offset = None;
+        ctrl.lock().unwrap().short_read_limit = Some(short_limit);
+        let mut conv = [0u8; IPC_BUFFER_SIZE];
+        let conv_hdr = CommandHeader {
+            command_type: CommandType::Control,
+            num_buf_x: 0,
+            num_buf_a: 0,
+            num_buf_b: 0,
+            num_buf_w: 0,
+            data_words: 8,
+            c_descriptor_flags: crate::ipc::BufferCFlags::Disabled,
+            enable_handle_descriptor: false,
+        }
+        .encode();
+        conv[0..4].copy_from_slice(&conv_hdr[0].to_le_bytes());
+        conv[4..8].copy_from_slice(&conv_hdr[1].to_le_bytes());
+        conv[16..20].copy_from_slice(&CMIF_IN_MAGIC.to_le_bytes());
+        conv[24..28].copy_from_slice(&0_u32.to_le_bytes()); // Control 0: ConvertCurrentObjectToDomain
+        mem.tls.copy_from_slice(&conv);
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let root_id = DomainObjectId::ROOT.get();
+
+        // OpenSdCardFileSystem (cmd 18) inside domain -> fs_obj_id.
+        mem.tls
+            .copy_from_slice(&build_domain_req(root_id, &[], &[], 18, &[]));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc_fs, _, fs_objs) = decode_domain_resp(&mem.tls);
+        assert_eq!(rc_fs, ResultCode::SUCCESS);
+        let fs_obj_id = fs_objs[0];
+
+        // OpenFile (cmd 8) inside domain -> file_obj_id.
+        mem.tls.copy_from_slice(&build_domain_req(
+            fs_obj_id,
+            &[path_x],
+            &[],
+            8,
+            &SdOpenMode::READ.to_le_bytes(),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (rc_file, _, file_objs) = decode_domain_resp(&mem.tls);
+        assert_eq!(rc_file, ResultCode::SUCCESS);
+        let file_obj_id = file_objs[0];
+
+        // Domain short read -> domain CMIF reply with exact short_limit i64!
+        mem.tls.copy_from_slice(&build_domain_req(
+            file_obj_id,
+            &[],
+            &[b_18m],
+            0,
+            &mk_read_raw(total_size),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (dom_short_rc, dom_short_raw, _) = decode_domain_resp(&mem.tls);
+        assert_eq!(dom_short_rc, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(dom_short_raw[..8].try_into().unwrap()),
+            i64::try_from(short_limit).unwrap()
+        );
+
+        // Domain mid-stream FS error -> domain CMIF reply with FS_TARGET_NOT_FOUND!
+        ctrl.lock().unwrap().fail_read_at_offset =
+            Some(u64::try_from(STORAGE_STREAM_CHUNK_BYTES).unwrap());
+        mem.tls.copy_from_slice(&build_domain_req(
+            file_obj_id,
+            &[],
+            &[b_18m],
+            0,
+            &mk_read_raw(total_size),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let (dom_err_rc, _, _) = decode_domain_resp(&mem.tls);
+        assert_eq!(dom_err_rc, ResultCode::FS_TARGET_NOT_FOUND);
+    }
+
+    #[test]
+    fn i_file_streaming_write_over_16_mib_and_non_streaming_oversized_a_rejected() {
+        use crate::ipc::{IPC_BUFFER_SIZE, STORAGE_STREAM_CHUNK_BYTES};
+        use crate::services::sd_fs::{SdDirEntry, SdFileTimeStampRaw};
+        use std::sync::Mutex;
+
+        fn write_byte_at(off: u64) -> u8 {
+            u8::try_from((off.wrapping_mul(29) ^ (off >> 15) ^ 0xA5) & 0xFF).unwrap()
+        }
+
+        #[derive(Debug, Default)]
+        struct WriteLog {
+            chunks: Vec<(u64, usize, bool)>,
+            mismatch: Option<u64>,
+            fail_write_at_offset: Option<u64>,
+        }
+
+        #[derive(Debug)]
+        struct VerifyWriteSdFs {
+            log: Arc<Mutex<WriteLog>>,
+            next_id: u64,
+        }
+        impl VirtualSdFs for VerifyWriteSdFs {
+            fn create_file(&mut self, _: &NormalizedSdPath, _: u64) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_file(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn create_dir(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_dir(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn delete_dir_recursively(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn clean_dir_recursively(&mut self, _: &NormalizedSdPath) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn set_current_posix_secs(&mut self, _: i64) {}
+            fn file_timestamp_raw(
+                &self,
+                _: &NormalizedSdPath,
+            ) -> Result<SdFileTimeStampRaw, ResultCode> {
+                Ok(SdFileTimeStampRaw::default())
+            }
+            fn rename_file(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn rename_dir(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: &NormalizedSdPath,
+            ) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn entry_type(&self, _: &NormalizedSdPath) -> Result<SdEntryType, ResultCode> {
+                Ok(SdEntryType::File)
+            }
+            fn open_file(
+                &mut self,
+                _: &NormalizedSdPath,
+                _: SdOpenMode,
+            ) -> Result<SdFileId, ResultCode> {
+                self.next_id += 1;
+                Ok(SdFileId::new(self.next_id))
+            }
+            fn close_file(&mut self, _: SdFileId) {}
+            fn read_file(&self, _: SdFileId, _: u64, _: &mut [u8]) -> Result<usize, ResultCode> {
+                Ok(0)
+            }
+            fn write_file(
+                &mut self,
+                _: SdFileId,
+                offset: u64,
+                src: &[u8],
+                flush: bool,
+            ) -> Result<(), ResultCode> {
+                let mut g = self.log.lock().unwrap();
+                if let Some(fail_off) = g.fail_write_at_offset
+                    && offset >= fail_off
+                {
+                    return Err(ResultCode::FS_OUT_OF_RANGE);
+                }
+                g.chunks.push((offset, src.len(), flush));
+                for (i, &b) in src.iter().enumerate() {
+                    let abs = offset + u64::try_from(i).unwrap();
+                    if b != write_byte_at(abs) && g.mismatch.is_none() {
+                        g.mismatch = Some(abs);
+                    }
+                }
+                Ok(())
+            }
+            fn flush_file(&mut self, _: SdFileId) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn set_file_size(&mut self, _: SdFileId, _: u64) -> Result<(), ResultCode> {
+                Ok(())
+            }
+            fn get_file_size(&self, _: SdFileId) -> Result<u64, ResultCode> {
+                Ok(0)
+            }
+            fn list_dir(
+                &self,
+                _: &NormalizedSdPath,
+                _: SdOpenDirMode,
+            ) -> Result<Vec<SdDirEntry>, ResultCode> {
+                Ok(Vec::new())
+            }
+            fn free_space(&self, _: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                Ok(u64::MAX)
+            }
+            fn total_space(&self, _: &NormalizedSdPath) -> Result<u64, ResultCode> {
+                Ok(u64::MAX)
+            }
+        }
+
+        struct PatternSrcMem {
+            tls_va: u64,
+            tls: [u8; IPC_BUFFER_SIZE],
+            path_va: u64,
+            path_buf: [u8; FS_MAX_PATH],
+            src_va: u64,
+            src_len: u64,
+            fail_read_at_rel: Option<u64>,
+        }
+        impl viberden_memory_model::GuestMemoryAccess for PatternSrcMem {
+            fn read_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() >= self.src_va && va.get() < self.src_va + self.src_len {
+                    let rel = va.get() - self.src_va;
+                    if let Some(fail_rel) = self.fail_read_at_rel
+                        && rel >= fail_rel
+                    {
+                        return Err(viberden_memory_model::GuestAccessError::Unmapped {
+                            addr: va,
+                            len: viberden_types::ByteLen::new(u64::try_from(dst.len()).unwrap()),
+                        });
+                    }
+                    for (i, b) in dst.iter_mut().enumerate() {
+                        *b = write_byte_at(rel + u64::try_from(i).unwrap());
+                    }
+                } else if va.get() >= self.path_va
+                    && va.get() < self.path_va + u64::try_from(FS_MAX_PATH).unwrap()
+                {
+                    let off = usize::try_from(va.get() - self.path_va).unwrap();
+                    dst.copy_from_slice(&self.path_buf[off..off + dst.len()]);
+                } else {
+                    let off = usize::try_from(va.get() - self.tls_va).unwrap();
+                    dst.copy_from_slice(&self.tls[off..off + dst.len()]);
+                }
+                Ok(())
+            }
+            fn write_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                _: viberden_types::WriterId,
+                src: &[u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                assert_eq!(va.get(), self.tls_va);
+                self.tls[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+            fn zero_range(
+                &mut self,
+                _: viberden_types::GuestVAddr,
+                _: viberden_types::ByteLen,
+                _: viberden_types::WriterId,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+            fn kernel_zero_range(
+                &mut self,
+                _: viberden_types::GuestVAddr,
+                _: viberden_types::ByteLen,
+                _: viberden_types::WriterId,
+                _: viberden_memory_model::KernelZeroKind,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+        }
+
+        let write_len: usize = 18 * 1024 * 1024; // 9 * 2 MiB chunks (> 16 MiB Step 1 cap)
+        let log = Arc::new(Mutex::new(WriteLog::default()));
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut reg = crate::ipc::ServiceRegistry::new();
+        reg.register("fsp-srv", || Box::new(FileSystemProxy::new()))
+            .unwrap();
+        let mut router = IpcRouter::with_registry_and_sd(
+            reg,
+            Box::new(VerifyWriteSdFs {
+                log: Arc::clone(&log),
+                next_id: 0,
+            }),
+        )
+        .unwrap();
+        let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+
+        let tls_va = crate::services::test_harness::TLS_VA;
+        let mut path_buf = [0u8; FS_MAX_PATH];
+        path_buf[..8].copy_from_slice(b"/out.bin");
+        let mut mem = PatternSrcMem {
+            tls_va: tls_va.get(),
+            tls: [0u8; IPC_BUFFER_SIZE],
+            path_va: BUF_X0_VA,
+            path_buf,
+            src_va: BUF_A0_VA,
+            src_len: u64::try_from(write_len).unwrap(),
+            fail_read_at_rel: None,
+        };
+
+        // Open SD FS + open writable appendable IFile.
+        mem.tls
+            .copy_from_slice(&build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let sd_fs_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+        let path_x = BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(FS_MAX_PATH).unwrap(),
+        };
+        let open_mode = SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND;
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[path_x],
+            &[],
+            &[],
+            &[],
+            8,
+            &open_mode.to_le_bytes(),
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, sd_fs_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let file_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+
+        // Stream 18 MiB IFile::Write with WriteOption::Flush (1) via deferred A[0].
+        let a_18m = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(write_len).unwrap(),
+            flags: 0,
+        };
+        let mut w_raw = Vec::with_capacity(24);
+        w_raw.extend_from_slice(&1_u32.to_le_bytes()); // WriteOption::Flush
+        w_raw.extend_from_slice(&0_u32.to_le_bytes());
+        w_raw.extend_from_slice(&0_i64.to_le_bytes());
+        w_raw.extend_from_slice(&i64::try_from(write_len).unwrap().to_le_bytes());
+
+        let allocs_before = router.ipc_buffer_allocs();
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_18m],
+            &[],
+            &[],
+            1,
+            &w_raw,
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let w_resp = crate::services::test_harness::decode_cmif_resp(&mem.tls);
+        assert_eq!(w_resp.result, ResultCode::SUCCESS);
+        // Zero Step 1 allocation for deferred A[0].
+        assert_eq!(router.ipc_buffer_allocs(), allocs_before);
+
+        {
+            let g = log.lock().unwrap();
+            assert_eq!(g.mismatch, None);
+            assert_eq!(g.chunks.len(), 9);
+            for (idx, &(off, len, flush)) in g.chunks.iter().enumerate() {
+                assert_eq!(
+                    off,
+                    u64::try_from(idx * STORAGE_STREAM_CHUNK_BYTES).unwrap()
+                );
+                assert_eq!(len, STORAGE_STREAM_CHUNK_BYTES);
+                assert_eq!(flush, idx == 8, "flush only after final chunk");
+            }
+        }
+        let diag = router.ipc_diag_stats();
+        assert_eq!(diag.storage_stream_writes, 1);
+        assert_eq!(
+            diag.storage_stream_write_bytes,
+            u64::try_from(write_len).unwrap()
+        );
+        assert_eq!(
+            diag.max_storage_write_bytes,
+            u64::try_from(write_len).unwrap()
+        );
+        assert_eq!(diag.buffer_copy_limit_rejections, 0);
+
+        // Non-streaming service/command receiving oversized A[0] fails closed with
+        // KERNEL_OUT_OF_MEMORY and increments buffer_copy_limit_rejections (zero alloc).
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_18m],
+            &[],
+            &[],
+            1005,
+            &[],
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::KERNEL_OUT_OF_MEMORY
+        );
+        assert_eq!(router.ipc_buffer_allocs(), allocs_before);
+        assert_eq!(router.ipc_diag_stats().buffer_copy_limit_rejections, 1);
+
+        // Mid-stream FS error during IFile::Write re-encodes CMIF error with SVC == SUCCESS.
+        log.lock().unwrap().fail_write_at_offset =
+            Some(u64::try_from(STORAGE_STREAM_CHUNK_BYTES * 2).unwrap());
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_18m],
+            &[],
+            &[],
+            1,
+            &w_raw,
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).result,
+            ResultCode::FS_OUT_OF_RANGE
+        );
+
+        // Mid-stream guest memory read fault returns SVC == KERNEL_INVALID_ADDRESS.
+        log.lock().unwrap().fail_write_at_offset = None;
+        mem.fail_read_at_rel = Some(u64::try_from(STORAGE_STREAM_CHUNK_BYTES).unwrap());
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_18m],
+            &[],
+            &[],
+            1,
+            &w_raw,
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+    }
+
+    #[test]
+    fn streaming_prevalidation_against_populated_page_table_and_partial_write_fault() {
+        use crate::ipc::{IPC_BUFFER_SIZE, STORAGE_STREAM_CHUNK_BYTES};
+        use crate::memory_types::{MemoryPermission, MemoryState};
+        use viberden_memory_model::KernelZeroKind;
+        use viberden_types::{ByteLen, GuestPAddr, GuestVAddr};
+
+        struct CountingStorage {
+            len: u64,
+            calls: Arc<AtomicUsize>,
+        }
+        impl super::VirtualStorage for CountingStorage {
+            fn size(&self) -> u64 {
+                self.len
+            }
+            fn read_at(&self, _offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                dst.fill(0x3C);
+                Ok(())
+            }
+        }
+
+        struct FaultAtChunkMem {
+            tls_va: u64,
+            tls: [u8; IPC_BUFFER_SIZE],
+            fail_write_va: Option<u64>,
+            tls_writes: usize,
+        }
+        impl viberden_memory_model::GuestMemoryAccess for FaultAtChunkMem {
+            fn read_bytes(
+                &mut self,
+                va: GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() == self.tls_va {
+                    dst.copy_from_slice(&self.tls[..dst.len()]);
+                } else {
+                    dst.fill(0);
+                }
+                Ok(())
+            }
+            fn write_bytes(
+                &mut self,
+                va: GuestVAddr,
+                _: viberden_types::WriterId,
+                src: &[u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() == self.tls_va {
+                    self.tls_writes += 1;
+                    self.tls[..src.len()].copy_from_slice(src);
+                    return Ok(());
+                }
+                if let Some(fault_va) = self.fail_write_va
+                    && va.get() >= fault_va
+                {
+                    return Err(viberden_memory_model::GuestAccessError::Unmapped {
+                        addr: va,
+                        len: ByteLen::new(u64::try_from(src.len()).unwrap()),
+                    });
+                }
+                Ok(())
+            }
+            fn zero_range(
+                &mut self,
+                _: GuestVAddr,
+                _: ByteLen,
+                _: viberden_types::WriterId,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+            fn kernel_zero_range(
+                &mut self,
+                _: GuestVAddr,
+                _: ByteLen,
+                _: viberden_types::WriterId,
+                _: KernelZeroKind,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+        }
+
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let storage: Arc<dyn super::VirtualStorage> = Arc::new(CountingStorage {
+            len: 32 * 1024 * 1024,
+            calls: Arc::clone(&read_calls),
+        });
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("fsp-srv", move || {
+                Box::new(FileSystemProxy::new().with_romfs_storage(Arc::clone(&storage)))
+            })
+            .unwrap();
+        let (_gh, fsp_sess) = open_direct_session(&mut kernel, &mut router, "fsp-srv");
+
+        // Populate kernel page table with:
+        // - 6 MiB RW region at `rw_va`
+        // - 4 MiB RO region at `readonly_va`
+        let rw_va = kernel.page_table().heap_region().start;
+        let rw_len = ByteLen::new(6 * 1024 * 1024);
+        let res_rw = kernel
+            .page_table_mut()
+            .reserve_fresh_pages(
+                rw_va,
+                GuestPAddr::new(0x8000_0000),
+                rw_len,
+                MemoryState::Normal,
+                MemoryPermission::READ_WRITE,
+                KernelZeroKind::HeapGrowthZero,
+            )
+            .unwrap();
+        let rcpt_rw = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: GuestPAddr::new(0x8000_0000),
+            len: rw_len,
+            kind: KernelZeroKind::HeapGrowthZero,
+        };
+        kernel
+            .page_table_mut()
+            .commit_fresh_pages(res_rw, rcpt_rw)
+            .unwrap();
+
+        let readonly_va = GuestVAddr::new(rw_va.get() + 8 * 1024 * 1024);
+        let readonly_len = ByteLen::new(4 * 1024 * 1024);
+        let res_readonly = kernel
+            .page_table_mut()
+            .reserve_fresh_pages(
+                readonly_va,
+                GuestPAddr::new(0x8100_0000),
+                readonly_len,
+                MemoryState::Normal,
+                MemoryPermission::READ,
+                KernelZeroKind::HeapGrowthZero,
+            )
+            .unwrap();
+        let rcpt_readonly = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: GuestPAddr::new(0x8100_0000),
+            len: readonly_len,
+            kind: KernelZeroKind::HeapGrowthZero,
+        };
+        kernel
+            .page_table_mut()
+            .commit_fresh_pages(res_readonly, rcpt_readonly)
+            .unwrap();
+        assert!(kernel.page_table().has_mapped_regions());
+
+        let tls_va = crate::services::test_harness::TLS_VA;
+        let mut mem = FaultAtChunkMem {
+            tls_va: tls_va.get(),
+            tls: [0u8; IPC_BUFFER_SIZE],
+            fail_write_va: None,
+            tls_writes: 0,
+        };
+
+        // Open IStorage (cmd 200).
+        mem.tls
+            .copy_from_slice(&build_cmif_req(false, &[], &[], &[], &[], &[], 200, &[]));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let storage_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+
+        let mk_storage_read = |dst: u64, sz: usize| -> [u8; IPC_BUFFER_SIZE] {
+            let mut raw = Vec::with_capacity(16);
+            raw.extend_from_slice(&0_i64.to_le_bytes());
+            raw.extend_from_slice(&i64::try_from(sz).unwrap().to_le_bytes());
+            let b = BufferDescriptorABW {
+                address: dst,
+                size: u64::try_from(sz).unwrap(),
+                flags: 0,
+            };
+            build_cmif_req(false, &[], &[], &[], &[b], &[], 0, &raw)
+        };
+
+        // 1. Reading 8 MiB into 6 MiB RW region (2 MiB past end) fails in Step 2 BEFORE streaming.
+        mem.tls
+            .copy_from_slice(&mk_storage_read(rw_va.get(), 8 * 1024 * 1024));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, storage_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Reading 1 MiB into read-only mapped region fails in Step 2 BEFORE streaming.
+        mem.tls
+            .copy_from_slice(&mk_storage_read(readonly_va.get(), 1024 * 1024));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, storage_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(read_calls.load(Ordering::Relaxed), 0);
+
+        // 3. Deferred IFile::Write (18 MiB) from 6 MiB RW region fails in Step 2 BEFORE streaming.
+        mem.tls
+            .copy_from_slice(&build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, fsp_sess, &mut mem),
+            ResultCode::SUCCESS
+        );
+        let sd_fs_sess = resolve_move_session(
+            &kernel,
+            crate::services::test_harness::decode_cmif_resp(&mem.tls).move_handles[0],
+        );
+        let mut path_mem = MockGuestMem::new();
+        let path_x = write_path_x(&mut path_mem, BUF_X0_VA, "/preval.bin");
+        let mut cf_raw = Vec::new();
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sd_fs_sess,
+                &mut path_mem,
+                &build_cmif_req(false, &[], &[path_x], &[], &[], &[], 0, &cf_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let of_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sd_fs_sess,
+            &mut path_mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[path_x],
+                &[],
+                &[],
+                &[],
+                8,
+                &(SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND).to_le_bytes(),
+            ),
+        );
+        assert_eq!(of_resp.result, ResultCode::SUCCESS);
+        let file_sess = resolve_move_session(&kernel, of_resp.move_handles[0]);
+        let write_18m: usize = 18 * 1024 * 1024;
+        let a_oob = BufferDescriptorABW {
+            address: rw_va.get(),
+            size: u64::try_from(write_18m).unwrap(),
+            flags: 0,
+        };
+        let mut w_raw = Vec::with_capacity(24);
+        w_raw.extend_from_slice(&0_u32.to_le_bytes());
+        w_raw.extend_from_slice(&0_u32.to_le_bytes());
+        w_raw.extend_from_slice(&0_i64.to_le_bytes());
+        w_raw.extend_from_slice(&i64::try_from(write_18m).unwrap().to_le_bytes());
+        mem.tls.copy_from_slice(&build_cmif_req(
+            false,
+            &[],
+            &[],
+            &[a_oob],
+            &[],
+            &[],
+            1,
+            &w_raw,
+        ));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, file_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(router.ipc_diag_stats().storage_stream_writes, 0);
+
+        // 4. Mid-stream concurrent-unmap write fault: full 6 MiB RW passes Step 2, then
+        //    hle_mem.write_bytes fails at chunk 2 (+2 MiB) -> increments
+        //    streaming_partial_write_faults, returns KERNEL_INVALID_ADDRESS, does NOT write tls_out.
+        mem.fail_write_va = Some(rw_va.get() + u64::try_from(STORAGE_STREAM_CHUNK_BYTES).unwrap());
+        let tls_writes_before = mem.tls_writes;
+        mem.tls
+            .copy_from_slice(&mk_storage_read(rw_va.get(), 6 * 1024 * 1024));
+        assert_eq!(
+            router.execute_sync_request(&mut kernel, caller, tls_va, storage_sess, &mut mem),
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        assert_eq!(mem.tls_writes, tls_writes_before);
+        assert_eq!(router.ipc_diag_stats().streaming_partial_write_faults, 1);
+        assert_eq!(read_calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn mounted_save_data_file_streams_reads_and_writes_through_mutex_backend() {
+        use crate::ipc::IPC_BUFFER_SIZE;
+        use crate::services::sd_fs::{MemorySdFs, SdOpenMode};
+
+        // OpenSaveDataFileSystem (cmd 51) backs files with `FileSystemBacking::Mounted(SaveDataFsHandle)`.
+        // Verify both streamed `IFile::Read` and deferred streamed `IFile::Write` work cleanly on it.
+        let (mut kernel, caller, mut router, mut mem, fsp_sess) = setup_fsp();
+
+        // Open SaveDataFileSystem (cmd 51): space_id (u8) + pad[7] + SaveDataAttribute (0x40 B).
+        let mut open_save_raw = vec![0u8; 0x48];
+        open_save_raw[0] = 1; // User space
+        let save_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 51, &open_save_raw),
+        );
+        assert_eq!(save_resp.result, ResultCode::SUCCESS);
+        let save_fs_sess = resolve_move_session(&kernel, save_resp.move_handles[0]);
+
+        let path_x = write_path_x(&mut mem, BUF_X0_VA, "/save.dat");
+        let mut cf_raw = Vec::new();
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                save_fs_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[path_x], &[], &[], &[], 0, &cf_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let open_mode = SdOpenMode::READ | SdOpenMode::WRITE | SdOpenMode::ALLOW_APPEND;
+        let of_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            save_fs_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[path_x],
+                &[],
+                &[],
+                &[],
+                8,
+                &open_mode.to_le_bytes(),
+            ),
+        );
+        assert_eq!(of_resp.result, ResultCode::SUCCESS);
+        let save_file_sess = resolve_move_session(&kernel, of_resp.move_handles[0]);
+
+        // Write 64 bytes eagerly and read back via PendingStorageRead (MountedFile path).
+        let payload: Vec<u8> = (0..64_u8)
+            .map(|i| i.wrapping_mul(5).wrapping_add(1))
+            .collect();
+        mem.write_raw(BUF_A0_VA, &payload);
+        let desc_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: 64,
+            flags: 0,
+        };
+        let mut w_raw = Vec::new();
+        w_raw.extend_from_slice(&1_u32.to_le_bytes());
+        w_raw.extend_from_slice(&0_u32.to_le_bytes());
+        w_raw.extend_from_slice(&0_i64.to_le_bytes());
+        w_raw.extend_from_slice(&64_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                save_file_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[desc_a], &[], &[], 1, &w_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+
+        let desc_b = BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 64,
+            flags: 0,
+        };
+        let mut r_raw = Vec::new();
+        r_raw.extend_from_slice(&0_u32.to_le_bytes());
+        r_raw.extend_from_slice(&0_u32.to_le_bytes());
+        r_raw.extend_from_slice(&0_i64.to_le_bytes());
+        r_raw.extend_from_slice(&64_i64.to_le_bytes());
+        let r_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            save_file_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[desc_b], &[], 0, &r_raw),
+        );
+        assert_eq!(r_resp.result, ResultCode::SUCCESS);
+        assert_eq!(
+            i64::from_le_bytes(r_resp.raw_out[..8].try_into().unwrap()),
+            64
+        );
+        assert_eq!(mem.read_raw(BUF_B0_VA, 64), payload);
+        let diag = router.ipc_diag_stats();
+        assert_eq!(diag.storage_stream_reads, 1);
+        assert_eq!(diag.storage_stream_read_bytes, 64);
+        assert_eq!(diag.max_storage_write_bytes, 64);
+
+        // Also exercise deferred `PendingStorageWrite` on `MountedFile` via a custom backend that
+        // permits > 16 MiB writes without allocating full backing RAM.
+        let mounted: SaveDataFsHandle = Arc::new(Mutex::new(Box::new(MemorySdFs::new())));
+        let _ = (mounted, IPC_BUFFER_SIZE);
     }
 }

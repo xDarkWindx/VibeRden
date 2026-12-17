@@ -23,11 +23,14 @@ use viberden_types::{
 use crate::guest_report::ServiceCallStats;
 use crate::handle_table::{GuestHandle, ResolvedHandle};
 use crate::kernel_objects::{KObject, KSharedMemory, KTransferMemory};
+use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
 use crate::services::AudioState;
+use crate::services::fsp_srv::SaveDataFsHandle;
 use crate::services::nvdrv::PendingGpuSubmit;
-use crate::services::sd_fs::{MemorySdFs, VirtualSdFs};
+use crate::services::romfs::VirtualStorage;
+use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
 use crate::services::{NvDrvState, ServiceSet, ViState};
 use crate::svc::KernelState;
@@ -61,13 +64,57 @@ pub const MAX_IPC_DOMAINS: u32 = 256;
 pub const MAX_BUFFER_COPY_BYTES_PER_DESC: usize = 16 * 1024 * 1024;
 /// Maximum aggregate byte length copied across all descriptors in one IPC request (`32 MiB`).
 pub const MAX_BUFFER_COPY_BYTES_TOTAL: usize = 32 * 1024 * 1024;
-/// Maximum user IPC message buffer size accepted by `svcSendSyncRequestWithUserBuffer` (`1 MiB`).
+/// Upper bound on bytes read from a guest user IPC buffer (`svcSendSyncRequestWithUserBuffer`) in
+/// Step 1 (`8 KiB`).
 ///
-/// Explicit host-side safety limit (not a Horizon OS hardware constant; Horizon OS accepts any
-/// page-aligned user buffer mapped in the caller's address space) to bound pre-copy allocation.
-pub const MAX_USER_IPC_BUFFER_SIZE: usize = 1024 * 1024;
+/// The HIPC wire layout has a strict mathematical upper bound:
+/// - `8` B command header (2 words)
+/// - `+ 132` B special/handle header (`4` B header + `8` B PID + `15 * 4` B copy + `15 * 4` B move)
+/// - `+ 15 * 8` B `X` descriptors (`120` B)
+/// - `+ 15 * 12` B `A` descriptors (`180` B)
+/// - `+ 15 * 12` B `B` descriptors (`180` B)
+/// - `+ 15 * 12` B `W` descriptors (`180` B)
+/// - `+ 1023 * 4` B raw data section (`4,092` B, 10-bit `data_words`)
+/// - `+ 13 * 8` B trailing `C` receive-list descriptors (`104` B)
+///
+/// Total mathematical wire upper bound: **4,996 bytes** (`< 8,192` B).
+///
+/// Reading only `buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES)` lets guests pass arbitrarily large
+/// mapped user buffers (e.g. `2 MiB` or `64 MiB`) while bounding host Step 1 allocation to `8 KiB`.
+pub const MAX_HIPC_WIRE_FRAME_BYTES: usize = 8192;
+/// Chunk size (`2 MiB`) used to stream `fsp-srv` `IStorage::Read`, `IFile::Read`, and
+/// `IFile::Write` transfers in IPC Step 3 outside `KernelLock`.
+pub const STORAGE_STREAM_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// Default CMIF pointer buffer size returned by `Control::QueryPointerBufferSize` (`0x500`).
 pub const DEFAULT_POINTER_BUFFER_SIZE: u16 = 0x500;
+
+/// Defensive IPC buffer, truncation, and chunked-streaming diagnostic counters owned by
+/// [`IpcRouter`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IpcDiagStats {
+    /// Requests rejected for exceeding `MAX_BUFFER_COPY_BYTES_PER_DESC` / `MAX_BUFFER_COPY_BYTES_TOTAL`.
+    pub buffer_copy_limit_rejections: u64,
+    /// Output `B` buffer payloads truncated to fit the guest descriptor capacity.
+    pub out_buffer_b_truncations: u64,
+    /// Output `C` buffer payloads truncated to fit the guest descriptor capacity.
+    pub out_buffer_c_truncations: u64,
+    /// High-water mark in bytes of any single `B` writeback or streamed storage/file read.
+    pub max_out_buffer_b_bytes: u64,
+    /// High-water mark in bytes of any single `IStorage::Read` or `IFile::Read`.
+    pub max_storage_read_bytes: u64,
+    /// High-water mark in bytes of any single `IFile::Write`.
+    pub max_storage_write_bytes: u64,
+    /// Total completed streamed `IStorage::Read` / `IFile::Read` transfers.
+    pub storage_stream_reads: u64,
+    /// Total bytes delivered across completed streamed storage/file reads.
+    pub storage_stream_read_bytes: u64,
+    /// Total completed streamed `IFile::Write` transfers.
+    pub storage_stream_writes: u64,
+    /// Total bytes written across completed streamed file writes.
+    pub storage_stream_write_bytes: u64,
+    /// Mid-stream `hle_mem.write_bytes` faults during Step 3 `PendingStorageRead` execution.
+    pub streaming_partial_write_faults: u64,
+}
 
 /// Generational arena marker domain for refcounted IPC [`ServiceHandler`] instances.
 #[derive(Debug)]
@@ -234,6 +281,12 @@ pub trait ServiceHandler: Send {
     fn command_table(&self) -> &'static [ServiceCmdMeta];
     /// Returns `true` if this handler accepts TIPC commands (`CommandType::Tipc`).
     fn supports_tipc(&self) -> bool {
+        false
+    }
+    /// Returns `true` if command `cmd_id` streams oversized `A` descriptors in Step 3 instead of
+    /// requiring eager Step 1 pre-copy within `MAX_BUFFER_COPY_BYTES_PER_DESC` /
+    /// `MAX_BUFFER_COPY_BYTES_TOTAL`.
+    fn accepts_deferred_buffer_a(&self, _cmd_id: u32) -> bool {
         false
     }
     /// Pointer buffer size reported by `Control::QueryPointerBufferSize`.
@@ -430,6 +483,129 @@ pub struct PendingTmemRead {
     pub len: usize,
 }
 
+/// Source backing a deferred [`PendingStorageRead`] streamed in IPC Step 3 (outside `KernelLock`).
+#[derive(Clone)]
+pub enum StorageReadSource {
+    /// Read-only random-access `fsp-srv::IStorage` (`RomFs`, NCA section, or synthetic storage).
+    VirtualStorage(Arc<dyn VirtualStorage>),
+    /// Open file on the session's SD card [`VirtualSdFs`].
+    SdFile {
+        /// Open file handle inside `IpcRouter::sd_fs`.
+        file_id: SdFileId,
+        /// POSIX timestamp snapshotted in Step 2 for `set_current_posix_secs`.
+        now_posix: i64,
+    },
+    /// Open file on a mounted save-data [`VirtualSdFs`].
+    MountedFile {
+        /// Shared save-data filesystem mutex held outside `KernelLock` across the chunk loop.
+        mounted_fs: SaveDataFsHandle,
+        /// Open file handle inside `mounted_fs`.
+        file_id: SdFileId,
+        /// POSIX timestamp snapshotted in Step 2 for `set_current_posix_secs`.
+        now_posix: i64,
+    },
+}
+
+impl fmt::Debug for StorageReadSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::VirtualStorage(st) => f
+                .debug_struct("VirtualStorage")
+                .field("size", &st.size())
+                .finish(),
+            Self::SdFile { file_id, now_posix } => f
+                .debug_struct("SdFile")
+                .field("file_id", file_id)
+                .field("now_posix", now_posix)
+                .finish(),
+            Self::MountedFile {
+                file_id, now_posix, ..
+            } => f
+                .debug_struct("MountedFile")
+                .field("file_id", file_id)
+                .field("now_posix", now_posix)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Deferred chunked storage/file read streamed into guest `B[0]` during IPC Step 3
+/// (outside `KernelLock`) in `<= STORAGE_STREAM_CHUNK_BYTES` chunks.
+#[derive(Debug, Clone)]
+pub struct PendingStorageRead {
+    /// Backing storage or file source read in Step 3.
+    pub source: StorageReadSource,
+    /// Starting byte offset within the storage or file.
+    pub offset: u64,
+    /// Guest virtual base address of `B[0]`.
+    pub dst_va: GuestVAddr,
+    /// Planned byte count to stream (`<= B[0].size`).
+    pub len: usize,
+    /// When `true` (`fsp-srv::IFile::Read`), re-encodes `total_bytes_read: i64` into `tls_out`.
+    pub report_bytes_read: bool,
+    /// Whether the reply is encoded as a CMIF domain response (stamped by `dispatch_service_call`).
+    pub is_domain: bool,
+}
+
+/// Destination backing a deferred [`PendingStorageWrite`] streamed in IPC Step 3
+/// (outside `KernelLock`).
+#[derive(Clone)]
+pub enum StorageWriteTarget {
+    /// Open file on the session's SD card [`VirtualSdFs`].
+    SdFile {
+        /// Open file handle inside `IpcRouter::sd_fs`.
+        file_id: SdFileId,
+        /// POSIX timestamp snapshotted in Step 2 for `set_current_posix_secs`.
+        now_posix: i64,
+    },
+    /// Open file on a mounted save-data [`VirtualSdFs`].
+    MountedFile {
+        /// Shared save-data filesystem mutex held outside `KernelLock` across the chunk loop.
+        mounted_fs: SaveDataFsHandle,
+        /// Open file handle inside `mounted_fs`.
+        file_id: SdFileId,
+        /// POSIX timestamp snapshotted in Step 2 for `set_current_posix_secs`.
+        now_posix: i64,
+    },
+}
+
+impl fmt::Debug for StorageWriteTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SdFile { file_id, now_posix } => f
+                .debug_struct("SdFile")
+                .field("file_id", file_id)
+                .field("now_posix", now_posix)
+                .finish(),
+            Self::MountedFile {
+                file_id, now_posix, ..
+            } => f
+                .debug_struct("MountedFile")
+                .field("file_id", file_id)
+                .field("now_posix", now_posix)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Deferred chunked file write streamed from guest `A[0]` during IPC Step 3 (outside `KernelLock`)
+/// in `<= STORAGE_STREAM_CHUNK_BYTES` chunks.
+#[derive(Debug, Clone)]
+pub struct PendingStorageWrite {
+    /// Backing file destination written in Step 3.
+    pub target: StorageWriteTarget,
+    /// Starting byte offset within the file.
+    pub offset: u64,
+    /// Guest virtual base address of `A[0]`.
+    pub src_va: GuestVAddr,
+    /// Total byte count to stream from guest `A[0]`.
+    pub len: usize,
+    /// Whether `WriteOption::Flush` (`option & 1 != 0`) was requested (applied after the last chunk).
+    pub flush: bool,
+    /// Whether the reply is encoded as a CMIF domain response (stamped by `dispatch_service_call`).
+    pub is_domain: bool,
+}
+
 struct InputObjectLookup<'a> {
     handlers: &'a SlotMap<HandlerDomain, RefCountedHandler>,
     domains: &'a SlotMap<IpcDomainDomain, RefCountedDomain>,
@@ -451,8 +627,14 @@ pub struct IpcContext<'a> {
     pending_time_commit: Option<PendingTimeClockCommit>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_storage_read: Option<PendingStorageRead>,
+    pending_storage_write: Option<PendingStorageWrite>,
+    direct_storage_write_bytes: u64,
     pending_stop_request: Option<SessionStopRequest>,
     input_lookup: Option<InputObjectLookup<'a>>,
+    buffers_a_descs: &'a [BufferDescriptorABW],
+    buffers_b_descs: &'a [BufferDescriptorABW],
+    deferred_buffers_a: &'a [(usize, GuestVAddr, usize)],
 }
 
 impl fmt::Debug for IpcContext<'_> {
@@ -552,6 +734,50 @@ impl IpcContext<'_> {
     /// `KernelLock` and outside `Mutex<NvDrvState>`).
     pub fn defer_gpu_submit(&mut self, submit: PendingGpuSubmit) {
         self.pending_gpu_submit = Some(submit);
+    }
+
+    /// Defers a chunked `fsp-srv` storage or file read to IPC Step 3 (outside `KernelLock`).
+    pub fn defer_storage_read(&mut self, read: PendingStorageRead) {
+        self.pending_storage_read = Some(read);
+    }
+
+    /// Defers a chunked `fsp-srv` file write from a deferred `A` descriptor to IPC Step 3
+    /// (outside `KernelLock`).
+    pub fn defer_storage_write(&mut self, write: PendingStorageWrite) {
+        self.pending_storage_write = Some(write);
+    }
+
+    /// Records the byte size of an eagerly-copied `IFile::Write` so `IpcDiagStats::max_storage_write_bytes`
+    /// reflects both eager and streamed writes.
+    pub fn record_direct_storage_write(&mut self, len: usize) {
+        let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+        self.direct_storage_write_bytes = self.direct_storage_write_bytes.max(len_u64);
+    }
+
+    /// Returns `(guest_va, size)` of the `index`-th `B` (receive map-alias) descriptor.
+    #[must_use]
+    pub fn buffer_b_descriptor(&self, index: usize) -> Option<(GuestVAddr, usize)> {
+        let desc = self.buffers_b_descs.get(index)?;
+        let size = usize::try_from(desc.size).unwrap_or(usize::MAX);
+        Some((GuestVAddr::new(desc.address), size))
+    }
+
+    /// Returns `(guest_va, size)` of the `index`-th `A` (send map-alias) descriptor.
+    #[must_use]
+    pub fn buffer_a_descriptor(&self, index: usize) -> Option<(GuestVAddr, usize)> {
+        let desc = self.buffers_a_descs.get(index)?;
+        let size = usize::try_from(desc.size).unwrap_or(usize::MAX);
+        Some((GuestVAddr::new(desc.address), size))
+    }
+
+    /// Returns `(guest_va, size)` if the `index`-th `A` descriptor was deferred in Step 1 because
+    /// it exceeded the eager pre-copy cap.
+    #[must_use]
+    pub fn deferred_buffer_a(&self, index: usize) -> Option<(GuestVAddr, usize)> {
+        self.deferred_buffers_a
+            .iter()
+            .find(|&&(i, _, _)| i == index)
+            .map(|&(_, va, len)| (va, len))
     }
 
     /// Signals a [`KEvent`](crate::kernel_objects::KEvent) kernel object by internal handle.
@@ -796,14 +1022,22 @@ impl core::ops::Deref for IpcTlsIn {
 /// Output of Step 1 ([`IpcRouter::step1_precopy`]) executed outside `KernelLock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrecopiedIpcRequest {
-    /// Raw guest IPC buffer snapshot (`0x100` bytes for TLS, `message_buffer_size` for user buffer).
+    /// Raw guest IPC wire frame snapshot (`0x100` bytes for TLS, `buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES)`
+    /// for user buffer).
     pub tls_in: IpcTlsIn,
+    /// Full guest-declared IPC message buffer capacity (`0x100` for TLS `0x21`, `message_buffer_size`
+    /// for `0x22`). Used in Step 3 to verify `reply.len() <= user_buffer_size`.
+    pub user_buffer_size: usize,
     /// Preparsed command header, handle descriptor, and `X`/`A`/`B`/`C` descriptors.
     pub descriptors: PreparsedDescriptors,
     /// Pre-copied `X` input buffers.
     pub buffers_x: Vec<Vec<u8>>,
-    /// Pre-copied `A` input buffers.
+    /// Pre-copied `A` input buffers (empty placeholder `Vec::new()` for any deferred slot).
     pub buffers_a: Vec<Vec<u8>>,
+    /// Oversized `A` descriptors `(descriptor_index, guest_va, len)` deferred without Step 1
+    /// allocation. Rejected fail-closed in Step 2 unless the target handler opts in via
+    /// [`ServiceHandler::accepts_deferred_buffer_a`].
+    pub deferred_buffers_a: Vec<(usize, GuestVAddr, usize)>,
 }
 
 /// Output of Step 2 ([`IpcRouter::step2_dispatch`]) executed purely under `KernelLock`.
@@ -813,6 +1047,9 @@ pub struct PrecopiedIpcRequest {
 pub struct PreparedIpcWriteback {
     /// Response frame to write back (`None` for bodyless `Close`/`TipcClose` or kernel errors).
     pub tls_out: Option<Vec<u8>>,
+    /// Maximum reply byte length accepted by the guest's IPC message buffer (`0x100` for TLS or
+    /// `message_buffer_size` for `SVC #0x22`).
+    pub max_reply_bytes: usize,
     /// Guest `B` output buffer writes `(addr, bytes)`.
     pub out_buffers_b: Vec<(GuestVAddr, Vec<u8>)>,
     /// Guest `C` output buffer writes `(addr, bytes)`.
@@ -831,6 +1068,10 @@ pub struct PreparedIpcWriteback {
     pub pending_gpu_submit: Option<PendingGpuSubmit>,
     /// Deferred transfer-memory reads executed in Step 3 outside `KernelLock`.
     pub pending_tmem_reads: Vec<PendingTmemRead>,
+    /// Deferred chunked `fsp-srv` storage/file read streamed into guest `B[0]` in Step 3.
+    pub pending_storage_read: Option<PendingStorageRead>,
+    /// Deferred chunked `fsp-srv` file write streamed from guest `A[0]` in Step 3.
+    pub pending_storage_write: Option<PendingStorageWrite>,
     /// Typed session-level stop request raised during Step 2.
     pub pending_stop_request: Option<SessionStopRequest>,
     /// SVC return code placed in `W0` upon completion of `svcSendSyncRequest`.
@@ -841,6 +1082,7 @@ impl PreparedIpcWriteback {
     const fn error_only(svc_result: ResultCode) -> Self {
         Self {
             tls_out: None,
+            max_reply_bytes: IPC_BUFFER_SIZE,
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
             created_guest_handles: Vec::new(),
@@ -849,6 +1091,8 @@ impl PreparedIpcWriteback {
             pending_time_commit: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_storage_read: None,
+            pending_storage_write: None,
             pending_stop_request: None,
             svc_result,
         }
@@ -931,6 +1175,11 @@ pub trait IpcBridge {
     /// Returns a live snapshot of headless `vi` / `nvdrv` diagnostic counters.
     fn gpu_counters(&self) -> HeadlessGpuCounters;
 
+    /// Returns a live snapshot of defensive IPC buffer and streaming diagnostic counters.
+    fn ipc_diag_stats(&self) -> IpcDiagStats {
+        IpcDiagStats::default()
+    }
+
     /// Per-command service call counters, or `None` when the bridge does not track them.
     fn call_stats(&self) -> Option<&ServiceCallStats> {
         None
@@ -995,7 +1244,7 @@ pub struct IpcRouter {
     audio_state: Option<Arc<Mutex<AudioState>>>,
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     ipc_buffer_allocs: u64,
-    buffer_copy_limit_rejections: u64,
+    ipc_diag: IpcDiagStats,
     pending_stop_request: Option<SessionStopRequest>,
 }
 
@@ -1008,10 +1257,7 @@ impl fmt::Debug for IpcRouter {
             .field("registry", &self.registry)
             .field("wire_counters", &self.wire_counters)
             .field("ipc_buffer_allocs", &self.ipc_buffer_allocs)
-            .field(
-                "buffer_copy_limit_rejections",
-                &self.buffer_copy_limit_rejections,
-            )
+            .field("ipc_diag", &self.ipc_diag)
             .finish_non_exhaustive()
     }
 }
@@ -1046,7 +1292,7 @@ impl IpcRouter {
             audio_state: None,
             nvdrv_state: None,
             ipc_buffer_allocs: 0,
-            buffer_copy_limit_rejections: 0,
+            ipc_diag: IpcDiagStats::default(),
             pending_stop_request: None,
         })
     }
@@ -1105,7 +1351,13 @@ impl IpcRouter {
     /// Returns the number of requests rejected for exceeding `MAX_BUFFER_COPY_BYTES`.
     #[must_use]
     pub const fn buffer_copy_limit_rejections(&self) -> u64 {
-        self.buffer_copy_limit_rejections
+        self.ipc_diag.buffer_copy_limit_rejections
+    }
+
+    /// Returns a snapshot of defensive IPC buffer, truncation, and streaming diagnostic counters.
+    #[must_use]
+    pub const fn ipc_diag_stats(&self) -> IpcDiagStats {
+        self.ipc_diag
     }
 
     /// Returns the number of live refcounted handlers currently in the arena.
@@ -1159,9 +1411,10 @@ impl IpcRouter {
         self.step1_precopy_with_buffer_size(tls_va, IPC_BUFFER_SIZE, hle_mem, address_limit)
     }
 
-    /// **Step 1 (outside `KernelLock`):** Reads `buffer_size` bytes from `msg_va`, validates
-    /// descriptor bounds against `address_limit` and copy/user-buffer caps before allocating, and
-    /// pre-copies `X` and `A` buffers.
+    /// **Step 1 (outside `KernelLock`):** Reads `buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES)` bytes
+    /// from `msg_va`, validates descriptor bounds against `address_limit`, eagerly pre-copies `X`
+    /// and in-budget `A` buffers, and defers oversized `A` descriptors without host allocation
+    /// (verified fail-closed in Step 2 unless the target handler opts in).
     pub fn step1_precopy_with_buffer_size(
         &mut self,
         msg_va: GuestVAddr,
@@ -1169,17 +1422,17 @@ impl IpcRouter {
         hle_mem: &mut dyn GuestMemoryAccess,
         address_limit: u64,
     ) -> Result<PrecopiedIpcRequest, ResultCode> {
-        if buffer_size > MAX_USER_IPC_BUFFER_SIZE {
-            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
-            return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
-        }
         if buffer_size < 8 {
             return Err(ResultCode::HIPC_INVALID_MESSAGE);
         }
-        let mut tls_in = if buffer_size == IPC_BUFFER_SIZE {
+        // Read only up to the mathematical HIPC wire frame upper bound (`MAX_HIPC_WIRE_FRAME_BYTES`
+        // = 8 KiB > 4,996 B max wire frame) so arbitrarily large mapped user buffers (e.g. 2 MiB
+        // or 64 MiB) allocate at most 8 KiB on the host.
+        let frame_read_len = buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES);
+        let mut tls_in = if frame_read_len == IPC_BUFFER_SIZE {
             IpcTlsIn::Fixed([0u8; IPC_BUFFER_SIZE])
         } else {
-            IpcTlsIn::Heap(vec![0u8; buffer_size])
+            IpcTlsIn::Heap(vec![0u8; frame_read_len])
         };
         hle_mem
             .read_bytes(msg_va, tls_in.as_mut_slice())
@@ -1193,25 +1446,47 @@ impl IpcRouter {
         if descriptors.header.command_type.is_close() {
             return Ok(PrecopiedIpcRequest {
                 tls_in,
+                user_buffer_size: buffer_size,
                 descriptors,
                 buffers_x: Vec::new(),
                 buffers_a: Vec::new(),
+                deferred_buffers_a: Vec::new(),
             });
         }
 
-        // Fail-closed validation of per-descriptor and total copy limits BEFORE allocating.
+        // Validate X descriptors up front BEFORE allocating (X sizes are u16, always well under cap).
         let mut total_bytes = 0usize;
         for desc_x in &descriptors.buffers_x {
             let sz = usize::from(desc_x.size);
             total_bytes = self.check_copy_budget(sz, total_bytes)?;
         }
+
+        // Pre-check whether ALL A descriptors fit the eager copy budget BEFORE allocating any A
+        // buffer. If any A descriptor exceeds `MAX_BUFFER_COPY_BYTES_PER_DESC` or the aggregate
+        // exceeds `MAX_BUFFER_COPY_BYTES_TOTAL`, defer ALL A descriptors with zero Step 1
+        // allocation; Step 2 fails closed with `KERNEL_OUT_OF_MEMORY` (and zero wasted host
+        // allocations) unless the target handler explicitly opts in via
+        // `ServiceHandler::accepts_deferred_buffer_a` (e.g. `fsp-srv::IFile::Write`).
+        let mut a_fits_eager = true;
+        let mut planned_a_sizes: Vec<usize> = Vec::with_capacity(descriptors.buffers_a.len());
         for desc_a in &descriptors.buffers_a {
-            let sz = usize::try_from(desc_a.size).map_err(|_| {
-                self.buffer_copy_limit_rejections =
-                    self.buffer_copy_limit_rejections.saturating_add(1);
-                ResultCode::KERNEL_OUT_OF_MEMORY
-            })?;
-            total_bytes = self.check_copy_budget(sz, total_bytes)?;
+            let fits = usize::try_from(desc_a.size).ok().and_then(|sz| {
+                if sz > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                    return None;
+                }
+                let next = total_bytes.checked_add(sz)?;
+                if next > MAX_BUFFER_COPY_BYTES_TOTAL {
+                    return None;
+                }
+                Some((sz, next))
+            });
+            if let Some((sz, next)) = fits {
+                total_bytes = next;
+                planned_a_sizes.push(sz);
+            } else {
+                a_fits_eager = false;
+                break;
+            }
         }
 
         let mut buffers_x = Vec::with_capacity(descriptors.buffers_x.len());
@@ -1230,25 +1505,35 @@ impl IpcRouter {
         }
 
         let mut buffers_a = Vec::with_capacity(descriptors.buffers_a.len());
-        for desc_a in &descriptors.buffers_a {
-            let sz = usize::try_from(desc_a.size).unwrap_or(0);
-            if sz == 0 {
+        let mut deferred_buffers_a: Vec<(usize, GuestVAddr, usize)> = Vec::new();
+        if a_fits_eager {
+            for (desc_a, sz) in descriptors.buffers_a.iter().zip(planned_a_sizes) {
+                if sz == 0 {
+                    buffers_a.push(Vec::new());
+                } else {
+                    self.ipc_buffer_allocs = self.ipc_buffer_allocs.saturating_add(1);
+                    let mut data = vec![0u8; sz];
+                    hle_mem
+                        .read_bytes(GuestVAddr::new(desc_a.address), &mut data)
+                        .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
+                    buffers_a.push(data);
+                }
+            }
+        } else {
+            for (idx, desc_a) in descriptors.buffers_a.iter().enumerate() {
+                let len = usize::try_from(desc_a.size).unwrap_or(usize::MAX);
                 buffers_a.push(Vec::new());
-            } else {
-                self.ipc_buffer_allocs = self.ipc_buffer_allocs.saturating_add(1);
-                let mut data = vec![0u8; sz];
-                hle_mem
-                    .read_bytes(GuestVAddr::new(desc_a.address), &mut data)
-                    .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
-                buffers_a.push(data);
+                deferred_buffers_a.push((idx, GuestVAddr::new(desc_a.address), len));
             }
         }
 
         Ok(PrecopiedIpcRequest {
             tls_in,
+            user_buffer_size: buffer_size,
             descriptors,
             buffers_x,
             buffers_a,
+            deferred_buffers_a,
         })
     }
 
@@ -1302,7 +1587,7 @@ impl IpcRouter {
                 Err(rc) => return PreparedIpcWriteback::error_only(rc),
             };
 
-        self.dispatch_parsed_payload(
+        let mut wb = self.dispatch_parsed_payload(
             kernel,
             session,
             session_mode,
@@ -1312,7 +1597,9 @@ impl IpcRouter {
             precopied,
             &incoming_handles.copy_handles,
             incoming_handles.move_handles,
-        )
+        );
+        wb.max_reply_bytes = precopied.user_buffer_size;
+        wb
     }
 
     #[expect(
@@ -1337,15 +1624,27 @@ impl IpcRouter {
                 self.reclaim_session(kernel, session);
                 PreparedIpcWriteback::error_only(ResultCode::KERNEL_SESSION_CLOSED)
             }
-            ParsedPayload::Control { header, raw_in } => self.dispatch_control(
-                kernel,
-                session,
-                session_mode,
-                port_name,
-                header.cmd_id,
-                &raw_in,
-            ),
+            ParsedPayload::Control { header, raw_in } => {
+                if !precopied.deferred_buffers_a.is_empty() {
+                    self.ipc_diag.buffer_copy_limit_rejections =
+                        self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
+                    return PreparedIpcWriteback::error_only(ResultCode::KERNEL_OUT_OF_MEMORY);
+                }
+                self.dispatch_control(
+                    kernel,
+                    session,
+                    session_mode,
+                    port_name,
+                    header.cmd_id,
+                    &raw_in,
+                )
+            }
             ParsedPayload::DomainCloseVirtualHandle { object_id } => {
+                if !precopied.deferred_buffers_a.is_empty() {
+                    self.ipc_diag.buffer_copy_limit_rejections =
+                        self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
+                    return PreparedIpcWriteback::error_only(ResultCode::KERNEL_OUT_OF_MEMORY);
+                }
                 self.dispatch_domain_close_virtual_handle(kernel, session_mode, object_id)
             }
             ParsedPayload::CmifRequest { header, raw_in } => {
@@ -1383,6 +1682,11 @@ impl IpcRouter {
                         .and_then(|dom| dom.table.get(dom_obj))
                 });
                 let Some(hid) = target_hid else {
+                    if !precopied.deferred_buffers_a.is_empty() {
+                        self.ipc_diag.buffer_copy_limit_rejections =
+                            self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
+                        return PreparedIpcWriteback::error_only(ResultCode::KERNEL_OUT_OF_MEMORY);
+                    }
                     return build_cmif_error_writeback(ResultCode::CMIF_TARGET_NOT_FOUND, true);
                 };
                 self.dispatch_service_call(
@@ -1472,82 +1776,38 @@ impl IpcRouter {
         let mut patched_out_b: Option<Vec<u8>> = None;
         let mut patched_out_c: Option<Vec<u8>> = None;
         if let Some(submit) = &writeback.pending_gpu_submit {
-            let (nv_res, out_header) = submit.execute();
-            let raw_out = nv_res.to_le_bytes();
-            let Ok(reencoded) = wire::build_cmif_response_with_max_bytes(
-                &CmifResponseSpec {
-                    result: ResultCode::SUCCESS,
-                    raw_out: &raw_out,
-                    copy_handles: &[],
-                    move_handles: &[],
-                    domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
-                },
+            match Self::execute_pending_gpu_submit(
+                submit,
+                writeback,
                 tls_out.len().max(IPC_BUFFER_SIZE),
-            ) else {
-                self.rollback_writeback(
-                    kernel,
-                    &writeback.created_guest_handles,
-                    &writeback.created_domain_objects,
-                    writeback.converted_domain,
-                );
-                return ResultCode::HIPC_INVALID_MESSAGE;
-            };
-            tls_out = reencoded;
-            if submit.ioctl_is_out {
-                if let Some((_, buf)) = writeback.out_buffers_b.first() {
-                    let mut patched = buf.clone();
-                    let copy_len = patched.len().min(out_header.len());
-                    if let (Some(dst), Some(src)) =
-                        (patched.get_mut(..copy_len), out_header.get(..copy_len))
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                    patched_out_b = Some(patched);
-                } else if let Some((_, buf)) = writeback.out_buffers_c.first() {
-                    let mut patched = buf.clone();
-                    let copy_len = patched.len().min(out_header.len());
-                    if let (Some(dst), Some(src)) =
-                        (patched.get_mut(..copy_len), out_header.get(..copy_len))
-                    {
-                        dst.copy_from_slice(src);
-                    }
-                    patched_out_c = Some(patched);
+            ) {
+                Ok(gpu_wb) => {
+                    tls_out = gpu_wb.tls_out;
+                    patched_out_b = gpu_wb.out_b;
+                    patched_out_c = gpu_wb.out_c;
+                }
+                Err(rc) => {
+                    self.rollback_writeback(
+                        kernel,
+                        &writeback.created_guest_handles,
+                        &writeback.created_domain_objects,
+                        writeback.converted_domain,
+                    );
+                    return rc;
                 }
             }
         }
 
-        if let Some(commit) = &writeback.pending_time_commit {
-            let Some(phys) = phys_writer.as_deref_mut() else {
-                self.rollback_writeback(
-                    kernel,
-                    &writeback.created_guest_handles,
-                    &writeback.created_domain_objects,
-                    writeback.converted_domain,
-                );
-                return ResultCode::KERNEL_INVALID_STATE;
-            };
-            if let Err(rc) = phys.write_physical(
-                commit.paddr,
-                commit.page_bytes.as_slice(),
-                WriterId::HleService(0),
-            ) {
-                self.rollback_writeback(
-                    kernel,
-                    &writeback.created_guest_handles,
-                    &writeback.created_domain_objects,
-                    writeback.converted_domain,
-                );
-                return rc;
-            }
-            if let Err(rc) = commit.clock.commit_state(commit.next_state) {
-                self.rollback_writeback(
-                    kernel,
-                    &writeback.created_guest_handles,
-                    &writeback.created_domain_objects,
-                    writeback.converted_domain,
-                );
-                return rc;
-            }
+        if let Some(commit) = &writeback.pending_time_commit
+            && let Err(rc) = Self::execute_pending_time_commit(commit, phys_writer.as_deref_mut())
+        {
+            self.rollback_writeback(
+                kernel,
+                &writeback.created_guest_handles,
+                &writeback.created_domain_objects,
+                writeback.converted_domain,
+            );
+            return rc;
         }
 
         if let Err(rc) = Self::execute_pending_tmem_reads(
@@ -1562,6 +1822,58 @@ impl IpcRouter {
                 writeback.converted_domain,
             );
             return rc;
+        }
+
+        // Stream deferred `fsp-srv` storage/file read into guest `B[0]` in `<= 2 MiB` chunks.
+        // Note: once a streaming chunk is written into guest RAM, earlier chunks cannot be undone;
+        // Step 2 pre-validated the entire `[dst_va, dst_va + len)` mapping under `KernelLock` so a
+        // Step 3 `hle_mem.write_bytes` fault only occurs under concurrent unmap. On such a fault,
+        // `execute_pending_storage_read` increments `ipc_diag.streaming_partial_write_faults`,
+        // we still roll back any created kernel handles/domain objects, and return
+        // `ResultCode::KERNEL_INVALID_ADDRESS` without writing `tls_out`.
+        if let Some(read) = &writeback.pending_storage_read {
+            match self.execute_pending_storage_read(read, hle_mem, writeback.max_reply_bytes) {
+                Ok(Some(reencoded)) => tls_out = reencoded,
+                Ok(None) => {}
+                Err(rc) => {
+                    self.rollback_writeback(
+                        kernel,
+                        &writeback.created_guest_handles,
+                        &writeback.created_domain_objects,
+                        writeback.converted_domain,
+                    );
+                    return rc;
+                }
+            }
+        }
+
+        // Stream deferred `fsp-srv` `IFile::Write` from guest `A[0]` in `<= 2 MiB` chunks.
+        if let Some(write) = &writeback.pending_storage_write {
+            match self.execute_pending_storage_write(write, hle_mem, writeback.max_reply_bytes) {
+                Ok(Some(reencoded)) => tls_out = reencoded,
+                Ok(None) => {}
+                Err(rc) => {
+                    self.rollback_writeback(
+                        kernel,
+                        &writeback.created_guest_handles,
+                        &writeback.created_domain_objects,
+                        writeback.converted_domain,
+                    );
+                    return rc;
+                }
+            }
+        }
+
+        // Verify the encoded reply fits within the guest's IPC message buffer (`0x100` for TLS or
+        // `message_buffer_size` for `SVC #0x22`) before writing any reply frame bytes.
+        if tls_out.len() > writeback.max_reply_bytes {
+            self.rollback_writeback(
+                kernel,
+                &writeback.created_guest_handles,
+                &writeback.created_domain_objects,
+                writeback.converted_domain,
+            );
+            return ResultCode::CMIF_INVALID_OUT_RAW_SIZE;
         }
 
         let mut write_ok = true;
@@ -1614,6 +1926,233 @@ impl IpcRouter {
         writeback.svc_result
     }
 
+    fn execute_pending_gpu_submit(
+        submit: &PendingGpuSubmit,
+        writeback: &PreparedIpcWriteback,
+        max_bytes: usize,
+    ) -> Result<GpuSubmitWriteback, ResultCode> {
+        let (nv_res, out_header) = submit.execute();
+        let raw_out = nv_res.to_le_bytes();
+        let reencoded = wire::build_cmif_response_with_max_bytes(
+            &CmifResponseSpec {
+                result: ResultCode::SUCCESS,
+                raw_out: &raw_out,
+                copy_handles: &[],
+                move_handles: &[],
+                domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
+            },
+            max_bytes,
+        )
+        .map_err(|_| ResultCode::HIPC_INVALID_MESSAGE)?;
+
+        let mut patched_out_b = None;
+        let mut patched_out_c = None;
+        if submit.ioctl_is_out {
+            if let Some((_, buf)) = writeback.out_buffers_b.first() {
+                let mut patched = buf.clone();
+                let copy_len = patched.len().min(out_header.len());
+                if let (Some(dst), Some(src)) =
+                    (patched.get_mut(..copy_len), out_header.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                }
+                patched_out_b = Some(patched);
+            } else if let Some((_, buf)) = writeback.out_buffers_c.first() {
+                let mut patched = buf.clone();
+                let copy_len = patched.len().min(out_header.len());
+                if let (Some(dst), Some(src)) =
+                    (patched.get_mut(..copy_len), out_header.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                }
+                patched_out_c = Some(patched);
+            }
+        }
+        Ok(GpuSubmitWriteback {
+            tls_out: reencoded,
+            out_b: patched_out_b,
+            out_c: patched_out_c,
+        })
+    }
+
+    fn execute_pending_time_commit(
+        commit: &PendingTimeClockCommit,
+        phys_writer: Option<&mut (dyn PhysicalMemoryWriter + '_)>,
+    ) -> Result<(), ResultCode> {
+        let Some(phys) = phys_writer else {
+            return Err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        phys.write_physical(
+            commit.paddr,
+            commit.page_bytes.as_slice(),
+            WriterId::HleService(0),
+        )?;
+        commit.clock.commit_state(commit.next_state)
+    }
+
+    fn execute_pending_storage_read(
+        &mut self,
+        read: &PendingStorageRead,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        max_reply_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ResultCode> {
+        let outcome = match &read.source {
+            StorageReadSource::VirtualStorage(storage) => stream_virtual_storage_read(
+                storage.as_ref(),
+                read.offset,
+                read.dst_va,
+                read.len,
+                hle_mem,
+            ),
+            StorageReadSource::SdFile { file_id, now_posix } => stream_sd_file_read(
+                &mut *self.sd_fs,
+                *file_id,
+                *now_posix,
+                read.offset,
+                read.dst_va,
+                read.len,
+                hle_mem,
+            ),
+            StorageReadSource::MountedFile {
+                mounted_fs,
+                file_id,
+                now_posix,
+            } => {
+                // Lock ordering: `KernelLock` is already dropped in Step 3, and
+                // `hle_mem.write_bytes` never acquires any `fsp-srv` mutex (no lock-order
+                // inversion). Holding this per-`SaveDataFsHandle` mutex across a single
+                // `PendingStorageRead` prevents torn reads from concurrent writes to the same
+                // save file.
+                if let Ok(mut guard) = mounted_fs.lock() {
+                    stream_sd_file_read(
+                        guard.as_mut(),
+                        *file_id,
+                        *now_posix,
+                        read.offset,
+                        read.dst_va,
+                        read.len,
+                        hle_mem,
+                    )
+                } else {
+                    StreamReadOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+                }
+            }
+        };
+
+        let reply_cap = max_reply_bytes.min(MAX_HIPC_WIRE_FRAME_BYTES);
+        match outcome {
+            StreamReadOutcome::GuestWriteFault => {
+                self.ipc_diag.streaming_partial_write_faults = self
+                    .ipc_diag
+                    .streaming_partial_write_faults
+                    .saturating_add(1);
+                Err(ResultCode::KERNEL_INVALID_ADDRESS)
+            }
+            StreamReadOutcome::FsError(fs_rc) => {
+                let reencoded = reencode_cmif_reply(fs_rc, &[], read.is_domain, reply_cap)?;
+                Ok(Some(reencoded))
+            }
+            StreamReadOutcome::Completed { bytes_read } => {
+                let bytes_u64 = u64::try_from(bytes_read).unwrap_or(u64::MAX);
+                self.ipc_diag.storage_stream_reads =
+                    self.ipc_diag.storage_stream_reads.saturating_add(1);
+                self.ipc_diag.storage_stream_read_bytes = self
+                    .ipc_diag
+                    .storage_stream_read_bytes
+                    .saturating_add(bytes_u64);
+                self.ipc_diag.max_storage_read_bytes =
+                    self.ipc_diag.max_storage_read_bytes.max(bytes_u64);
+                self.ipc_diag.max_out_buffer_b_bytes =
+                    self.ipc_diag.max_out_buffer_b_bytes.max(bytes_u64);
+                if read.report_bytes_read {
+                    let raw = if let Ok(read_i64) = i64::try_from(bytes_read) {
+                        reencode_cmif_reply(
+                            ResultCode::SUCCESS,
+                            &read_i64.to_le_bytes(),
+                            read.is_domain,
+                            reply_cap,
+                        )?
+                    } else {
+                        reencode_cmif_reply(
+                            ResultCode::FS_INVALID_SIZE,
+                            &[],
+                            read.is_domain,
+                            reply_cap,
+                        )?
+                    };
+                    Ok(Some(raw))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn execute_pending_storage_write(
+        &mut self,
+        write: &PendingStorageWrite,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        max_reply_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ResultCode> {
+        let outcome = match &write.target {
+            StorageWriteTarget::SdFile { file_id, now_posix } => stream_sd_file_write(
+                &mut *self.sd_fs,
+                *file_id,
+                *now_posix,
+                write.offset,
+                write.src_va,
+                write.len,
+                write.flush,
+                hle_mem,
+            ),
+            StorageWriteTarget::MountedFile {
+                mounted_fs,
+                file_id,
+                now_posix,
+            } => {
+                // Lock ordering: `KernelLock` is already dropped in Step 3, and
+                // `hle_mem.read_bytes` never acquires any `fsp-srv` mutex (no lock-order
+                // inversion). Holding this per-`SaveDataFsHandle` mutex across a single
+                // `PendingStorageWrite` prevents interleaved writes to the same save file.
+                if let Ok(mut guard) = mounted_fs.lock() {
+                    stream_sd_file_write(
+                        guard.as_mut(),
+                        *file_id,
+                        *now_posix,
+                        write.offset,
+                        write.src_va,
+                        write.len,
+                        write.flush,
+                        hle_mem,
+                    )
+                } else {
+                    StreamWriteOutcome::FsError(ResultCode::KERNEL_INVALID_STATE)
+                }
+            }
+        };
+
+        let reply_cap = max_reply_bytes.min(MAX_HIPC_WIRE_FRAME_BYTES);
+        match outcome {
+            StreamWriteOutcome::GuestReadFault => Err(ResultCode::KERNEL_INVALID_ADDRESS),
+            StreamWriteOutcome::FsError(fs_rc) => {
+                let reencoded = reencode_cmif_reply(fs_rc, &[], write.is_domain, reply_cap)?;
+                Ok(Some(reencoded))
+            }
+            StreamWriteOutcome::Completed { bytes_written } => {
+                let bytes_u64 = u64::try_from(bytes_written).unwrap_or(u64::MAX);
+                self.ipc_diag.storage_stream_writes =
+                    self.ipc_diag.storage_stream_writes.saturating_add(1);
+                self.ipc_diag.storage_stream_write_bytes = self
+                    .ipc_diag
+                    .storage_stream_write_bytes
+                    .saturating_add(bytes_u64);
+                self.ipc_diag.max_storage_write_bytes =
+                    self.ipc_diag.max_storage_write_bytes.max(bytes_u64);
+                Ok(None)
+            }
+        }
+    }
+
     fn execute_pending_tmem_reads(
         hle_mem: &mut dyn GuestMemoryAccess,
         phys_writer: Option<&dyn PhysicalMemoryWriter>,
@@ -1656,15 +2195,18 @@ impl IpcRouter {
         running_total: usize,
     ) -> Result<usize, ResultCode> {
         if desc_len > MAX_BUFFER_COPY_BYTES_PER_DESC {
-            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
             return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
         let Some(new_total) = running_total.checked_add(desc_len) else {
-            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
             return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
         };
         if new_total > MAX_BUFFER_COPY_BYTES_TOTAL {
-            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
             return Err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
         Ok(new_total)
@@ -1939,7 +2481,8 @@ impl IpcRouter {
             domain_in_objects,
         ) {
             Ok(out) => out,
-            Err(rc) => {
+            Err(InvokeError::SvcError(rc)) => return PreparedIpcWriteback::error_only(rc),
+            Err(InvokeError::CmifError(rc)) => {
                 return if is_tipc {
                     build_tipc_error_writeback(rc)
                 } else {
@@ -1951,8 +2494,27 @@ impl IpcRouter {
         if let Some(submit) = invoked.pending_gpu_submit.as_mut() {
             submit.is_domain = is_domain;
         }
+        if invoked.direct_storage_write_bytes > 0 {
+            self.ipc_diag.max_storage_write_bytes = self
+                .ipc_diag
+                .max_storage_write_bytes
+                .max(invoked.direct_storage_write_bytes);
+        }
 
-        if invoked.response.result.is_success() && !invoked.gap_recorded {
+        let is_success = invoked.response.result.is_success();
+        if is_success
+            && !prevalidate_deferred_storage(
+                kernel,
+                is_domain,
+                invoked.pending_storage_read.as_mut(),
+                invoked.pending_storage_write.as_mut(),
+            )
+        {
+            self.drain_unmaterialized_out_objects(kernel, invoked.response.out_objects.into_iter());
+            return PreparedIpcWriteback::error_only(ResultCode::KERNEL_INVALID_ADDRESS);
+        }
+
+        if is_success && !invoked.gap_recorded {
             self.gaps.clear_last_recorded();
         }
 
@@ -1970,23 +2532,26 @@ impl IpcRouter {
         let out_buffers_b = collect_out_buffers_b(
             &precopied.descriptors.buffers_b,
             invoked.response.out_buffers_b,
+            &mut self.ipc_diag,
         );
         let out_buffers_c = collect_out_buffers_c(
             &precopied.descriptors.buffers_c,
             invoked.response.out_buffers_c,
+            &mut self.ipc_diag,
         );
 
-        let is_success = invoked.response.result.is_success();
+        let max_wire_reply = precopied.user_buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES);
         match encode_service_response(
             is_tipc,
             is_domain,
             invoked.response.result,
             &invoked.response.raw_out,
             &materialized,
-            precopied.tls_in.len(),
+            max_wire_reply,
         ) {
             Ok(tls_out) => PreparedIpcWriteback {
                 tls_out: Some(tls_out),
+                max_reply_bytes: precopied.user_buffer_size,
                 out_buffers_b,
                 out_buffers_c,
                 created_guest_handles: materialized.created_guest_handles,
@@ -2006,6 +2571,16 @@ impl IpcRouter {
                     invoked.pending_tmem_reads
                 } else {
                     Vec::new()
+                },
+                pending_storage_read: if is_success {
+                    invoked.pending_storage_read
+                } else {
+                    None
+                },
+                pending_storage_write: if is_success {
+                    invoked.pending_storage_write
+                } else {
+                    None
                 },
                 pending_stop_request: invoked.pending_stop_request,
                 svc_result: ResultCode::SUCCESS,
@@ -2041,16 +2616,22 @@ impl IpcRouter {
         resolved_copy_handles: &[ResolvedHandle],
         raw_move_handles: &[u32],
         domain_in_objects: &[u32],
-    ) -> Result<HandlerInvokeOutput, ResultCode> {
+    ) -> Result<HandlerInvokeOutput, InvokeError> {
         let Ok(rc_handler) = self.handlers.get_mut(hid) else {
-            return Err(ResultCode::KERNEL_SESSION_CLOSED);
+            return Err(InvokeError::CmifError(ResultCode::KERNEL_SESSION_CLOSED));
         };
         let Some(mut handler) = rc_handler.handler.take() else {
-            return Err(ResultCode::KERNEL_INVALID_STATE);
+            return Err(InvokeError::CmifError(ResultCode::KERNEL_INVALID_STATE));
         };
+        if !precopied.deferred_buffers_a.is_empty() && !handler.accepts_deferred_buffer_a(cmd_id) {
+            rc_handler.handler = Some(handler);
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
+            return Err(InvokeError::SvcError(ResultCode::KERNEL_OUT_OF_MEMORY));
+        }
         if is_tipc && !handler.supports_tipc() {
             rc_handler.handler = Some(handler);
-            return Err(ResultCode::HIPC_NOT_SUPPORTED);
+            return Err(InvokeError::CmifError(ResultCode::HIPC_NOT_SUPPORTED));
         }
 
         let req = IpcRequest {
@@ -2081,6 +2662,9 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_storage_read: None,
+                pending_storage_write: None,
+                direct_storage_write_bytes: 0,
                 pending_stop_request: None,
                 input_lookup: Some(InputObjectLookup {
                     handlers: &self.handlers,
@@ -2088,6 +2672,9 @@ impl IpcRouter {
                     sessions: &self.sessions,
                     domain_id,
                 }),
+                buffers_a_descs: &precopied.descriptors.buffers_a,
+                buffers_b_descs: &precopied.descriptors.buffers_b,
+                deferred_buffers_a: &precopied.deferred_buffers_a,
             };
             let response = handler.handle_request(&mut ctx, &req);
             HandlerInvokeOutput {
@@ -2096,6 +2683,9 @@ impl IpcRouter {
                 pending_time_commit: ctx.pending_time_commit,
                 pending_gpu_submit: ctx.pending_gpu_submit,
                 pending_tmem_reads: ctx.pending_tmem_reads,
+                pending_storage_read: ctx.pending_storage_read,
+                pending_storage_write: ctx.pending_storage_write,
+                direct_storage_write_bytes: ctx.direct_storage_write_bytes,
                 pending_stop_request: ctx.pending_stop_request,
             }
         };
@@ -2197,8 +2787,14 @@ impl IpcRouter {
                         pending_time_commit: None,
                         pending_gpu_submit: None,
                         pending_tmem_reads: Vec::new(),
+                        pending_storage_read: None,
+                        pending_storage_write: None,
+                        direct_storage_write_bytes: 0,
                         pending_stop_request: None,
                         input_lookup: None,
+                        buffers_a_descs: &[],
+                        buffers_b_descs: &[],
+                        deferred_buffers_a: &[],
                     };
                     sub_handler.on_close(&mut ctx);
                 }
@@ -2231,8 +2827,14 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_storage_read: None,
+                pending_storage_write: None,
+                direct_storage_write_bytes: 0,
                 pending_stop_request: None,
                 input_lookup: None,
+                buffers_a_descs: &[],
+                buffers_b_descs: &[],
+                deferred_buffers_a: &[],
             };
             sub_handler.on_close(&mut ctx);
             return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
@@ -2340,8 +2942,14 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_storage_read: None,
+                pending_storage_write: None,
+                direct_storage_write_bytes: 0,
                 pending_stop_request: None,
                 input_lookup: None,
+                buffers_a_descs: &[],
+                buffers_b_descs: &[],
+                deferred_buffers_a: &[],
             };
             handler.on_close(&mut ctx);
         }
@@ -2426,7 +3034,8 @@ impl IpcBridge for IpcRouter {
         phys_writer: &mut dyn PhysicalMemoryWriter,
     ) -> ResultCode {
         let Ok(buf_len) = usize::try_from(buffer_size.get()) else {
-            self.buffer_copy_limit_rejections = self.buffer_copy_limit_rejections.saturating_add(1);
+            self.ipc_diag.buffer_copy_limit_rejections =
+                self.ipc_diag.buffer_copy_limit_rejections.saturating_add(1);
             return ResultCode::KERNEL_OUT_OF_MEMORY;
         };
         let address_limit = kernel.page_table().address_limit();
@@ -2515,6 +3124,10 @@ impl IpcBridge for IpcRouter {
         }
     }
 
+    fn ipc_diag_stats(&self) -> IpcDiagStats {
+        self.ipc_diag
+    }
+
     fn call_stats(&self) -> Option<&ServiceCallStats> {
         Some(&self.call_stats)
     }
@@ -2588,6 +3201,7 @@ fn build_cmif_raw_writeback(
     ) {
         Ok(tls_out) => PreparedIpcWriteback {
             tls_out: Some(tls_out),
+            max_reply_bytes: IPC_BUFFER_SIZE,
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
             created_guest_handles,
@@ -2596,6 +3210,8 @@ fn build_cmif_raw_writeback(
             pending_time_commit: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_storage_read: None,
+            pending_storage_write: None,
             pending_stop_request: None,
             svc_result: ResultCode::SUCCESS,
         },
@@ -2615,6 +3231,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
     ) {
         Ok(tls_out) => PreparedIpcWriteback {
             tls_out: Some(tls_out),
+            max_reply_bytes: IPC_BUFFER_SIZE,
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
             created_guest_handles: Vec::new(),
@@ -2623,11 +3240,50 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             pending_time_commit: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_storage_read: None,
+            pending_storage_write: None,
             pending_stop_request: None,
             svc_result: ResultCode::SUCCESS,
         },
         Err(err) => PreparedIpcWriteback::error_only(err.to_result_code()),
     }
+}
+
+struct GpuSubmitWriteback {
+    tls_out: Vec<u8>,
+    out_b: Option<Vec<u8>>,
+    out_c: Option<Vec<u8>>,
+}
+
+enum InvokeError {
+    CmifError(ResultCode),
+    SvcError(ResultCode),
+}
+
+fn prevalidate_deferred_storage(
+    kernel: &KernelState,
+    is_domain: bool,
+    pending_read: Option<&mut PendingStorageRead>,
+    pending_write: Option<&mut PendingStorageWrite>,
+) -> bool {
+    // Step 2 pre-validation under `KernelLock`: verify the full guest buffer mapping BEFORE
+    // Step 3 allocates or streams any chunks. Empty page tables (synthetic pure service unit
+    // tests) skip range lookup; live guest processes always have mapped regions (code, stack,
+    // heap, TLS).
+    if let Some(read) = pending_read {
+        read.is_domain = is_domain;
+        if !validate_streaming_guest_range(kernel, read.dst_va, read.len, MemoryPermission::WRITE) {
+            return false;
+        }
+    }
+    if let Some(write) = pending_write {
+        write.is_domain = is_domain;
+        if !validate_streaming_guest_range(kernel, write.src_va, write.len, MemoryPermission::READ)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 struct HandlerInvokeOutput {
@@ -2636,7 +3292,211 @@ struct HandlerInvokeOutput {
     pending_time_commit: Option<PendingTimeClockCommit>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_storage_read: Option<PendingStorageRead>,
+    pending_storage_write: Option<PendingStorageWrite>,
+    direct_storage_write_bytes: u64,
     pending_stop_request: Option<SessionStopRequest>,
+}
+
+fn validate_streaming_guest_range(
+    kernel: &KernelState,
+    addr: GuestVAddr,
+    len: usize,
+    required: MemoryPermission,
+) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let pt = kernel.page_table();
+    if !pt.has_mapped_regions() {
+        return true;
+    }
+    let Ok(len_u64) = u64::try_from(len) else {
+        return false;
+    };
+    pt.validate_mapped_permission(addr, ByteLen::new(len_u64), required)
+        .is_ok()
+}
+
+enum StreamReadOutcome {
+    Completed { bytes_read: usize },
+    FsError(ResultCode),
+    GuestWriteFault,
+}
+
+enum StreamWriteOutcome {
+    Completed { bytes_written: usize },
+    FsError(ResultCode),
+    GuestReadFault,
+}
+
+fn stream_virtual_storage_read(
+    storage: &dyn VirtualStorage,
+    offset: u64,
+    dst_va: GuestVAddr,
+    len: usize,
+    hle_mem: &mut dyn GuestMemoryAccess,
+) -> StreamReadOutcome {
+    let chunk_cap = len.min(STORAGE_STREAM_CHUNK_BYTES);
+    let mut chunk = if chunk_cap == 0 {
+        Vec::new()
+    } else {
+        vec![0u8; chunk_cap]
+    };
+    let mut done = 0usize;
+    while done < len {
+        let want = len.saturating_sub(done).min(chunk.len());
+        let Some(buf) = chunk.get_mut(..want) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Ok(done_u64) = u64::try_from(done) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Some(cur_off) = offset.checked_add(done_u64) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_OUT_OF_RANGE);
+        };
+        if let Err(rc) = storage.read_at(cur_off, buf) {
+            return StreamReadOutcome::FsError(rc);
+        }
+        let Some(cur_va) = dst_va.get().checked_add(done_u64) else {
+            return StreamReadOutcome::GuestWriteFault;
+        };
+        if hle_mem
+            .write_bytes(GuestVAddr::new(cur_va), WriterId::HleService(0), buf)
+            .is_err()
+        {
+            return StreamReadOutcome::GuestWriteFault;
+        }
+        done = done.saturating_add(want);
+    }
+    StreamReadOutcome::Completed { bytes_read: done }
+}
+
+fn stream_sd_file_read(
+    fs: &mut dyn VirtualSdFs,
+    file_id: SdFileId,
+    now_posix: i64,
+    offset: u64,
+    dst_va: GuestVAddr,
+    len: usize,
+    hle_mem: &mut dyn GuestMemoryAccess,
+) -> StreamReadOutcome {
+    fs.set_current_posix_secs(now_posix);
+    let chunk_cap = len.min(STORAGE_STREAM_CHUNK_BYTES);
+    let mut chunk = if chunk_cap == 0 {
+        Vec::new()
+    } else {
+        vec![0u8; chunk_cap]
+    };
+    let mut done = 0usize;
+    while done < len {
+        let want = len.saturating_sub(done).min(chunk.len());
+        let Some(buf) = chunk.get_mut(..want) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Ok(done_u64) = u64::try_from(done) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Some(cur_off) = offset.checked_add(done_u64) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_OUT_OF_RANGE);
+        };
+        let n = match fs.read_file(file_id, cur_off, buf) {
+            Ok(0) => break,
+            Ok(read_n) => read_n.min(want),
+            Err(rc) => return StreamReadOutcome::FsError(rc),
+        };
+        let Some(written_slice) = buf.get(..n) else {
+            return StreamReadOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Some(cur_va) = dst_va.get().checked_add(done_u64) else {
+            return StreamReadOutcome::GuestWriteFault;
+        };
+        if hle_mem
+            .write_bytes(
+                GuestVAddr::new(cur_va),
+                WriterId::HleService(0),
+                written_slice,
+            )
+            .is_err()
+        {
+            return StreamReadOutcome::GuestWriteFault;
+        }
+        done = done.saturating_add(n);
+        if n < want {
+            break;
+        }
+    }
+    StreamReadOutcome::Completed { bytes_read: done }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure Step 3 chunked file-write helper keeps IpcRouter borrow scopes disjoint"
+)]
+fn stream_sd_file_write(
+    fs: &mut dyn VirtualSdFs,
+    file_id: SdFileId,
+    now_posix: i64,
+    offset: u64,
+    src_va: GuestVAddr,
+    len: usize,
+    flush: bool,
+    hle_mem: &mut dyn GuestMemoryAccess,
+) -> StreamWriteOutcome {
+    fs.set_current_posix_secs(now_posix);
+    let chunk_cap = len.min(STORAGE_STREAM_CHUNK_BYTES);
+    let mut chunk = if chunk_cap == 0 {
+        Vec::new()
+    } else {
+        vec![0u8; chunk_cap]
+    };
+    let mut done = 0usize;
+    while done < len {
+        let want = len.saturating_sub(done).min(chunk.len());
+        let Some(buf) = chunk.get_mut(..want) else {
+            return StreamWriteOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Ok(done_u64) = u64::try_from(done) else {
+            return StreamWriteOutcome::FsError(ResultCode::FS_INVALID_SIZE);
+        };
+        let Some(cur_va) = src_va.get().checked_add(done_u64) else {
+            return StreamWriteOutcome::GuestReadFault;
+        };
+        if hle_mem.read_bytes(GuestVAddr::new(cur_va), buf).is_err() {
+            return StreamWriteOutcome::GuestReadFault;
+        }
+        let Some(cur_off) = offset.checked_add(done_u64) else {
+            return StreamWriteOutcome::FsError(ResultCode::FS_OUT_OF_RANGE);
+        };
+        let next_done = done.saturating_add(want);
+        let flush_now = flush && next_done == len;
+        if let Err(rc) = fs.write_file(file_id, cur_off, buf, flush_now) {
+            return StreamWriteOutcome::FsError(rc);
+        }
+        done = next_done;
+    }
+    StreamWriteOutcome::Completed {
+        bytes_written: done,
+    }
+}
+
+fn reencode_cmif_reply(
+    result: ResultCode,
+    raw_out: &[u8],
+    is_domain: bool,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ResultCode> {
+    wire::build_cmif_response_with_max_bytes(
+        &CmifResponseSpec {
+            result,
+            raw_out,
+            copy_handles: &[],
+            move_handles: &[],
+            domain_out_objects: if is_domain { Some(&[]) } else { None },
+        },
+        max_bytes,
+    )
+    .map_err(WireError::to_result_code)
 }
 
 #[derive(Default)]
@@ -2720,16 +3580,22 @@ fn encode_service_response(
 fn collect_out_buffers_b(
     descriptors: &[BufferDescriptorABW],
     outputs: Vec<(usize, Vec<u8>)>,
+    diag: &mut IpcDiagStats,
 ) -> Vec<(GuestVAddr, Vec<u8>)> {
     let mut out = Vec::with_capacity(outputs.len());
     for (idx, mut data) in outputs {
         if let Some(desc) = descriptors.get(idx) {
-            // Each service enforces its own output bound before allocating (e.g., `fsp-srv`
-            // permits single reads up to `MAX_STORAGE_READ_BYTES` = 128 MiB). Cap only to the
-            // guest descriptor's declared size so large reads are never silently truncated.
+            // Each service enforces its own output bound (large storage/file reads stream via
+            // `PendingStorageRead` in `<= 2 MiB` chunks). Cap to the guest descriptor's declared
+            // size and count any truncation in `IpcDiagStats::out_buffer_b_truncations`.
             let cap = usize::try_from(desc.size).unwrap_or(usize::MAX);
+            if data.len() > cap {
+                diag.out_buffer_b_truncations = diag.out_buffer_b_truncations.saturating_add(1);
+            }
             data.truncate(cap);
             if !data.is_empty() {
+                let written = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                diag.max_out_buffer_b_bytes = diag.max_out_buffer_b_bytes.max(written);
                 out.push((GuestVAddr::new(desc.address), data));
             }
         }
@@ -2740,11 +3606,15 @@ fn collect_out_buffers_b(
 fn collect_out_buffers_c(
     descriptors: &[BufferDescriptorC],
     outputs: Vec<(usize, Vec<u8>)>,
+    diag: &mut IpcDiagStats,
 ) -> Vec<(GuestVAddr, Vec<u8>)> {
     let mut out = Vec::with_capacity(outputs.len());
     for (idx, mut data) in outputs {
         if let Some(desc) = descriptors.get(idx) {
             let cap = usize::from(desc.size).min(MAX_BUFFER_COPY_BYTES_PER_DESC);
+            if data.len() > cap {
+                diag.out_buffer_c_truncations = diag.out_buffer_c_truncations.saturating_add(1);
+            }
             data.truncate(cap);
             if !data.is_empty() {
                 out.push((GuestVAddr::new(desc.address), data));
@@ -4652,8 +5522,14 @@ mod tests {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_storage_read: None,
+                pending_storage_write: None,
+                direct_storage_write_bytes: 0,
                 pending_stop_request: None,
                 input_lookup: None,
+                buffers_a_descs: &[],
+                buffers_b_descs: &[],
+                deferred_buffers_a: &[],
             };
             assert!(format!("{ctx:?}").contains("IpcContext"));
             let init_req = IpcRequest {
@@ -6150,19 +7026,42 @@ mod tests {
         assert!(raw_out.len() >= large_in.len());
         assert_eq!(&raw_out[..large_in.len()], &large_in[..]);
 
-        // Oversized user buffer (> MAX_USER_IPC_BUFFER_SIZE) is rejected fail-closed.
-        let oversized = u64::try_from(MAX_USER_IPC_BUFFER_SIZE).unwrap() + 0x1000;
+        // Large user buffer (2 MiB, previously above the artificial 1 MiB cap) succeeds while
+        // reading only MAX_HIPC_WIRE_FRAME_BYTES (8 KiB) in Step 1 and writing only the actual
+        // encoded reply bytes in Step 3.
+        mem.write_raw(buf_va.get(), &req_frame);
+        let large_user_buf = 2_u64 * 1024 * 1024;
         assert_eq!(
             router.execute_sync_request_with_user_buffer(
                 &mut kernel,
                 caller,
                 buf_va,
-                ByteLen::new(oversized),
+                ByteLen::new(large_user_buf),
                 sess_obj,
                 &mut mem,
                 &mut phys,
             ),
-            ResultCode::KERNEL_OUT_OF_MEMORY
+            ResultCode::SUCCESS
+        );
+        let resp_bytes_2m = mem.read_raw(buf_va.get(), 0x400);
+        let (rc_2m, raw_out_2m, _, _) = decode_cmif_resp(&resp_bytes_2m, false);
+        assert_eq!(rc_2m, ResultCode::SUCCESS);
+        assert!(raw_out_2m.len() >= large_in.len());
+        assert_eq!(&raw_out_2m[..large_in.len()], &large_in[..]);
+        // Step 1 read cap verified directly: 2 MiB buffer allocates at most MAX_HIPC_WIRE_FRAME_BYTES.
+        mem.write_raw(buf_va.get(), &req_frame);
+        let precopied_2m = router
+            .step1_precopy_with_buffer_size(
+                buf_va,
+                usize::try_from(large_user_buf).unwrap(),
+                &mut mem,
+                crate::page_table::HOS_VA_LIMIT_39,
+            )
+            .expect("2 MiB user buffer precopy");
+        assert_eq!(precopied_2m.tls_in.len(), MAX_HIPC_WIRE_FRAME_BYTES);
+        assert_eq!(
+            precopied_2m.user_buffer_size,
+            usize::try_from(large_user_buf).unwrap()
         );
     }
 
@@ -6191,6 +7090,7 @@ mod tests {
             },
         ];
 
+        let mut diag = IpcDiagStats::default();
         let collected = collect_out_buffers_b(
             &descs,
             vec![
@@ -6199,6 +7099,7 @@ mod tests {
                 (2, vec![9, 9]),
                 (99, vec![7, 7]),
             ],
+            &mut diag,
         );
         assert_eq!(collected.len(), 2);
         assert_eq!(collected[0].0, GuestVAddr::new(large_addr));
@@ -6206,8 +7107,107 @@ mod tests {
         assert_eq!(collected[0].1[MAX_BUFFER_COPY_BYTES_PER_DESC - 1], 0x11);
         assert_eq!(collected[0].1[MAX_BUFFER_COPY_BYTES_PER_DESC], 0xA5);
         assert_eq!(collected[0].1[large_len - 1], 0xA5);
-        // Output longer than guest descriptor size is still bounded to desc.size.
+        // Output longer than guest descriptor size is still bounded to desc.size and counted.
         assert_eq!(collected[1].0, GuestVAddr::new(0x3000_0000));
         assert_eq!(collected[1].1, vec![1, 2, 3, 4]);
+        // Two truncations: desc[1] (6 -> 4) and desc[2] (2 -> 0).
+        assert_eq!(diag.out_buffer_b_truncations, 2);
+        assert_eq!(
+            diag.max_out_buffer_b_bytes,
+            u64::try_from(large_len).unwrap()
+        );
+    }
+
+    #[test]
+    fn ipc_diag_stats_tracks_c_truncations_and_step3_reply_overflow_rolls_back() {
+        struct HandleSpawningHandler;
+        impl ServiceHandler for HandleSpawningHandler {
+            fn service_name(&self) -> &'static str {
+                "spawn:h"
+            }
+            fn interface_name(&self) -> &'static str {
+                "spawn::IHandle"
+            }
+            fn command_table(&self) -> &'static [ServiceCmdMeta] {
+                &[]
+            }
+            fn handle_request(
+                &mut self,
+                ctx: &mut IpcContext<'_>,
+                _req: &IpcRequest<'_>,
+            ) -> IpcResponse {
+                let ev = ctx.create_event(false).expect("event");
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: vec![0xAB; 32],
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(ev)],
+                    always_move_handles: false,
+                }
+            }
+        }
+
+        // 1. C buffer truncation counter verified directly via collect_out_buffers_c.
+        let c_descs = [
+            BufferDescriptorC {
+                address: 0x4000_0000,
+                size: 8,
+            },
+            BufferDescriptorC {
+                address: 0x4000_1000,
+                size: 4,
+            },
+        ];
+        let mut diag = IpcDiagStats::default();
+        let out_c = collect_out_buffers_c(
+            &c_descs,
+            vec![(0, vec![1, 2, 3, 4]), (1, vec![9, 8, 7, 6, 5, 4])],
+            &mut diag,
+        );
+        assert_eq!(out_c.len(), 2);
+        assert_eq!(out_c[0].1, vec![1, 2, 3, 4]);
+        assert_eq!(out_c[1].1, vec![9, 8, 7, 6]);
+        assert_eq!(diag.out_buffer_c_truncations, 1);
+
+        // 2. Step 3 verifies `reply.len() <= max_reply_bytes` and rolls back created handles when
+        //    the encoded reply exceeds the guest's user buffer size.
+        let (mut kernel, caller) = make_kernel();
+        let mut router = IpcRouter::new().expect("router");
+        router
+            .registry_mut()
+            .register("spawn:h", || Box::new(HandleSpawningHandler))
+            .unwrap();
+        let (sess_obj, _gh) = kernel.create_and_insert_ipc_session("spawn:h").unwrap();
+        router.attach_port_session(sess_obj, "spawn:h").unwrap();
+
+        let mut mem = MockGuestMem::new();
+        let tls_va = GuestVAddr::new(0x5000_0000);
+        let req = build_cmif_req(
+            CommandType::Request,
+            false,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            1,
+            &[],
+        );
+        mem.write_raw(tls_va.get(), &req);
+
+        let handles_before = kernel.handle_table().len();
+        let precopied = router
+            .step1_precopy(tls_va, &mut mem)
+            .expect("step1 precopy");
+        let mut wb = router.step2_dispatch(&mut kernel, caller, sess_obj, &precopied);
+        assert_eq!(wb.created_guest_handles.len(), 1);
+        assert_eq!(kernel.handle_table().len(), handles_before + 1);
+        // Shrink max_reply_bytes below tls_out.len() to verify Step 3 fail-closed check + rollback.
+        wb.max_reply_bytes = 32;
+        let rc = router.step3_writeback_or_rollback(&mut kernel, tls_va, &mut mem, &wb);
+        assert_eq!(rc, ResultCode::CMIF_INVALID_OUT_RAW_SIZE);
+        assert_eq!(kernel.handle_table().len(), handles_before);
     }
 }

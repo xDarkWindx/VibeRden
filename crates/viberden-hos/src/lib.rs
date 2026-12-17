@@ -52,13 +52,15 @@ pub use homebrew::{
 };
 pub use ipc::{
     DEFAULT_POINTER_BUFFER_SIZE, DomainId, DomainObjectId, DomainTable, DynamicServiceInfo,
-    HandlerDomain, HandlerId, IPC_BUFFER_SIZE, IpcBridge, IpcContext, IpcDomainDomain, IpcRequest,
-    IpcResponse, IpcRouter, IpcWireSummary, LogBudget, MAX_BUFFER_COPY_BYTES_PER_DESC,
-    MAX_BUFFER_COPY_BYTES_TOTAL, MAX_DOMAIN_OBJECTS_PER_SESSION, MAX_GAP_ENTRIES, MAX_IPC_DOMAINS,
-    MAX_IPC_HANDLERS, OutObject, PendingTmemRead, PrecopiedIpcRequest, PreparedIpcWriteback,
-    ServiceCmdMeta, ServiceCmdStatus, ServiceGapEntry, ServiceGapKey, ServiceGapKind,
-    ServiceGapReport, ServiceHandler, ServiceRegistry, SessionMode, SessionStopRequest,
-    SmUserInterface, WireCounters, WireError, decode_service_name,
+    HandlerDomain, HandlerId, IPC_BUFFER_SIZE, IpcBridge, IpcContext, IpcDiagStats,
+    IpcDomainDomain, IpcRequest, IpcResponse, IpcRouter, IpcWireSummary, LogBudget,
+    MAX_BUFFER_COPY_BYTES_PER_DESC, MAX_BUFFER_COPY_BYTES_TOTAL, MAX_DOMAIN_OBJECTS_PER_SESSION,
+    MAX_GAP_ENTRIES, MAX_HIPC_WIRE_FRAME_BYTES, MAX_IPC_DOMAINS, MAX_IPC_HANDLERS, OutObject,
+    PendingStorageRead, PendingStorageWrite, PendingTmemRead, PrecopiedIpcRequest,
+    PreparedIpcWriteback, STORAGE_STREAM_CHUNK_BYTES, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceGapEntry, ServiceGapKey, ServiceGapKind, ServiceGapReport, ServiceHandler,
+    ServiceRegistry, SessionMode, SessionStopRequest, SmUserInterface, StorageReadSource,
+    StorageWriteTarget, WireCounters, WireError, decode_service_name,
 };
 pub use kernel_objects::{
     DEFAULT_MAX_KERNEL_OBJECTS, IDEAL_CORE_DONT_CARE, IDEAL_CORE_NO_UPDATE,

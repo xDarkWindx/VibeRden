@@ -24,7 +24,7 @@ use viberden_types::{
 };
 
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
-use crate::ipc::{IpcBridge, ServiceGapReport, SessionStopRequest};
+use crate::ipc::{IpcBridge, IpcDiagStats, ServiceGapReport, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::MappingChangeBatch;
@@ -377,6 +377,8 @@ pub struct RunReport {
     pub service_gaps: ServiceGapReport,
     /// Live snapshot of headless `vi` / `nvdrv` diagnostic counters.
     pub gpu_counters: HeadlessGpuCounters,
+    /// Live snapshot of defensive IPC buffer, truncation, and chunked-streaming counters.
+    pub ipc_diag: IpcDiagStats,
 }
 
 /// Per-thread architectural execution state tracked by [`GuestMachine`].
@@ -1190,6 +1192,7 @@ where
             break_events: self.kernel.break_events().to_vec(),
             service_gaps: self.ipc.gaps().clone(),
             gpu_counters: self.ipc.gpu_counters(),
+            ipc_diag: self.ipc.ipc_diag_stats(),
         }
     }
 }

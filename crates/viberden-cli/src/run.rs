@@ -1112,6 +1112,19 @@ impl CliGpuMemoryBus<'_> {
 }
 
 impl GpuMemoryBus for CliGpuMemoryBus<'_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        if len == 4
+            && self.as_space.syncpoint_shim_va().is_some_and(|base| {
+                va.get()
+                    .checked_sub(base)
+                    .is_some_and(|off| off < 4096 && off % 4 == 0)
+            })
+        {
+            return Some((len, true));
+        }
+        self.as_space.dma_segment(va.get(), len)
+    }
+
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         if dst.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
@@ -1588,6 +1601,10 @@ impl RecordingGpuBus<'_> {
 }
 
 impl GpuMemoryBus for RecordingGpuBus<'_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        self.inner.dma_segment(va, len)
+    }
+
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         self.inner.read_gpu(gpu_va, dst)?;
         self.sync_gpu_access(gpu_va, dst, false);
@@ -1728,6 +1745,7 @@ struct CliGpuExecDiagnostics {
     blits_2d: u64,
     blits_2d_cpu_fallback: u64,
     dma_ops: u64,
+    dma_hole_bytes: u64,
     i2m_uploads: u64,
     compute_dispatches: u64,
     pipelines_evicted: u64,
@@ -1860,6 +1878,7 @@ impl CliGpuExecDiagnostics {
         self.blits_2d_cpu_fallback = self
             .blits_2d_cpu_fallback
             .saturating_add(stats.blits_2d_cpu_fallback);
+        self.dma_hole_bytes = self.dma_hole_bytes.saturating_add(stats.dma_hole_bytes);
         self.dma_ops = self
             .dma_ops
             .saturating_add(stats.dma_copies.saturating_add(stats.dma_clears));
@@ -10727,6 +10746,9 @@ fn write_unclean_crash_diagnostics(
         diag.vic_submits,
         diag.vic_errors
     ))?;
+    if diag.dma_hole_bytes != 0 {
+        writer.write_config_line(&format!("[Crash] dma_hole_bytes={}", diag.dma_hole_bytes))?;
+    }
     if diag.bindless_heap_draws != 0 {
         writer.write_config_line(&format!(
             "[Crash] bindless_heap draws={} textures={} null_slots={}",

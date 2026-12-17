@@ -178,6 +178,85 @@ impl GpuExecLimits {
     }
 }
 
+// Vibeden e6822ae5 MemoryManager::{Read,Write}BlockImpl: both reserved and
+// unmapped spans advance the cursor. Never retry an already committed prefix.
+fn dma_segments(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    va: GpuVAddr,
+    len: usize,
+    mut transfer: impl FnMut(
+        &mut dyn GpuMemoryBus,
+        GpuVAddr,
+        std::ops::Range<usize>,
+        bool,
+    ) -> Result<(), GpuExecError>,
+) -> Result<(), GpuExecError> {
+    let invalid = GpuExecError::InvalidSurface("invalid DMA segment");
+    if va.get().checked_add(len as u64).is_none() {
+        return Err(invalid);
+    }
+    let mut offset = 0usize;
+    while offset < len {
+        let cur = GpuVAddr::new(va.get().saturating_add(offset as u64));
+        let remaining = len.saturating_sub(offset);
+        let Some((size, backed)) = bus.dma_segment(cur, remaining) else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va: cur,
+                len: ByteLen::new(remaining as u64),
+            });
+        };
+        if size == 0 || size > remaining {
+            return Err(invalid);
+        }
+        let end = offset.saturating_add(size);
+        transfer(bus, cur, offset..end, backed)?;
+        if !backed {
+            stats.dma_hole_bytes = stats.dma_hole_bytes.saturating_add(size as u64);
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+fn dma_read(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    va: GpuVAddr,
+    dst: &mut [u8],
+) -> Result<(), GpuExecError> {
+    dma_segments(bus, stats, va, dst.len(), |bus, cur, range, backed| {
+        let chunk = dst
+            .get_mut(range)
+            .ok_or(GpuExecError::InvalidSurface("DMA read extent"))?;
+        if backed {
+            bus.read_gpu(cur, chunk)
+        } else {
+            chunk.fill(0);
+            Ok(())
+        }
+    })
+}
+
+fn dma_write(
+    bus: &mut dyn GpuMemoryBus,
+    stats: &mut SubmitStats,
+    va: GpuVAddr,
+    src: &[u8],
+) -> Result<(), GpuExecError> {
+    dma_segments(bus, stats, va, src.len(), |bus, cur, range, backed| {
+        if backed {
+            bus.write_gpu(
+                cur,
+                src.get(range)
+                    .ok_or(GpuExecError::InvalidSurface("DMA write extent"))?,
+            )
+        } else {
+            Ok(())
+        }
+    })
+}
+
 /// Synchronous GPU virtual memory and Host1x syncpoint bus used by [`MaxwellChannelExecutor`].
 pub trait GpuMemoryBus {
     /// Reads `dst.len()` bytes starting at `gpu_va`.
@@ -220,6 +299,11 @@ pub trait GpuMemoryBus {
             rest = tail;
         }
         Ok(zeroed)
+    }
+    /// Returns the first DMA segment (length, backed). Strict buses never infer holes
+    /// from read/write failures, which may indicate protection or coherence errors.
+    fn dma_segment(&self, _va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        Some((len, true))
     }
     /// Increments Host1x syncpoint `id` by 1.
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError>;
@@ -415,6 +499,8 @@ pub struct SubmitStats {
     pub i2m_uploads: u64,
     /// Maxwell DMA copy operations executed.
     pub dma_copies: u64,
+    /// DMA bytes in GMMU holes (zero reads, discarded writes).
+    pub dma_hole_bytes: u64,
     /// Maxwell DMA constant-fill clear operations executed.
     pub dma_clears: u64,
     /// Fermi 2D surface blits executed.
@@ -1416,14 +1502,14 @@ impl MaxwellChannelExecutor {
 
             MaxwellOpKind::DmaCopy(copy) => {
                 self.last_op_tag = "dma_copy";
-                self.execute_dma_copy(&copy, bus)?;
+                self.execute_dma_copy(&copy, bus, stats)?;
                 stats.dma_copies = stats.dma_copies.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaClear(clear) => {
                 self.last_op_tag = "dma_clear";
-                self.execute_dma_clear(&clear, bus)?;
+                self.execute_dma_clear(&clear, bus, stats)?;
                 stats.dma_clears = stats.dma_clears.saturating_add(1);
                 Ok(())
             }
@@ -1771,6 +1857,7 @@ impl MaxwellChannelExecutor {
         &self,
         copy: &DmaCopyOp,
         bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         let (src_bpp, dst_bpp) = match copy.remap {
             Some(remap) => {
@@ -1806,6 +1893,7 @@ impl MaxwellChannelExecutor {
         let mut src_linear = vec![0u8; src_lin_len];
         self.read_dma_operand(
             bus,
+            stats,
             copy.src_va,
             copy.src_layout,
             src_bpp,
@@ -1826,6 +1914,7 @@ impl MaxwellChannelExecutor {
             if needs_dst_read {
                 self.read_dma_operand(
                     bus,
+                    stats,
                     copy.dst_va,
                     copy.dst_layout,
                     dst_bpp,
@@ -1849,6 +1938,7 @@ impl MaxwellChannelExecutor {
 
         self.write_dma_operand(
             bus,
+            stats,
             copy.dst_va,
             copy.dst_layout,
             dst_bpp,
@@ -1863,6 +1953,7 @@ impl MaxwellChannelExecutor {
         &self,
         clear: &DmaClearOp,
         bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
     ) -> Result<(), GpuExecError> {
         let comp = u32::from(clear.remap.component_size_bytes);
         let dst_bpp = comp.wrapping_mul(u32::from(clear.remap.dst_component_count));
@@ -1888,6 +1979,7 @@ impl MaxwellChannelExecutor {
         if needs_dst_read {
             self.read_dma_operand(
                 bus,
+                stats,
                 clear.dst_va,
                 clear.dst_layout,
                 dst_bpp,
@@ -1912,6 +2004,7 @@ impl MaxwellChannelExecutor {
 
         self.write_dma_operand(
             bus,
+            stats,
             clear.dst_va,
             clear.dst_layout,
             dst_bpp,
@@ -1929,6 +2022,7 @@ impl MaxwellChannelExecutor {
     fn read_dma_operand(
         &self,
         bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
         va: GpuVAddr,
         layout: DmaOperandLayout,
         elem_bpp: u32,
@@ -1938,7 +2032,7 @@ impl MaxwellChannelExecutor {
         dst_tight: &mut [u8],
     ) -> Result<(), GpuExecError> {
         match layout {
-            DmaOperandLayout::Linear1D => bus.read_gpu(va, dst_tight),
+            DmaOperandLayout::Linear1D => dma_read(bus, stats, va, dst_tight),
             DmaOperandLayout::Pitch2D { pitch } => {
                 let row_len = usize::try_from(row_bytes)
                     .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
@@ -1954,7 +2048,7 @@ impl MaxwellChannelExecutor {
                     let slice = dst_tight
                         .get_mut(dst_off..dst_end)
                         .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    bus.read_gpu(row_va, slice)?;
+                    dma_read(bus, stats, row_va, slice)?;
                 }
                 Ok(())
             }
@@ -1982,7 +2076,7 @@ impl MaxwellChannelExecutor {
                 )?;
                 let surf_len = self.check_surface_cap(footprint.get())?;
                 let mut tiled = vec![0u8; surf_len];
-                bus.read_gpu(va, &mut tiled)?;
+                dma_read(bus, stats, va, &mut tiled)?;
                 unswizzle_subrect_with_gob_swap(
                     dst_tight,
                     &tiled,
@@ -2015,6 +2109,7 @@ impl MaxwellChannelExecutor {
     fn write_dma_operand(
         &self,
         bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
         va: GpuVAddr,
         layout: DmaOperandLayout,
         elem_bpp: u32,
@@ -2024,7 +2119,7 @@ impl MaxwellChannelExecutor {
         src_tight: &[u8],
     ) -> Result<(), GpuExecError> {
         match layout {
-            DmaOperandLayout::Linear1D => bus.write_gpu(va, src_tight),
+            DmaOperandLayout::Linear1D => dma_write(bus, stats, va, src_tight),
             DmaOperandLayout::Pitch2D { pitch } => {
                 let row_len = usize::try_from(row_bytes)
                     .map_err(|_| GpuExecError::InvalidSurface("row_bytes exceeds usize"))?;
@@ -2040,7 +2135,7 @@ impl MaxwellChannelExecutor {
                     let slice = src_tight
                         .get(src_off..src_end)
                         .ok_or(GpuExecError::InvalidSurface("DMA tight buffer too small"))?;
-                    bus.write_gpu(row_va, slice)?;
+                    dma_write(bus, stats, row_va, slice)?;
                 }
                 Ok(())
             }
@@ -2068,7 +2163,7 @@ impl MaxwellChannelExecutor {
                 )?;
                 let surf_len = self.check_surface_cap(footprint.get())?;
                 let mut tiled = vec![0u8; surf_len];
-                bus.read_gpu(va, &mut tiled)?;
+                dma_read(bus, stats, va, &mut tiled)?;
                 swizzle_subrect_with_gob_swap(
                     &mut tiled,
                     src_tight,
@@ -2090,7 +2185,7 @@ impl MaxwellChannelExecutor {
                     },
                     turing_gob_swap,
                 )?;
-                bus.write_gpu(va, &tiled)
+                dma_write(bus, stats, va, &tiled)
             }
         }
     }
@@ -3268,7 +3363,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dma_holes_preserve_mapped_neighbors_and_count_only_missing_bytes() {
+        use super::{dma_read, dma_write};
+        let mut bus = MockGpuBus::new(0);
+        bus.map_region(0x1000, 0x1000);
+        bus.map_region(0x3000, 0x1000);
+        let mut stats = SubmitStats::default();
+        let va = GpuVAddr::new(0x1ffe);
+        let mut buf = vec![17; 0x1004];
+        dma_write(&mut bus, &mut stats, va, &buf).unwrap();
+        assert_eq!(bus.read_vec(0x1ffe, 2), [17; 2]);
+        assert_eq!(bus.read_vec(0x3000, 2), [17; 2]);
+        dma_read(&mut bus, &mut stats, va, &mut buf).unwrap();
+        assert_eq!(&buf[..2], &[17; 2]);
+        assert_eq!(&buf[2..0x1002], &[0; 4096]);
+        assert_eq!(&buf[0x1002..], &[17; 2]);
+        assert_eq!(stats.dma_hole_bytes, 8192);
+        assert!(bus.read_gpu(GpuVAddr::new(0x2000), &mut buf[..1]).is_err());
+    }
+
     impl GpuMemoryBus for MockGpuBus {
+        fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+            let mut n = len;
+            for (base, bytes) in &self.regions {
+                if *base > va.get() {
+                    n = n.min((*base - va.get()) as usize);
+                } else if va.get() - base < bytes.len() as u64 {
+                    return Some((len.min(bytes.len() - (va.get() - base) as usize), true));
+                }
+            }
+            Some((n, false))
+        }
         fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
             let addr = gpu_va.get();
             self.read_addrs.push(addr);

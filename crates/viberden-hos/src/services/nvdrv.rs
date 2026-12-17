@@ -1240,6 +1240,21 @@ pub struct OwnedNvGpuAsView {
 }
 
 impl OwnedNvGpuAsView {
+    /// Clips a DMA block to the first mapping or gap. Unbound spaces are errors.
+    #[must_use]
+    pub fn dma_segment(&self, va: u64, len: usize) -> Option<(usize, bool)> {
+        let maps = self.mappings.as_ref()?;
+        let end = va.checked_add(len as u64)?;
+        if len == 0 || end > 1 << 40 {
+            return None;
+        }
+        if let Some((_, n)) = self.translate_gpu_va(va, len as u64) {
+            return Some((usize::try_from(n).ok()?, true));
+        }
+        let next = maps.range(va..end).next().map_or(end, |(&base, _)| base);
+        Some((usize::try_from(next.checked_sub(va)?).ok()?, false))
+    }
+
     /// Creates an unbound [`OwnedNvGpuAsView`] where every translation returns `None`.
     #[must_use]
     pub const fn unbound() -> Self {
@@ -9498,6 +9513,9 @@ use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         // OwnedNvGpuAsView snapshot must match NvGpuAsView 1:1 on every mapped & fail-closed edge.
         let owned = st.snapshot_as_view(Some(as_fd));
+        assert_eq!(owned.dma_segment(gpu_base - 512, 1024), Some((512, false)));
+        assert_eq!(owned.dma_segment(gpu_base, 512), Some((512, true)));
+        assert_eq!(OwnedNvGpuAsView::unbound().dma_segment(gpu_base, 1), None);
         for &(va, len) in &[
             (gpu_base, 0x100),
             (gpu_base + 0x1800, 0x800),

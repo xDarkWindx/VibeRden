@@ -483,6 +483,18 @@ struct ReplayGpuBus<'a> {
 }
 
 impl GpuMemoryBus for ReplayGpuBus<'_> {
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        let seg = self
+            .space
+            .translate_span(va, ByteLen::new(to_u64(len)))
+            .ok()?
+            .next()?;
+        Some((
+            usize::try_from(seg.len().get()).ok()?,
+            matches!(seg, viberden_types::SpanSegment::Mapped { .. }),
+        ))
+    }
+
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         if dst.is_empty() {
             return Ok(());

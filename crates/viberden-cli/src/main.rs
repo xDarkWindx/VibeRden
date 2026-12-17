@@ -7,6 +7,7 @@ mod args;
 mod control_server;
 mod frame_stream;
 mod gamepad;
+mod host_crash;
 mod host_romfs;
 pub(crate) mod host_sd_fs;
 mod inspect;
@@ -163,6 +164,7 @@ fn install_panic_log_hook(cli_args: &[String]) {
     let Some(path) = extract_log_file_arg(cli_args) else {
         return;
     };
+    host_crash::install(path.clone());
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         session_log::append_panic_line(&path, &info.to_string());

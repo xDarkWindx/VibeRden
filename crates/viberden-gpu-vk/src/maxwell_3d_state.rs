@@ -9,7 +9,7 @@ use std::ops::BitOr;
 
 use ash::vk::{self, AccessFlags as Acc, ImageLayout as Lay, PipelineStageFlags as Stg};
 use viberden_gpu_core::PixelFormat;
-use viberden_shader::{ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
+use viberden_shader::{ShaderIsa, ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
 
 use crate::VkBackendError as E;
 use crate::VkHeadlessContext;
@@ -239,6 +239,8 @@ pub struct RasterizerState {
     pub user_clip_enable: u8,
     /// Tessellation patch control points (`PATCH_VERTICES`, `1..=32` when tessellation is active).
     pub patch_control_points: u32,
+    /// Guest shader ISA (`Maxwell` on Switch 1, `Ampere` on Switch 2).
+    pub shader_isa: ShaderIsa,
 }
 
 /// Depth comparison operator for [`DepthState`].
@@ -1610,7 +1612,7 @@ impl ResidentTextureImage {
 mod tests {
     use ash::vk;
     use viberden_gpu_core::PixelFormat;
-    use viberden_shader::{ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
+    use viberden_shader::{ShaderIsa, ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
 
     use super::{
         BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
@@ -2141,6 +2143,7 @@ mod tests {
                 fs_unnormalized_tex_mask: 0,
                 user_clip_enable: 0,
                 patch_control_points: 0,
+                shader_isa: ShaderIsa::Maxwell,
             }
         );
         let d_off_a = super::DepthState {

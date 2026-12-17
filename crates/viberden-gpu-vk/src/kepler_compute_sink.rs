@@ -16,7 +16,7 @@ use viberden_gpu_core::GpuVAddrRange;
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, GpuExecError, GpuMemoryBus,
     KeplerComputeDispatchSnapshot, KeplerComputeSink, QmdConstBuffer, QmdDescriptor,
-    QmdSamplerIndex, block_linear_footprint_bytes, swizzle_subrect,
+    QmdSamplerIndex, block_linear_footprint_bytes, swizzle_subrect_with_gob_swap,
 };
 use viberden_hw_spec::maxwell::{TicDescriptor, TicHeaderVersion, TscDescriptor};
 use viberden_policy::PolicySet;
@@ -24,9 +24,9 @@ use viberden_shader::ir::{StorageImageBinding, StorageImageDim, StorageImageForm
 use viberden_shader::ir::{handle_word_offsets, read_handle};
 use viberden_shader::{
     CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
-    MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderStage, TRANSLATOR_REVISION, TexTarget,
-    Texture2dBinding, TranslateConfig, cbuf_descriptor_binding, hash_spirv_words,
-    translate_maxwell_parts,
+    MaxwellHeader, MaxwellSphType, ResourceInfo, ShaderIsa, ShaderStage, TRANSLATOR_REVISION,
+    TexTarget, Texture2dBinding, TranslateConfig, cbuf_descriptor_binding, hash_spirv_words,
+    translate_ampere_compute_to_spirv, translate_maxwell_parts,
 };
 use viberden_types::{ByteLen, GpuFenceSeq, GpuVAddr};
 
@@ -38,9 +38,9 @@ use crate::maxwell_3d::{
 };
 use crate::maxwell_3d_sink::{
     SsboWritebackEntry, StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
-    fetch_maxwell_sass_bundles, fetch_stage_ssbos, for_each_changed_byte_span,
-    read_tic_texture_data, record_ssbo_alias_reject, reject_overlapping_writable_ssbos,
-    span_to_gpu_range,
+    fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles, fetch_stage_ssbos,
+    for_each_changed_byte_span, read_tic_texture_data_with_gob_swap, record_ssbo_alias_reject,
+    reject_overlapping_writable_ssbos, span_to_gpu_range, tic_format_info,
 };
 use crate::maxwell_3d_state::{Maxwell3dAddressMode, Maxwell3dSamplerConfig};
 use crate::resources::{VkBufferEntry, create_2d_image_and_mem, dev_handles};
@@ -564,12 +564,12 @@ fn fetch_compute_storage_images(
         )?;
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
-        if tic.format.format_info().is_none_or(|i| i.is_compressed) {
+        if tic_format_info(tic.format).is_none_or(|i| i.is_compressed) {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_storage_image_format",
             });
         }
-        let decoded = read_tic_texture_data(&tic, bus)?;
+        let decoded = read_tic_texture_data_with_gob_swap(&tic, snapshot.is_ampere_shader, bus)?;
         validate_compute_tic_view(&tic, &decoded)?;
         let bpp = validate_storage_image_format_compat(img.format, decoded.vk_format)?;
         let row_bytes = decoded
@@ -741,7 +741,7 @@ fn fetch_compute_textures_2d_with_counter(
                 op: "kepler_compute_unnormalized_texture_coords",
             });
         }
-        if tic.format.format_info().is_none_or(|i| i.is_compressed) {
+        if tic_format_info(tic.format).is_none_or(|i| i.is_compressed) {
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampled_texture_target",
             });
@@ -751,7 +751,7 @@ fn fetch_compute_textures_2d_with_counter(
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
         }
-        let decoded = read_tic_texture_data(&tic, bus)?;
+        let decoded = read_tic_texture_data_with_gob_swap(&tic, snapshot.is_ampere_shader, bus)?;
         validate_compute_tic_view(&tic, &decoded)?;
         let row_bytes = u32::try_from(
             decoded
@@ -778,9 +778,19 @@ fn fetch_compute_textures_2d_with_counter(
     Ok((reqs, ranges))
 }
 
+#[cfg(test)]
 pub(crate) fn write_storage_image_readback_to_bus(
     wb: &StorageImageWriteback,
     pixels: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    write_storage_image_readback_to_bus_with_gob_swap(wb, pixels, false, bus)
+}
+
+pub(crate) fn write_storage_image_readback_to_bus_with_gob_swap(
+    wb: &StorageImageWriteback,
+    pixels: &[u8],
+    turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let row_bytes = usize::try_from(wb.width)
@@ -842,7 +852,7 @@ pub(crate) fn write_storage_image_readback_to_bus(
             pitch_linear: row_bytes_u32,
             reverse_linear_rows: false,
         };
-        swizzle_subrect(&mut swizzled, pixels, rect)
+        swizzle_subrect_with_gob_swap(&mut swizzled, pixels, rect, turing_gob_swap)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_swizzle"))?;
         bus.write_gpu(wb.tic.address, &swizzled)
     }
@@ -853,6 +863,7 @@ fn write_compute_readbacks_to_bus(
     ssbo_readbacks: &[(u32, Vec<u8>)],
     image_writebacks: &[StorageImageWriteback],
     image_readbacks: &[(u32, Vec<u8>)],
+    turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     for (binding, bytes) in ssbo_readbacks {
@@ -871,7 +882,7 @@ fn write_compute_readbacks_to_bus(
     }
     for (binding, pixels) in image_readbacks {
         if let Some(wb) = image_writebacks.iter().find(|e| e.binding == *binding) {
-            write_storage_image_readback_to_bus(wb, pixels, bus)?;
+            write_storage_image_readback_to_bus_with_gob_swap(wb, pixels, turing_gob_swap, bus)?;
         }
     }
     Ok(())
@@ -2003,6 +2014,7 @@ const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ComputeTranslateCacheKey {
+    isa: ShaderIsa,
     code_hash: u64,
     code_len: usize,
     caps_bits: u64,
@@ -2180,14 +2192,16 @@ impl VkKeplerComputeSink {
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
+        isa: ShaderIsa,
     ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
-        self.translate_compute_cached_with_tex_masks(qmd, code, 0, 0, 0)
+        self.translate_compute_cached_with_tex_masks(qmd, code, isa, 0, 0, 0)
     }
 
     fn translate_compute_cached_with_tex_masks(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
+        isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
         sampled_buffer_tex_mask: u128,
@@ -2195,6 +2209,7 @@ impl VkKeplerComputeSink {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
             .saturating_add(u64::from(qmd.shader_local_memory_high_size));
         let key = ComputeTranslateCacheKey {
+            isa,
             code_hash: crate::maxwell_3d::fnv1a_64(code),
             code_len: code.len(),
             caps_bits: pack_compute_caps_bits(&self.translate_config.device_caps),
@@ -2214,12 +2229,21 @@ impl VkKeplerComputeSink {
             self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
             return Ok(cached.clone());
         }
-        let header = synthesize_compute_header(qmd);
         let mut translate_config = build_compute_translate_config(&self.translate_config, qmd);
+        translate_config.isa = isa;
         translate_config.uint_tex_mask = uint_tex_mask;
         translate_config.sint_tex_mask = sint_tex_mask;
         translate_config.sampled_buffer_tex_mask = sampled_buffer_tex_mask;
-        let tr = match translate_maxwell_parts(&header, code, &translate_config) {
+        let translated = match isa {
+            ShaderIsa::Maxwell => {
+                let header = synthesize_compute_header(qmd);
+                translate_maxwell_parts(&header, code, &translate_config)
+            }
+            ShaderIsa::Ampere => {
+                translate_ampere_compute_to_spirv(code, local_memory_size, &translate_config)
+            }
+        };
+        let tr = match translated {
             Ok(tr) => tr,
             Err(e) => {
                 self.last_vk_error = Some(e.to_string());
@@ -2414,8 +2438,17 @@ impl KeplerComputeSink for VkKeplerComputeSink {
     ) -> Result<(), GpuExecError> {
         let _ = self.ensure_worker()?;
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
-        let code = fetch_maxwell_sass_bundles(snapshot.program_address, bus)?;
-        let tr = self.translate_compute_cached(&snapshot.qmd, &code)?;
+        let isa = if snapshot.is_ampere_shader {
+            ShaderIsa::Ampere
+        } else {
+            ShaderIsa::Maxwell
+        };
+        let code = if snapshot.is_ampere_shader {
+            fetch_ampere_sass_instructions(snapshot.program_address, bus)?
+        } else {
+            fetch_maxwell_sass_bundles(snapshot.program_address, bus)?
+        };
+        let tr = self.translate_compute_cached(&snapshot.qmd, &code, isa)?;
 
         let cbufs = fetch_compute_cbufs_with_counter(
             &tr.resources,
@@ -2457,6 +2490,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             self.translate_compute_cached_with_tex_masks(
                 &snapshot.qmd,
                 &code,
+                isa,
                 uint_tex_mask,
                 sint_tex_mask,
                 0,
@@ -2537,6 +2571,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             &ssbo_readbacks,
             &image_writebacks,
             &image_readbacks,
+            snapshot.is_ampere_shader,
             bus,
         )?;
         self.dispatches_executed = self.dispatches_executed.saturating_add(1);
@@ -2833,6 +2868,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         assert!(matches!(
             sink.dispatch(&snap_unmapped, &mut bus),
@@ -2878,6 +2914,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         assert_eq!(
             sink.dispatch(&snap_alias, &mut bus),
@@ -2963,6 +3000,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
 
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
@@ -3107,6 +3145,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let bad_dim_img = StorageImageBinding {
             binding: 224,
@@ -3416,6 +3455,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let ro_img = StorageImageBinding {
             binding: 224,
@@ -3608,6 +3648,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
 
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
@@ -3912,6 +3953,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let tex_b = Texture2dBinding {
             binding: 96,
@@ -4034,6 +4076,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
         let img = StorageImageBinding {
@@ -4101,6 +4144,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let cb0 = vec![(ShaderStage::Compute, 0u32, vec![0u8; 16])];
         let limits = ComputeDeviceLimits::default();
@@ -4217,6 +4261,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             validation: true,
@@ -4252,24 +4297,32 @@ mod tests {
         let qmd_1 = sample_qmd([1, 1, 1], [1, 1, 1], 0);
         let qmd_2 = sample_qmd([1, 1, 1], [2, 1, 1], 0);
 
-        let t1 = sink.translate_compute_cached(&qmd_1, &code_a).unwrap();
+        let t1 = sink
+            .translate_compute_cached(&qmd_1, &code_a, ShaderIsa::Maxwell)
+            .unwrap();
         assert_eq!(sink.translation_cache_misses(), 1);
         assert_eq!(sink.translation_cache_hits(), 0);
 
         // Identical code + QMD local_size hits cache.
-        let t2 = sink.translate_compute_cached(&qmd_1, &code_a).unwrap();
+        let t2 = sink
+            .translate_compute_cached(&qmd_1, &code_a, ShaderIsa::Maxwell)
+            .unwrap();
         assert_eq!(sink.translation_cache_misses(), 1);
         assert_eq!(sink.translation_cache_hits(), 1);
         assert_eq!(t1.spirv, t2.spirv);
 
         // Different local_size misses cache and patches new LocalSize.
-        let t3 = sink.translate_compute_cached(&qmd_2, &code_a).unwrap();
+        let t3 = sink
+            .translate_compute_cached(&qmd_2, &code_a, ShaderIsa::Maxwell)
+            .unwrap();
         assert_eq!(sink.translation_cache_misses(), 2);
         assert_eq!(sink.translation_cache_hits(), 1);
         assert_ne!(t1.spirv, t3.spirv);
 
         // Different code bytes miss cache.
-        let _t4 = sink.translate_compute_cached(&qmd_1, &code_b).unwrap();
+        let _t4 = sink
+            .translate_compute_cached(&qmd_1, &code_b, ShaderIsa::Maxwell)
+            .unwrap();
         assert_eq!(sink.translation_cache_misses(), 3);
         assert_eq!(sink.translation_cache_hits(), 1);
 
@@ -4281,8 +4334,12 @@ mod tests {
         qmd_lm64.shader_local_memory_low_size = 64;
         let ldl_u32 = (0xEF40u64 << 48) | (4u64 << 48) | PRED_PT | (255u64 << 8);
         let code_ldl = pack_bundles(&[ldl_u32, enc_exit()]);
-        let lm16 = sink.translate_compute_cached(&qmd_lm16, &code_ldl).unwrap();
-        let lm64 = sink.translate_compute_cached(&qmd_lm64, &code_ldl).unwrap();
+        let lm16 = sink
+            .translate_compute_cached(&qmd_lm16, &code_ldl, ShaderIsa::Maxwell)
+            .unwrap();
+        let lm64 = sink
+            .translate_compute_cached(&qmd_lm64, &code_ldl, ShaderIsa::Maxwell)
+            .unwrap();
         assert_eq!(sink.translation_cache_misses(), 5);
         assert_eq!(lm16.resources.local_mem_words, 4);
         assert_eq!(lm64.resources.local_mem_words, 16);
@@ -4325,7 +4382,9 @@ mod tests {
         for i in 0..=MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES {
             let dim = u16::try_from(i + 1).unwrap();
             let qmd_i = sample_qmd([1, 1, 1], [dim, 1, 1], 0);
-            let _ = sink.translate_compute_cached(&qmd_i, &code_a).unwrap();
+            let _ = sink
+                .translate_compute_cached(&qmd_i, &code_a, ShaderIsa::Maxwell)
+                .unwrap();
         }
         assert_eq!(
             sink.translation_cache.len(),
@@ -4493,6 +4552,7 @@ mod tests {
             local_memory_base: GpuVAddr::new(0),
             local_memory_window: 0,
             bindless_cb_slot: 0,
+            is_ampere_shader: false,
         };
 
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
@@ -4539,7 +4599,9 @@ mod tests {
 
         let code = pack_bundles(&[enc_mov32i(0, 1), enc_exit()]);
         let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
-        let tr = sink.translate_compute_cached(&qmd, &code).unwrap();
+        let tr = sink
+            .translate_compute_cached(&qmd, &code, ShaderIsa::Maxwell)
+            .unwrap();
         let mut found_local_size = None;
         let mut idx = 5usize;
         while let Some(&head) = tr.spirv.get(idx) {
@@ -4560,5 +4622,88 @@ mod tests {
             idx = idx.saturating_add(wc);
         }
         assert_eq!(found_local_size, Some([8, 4, 2]));
+    }
+
+    #[test]
+    fn switch2_ampere_compute_dispatch_ssbo_writeback() {
+        use viberden_shader::frontend::ampere::pack_instructions;
+
+        const fn pt_w0(op12: u32, dst: u8, src0: u8) -> u32 {
+            (op12 & 0xFFF) | (7 << 12) | ((dst as u32) << 16) | ((src0 as u32) << 24)
+        }
+        const fn enc_uldc64(udst: u8, bank: u8, byte_off: u16) -> [u32; 4] {
+            let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+            let w2 = 5u32 << 9; // width = B64
+            [pt_w0(0xAB9, udst & 0x3F, 63), w1, w2, 0]
+        }
+        const fn enc_ampere_mov32i(dst: u8, imm: u32) -> [u32; 4] {
+            [pt_w0(0x802, dst, 0), imm, 0xF << 8, 0]
+        }
+        const fn enc_stg_uniform_b32(idx_reg: u8, data_reg: u8, base_ur: u8, off24: i32) -> [u32; 4] {
+            let off = off24.cast_unsigned() & 0xFF_FFFF;
+            let w1 = (data_reg as u32) | (off << 8);
+            let w2 = (base_ur as u32 & 0x3F) | (1 << 8) | (4 << 9) | (1 << 27);
+            [pt_w0(0x986, 0, idx_reg), w1, w2, 0]
+        }
+        const fn enc_ampere_exit() -> [u32; 4] {
+            [pt_w0(0x94D, 0, 0), 0, 7 << 23, 0]
+        }
+
+        // Ampere SM86 compute shader:
+        //   ULDC.64 UR0:UR1, c[0][0x00]  (64-bit SSBO pointer)
+        //   MOV32I  R4, 0xCAFE_BABE
+        //   STG.E   [UR0 + RZ + 0], R4
+        //   EXIT
+        let code = pack_instructions(&[
+            enc_uldc64(0, 0, 0x00),
+            enc_ampere_mov32i(4, 0xCAFE_BABE),
+            enc_stg_uniform_b32(255, 4, 0, 0),
+            enc_ampere_exit(),
+        ]);
+
+        let prog_va = 0x10_0000u64;
+        let cb0_va = 0x20_0000u64;
+        let ssbo_va = 0x30_0000u64;
+
+        let mut bus = SparseBus::default();
+        bus.write_bytes(prog_va, &code);
+        bus.map_zero(cb0_va, 64);
+        bus.write_bytes(cb0_va, &ssbo_va.to_le_bytes());
+        bus.map_zero(ssbo_va, 64);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.version = QmdVersion::V3_0;
+        qmd.qmd_major_version = 3;
+        qmd.qmd_version = 0;
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            valid: true,
+            address: GpuVAddr::new(cb0_va),
+            size: 64,
+        };
+
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x05_0000),
+            qmd,
+            program_address: GpuVAddr::new(prog_va),
+            tex_header_pool: ComputeDescriptorPool::default(),
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::ZERO,
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: true,
+        };
+
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.dispatch(&snap, &mut bus).unwrap();
+
+        assert_eq!(bus.read_bytes(ssbo_va, 4), 0xCAFE_BABEu32.to_le_bytes());
+        assert_eq!(bus.read_bytes(ssbo_va + 4, 4), 0u32.to_le_bytes());
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(report.warning_count, 0, "{:?}", report.messages);
     }
 }

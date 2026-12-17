@@ -24,9 +24,9 @@ use viberden_session::{DisplayConfig, Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
-    MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderCacheKey, ShaderError, ShaderStage,
-    SsboBinding, TranslateConfig, TranslateResult, build_binding_plan, resolve_descriptor_binding,
-    translate_maxwell_to_spirv, validate_spirv_structure,
+    MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderCacheKey, ShaderError, ShaderIsa,
+    ShaderStage, SsboBinding, TranslateConfig, TranslateResult, build_binding_plan,
+    resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
 };
 use viberden_types::{ContentEpoch, GpuFenceSeq, PageIndex};
 
@@ -1381,6 +1381,27 @@ pub const fn map_tic_format_to_vk(
         0x29 if !srgb && matches!((c0, c1), (ComponentType::Uint, ComponentType::Unorm)) => {
             Ok(vk::Format::D32_SFLOAT)
         }
+        // Switch 2 shadow depth X8Z24 (TIC format 42 / 0x2A, Vibeden commit 040a1788):
+        // bits [23:0] hold UNORM24 depth (same bit layout as S8Z24), converted to D32_SFLOAT on
+        // CPU upload so both NVIDIA and AMD remain valid without native D24 support.
+        0x2A if !srgb
+            && matches!(
+                (c0, c1, c2, c3),
+                (
+                    ComponentType::Unorm,
+                    ComponentType::Unorm | ComponentType::Uint,
+                    ComponentType::Unorm,
+                    ComponentType::Unorm,
+                ) | (
+                    ComponentType::Unorm,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                    ComponentType::Uint,
+                )
+            ) =>
+        {
+            Ok(vk::Format::D32_SFLOAT)
+        }
         0x2B if !srgb && matches!((c0, c1), (ComponentType::Unorm, ComponentType::Uint)) => {
             Ok(vk::Format::D32_SFLOAT)
         }
@@ -1495,7 +1516,7 @@ pub const fn is_bc_vk_format(format: vk::Format) -> bool {
 #[must_use]
 pub const fn tic_format_aspect(format: TextureFormat) -> vk::ImageAspectFlags {
     match format.raw() {
-        0x29 | 0x2B | 0x2F | 0x30 | 0x3A => vk::ImageAspectFlags::DEPTH,
+        0x29 | 0x2A | 0x2B | 0x2F | 0x30 | 0x3A => vk::ImageAspectFlags::DEPTH,
         _ => vk::ImageAspectFlags::COLOR,
     }
 }
@@ -1533,6 +1554,7 @@ pub struct Maxwell3dTessellationStages<'a> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Maxwell3dPipelineKey {
     pub binding_plan_version: u32,
+    pub isa: ShaderIsa,
     pub vs_cache_key: ShaderCacheKey,
     pub tcs_cache_key: Option<ShaderCacheKey>,
     pub tes_cache_key: Option<ShaderCacheKey>,
@@ -3034,6 +3056,26 @@ pub(crate) fn build_vertex_input_types_from_layout(
     out
 }
 
+pub(crate) const fn canonical_alpha_test(
+    alpha_test: Option<viberden_shader::AlphaTestConfig>,
+) -> Option<viberden_shader::AlphaTestConfig> {
+    match alpha_test {
+        None
+        | Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Always,
+            ..
+        }) => None,
+        Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Never,
+            ..
+        }) => Some(viberden_shader::AlphaTestConfig {
+            func: viberden_shader::AlphaTestFunc::Never,
+            ref_bits: 0,
+        }),
+        Some(cfg) => Some(cfg),
+    }
+}
+
 /// Builds a per-stage [`TranslateConfig`] for Vertex, `TessControl`, `TessEval`, or Geometry stages,
 /// applying last-geometry-stage clip/depth/swizzle/point-size adjustments ONLY when
 /// `stage == last_geo_stage` (`#304 [D2]`).
@@ -3045,6 +3087,7 @@ pub(crate) fn stage_translate_config(
     topology: Maxwell3dTopology,
 ) -> TranslateConfig {
     let mut cfg = *base;
+    cfg.isa = rast.shader_isa;
     cfg.y_negate = rast.y_negate;
     cfg.unnormalized_tex_mask = match stage {
         ShaderStage::Vertex => rast.vs_unnormalized_tex_mask,
@@ -3213,10 +3256,12 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         }
         None => None,
     };
+    let canonical_at = canonical_alpha_test(rasterizer_state.alpha_test);
     let mut fs_cfg = translate_config_for_rts(translate_config, target_formats);
+    fs_cfg.isa = rasterizer_state.shader_isa;
     fs_cfg.invert_point_coord_y = rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
-    fs_cfg.alpha_test = rasterizer_state.alpha_test;
+    fs_cfg.alpha_test = canonical_at;
     fs_cfg.lower_left_frag_coord_height_bits = rasterizer_state.lower_left_frag_coord_height_bits;
     fs_cfg.y_negate = rasterizer_state.y_negate;
     fs_cfg.mandated_early_z = rasterizer_state.mandated_early_z;
@@ -3231,6 +3276,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     let fs_cache_key = compute_shader_cache_key(fs_bytecode, ShaderStage::Fragment, &fs_cfg)?;
     Ok(Maxwell3dPipelineKey {
         binding_plan_version: BINDING_PLAN_VERSION,
+        isa: rasterizer_state.shader_isa,
         vs_cache_key,
         tcs_cache_key: ctrl_cache_key,
         tes_cache_key: eval_cache_key,
@@ -3249,6 +3295,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
             .collect(),
         rasterizer_state: RasterizerState {
             polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
+            alpha_test: canonical_at,
             ..rasterizer_state
         },
         sample_count,
@@ -3280,6 +3327,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) translate_config: &'a TranslateConfig,
     pub(crate) depth_d24_early_z: DepthD24EarlyZMode,
     pub(crate) sample_count: Maxwell3dSampleCount,
+    pub(crate) isa: ShaderIsa,
 }
 
 fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -3552,7 +3600,7 @@ fn translate_optional_stage(
     let Some(bytes) = bytecode else {
         return Ok(None);
     };
-    let res = translate_maxwell_to_spirv(bytes, cfg).map_err(E::Shader)?;
+    let res = translate_to_spirv(bytes, cfg).map_err(E::Shader)?;
     if res.stage != expected_stage {
         return Err(E::Shader(ShaderError::UnsupportedStage(res.stage)));
     }
@@ -3747,38 +3795,42 @@ fn translate_pre_frag_stages(
         inputs.rasterizer_state,
         inputs.topology,
     );
+    vs_cfg.isa = inputs.isa;
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
     let vs = match lookup_pretranslated_stage(inputs.vs_bytecode, ShaderStage::Vertex, &vs_cfg) {
         Some(tr) => tr,
-        None => translate_maxwell_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
+        None => translate_to_spirv(inputs.vs_bytecode, &vs_cfg).map_err(E::Shader)?,
     };
     if vs.stage != ShaderStage::Vertex {
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
     validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
-    let ctrl_cfg = stage_translate_config(
+    let mut ctrl_cfg = stage_translate_config(
         inputs.translate_config,
         ShaderStage::TessControl,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
     );
+    ctrl_cfg.isa = inputs.isa;
     let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg)?;
-    let eval_cfg = stage_translate_config(
+    let mut eval_cfg = stage_translate_config(
         inputs.translate_config,
         ShaderStage::TessEval,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
     );
+    eval_cfg.isa = inputs.isa;
     let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
-    let gs_cfg = stage_translate_config(
+    let mut gs_cfg = stage_translate_config(
         inputs.translate_config,
         ShaderStage::Geometry,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
     );
+    gs_cfg.isa = inputs.isa;
     let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
     // Validate programmable PointSize on the last active geometry stage (`GS > TES > VS`, [B3]).
     let last_geo_outputs = select_last_geo_output_attrs(
@@ -3869,10 +3921,11 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     let pre = translate_pre_frag_stages(inputs, last_geo)?;
 
     let mut fs_cfg = translate_config_for_rts(inputs.translate_config, inputs.target_formats);
+    fs_cfg.isa = inputs.isa;
     fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
-    fs_cfg.alpha_test = inputs.rasterizer_state.alpha_test;
+    fs_cfg.alpha_test = canonical_alpha_test(inputs.rasterizer_state.alpha_test);
     fs_cfg.lower_left_frag_coord_height_bits =
         inputs.rasterizer_state.lower_left_frag_coord_height_bits;
     fs_cfg.y_negate = inputs.rasterizer_state.y_negate;
@@ -3888,7 +3941,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     let fs_res =
         match lookup_pretranslated_stage(inputs.fs_bytecode, ShaderStage::Fragment, &fs_cfg) {
             Some(tr) => tr,
-            None => translate_maxwell_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?,
+            None => translate_to_spirv(inputs.fs_bytecode, &fs_cfg).map_err(E::Shader)?,
         };
     if fs_res.stage != ShaderStage::Fragment {
         return Err(E::Shader(ShaderError::UnsupportedStage(fs_res.stage)));
@@ -24552,5 +24605,180 @@ mod tests {
             "currently bound sampler must not be evicted"
         );
         session.finish().unwrap();
+    }
+
+    #[test]
+    fn switch2_pipeline_key_distinguishes_shader_isa_and_normalizes_alpha_test_ref() {
+        use viberden_shader::{AlphaTestConfig, AlphaTestFunc, ShaderIsa};
+
+        let vs = vs_passthrough_pos();
+        let fs = fs_solid_color(1.0, 0.0, 0.0, 1.0);
+        let lim = test_device_limits();
+        let tc = viberden_shader::TranslateConfig::default();
+        let vl = pos_only_layout();
+        let fmts = [MaxwellRtFormat::A8B8G8R8Unorm];
+        let blends = [BlendState::default()];
+
+        // 1. ShaderIsa::Maxwell vs ShaderIsa::Ampere must never collide in Maxwell3dPipelineKey.
+        let k_maxwell = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                shader_isa: ShaderIsa::Maxwell,
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        let k_ampere = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                shader_isa: ShaderIsa::Ampere,
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        assert_eq!(k_maxwell.isa, ShaderIsa::Maxwell);
+        assert_eq!(k_ampere.isa, ShaderIsa::Ampere);
+        assert_ne!(k_maxwell, k_ampere);
+        assert_ne!(k_maxwell.vs_cache_key, k_ampere.vs_cache_key);
+        assert_ne!(k_maxwell.fs_cache_key, k_ampere.fs_cache_key);
+
+        // 2. alpha_test_ref must be normalized/zeroed when alpha test is disabled (Always/Never)
+        //    to prevent shader rebuild storms on Switch 2 (Vibeden commit 0b1ba0db).
+        let k_at_always_a = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                alpha_test: Some(AlphaTestConfig {
+                    func: AlphaTestFunc::Always,
+                    ref_bits: 0.25_f32.to_bits(),
+                }),
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        let k_at_always_b = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                alpha_test: Some(AlphaTestConfig {
+                    func: AlphaTestFunc::Always,
+                    ref_bits: 0.75_f32.to_bits(),
+                }),
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        assert_eq!(k_at_always_a, k_maxwell);
+        assert_eq!(k_at_always_b, k_maxwell);
+        assert_eq!(k_at_always_a.rasterizer_state.alpha_test, None);
+
+        let k_at_never_a = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                alpha_test: Some(AlphaTestConfig {
+                    func: AlphaTestFunc::Never,
+                    ref_bits: 0.25_f32.to_bits(),
+                }),
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        let k_at_never_b = compute_pipeline_key(
+            &vs,
+            &fs,
+            &fmts,
+            MaxwellDepthFormat::D32SfloatS8Uint,
+            Maxwell3dTopology::TriangleList,
+            &vl,
+            DepthState::default(),
+            StencilState::default(),
+            &blends,
+            RasterizerState {
+                alpha_test: Some(AlphaTestConfig {
+                    func: AlphaTestFunc::Never,
+                    ref_bits: 0.75_f32.to_bits(),
+                }),
+                ..RasterizerState::default()
+            },
+            &lim,
+            &tc,
+        )
+        .unwrap();
+        assert_eq!(k_at_never_a, k_at_never_b);
+        assert_eq!(
+            k_at_never_a.rasterizer_state.alpha_test,
+            Some(AlphaTestConfig {
+                func: AlphaTestFunc::Never,
+                ref_bits: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn switch2_tic_format_42_x8z24_maps_to_depth() {
+        use super::{map_tic_format_to_vk, tic_format_aspect};
+        use viberden_hw_spec::maxwell::{ComponentType, TextureFormat};
+
+        let u = ComponentType::Unorm;
+        let ui = ComponentType::Uint;
+        let tf = TextureFormat::from_raw(42).unwrap();
+        assert_eq!(tf.raw(), 0x2A);
+        assert_eq!(tic_format_aspect(tf), vk::ImageAspectFlags::DEPTH);
+        for ct in [[u, u, u, u], [u, ui, ui, ui], [u, ui, u, u]] {
+            assert_eq!(
+                map_tic_format_to_vk(tf, ct, false),
+                Ok(vk::Format::D32_SFLOAT)
+            );
+            assert!(map_tic_format_to_vk(tf, ct, true).is_err());
+        }
+        assert!(map_tic_format_to_vk(tf, [ui, ui, ui, ui], false).is_err());
     }
 }

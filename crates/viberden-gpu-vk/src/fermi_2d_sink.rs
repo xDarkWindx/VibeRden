@@ -16,7 +16,8 @@ use ash::vk;
 use viberden_gpu_core::maxwell::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, Fermi2dBlitSink, Fermi2dFilter, Fermi2dOperation,
     Fermi2dOrigin, Fermi2dRect, Fermi2dSurface, Fermi2dSurfaceLayout, GpuExecError, GpuMemoryBus,
-    Maxwell2dBlitOp, block_linear_footprint_bytes, swizzle_subrect, unswizzle_subrect,
+    Maxwell2dBlitOp, block_linear_footprint_bytes, swizzle_subrect_with_gob_swap,
+    unswizzle_subrect_with_gob_swap,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_types::GpuVAddr;
@@ -298,6 +299,15 @@ pub(crate) fn read_fermi2d_surface_layer(
     bpp: u32,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
+    read_fermi2d_surface_layer_with_gob_swap(surf, bpp, false, bus)
+}
+
+pub(crate) fn read_fermi2d_surface_layer_with_gob_swap(
+    surf: &Fermi2dSurface,
+    bpp: u32,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
     let row_bytes = surf
         .width
         .checked_mul(bpp)
@@ -373,7 +383,7 @@ pub(crate) fn read_fermi2d_surface_layer(
                 reverse_linear_rows: false,
             };
             let mut out = vec![0u8; total_linear];
-            unswizzle_subrect(&mut out, &swizzled, subrect)?;
+            unswizzle_subrect_with_gob_swap(&mut out, &swizzled, subrect, turing_gob_swap)?;
             Ok(out)
         }
     }
@@ -383,6 +393,16 @@ pub(crate) fn write_fermi2d_surface_layer(
     surf: &Fermi2dSurface,
     bpp: u32,
     linear_pixels: &[u8],
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    write_fermi2d_surface_layer_with_gob_swap(surf, bpp, linear_pixels, false, bus)
+}
+
+pub(crate) fn write_fermi2d_surface_layer_with_gob_swap(
+    surf: &Fermi2dSurface,
+    bpp: u32,
+    linear_pixels: &[u8],
+    turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
     let row_bytes = surf
@@ -457,7 +477,7 @@ pub(crate) fn write_fermi2d_surface_layer(
                 pitch_linear: row_bytes,
                 reverse_linear_rows: false,
             };
-            swizzle_subrect(&mut swizzled, linear_pixels, subrect)?;
+            swizzle_subrect_with_gob_swap(&mut swizzled, linear_pixels, subrect, turing_gob_swap)?;
             bus.write_gpu(surf.address, &swizzled)
         }
     }

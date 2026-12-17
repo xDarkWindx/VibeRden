@@ -290,6 +290,7 @@ impl PoolShared {
                     translate_config: &self.translate_config,
                     depth_d24_early_z: self.depth_d24_early_z,
                     sample_count: self.sample_count,
+                    isa: job.req.rasterizer_state.shader_isa,
                 },
             );
             let _ = self.finish_slot(&job.key, &job.slot, compiled, true);
@@ -636,6 +637,7 @@ impl PipelineCompilePool {
                         translate_config: &self.shared.translate_config,
                         depth_d24_early_z: self.shared.depth_d24_early_z,
                         sample_count: self.shared.sample_count,
+                        isa: rasterizer_state.shader_isa,
                     },
                 );
                 self.shared.finish_slot(&key, &slot, compiled, false)

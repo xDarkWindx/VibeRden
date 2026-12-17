@@ -1941,7 +1941,9 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
 /// Builds a metadata-only [`TicDecodedData`] directly from the 32-byte TIC header without reading
 /// or unswizzling any guest texel memory. Used for `Texture2dBinding::query_only` (`TXQ` size/level
 /// queries) so they never trigger guest RAM reads or false writable-alias conflicts.
-pub(crate) fn decode_tic_metadata_only(tic: &TicDescriptor) -> Result<TicDecodedData, GpuExecError> {
+pub(crate) fn decode_tic_metadata_only(
+    tic: &TicDescriptor,
+) -> Result<TicDecodedData, GpuExecError> {
     let target = map_tic_texture_type(tic.texture_type)?;
     if tic.msaa_mode != MsaaMode::Msaa1x1 {
         return Err(GpuExecError::UnsupportedOp {
@@ -2665,10 +2667,11 @@ impl TextureDecodeCache {
                 }
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
-                let mut decoded =
-                    read_tic_texture_data_with_reader(tic, self.turing_gob_swap, &mut |va, dst| {
-                        read_from_snapshot(base, raw_guest, va, dst)
-                    })?;
+                let mut decoded = read_tic_texture_data_with_reader(
+                    tic,
+                    self.turing_gob_swap,
+                    &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
+                )?;
                 self.misses = self.misses.saturating_add(1);
                 self.insert_entry(
                     key,
@@ -3378,13 +3381,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
 
         let decoded_res = if let Some(c) = cache.as_deref_mut() {
             if let Some(sc) = scratch.as_deref_mut() {
-                c.get_or_decode_with_fast_path(
-                    &tic,
-                    header_words,
-                    bus,
-                    sc,
-                    overlaps_dirty_resident,
-                )
+                c.get_or_decode_with_fast_path(&tic, header_words, bus, sc, overlaps_dirty_resident)
             } else {
                 let mut local_scratch = DrawScratchBuffers::default();
                 c.get_or_decode_with_fast_path(
@@ -5181,10 +5178,7 @@ impl WorkerState {
                     &ResidentDrawRequest {
                         rts,
                         zeta,
-                        fallback_render_extent: (
-                            req.target.width.max(1),
-                            req.target.height.max(1),
-                        ),
+                        fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                         resident_textures,
                         normal_textures: &textures,
                         desc: &desc,
@@ -6154,12 +6148,7 @@ fn pack_dirty_surface_for_guest(
                         pitch_linear: row_bytes,
                         reverse_linear_rows: false,
                     };
-                    swizzle_subrect_with_gob_swap(
-                        &mut swizzled,
-                        &raw_zeta,
-                        rect,
-                        turing_gob_swap,
-                    )?;
+                    swizzle_subrect_with_gob_swap(&mut swizzled, &raw_zeta, rect, turing_gob_swap)?;
                     Ok(swizzled)
                 }
             }
@@ -7884,8 +7873,8 @@ fn fetch_stage_ssbos_with_root_tables(
         if guest_va == 0 {
             // Tegra/Ampere shaders commonly leave optional/disabled SSBO pointers as 0 (NULL);
             // hardware returns 0 on reads and ignores writes rather than faulting the draw/dispatch.
-            let dummy_len = usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096))
-                .unwrap_or(64);
+            let dummy_len =
+                usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096)).unwrap_or(64);
             let dummy_len = (dummy_len.saturating_add(3)) & !3;
             acc.null_slices
                 .push((stage, ssbo.binding, vec![0u8; dummy_len]));
@@ -7939,8 +7928,11 @@ pub(crate) fn find_overlapping_writable_alias_pair(
     bus: &dyn GpuMemoryBus,
 ) -> Result<Option<(usize, usize)>, GpuExecError> {
     for (i, &(range_i, writable_i)) in ranges.iter().enumerate() {
-        for (offset, &(range_j, writable_j)) in
-            ranges.get(i.saturating_add(1)..).unwrap_or(&[]).iter().enumerate()
+        for (offset, &(range_j, writable_j)) in ranges
+            .get(i.saturating_add(1)..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
         {
             if (writable_i || writable_j) && gpu_ranges_alias(range_i, range_j, bus)? {
                 return Ok(Some((i, i.saturating_add(1).saturating_add(offset))));
@@ -9135,27 +9127,23 @@ fn attach_ampere_stage_jump_tables(
     root_tables: Option<&viberden_gpu_core::NativeRootTables>,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
-    viberden_shader::attach_ampere_jump_tables(
-        bytecode,
-        MAXWELL_HEADER_BYTES,
-        |bank, offset| {
-            if NativeRootTables::is_bank(bank) {
-                return read_native_root_table_word(
-                    root_tables,
-                    bank,
-                    offset,
-                    "maxwell3d_jump_table_oob",
-                );
-            }
-            let cb = usize::try_from(bank)
-                .ok()
-                .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
-                .ok_or(GpuExecError::InvalidSurface(
-                    "maxwell3d_missing_jump_table_cbuf",
-                ))?;
-            read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
-        },
-    )
+    viberden_shader::attach_ampere_jump_tables(bytecode, MAXWELL_HEADER_BYTES, |bank, offset| {
+        if NativeRootTables::is_bank(bank) {
+            return read_native_root_table_word(
+                root_tables,
+                bank,
+                offset,
+                "maxwell3d_jump_table_oob",
+            );
+        }
+        let cb = usize::try_from(bank)
+            .ok()
+            .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_missing_jump_table_cbuf",
+            ))?;
+        read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
+    })
 }
 
 /// Appends the jump tables a shader reads from its constant buffers.
@@ -9358,8 +9346,13 @@ fn fetch_stage_graphics_storage_images_diag(
                 "maxwell3d_storage_image_overflow",
             ))?
             .to_vec();
-        acc.ranges
-            .extend(layout.slice_ranges.iter().copied().map(|r| (r, img.writable)));
+        acc.ranges.extend(
+            layout
+                .slice_ranges
+                .iter()
+                .copied()
+                .map(|r| (r, img.writable)),
+        );
         if img.writable {
             acc.writebacks.push(StorageImageWriteback {
                 binding: img.binding,
@@ -11550,11 +11543,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             )?;
             (vs, fs)
         } else {
-            let mut vs = fetch_maxwell_shader_bytecode(
-                cmd.vertex_program.gpu_va,
-                ShaderStage::Vertex,
-                bus,
-            )?;
+            let mut vs =
+                fetch_maxwell_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
             attach_stage_jump_tables(&mut vs, &cmd.const_buffers[0], bus)?;
             let mut fs = if cmd.fragment_program.enabled {
                 fetch_maxwell_shader_bytecode(
@@ -30791,9 +30781,12 @@ mod tests {
         let w = 16u32;
         let h = 16u32;
         let row_bytes = w * 4;
-        let rt_footprint =
-            usize::try_from(block_linear_footprint_bytes(row_bytes, h, 1, 0, 0).unwrap().get())
-                .unwrap();
+        let rt_footprint = usize::try_from(
+            block_linear_footprint_bytes(row_bytes, h, 1, 0, 0)
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
 
         let rt_va = 0x10_0000u64;
         let prog_va = 0x20_0000u64;
@@ -30892,8 +30885,8 @@ mod tests {
             location: 0,
             stream: 0,
             offset: 0,
-            format: 7,   // Float
-            size: 0x01,  // 32_32_32_32
+            format: 7,  // Float
+            size: 0x01, // 32_32_32_32
             bgra: false,
             constant: false,
         }];
@@ -30962,7 +30955,12 @@ mod tests {
         const fn enc_ampere_mov32i(dst: u8, imm: u32) -> [u32; 4] {
             [pt_w0(0x802, dst, 0), imm, 0xF << 8, 0]
         }
-        const fn enc_stg_uniform_b32(idx_reg: u8, data_reg: u8, base_ur: u8, off24: i32) -> [u32; 4] {
+        const fn enc_stg_uniform_b32(
+            idx_reg: u8,
+            data_reg: u8,
+            base_ur: u8,
+            off24: i32,
+        ) -> [u32; 4] {
             let off = off24.cast_unsigned() & 0xFF_FFFF;
             let w1 = (data_reg as u32) | (off << 8);
             let w2 = (base_ur as u32 & 0x3F) | (1 << 8) | (4 << 9) | (1 << 27);
@@ -31331,10 +31329,11 @@ mod tests {
             address: GpuVAddr::new(tic_pool_va),
             limit: 8,
         };
-        cmd.const_buffers[super::BIND_GROUP_STAGE_FRAGMENT][0] = Some(Maxwell3dConstBufferBinding {
-            address: GpuVAddr::new(cb_va),
-            size: 64,
-        });
+        cmd.const_buffers[super::BIND_GROUP_STAGE_FRAGMENT][0] =
+            Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb_va),
+                size: 64,
+            });
 
         let bindings = [
             StorageImageBinding {
@@ -31409,19 +31408,46 @@ mod tests {
         assert_eq!(images.len(), 5);
         assert_eq!(writebacks.len(), 5);
         assert_eq!(
-            (images[0].target, images[0].width, images[0].height, images[0].depth, images[0].array_layers),
+            (
+                images[0].target,
+                images[0].width,
+                images[0].height,
+                images[0].depth,
+                images[0].array_layers
+            ),
             (TexTarget::Color1D, 4, 1, 1, 1)
         );
         assert_eq!(
-            (images[1].target, images[1].width, images[1].height, images[1].depth, images[1].array_layers),
+            (
+                images[1].target,
+                images[1].width,
+                images[1].height,
+                images[1].depth,
+                images[1].array_layers
+            ),
             (TexTarget::ColorArray1D, 4, 1, 1, 2)
         );
         assert_eq!(
-            (images[2].target, images[2].vk_format, images[2].array_layers, images[2].pixels.len()),
-            (TexTarget::ColorArray2D, vk::Format::B10G11R11_UFLOAT_PACK32, 2, 32)
+            (
+                images[2].target,
+                images[2].vk_format,
+                images[2].array_layers,
+                images[2].pixels.len()
+            ),
+            (
+                TexTarget::ColorArray2D,
+                vk::Format::B10G11R11_UFLOAT_PACK32,
+                2,
+                32
+            )
         );
         assert_eq!(
-            (images[3].target, images[3].vk_format, images[3].depth, images[3].pixels.len()),
+            (
+                images[3].target,
+                images[3].vk_format,
+                images[3].depth,
+                images[3].pixels.len()
+            ),
             (TexTarget::Color3D, vk::Format::R16_SFLOAT, 2, 16)
         );
         assert_eq!(

@@ -347,6 +347,11 @@ fn resolve_draw_depth_bias(
     let constant = sanitize(f32::from_bits(offset.depth_bias_bits) * 0.5);
     let clamp = sanitize(f32::from_bits(offset.clamp_bits));
     let slope = sanitize(f32::from_bits(offset.slope_factor_bits));
+    // Depth bias evaluates `m * slope + r * constant` (Vulkan §25.9); when both factors are
+    // zero (including `-0.0`), the offset is identically zero regardless of depth format or clamp.
+    if constant == 0.0 && slope == 0.0 {
+        return (DepthBiasMode::Disabled, DepthBiasParams::default());
+    }
     (
         DepthBiasMode::Enabled,
         DepthBiasParams {
@@ -20164,26 +20169,147 @@ mod tests {
             resolve_draw_depth_bias(Maxwell3dTopology::TriangleList, PolygonMode::Line, off).0,
             DepthBiasMode::Disabled
         );
-        for nan_off in [
+    }
+
+    #[test]
+    fn resolve_draw_depth_bias_zero_factors_and_nan_sanitization() {
+        use super::{DepthBiasMode, PolygonMode, resolve_draw_depth_bias};
+        use viberden_gpu_core::maxwell::Maxwell3dPolygonOffsetState;
+
+        // Zero-factor bias (including `-0.0` and non-zero clamp) is a hardware no-op -> Disabled.
+        for zero_off in [
             Maxwell3dPolygonOffsetState {
-                point_enable: true,
-                depth_bias_bits: f32::NAN.to_bits(),
+                fill_enable: true,
+                depth_bias_bits: (-0.0_f32).to_bits(),
+                slope_factor_bits: (-0.0_f32).to_bits(),
+                clamp_bits: 0.0_f32.to_bits(),
                 ..Maxwell3dPolygonOffsetState::default()
             },
             Maxwell3dPolygonOffsetState {
-                point_enable: true,
-                clamp_bits: f32::NAN.to_bits(),
-                ..Maxwell3dPolygonOffsetState::default()
-            },
-            Maxwell3dPolygonOffsetState {
-                point_enable: true,
-                slope_factor_bits: f32::NAN.to_bits(),
+                fill_enable: true,
+                depth_bias_bits: 0.0_f32.to_bits(),
+                slope_factor_bits: 0.0_f32.to_bits(),
+                clamp_bits: 0.5_f32.to_bits(),
                 ..Maxwell3dPolygonOffsetState::default()
             },
         ] {
             assert_eq!(
+                resolve_draw_depth_bias(
+                    Maxwell3dTopology::TriangleList,
+                    PolygonMode::Fill,
+                    zero_off
+                ),
+                (DepthBiasMode::Disabled, crate::DepthBiasParams::default())
+            );
+        }
+        // Single non-zero factor (constant-only or slope-only) remains Enabled.
+        let const_only = Maxwell3dPolygonOffsetState {
+            fill_enable: true,
+            depth_bias_bits: 4.0_f32.to_bits(),
+            slope_factor_bits: 0.0_f32.to_bits(),
+            clamp_bits: 0.0_f32.to_bits(),
+            ..Maxwell3dPolygonOffsetState::default()
+        };
+        assert_eq!(
+            resolve_draw_depth_bias(
+                Maxwell3dTopology::TriangleList,
+                PolygonMode::Fill,
+                const_only
+            ),
+            (
+                DepthBiasMode::Enabled,
+                crate::DepthBiasParams {
+                    constant_factor_bits: 2.0_f32.to_bits(),
+                    clamp_bits: 0.0_f32.to_bits(),
+                    slope_factor_bits: 0.0_f32.to_bits(),
+                }
+            )
+        );
+        let slope_only = Maxwell3dPolygonOffsetState {
+            fill_enable: true,
+            depth_bias_bits: 0.0_f32.to_bits(),
+            slope_factor_bits: 2.0_f32.to_bits(),
+            clamp_bits: 0.0_f32.to_bits(),
+            ..Maxwell3dPolygonOffsetState::default()
+        };
+        assert_eq!(
+            resolve_draw_depth_bias(
+                Maxwell3dTopology::TriangleList,
+                PolygonMode::Fill,
+                slope_only
+            ),
+            (
+                DepthBiasMode::Enabled,
+                crate::DepthBiasParams {
+                    constant_factor_bits: 0.0_f32.to_bits(),
+                    clamp_bits: 0.0_f32.to_bits(),
+                    slope_factor_bits: 2.0_f32.to_bits(),
+                }
+            )
+        );
+        // Non-finite parameters sanitize to 0.0 (collapsing to Disabled when both factors become 0).
+        for (nan_off, expected) in [
+            (
+                Maxwell3dPolygonOffsetState {
+                    point_enable: true,
+                    depth_bias_bits: f32::NAN.to_bits(),
+                    slope_factor_bits: 1.0_f32.to_bits(),
+                    ..Maxwell3dPolygonOffsetState::default()
+                },
+                (
+                    DepthBiasMode::Enabled,
+                    crate::DepthBiasParams {
+                        constant_factor_bits: 0.0_f32.to_bits(),
+                        clamp_bits: 0.0_f32.to_bits(),
+                        slope_factor_bits: 1.0_f32.to_bits(),
+                    },
+                ),
+            ),
+            (
+                Maxwell3dPolygonOffsetState {
+                    point_enable: true,
+                    depth_bias_bits: 2.0_f32.to_bits(),
+                    clamp_bits: f32::NAN.to_bits(),
+                    ..Maxwell3dPolygonOffsetState::default()
+                },
+                (
+                    DepthBiasMode::Enabled,
+                    crate::DepthBiasParams {
+                        constant_factor_bits: 1.0_f32.to_bits(),
+                        clamp_bits: 0.0_f32.to_bits(),
+                        slope_factor_bits: 0.0_f32.to_bits(),
+                    },
+                ),
+            ),
+            (
+                Maxwell3dPolygonOffsetState {
+                    point_enable: true,
+                    depth_bias_bits: 2.0_f32.to_bits(),
+                    slope_factor_bits: f32::NAN.to_bits(),
+                    ..Maxwell3dPolygonOffsetState::default()
+                },
+                (
+                    DepthBiasMode::Enabled,
+                    crate::DepthBiasParams {
+                        constant_factor_bits: 1.0_f32.to_bits(),
+                        clamp_bits: 0.0_f32.to_bits(),
+                        slope_factor_bits: 0.0_f32.to_bits(),
+                    },
+                ),
+            ),
+            (
+                Maxwell3dPolygonOffsetState {
+                    point_enable: true,
+                    depth_bias_bits: f32::NAN.to_bits(),
+                    slope_factor_bits: f32::NAN.to_bits(),
+                    ..Maxwell3dPolygonOffsetState::default()
+                },
+                (DepthBiasMode::Disabled, crate::DepthBiasParams::default()),
+            ),
+        ] {
+            assert_eq!(
                 resolve_draw_depth_bias(Maxwell3dTopology::PointList, PolygonMode::Fill, nan_off),
-                (DepthBiasMode::Enabled, crate::DepthBiasParams::default())
+                expected
             );
         }
     }

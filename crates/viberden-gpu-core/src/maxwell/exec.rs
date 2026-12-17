@@ -304,6 +304,16 @@ pub trait Fermi2dBlitSink {
         true
     }
 
+    /// Called immediately before the Layer 1 CPU 2D blit fallback reads/writes guest memory,
+    /// allowing resident GPU sinks to land/invalidate overlapping surfaces.
+    fn prepare_cpu_fallback_2d_blit(
+        &mut self,
+        _op: &Maxwell2dBlitOp,
+        _bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
     /// Executes or records a single validated Fermi 2D blit operation.
     fn blit_2d(
         &mut self,
@@ -1401,6 +1411,7 @@ impl MaxwellChannelExecutor {
                                     };
                                 }
                             } else {
+                                sink_2d.prepare_cpu_fallback_2d_blit(&blit, bus)?;
                                 self.execute_blit2d(&blit, bus)?;
                                 stats.blits_2d_cpu_fallback =
                                     stats.blits_2d_cpu_fallback.saturating_add(1);
@@ -2058,10 +2069,21 @@ impl MaxwellChannelExecutor {
         let dst_bpp = render_target_format_bpp(blit.dst.format).ok_or(
             GpuExecError::InvalidSurface("unsupported Fermi 2D dst format"),
         )?;
-        let src_pixels =
-            read_fermi2d_surface_linear(bus, blit.src, src_bpp, self.limits.max_surface_bytes)?;
-        let mut dst_pixels =
-            read_fermi2d_surface_linear(bus, blit.dst, dst_bpp, self.limits.max_surface_bytes)?;
+        let turing_gob_swap = self.puller.is_native_ampere_mode();
+        let src_pixels = read_fermi2d_surface_linear(
+            bus,
+            blit.src,
+            src_bpp,
+            self.limits.max_surface_bytes,
+            turing_gob_swap,
+        )?;
+        let mut dst_pixels = read_fermi2d_surface_linear(
+            bus,
+            blit.dst,
+            dst_bpp,
+            self.limits.max_surface_bytes,
+            turing_gob_swap,
+        )?;
 
         blit_linear_buffers_fixed(&src_pixels, &mut dst_pixels, blit, src_bpp, dst_bpp)?;
 
@@ -2071,6 +2093,7 @@ impl MaxwellChannelExecutor {
             dst_bpp,
             &dst_pixels,
             self.limits.max_surface_bytes,
+            turing_gob_swap,
         )
     }
 }
@@ -2226,8 +2249,8 @@ pub fn execute_blit2d_rect(
     validate_blit_rect(src_rect, src.width, src.height)?;
     validate_blit_rect(dst_rect, dst.width, dst.height)?;
 
-    let src_pixels = read_fermi2d_surface_linear(bus, src, src_bpp, max_surface_bytes)?;
-    let mut dst_pixels = read_fermi2d_surface_linear(bus, dst, dst_bpp, max_surface_bytes)?;
+    let src_pixels = read_fermi2d_surface_linear(bus, src, src_bpp, max_surface_bytes, false)?;
+    let mut dst_pixels = read_fermi2d_surface_linear(bus, dst, dst_bpp, max_surface_bytes, false)?;
 
     blit_linear_buffers(
         &src_pixels,
@@ -2243,7 +2266,7 @@ pub fn execute_blit2d_rect(
         },
     )?;
 
-    write_fermi2d_surface_linear(bus, dst, dst_bpp, &dst_pixels, max_surface_bytes)
+    write_fermi2d_surface_linear(bus, dst, dst_bpp, &dst_pixels, max_surface_bytes, false)
 }
 
 #[derive(Clone, Copy)]
@@ -2452,6 +2475,7 @@ fn read_fermi2d_surface_linear(
     surface: Fermi2dSurface,
     bpp: u32,
     max_surface_bytes: usize,
+    turing_gob_swap: bool,
 ) -> Result<Vec<u8>, GpuExecError> {
     if surface.layer >= surface.depth {
         return Err(GpuExecError::InvalidSurface(
@@ -2512,7 +2536,7 @@ fn read_fermi2d_surface_linear(
             let tiled_len = check_cap(footprint.get(), max_surface_bytes)?;
             let mut tiled = vec![0u8; tiled_len];
             bus.read_gpu(surface.address, &mut tiled)?;
-            unswizzle_subrect(
+            unswizzle_subrect_with_gob_swap(
                 &mut linear,
                 &tiled,
                 BlockLinearSubrect {
@@ -2531,6 +2555,7 @@ fn read_fermi2d_surface_linear(
                     pitch_linear: row_bytes,
                     reverse_linear_rows: false,
                 },
+                turing_gob_swap,
             )?;
             Ok(linear)
         }
@@ -2543,6 +2568,7 @@ fn write_fermi2d_surface_linear(
     bpp: u32,
     linear: &[u8],
     max_surface_bytes: usize,
+    turing_gob_swap: bool,
 ) -> Result<(), GpuExecError> {
     let row_bytes = surface
         .width
@@ -2592,7 +2618,7 @@ fn write_fermi2d_surface_linear(
             let tiled_len = check_cap(footprint.get(), max_surface_bytes)?;
             let mut tiled = vec![0u8; tiled_len];
             bus.read_gpu(surface.address, &mut tiled)?;
-            swizzle_subrect(
+            swizzle_subrect_with_gob_swap(
                 &mut tiled,
                 linear,
                 BlockLinearSubrect {
@@ -2611,6 +2637,7 @@ fn write_fermi2d_surface_linear(
                     pitch_linear: row_bytes,
                     reverse_linear_rows: false,
                 },
+                turing_gob_swap,
             )?;
             bus.write_gpu(surface.address, &tiled)
         }
@@ -7721,5 +7748,227 @@ mod tests {
         let mut recovered = vec![0_u8; payload.len()];
         bus.read_gpu(GpuVAddr::new(lin_dst_va), &mut recovered).unwrap();
         assert_eq!(recovered, payload);
+    }
+
+    #[test]
+    fn fermi2d_cpu_fallback_calls_prepare_hook_before_reading_bus() {
+        use crate::maxwell::{FailClosedComputeSink, Maxwell2dBlitOp};
+
+        struct PrepareFallback2dSink {
+            prepare_calls: u32,
+            pixel_to_land: [u8; 4],
+            fail_prepare: bool,
+        }
+
+        impl super::Fermi2dBlitSink for PrepareFallback2dSink {
+            fn can_execute_2d_blit(&self, _op: &Maxwell2dBlitOp) -> bool {
+                false
+            }
+
+            fn prepare_cpu_fallback_2d_blit(
+                &mut self,
+                op: &Maxwell2dBlitOp,
+                bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                self.prepare_calls = self.prepare_calls.saturating_add(1);
+                if self.fail_prepare {
+                    return Err(GpuExecError::InvalidSurface("prepare_failed"));
+                }
+                // Simulate landing a resident GPU RT into guest RAM right before CPU fallback reads it.
+                bus.write_gpu(op.src.address, &self.pixel_to_land)
+            }
+
+            fn blit_2d(
+                &mut self,
+                _op: &Maxwell2dBlitOp,
+                _bus: &mut dyn GpuMemoryBus,
+            ) -> Result<(), GpuExecError> {
+                Err(GpuExecError::UnsupportedOp { op: "unexpected" })
+            }
+        }
+
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x0001_0000_u64;
+        let src_va = 0x0002_0000_u64;
+        let dst_va = 0x0003_0000_u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(src_va, 64);
+        bus.map_region(dst_va, 64);
+
+        let mut words = Vec::new();
+        push_one(&mut words, 3, 0x0000, MaxwellEngineClass::Fermi2d as u32);
+        for (base, va) in [
+            (fermi2d_reg::SRC_BASE, src_va),
+            (fermi2d_reg::DST_BASE, dst_va),
+        ] {
+            push_one(&mut words, 3, base, 0xD5);
+            push_one(&mut words, 3, base + 1, 1);
+            push_one(&mut words, 3, base + 3, 1);
+            push_one(&mut words, 3, base + 5, 16);
+            push_one(&mut words, 3, base + 6, 4);
+            push_one(&mut words, 3, base + 7, 4);
+            push_one(&mut words, 3, base + 8, 0);
+            push_one(&mut words, 3, base + 9, u32::try_from(va).unwrap());
+        }
+        push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, 4);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink_3d = super::FailClosed3dSink;
+        let mut sink_compute = FailClosedComputeSink;
+        let mut prep_sink = PrepareFallback2dSink {
+            prepare_calls: 0,
+            pixel_to_land: [0x11, 0x22, 0x33, 0x44],
+            fail_prepare: false,
+        };
+        let stats = exec
+            .submit_gpfifo_with_all_sinks(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut prep_sink,
+            )
+            .unwrap();
+        assert_eq!(stats.blits_2d, 1);
+        assert_eq!(stats.blits_2d_cpu_fallback, 1);
+        assert_eq!(prep_sink.prepare_calls, 1);
+        let mut dst_px = [0_u8; 4];
+        bus.read_gpu(GpuVAddr::new(dst_va), &mut dst_px).unwrap();
+        assert_eq!(dst_px, [0x11, 0x22, 0x33, 0x44]);
+
+        // Error from `prepare_cpu_fallback_2d_blit` aborts before CPU fallback runs.
+        let mut err_sink = PrepareFallback2dSink {
+            prepare_calls: 0,
+            pixel_to_land: [0x99, 0x88, 0x77, 0x66],
+            fail_prepare: true,
+        };
+        let err = exec.submit_gpfifo_with_all_sinks(
+            WorkSeq::new(2),
+            &[make_gpfifo_entry(pb_va, words.len())],
+            &mut bus,
+            &mut sink_3d,
+            &mut sink_compute,
+            &mut err_sink,
+        );
+        assert_eq!(err, Err(GpuExecError::InvalidSurface("prepare_failed")));
+        assert_eq!(err_sink.prepare_calls, 1);
+    }
+
+    #[test]
+    fn fermi2d_blit_uses_turing_gob_swap_in_native_ampere_mode() {
+        use super::swizzle_subrect_turing;
+
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x0001_0000_u64;
+        let src_bl_va = 0x0002_0000_u64;
+        let dst_bl_va = 0x0003_0000_u64;
+        let dst_lin_va = 0x0004_0000_u64;
+        let width = 16_u32;
+        let height = 8_u32;
+        let row_bytes = width * 4;
+        let bl_size = usize::try_from(
+            block_linear_footprint_bytes(row_bytes, height, 1, 0, 0)
+                .unwrap()
+                .get(),
+        )
+        .unwrap();
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(src_bl_va, bl_size);
+        bus.map_region(dst_bl_va, bl_size);
+        bus.map_region(dst_lin_va, bl_size);
+
+        let linear_src: Vec<u8> = (0..usize::try_from(row_bytes * height).unwrap())
+            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0xFF).unwrap())
+            .collect();
+        let full_rect = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes: row_bytes,
+                height,
+                depth: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: row_bytes,
+            num_lines: height,
+            pitch_linear: row_bytes,
+            reverse_linear_rows: false,
+        };
+        let mut src_turing = vec![0_u8; bl_size];
+        swizzle_subrect_turing(&mut src_turing, &linear_src, full_rect).unwrap();
+        let mut src_maxwell = vec![0_u8; bl_size];
+        swizzle_subrect(&mut src_maxwell, &linear_src, full_rect).unwrap();
+        assert_ne!(src_turing, src_maxwell);
+        bus.write_gpu(GpuVAddr::new(src_bl_va), &src_turing).unwrap();
+
+        let mut words = Vec::new();
+        // Bind Ampere 3D (0xC797) to activate native Ampere mode (Turing GOB swap), plus Fermi 2D.
+        push_one(&mut words, 0, 0x0000, MaxwellEngineClass::Ampere3d as u32);
+        push_one(&mut words, 3, 0x0000, MaxwellEngineClass::Fermi2d as u32);
+        // 1) BlockLinear -> BlockLinear blit (both read and write must use Turing GOB swap).
+        for (base, va) in [
+            (fermi2d_reg::SRC_BASE, src_bl_va),
+            (fermi2d_reg::DST_BASE, dst_bl_va),
+        ] {
+            push_one(&mut words, 3, base, 0xD5);
+            push_one(&mut words, 3, base + 1, 0); // BlockLinear
+            push_one(&mut words, 3, base + 2, 0); // block_height_log2 = 0, block_depth_log2 = 0
+            push_one(&mut words, 3, base + 3, 1); // depth = 1
+            push_one(&mut words, 3, base + 6, width);
+            push_one(&mut words, 3, base + 7, height);
+            push_one(&mut words, 3, base + 8, 0);
+            push_one(&mut words, 3, base + 9, u32::try_from(va).unwrap());
+        }
+        push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, width);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, height);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+
+        // 2) BlockLinear (dst_bl_va) -> Linear (dst_lin_va) blit to verify Turing BL read decoding.
+        push_one(&mut words, 3, fermi2d_reg::SRC_BASE + 9, u32::try_from(dst_bl_va).unwrap());
+        push_one(&mut words, 3, fermi2d_reg::DST_BASE + 1, 1); // Linear
+        push_one(&mut words, 3, fermi2d_reg::DST_BASE + 5, row_bytes);
+        push_one(&mut words, 3, fermi2d_reg::DST_BASE + 9, u32::try_from(dst_lin_va).unwrap());
+        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+            )
+            .unwrap();
+        assert!(exec.puller().is_native_ampere_mode());
+        assert_eq!(stats.blits_2d, 2);
+
+        let mut dst_bl_actual = vec![0_u8; bl_size];
+        bus.read_gpu(GpuVAddr::new(dst_bl_va), &mut dst_bl_actual)
+            .unwrap();
+        assert_eq!(dst_bl_actual, src_turing);
+        assert_ne!(dst_bl_actual, src_maxwell);
+
+        let mut dst_lin_actual = vec![0_u8; linear_src.len()];
+        bus.read_gpu(GpuVAddr::new(dst_lin_va), &mut dst_lin_actual)
+            .unwrap();
+        assert_eq!(dst_lin_actual, linear_src);
     }
 }

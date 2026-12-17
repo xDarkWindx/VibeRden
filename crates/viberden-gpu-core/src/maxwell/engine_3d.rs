@@ -29,6 +29,11 @@ pub mod maxwell3d_reg {
     pub const WAIT_FOR_IDLE: u16 = 0x0044;
     /// `MANDATED_EARLY_Z` (`0x0210 / 4`, verified in `Vibeden` `maxwell_3d.h:2679,3545`, default `0`).
     pub const MANDATED_EARLY_Z: u16 = 0x0084;
+    /// Ampere 3D (`0xC597`/`0xC797`) 40-bit index buffer byte size (`0x0238 / 4`: `size_hi`, `size_lo`).
+    ///
+    /// Source: `NVIDIA/open-gpu-doc/classes/3d/clc597.h` & `clc797.h`
+    /// (`NVC797_SET_INDEX_BUFFER_SIZE_A = 0x0238`, `NVC797_SET_INDEX_BUFFER_SIZE_B = 0x023C`).
+    pub const AMPERE_INDEX_BUFFER_SIZE_BASE: u16 = 0x008E;
     /// `SYNC_INFO` (`0x02C8 / 4`).
     pub const SYNC_INFO: u16 = 0x00B2;
     /// `TESS_MODE` (`0x0320 / 4`: `domain_type` `[1:0]`, `spacing` `[5:4]`, `output_primitives` `[9:8]`).
@@ -1961,16 +1966,17 @@ impl Maxwell3dEngine {
                 out.push(self.decode_clear_surface(pos, channel, resolved)?);
             }
             maxwell3d_reg::DRAW_END => {
-                let op = if self.draw_indexed {
+                if self.draw_indexed {
                     self.draw_indexed = false;
-                    self.decode_draw_indexed(pos, channel)?
+                    if let Some(op) = self.decode_draw_indexed(pos, channel)? {
+                        out.push(op);
+                    }
                 } else {
                     let first = self.regs.read(maxwell3d_reg::VERTEX_BUFFER_FIRST);
                     let count = self.regs.read(maxwell3d_reg::VERTEX_BUFFER_COUNT);
                     let topology = self.active_topology()?;
-                    self.decode_draw_arrays(pos, channel, first, count, topology)?
-                };
-                out.push(op);
+                    out.push(self.decode_draw_arrays(pos, channel, first, count, topology)?);
+                }
             }
             maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST => {
                 self.draw_instance_offset = 0;
@@ -2243,17 +2249,12 @@ impl Maxwell3dEngine {
         &self,
         pos: WritePos,
         channel: ChannelHandle,
-    ) -> Result<Maxwell3dOp, MaxwellFrontError> {
+    ) -> Result<Option<Maxwell3dOp>, MaxwellFrontError> {
         let base = maxwell3d_reg::INDEX_BUFFER_BASE;
         let start_va = combine_gpu_va_40(
             self.regs.read(base),
             self.regs.read(base.wrapping_add(1)),
             "maxwell3d_index_start",
-        )?;
-        let limit_va = combine_gpu_va_40(
-            self.regs.read(base.wrapping_add(2)),
-            self.regs.read(base.wrapping_add(3)),
-            "maxwell3d_index_limit",
         )?;
         let index_format_bytes: u8 = match self.regs.read(base.wrapping_add(4)) {
             0 => 1,
@@ -2267,27 +2268,53 @@ impl Maxwell3dEngine {
         };
         let first_index = self.regs.read(base.wrapping_add(5));
         let index_count = self.regs.read(base.wrapping_add(6));
-        if limit_va < start_va {
-            return Err(MaxwellFrontError::InvalidEngineConfig(
-                "index buffer limit < start",
-            ));
-        }
-        let ib_len = limit_va
-            .get()
-            .wrapping_sub(start_va.get())
-            .checked_add(1)
-            .ok_or(MaxwellFrontError::InvalidEngineConfig(
-                "index buffer length overflow",
-            ))?;
+        let topology = self.active_topology()?;
+
+        let ib_len = if self.ampere_mode {
+            // Turing/Ampere (`0xC597`/`0xC797`) removed `SET_INDEX_BUFFER_C/D` (`0x17D0`/`0x17D4`)
+            // and replaced them with 40-bit `SET_INDEX_BUFFER_SIZE_A/B` at `0x0238`/`0x023C`
+            // (`AMPERE_INDEX_BUFFER_SIZE_BASE = 0x008E`).
+            let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+            let size_hi = self.regs.read(size_base) & 0xFF;
+            let size_lo = self.regs.read(size_base.wrapping_add(1));
+            let native_size = u64::from(size_hi)
+                .wrapping_shl(32)
+                .wrapping_add(u64::from(size_lo));
+            if native_size == 0 {
+                // Zero-byte index buffer is empty/null on Tegra/Ampere hardware.
+                return Ok(None);
+            }
+            let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
+            native_size.min(max_len)
+        } else {
+            let limit_va = combine_gpu_va_40(
+                self.regs.read(base.wrapping_add(2)),
+                self.regs.read(base.wrapping_add(3)),
+                "maxwell3d_index_limit",
+            )?;
+            if limit_va < start_va {
+                // Real Tegra/Maxwell hardware bounds-checks `addr <= limit` per index fetch;
+                // a stale or zero limit smaller than `start` yields an empty/null index buffer
+                // rather than aborting the draw (`AGENTS.md §0`).
+                return Ok(None);
+            }
+            limit_va
+                .get()
+                .wrapping_sub(start_va.get())
+                .checked_add(1)
+                .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                    "index buffer length overflow",
+                ))?
+        };
         let index_buffer =
             make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))?;
 
-        let state = self.capture_draw_state(self.active_topology()?)?;
+        let state = self.capture_draw_state(topology)?;
         let mut reads = state.vertex_buffers.clone();
         reads.push(index_buffer);
         let bound = collect_attachments(&state);
         let written = bound.clone();
-        Ok(Maxwell3dOp {
+        Ok(Some(Maxwell3dOp {
             pos,
             channel,
             reads,
@@ -2301,7 +2328,7 @@ impl Maxwell3dEngine {
                 index_buffer,
                 state: Box::new(state),
             },
-        })
+        }))
     }
 
     fn decode_semaphore_report(
@@ -3715,7 +3742,7 @@ mod tests {
         setup_rt0(&mut eng, 0x0001_0000, 64, 64, &mut ops)?;
         setup_zeta(&mut eng, 0x0008_0000, 64, 64, &mut ops)?;
 
-        // Index formats U8 (0), U32 (2), exact start==limit (1 byte), and limit < start error.
+        // Index formats U8 (0), U32 (2), exact start==limit (1 byte), and stale limit < start no-op.
         write_reg(
             &mut eng,
             maxwell3d_reg::INDEX_BUFFER_BASE + 1,
@@ -3746,6 +3773,7 @@ mod tests {
                 }) if *index_format_bytes == expected_bytes && index_buffer.len() == ByteLen::new(1)
             ));
         }
+        // Real Tegra/Maxwell hardware treats limit < start as an empty/null index buffer (no-op).
         write_reg(
             &mut eng,
             maxwell3d_reg::INDEX_BUFFER_BASE + 1,
@@ -3758,8 +3786,15 @@ mod tests {
             0x50_000F,
             &mut ops,
         )?;
+        let ops_before_empty_ib = ops.len();
+        write_reg(&mut eng, maxwell3d_reg::INDEX_BUFFER_COUNT, 1, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert_eq!(ops.len(), ops_before_empty_ib);
+        // Invalid index format (3) still fails closed.
+        write_reg(&mut eng, maxwell3d_reg::INDEX_BUFFER_BASE + 4, 3, &mut ops)?;
         write_reg(&mut eng, maxwell3d_reg::INDEX_BUFFER_COUNT, 1, &mut ops)?;
         assert!(write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops).is_err());
+        write_reg(&mut eng, maxwell3d_reg::INDEX_BUFFER_BASE + 4, 2, &mut ops)?;
 
         // SemaphoreReport: long release (op=0, short_query=0, bit 29 set) vs short acquire (op=1, bit 4 set).
         write_reg(
@@ -6237,6 +6272,122 @@ mod tests {
         assert_eq!(state.vertex_streams.len(), 1);
         assert_eq!(state.vertex_streams[0].index, 0);
         assert_eq!(state.vertex_streams[0].range.len(), ByteLen::new(256));
+        Ok(())
+    }
+
+    #[test]
+    fn ampere_index_buffer_size_and_maxwell_stale_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let ch = ChannelHandle::from_raw_parts(0, 1).ok_or("channel handle")?;
+        let pos = WritePos::new(WorkSeq::new(1), 0);
+        let write_amp = |eng: &mut Maxwell3dEngine,
+                         method: u16,
+                         arg: u32,
+                         ops: &mut Vec<Maxwell3dOp>|
+         -> Result<(), MaxwellFrontError> {
+            eng.call_method(
+                pos,
+                ch,
+                EngineMethodDispatch {
+                    subchannel: 0,
+                    class: MaxwellEngineClass::Ampere3d,
+                    method,
+                    argument: arg,
+                    is_last_call: true,
+                },
+                ops,
+            )
+        };
+
+        // 1. Ampere 3D (0xC797): index buffer byte size comes from SET_INDEX_BUFFER_SIZE_A/B
+        //    (0x0238/0x023C -> 0x008E/0x008F), NOT legacy SET_INDEX_BUFFER_C/D (0x17D0/0x17D4).
+        let mut amp = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        let ib = maxwell3d_reg::INDEX_BUFFER_BASE;
+        let ib_sz = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+        // Start VA = 0x0001_0040_0000, legacy limit = 0 (< start), native size = 0x0400, U16.
+        write_amp(&mut amp, ib, 0x01, &mut ops)?;
+        write_amp(&mut amp, ib + 1, 0x0040_0000, &mut ops)?;
+        write_amp(&mut amp, ib + 4, 1, &mut ops)?;
+        write_amp(&mut amp, ib + 5, 4, &mut ops)?;
+        write_amp(&mut amp, ib_sz, 0, &mut ops)?;
+        write_amp(&mut amp, ib_sz + 1, 0x0400, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::INDEX_BUFFER_COUNT, 36, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawIndexed {
+                first_index: 4,
+                index_count: 36,
+                index_format_bytes: 2,
+                index_buffer,
+                state,
+            }) if state.is_ampere_shader
+                && index_buffer.gpu_va() == GpuVAddr::new(0x0001_0040_0000)
+                && index_buffer.len() == ByteLen::new(0x0400)
+        ));
+
+        // Unbounded sentinel size near top of 40-bit VA clamps cleanly without overflow.
+        write_amp(&mut amp, ib, 0xFF, &mut ops)?;
+        write_amp(&mut amp, ib + 1, 0xFFFF_FC00, &mut ops)?;
+        write_amp(&mut amp, ib_sz, 0xFF, &mut ops)?;
+        write_amp(&mut amp, ib_sz + 1, 0xFFFF_FFFF, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::INDEX_BUFFER_COUNT, 6, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawIndexed { index_buffer, .. })
+                if index_buffer.gpu_va() == GpuVAddr::new(0x00FF_FFFF_FC00)
+                    && index_buffer.len() == ByteLen::new(0x0400)
+        ));
+
+        // Zero-byte Ampere index buffer is empty/null (no-op draw, no error).
+        write_amp(&mut amp, ib_sz, 0, &mut ops)?;
+        write_amp(&mut amp, ib_sz + 1, 0, &mut ops)?;
+        let before_zero = ops.len();
+        write_amp(&mut amp, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::INDEX_BUFFER_COUNT, 6, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert_eq!(ops.len(), before_zero);
+
+        // 2. Maxwell 3D (0xB197): stale limit < start is empty/null (no-op) and does not leak
+        //    `draw_indexed` into a subsequent DrawArrays; valid inclusive limit still works.
+        let mut mx = Maxwell3dEngine::new(MmeLimits::default())?;
+        ops.clear();
+        write_reg(&mut mx, ib + 1, 0x0050_0000, &mut ops)?;
+        write_reg(&mut mx, ib + 3, 0x004F_FFFF, &mut ops)?;
+        write_reg(&mut mx, ib + 4, 2, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::INDEX_BUFFER_COUNT, 6, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert_eq!(ops.len(), 0);
+        // Subsequent non-indexed draw must decode as DrawArrays, not stale DrawIndexed.
+        write_reg(&mut mx, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawArrays {
+                vertex_count: 3,
+                ..
+            })
+        ));
+        // Restoring valid inclusive limit decodes DrawIndexed normally.
+        write_reg(&mut mx, ib + 3, 0x0050_0017, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::INDEX_BUFFER_COUNT, 6, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        assert!(matches!(
+            ops.last().map(|o| &o.kind),
+            Some(Maxwell3dOpKind::DrawIndexed {
+                index_count: 6,
+                index_format_bytes: 4,
+                index_buffer,
+                state,
+                ..
+            }) if !state.is_ampere_shader && index_buffer.len() == ByteLen::new(24)
+        ));
         Ok(())
     }
 

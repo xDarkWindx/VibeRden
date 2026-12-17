@@ -455,7 +455,39 @@ impl Default for HidNpadPublicationConfig {
     }
 }
 
+/// Byte range `[offset, offset + len)` inside the `0x40000`-byte HID shared memory image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidShmDirtyRange {
+    /// Byte offset from the start of HID shared memory.
+    pub offset: usize,
+    /// Byte length of the dirty region.
+    pub len: usize,
+}
+
+/// Byte range of `KeyboardSharedMemoryFormat` (`0x3800`, `0x3D8` bytes) inside HID shared memory.
+pub const HID_KEYBOARD_SHM_RANGE: HidShmDirtyRange = HidShmDirtyRange {
+    offset: HID_KEYBOARD_SHM_OFFSET,
+    len: HID_KEYBOARD_LIFO_SIZE,
+};
+
 impl HidNpadPublicationConfig {
+    /// Returns the byte offset and length of the active generic LIFO ring inside HID shared memory
+    /// for `entry_idx` under `self`, or `None` if that entry is disabled or out of bounds.
+    #[must_use]
+    pub fn active_lifo_range(self, entry_idx: usize) -> Option<HidShmDirtyRange> {
+        let style = self.effective_slot(entry_idx)?;
+        let entry_base =
+            HID_NPAD_SHM_OFFSET.checked_add(entry_idx.checked_mul(HID_NPAD_ENTRY_STRIDE)?)?;
+        let offset = entry_base
+            .checked_add(HID_NPAD_FIRST_LIFO_OFFSET)?
+            .checked_add(style.lifo_index().checked_mul(HID_NPAD_GENERIC_LIFO_SIZE)?)?;
+        let end = offset.checked_add(HID_NPAD_GENERIC_LIFO_SIZE)?;
+        (end <= HID_SHARED_MEMORY_SIZE).then_some(HidShmDirtyRange {
+            offset,
+            len: HID_NPAD_GENERIC_LIFO_SIZE,
+        })
+    }
+
     fn effective_slot(self, entry_idx: usize) -> Option<HidNpadStyle> {
         match entry_idx {
             0 => {
@@ -974,6 +1006,44 @@ pub fn apply_hid_npad_publication(
         }
     }
     mutated
+}
+
+/// Applies a sample-only Npad update (without config changes) into `buf` and returns up to two
+/// dirty generic-LIFO byte ranges (`Player1` and/or `Handheld`) modified in `buf`.
+///
+/// The modified bytes are strictly confined to the returned [`HidShmDirtyRange`] slices and match
+/// [`apply_hid_npad_publication`] with `prev_cfg == next_cfg` byte for byte.
+#[must_use]
+pub fn apply_hid_npad_sample_dirty_ranges(
+    buf: &mut [u8],
+    cfg: HidNpadPublicationConfig,
+    sample: HidInputSample,
+) -> ([Option<HidShmDirtyRange>; 2], bool) {
+    if buf.len() < HID_SHARED_MEMORY_SIZE {
+        return ([None, None], false);
+    }
+    let mut ranges = [None, None];
+    let mut mutated = false;
+    for (slot_idx, entry_idx) in [HID_NPAD_PLAYER1_ENTRY_IDX, HID_NPAD_HANDHELD_ENTRY_IDX]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(style) = cfg.effective_slot(entry_idx) {
+            push_style_sample_to_entry(
+                buf,
+                entry_idx,
+                style,
+                sample,
+                cfg.joy_hold_horizontal,
+                false,
+            );
+            if let Some(slot) = ranges.get_mut(slot_idx) {
+                *slot = cfg.active_lifo_range(entry_idx);
+            }
+            mutated = true;
+        }
+    }
+    (ranges, mutated)
 }
 
 fn push_style_sample_to_entry(
@@ -7154,5 +7224,49 @@ mod tests {
         );
         assert_eq!(r306.result, ResultCode::SUCCESS);
         assert_eq!(env.cmd(400, &[]).raw_out.first().copied(), Some(0));
+    }
+
+    #[test]
+    fn apply_hid_npad_sample_dirty_ranges_matches_full_publication_byte_for_byte() {
+        let cfg = HidNpadPublicationConfig::default();
+        let mut full_buf = encode_hid_shared_memory_for_config(cfg);
+        let mut dirty_buf = full_buf.clone();
+        let sample = HidInputSample {
+            buttons: npad_button::A | npad_button::ZR,
+            left_x: 18_000,
+            left_y: -12_000,
+            right_x: -20_000,
+            right_y: 9_000,
+        };
+
+        assert!(apply_hid_npad_publication(
+            &mut full_buf,
+            cfg,
+            cfg,
+            Some(sample),
+            true,
+        ));
+        let (ranges, mutated) = apply_hid_npad_sample_dirty_ranges(&mut dirty_buf, cfg, sample);
+        assert!(mutated);
+        assert_eq!(dirty_buf, full_buf);
+
+        let present: Vec<HidShmDirtyRange> = ranges.into_iter().flatten().collect();
+        assert_eq!(present.len(), 2);
+        let total_bytes: usize = present.iter().map(|r| r.len).sum();
+        assert_eq!(total_bytes, 2 * HID_NPAD_GENERIC_LIFO_SIZE);
+        assert!(total_bytes < 4096);
+
+        // Verify no byte outside the reported dirty ranges was modified.
+        let baseline = encode_hid_shared_memory_for_config(cfg);
+        for (idx, (&before, &after)) in baseline.iter().zip(dirty_buf.iter()).enumerate() {
+            if before != after {
+                assert!(
+                    present
+                        .iter()
+                        .any(|r| idx >= r.offset && idx < r.offset + r.len),
+                    "byte at offset {idx:#x} modified outside reported dirty ranges"
+                );
+            }
+        }
     }
 }

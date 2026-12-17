@@ -7776,6 +7776,10 @@ pub(crate) struct StageSsboAcc {
     /// Minimum required guest end VA (`aligned_base + min_aligned`) per slice for safe greedy-tail
     /// trimming on large contiguous NVN buffer heaps.
     pub(crate) min_ends: Vec<u64>,
+    /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers. They name no guest memory,
+    /// so they stay out of `slices`/`ranges`/`min_ends` (which are index-parallel), never cluster
+    /// or write back, and are still bound so the pipeline layout covers every shader SSBO.
+    pub(crate) null_slices: Vec<(ShaderStage, u32, Vec<u8>)>,
     pub(crate) any_cap_hit: bool,
     pub(crate) probed_bytes: u64,
 }
@@ -7863,7 +7867,8 @@ fn fetch_stage_ssbos_with_root_tables(
             let dummy_len = usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096))
                 .unwrap_or(64);
             let dummy_len = (dummy_len.saturating_add(3)) & !3;
-            acc.slices.push((stage, ssbo.binding, vec![0u8; dummy_len]));
+            acc.null_slices
+                .push((stage, ssbo.binding, vec![0u8; dummy_len]));
             continue;
         }
         let aligned_base = guest_va & !align_mask;
@@ -8250,6 +8255,7 @@ fn coalesce_overlapping_va_ssbos(
             }
         }
     }
+    out_slices.extend(acc.null_slices);
     Ok(FetchedDrawSsbos {
         slices: out_slices,
         shared_groups,
@@ -24580,6 +24586,7 @@ mod tests {
             viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
         };
         let adj_acc = super::StageSsboAcc {
+            null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 16]),
                 (ShaderStage::Fragment, 11, vec![0u8; 16]),
@@ -24613,6 +24620,7 @@ mod tests {
         // [B4]/[D5]: Aligned overlapping RO (0x1_0000..0x1_0020) + RW (0x1_0010..0x1_0030)
         // picks RW binding 11 and preserves min_logical_va = 0x1_0010 (sub_offset = 16)!
         let ro_rw_acc = super::StageSsboAcc {
+            null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 32]),
                 (ShaderStage::Fragment, 11, vec![0u8; 32]),
@@ -24643,6 +24651,7 @@ mod tests {
         // Overlapping RW (0x1_0000, binding 10) + RW (0x1_0010, binding 11) keeps FIRST writable
         // binding (10) as readback_binding and min_logical_va = 0x1_0000 (sub_offset = 0).
         let dual_writable_acc = super::StageSsboAcc {
+            null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 10, vec![0u8; 32]),
                 (ShaderStage::Fragment, 11, vec![0u8; 32]),
@@ -31100,6 +31109,7 @@ mod tests {
         let va0 = 0x2000_0000u64;
         let va1 = va0 + 10 * 1024 * 1024;
         let acc = super::StageSsboAcc {
+            null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Fragment, 40, vec![0u8; 16 * 1024 * 1024]),
                 (ShaderStage::Fragment, 41, vec![0u8; 16 * 1024 * 1024]),

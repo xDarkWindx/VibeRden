@@ -1828,6 +1828,11 @@ fn coalesce_overlapping_compute_ssbos_diag(
             }
         }
     }
+    out_ssbos.extend(
+        acc.null_slices
+            .into_iter()
+            .map(|(_, binding, bytes)| (binding, bytes, false)),
+    );
     Ok(FetchedComputeSsbos {
         ssbos: out_ssbos,
         shared_groups,
@@ -6388,6 +6393,45 @@ mod tests {
     }
 
     #[test]
+    fn null_ssbo_pointer_stays_bound_and_keeps_following_ssbos_aligned() {
+        // FE: a NULL SSBO pointer ahead of a real one used to drop out of the coalesced set (its
+        // dummy slice had no range), so the pipeline layout missed its binding (NVIDIA crashed in
+        // vkCreateComputePipelines) and later slices were paired with the wrong ranges.
+        let mut bus = SparseBus::default();
+        let real_va = 0x0070_0000u64;
+        bus.map_zero(real_va, 64);
+        bus.write_bytes(real_va, &[0x5A; 64]);
+        let mut cbuf = vec![0u8; 16];
+        cbuf[8..16].copy_from_slice(&real_va.to_le_bytes()); // slot 0 = NULL, slot 1 = real
+        let cbufs = vec![(ShaderStage::Compute, 0u32, cbuf)];
+        let ssbos = [
+            viberden_shader::SsboBinding {
+                binding: 1312,
+                cbuf_binding: 0,
+                cbuf_byte_offset: 0,
+                writable: false,
+                min_byte_range: 16,
+            },
+            viberden_shader::SsboBinding {
+                binding: 1313,
+                cbuf_binding: 0,
+                cbuf_byte_offset: 8,
+                writable: true,
+                min_byte_range: 16,
+            },
+        ];
+        let mut acc = StageSsboAcc::default();
+        fetch_stage_ssbos(ShaderStage::Compute, &ssbos, &cbufs, 16, &mut bus, &mut acc).unwrap();
+        assert_eq!(acc.slices.len(), acc.ranges.len());
+        let fetched = coalesce_overlapping_compute_ssbos(acc, &mut bus).unwrap();
+        let null = fetched.ssbos.iter().find(|(b, _, _)| *b == 1312).unwrap();
+        assert!(!null.2 && null.1.iter().all(|&x| x == 0));
+        let real = fetched.ssbos.iter().find(|(b, _, _)| *b == 1313).unwrap();
+        assert_eq!(real.1.get(..16), Some(&[0x5A; 16][..]));
+        assert!(fetched.writebacks.iter().all(|wb| wb.binding == 1313));
+    }
+
+    #[test]
     fn probe25_compute_greedy_ssbo_tail_trim_and_failed_shader_dump() {
         let mut bus = SparseBus::default();
         let mk_range = |va: u64, len: u64| {
@@ -6398,6 +6442,7 @@ mod tests {
         let va0 = 0x1000_0000u64;
         let va1 = va0 + 12 * 1024 * 1024;
         let acc = StageSsboAcc {
+            null_slices: Vec::new(),
             slices: vec![
                 (ShaderStage::Compute, 32, vec![0u8; 16 * 1024 * 1024]),
                 (ShaderStage::Compute, 33, vec![0u8; 16 * 1024 * 1024]),

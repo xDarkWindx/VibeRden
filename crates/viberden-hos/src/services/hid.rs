@@ -7268,5 +7268,12 @@ mod tests {
                 );
             }
         }
+
+        // Undersized buffer fails closed without mutating.
+        let mut short_buf = [0u8; 64];
+        assert_eq!(
+            apply_hid_npad_sample_dirty_ranges(&mut short_buf, cfg, sample),
+            ([None, None], false)
+        );
     }
 }

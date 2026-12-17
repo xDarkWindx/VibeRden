@@ -19815,11 +19815,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn install_vi_present_hook_streams_real_unswizzled_bgra_and_flipv_frames_over_tcp() {
+    type VrfrTestFrame = (u32, u32, u64, Vec<u8>);
+
+    fn spawn_vrfr_test_receiver(
+        count: usize,
+    ) -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<Vec<VrfrTestFrame>>,
+    ) {
         use std::io::Read as _;
         use std::net::TcpListener;
 
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let join = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut frames = Vec::with_capacity(count);
+            for _ in 0..count {
+                let mut hdr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
+                sock.read_exact(&mut hdr).unwrap();
+                let w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                let h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let fidx = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+                let mut px = vec![0_u8; (w as usize) * (h as usize) * 4];
+                sock.read_exact(&mut px).unwrap();
+                frames.push((w, h, fidx, px));
+            }
+            frames
+        });
+        (addr, join)
+    }
+
+    #[test]
+    fn install_vi_present_hook_streams_real_unswizzled_bgra_and_flipv_frames_over_tcp() {
         let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
             text_insns: &[0xD65F_03C0],
             rodata: &[],
@@ -19875,25 +19905,7 @@ mod tests {
             handle_zero_va,
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let rx_thread = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            let mut frames = Vec::new();
-            for _ in 0..2 {
-                let mut hdr = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
-                sock.read_exact(&mut hdr).unwrap();
-                let w = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
-                let h = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-                let fidx = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
-                let mut px = vec![0_u8; (w as usize) * (h as usize) * 4];
-                sock.read_exact(&mut px).unwrap();
-                frames.push((w, h, fidx, px));
-            }
-            frames
-        });
+        let (addr, rx_thread) = spawn_vrfr_test_receiver(2);
 
         let log_args = crate::args::RunLogArgs {
             gamepad: Some(crate::gamepad::GamepadSelection::Off),

@@ -7158,16 +7158,26 @@ mod tests {
                 address: 0x4000_1000,
                 size: 4,
             },
+            BufferDescriptorC {
+                address: 0x4000_2000,
+                size: 4,
+            },
         ];
         let mut diag = IpcDiagStats::default();
-        let out_c = collect_out_buffers_c(
+        // Under-capacity (4 < 8) and exact-fit (4 == 4) must NOT count as truncations.
+        let exact_c = collect_out_buffers_c(
             &c_descs,
-            vec![(0, vec![1, 2, 3, 4]), (1, vec![9, 8, 7, 6, 5, 4])],
+            vec![(0, vec![1, 2, 3, 4]), (2, vec![5, 6, 7, 8])],
             &mut diag,
         );
-        assert_eq!(out_c.len(), 2);
-        assert_eq!(out_c[0].1, vec![1, 2, 3, 4]);
-        assert_eq!(out_c[1].1, vec![9, 8, 7, 6]);
+        assert_eq!(exact_c.len(), 2);
+        assert_eq!(exact_c[0].1, vec![1, 2, 3, 4]);
+        assert_eq!(exact_c[1].1, vec![5, 6, 7, 8]);
+        assert_eq!(diag.out_buffer_c_truncations, 0);
+        // Oversized (6 > 4) truncates and increments the counter once.
+        let out_c = collect_out_buffers_c(&c_descs, vec![(1, vec![9, 8, 7, 6, 5, 4])], &mut diag);
+        assert_eq!(out_c.len(), 1);
+        assert_eq!(out_c[0].1, vec![9, 8, 7, 6]);
         assert_eq!(diag.out_buffer_c_truncations, 1);
 
         // 2. Step 3 verifies `reply.len() <= max_reply_bytes` and rolls back created handles when

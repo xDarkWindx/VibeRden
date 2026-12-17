@@ -5458,10 +5458,26 @@ mod tests {
             ),
             Err(PageTableError::InvalidCurrentMemory { .. })
         ));
-        // Zero-length within address_limit succeeds.
+        // Zero-length within or at exact address_limit succeeds; past address_limit fails closed.
         assert!(
             pt.validate_mapped_permission(base, ByteLen::ZERO, MemoryPermission::WRITE)
                 .is_ok()
         );
+        assert!(
+            pt.validate_mapped_permission(
+                GuestVAddr::new(pt.address_limit()),
+                ByteLen::ZERO,
+                MemoryPermission::READ,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            pt.validate_mapped_permission(
+                GuestVAddr::new(pt.address_limit() + 1),
+                ByteLen::ZERO,
+                MemoryPermission::READ,
+            ),
+            Err(PageTableError::InvalidCurrentMemory { .. })
+        ));
     }
 }

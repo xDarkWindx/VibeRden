@@ -5961,6 +5961,74 @@ mod tests {
     }
 
     #[test]
+    fn file_handle_rejects_deferred_buffer_a_on_non_write_commands() {
+        use crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC;
+        use crate::services::sd_fs::SdOpenMode;
+
+        let (mut kernel, caller, mut router, mut mem, fsp_sess) = setup_fsp();
+        let sd_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            fsp_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &[]),
+        );
+        let sd_sess = resolve_move_session(&kernel, sd_resp.move_handles[0]);
+        let path_x = write_path_x(&mut mem, BUF_X0_VA, "/non_write.bin");
+        let mut cf_raw = Vec::new();
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_u32.to_le_bytes());
+        cf_raw.extend_from_slice(&0_i64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                sd_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[path_x], &[], &[], &[], 0, &cf_raw),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let of_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            sd_sess,
+            &mut mem,
+            &build_cmif_req(
+                false,
+                &[],
+                &[path_x],
+                &[],
+                &[],
+                &[],
+                8,
+                &(SdOpenMode::READ | SdOpenMode::WRITE).to_le_bytes(),
+            ),
+        );
+        let file_sess = resolve_move_session(&kernel, of_resp.move_handles[0]);
+        let oversized_a = BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(MAX_BUFFER_COPY_BYTES_PER_DESC + 64).unwrap(),
+            flags: 0,
+        };
+        let frame = build_cmif_req(false, &[], &[], &[oversized_a], &[], &[], 4, &[]);
+        mem.write_raw(crate::services::test_harness::TLS_VA.get(), &frame);
+        let rc = router.execute_sync_request(
+            &mut kernel,
+            caller,
+            crate::services::test_harness::TLS_VA,
+            file_sess,
+            &mut mem,
+        );
+        assert_eq!(rc, ResultCode::KERNEL_OUT_OF_MEMORY);
+        assert_eq!(router.ipc_diag_stats().buffer_copy_limit_rejections, 1);
+    }
+
+    #[test]
     fn mounted_save_data_file_streams_reads_and_writes_through_mutex_backend() {
         use crate::ipc::IPC_BUFFER_SIZE;
         use crate::services::sd_fs::{MemorySdFs, SdOpenMode};

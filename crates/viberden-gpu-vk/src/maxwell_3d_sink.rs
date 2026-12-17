@@ -3410,6 +3410,17 @@ fn fetch_maxwell_textures_2d_inner_diag(
                 {
                     *slot = Some(format_tic_diagnostic(&tic));
                 }
+                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                    && let Some(slot) = last_vk_error.as_deref_mut()
+                {
+                    *slot = Some(format_tic_unmapped_diagnostic(
+                        "graphics_sampled_texture",
+                        tex.binding,
+                        &tic,
+                        gpu_va,
+                        len,
+                    ));
+                }
                 return Err(err);
             }
         };

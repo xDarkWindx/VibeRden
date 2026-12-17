@@ -84,7 +84,9 @@ class Title:
         command = [self.args.cli, "run", self.paths[0]]
         for update in self.paths[1:]:
             command += ["--update", update]
-        command += ["--keys", self.args.keys, "--cpu", "dynarmic"]
+        if self.args.keys:  # `.nup` trees are plaintext and refuse `--keys`
+            command += ["--keys", self.args.keys]
+        command += ["--cpu", "dynarmic"]
         command += ["--sd-dir", self.path("sd"), "--save-dir", self.path("save")]
         command += ["--log-file", self.path("run.log"), "--control-pipe", self.pipe]
         command += ["--frame-tcp", f"127.0.0.1:{server.getsockname()[1]}"]
@@ -216,7 +218,7 @@ def write_sheet(titles, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--cli", required=True, help="viberden-cli executable")
-    parser.add_argument("--keys", required=True, help="prod.keys path")
+    parser.add_argument("--keys", help="prod.keys path (omit for .nup titles)")
     parser.add_argument("--out", required=True, help="output directory, outside the repository")
     parser.add_argument("--seconds", type=float, default=120, help="wall time per title")
     parser.add_argument("--steps", type=int, default=10**15, help="guest instruction limit")
@@ -233,7 +235,7 @@ def main():
         if not separator or not re.fullmatch(r"[\w-]+", name):
             parser.error(f"expected name=path, got `{spec}`")
         titles.append(Title(name, paths, args))
-    missing = [p for p in [args.cli, args.keys] + [p for t in titles for p in t.paths] if not os.path.isfile(p)]
+    missing = [p for p in [args.cli] + ([args.keys] if args.keys else []) + [p for t in titles for p in t.paths] if not os.path.isfile(p)]
     if missing:
         parser.error("not found: " + ", ".join(missing))
 

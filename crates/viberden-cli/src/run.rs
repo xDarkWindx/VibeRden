@@ -1925,7 +1925,8 @@ fn format_gpu_exec_error_label(
             tag @ ("vk_compute_init_failed"
             | "kepler_compute_shader_translate_failed"
             | "vk_compute_dispatch_failed"
-            | "vk_compute_worker_disconnected"),
+            | "vk_compute_worker_disconnected"
+            | "kepler_compute_invalid_tic_descriptor"),
         )
         | GpuExecError::UnsupportedOp {
             op:

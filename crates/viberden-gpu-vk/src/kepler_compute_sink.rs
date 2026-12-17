@@ -1000,8 +1000,14 @@ fn fetch_compute_storage_images_inner(
             tic_index,
             bus,
         )?;
-        let tic = TicDescriptor::decode(tic_words)
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        let tic = TicDescriptor::decode(tic_words).map_err(|spec_err| {
+            if let Some(slot) = last_err.as_deref_mut() {
+                *slot = Some(format!(
+                    "kepler_compute_invalid_tic_descriptor (storage_image): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                ));
+            }
+            GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor")
+        })?;
         if tic_format_info(tic.format).is_none_or(|i| i.is_compressed) {
             if let Some(slot) = last_err.as_deref_mut() {
                 *slot = Some(format!(
@@ -1305,8 +1311,14 @@ fn fetch_compute_textures_2d_inner(
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
             continue;
         }
-        let tic = TicDescriptor::decode(tic_words)
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
+        let tic = TicDescriptor::decode(tic_words).map_err(|spec_err| {
+            if let Some(slot) = last_err.as_deref_mut() {
+                *slot = Some(format!(
+                    "kepler_compute_invalid_tic_descriptor (sampled_texture): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                ));
+            }
+            GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor")
+        })?;
         if (!tex.query_only && tic.address.get() == 0)
             || tic.width == 0
             || tic.height == 0

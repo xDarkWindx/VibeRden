@@ -203,7 +203,7 @@ impl AmpereLowerCtx<'_> {
         let mut gpr_handle = REG_RZ;
         let mut offset_reg = src_b;
 
-        if bindless_gpr && !texel_offset {
+        if bindless_gpr {
             // The operand list is the coordinates (array index first), the handle, the LOD or
             // bias, the texel offset and the depth reference. Scalar packs up to four of them as
             // halves of A and B (1+1, 2+1, 2+2); otherwise the coordinates are consecutive from A

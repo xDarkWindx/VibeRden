@@ -668,6 +668,35 @@ fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
 }
 
 #[test]
+fn ampere_fragment_scalar_bindless_tex_with_offset_takes_offset_after_handle() {
+    // FE fs_846d8b433d35323d @0x9b20: scalar 2D `TEX.B` with a texel offset. The operand list is
+    // x,y = R28,R29 (A), the handle R30 (B) and then the offset R31.
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let insns: &[[u32; 4]] = &[
+        enc_ipa(28, 32),
+        enc_ipa(29, 33),
+        enc_ipa(30, 34),
+        enc_mov32i(31, 0x0000_0011),
+        // TEX.B R30 / R30 from R28: game words.
+        [0x1C1E_7361, 0x3800_001E, 0x041E_11FF, 0x000F_4200],
+        enc_mov32i(0, 0),
+        enc_mov32i(1, 0),
+        enc_mov32i(2, 0),
+        enc_mov32i(3, 0),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res = translate_ampere_to_spirv(&stream, &heap_config())
+        .expect("the texel offset follows the handle");
+    assert_eq!(
+        res.resources.bindless_heap_bindings,
+        1 << TexTarget::Color2D.heap_binding().unwrap()
+    );
+    assert_spirv_val_passes("ampere_fragment_scalar_bindless_tex_offset", &res.spirv);
+}
+
+#[test]
 fn ampere_fragment_predicated_demote_kill_branches_to_merge() {
     // FE fs_e605cb426dbd4953: a predicated KILL lowered as demote must still leave its then-block
     // with a branch, because OpDemoteToHelperInvocation is not a block terminator.

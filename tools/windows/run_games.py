@@ -61,10 +61,14 @@ class Title:
         self.dir = os.path.join(args.out, name)
         self.frames = 0
         self.first_frame_s = None
+        self.first_visible = None
+        self.guest_frame = None
+        self.blank = b""
         self.shots = []  # (colors, tile)
         self.error = None
         self.process = None
         self.lock = threading.Lock()
+        self.receiver = None
 
     def path(self, leaf):
         return os.path.join(self.dir, leaf)
@@ -79,7 +83,7 @@ class Title:
         server = socket.create_server(("127.0.0.1", 0))
         # Room for a whole frame, so a capture in progress does not hold the emulator back.
         server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 << 20)
-        server.settimeout(30)
+        server.settimeout(1)
         self.pipe = rf"\\.\pipe\viberden-run-{os.getpid()}-{self.name}"
         command = [self.args.cli, "run", self.paths[0]]
         for update in self.paths[1:]:
@@ -97,7 +101,8 @@ class Title:
         self.started = time.monotonic()
         with open(self.path("run.out"), "wb") as out, open(self.path("run.err"), "wb") as err:
             self.process = subprocess.Popen(command, stdout=out, stderr=err, env=env)
-        threading.Thread(target=self.receive, args=(server,), daemon=True).start()
+        self.receiver = threading.Thread(target=self.receive, args=(server,), daemon=True)
+        self.receiver.start()
 
     def receive(self, server):
         try:
@@ -118,18 +123,37 @@ class Title:
                 if header[:4] != b"VRFR":
                     raise ValueError("unexpected frame header")
                 width, height = struct.unpack("<II", header[4:12])
+                if not width or not height or width * height > 8192 * 8192:
+                    raise ValueError(f"invalid frame size {width}x{height}")
                 rgba = self.read(connection, width * height * 4)
                 self.frames += 1
                 now = time.monotonic() - self.started
                 if self.first_frame_s is None:
                     self.first_frame_s = now
+                # The stream can skip frames. Preserve guest indices and ignore alpha.
+                self.guest_frame, steps = struct.unpack_from("<QQ", header, 12)
+                if self.args.first_visible and self.first_visible is None and rgba:
+                    pixel = bytes((0, 0, 0, rgba[3]))
+                    if len(self.blank) != len(rgba) or self.blank[:4] != pixel:
+                        self.blank = pixel * (width * height)
+                    if rgba != self.blank and any(rgba[i::4].strip(b"\0") for i in range(3)):
+                        self.first_visible = (self.guest_frame, steps, now)
+                        self.blank = b""
+                        write_png(self.path("first-visible.png"), width, height, to_rgb(rgba))
+                        print(f"{self.name}: first visible received frame={self.guest_frame} "
+                              f"steps={steps} elapsed={now:.2f}s", flush=True)
                 if now >= next_shot:
                     next_shot = now + self.args.interval
                     self.capture(width, height, rgba, now)
         except (EOFError, ConnectionError):
             pass
-        except Exception as err:  # reported in the summary, never swallowed
+        except Exception as err:
             self.error = f"{type(err).__name__}: {err}"
+        finally:
+            server.close()
+            if connection is not None:
+                connection.close()
+
 
     @staticmethod
     def read(connection, count):
@@ -185,9 +209,14 @@ class Title:
                 text = log.read()
         except OSError:
             text = ""
+        health = re.search(r"^\[Health\].*", text, re.M)
+        if health and re.search(r"\b(?:svc_breaks|gpu_device_errors|verify_mismatches|unmapped_faults|oom_alloc_failures)=[1-9]", health[0]):
+            self.error = self.error or health[0]
         colors = max((c for c, _ in self.shots), default=0)
         first = "-" if self.first_frame_s is None else f"{self.first_frame_s:.1f}s"
         lines = [f"{self.name}: frames={self.frames} first_frame={first} best_colors={colors}"]
+        if self.args.first_visible:
+            lines.append(f"  last_guest_frame={self.guest_frame} first_visible={self.first_visible}")
         stop = re.search(r"^\[Stop\].*", text, re.M)
         if stop:
             lines.append("  " + stop.group(0)[:200])
@@ -224,6 +253,8 @@ def main():
     parser.add_argument("--steps", type=int, default=10**15, help="guest instruction limit")
     parser.add_argument("--interval", type=float, default=5, help="seconds between captures")
     parser.add_argument("--policy", default="gpu_residency=resident", help="VIBERDEN_POLICY value")
+    parser.add_argument("--first-visible", action="store_true",
+                        help="save the first received frame with nonzero RGB (extra CPU cost)")
     parser.add_argument("--no-tap", dest="tap", action="store_false", help="do not press A")
     parser.add_argument("titles", nargs="+", metavar="name=base[|update...]")
     args = parser.parse_args()
@@ -232,6 +263,8 @@ def main():
     for spec in args.titles:
         name, separator, paths = spec.partition("=")
         paths = paths.split("|")
+        if any(t.name == name for t in titles):
+            parser.error(f"duplicate title {name}")
         if not separator or not re.fullmatch(r"[\w-]+", name):
             parser.error(f"expected name=path, got `{spec}`")
         titles.append(Title(name, paths, args))
@@ -251,11 +284,16 @@ def main():
             thread.start()
         for thread in stops:
             thread.join()
-    time.sleep(0.5)
+    for title in titles:
+        title.receiver.join(timeout=5)
+        if title.receiver.is_alive():
+            title.error = "receiver did not finish"
     write_sheet(titles, os.path.join(args.out, "sheet.png"))
     for title in titles:
         print(title.summary())
-    return 0 if all(t.frames for t in titles) else 1
+    return 0 if all(t.frames and not t.error and t.process.returncode == 0
+                    and (not args.first_visible or t.first_visible is not None)
+                    for t in titles) else 1
 
 
 if __name__ == "__main__":

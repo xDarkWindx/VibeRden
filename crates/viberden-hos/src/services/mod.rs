@@ -198,7 +198,13 @@ pub use ngc::{
     ChatUserLayoutCustomizationShimScopedObject, ChatUserSelectiveTalkShimScopedObject,
     ChatUserService, ChatUserShimScopedObject, ChatVirtualCameraShimScopedObject,
     NGC_CHECK_INPUT_SIZE, NGC_CHECK_V1_INPUT_SIZE, NGC_COMMANDS, NGC_CONTENT_VERSION,
-    NGCT_COMMANDS, NgcService, NgcState, NgctService,
+    NGCT_COMMANDS, NgcService, NgcState, NgctService, STPL_BYTES_PER_GUEST,
+    STPL_RESULT_INVALID_GUEST_COUNT, STPL_RESULT_INVALID_MODE, STPL_RESULT_INVALID_TYPE,
+    STPL_RESULT_INVALID_VERSION, STPL_SYSTEM_SERVICE_COMMANDS, STPL_SYSTEM_SHIM_COMMANDS,
+    STPL_GUEST_HID_MEMORY_SIZE, STPL_USER_SERVICE_COMMANDS, STPL_USER_SHIM_COMMANDS, StplState,
+    StplSystemService,
+    StplSystemShimScopedObject, StplUserService, StplUserShimScopedObject,
+    stpl_version_supported,
 };
 pub use nifm::{
     NIFM_DEFAULT_CLIENT_ID, NIFM_GENERAL_COMMANDS, NIFM_NO_INTERNET_CONNECTION,
@@ -372,6 +378,7 @@ pub struct ServiceSet {
     ssl_state: Arc<Mutex<SslState>>,
     pctl_state: Arc<Mutex<PctlState>>,
     pl_state: Arc<Mutex<PlState>>,
+    stpl_state: Arc<Mutex<StplState>>,
     ro_state: Arc<Mutex<RoState>>,
     psm_state: Arc<Mutex<PsmState>>,
     mm_state: Arc<Mutex<MmState>>,
@@ -438,6 +445,7 @@ impl ServiceSet {
             ssl_state: Arc::new(Mutex::new(SslState::new())),
             pctl_state: Arc::new(Mutex::new(PctlState::new())),
             pl_state: Arc::new(Mutex::new(PlState::new())),
+            stpl_state: Arc::new(Mutex::new(StplState::new())),
             ro_state: Arc::new(Mutex::new(RoState::new())),
             psm_state: Arc::new(Mutex::new(PsmState::new())),
             mm_state: Arc::new(Mutex::new(MmState::new())),
@@ -556,6 +564,12 @@ impl ServiceSet {
     #[must_use]
     pub fn pl_state(&self) -> Arc<Mutex<PlState>> {
         Arc::clone(&self.pl_state)
+    }
+
+    /// Returns the shared `stpl:u` state (guest HID memory provisioning).
+    #[must_use]
+    pub fn stpl_state(&self) -> Arc<Mutex<StplState>> {
+        Arc::clone(&self.stpl_state)
     }
 
     /// Configures the session's Horizon OS language and region codes, also propagating the
@@ -921,6 +935,13 @@ impl ServiceSet {
             })?;
         }
         registry.register("chat:u", || Box::new(ChatUserService::new()))?;
+        {
+            let state = Arc::clone(&self.stpl_state);
+            registry.register("stpl:u", move || {
+                Box::new(StplUserService::with_state(Arc::clone(&state)))
+            })?;
+        }
+        registry.register("stpl:sys", || Box::new(StplSystemService::new()))?;
 
         {
             let state = Arc::clone(&self.mii_state);
@@ -1502,7 +1523,7 @@ mod tests {
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
             "bsd:s",
-            "bsd:u", "chat:u", "friend:u", "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a",
+            "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a",
             "pctl:s", "pctl:r", "sfdnsres", "ssl",
         ];
         assert_eq!(

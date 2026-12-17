@@ -10,12 +10,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use viberden_types::KernelObjectHandle;
+use viberden_types::{ByteLen, GuestPAddr, KernelObjectHandle};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC, OutObject, ServiceCmdMeta,
     ServiceCmdStatus, ServiceHandler,
 };
+use crate::kernel_objects::KSharedMemory;
+use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
 
 /// Default profanity-filter database content version (`1`).
@@ -780,9 +782,15 @@ impl ServiceHandler for ChatUserService {
             11 => {
                 // GetRoomInfo: zeroed 0xF0-byte nn::chat::RoomInfo outside a GameChat room.
                 let (out_buffers_b, out_buffers_c) = if let Some(&cap) = req.buffer_b_lens.first() {
-                    (vec![(0, vec![0u8; CHAT_ROOM_INFO_SIZE.min(cap)])], Vec::new())
+                    (
+                        vec![(0, vec![0u8; CHAT_ROOM_INFO_SIZE.min(cap)])],
+                        Vec::new(),
+                    )
                 } else if let Some(&cap) = req.buffer_c_lens.first() {
-                    (Vec::new(), vec![(0, vec![0u8; CHAT_ROOM_INFO_SIZE.min(cap)])])
+                    (
+                        Vec::new(),
+                        vec![(0, vec![0u8; CHAT_ROOM_INFO_SIZE.min(cap)])],
+                    )
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -804,6 +812,413 @@ impl ServiceHandler for ChatUserService {
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
+    }
+}
+
+/// `stpl:u` shim result for a stream-play type above `1`.
+pub const STPL_RESULT_INVALID_TYPE: ResultCode = ResultCode::from_raw(0x002E_FB1F);
+/// `stpl:u` shim result for a stream-play mode above `1`.
+pub const STPL_RESULT_INVALID_MODE: ResultCode = ResultCode::from_raw(0x002E_E91F);
+/// `stpl:u` shim result for a guest count above `3`.
+pub const STPL_RESULT_INVALID_GUEST_COUNT: ResultCode = ResultCode::from_raw(0x002E_E31F);
+/// `stpl:u` result for an unsupported client API version.
+pub const STPL_RESULT_INVALID_VERSION: ResultCode = ResultCode::from_raw(0x0032_CF1F);
+/// Work memory the disconnected `GameShare` implementation reserves per guest (one page).
+pub const STPL_BYTES_PER_GUEST: u32 = 0x1000;
+/// Size of the `GameShare` guest HID shared memory: three guest pad blocks, touch rings and JCMS
+/// rings. All zero (empty rings, no style sets) describes no connected guest.
+pub const STPL_GUEST_HID_MEMORY_SIZE: u64 = 0x8_4000;
+
+/// Session state of `stpl:u`: the physical block backing the guest HID shared memory, reserved
+/// and zeroed at boot by the session owner.
+#[derive(Debug, Default)]
+pub struct StplState {
+    guest_hid_paddr: Option<GuestPAddr>,
+}
+
+impl StplState {
+    /// Creates a state with no guest HID memory provisioned.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            guest_hid_paddr: None,
+        }
+    }
+
+    /// Records the zeroed `STPL_GUEST_HID_MEMORY_SIZE` block backing the guest HID memory.
+    pub const fn set_guest_hid_paddr(&mut self, paddr: GuestPAddr) {
+        self.guest_hid_paddr = Some(paddr);
+    }
+
+    /// Physical block backing the guest HID memory, once provisioned.
+    #[must_use]
+    pub const fn guest_hid_paddr(&self) -> Option<GuestPAddr> {
+        self.guest_hid_paddr
+    }
+}
+
+/// Static command table for `stpl:u` (`nn::streamplay::IUserService`).
+pub const STPL_USER_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "CreateUserShimScopedObject",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for the `stpl:u` `IUserShimScopedObject`.
+pub const STPL_USER_SHIM_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetRequiredMemorySize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "Initialize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 300,
+        name: "GetGuestHidSharedMemory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 452,
+        name: "OpenSaveData",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 454,
+        name: "ReadSaveSlot",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `stpl:sys` (`nn::streamplay::ISystemService`).
+pub const STPL_SYSTEM_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "CreateSystemShimScopedObject",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for the `stpl:sys` `ISystemShimScopedObject`.
+pub const STPL_SYSTEM_SHIM_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 108,
+        name: "Cmd108",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 208,
+        name: "Cmd208",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Whether the `stpl` service accepts client API `version`: a zero major/minor pair or a non-zero
+/// major with `version >> 8` below `0x105`; the legacy `0x100` means 1.0 and `0x1_0100` means 1.1.
+/// The reference also compares against `0x20_0000` / `0x30_0000` as majors 2 and 3, which the
+/// masked `mid` can never satisfy; those branches are kept as transcribed.
+///
+/// Reference: `Vibeden/src/core/hle/service/ngc/ngc.cpp` (`IUserService::IsSupportedVersion`).
+#[must_use]
+pub const fn stpl_version_supported(version: u32) -> bool {
+    let legacy_minor = (version >> 16) & 0xFF;
+    let v = if (version & 0xFFFF) == 0x100 && (version >> 24) == 0 && legacy_minor == 0 {
+        0x1_0000
+    } else if (version & 0xFFFF) == 0x100 && (version >> 24) == 0 && legacy_minor == 1 {
+        0x1_0100
+    } else {
+        version
+    };
+    let mid = v & 0x00FF_FF00;
+    if mid == 0 {
+        return true;
+    }
+    let major = v & 0x00FF_0000;
+    if major != 0 && (mid >> 8) < 0x105 {
+        return true;
+    }
+    if major >= 0x0020_0000 && (mid >> 8) < 0x201 {
+        return true;
+    }
+    major >= 0x0030_0000 && mid < 0x0003_0100
+}
+
+/// `stpl:u` (`nn::streamplay::IUserService`), the Switch 2 `GameShare` service, with no guest
+/// ever connected.
+///
+/// Reference: `Vibeden/src/core/hle/service/ngc/ngc.cpp:179-385`.
+#[derive(Debug)]
+pub struct StplUserService {
+    state: Arc<Mutex<StplState>>,
+}
+
+impl StplUserService {
+    /// Creates a `stpl:u` service handler over the session's `stpl` state.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<StplState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for StplUserService {
+    fn service_name(&self) -> &'static str {
+        "stpl:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nn::streamplay::IUserService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STPL_USER_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let Some(version) = raw_u32(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !stpl_version_supported(version) {
+                    return IpcResponse::err(STPL_RESULT_INVALID_VERSION);
+                }
+                interface_response(Box::new(StplUserShimScopedObject::with_state(Arc::clone(
+                    &self.state,
+                ))))
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// `nn::streamplay::IUserShimScopedObject` returned by `stpl:u` cmd `0`.
+#[derive(Debug)]
+pub struct StplUserShimScopedObject {
+    state: Arc<Mutex<StplState>>,
+    guest_hid_memory: Option<KernelObjectHandle>,
+    stream_type: u8,
+    stream_mode: u8,
+    guest_count: i32,
+}
+
+impl StplUserShimScopedObject {
+    /// Creates a shim object over the session's `stpl` state.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<StplState>>) -> Self {
+        Self {
+            state,
+            guest_hid_memory: None,
+            stream_type: 0,
+            stream_mode: 0,
+            guest_count: 0,
+        }
+    }
+
+    /// `GetGuestHidSharedMemory`: `{u64 size, u64 offset}` and a copy handle to the zeroed guest
+    /// HID memory, created once per shim object.
+    fn get_guest_hid_shared_memory(&mut self, ctx: &mut IpcContext<'_>) -> IpcResponse {
+        let handle = if let Some(h) = self.guest_hid_memory {
+            h
+        } else {
+            let paddr = match self.state.lock() {
+                Ok(guard) => guard.guest_hid_paddr(),
+                Err(_) => return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE),
+            };
+            let Some(paddr) = paddr else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            let shm = KSharedMemory {
+                paddr,
+                size: ByteLen::new(STPL_GUEST_HID_MEMORY_SIZE),
+                owner_permission: MemoryPermission::READ_WRITE,
+                user_permission: MemoryPermission::READ,
+            };
+            match ctx.create_owned_shared_memory(shm) {
+                Ok(h) => {
+                    self.guest_hid_memory = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        let mut raw_out = STPL_GUEST_HID_MEMORY_SIZE.to_le_bytes().to_vec();
+        raw_out.extend_from_slice(&0_u64.to_le_bytes());
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out,
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(handle)],
+            always_move_handles: false,
+        }
+    }
+
+    /// Stream type, mode and guest count of the last successful `Initialize`.
+    #[must_use]
+    pub const fn session(&self) -> (u8, u8, i32) {
+        (self.stream_type, self.stream_mode, self.guest_count)
+    }
+}
+
+impl ServiceHandler for StplUserShimScopedObject {
+    fn service_name(&self) -> &'static str {
+        "stpl:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nn::streamplay::IUserShimScopedObject"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STPL_USER_SHIM_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id == 300 {
+            return self.get_guest_hid_shared_memory(ctx);
+        }
+        let (Some(&stream_type), Some(&stream_mode), Some(guests)) = (
+            req.raw_in.first(),
+            req.raw_in.get(1),
+            raw_u32(req.raw_in, 4),
+        ) else {
+            return match req.cmd_id {
+                1 | 2 => IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE),
+                452 | 454 => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+                _ => {
+                    ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                    IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+                }
+            };
+        };
+        #[expect(clippy::cast_possible_wrap, reason = "the guest count is an s32")]
+        let guest_count = guests as i32;
+        match req.cmd_id {
+            // The SDK recovers the guest count as `buffer / GetRequiredMemorySize(type, mode, 1)`,
+            // so the size scales linearly; the service rejects only a type or mode above 1.
+            1 => {
+                if stream_type > 1 {
+                    return IpcResponse::err(STPL_RESULT_INVALID_TYPE);
+                }
+                if stream_mode > 1 {
+                    return IpcResponse::err(STPL_RESULT_INVALID_MODE);
+                }
+                let size = guests.wrapping_mul(STPL_BYTES_PER_GUEST);
+                IpcResponse::ok_raw(size.to_le_bytes().to_vec())
+            }
+            // The guest count is checked (signed, at most 3) before the type and mode.
+            2 => {
+                if guest_count > 3 {
+                    return IpcResponse::err(STPL_RESULT_INVALID_GUEST_COUNT);
+                }
+                if stream_type > 1 {
+                    return IpcResponse::err(STPL_RESULT_INVALID_TYPE);
+                }
+                if stream_mode > 1 {
+                    return IpcResponse::err(STPL_RESULT_INVALID_MODE);
+                }
+                self.stream_type = stream_type;
+                self.stream_mode = stream_mode;
+                self.guest_count = guest_count;
+                IpcResponse::ok_raw(Vec::new())
+            }
+            // No GameShare save data exists while no guest is connected.
+            452 | 454 => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(h) = self.guest_hid_memory.take() {
+            let _ = ctx.release_service_ref(h);
+        }
+    }
+}
+
+/// `stpl:sys` (`nn::streamplay::ISystemService`).
+#[derive(Debug, Default)]
+pub struct StplSystemService;
+
+impl StplSystemService {
+    /// Creates a fresh `stpl:sys` service handler.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl ServiceHandler for StplSystemService {
+    fn service_name(&self) -> &'static str {
+        "stpl:sys"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nn::streamplay::ISystemService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STPL_SYSTEM_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => interface_response(Box::new(StplSystemShimScopedObject)),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// `nn::streamplay::ISystemShimScopedObject` returned by `stpl:sys` cmd `0`.
+#[derive(Debug, Default)]
+pub struct StplSystemShimScopedObject;
+
+impl ServiceHandler for StplSystemShimScopedObject {
+    fn service_name(&self) -> &'static str {
+        "stpl:sys"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "nn::streamplay::ISystemShimScopedObject"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        STPL_SYSTEM_SHIM_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            108 | 208 => IpcResponse::err(ResultCode::HIPC_NOT_SUPPORTED),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+fn raw_u32(raw: &[u8], offset: usize) -> Option<u32> {
+    let bytes = raw.get(offset..offset.checked_add(4)?)?;
+    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+}
+
+fn interface_response(object: Box<dyn ServiceHandler>) -> IpcResponse {
+    IpcResponse {
+        result: ResultCode::SUCCESS,
+        raw_out: Vec::new(),
+        out_buffers_b: Vec::new(),
+        out_buffers_c: Vec::new(),
+        out_objects: vec![OutObject::Interface(object)],
+        always_move_handles: false,
     }
 }
 
@@ -1057,6 +1472,104 @@ mod tests {
         let guard = state.lock().expect("lock");
         assert_eq!(guard.check_count, 1);
         assert_eq!(guard.mask_count, 1);
+    }
+
+    #[test]
+    fn stpl_u_versions_memory_size_initialize_and_guest_hid_memory() {
+        use crate::services::test_harness::resolve_move_session;
+
+        assert!(stpl_version_supported(0));
+        assert!(stpl_version_supported(0x100));
+        assert!(stpl_version_supported(0x1_0100));
+        assert!(stpl_version_supported(0x1_0400));
+        assert!(!stpl_version_supported(0x1_0500));
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH2);
+        let mut router = IpcRouter::new().expect("router");
+        let state = Arc::new(Mutex::new(StplState::new()));
+        let s1 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("stpl:u", move || {
+                Box::new(StplUserService::with_state(Arc::clone(&s1)))
+            })
+            .expect("register stpl:u");
+        let (_gh, sess) = open_direct_session(&mut kernel, &mut router, "stpl:u");
+        let mut mem = MockGuestMem::new();
+        let mut call = |kernel: &mut _, sess, cmd: u32, raw: &[u8]| {
+            send_cmif(
+                &mut router,
+                kernel,
+                caller,
+                sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, raw),
+            )
+        };
+
+        let bad = call(&mut kernel, sess, 0, &0x1_0500_u32.to_le_bytes());
+        assert_eq!(bad.result, STPL_RESULT_INVALID_VERSION);
+        let shim = call(&mut kernel, sess, 0, &0x1_0000_u32.to_le_bytes());
+        assert_eq!(shim.result, ResultCode::SUCCESS);
+        let shim = resolve_move_session(&kernel, shim.move_handles[0]);
+
+        let args = |ty: u8, mode: u8, guests: i32| {
+            let mut raw = vec![ty, mode, 0, 0];
+            raw.extend_from_slice(&guests.to_le_bytes());
+            raw
+        };
+        // The size scales with the guest count, so the SDK can divide it back out.
+        let size = call(&mut kernel, shim, 1, &args(1, 0, 3));
+        assert_eq!(size.result, ResultCode::SUCCESS);
+        assert_eq!(
+            size.raw_out.get(..4),
+            Some(0x3000_u32.to_le_bytes().as_slice())
+        );
+        assert_eq!(
+            call(&mut kernel, shim, 1, &args(2, 0, 1)).result,
+            STPL_RESULT_INVALID_TYPE
+        );
+        assert_eq!(
+            call(&mut kernel, shim, 1, &args(0, 2, 1)).result,
+            STPL_RESULT_INVALID_MODE
+        );
+        // Initialize checks the guest count before the type.
+        assert_eq!(
+            call(&mut kernel, shim, 2, &args(2, 0, 4)).result,
+            STPL_RESULT_INVALID_GUEST_COUNT
+        );
+        assert_eq!(
+            call(&mut kernel, shim, 2, &args(1, 1, 3)).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            call(&mut kernel, shim, 452, &[0; 16]).result,
+            ResultCode::HIPC_NOT_SUPPORTED
+        );
+
+        // Guest HID memory: refused until the session provisions it, then one zeroed block.
+        assert_eq!(
+            call(&mut kernel, shim, 300, &[]).result,
+            ResultCode::KERNEL_INVALID_STATE
+        );
+        state
+            .lock()
+            .expect("stpl state")
+            .set_guest_hid_paddr(GuestPAddr::new(0x8000_0000));
+        let hid = call(&mut kernel, shim, 300, &[]);
+        assert_eq!(hid.result, ResultCode::SUCCESS);
+        assert_eq!(hid.copy_handles.len(), 1);
+        assert_eq!(
+            hid.raw_out.get(..16),
+            Some(
+                [
+                    STPL_GUEST_HID_MEMORY_SIZE.to_le_bytes(),
+                    0_u64.to_le_bytes()
+                ]
+                .concat()
+                .as_slice()
+            )
+        );
     }
 
     #[test]

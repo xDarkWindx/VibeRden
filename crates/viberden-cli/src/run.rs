@@ -3522,6 +3522,14 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .write_physical(pl_paddr, &pl_bytes, WriterId::HleService(0))
         .map_err(|err| format!("failed to initialize pl:u shared font memory: {err}"))?;
 
+    let stpl_len = ByteLen::new(viberden_hos::services::STPL_GUEST_HID_MEMORY_SIZE);
+    let stpl_paddr = publisher
+        .alloc_physical(stpl_len)
+        .ok_or_else(|| String::from("out of physical DRAM allocating stpl:u guest HID memory"))?;
+    let _ = publisher
+        .zero_physical(stpl_paddr, stpl_len, KernelZeroKind::FreshAllocationZero)
+        .map_err(|err| format!("zero_physical(stpl:u) failed: {err}"))?;
+
     let _ = kernel
         .register_named_port("sm:", SM_MAX_SESSIONS)
         .map_err(|rc| format!("failed to register named port `sm:`: {rc}"))?;
@@ -3547,6 +3555,11 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
                 .map_err(|rc| format!("failed to configure pl:u shared font regions: {rc}"))?;
         }
     }
+    service_set
+        .stpl_state()
+        .lock()
+        .map_err(|_| String::from("stpl:u state lock poisoned"))?
+        .set_guest_hid_paddr(stpl_paddr);
     let save_backend: Option<Arc<dyn SaveDataBackend>> = match resources.save_dir {
         Some(dir) => {
             let backend = HostSaveDataBackend::new(dir, kernel.program_id().get())

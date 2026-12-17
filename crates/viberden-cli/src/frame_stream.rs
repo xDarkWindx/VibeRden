@@ -239,9 +239,23 @@ pub(crate) fn normalize_linear_to_rgba8_into(
             PIXEL_FORMAT_RGBA1010102 => {
                 for px in pixels {
                     let word = u32::from_le_bytes(*px);
-                    let r = (((word & 0x3FF) * 255 + 511) / 1023) as u8;
-                    let g = ((((word >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
-                    let b = ((((word >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let r =
+                        u8::try_from((word & 0x3FF).saturating_mul(255).saturating_add(511) / 1023)
+                            .unwrap_or(0);
+                    let g = u8::try_from(
+                        ((word >> 10) & 0x3FF)
+                            .saturating_mul(255)
+                            .saturating_add(511)
+                            / 1023,
+                    )
+                    .unwrap_or(0);
+                    let b = u8::try_from(
+                        ((word >> 20) & 0x3FF)
+                            .saturating_mul(255)
+                            .saturating_add(511)
+                            / 1023,
+                    )
+                    .unwrap_or(0);
                     let a = match (word >> 30) & 0x3 {
                         0 => 0,
                         1 => 85,

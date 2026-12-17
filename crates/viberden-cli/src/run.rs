@@ -1116,7 +1116,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         if dst.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
             && gpu_va.get() >= shim
-            && (gpu_va.get().wrapping_sub(shim) & 3) == 0
+            && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
         {
             let id = gpu_va.get().wrapping_sub(shim) >> 2;
             if let Ok(id_u32) = u32::try_from(id)
@@ -1184,7 +1184,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         if src.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
             && gpu_va.get() >= shim
-            && (gpu_va.get().wrapping_sub(shim) & 3) == 0
+            && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
         {
             let id = gpu_va.get().wrapping_sub(shim) >> 2;
             if let Ok(id_u32) = u32::try_from(id)
@@ -1697,6 +1697,27 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
 /// `exec_errors_overflow`.
 const MAX_GPU_EXEC_ERROR_KINDS: usize = 32;
 
+/// Weak reference to the live [`SessionLogWriter`] so first-occurrence GPU execution errors are
+/// flushed to disk immediately without extending the log writer's lifetime or breaking value equality.
+#[derive(Clone, Default)]
+struct LiveSessionLogWeak(Option<std::sync::Weak<Mutex<SessionLogWriter>>>);
+
+impl std::fmt::Debug for LiveSessionLogWeak {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LiveSessionLogWeak")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for LiveSessionLogWeak {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LiveSessionLogWeak {}
+
 /// Bounded per-run Maxwell GPU execution counters and error breakdown (`#127 D-W10-5`, `#128`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CliGpuExecDiagnostics {
@@ -1750,6 +1771,8 @@ struct CliGpuExecDiagnostics {
     exec_errors_overflow: u64,
     /// First-seen reason why a Fermi 2D blit fell back to the Layer 1 CPU path.
     first_2d_cpu_fallback: Option<String>,
+    /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
+    live_session_log: LiveSessionLogWeak,
 }
 
 /// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
@@ -1847,10 +1870,31 @@ impl CliGpuExecDiagnostics {
         })
     }
 
+    fn attach_live_session_log(&mut self, session_log: Option<&Arc<Mutex<SessionLogWriter>>>) {
+        self.live_session_log = LiveSessionLogWeak(session_log.map(Arc::downgrade));
+    }
+
     fn record_err(&mut self, label: String) {
         if let Some(count) = self.exec_errors.get_mut(&label) {
             *count = count.saturating_add(1);
         } else if self.exec_errors.len() < MAX_GPU_EXEC_ERROR_KINDS {
+            let first_rank = self.exec_error_order.len().saturating_add(1);
+            if let Some(log_arc) = self
+                .live_session_log
+                .0
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                && let Ok(mut writer) = log_arc.lock()
+            {
+                let sanitized = label.replace(['\r', '\n'], " ");
+                let line = format!("[Error][gpu_exec][live] first={first_rank} {sanitized}");
+                if let Err(err) = writer
+                    .write_config_line(&line)
+                    .and_then(|()| writer.flush())
+                {
+                    writer.record_deferred_error(err);
+                }
+            }
             self.exec_error_order.push(label.clone());
             let _ = self.exec_errors.insert(label, 1);
         } else {
@@ -1882,7 +1926,13 @@ fn format_gpu_exec_error_label(
             | "kepler_compute_shader_translate_failed"
             | "vk_compute_dispatch_failed"
             | "vk_compute_worker_disconnected"),
-        ) => {
+        )
+        | GpuExecError::UnsupportedOp {
+            op:
+                tag @ ("kepler_compute_unsupported_tic_view"
+                | "kepler_compute_storage_image_format"
+                | "kepler_compute_storage_image_extended_format"),
+        } => {
             if let Some(detail) = vk_compute_error {
                 format!("{tag}: {detail}")
             } else {
@@ -1896,18 +1946,6 @@ fn format_gpu_exec_error_label(
                 | "maxwell3d_storage_image_dim"),
         } => {
             if let Some(detail) = vk_3d_error.or(vk_compute_error) {
-                format!("{tag}: {detail}")
-            } else {
-                err.to_string()
-            }
-        }
-        GpuExecError::UnsupportedOp {
-            op:
-                tag @ ("kepler_compute_unsupported_tic_view"
-                | "kepler_compute_storage_image_format"
-                | "kepler_compute_storage_image_extended_format"),
-        } => {
-            if let Some(detail) = vk_compute_error {
                 format!("{tag}: {detail}")
             } else {
                 err.to_string()
@@ -2111,12 +2149,7 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        let label = format_gpu_exec_error_label(
-            err,
-            None,
-            None,
-            self.sink_2d.last_vk_error(),
-        );
+        let label = format_gpu_exec_error_label(err, None, None, self.sink_2d.last_vk_error());
         let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
             format!("{label} [sink=2d]")
         } else {
@@ -2147,12 +2180,7 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        let label = format_gpu_exec_error_label(
-            err,
-            None,
-            self.inner.last_vk_error(),
-            None,
-        );
+        let label = format_gpu_exec_error_label(err, None, self.inner.last_vk_error(), None);
         let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
             format!("{label} [sink=compute]")
         } else {
@@ -6172,6 +6200,18 @@ struct SingleCpuRuntimeOptions<'a> {
     live_input: Option<Arc<Mutex<LiveInputHub>>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
     window_present: Option<VkMaxwell3dWindowPresentConfig>,
+    max_frames: Option<u64>,
+}
+
+fn vi_max_frames_reached(
+    vi_state: &Arc<Mutex<viberden_hos::services::ViState>>,
+    max_frames: Option<u64>,
+) -> bool {
+    max_frames.is_some_and(|limit| {
+        vi_state
+            .lock()
+            .is_ok_and(|vi| vi.total_queued_frames() >= limit)
+    })
 }
 
 impl SingleCpuRuntimeOptions<'_> {
@@ -6198,6 +6238,7 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            max_frames: None,
         }
     }
 }
@@ -6256,6 +6297,7 @@ where
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            max_frames: None,
         },
         make_core,
     )
@@ -6356,6 +6398,9 @@ where
         opts.window_present.take(),
         turing_gob_swap,
     )?;
+    if let Ok(mut diag) = gpu_diag.lock() {
+        diag.attach_live_session_log(opts.session_log.as_ref());
+    }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
@@ -6429,13 +6474,15 @@ where
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
-                if let Some((live, quit)) = opts.control {
+                let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
+                let quit_requested = if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
                     live.set_svc_breaks(progress.svc_breaks);
                     quit.load(Ordering::Acquire)
                 } else {
                     false
-                }
+                };
+                max_frames_reached || quit_requested
             },
         )?;
         (report, watch)
@@ -6552,6 +6599,9 @@ where
         opts.window_present.take(),
         turing_gob_swap,
     )?;
+    if let Ok(mut diag) = gpu_diag.lock() {
+        diag.attach_live_session_log(opts.session_log.as_ref());
+    }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
@@ -6625,13 +6675,15 @@ where
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
-                if let Some((live, quit)) = opts.control {
+                let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
+                let quit_requested = if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
                     live.set_svc_breaks(progress.svc_breaks);
                     quit.load(Ordering::Acquire)
                 } else {
                     false
-                }
+                };
+                max_frames_reached || quit_requested
             },
         )?;
         (report, watch)
@@ -7795,6 +7847,7 @@ where
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            max_frames: None,
         },
         make_cores,
     )
@@ -7805,6 +7858,10 @@ where
 #[expect(
     clippy::too_many_arguments,
     reason = "binds both HostMemory instances, guest boot params, runtime options, and dual-core factory explicitly"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequentially wires dual-host boot, GPU backend, VI hooks, VerifySession, and teardown"
 )]
 fn execute_verify_dual_cpu_on_hosts_with_options<'h, R, C>(
     host_a: &'h Arc<CliHostMemory>,
@@ -7856,6 +7913,9 @@ where
         opts.window_present.take(),
         turing_gob_swap,
     )?;
+    if let Ok(mut diag) = gpu_diag.lock() {
+        diag.attach_live_session_log(opts.session_log.as_ref());
+    }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
@@ -7937,13 +7997,15 @@ where
             {
                 let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
             }
-            if let Some((live, quit)) = opts.control {
+            let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
+            let quit_requested = if let Some((live, quit)) = opts.control {
                 live.steps.store(progress.total_steps, Ordering::Relaxed);
                 live.set_svc_breaks(progress.svc_breaks);
                 quit.load(Ordering::Acquire)
             } else {
                 false
-            }
+            };
+            max_frames_reached || quit_requested
         },
     )?;
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
@@ -11493,6 +11555,7 @@ fn run_guest_image_with_meta(
                 live_input,
                 trace_recorder: trace_recorder.clone(),
                 window_present,
+                max_frames: args.max_frames.map(std::num::NonZeroU64::get),
             },
         },
         sd_fs,
@@ -12026,6 +12089,7 @@ mod tests {
             sd_dir: Some(sd_dir.clone()),
             argv: Some(String::from("diag --test")),
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -12083,6 +12147,7 @@ mod tests {
             sd_dir: Some(sd_dyn.clone()),
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -12106,6 +12171,7 @@ mod tests {
             sd_dir: Some(sd_ver.clone()),
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -12415,6 +12481,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -12456,6 +12523,7 @@ mod tests {
                 sd_dir: Some(sd_dir.clone()),
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -12489,6 +12557,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -12523,6 +12592,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -12559,6 +12629,7 @@ mod tests {
                     sd_dir: Some(sd_dir.clone()),
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -12596,6 +12667,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -13780,6 +13852,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
+            max_frames: None,
             platform: None,
             platform_explicit: false,
             no_config: false,
@@ -14370,6 +14443,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -14419,6 +14493,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -14474,6 +14549,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(max_steps).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -14554,6 +14630,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+                    max_frames: None,
                     platform: None,
                     platform_explicit: false,
                     no_config: false,
@@ -14583,6 +14660,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+            max_frames: None,
             platform: None,
             platform_explicit: false,
             no_config: false,
@@ -14701,6 +14779,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
+            max_frames: None,
             platform: None,
             platform_explicit: false,
             no_config: false,
@@ -18157,6 +18236,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -18219,6 +18299,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -18458,6 +18539,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(50_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -18679,6 +18761,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -18727,6 +18810,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -18777,6 +18861,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(100).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -18803,6 +18888,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -18915,6 +19001,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -18978,6 +19065,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -19097,6 +19185,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -19142,6 +19231,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(10).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -19243,6 +19333,7 @@ mod tests {
             live_input: None,
             trace_recorder: None,
             window_present: None,
+            max_frames: None,
         };
         super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log, false);
         let binder_id = {
@@ -19355,6 +19446,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -19467,6 +19559,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -19586,6 +19679,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -19608,6 +19702,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(200_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -19676,6 +19771,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(500_000_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -19831,6 +19927,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -19929,6 +20026,7 @@ mod tests {
                         live_input: None,
                         trace_recorder: None,
                         window_present: None,
+                        max_frames: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
                 )
@@ -19983,6 +20081,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -20019,6 +20118,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
             )
@@ -20055,6 +20155,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(5_000_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -20265,6 +20366,7 @@ mod tests {
                     live_input: Some(std::sync::Arc::clone(&hub)),
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )?;
@@ -20828,6 +20930,7 @@ mod tests {
                 live_input: Some(std::sync::Arc::clone(&hub)),
                 trace_recorder: None,
                 window_present: None,
+                max_frames: None,
             },
             false,
         );
@@ -21346,6 +21449,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -21712,6 +21816,7 @@ mod tests {
                 platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
+                max_frames: None,
                 argv: None,
                 sd_dir: None,
                 no_config: false,
@@ -21736,6 +21841,7 @@ mod tests {
                 platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
+                max_frames: None,
                 argv: None,
                 sd_dir: None,
                 no_config: false,
@@ -22631,6 +22737,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -22649,6 +22756,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end live trace capture, decode, replay, and hash round-trip test"
+    )]
     fn live_vrtrace_capture_decodes_replays_and_round_trips_with_identical_hashes() {
         let (ret_nro, _) = build_synthetic_nro(&SyntheticNroSpec {
             text_insns: &[0xD65F_03C0],
@@ -22740,6 +22851,7 @@ mod tests {
                 live_input: None,
                 trace_recorder: Some(std::sync::Arc::clone(&recorder)),
                 window_present: None,
+                max_frames: None,
             },
             false,
         );
@@ -22832,6 +22944,7 @@ mod tests {
                 platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
+                max_frames: None,
                 argv: None,
                 sd_dir: None,
                 no_config: false,
@@ -22858,6 +22971,7 @@ mod tests {
                 platform_explicit: false,
                 cpu: Some(CpuBackend::Interp),
                 max_steps: Some(NonZeroU64::new(16).unwrap()),
+                max_frames: None,
                 argv: None,
                 sd_dir: None,
                 no_config: false,
@@ -23263,6 +23377,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -23314,6 +23429,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(50_000).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -23376,6 +23492,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(50_000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -23444,6 +23561,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
             )
@@ -23496,6 +23614,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
             )
@@ -23555,6 +23674,7 @@ mod tests {
                     live_input: None,
                     trace_recorder: None,
                     window_present: None,
+                    max_frames: None,
                 },
                 |facts| {
                     super::create_dynarmic_a32_core(
@@ -23695,6 +23815,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(16).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -24271,6 +24392,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -24289,6 +24411,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -24335,6 +24458,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -24362,6 +24486,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -24529,6 +24654,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -24603,6 +24729,7 @@ mod tests {
                     sd_dir: None,
                     argv: None,
                     max_steps: Some(NonZeroU64::new(100).unwrap()),
+                    max_frames: None,
                     platform: Some(Platform::Switch1),
                     platform_explicit: false,
                     no_config: false,
@@ -25049,6 +25176,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -25083,6 +25211,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(50).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -25253,6 +25382,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -25463,6 +25593,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(10).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -26146,6 +26277,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -26250,6 +26382,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(1000).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -26461,6 +26594,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -26541,6 +26675,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -26573,6 +26708,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -26597,6 +26733,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: Some(NonZeroU64::new(500).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: false,
                 no_config: false,
@@ -26706,6 +26843,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -26876,6 +27014,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: Some(NonZeroU64::new(100).unwrap()),
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -27584,6 +27723,7 @@ mod tests {
             sd_dir: None,
             argv: None,
             max_steps: None,
+            max_frames: None,
             platform: Some(Platform::Switch1),
             platform_explicit: false,
             no_config: false,
@@ -28015,5 +28155,177 @@ mod tests {
 
         drop(backend);
         teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn crash_log_diagnostics_live_gpu_exec_first_occurrence_flushed_and_deduplicated() {
+        use super::{
+            CliGpuExecDiagnostics, RunArtifactSummary, RunReport, RunSessionMeta,
+            finish_run_session_artifacts, open_run_session_log,
+        };
+        use std::collections::BTreeMap;
+        use viberden_hos::HeadlessGpuCounters;
+        use viberden_hos::ipc::ServiceGapReport;
+        use viberden_types::GuestArch;
+
+        let tmp = RunTempDir::new("live_gpu_exec_err");
+        let log_path = tmp.0.join("live_gpu_exec.log");
+        let args = RunArgs {
+            target: RunTarget::Nro(tmp.0.join("dummy.nro")),
+            cpu: Some(CpuBackend::Interp),
+            sd_dir: None,
+            argv: None,
+            max_steps: Some(NonZeroU64::new(1000).unwrap()),
+            max_frames: None,
+            platform: Some(Platform::Switch1),
+            platform_explicit: false,
+            no_config: false,
+            json: false,
+            log: RunLogArgs {
+                log_file: Some(log_path.clone()),
+                ..RunLogArgs::default()
+            },
+        };
+        let resolved = resolve_run_config(&args, Ok(None)).unwrap();
+        let build_info = crate::replay::build_identity();
+        let session_log = open_run_session_log(
+            &args,
+            &resolved,
+            viberden_policy::LogSelection::off(),
+            build_info,
+            super::SessionLogContext {
+                vk_validation: false,
+                guest_arch: GuestArch::A64,
+                meta: RunSessionMeta::default(),
+                host_gpu: None,
+            },
+        )
+        .unwrap();
+
+        let mut diag = CliGpuExecDiagnostics::new(false);
+        diag.attach_live_session_log(session_log.as_ref());
+
+        // First occurrence flushes immediately; duplicates do not re-emit live lines.
+        diag.record_err(String::from("maxwell3d_missing_cbuf"));
+        diag.record_err(String::from("maxwell3d_missing_cbuf"));
+        diag.record_err(String::from("ampere_unsupported_op"));
+        diag.record_err(String::from("maxwell3d_missing_cbuf"));
+        diag.record_err(String::from("ampere_unsupported_op"));
+
+        // Verify disk contents BEFORE finish_run_session_artifacts (simulating hang / kill).
+        let live_text = fs::read_to_string(&log_path).unwrap();
+        let live_lines: Vec<&str> = live_text
+            .lines()
+            .filter(|l| l.starts_with("[Error][gpu_exec][live] "))
+            .collect();
+        assert_eq!(
+            live_lines,
+            vec![
+                "[Error][gpu_exec][live] first=1 maxwell3d_missing_cbuf",
+                "[Error][gpu_exec][live] first=2 ampere_unsupported_op",
+            ],
+            "live_text={live_text}"
+        );
+
+        // End-of-session summary must still emit full totals alongside live lines.
+        let report = RunReport {
+            stop_reason: StopReason::QuitRequested,
+            total_steps: 42,
+            total_ticks: 10,
+            svc_histogram: BTreeMap::new(),
+            debug_strings: Vec::new(),
+            break_events: Vec::new(),
+            service_gaps: ServiceGapReport::new(),
+            gpu_counters: HeadlessGpuCounters::default(),
+            ipc_diag: viberden_hos::IpcDiagStats::default(),
+        };
+        finish_run_session_artifacts(
+            &args,
+            session_log.as_ref(),
+            &RunArtifactSummary {
+                selection: viberden_policy::LogSelection::off(),
+                report: &report,
+                gpu_exec_diag: &diag,
+                elapsed_s: 0.5,
+                build_benchmark_clean: true,
+                swapchain_present: None,
+            },
+        )
+        .unwrap();
+
+        let final_text = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            final_text.contains("[Error][gpu_exec] first=1 count=3 maxwell3d_missing_cbuf"),
+            "final_text={final_text}"
+        );
+        assert!(
+            final_text.contains("[Error][gpu_exec] first=2 count=2 ampere_unsupported_op"),
+            "final_text={final_text}"
+        );
+
+        // Dropping session_log leaves weak reference dead cleanly; subsequent errors still count.
+        drop(session_log);
+        diag.record_err(String::from("after_drop_err"));
+        assert_eq!(diag.exec_errors.get("after_drop_err"), Some(&1));
+    }
+
+    #[test]
+    fn max_frames_stops_when_vi_queued_frames_reaches_limit() {
+        let vi = std::sync::Arc::new(std::sync::Mutex::new(
+            viberden_hos::services::vi::ViState::new(),
+        ));
+        assert!(!super::vi_max_frames_reached(&vi, None));
+        assert!(!super::vi_max_frames_reached(&vi, Some(1)));
+        assert!(!super::vi_max_frames_reached(&vi, Some(2)));
+
+        let binder_id = {
+            let mut g = vi.lock().unwrap();
+            let d = g.open_display("Default").unwrap();
+            g.create_stray_layer(d).unwrap().1
+        };
+        let queue_one = || {
+            let token = "android.gui.IGraphicBufferProducer";
+            let make_parcel = |body: &[u8]| -> Vec<u8> {
+                let mut p = viberden_hos::services::vi::OutputParcel::new();
+                p.write_u32(0x100);
+                p.write_u32(u32::try_from(token.len()).unwrap());
+                let mut utf16 = Vec::with_capacity((token.len() + 1) * 2);
+                for ch in token.encode_utf16() {
+                    utf16.extend_from_slice(&ch.to_le_bytes());
+                }
+                utf16.extend_from_slice(&0_u16.to_le_bytes());
+                p.write_bytes_aligned(&utf16);
+                p.write_bytes_aligned(body);
+                p.serialize()
+            };
+            let mut g = vi.lock().unwrap();
+            let dq_in: Vec<u8> = [0_u32, 1280, 720, 1, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let (dq_reply, _) = g
+                .transact_binder(binder_id, 3, &make_parcel(&dq_in))
+                .unwrap();
+            let slot = i32::from_le_bytes(dq_reply[16..20].try_into().unwrap());
+            let _ = g.transact_binder(binder_id, 1, &make_parcel(&slot.to_le_bytes()));
+            let q_sz = viberden_hos::services::vi::QUEUE_BUFFER_INPUT_SIZE;
+            let mut qb = Vec::with_capacity(12 + q_sz);
+            qb.extend_from_slice(&slot.to_le_bytes());
+            qb.extend_from_slice(&u32::try_from(q_sz).unwrap().to_le_bytes());
+            qb.resize(12 + q_sz, 0);
+            let _ = g.transact_binder(binder_id, 7, &make_parcel(&qb));
+        };
+
+        // Frame 1 queued: limit 1 triggers, limit 2 and None do not.
+        queue_one();
+        assert!(!super::vi_max_frames_reached(&vi, None));
+        assert!(super::vi_max_frames_reached(&vi, Some(1)));
+        assert!(!super::vi_max_frames_reached(&vi, Some(2)));
+
+        // Frame 2 queued: limit 2 triggers, None still unlimited.
+        queue_one();
+        assert!(!super::vi_max_frames_reached(&vi, None));
+        assert!(super::vi_max_frames_reached(&vi, Some(2)));
+        assert!(!super::vi_max_frames_reached(&vi, Some(3)));
     }
 }

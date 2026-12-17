@@ -199,6 +199,7 @@ pub(crate) struct RunArgs {
     pub(crate) sd_dir: Option<PathBuf>,
     pub(crate) argv: Option<String>,
     pub(crate) max_steps: Option<NonZeroU64>,
+    pub(crate) max_frames: Option<NonZeroU64>,
     /// `None` is `auto`: the platform comes from the program's `main.npdm` at boot.
     pub(crate) platform: Option<Platform>,
     /// `--platform` was given (including `auto`), so config files must not override it.
@@ -247,7 +248,7 @@ pub(crate) const fn usage() -> &'static str {
      viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
      [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
-     [--max-steps <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
+     [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] [--dump-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
@@ -419,8 +420,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     }
 
     let (mut pos_path, mut exefs_dir, mut romfs_dir, mut keys_path) = (None, None, None, None);
-    let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut platform) =
-        (None, None, None, None, None);
+    let (mut cpu, mut sd_dir, mut argv, mut max_steps, mut max_frames, mut platform) =
+        (None, None, None, None, None, None);
     let mut gamepad_layout = None;
     let mut record_trace_path = None;
     let mut record_from: Option<NonZeroU64> = None;
@@ -467,6 +468,11 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             "--argv" => set_once(&mut argv, parse_argv(next_arg(&mut it, arg)?)?, arg)?,
             "--max-steps" => set_once(
                 &mut max_steps,
+                parse_num(next_arg(&mut it, arg)?, arg)?,
+                arg,
+            )?,
+            "--max-frames" => set_once(
+                &mut max_frames,
                 parse_num(next_arg(&mut it, arg)?, arg)?,
                 arg,
             )?,
@@ -545,6 +551,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         sd_dir,
         argv,
         max_steps,
+        max_frames,
         platform_explicit: platform.is_some(),
         platform: platform.flatten(),
         no_config,
@@ -1633,6 +1640,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: None,
                 platform_explicit: false,
                 no_config: false,
@@ -1680,6 +1688,7 @@ mod tests {
                 sd_dir: Some(PathBuf::from("sd_root")),
                 argv: Some(String::from("--diag --all")),
                 max_steps: Some(NonZeroU64::new(12_345).unwrap()),
+                max_frames: None,
                 platform: Some(Platform::Switch2),
                 platform_explicit: true,
                 no_config: false,
@@ -1715,6 +1724,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: Some(Platform::Switch1),
                 platform_explicit: true,
                 no_config: false,
@@ -1738,6 +1748,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: None,
                 platform_explicit: false,
                 no_config: false,
@@ -1768,6 +1779,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: None,
                 platform_explicit: false,
                 no_config: false,
@@ -1797,6 +1809,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: None,
                 platform_explicit: false,
                 no_config: false,
@@ -1829,6 +1842,7 @@ mod tests {
                 sd_dir: None,
                 argv: None,
                 max_steps: None,
+                max_frames: None,
                 platform: None,
                 platform_explicit: false,
                 no_config: false,
@@ -1919,6 +1933,10 @@ mod tests {
             ],
             &["run", "a.nro", "--argv", "a", "--argv", "b"],
             &["run", "a.nro", "--max-steps", "1", "--max-steps", "2"],
+            &["run", "a.nro", "--max-frames", "0"],
+            &["run", "a.nro", "--max-frames", "abc"],
+            &["run", "a.nro", "--max-frames"],
+            &["run", "a.nro", "--max-frames", "1", "--max-frames", "2"],
             &[
                 "run",
                 "a.nro",
@@ -2533,5 +2551,36 @@ mod tests {
         ]);
         assert!(usage().contains("--present-hwnd <hwnd>"));
         assert!(usage().contains("--input-tcp <ip:port>"));
+    }
+
+    #[test]
+    fn run_parses_max_frames_and_rejects_zero_or_invalid() {
+        let CliCommand::Run(default_run) = parse_args(&args(&["run", "app.nro"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_run.max_frames, None);
+
+        let CliCommand::Run(one_frame) =
+            parse_args(&args(&["run", "app.nro", "--max-frames", "1"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(one_frame.max_frames, Some(NonZeroU64::new(1).unwrap()));
+
+        let CliCommand::Run(thirty_frames) =
+            parse_args(&args(&["run", "app.nro", "--max-frames", "30"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(thirty_frames.max_frames, Some(NonZeroU64::new(30).unwrap()));
+
+        assert_bad_cases(&[
+            &["run", "app.nro", "--max-frames", "0"],
+            &["run", "app.nro", "--max-frames", "-1"],
+            &["run", "app.nro", "--max-frames", "not-a-number"],
+            &["run", "app.nro", "--max-frames"],
+            &["run", "app.nro", "--max-frames", "1", "--max-frames", "2"],
+        ]);
+        assert!(usage().contains("--max-frames <N>"));
     }
 }

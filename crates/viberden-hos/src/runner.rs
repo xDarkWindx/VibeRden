@@ -29,7 +29,7 @@ use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
-use crate::svc::{BreakEvent, KernelState};
+use crate::svc::{BreakEvent, KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
 
 /// Default per-thread execution quantum in ticks (`10_000`).
@@ -413,6 +413,8 @@ where
     threads: BTreeMap<KernelObjectHandle, ThreadExecState>,
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
+    /// The last SVC of this turn was a yield: the next turn goes to the next core.
+    yielded_turn: bool,
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
@@ -486,6 +488,7 @@ where
             threads,
             active_thread: None,
             next_core_cursor: 0,
+            yielded_turn: false,
             tls_allocator,
             time_shmem_paddr: None,
             diagnostics: None,
@@ -802,7 +805,10 @@ where
             .scheduler()
             .running_thread(selected_core)
             .is_some_and(|h| h != next_handle);
-        if preempted_on_core {
+        // A yield ends the core's turn even when another thread took the core: two threads
+        // spinning on yields on one core must not starve the threads of the other cores.
+        let yielded = std::mem::take(&mut self.yielded_turn);
+        if preempted_on_core && !yielded {
             self.next_core_cursor = selected_core;
             return;
         }
@@ -810,7 +816,7 @@ where
             .threads
             .get(&next_handle)
             .is_some_and(|ts| ts.remaining_quantum == 0);
-        if quantum_expired {
+        if quantum_expired || yielded {
             let core_count = self.kernel.scheduler().core_count().max(1);
             let next_cursor = selected_core.saturating_add(1);
             self.next_core_cursor = if next_cursor >= core_count {
@@ -1017,6 +1023,16 @@ where
             .and_then(|t| t.current_core);
 
         let mut ctx = self.core.context()?;
+        // A yield (`svcSleepThread` with timeout <= 0) gives up the rest of this host turn: on
+        // hardware the other cores keep running while a thread spins on yields, so handing the
+        // interleaver to the next core lets the work the spinner waits for make progress.
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "the SVC ABI passes the timeout as s64"
+        )]
+        let is_yield =
+            imm == u16::from(SvcId::SleepThread.as_u8()) && (ctx.gpr(0).unwrap_or(0)) as i64 <= 0;
+        self.yielded_turn = is_yield;
         let tls_va = self
             .threads
             .get(&caller)
@@ -2227,6 +2243,52 @@ mod tests {
                 .unwrap_or(0)
                 > 0
         );
+    }
+
+    /// Two threads spinning on yields (`svcSleepThread(0)`) on core 0 hand the core to each other;
+    /// each yield must still end the core's turn so the worker on core 1 runs well before the
+    /// spinners' quanta run out.
+    #[test]
+    fn yield_spinners_sharing_a_core_end_the_turn_so_other_cores_run() {
+        let spinner_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let worker_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let mut env = MockRunnerEnv::new();
+        // `x0 = 0` from the thread argument and from every SVC result: a yield each time.
+        env.load_code(
+            spinner_pc,
+            &[op_svc(u16::from(SvcId::SleepThread.as_u8())), OP_B_BACK1],
+        );
+        env.load_code(
+            worker_pc,
+            &[OP_ADD_X10_1, op_svc(u16::from(SvcId::ExitProcess.as_u8()))],
+        );
+        let (mut machine, _main_h) = build_machine(
+            spinner_pc,
+            env,
+            RunnerConfig {
+                quantum_ticks: 10_000,
+                ticks_per_step: 1,
+                ..RunnerConfig::default()
+            },
+        );
+        let spinner_ctx = CpuContext {
+            pc: spinner_pc,
+            sp: 0x3000_0000,
+            tpidrro_el0: 0x4000_0200,
+            ..CpuContext::default()
+        };
+        let _ = spawn_extra_thread(&mut machine, spinner_pc, 44, 0, spinner_ctx);
+        let worker_ctx = CpuContext {
+            pc: worker_pc,
+            sp: 0x3100_0000,
+            tpidrro_el0: 0x4000_0400,
+            ..CpuContext::default()
+        };
+        let (worker_h, _) = spawn_extra_thread(&mut machine, worker_pc, 44, 1, worker_ctx);
+
+        let report = machine.run_until_stop(1_000).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(machine.thread_state(worker_h).unwrap().ctx.x[10], 1);
     }
 
     /// Regression `#50 [B]`: all 3 `max_steps = 1` edge cases in BOTH `run` and `step` modes.

@@ -23,7 +23,7 @@ use crate::runner::{
     GuestRunnerEnv, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig,
     RunnerError, RunnerQuantumProgress, StepClock, StopReason,
 };
-use crate::svc::KernelState;
+use crate::svc::{KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc_a32};
 use crate::svc_table::apply_pending_writeback_a32;
 
@@ -149,6 +149,8 @@ where
     threads: BTreeMap<KernelObjectHandle, ThreadExecStateA32>,
     active_thread: Option<KernelObjectHandle>,
     next_core_cursor: u8,
+    /// The last SVC of this turn was a yield: the next turn goes to the next core.
+    yielded_turn: bool,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
     clock: StepClock,
@@ -218,6 +220,7 @@ where
             threads,
             active_thread: None,
             next_core_cursor: 0,
+            yielded_turn: false,
             time_shmem_paddr: None,
             diagnostics: None,
             clock: StepClock::default(),
@@ -468,7 +471,10 @@ where
             .scheduler()
             .running_thread(selected_core)
             .is_some_and(|h| h != next_handle);
-        if preempted_on_core {
+        // A yield ends the core's turn even when another thread took the core: two threads
+        // spinning on yields on one core must not starve the threads of the other cores.
+        let yielded = std::mem::take(&mut self.yielded_turn);
+        if preempted_on_core && !yielded {
             self.next_core_cursor = selected_core;
             return;
         }
@@ -476,7 +482,7 @@ where
             .threads
             .get(&next_handle)
             .is_some_and(|ts| ts.remaining_quantum == 0);
-        if quantum_expired {
+        if quantum_expired || yielded {
             let core_count = self.kernel.scheduler().core_count().max(1);
             let next_cursor = selected_core.saturating_add(1);
             self.next_core_cursor = if next_cursor >= core_count {
@@ -663,6 +669,15 @@ where
             .and_then(|t| t.current_core);
 
         let mut ctx = self.core.context()?;
+        // A yield (`svcSleepThread` with timeout <= 0) gives up the rest of this host turn; see
+        // `GuestMachine::handle_svc_halt`.
+        #[expect(
+            clippy::cast_possible_wrap,
+            reason = "the SVC ABI passes the timeout as s64"
+        )]
+        let is_yield = imm == u16::from(SvcId::SleepThread.as_u8())
+            && ((u64::from(ctx.r[1]) << 32) | u64::from(ctx.r[0])) as i64 <= 0;
+        self.yielded_turn = is_yield;
         let tls_va = self
             .threads
             .get(&caller)

@@ -21,13 +21,13 @@ pub use contract::{
     AlphaTestConfig, AlphaTestFunc, BINDING_PLAN_VERSION, BindingClass, BindingPlan,
     BindingPlanEntry, COMBINED_IMAGE_SAMPLER_BINDING_BASE, ColorOutputType, DeviceCaps,
     GeometryInputTopology, GeometryOutputTopology, MAX_COLOR_OUTPUT_TARGETS,
-    MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,
+    MAX_MAXWELL_UBOS_PER_STAGE, MAX_PUSH_CONSTANT_BYTES, MAX_SSBO_BIND_RANGE, MAX_SSBOS_PER_STAGE,
     MAX_STORAGE_IMAGES_PER_STAGE, MAX_TEXTURES_PER_STAGE, MAX_UBOS_PER_STAGE,
     PUSH_CONSTANT_ABI_VERSION, PushConstantField, ResourceAccess, SSBO_BINDING_BASE,
-    STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE, ShaderCacheKey, ShaderError, ShaderStage,
-    ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TessellationConfig, TessellationDomain,
-    TessellationSpacing, TessellationWinding, TranslateConfig, TranslateResult, TranslateStats,
-    UBO_BINDING_BASE, VertexInputType, ViewportSwizzle, build_binding_plan,
+    STAGE_BINDING_STRIDE, STORAGE_IMAGE_BINDING_BASE, ShaderCacheKey, ShaderError, ShaderIsa,
+    ShaderStage, ShaderUnknownOpcodePolicy, TRANSLATOR_REVISION, TessellationConfig,
+    TessellationDomain, TessellationSpacing, TessellationWinding, TranslateConfig, TranslateResult,
+    TranslateStats, UBO_BINDING_BASE, VertexInputType, ViewportSwizzle, build_binding_plan,
     cbuf_descriptor_binding, hash_spirv_words, pack_color_output_types, resolve_descriptor_binding,
     ssbo_descriptor_binding, stage_binding_base, storage_image_descriptor_binding,
     texture_2d_descriptor_binding, validate_push_constant_layout,
@@ -42,8 +42,147 @@ pub use ir::{
 
 use std::time::Instant;
 
+use crate::frontend::ampere::lower_ampere;
 use crate::frontend::maxwell::lower_maxwell;
 use crate::ir::collect_resources;
+
+/// Translates a combined `[80-byte SPH header | guest SASS bytecode]` stream to SPIR-V 1.3,
+/// dispatching to Maxwell (`SM_53`) or Ampere (`SM_86`/`SM_87`) according to `config.isa`.
+pub fn translate_to_spirv(
+    header_and_code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    match config.isa {
+        ShaderIsa::Maxwell => translate_maxwell_to_spirv(header_and_code, config),
+        ShaderIsa::Ampere => translate_ampere_to_spirv(header_and_code, config),
+    }
+}
+
+/// Translates a parsed [`MaxwellHeader`] and guest SASS bytecode slice to SPIR-V 1.3,
+/// dispatching to Maxwell (`SM_53`) or Ampere (`SM_86`/`SM_87`) according to `config.isa`.
+pub fn translate_parts(
+    header: &MaxwellHeader,
+    code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    match config.isa {
+        ShaderIsa::Maxwell => translate_maxwell_parts(header, code, config),
+        ShaderIsa::Ampere => translate_ampere_parts(header, code, config),
+    }
+}
+
+/// Translates a combined `[80-byte SPH header | 128-bit Ampere SM86/SM87 instructions]` stream to SPIR-V 1.3.
+pub fn translate_ampere_to_spirv(
+    header_and_code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let header = MaxwellHeader::parse(header_and_code)?;
+    let code = header_and_code
+        .get(MAXWELL_HEADER_BYTES..)
+        .ok_or(ShaderError::TruncatedStream {
+            expected_min: MAXWELL_HEADER_BYTES,
+            actual: header_and_code.len(),
+        })?;
+    translate_ampere_parts(&header, code, config)
+}
+
+/// Translates raw 128-bit Ampere `SM_86`/`SM_87` compute bytecode (without an 80-byte SPH header) to SPIR-V 1.3.
+pub fn translate_ampere_compute_to_spirv(
+    code: &[u8],
+    local_memory_size: u64,
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let mut raw = [0u8; MAXWELL_HEADER_BYTES];
+    raw[0..4].copy_from_slice(&config.compute_local_size[0].to_le_bytes());
+    raw[4..8].copy_from_slice(&config.compute_local_size[1].to_le_bytes());
+    raw[8..12].copy_from_slice(&config.compute_local_size[2].to_le_bytes());
+    let header = MaxwellHeader {
+        sph_type: MaxwellSphType::Vtg,
+        version: 3,
+        stage: ShaderStage::Compute,
+        mrt_enable: false,
+        kills_pixels: false,
+        does_global_store: true,
+        sass_version: 2,
+        does_load_or_store: true,
+        does_fp64: false,
+        local_memory_size,
+        local_memory_crs_size: 0,
+        gs_threads_per_input_primitive: 0,
+        gs_output_topology_raw: 0,
+        gs_max_output_vertices: 0,
+        imap_position_mask: 0,
+        omap_position_mask: 0,
+        vtg_imap_generic: [0u8; 32],
+        vtg_omap_generic: [0u8; 32],
+        ps_imap_generic: [0u8; 32],
+        ps_omap_target: 0,
+        ps_omap_sample_mask: false,
+        ps_omap_depth: false,
+        raw,
+    };
+    translate_ampere_parts(&header, code, config)
+}
+
+/// Translates a parsed [`MaxwellHeader`] and 128-bit Ampere `SM_86`/`SM_87` instruction slice to SPIR-V 1.3.
+pub fn translate_ampere_parts(
+    header: &MaxwellHeader,
+    code: &[u8],
+    config: &TranslateConfig,
+) -> Result<TranslateResult, ShaderError> {
+    let ampere_cfg = TranslateConfig {
+        isa: ShaderIsa::Ampere,
+        ..*config
+    };
+    let cache_key =
+        ShaderCacheKey::compute_for_config(code, header.stage, &header.raw, &ampere_cfg);
+    let watchdog = IrPassWatchdog::new(ampere_cfg.watchdog_threshold_ms);
+    let mut watchdog_alerts = Vec::new();
+
+    let t_lower = Instant::now();
+    let mut lowered = lower_ampere(header, code, &ampere_cfg)?;
+    let lower_ms = u64::try_from(t_lower.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let ir_nodes = lowered.program.node_count();
+    if let Some(report) = watchdog.check(cache_key, "ampere_lower", lower_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    let t_res = Instant::now();
+    let mut budget = IrPassBudget::new(ampere_cfg.ir_visit_budget);
+    collect_resources(&mut lowered.program, &mut budget)?;
+    let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    let t_emit = Instant::now();
+    if header.stage == ShaderStage::Vertex {
+        lowered.program.resources.input_attrs.retain(|attr| {
+            !matches!(attr, ir::AttrId::Generic(slot, _)
+                if ampere_cfg.vertex_input_types.get(usize::from(*slot)) == Some(&VertexInputType::Constant))
+        });
+    }
+
+    let spirv = emit_spirv_with_config(&lowered.program, &ampere_cfg.device_caps, &ampere_cfg)?;
+    validate_spirv_structure(&spirv)?;
+    let emit_ms = u64::try_from(t_emit.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(report) = watchdog.check(cache_key, "spirv_emit", emit_ms, ir_nodes) {
+        watchdog_alerts.push(report);
+    }
+
+    Ok(TranslateResult {
+        cache_key,
+        stage: header.stage,
+        resources: lowered.program.resources,
+        spirv,
+        stats: TranslateStats {
+            instructions_decoded: lowered.instructions_decoded,
+            ir_nodes,
+            unknown_opcodes_mitigated: lowered.unknown_opcodes_mitigated,
+            watchdog_alerts,
+        },
+    })
+}
 
 /// Translates a combined `[80-byte Maxwell SPH header | Maxwell SASS bundles]` stream to SPIR-V 1.3.
 pub fn translate_maxwell_to_spirv(

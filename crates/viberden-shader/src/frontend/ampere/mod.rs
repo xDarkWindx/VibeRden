@@ -1,0 +1,18 @@
+//! Direct Ampere `SM_86`/`SM_87` 128-bit SASS frontend (decoder, structured CFG builder, and SSA IR lowering).
+
+mod cfg;
+pub mod decode;
+pub mod lower;
+mod lower_conv;
+mod lower_fp;
+mod lower_int;
+mod lower_io;
+mod lower_mem;
+mod lower_tex;
+
+pub use decode::{
+    AMPERE_INSN_BYTES, AmpereGuard, AmpereInsn, AmpereOpInfo, AmpereOpKind, HalfOperand, Operand,
+    OperandKind, PRED_PT, REG_RZ, UREG_URZ, classify, decode_instructions, extract_half_source,
+    extract_source, extract_wide_slot, pack_instructions,
+};
+pub use lower::{AmpereLowerOutput, lower_ampere};

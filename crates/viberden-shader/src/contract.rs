@@ -17,8 +17,10 @@ pub const STAGE_BINDING_STRIDE: u32 = 256;
 
 /// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` (`0..32`).
 pub const UBO_BINDING_BASE: u32 = 0;
-/// Hard per-stage cap for Maxwell constant buffers (`0..18`).
-pub const MAX_UBOS_PER_STAGE: u32 = 18;
+/// Hard per-stage cap for constant buffers (`0..32`: Maxwell `0..18`, Ampere `0..32` incl. root tables `24..31`).
+pub const MAX_UBOS_PER_STAGE: u32 = 32;
+/// Hard per-stage constant buffer cap for Maxwell `SM_53` shaders (`0..18`).
+pub const MAX_MAXWELL_UBOS_PER_STAGE: u32 = 18;
 /// Relative base binding offset within a stage for `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER` (`32..96`).
 pub const SSBO_BINDING_BASE: u32 = 32;
 /// Hard per-stage cap for resolved SSBO slots (`0..64`).
@@ -247,6 +249,27 @@ pub fn validate_push_constant_layout(fields: &[PushConstantField]) -> Result<u32
         }
     }
     Ok(max_end)
+}
+
+/// Guest GPU shader instruction set architecture selected for translation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShaderIsa {
+    /// Switch 1 / Tegra X1 Maxwell `SM_53` (64-bit SASS instructions in 32-byte bundles).
+    #[default]
+    Maxwell,
+    /// Switch 2 / T239 Ampere `SM_86`/`SM_87` (128-bit SASS instructions with embedded sched bits).
+    Ampere,
+}
+
+impl ShaderIsa {
+    /// Stable numeric discriminant for deterministic [`ShaderCacheKey`] hashing.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Maxwell => 0,
+            Self::Ampere => 1,
+        }
+    }
 }
 
 /// Logical shader pipeline stage (Ampere/Switch 2 superset including `Task` and `Mesh`).
@@ -852,6 +875,8 @@ pub struct TranslateConfig {
     /// When `true`, `S2R SR_Y_DIRECTION (18)` returns `-1.0_f32` instead of `+1.0_f32`.
     /// Default `false`.
     pub y_negate: bool,
+    /// Guest shader ISA (`ShaderIsa::Maxwell` default; `ShaderIsa::Ampere` for 128-bit SM86/SM87).
+    pub isa: ShaderIsa,
 }
 
 impl Default for TranslateConfig {
@@ -883,6 +908,7 @@ impl Default for TranslateConfig {
             sint_tex_mask: 0,
             sampled_buffer_tex_mask: 0,
             y_negate: false,
+            isa: ShaderIsa::Maxwell,
         }
     }
 }
@@ -1137,6 +1163,11 @@ impl ShaderCacheKey {
             ] {
                 hasher.write_u64(w);
             }
+        }
+        if config.isa != ShaderIsa::Maxwell {
+            const ISA_TAG: u64 = 0x5644_4953_4131_0001;
+            hasher.write_u64(ISA_TAG);
+            hasher.write_u64(u64::from(config.isa.as_u8()));
         }
         Self(hasher.finish())
     }
@@ -1641,13 +1672,21 @@ mod tests {
         );
         assert_eq!(BindingClass::StorageImage.vk_descriptor_type_raw(), 3);
 
-        // Fail-closed per-stage cap enforcement.
+        // Fail-closed per-stage cap enforcement (`0..32` UBOs for Maxwell + Ampere root tables).
         assert_eq!(
             resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 17),
             Ok(1041)
         );
+        assert_eq!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 24),
+            Ok(1048)
+        );
+        assert_eq!(
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 31),
+            Ok(1055)
+        );
         assert!(matches!(
-            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 18),
+            resolve_descriptor_binding(ShaderStage::Fragment, BindingClass::Ubo, 32),
             Err(ShaderError::ResourceBindingError { .. })
         ));
         assert!(matches!(

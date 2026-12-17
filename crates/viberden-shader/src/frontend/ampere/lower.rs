@@ -1,0 +1,1405 @@
+//! Core Ampere `SM_86`/`SM_87` -> Ampere-superset SSA IR lowering context and opcode dispatch.
+//!
+//! Tracks `R0..254`, `P0..6`, `UR0..62`, and `UP0..6` directly as SSA values (or function-scope
+//! [`LocalVar`]s in general CFG mode), with constant-buffer origin propagation across both vector
+//! and uniform registers for banks `0..32` (including Ampere `NativeRootTables` banks `24..31`).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::contract::{
+    MAX_UBOS_PER_STAGE, ShaderError, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
+};
+use crate::frontend::ampere::cfg;
+use crate::frontend::ampere::decode::{
+    AmpereGuard, AmpereInsn, AmpereOpKind, Operand, OperandKind, PRED_PT, REG_RZ, UREG_URZ,
+    classify, decode_instructions,
+};
+use crate::header::MaxwellHeader;
+use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
+use crate::ir::{
+    BlockId, CbufBinding, CmpOp, GeometryInfo, Inst, IrProgram, IrType, LocalId, TessControlInfo,
+    TessEvalInfo, ValueId,
+};
+
+/// Result of lowering Ampere `SM_86`/`SM_87` 128-bit SASS bytecode into an [`IrProgram`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmpereLowerOutput {
+    pub program: IrProgram,
+    pub instructions_decoded: u32,
+    pub unknown_opcodes_mitigated: u32,
+}
+
+/// Tracked constant-buffer provenance of a GPR or Uniform Register value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CbufOrigin {
+    /// Exact 32-bit word `c[bank][byte_offset]`.
+    Exact { bank: u32, byte_offset: u32 },
+    /// Base word `c[bank][byte_offset]` plus a runtime byte offset.
+    Based { bank: u32, byte_offset: u32 },
+    /// Bitwise OR of two words from the same constant buffer bank (bindless texture handle pair).
+    Pair { bank: u32, first: u32, second: u32 },
+}
+
+impl CbufOrigin {
+    #[must_use]
+    pub(super) const fn base(self) -> (u32, u32) {
+        match self {
+            Self::Exact { bank, byte_offset } | Self::Based { bank, byte_offset } => {
+                (bank, byte_offset)
+            }
+            Self::Pair { bank, first, .. } => (bank, first),
+        }
+    }
+}
+
+/// Per-block register/uniform-register origin gen/kill summary for inter-block dataflow.
+pub(super) struct BlockOriginSummary {
+    pub(super) gen_regs: BTreeMap<u8, CbufOrigin>,
+    pub(super) gen_uregs: BTreeMap<u8, CbufOrigin>,
+    pub(super) killed_regs: BTreeSet<u8>,
+    pub(super) killed_uregs: BTreeSet<u8>,
+}
+
+/// Lowers Ampere `SM_86`/`SM_87` 128-bit instruction bytes into an [`IrProgram`].
+pub fn lower_ampere(
+    header: &MaxwellHeader,
+    code: &[u8],
+    config: &TranslateConfig,
+) -> Result<AmpereLowerOutput, ShaderError> {
+    let insns = decode_instructions(code)?;
+
+    if cfg::needs_general_cfg(&insns, config.demote_to_helper_invocation) {
+        return cfg::lower_general_cfg(header, &insns, config);
+    }
+
+    let mut ctx = AmpereLowerCtx::new(header, config);
+    let mut decoded_count = 0u32;
+    let mut terminated = false;
+
+    for insn in &insns {
+        decoded_count = decoded_count.saturating_add(1);
+        let guard = insn.guard();
+        if guard.is_always_false() {
+            continue;
+        }
+        let info = classify(insn.op12());
+        match info.kind {
+            AmpereOpKind::Nop | AmpereOpKind::Break => {}
+            AmpereOpKind::Exit => {
+                ctx.emit_fragment_outputs();
+                ctx.emit(None, Inst::Return);
+                terminated = true;
+                break;
+            }
+            AmpereOpKind::Kill => {
+                if header.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere KILL only valid in Fragment stage",
+                    });
+                }
+                if config.demote_to_helper_invocation {
+                    let g = ctx.eval_combined_guard(guard, insn.second_pred(), false);
+                    ctx.emit_predicated_side_effect(g, |c| {
+                        c.emit(None, Inst::Discard);
+                    });
+                } else {
+                    ctx.emit(None, Inst::Discard);
+                    terminated = true;
+                    break;
+                }
+            }
+            AmpereOpKind::Plain => {
+                ctx.lower_instruction(insn)?;
+            }
+            _ => {
+                // Control-flow ops should have taken general CFG path.
+                return cfg::lower_general_cfg(header, &insns, config);
+            }
+        }
+    }
+
+    if !terminated && !ctx.program.is_block_terminated(ctx.cur_block) {
+        ctx.emit_fragment_outputs();
+        ctx.emit(None, Inst::Return);
+    }
+
+    let unknown_opcodes_mitigated = ctx.unknown_mitigated;
+    Ok(AmpereLowerOutput {
+        program: ctx.into_program(),
+        instructions_decoded: decoded_count,
+        unknown_opcodes_mitigated,
+    })
+}
+
+pub(super) struct AmpereLowerCtx<'a> {
+    pub(super) header: &'a MaxwellHeader,
+    pub(super) config: &'a TranslateConfig,
+    pub(super) program: IrProgram,
+    pub(super) cur_block: BlockId,
+    pub(super) unknown_mitigated: u32,
+    use_locals: bool,
+    regs: [Option<ValueId>; 255],
+    preds: [Option<ValueId>; 7],
+    uregs: [Option<ValueId>; 63],
+    upreds: [Option<ValueId>; 7],
+    reg_locals: [Option<LocalId>; 255],
+    pred_locals: [Option<LocalId>; 7],
+    ureg_locals: [Option<LocalId>; 63],
+    upred_locals: [Option<LocalId>; 7],
+    dirty_regs: [bool; 255],
+    dirty_preds: [bool; 7],
+    dirty_uregs: [bool; 63],
+    dirty_upreds: [bool; 7],
+    pub(super) reg_origins: BTreeMap<u8, CbufOrigin>,
+    pub(super) ureg_origins: BTreeMap<u8, CbufOrigin>,
+    block_written_regs: BTreeSet<u8>,
+    block_written_uregs: BTreeSet<u8>,
+    pub(super) probing_origins: bool,
+    pub(super) origin_missing: bool,
+    bindless_budget: IrPassBudget,
+    bindless_memo: MemoCache<CbufBinding>,
+}
+
+fn init_program_metadata(program: &mut IrProgram, header: &MaxwellHeader, config: &TranslateConfig) {
+    program.compute_local_size = config.compute_local_size;
+    program.y_negate = config.y_negate;
+    program.resources.local_mem_words = u32::try_from(header.local_memory_size.div_ceil(4))
+        .unwrap_or(crate::ir::MAX_LOCAL_MEM_WORDS);
+    match header.stage {
+        ShaderStage::Geometry => {
+            if let Some(output_topology) = header.gs_output_topology() {
+                program.geometry = Some(GeometryInfo {
+                    input_topology: config.geometry_input_topology,
+                    output_topology,
+                    max_output_vertices: u32::from(header.gs_max_output_vertices).max(1),
+                    invocations: header.gs_invocations(),
+                });
+            }
+        }
+        ShaderStage::TessControl => {
+            let verts = if header.gs_threads_per_input_primitive != 0 {
+                u32::from(header.gs_threads_per_input_primitive)
+            } else {
+                config.tessellation.output_vertices.max(1)
+            };
+            program.tess_control = Some(TessControlInfo {
+                output_vertices: verts,
+            });
+        }
+        ShaderStage::TessEval => {
+            program.tess_eval = Some(TessEvalInfo {
+                domain: config.tessellation.domain,
+                spacing: config.tessellation.spacing,
+                winding: config.tessellation.winding,
+                point_mode: config.tessellation.point_mode,
+            });
+        }
+        _ => {}
+    }
+}
+
+impl<'a> AmpereLowerCtx<'a> {
+    pub(super) fn new(header: &'a MaxwellHeader, config: &'a TranslateConfig) -> Self {
+        let mut program = IrProgram::new(header.stage);
+        init_program_metadata(&mut program, header, config);
+        let entry = program.new_block();
+        Self {
+            header,
+            config,
+            program,
+            cur_block: entry,
+            unknown_mitigated: 0,
+            use_locals: false,
+            regs: [None; 255],
+            preds: [None; 7],
+            uregs: [None; 63],
+            upreds: [None; 7],
+            reg_locals: [None; 255],
+            pred_locals: [None; 7],
+            ureg_locals: [None; 63],
+            upred_locals: [None; 7],
+            dirty_regs: [false; 255],
+            dirty_preds: [false; 7],
+            dirty_uregs: [false; 63],
+            dirty_upreds: [false; 7],
+            reg_origins: BTreeMap::new(),
+            ureg_origins: BTreeMap::new(),
+            block_written_regs: BTreeSet::new(),
+            block_written_uregs: BTreeSet::new(),
+            probing_origins: false,
+            origin_missing: false,
+            bindless_budget: IrPassBudget::new(config.ir_visit_budget),
+            bindless_memo: MemoCache::default(),
+        }
+    }
+
+    pub(super) fn new_for_cfg(header: &'a MaxwellHeader, config: &'a TranslateConfig) -> Self {
+        let mut ctx = Self::new(header, config);
+        ctx.use_locals = true;
+        ctx
+    }
+
+    pub(super) fn into_program(self) -> IrProgram {
+        self.program
+    }
+
+    pub(super) fn emit(&mut self, ty: Option<IrType>, inst: Inst) -> ValueId {
+        self.program.emit(self.cur_block, ty, inst)
+    }
+
+    pub(super) fn const_u32(&mut self, v: u32) -> ValueId {
+        self.emit(Some(IrType::U32), Inst::ConstU32(v))
+    }
+
+    pub(super) fn const_f32(&mut self, bits: u32) -> ValueId {
+        self.emit(Some(IrType::F32), Inst::ConstF32(bits))
+    }
+
+    pub(super) fn const_bool(&mut self, v: bool) -> ValueId {
+        self.emit(Some(IrType::U1), Inst::ConstBool(v))
+    }
+
+    pub(super) fn begin_cfg_block(
+        &mut self,
+        r_origins: BTreeMap<u8, CbufOrigin>,
+        u_origins: BTreeMap<u8, CbufOrigin>,
+    ) {
+        self.regs = [None; 255];
+        self.preds = [None; 7];
+        self.uregs = [None; 63];
+        self.upreds = [None; 7];
+        self.dirty_regs = [false; 255];
+        self.dirty_preds = [false; 7];
+        self.dirty_uregs = [false; 63];
+        self.dirty_upreds = [false; 7];
+        self.reg_origins = r_origins;
+        self.ureg_origins = u_origins;
+        self.block_written_regs.clear();
+        self.block_written_uregs.clear();
+    }
+
+    pub(super) fn take_block_origin_summary(&self) -> BlockOriginSummary {
+        let mut gpr_origins = BTreeMap::new();
+        for &r in &self.block_written_regs {
+            if let Some(&o) = self.reg_origins.get(&r) {
+                gpr_origins.insert(r, o);
+            }
+        }
+        let mut uniform_origins = BTreeMap::new();
+        for &u in &self.block_written_uregs {
+            if let Some(&o) = self.ureg_origins.get(&u) {
+                uniform_origins.insert(u, o);
+            }
+        }
+        BlockOriginSummary {
+            gen_regs: gpr_origins,
+            gen_uregs: uniform_origins,
+            killed_regs: self.block_written_regs.clone(),
+            killed_uregs: self.block_written_uregs.clone(),
+        }
+    }
+
+    pub(super) fn flush_dirty_locals(&mut self) {
+        if !self.use_locals {
+            return;
+        }
+        for i in 0..255 {
+            if self.dirty_regs.get(i).copied().unwrap_or(false)
+                && let Some(val) = self.regs.get(i).copied().flatten()
+            {
+                let local = self.ensure_reg_local(i);
+                self.emit(None, Inst::StoreLocal { local, value: val });
+                if let Some(slot) = self.dirty_regs.get_mut(i) {
+                    *slot = false;
+                }
+            }
+        }
+        for i in 0..7 {
+            if self.dirty_preds.get(i).copied().unwrap_or(false)
+                && let Some(val) = self.preds.get(i).copied().flatten()
+            {
+                let local = self.ensure_pred_local(i);
+                self.emit(None, Inst::StoreLocal { local, value: val });
+                if let Some(slot) = self.dirty_preds.get_mut(i) {
+                    *slot = false;
+                }
+            }
+        }
+        for i in 0..63 {
+            if self.dirty_uregs.get(i).copied().unwrap_or(false)
+                && let Some(val) = self.uregs.get(i).copied().flatten()
+            {
+                let local = self.ensure_ureg_local(i);
+                self.emit(None, Inst::StoreLocal { local, value: val });
+                if let Some(slot) = self.dirty_uregs.get_mut(i) {
+                    *slot = false;
+                }
+            }
+        }
+        for i in 0..7 {
+            if self.dirty_upreds.get(i).copied().unwrap_or(false)
+                && let Some(val) = self.upreds.get(i).copied().flatten()
+            {
+                let local = self.ensure_upred_local(i);
+                self.emit(None, Inst::StoreLocal { local, value: val });
+                if let Some(slot) = self.dirty_upreds.get_mut(i) {
+                    *slot = false;
+                }
+            }
+        }
+    }
+
+    pub(super) fn init_cfg_entry_locals(&mut self, pc_local: LocalId, loop_header: BlockId) {
+        let zero = self.const_u32(0);
+        let f_val = self.const_bool(false);
+        self.emit(
+            None,
+            Inst::StoreLocal {
+                local: pc_local,
+                value: zero,
+            },
+        );
+        for local in self.reg_locals.into_iter().flatten() {
+            self.emit(None, Inst::StoreLocal { local, value: zero });
+        }
+        for local in self.ureg_locals.into_iter().flatten() {
+            self.emit(None, Inst::StoreLocal { local, value: zero });
+        }
+        for local in self.pred_locals.into_iter().flatten() {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local,
+                    value: f_val,
+                },
+            );
+        }
+        for local in self.upred_locals.into_iter().flatten() {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local,
+                    value: f_val,
+                },
+            );
+        }
+        self.emit(None, Inst::Branch(loop_header));
+    }
+
+    fn ensure_reg_local(&mut self, idx: usize) -> LocalId {
+        if let Some(id) = self.reg_locals.get(idx).copied().flatten() {
+            id
+        } else {
+            let id = self.program.new_local(IrType::U32);
+            if let Some(slot) = self.reg_locals.get_mut(idx) {
+                *slot = Some(id);
+            }
+            id
+        }
+    }
+
+    fn ensure_pred_local(&mut self, idx: usize) -> LocalId {
+        if let Some(id) = self.pred_locals.get(idx).copied().flatten() {
+            id
+        } else {
+            let id = self.program.new_local(IrType::U1);
+            if let Some(slot) = self.pred_locals.get_mut(idx) {
+                *slot = Some(id);
+            }
+            id
+        }
+    }
+
+    fn ensure_ureg_local(&mut self, idx: usize) -> LocalId {
+        if let Some(id) = self.ureg_locals.get(idx).copied().flatten() {
+            id
+        } else {
+            let id = self.program.new_local(IrType::U32);
+            if let Some(slot) = self.ureg_locals.get_mut(idx) {
+                *slot = Some(id);
+            }
+            id
+        }
+    }
+
+    fn ensure_upred_local(&mut self, idx: usize) -> LocalId {
+        if let Some(id) = self.upred_locals.get(idx).copied().flatten() {
+            id
+        } else {
+            let id = self.program.new_local(IrType::U1);
+            if let Some(slot) = self.upred_locals.get_mut(idx) {
+                *slot = Some(id);
+            }
+            id
+        }
+    }
+
+    // ---- General-purpose registers R0..254 (RZ=255 -> 0) ----
+
+    pub(super) fn read_u32(&mut self, reg: u8) -> ValueId {
+        if reg == REG_RZ {
+            return self.const_u32(0);
+        }
+        let idx = usize::from(reg);
+        if let Some(v) = self.regs.get(idx).copied().flatten() {
+            return v;
+        }
+        let v = if self.use_locals {
+            let local = self.ensure_reg_local(idx);
+            self.emit(Some(IrType::U32), Inst::LoadLocal(local))
+        } else {
+            self.const_u32(0)
+        };
+        if let Some(slot) = self.regs.get_mut(idx) {
+            *slot = Some(v);
+        }
+        v
+    }
+
+    pub(super) fn read_f32(&mut self, reg: u8) -> ValueId {
+        let u = self.read_u32(reg);
+        self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(u))
+    }
+
+    pub(super) fn write_u32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
+        self.write_u32_with_origin(reg, val, guard, None);
+    }
+
+    pub(super) fn write_u32_with_origin(
+        &mut self,
+        reg: u8,
+        val: ValueId,
+        guard: Option<ValueId>,
+        origin: Option<CbufOrigin>,
+    ) {
+        if reg == REG_RZ {
+            return;
+        }
+        let idx = usize::from(reg);
+        let final_val = if let Some(cond) = guard {
+            let old = self.read_u32(reg);
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond,
+                    if_true: val,
+                    if_false: old,
+                    ty: IrType::U32,
+                },
+            )
+        } else {
+            val
+        };
+        if let Some(slot) = self.regs.get_mut(idx) {
+            *slot = Some(final_val);
+        }
+        if self.use_locals
+            && let Some(slot) = self.dirty_regs.get_mut(idx)
+        {
+            *slot = true;
+        }
+        self.block_written_regs.insert(reg);
+        if guard.is_none() {
+            if let Some(orig) = origin {
+                self.reg_origins.insert(reg, orig);
+            } else {
+                self.reg_origins.remove(&reg);
+            }
+        } else {
+            match (self.reg_origins.get(&reg).copied(), origin) {
+                (Some(prev), Some(new_o)) if prev == new_o => {}
+                _ => {
+                    self.reg_origins.remove(&reg);
+                }
+            }
+        }
+    }
+
+    pub(super) fn write_f32(&mut self, reg: u8, val: ValueId, guard: Option<ValueId>) {
+        if reg == REG_RZ {
+            return;
+        }
+        let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
+        self.write_u32(reg, bits, guard);
+    }
+
+    // ---- Uniform registers UR0..62 (URZ=63 -> 0) ----
+
+    pub(super) fn read_ur(&mut self, ureg: u8) -> ValueId {
+        if ureg >= UREG_URZ {
+            return self.const_u32(0);
+        }
+        let idx = usize::from(ureg);
+        if let Some(v) = self.uregs.get(idx).copied().flatten() {
+            return v;
+        }
+        let v = if self.use_locals {
+            let local = self.ensure_ureg_local(idx);
+            self.emit(Some(IrType::U32), Inst::LoadLocal(local))
+        } else {
+            self.const_u32(0)
+        };
+        if let Some(slot) = self.uregs.get_mut(idx) {
+            *slot = Some(v);
+        }
+        v
+    }
+
+    pub(super) fn write_ur(&mut self, ureg: u8, val: ValueId, guard: Option<ValueId>) {
+        self.write_ur_with_origin(ureg, val, guard, None);
+    }
+
+    pub(super) fn write_ur_with_origin(
+        &mut self,
+        ureg: u8,
+        val: ValueId,
+        guard: Option<ValueId>,
+        origin: Option<CbufOrigin>,
+    ) {
+        if ureg >= UREG_URZ {
+            return;
+        }
+        let idx = usize::from(ureg);
+        let final_val = if let Some(cond) = guard {
+            let old = self.read_ur(ureg);
+            self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond,
+                    if_true: val,
+                    if_false: old,
+                    ty: IrType::U32,
+                },
+            )
+        } else {
+            val
+        };
+        if let Some(slot) = self.uregs.get_mut(idx) {
+            *slot = Some(final_val);
+        }
+        if self.use_locals
+            && let Some(slot) = self.dirty_uregs.get_mut(idx)
+        {
+            *slot = true;
+        }
+        self.block_written_uregs.insert(ureg);
+        if guard.is_none() {
+            if let Some(orig) = origin {
+                self.ureg_origins.insert(ureg, orig);
+            } else {
+                self.ureg_origins.remove(&ureg);
+            }
+        } else {
+            match (self.ureg_origins.get(&ureg).copied(), origin) {
+                (Some(prev), Some(new_o)) if prev == new_o => {}
+                _ => {
+                    self.ureg_origins.remove(&ureg);
+                }
+            }
+        }
+    }
+
+    // ---- Predicates P0..6 (PT=7 -> true) & Uniform Predicates UP0..6 (UPT=7 -> true) ----
+
+    pub(super) fn read_pred(&mut self, idx: u8, negated: bool) -> ValueId {
+        if idx >= PRED_PT {
+            return self.const_bool(!negated);
+        }
+        let slot = usize::from(idx);
+        let base = if let Some(v) = self.preds.get(slot).copied().flatten() {
+            v
+        } else {
+            let v = if self.use_locals {
+                let local = self.ensure_pred_local(slot);
+                self.emit(Some(IrType::U1), Inst::LoadLocal(local))
+            } else {
+                self.const_bool(false)
+            };
+            if let Some(entry) = self.preds.get_mut(slot) {
+                *entry = Some(v);
+            }
+            v
+        };
+        if negated {
+            self.emit(Some(IrType::U1), Inst::LogicalNot(base))
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn write_pred(&mut self, idx: u8, val: ValueId, guard: Option<ValueId>) {
+        if idx >= PRED_PT {
+            return;
+        }
+        let slot = usize::from(idx);
+        let final_val = if let Some(cond) = guard {
+            let old = self.read_pred(idx, false);
+            self.emit(
+                Some(IrType::U1),
+                Inst::Select {
+                    cond,
+                    if_true: val,
+                    if_false: old,
+                    ty: IrType::U1,
+                },
+            )
+        } else {
+            val
+        };
+        if let Some(entry) = self.preds.get_mut(slot) {
+            *entry = Some(final_val);
+        }
+        if self.use_locals
+            && let Some(entry) = self.dirty_preds.get_mut(slot)
+        {
+            *entry = true;
+        }
+    }
+
+    pub(super) fn read_upred(&mut self, idx: u8, negated: bool) -> ValueId {
+        if idx >= PRED_PT {
+            return self.const_bool(!negated);
+        }
+        let slot = usize::from(idx);
+        let base = if let Some(v) = self.upreds.get(slot).copied().flatten() {
+            v
+        } else {
+            let v = if self.use_locals {
+                let local = self.ensure_upred_local(slot);
+                self.emit(Some(IrType::U1), Inst::LoadLocal(local))
+            } else {
+                self.const_bool(false)
+            };
+            if let Some(entry) = self.upreds.get_mut(slot) {
+                *entry = Some(v);
+            }
+            v
+        };
+        if negated {
+            self.emit(Some(IrType::U1), Inst::LogicalNot(base))
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn write_upred(&mut self, idx: u8, val: ValueId, guard: Option<ValueId>) {
+        if idx >= PRED_PT {
+            return;
+        }
+        let slot = usize::from(idx);
+        let final_val = if let Some(cond) = guard {
+            let old = self.read_upred(idx, false);
+            self.emit(
+                Some(IrType::U1),
+                Inst::Select {
+                    cond,
+                    if_true: val,
+                    if_false: old,
+                    ty: IrType::U1,
+                },
+            )
+        } else {
+            val
+        };
+        if let Some(entry) = self.upreds.get_mut(slot) {
+            *entry = Some(final_val);
+        }
+        if self.use_locals
+            && let Some(entry) = self.dirty_upreds.get_mut(slot)
+        {
+            *entry = true;
+        }
+    }
+
+    // ---- Datapath-polymorphic helpers ----
+
+    pub(super) fn write_dst(
+        &mut self,
+        dst: u8,
+        val: ValueId,
+        uniform: bool,
+        guard: Option<ValueId>,
+    ) {
+        self.write_dst_with_origin(dst, val, uniform, guard, None);
+    }
+
+    pub(super) fn write_dst_with_origin(
+        &mut self,
+        dst: u8,
+        val: ValueId,
+        uniform: bool,
+        guard: Option<ValueId>,
+        origin: Option<CbufOrigin>,
+    ) {
+        if uniform {
+            self.write_ur_with_origin(dst, val, guard, origin);
+        } else {
+            self.write_u32_with_origin(dst, val, guard, origin);
+        }
+    }
+
+    pub(super) fn read_pred_dp(&mut self, idx: u8, negated: bool, uniform: bool) -> ValueId {
+        if uniform {
+            self.read_upred(idx, negated)
+        } else {
+            self.read_pred(idx, negated)
+        }
+    }
+
+    pub(super) fn write_pred_dp(
+        &mut self,
+        idx: u8,
+        val: ValueId,
+        uniform: bool,
+        guard: Option<ValueId>,
+    ) {
+        if uniform {
+            self.write_upred(idx, val, guard);
+        } else {
+            self.write_pred(idx, val, guard);
+        }
+    }
+
+    pub(super) fn eval_guard(&mut self, guard: AmpereGuard, uniform: bool) -> Option<ValueId> {
+        if guard.is_always_true() {
+            None
+        } else {
+            Some(self.read_pred_dp(guard.index, guard.negated, uniform))
+        }
+    }
+
+    pub(super) fn eval_combined_pred(&mut self, a: AmpereGuard, b: AmpereGuard) -> ValueId {
+        if a.is_always_true() {
+            return self.read_pred(b.index, b.negated);
+        }
+        if b.is_always_true() {
+            return self.read_pred(a.index, a.negated);
+        }
+        let pa = self.read_pred(a.index, a.negated);
+        let pb = self.read_pred(b.index, b.negated);
+        self.emit(Some(IrType::U1), Inst::LogicalAnd(pa, pb))
+    }
+
+    pub(super) fn eval_combined_guard(
+        &mut self,
+        a: AmpereGuard,
+        b: AmpereGuard,
+        uniform: bool,
+    ) -> Option<ValueId> {
+        if a.is_always_true() && b.is_always_true() {
+            return None;
+        }
+        if a.is_always_true() {
+            return Some(self.read_pred_dp(b.index, b.negated, uniform));
+        }
+        if b.is_always_true() {
+            return Some(self.read_pred_dp(a.index, a.negated, uniform));
+        }
+        let pa = self.read_pred_dp(a.index, a.negated, uniform);
+        let pb = self.read_pred_dp(b.index, b.negated, uniform);
+        Some(self.emit(Some(IrType::U1), Inst::LogicalAnd(pa, pb)))
+    }
+
+    pub(super) fn emit_predicated_side_effect<F>(&mut self, guard: Option<ValueId>, mut body: F)
+    where
+        F: FnMut(&mut Self),
+    {
+        if let Some(cond) = guard {
+            let then_blk = self.program.new_block();
+            let merge_blk = self.program.reserve_block_id();
+            self.emit(
+                None,
+                Inst::CondBranch {
+                    cond,
+                    true_block: then_blk,
+                    false_block: merge_blk,
+                    merge_block: merge_blk,
+                },
+            );
+            self.cur_block = then_blk;
+            body(self);
+            if !self.program.is_block_terminated(self.cur_block) {
+                self.emit(None, Inst::Branch(merge_blk));
+            }
+            self.program.push_block(merge_blk);
+            self.cur_block = merge_blk;
+        } else {
+            body(self);
+        }
+    }
+
+    // ---- Constant buffer reads (banks 0..32, incl. Ampere NativeRootTables 24..31) ----
+
+    pub(super) fn read_cbuf_u32(
+        &mut self,
+        bank: u32,
+        byte_offset: u32,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        if bank >= MAX_UBOS_PER_STAGE {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn_offset,
+                detail: "Ampere constant buffer bank >= 32",
+            });
+        }
+        let skew = byte_offset % 4;
+        if skew == 0 {
+            return Ok(self.emit(
+                Some(IrType::U32),
+                Inst::LoadCbuf {
+                    binding: bank,
+                    byte_offset,
+                },
+            ));
+        }
+        let base_off = byte_offset.saturating_sub(skew);
+        let lo = self.emit(
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: bank,
+                byte_offset: base_off,
+            },
+        );
+        let hi = self.emit(
+            Some(IrType::U32),
+            Inst::LoadCbuf {
+                binding: bank,
+                byte_offset: base_off.saturating_add(4),
+            },
+        );
+        let sh_r = self.const_u32(skew.saturating_mul(8));
+        let sh_l = self.const_u32(32u32.saturating_sub(skew.saturating_mul(8)));
+        let lo_part = self.emit(Some(IrType::U32), Inst::ShrU(lo, sh_r));
+        let hi_part = self.emit(Some(IrType::U32), Inst::Shl(hi, sh_l));
+        Ok(self.emit(Some(IrType::U32), Inst::BitOr(lo_part, hi_part)))
+    }
+
+    pub(super) fn eval_operand_u32(
+        &mut self,
+        op: Operand,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        match op.kind {
+            OperandKind::Reg(r) => Ok(self.read_u32(r)),
+            OperandKind::Ureg(ur) => Ok(self.read_ur(ur)),
+            OperandKind::Imm(imm) => Ok(self.const_u32(imm)),
+            OperandKind::Cbuf { bank, byte_offset } => {
+                self.read_cbuf_u32(bank, byte_offset, insn_offset)
+            }
+        }
+    }
+
+    pub(super) fn operand_origin(&self, op: Operand) -> Option<CbufOrigin> {
+        match op.kind {
+            OperandKind::Reg(r) => self.reg_origins.get(&r).copied(),
+            OperandKind::Ureg(ur) => self.ureg_origins.get(&ur).copied(),
+            OperandKind::Cbuf { bank, byte_offset } if byte_offset.is_multiple_of(4) => {
+                Some(CbufOrigin::Exact { bank, byte_offset })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval_operand_f32(
+        &mut self,
+        op: Operand,
+        apply_mods: bool,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        let raw = self.eval_operand_u32(op, insn_offset)?;
+        let mut f = self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(raw));
+        if apply_mods {
+            if op.abs {
+                f = self.emit(Some(IrType::F32), Inst::FAbs(f));
+            }
+            if op.negate {
+                f = self.emit(Some(IrType::F32), Inst::FNeg(f));
+            }
+        }
+        Ok(f)
+    }
+
+    /// Resolves a register or uniform register SSA value to a unique `(cbuf_bank, byte_offset)`.
+    pub(super) fn resolve_cbuf_handle(
+        &mut self,
+        val: ValueId,
+        tracked: Option<CbufOrigin>,
+        insn_offset: u32,
+    ) -> Result<(u32, u32), ShaderError> {
+        if let Some(orig) = tracked {
+            return match orig {
+                CbufOrigin::Exact { bank, byte_offset }
+                | CbufOrigin::Based { bank, byte_offset } => Ok((bank, byte_offset)),
+                CbufOrigin::Pair {
+                    bank,
+                    first,
+                    second,
+                } => {
+                    let packed =
+                        crate::ir::pack_handle_pair(first, second).ok_or(ShaderError::UnsupportedFeature {
+                            offset: insn_offset,
+                            detail: "Ampere paired bindless handle offset out of range",
+                        })?;
+                    Ok((bank, packed))
+                }
+            };
+        }
+        if let Some(cb) = trace_unique_cbuf_origin(
+            &self.program,
+            val,
+            &mut self.bindless_budget,
+            &mut self.bindless_memo,
+        )? {
+            return Ok((cb.binding, cb.max_byte_offset));
+        }
+        self.origin_missing = true;
+        if self.probing_origins {
+            return Ok((0, 0));
+        }
+        Err(ShaderError::UnsupportedFeature {
+            offset: insn_offset,
+            detail: "Ampere bindless handle or SSBO pointer not resolvable to constant buffer",
+        })
+    }
+
+    pub(super) fn combine_predicates(
+        &mut self,
+        cmp: ValueId,
+        accum: ValueId,
+        bop: u32,
+        insn_offset: u32,
+    ) -> Result<ValueId, ShaderError> {
+        match bop {
+            0 => Ok(self.emit(Some(IrType::U1), Inst::LogicalAnd(cmp, accum))),
+            1 => Ok(self.emit(Some(IrType::U1), Inst::LogicalOr(cmp, accum))),
+            2 => Ok(self.emit(Some(IrType::U1), Inst::LogicalXor(cmp, accum))),
+            _ => Err(ShaderError::UnsupportedFeature {
+                offset: insn_offset,
+                detail: "Ampere unsupported predicate combine op",
+            }),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "16-way IEEE-754 Maxwell/Ampere FP comparison code dispatch"
+    )]
+    pub(super) fn emit_fp_compare(&mut self, a: ValueId, b: ValueId, code: u32) -> ValueId {
+        match code & 0xF {
+            0 => self.const_bool(false),
+            1 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Lt,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            2 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            3 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Le,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            4 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Gt,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            5 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ne,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            6 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ge,
+                    ordered: true,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            7 => {
+                // NUM: both operands are ordered (not NaN)
+                let a_ord = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Eq,
+                        ordered: true,
+                        lhs: a,
+                        rhs: a,
+                    },
+                );
+                let b_ord = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Eq,
+                        ordered: true,
+                        lhs: b,
+                        rhs: b,
+                    },
+                );
+                self.emit(Some(IrType::U1), Inst::LogicalAnd(a_ord, b_ord))
+            }
+            8 => {
+                // NAN: either operand is NaN
+                let a_nan = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Ne,
+                        ordered: false,
+                        lhs: a,
+                        rhs: a,
+                    },
+                );
+                let b_nan = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpF32 {
+                        op: CmpOp::Ne,
+                        ordered: false,
+                        lhs: b,
+                        rhs: b,
+                    },
+                );
+                self.emit(Some(IrType::U1), Inst::LogicalOr(a_nan, b_nan))
+            }
+            9 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Lt,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            10 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Eq,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            11 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Le,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            12 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Gt,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            13 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ne,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            14 => self.emit(
+                Some(IrType::U1),
+                Inst::CmpF32 {
+                    op: CmpOp::Ge,
+                    ordered: false,
+                    lhs: a,
+                    rhs: b,
+                },
+            ),
+            _ => self.const_bool(true),
+        }
+    }
+
+    pub(super) fn emit_int_compare(
+        &mut self,
+        a: ValueId,
+        b: ValueId,
+        code: u32,
+        signed: bool,
+    ) -> ValueId {
+        let op = match code & 0x7 {
+            0 => return self.const_bool(false),
+            1 => CmpOp::Lt,
+            2 => CmpOp::Eq,
+            3 => CmpOp::Le,
+            4 => CmpOp::Gt,
+            5 => CmpOp::Ne,
+            6 => CmpOp::Ge,
+            _ => return self.const_bool(true),
+        };
+        self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op,
+                signed,
+                lhs: a,
+                rhs: b,
+            },
+        )
+    }
+
+    // ---- Main instruction dispatch ----
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single-level dispatch over Ampere SM86 12-bit opcodes and 9-bit ALU base ops"
+    )]
+    pub(super) fn lower_instruction(&mut self, insn: &AmpereInsn) -> Result<(), ShaderError> {
+        let raw_guard = insn.guard();
+        if raw_guard.is_always_false() {
+            return Ok(());
+        }
+        let op = insn.op12();
+        let info = classify(op);
+        let guard = self.eval_guard(raw_guard, info.uniform);
+
+        // Exact opcodes checked before ALU base-op dispatch.
+        match op {
+            // Moves & Uniform Moves
+            0x202 | 0x802 | 0xA02 | 0xC02 => return self.lower_mov(insn, guard),
+            0x882 | 0xC82 => {
+                self.lower_umov(insn, guard);
+                return Ok(());
+            }
+            // Constant buffer loads (vector & uniform, banks 0..32)
+            0xB82 => return self.lower_ldc(insn, guard),
+            0xAB9 | 0xABB => return self.lower_uldc(insn, guard),
+            // Special registers & cross-file moves
+            0x919 => return self.lower_s2r(insn, false, guard),
+            0x9C3 => return self.lower_s2r(insn, true, guard),
+            0x805 => {
+                self.lower_cs2r(insn, guard);
+                return Ok(());
+            }
+            0x3C2 => {
+                self.lower_r2ur(insn, raw_guard);
+                return Ok(());
+            }
+            0x803 => {
+                self.lower_p2r(insn, false, guard);
+                return Ok(());
+            }
+            0x804 => {
+                self.lower_r2p(insn, false, guard);
+                return Ok(());
+            }
+            0x883 => {
+                self.lower_p2r(insn, true, guard);
+                return Ok(());
+            }
+            0x884 => {
+                self.lower_r2p(insn, true, guard);
+                return Ok(());
+            }
+            0x355 | 0x356 | 0x91C | 0x91F => {
+                self.lower_bmov(insn, guard);
+                return Ok(());
+            }
+            // Predicate logic
+            0x81C => {
+                self.lower_plop3(insn, false, guard);
+                return Ok(());
+            }
+            0x89C => {
+                self.lower_plop3(insn, true, guard);
+                return Ok(());
+            }
+            // Warp / Subgroup
+            0x806 => return self.lower_vote(insn, false, guard),
+            0x886 => return self.lower_vote(insn, true, guard),
+            0x589 | 0xF89 => {
+                self.lower_shfl(insn, guard);
+                return Ok(());
+            }
+            0x3C4 => return self.lower_redux(insn, guard),
+            0x3A1 => {
+                self.lower_match(insn, guard);
+                return Ok(());
+            }
+            // Float special exact forms
+            0x822 => {
+                self.lower_fswzadd(insn, guard);
+                return Ok(());
+            }
+            // Bit reverse exact form
+            0x301 => return self.lower_brev(insn, false, guard),
+            // Attributes / Geometry / I/O
+            0x321 => return self.lower_ald(insn, guard),
+            0x322 => return self.lower_ast(insn, guard),
+            0x326 => return self.lower_ipa(insn, guard),
+            0x324 | 0x524 | 0x724 | 0x924 | 0xB24 | 0xD24 | 0xF24 => {
+                self.lower_out(insn, guard);
+                return Ok(());
+            }
+            0x923 => {
+                self.lower_isberd(insn, guard);
+                return Ok(());
+            }
+            0x927 => return self.lower_isbewr(insn, guard),
+            // Global / Local / Shared Memory & Atomics
+            0x381 | 0x981 => return self.lower_ldg(insn, guard),
+            0x386 | 0x986 => return self.lower_stg(insn, guard),
+            0x3A8 | 0x9A8 | 0x98E => return self.lower_atomg(insn, guard),
+            0x983 => return self.lower_ldl(insn, guard),
+            0x387 => return self.lower_stl(insn, guard),
+            0x984 => return self.lower_lds(insn, guard),
+            0x388 => return self.lower_sts(insn, guard),
+            0x38C => return self.lower_atoms(insn, guard),
+            0xF8C => {
+                self.lower_atoms_popc(insn, guard);
+                return Ok(());
+            }
+            // Barriers & No-ops
+            0x31D | 0xB1D => return self.lower_bar(insn, raw_guard),
+            0x992 => {
+                self.lower_membar(insn, guard);
+                return Ok(());
+            }
+            0x9AB => {
+                self.emit_predicated_side_effect(guard, |c| {
+                    c.emit(None, Inst::MemoryBarrier(crate::ir::BarrierScope::Device));
+                });
+                return Ok(());
+            }
+            0x9AF => {
+                self.emit_predicated_side_effect(guard, |c| {
+                    c.emit(
+                        None,
+                        Inst::MemoryBarrier(crate::ir::BarrierScope::Workgroup),
+                    );
+                });
+                return Ok(());
+            }
+            0x918 | 0x91A | 0x348 | 0x748 | 0x948 | 0x942 => return Ok(()),
+            // Fragment demote KILL (when demote_to_helper_invocation is active inside CFG)
+            0x95B => {
+                if self.header.stage != ShaderStage::Fragment {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: insn.offset,
+                        detail: "Ampere KILL only valid in Fragment stage",
+                    });
+                }
+                let g = self.eval_combined_guard(raw_guard, insn.second_pred(), false);
+                self.emit_predicated_side_effect(g, |c| {
+                    c.emit(None, Inst::Discard);
+                });
+                return Ok(());
+            }
+            // Textures & Surfaces
+            0xB60 | 0xF60 | 0x361 => return self.lower_tex(insn, guard),
+            0xB66 | 0xF66 => return self.lower_tld(insn, guard),
+            0xB63 | 0xF63 => return self.lower_tld4(insn, guard),
+            0xB6C => return self.lower_txd(insn, guard),
+            0xB6F => return self.lower_txq(insn, guard),
+            0xB69 => return self.lower_tmml(insn, guard),
+            0xB97 => return self.lower_suld(insn, guard),
+            0xB9B | 0xB9D => return self.lower_sust(insn, guard),
+            0x593 => return self.lower_suatom(insn, guard),
+            // Packed integer dot product
+            0x226 | 0x826 => {
+                self.lower_idp(insn, guard);
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        // ALU-style 9-bit base-op dispatch (forms 1..=7)
+        let form = insn.form();
+        if (1..=7).contains(&form) {
+            let base = insn.base_op();
+            match base {
+                // Float ALU (vector + uniform)
+                0x020 | 0x056 => return self.lower_fmul(insn, info.uniform, guard),
+                0x021 | 0x054 => return self.lower_fadd(insn, info.uniform, guard),
+                0x023 | 0x055 => return self.lower_ffma(insn, info.uniform, guard),
+                0x009 | 0x050 => return self.lower_fmnmx(insn, info.uniform, guard),
+                0x00B | 0x053 => return self.lower_fsetp(insn, info.uniform, guard),
+                0x00A | 0x052 => return self.lower_fset(insn, info.uniform, guard),
+                0x008 => return self.lower_sel(insn, true, false, guard),
+                0x108 => return self.lower_mufu(insn, guard),
+                0x10B => {
+                    self.lower_fchk(insn, guard);
+                    return Ok(());
+                }
+                // Half-precision FP16x2 ALU
+                0x030 => return self.lower_hadd2(insn, guard),
+                0x031 => return self.lower_hfma2(insn, guard),
+                0x032 => return self.lower_hmul2(insn, guard),
+                0x034 => return self.lower_hsetp2(insn, guard),
+                0x040 => return self.lower_hmnmx2(insn, guard),
+                // Integer & Uniform Integer ALU
+                0x007 | 0x087 => return self.lower_sel(insn, false, info.uniform, guard),
+                0x00C | 0x08C => return self.lower_isetp(insn, info.uniform, guard),
+                0x010 | 0x090 => return self.lower_iadd3(insn, info.uniform, guard),
+                0x011 | 0x091 => return self.lower_lea(insn, info.uniform, guard),
+                0x012 | 0x092 => return self.lower_lop3(insn, info.uniform, guard),
+                0x013 | 0x04D => return self.lower_iabs(insn, info.uniform, guard),
+                0x016 | 0x096 => return self.lower_prmt(insn, info.uniform, guard),
+                0x017 | 0x085 => return self.lower_imnmx(insn, info.uniform, guard),
+                0x019 | 0x099 => return self.lower_shf(insn, info.uniform, guard),
+                0x01A | 0x09A => return self.lower_sgxt(insn, info.uniform, guard),
+                0x01B | 0x09B => return self.lower_bmsk(insn, info.uniform, guard),
+                0x024 | 0x0A4 => return self.lower_imad(insn, info.uniform, guard),
+                0x025 | 0x0A5 => return self.lower_imad_wide(insn, info.uniform, guard),
+                0x027 => return self.lower_imad_hi(insn, guard),
+                0x100 | 0x0BD => return self.lower_flo(insn, info.uniform, guard),
+                0x101 | 0x0BE => return self.lower_brev(insn, info.uniform, guard),
+                0x109 | 0x0BF => return self.lower_popc(insn, info.uniform, guard),
+                // Conversions
+                0x104 | 0x110 | 0x05B => return self.lower_f2f(insn, info.uniform, guard),
+                0x105 | 0x111 | 0x05C => return self.lower_f2i(insn, info.uniform, guard),
+                0x106 | 0x112 | 0x045 | 0x05A => return self.lower_i2f(insn, info.uniform, guard),
+                0x107 | 0x113 | 0x05D => return self.lower_frnd(insn, info.uniform, guard),
+                0x03E | 0x0BA => return self.lower_f2fp(insn, info.uniform, guard),
+                0x10A => return self.lower_i2i(insn, guard),
+                _ => {}
+            }
+        }
+
+        // Unknown opcode: enforce ShaderUnknownOpcodePolicy (fail-closed in Exact mode).
+        match self.config.unknown_opcode_policy {
+            ShaderUnknownOpcodePolicy::Exact => Err(ShaderError::UnknownOpcode {
+                offset: insn.offset,
+                word: insn.low_u64(),
+            }),
+            ShaderUnknownOpcodePolicy::ZeroNop => {
+                self.unknown_mitigated = self.unknown_mitigated.saturating_add(1);
+                Ok(())
+            }
+        }
+    }
+}

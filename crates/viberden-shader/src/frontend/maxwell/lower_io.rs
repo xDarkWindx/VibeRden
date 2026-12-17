@@ -613,7 +613,7 @@ impl LowerCtx<'_> {
         } else {
             None
         };
-        for bank in 0..crate::contract::MAX_UBOS_PER_STAGE {
+        for bank in 0..crate::contract::MAX_MAXWELL_UBOS_PER_STAGE {
             let b_const = self.const_u32(bank);
             let is_bank = self.emit(
                 Some(IrType::U1),

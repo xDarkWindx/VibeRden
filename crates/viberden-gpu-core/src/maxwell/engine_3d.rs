@@ -43,6 +43,10 @@ pub mod maxwell3d_reg {
     pub const SET_ROOT_TABLE_SELECTOR: u16 = super::ampere_3d_reg::SET_ROOT_TABLE_SELECTOR;
     /// Ampere 3D `SET_ROOT_TABLE_DATA` (`0x0508 / 4`).
     pub const SET_ROOT_TABLE_DATA: u16 = super::ampere_3d_reg::SET_ROOT_TABLE_DATA;
+    /// Ampere 3D (`0xC597`/`0xC797`) per-stream 40-bit byte sizes (`0x0600 / 4`), stride `2` words (`32` streams).
+    ///
+    /// Source: `Vibeden/src/video_core/engines/maxwell_3d.h:2645-2649` (`NativeVertexStreamSize`).
+    pub const AMPERE_VERTEX_STREAM_SIZES_BASE: u16 = 0x0180;
     /// Ampere 3D `SET_MESH_CONTROL` (`0x114C / 4`).
     pub const SET_MESH_CONTROL: u16 = super::ampere_3d_reg::SET_MESH_CONTROL;
     /// `RT[0]` base (`0x0800 / 4`), stride `0x10` words (`8` render targets).
@@ -2941,20 +2945,46 @@ impl Maxwell3dEngine {
             if start.get() == 0 {
                 continue;
             }
-            let lim = maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE.wrapping_add(i_u16.wrapping_mul(2));
-            let end = combine_gpu_va_40(
-                self.regs.read(lim),
-                self.regs.read(lim.wrapping_add(1)),
-                "maxwell3d_vertex_stream_limit",
-            )?;
-            if end < start {
-                return Err(MaxwellFrontError::InvalidEngineConfig(
-                    "vertex stream limit < start",
-                ));
-            }
-            let len = end.get().wrapping_sub(start.get()).checked_add(1).ok_or(
-                MaxwellFrontError::InvalidEngineConfig("vertex stream length overflow"),
-            )?;
+            let (end, len) = if self.ampere_mode {
+                // Ampere (`0xC597`/`0xC797`) stores 40-bit per-stream byte sizes at `0x0600`
+                // (`0x0180 + i * 2`) rather than legacy end addresses at `0x1F00`
+                // (`Vibeden/src/video_core/engines/maxwell_3d.h:2645-2649`).
+                let size_base = maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE
+                    .wrapping_add(i_u16.wrapping_mul(2));
+                let size_hi = self.regs.read(size_base) & 0xFF;
+                let size_lo = self.regs.read(size_base.wrapping_add(1));
+                let native_size = u64::from(size_hi)
+                    .wrapping_shl(32)
+                    .wrapping_add(u64::from(size_lo));
+                if native_size == 0 {
+                    // Zero-byte stream is empty on Tegra/Ampere hardware (null binding).
+                    continue;
+                }
+                let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start.get());
+                let clamped_len = native_size.min(max_len);
+                let end_raw = start
+                    .get()
+                    .wrapping_add(clamped_len.wrapping_sub(1));
+                (GpuVAddr::new(end_raw), clamped_len)
+            } else {
+                let lim =
+                    maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE.wrapping_add(i_u16.wrapping_mul(2));
+                let end = combine_gpu_va_40(
+                    self.regs.read(lim),
+                    self.regs.read(lim.wrapping_add(1)),
+                    "maxwell3d_vertex_stream_limit",
+                )?;
+                if end < start {
+                    // Real Tegra/Maxwell hardware checks `addr <= limit` per fetch; a stale or
+                    // zero limit smaller than `start` yields an empty/null stream rather than
+                    // aborting the draw (`AGENTS.md §0`).
+                    continue;
+                }
+                let len = end.get().wrapping_sub(start.get()).checked_add(1).ok_or(
+                    MaxwellFrontError::InvalidEngineConfig("vertex stream length overflow"),
+                )?;
+                (end, len)
+            };
             let range = make_gpu_range("maxwell3d_vertex_stream", start, ByteLen::new(len))?;
             let instanced = self
                 .regs
@@ -3867,13 +3897,21 @@ mod tests {
         } else {
             return Err("expected DrawArrays".into());
         }
+        // Stale Maxwell vertex stream limit < start is treated as an empty/null stream on real
+        // Tegra hardware (`addr <= limit` bounds check), rather than aborting the draw.
         write_reg(
             &mut eng,
             maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 3,
             0x40_FFFF,
             &mut ops,
         )?;
-        assert!(write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops).is_err());
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        if let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.last().map(|o| &o.kind) {
+            assert_eq!(state.vertex_buffers.len(), 0);
+            assert_eq!(state.vertex_streams.len(), 0);
+        } else {
+            return Err("expected DrawArrays for stale vertex stream limit".into());
+        }
         write_reg(
             &mut eng,
             maxwell3d_reg::VERTEX_STREAMS_BASE + 4,
@@ -6078,6 +6116,127 @@ mod tests {
                 )) if raw == bad
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn ampere_0x600_vertex_stream_sizes_and_maxwell_stale_limits_match_tegra_hw()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ch = ChannelHandle::from_raw_parts(0, 1).ok_or("channel handle")?;
+        let pos = WritePos::new(WorkSeq::new(1), 0);
+        let write_amp = |eng: &mut Maxwell3dEngine,
+                         method: u16,
+                         arg: u32,
+                         ops: &mut Vec<Maxwell3dOp>|
+         -> Result<(), MaxwellFrontError> {
+            eng.call_method(
+                pos,
+                ch,
+                EngineMethodDispatch {
+                    subchannel: 0,
+                    class: MaxwellEngineClass::Ampere3d,
+                    method,
+                    argument: arg,
+                    is_last_call: true,
+                },
+                ops,
+            )
+        };
+
+        // 1. Ampere 3D (0xC797): vertex stream sizes come from 0x0600 (AMPERE_VERTEX_STREAM_SIZES_BASE = 0x0180),
+        //    NOT legacy VERTEX_STREAM_LIMITS (0x1F00), which remains 0 (< start).
+        let mut amp = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        // Stream 0: start = 0x0001_0020_0000, legacy limit = 0, native size = 0x1200, stride = 32.
+        let s0 = maxwell3d_reg::VERTEX_STREAMS_BASE;
+        write_amp(&mut amp, s0, (1 << 12) | 32, &mut ops)?;
+        write_amp(&mut amp, s0 + 1, 0x01, &mut ops)?;
+        write_amp(&mut amp, s0 + 2, 0x0020_0000, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE, 0, &mut ops)?;
+        write_amp(
+            &mut amp,
+            maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE + 1,
+            0x1200,
+            &mut ops,
+        )?;
+        // Stream 1: enabled with non-zero start, native size = 0 -> empty/null stream, omitted.
+        let s1 = maxwell3d_reg::VERTEX_STREAMS_BASE + 4;
+        write_amp(&mut amp, s1, (1 << 12) | 16, &mut ops)?;
+        write_amp(&mut amp, s1 + 1, 0x01, &mut ops)?;
+        write_amp(&mut amp, s1 + 2, 0x0030_0000, &mut ops)?;
+        // Stream 2: near top of 40-bit VA with unbounded sentinel size -> clamped cleanly to 40-bit top.
+        let s2 = maxwell3d_reg::VERTEX_STREAMS_BASE + 8;
+        write_amp(&mut amp, s2, (1 << 12) | 16, &mut ops)?;
+        write_amp(&mut amp, s2 + 1, 0xFF, &mut ops)?;
+        write_amp(&mut amp, s2 + 2, 0xFFFF_F000, &mut ops)?;
+        write_amp(
+            &mut amp,
+            maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE + 4,
+            0xFF,
+            &mut ops,
+        )?;
+        write_amp(
+            &mut amp,
+            maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE + 5,
+            0xFFFF_FFFF,
+            &mut ops,
+        )?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_amp(&mut amp, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.last().map(|o| &o.kind) else {
+            return Err("expected Ampere DrawArrays".into());
+        };
+        assert!(state.is_ampere_shader);
+        assert_eq!(state.vertex_streams.len(), 2);
+        assert_eq!(state.vertex_streams[0].index, 0);
+        assert_eq!(
+            state.vertex_streams[0].gpu_va,
+            GpuVAddr::new(0x0001_0020_0000)
+        );
+        assert_eq!(
+            state.vertex_streams[0].limit,
+            GpuVAddr::new(0x0001_0020_11FF)
+        );
+        assert_eq!(state.vertex_streams[0].range.len(), ByteLen::new(0x1200));
+        assert_eq!(state.vertex_streams[0].stride, 32);
+        assert_eq!(state.vertex_streams[1].index, 2);
+        assert_eq!(
+            state.vertex_streams[1].gpu_va,
+            GpuVAddr::new(0x00FF_FFFF_F000)
+        );
+        assert_eq!(
+            state.vertex_streams[1].limit,
+            GpuVAddr::new(0x00FF_FFFF_FFFF)
+        );
+        assert_eq!(state.vertex_streams[1].range.len(), ByteLen::new(0x1000));
+
+        // 2. Maxwell 3D (0xB197): valid stream 0 preserved while stale stream 1 (limit = 0 < start)
+        //    is omitted cleanly rather than aborting the draw.
+        let mut mx = Maxwell3dEngine::new(MmeLimits::default())?;
+        ops.clear();
+        write_reg(&mut mx, s0, (1 << 12) | 16, &mut ops)?;
+        write_reg(&mut mx, s0 + 2, 0x0040_0000, &mut ops)?;
+        write_reg(
+            &mut mx,
+            maxwell3d_reg::VERTEX_STREAM_LIMITS_BASE + 1,
+            0x0040_00FF,
+            &mut ops,
+        )?;
+        write_reg(&mut mx, s1, (1 << 12) | 16, &mut ops)?;
+        write_reg(&mut mx, s1 + 2, 0x0050_0000, &mut ops)?;
+        // Leave VERTEX_STREAM_LIMITS[1] = 0 (< start).
+        write_reg(&mut mx, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_reg(&mut mx, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.last().map(|o| &o.kind) else {
+            return Err("expected Maxwell DrawArrays".into());
+        };
+        assert!(!state.is_ampere_shader);
+        assert_eq!(state.vertex_streams.len(), 1);
+        assert_eq!(state.vertex_streams[0].index, 0);
+        assert_eq!(state.vertex_streams[0].range.len(), ByteLen::new(256));
         Ok(())
     }
 

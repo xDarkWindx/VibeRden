@@ -6998,6 +6998,7 @@ impl VkMaxwell3dSink {
     fn dump_failed_shader(
         &self,
         bytecode: &[u8],
+        config: &TranslateConfig,
         err_tag: &'static str,
         err_msg: &str,
     ) -> Result<(), String> {
@@ -7022,7 +7023,9 @@ impl VkMaxwell3dSink {
         let err_path = dir.join(format!("{stem}.err.txt"));
         std::fs::write(
             &err_path,
-            format!("stage={stage}\ntag={err_tag}\nerror={err_msg}\n"),
+            // The config is part of the translation input: without it the failure may not
+            // reproduce offline.
+            format!("stage={stage}\ntag={err_tag}\nerror={err_msg}\nconfig={config:?}\n"),
         )
         .map_err(|err| {
             format!(
@@ -7090,7 +7093,7 @@ impl VkMaxwell3dSink {
         }
         let res = translate_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
-            match self.dump_failed_shader(bytecode, err_tag, &err_msg) {
+            match self.dump_failed_shader(bytecode, config, err_tag, &err_msg) {
                 Ok(()) => {
                     self.last_vk_error = Some(err_msg);
                 }

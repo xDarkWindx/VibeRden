@@ -111,6 +111,7 @@ impl NsdState {
 /// Horizon OS `nsd:u` (`nsd::IManager`) service handler.
 #[derive(Debug)]
 pub struct NsdManager {
+    name: &'static str,
     state: Arc<Mutex<NsdState>>,
 }
 
@@ -130,7 +131,14 @@ impl NsdManager {
     /// Creates an `nsd:u` service sharing `state` across the session.
     #[must_use]
     pub const fn with_state(state: Arc<Mutex<NsdState>>) -> Self {
-        Self { state }
+        Self::named("nsd:u", state)
+    }
+
+    /// Creates the same `nsd::IManager` under port `name` (`nsd:u` for applications, `nsd:a`
+    /// for system modules; one command table on HOS).
+    #[must_use]
+    pub const fn named(name: &'static str, state: Arc<Mutex<NsdState>>) -> Self {
+        Self { name, state }
     }
 
     fn handle_get_environment_identifier(req: &IpcRequest<'_>) -> IpcResponse {
@@ -207,7 +215,7 @@ impl NsdManager {
 
 impl ServiceHandler for NsdManager {
     fn service_name(&self) -> &'static str {
-        "nsd:u"
+        self.name
     }
 
     fn interface_name(&self) -> &'static str {

@@ -201,6 +201,7 @@ impl SslState {
 /// Horizon OS `ssl` (`ssl::sf::ISslService`) root service handler.
 #[derive(Debug)]
 pub struct SslService {
+    name: &'static str,
     state: Arc<Mutex<SslState>>,
 }
 
@@ -220,13 +221,21 @@ impl SslService {
     /// Creates an `ssl` service sharing `state` across the session.
     #[must_use]
     pub const fn with_state(state: Arc<Mutex<SslState>>) -> Self {
-        Self { state }
+        Self::named("ssl", state)
+    }
+
+    /// Creates the service under port `name`: `ssl` for applications, `ssl:s` for system
+    /// modules, which shares commands `0`-`9` and adds the system-only `100`-`103` (not served:
+    /// recorded as unimplemented).
+    #[must_use]
+    pub const fn named(name: &'static str, state: Arc<Mutex<SslState>>) -> Self {
+        Self { name, state }
     }
 }
 
 impl ServiceHandler for SslService {
     fn service_name(&self) -> &'static str {
-        "ssl"
+        self.name
     }
 
     fn interface_name(&self) -> &'static str {

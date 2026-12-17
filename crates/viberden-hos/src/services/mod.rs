@@ -865,14 +865,18 @@ impl ServiceSet {
         registry.register("sfdnsres", move || {
             Box::new(SfdnsresService::with_state(Arc::clone(&sfdnsres_state)))
         })?;
-        let nsd_state = Arc::clone(&self.nsd_state);
-        registry.register("nsd:u", move || {
-            Box::new(NsdManager::with_state(Arc::clone(&nsd_state)))
-        })?;
-        let ssl_state = Arc::clone(&self.ssl_state);
-        registry.register("ssl", move || {
-            Box::new(SslService::with_state(Arc::clone(&ssl_state)))
-        })?;
+        for name in ["nsd:u", "nsd:a"] {
+            let nsd_state = Arc::clone(&self.nsd_state);
+            registry.register(name, move || {
+                Box::new(NsdManager::named(name, Arc::clone(&nsd_state)))
+            })?;
+        }
+        for name in ["ssl", "ssl:s"] {
+            let ssl_state = Arc::clone(&self.ssl_state);
+            registry.register(name, move || {
+                Box::new(SslService::named(name, Arc::clone(&ssl_state)))
+            })?;
+        }
         Ok(())
     }
 
@@ -1468,6 +1472,19 @@ mod tests {
     };
 
     #[test]
+    fn system_ports_of_nsd_and_ssl_serve_the_application_interfaces() {
+        let mut reg = ServiceRegistry::new();
+        register_default_services(&mut reg).expect("register_default_services");
+        for (system, user) in [("nsd:a", "nsd:u"), ("ssl:s", "ssl")] {
+            let system_srv = reg.create(system).expect(system);
+            let user_srv = reg.create(user).expect(user);
+            assert_eq!(system_srv.service_name(), system);
+            assert_eq!(user_srv.service_name(), user);
+            assert_eq!(system_srv.interface_name(), user_srv.interface_name());
+        }
+    }
+
+    #[test]
     fn declared_services_and_all_command_tables_match_hos_catalog_1_to_1() {
         // 1. DECLARED_SERVICES must be strictly sorted and cover every hos_catalog::SERVICES entry.
         for pair in DECLARED_SERVICES.windows(2) {
@@ -1524,7 +1541,7 @@ mod tests {
             "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
             "bsd:s",
             "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a",
-            "pctl:s", "pctl:r", "sfdnsres", "ssl",
+            "pctl:s", "pctl:r", "sfdnsres", "ssl", "ssl:s", "nsd:a",
         ];
         assert_eq!(
             reg.len(),

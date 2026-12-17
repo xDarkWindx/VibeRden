@@ -587,6 +587,41 @@ fn ampere_fragment_scalar_gpr_bindless_tex_reads_handle_after_b_group() {
 }
 
 #[test]
+fn ampere_fragment_vector_gpr_bindless_tex_reads_handle_before_lod() {
+    // FE fs_846d8b433d35323d @0xc7e0: vector `TEX.B` (3D, explicit LOD) with coordinates R28..R30.
+    // The operand list after the coordinates is the handle (R36 = B) and then the LOD (R37).
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let insns: &[[u32; 4]] = &[
+        enc_ipa(28, 32),
+        enc_ipa(29, 33),
+        enc_ipa(30, 34),
+        // LDC R36, c[9][0x300] (the game's word with Ra = RZ so the offset is static).
+        [0xFF24_7B82, 0x0240_C000, 0x0000_0800, 0x000E_2400],
+        enc_mov32i(37, 0),
+        // TEX.B (vector, register handle, explicit LOD) R28 / R36 from R28: game words.
+        [0x1C1C_7361, 0x6800_0024, 0x059E_071E, 0x0021_4200],
+        enc_mov32i(0, 0),
+        enc_mov32i(1, 0),
+        enc_mov32i(2, 0),
+        enc_mov32i(3, 0),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res = translate_ampere_to_spirv(&stream, &TranslateConfig::default())
+        .expect("vector GPR-bindless TEX must take its handle from B");
+    assert!(
+        res.resources
+            .textures_2d
+            .iter()
+            .any(|t| t.cbuf_binding == Some(9) && t.cbuf_byte_offset == 0x300),
+        "textures={:?}",
+        res.resources.textures_2d
+    );
+    assert_spirv_val_passes("ampere_fragment_vector_gpr_bindless_tex", &res.spirv);
+}
+
+#[test]
 fn ampere_fragment_predicated_demote_kill_branches_to_merge() {
     // FE fs_e605cb426dbd4953: a predicated KILL lowered as demote must still leave its then-block
     // with a branch, because OpDemoteToHelperInvocation is not a block terminator.

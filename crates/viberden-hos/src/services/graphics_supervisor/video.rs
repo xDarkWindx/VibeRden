@@ -62,6 +62,7 @@ impl VideoCodec {
                 .ok_or(STATE)?;
             nv.syncpoints_mut().free_syncpoint(id);
         }
+        self.session = Arc::default();
         self.targets.clear();
         if let Some(ev) = self.event.take() {
             ctx.release_service_ref(ev)?;
@@ -257,7 +258,9 @@ impl VideoCodec {
                     }
                 }
                 ctx.pending_video = Some(PendingVideo {
-                    session: self.session.clone(),
+                    session: Arc::downgrade(&self.session),
+                    images: Arc::downgrade(&self.images),
+                    targets: self.targets.clone(),
                     nv: self.nv.clone(),
                     event: self.event.ok_or(STATE)?,
                     size: self.memory.ok_or(STATE)?.1,
@@ -320,7 +323,9 @@ enum Action {
 /// Step 3 owns guest memory. A cloned writeback must never decode a packet twice.
 #[derive(Debug, Clone)]
 pub(crate) struct PendingVideo {
-    session: Arc<Mutex<VideoSession>>,
+    session: Weak<Mutex<VideoSession>>,
+    images: Weak<Mutex<NativeImageRegistry>>,
+    targets: BTreeMap<u32, (u32, u64, u64)>,
     nv: Arc<Mutex<NvDrvState>>,
     event: KernelObjectHandle,
     size: u64,
@@ -332,15 +337,22 @@ impl PendingVideo {
         kernel: &mut KernelState,
         mem: &mut dyn GuestMemoryAccess,
         max: usize,
+        waits: &mut Vec<VideoWait>,
     ) -> Result<Vec<u8>, ResultCode> {
         let action = self.action.lock().map_err(|_| STATE)?.take().ok_or(STATE)?;
-        let mut session = self.session.lock().map_err(|_| STATE)?;
+        let active = self.session.upgrade().ok_or(STATE)?;
+        let mut session = active.lock().map_err(|_| STATE)?;
+        let blocked = std::cell::Cell::new(None);
         let reached = |f: Fence| {
-            self.nv.lock().is_ok_and(|nv| {
+            let done = self.nv.lock().is_ok_and(|nv| {
                 nv.syncpoints()
                     .read_allocated(f.syncpoint)
                     .is_some_and(|v| is_syncpoint_wait_satisfied(v, u64::from(f.value), false))
-            })
+            });
+            if !done {
+                blocked.set(Some(f));
+            }
+            done
         };
         let mut effects = Effects::default();
         let (cmd, size, res) = match action {
@@ -366,6 +378,118 @@ impl PendingVideo {
                     .map(fence_bytes),
             ),
         };
+        self.publish(&session, effects, kernel, mem)?;
+        if res.is_ok() {
+            waits.retain(|w| !Weak::ptr_eq(&w.video.session, &self.session));
+            if session.has_pending_work()
+                && let Some(fence) = blocked.get()
+            {
+                waits.push(VideoWait {
+                    video: self.clone(),
+                    fence,
+                })
+            }
+        }
+        let (rc, raw) = match res {
+            Ok(raw) => (ResultCode::SUCCESS, raw),
+            Err(e) => (result(e), vec![0; size]),
+        };
+        wire::build_tipc_response_with_type_and_max_bytes(
+            wire::CommandType::Tipc(cmd),
+            &TipcResponseSpec {
+                result: rc,
+                raw_out: &raw,
+                copy_handles: &[],
+                move_handles: &[],
+            },
+            max,
+        )
+        .map_err(|_| SIZE)
+    }
+}
+
+/// One wait per decoder, cancelled by dropping its session on close/finalize.
+#[derive(Debug)]
+pub(crate) struct VideoWait {
+    video: PendingVideo,
+    fence: Fence,
+}
+impl VideoWait {
+    pub(crate) fn resume(
+        &mut self,
+        kernel: &mut KernelState,
+        mem: &mut dyn GuestMemoryAccess,
+    ) -> Result<bool, ResultCode> {
+        let Some(active) = self.video.session.upgrade() else {
+            return Ok(false);
+        };
+        let mut session = active.lock().map_err(|_| STATE)?;
+        if !session.has_pending_work() {
+            return Ok(false);
+        }
+        let nv = self.video.nv.lock().map_err(|_| STATE)?;
+        let reached = |f: Fence| {
+            nv.syncpoints()
+                .read_allocated(f.syncpoint)
+                .is_some_and(|v| is_syncpoint_wait_satisfied(v, u64::from(f.value), false))
+        };
+        if !reached(self.fence) {
+            return Ok(true);
+        }
+        // Snapshot the release counters, then drop nvdrv before invoking a decoder.
+        let points = nv.syncpoints().clone();
+        drop(nv);
+        let Some(images) = self.video.images.upgrade() else {
+            return Ok(false);
+        };
+        let reg = images.lock().map_err(|_| STATE)?;
+        for (&id, &(memory, address, size)) in &self.video.targets {
+            if !reg
+                .images
+                .iter()
+                .any(|i| i.id == id && i.memory_id == memory)
+                || kernel
+                    .page_table()
+                    .translate_va(GuestVAddr::new(address), viberden_types::ByteLen::new(size))
+                    .is_err()
+            {
+                return Err(MISSING);
+            }
+        }
+        drop(reg);
+        let next = std::cell::Cell::new(None);
+        let mut effects = Effects::default();
+        session
+            .resume_after_release(
+                &|f| {
+                    let done = points
+                        .read_allocated(f.syncpoint)
+                        .is_some_and(|v| is_syncpoint_wait_satisfied(v, u64::from(f.value), false));
+                    if !done {
+                        next.set(Some(f));
+                    }
+                    done
+                },
+                &mut effects,
+            )
+            .map_err(result)?;
+        self.video.publish(&session, effects, kernel, mem)?;
+        if let Some(fence) = next.get() {
+            self.fence = fence;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+impl PendingVideo {
+    fn publish(
+        &self,
+        session: &VideoSession,
+        effects: Effects,
+        kernel: &mut KernelState,
+        mem: &mut dyn GuestMemoryAccess,
+    ) -> Result<(), ResultCode> {
         for write in effects.writes {
             mem.write_bytes(
                 GuestVAddr::new(write.address),
@@ -390,20 +514,6 @@ impl PendingVideo {
         } else {
             kernel.clear_event_object(self.event)?;
         }
-        let (rc, raw) = match res {
-            Ok(raw) => (ResultCode::SUCCESS, raw),
-            Err(e) => (result(e), vec![0; size]),
-        };
-        wire::build_tipc_response_with_type_and_max_bytes(
-            wire::CommandType::Tipc(cmd),
-            &TipcResponseSpec {
-                result: rc,
-                raw_out: &raw,
-                copy_handles: &[],
-                move_handles: &[],
-            },
-            max,
-        )
-        .map_err(|_| SIZE)
+        Ok(())
     }
 }

@@ -152,8 +152,25 @@ fn native_video_tipc_writes_before_acquire_and_wakes_the_waiter() {
     let props = call(213, &[], &[], &[]);
     assert_eq!(read_u32_le(&props, 0), Some(7));
     assert_eq!(read_u64_le(&props, 24), Some(25000));
-    let released = call(314, &[7, 0, 0, 0, 0, 0, 0, 0], &[], &[]);
+    let client = nv
+        .lock()
+        .unwrap()
+        .syncpoints_mut()
+        .allocate_syncpoint()
+        .unwrap();
+    let released = call(314, &[7, 0, !client, 0, 1, 0, 0, 0], &[], &[]);
     assert_eq!(read_u64_le(&released, 8), Some(2));
+    call(109, &[30, 0, 0], &[], &[42]);
+    assert_eq!(nv.lock().unwrap().syncpoints().read_allocated(id), Some(1));
+    nv.lock()
+        .unwrap()
+        .syncpoints_mut()
+        .increment_sync(client, 1);
+    // This command does not pump the codec. Step 3 must notice the release.
+    call(3, &[], &[], &[]);
+    assert_eq!(nv.lock().unwrap().syncpoints().read_allocated(id), Some(2));
+    let next = call(213, &[], &[], &[]);
+    assert_eq!(read_u64_le(&next, 24), Some(30000));
     call(8, &[], &[], &[]);
     call(6, &[], &[], &[]);
     call(207, &[], &[], &[]);
@@ -163,11 +180,5 @@ fn native_video_tipc_writes_before_acquire_and_wakes_the_waiter() {
     assert_eq!(nv.lock().unwrap().syncpoints().read_allocated(id), None);
     assert_eq!(mem.read_raw(va, 2), [42, 42]);
     assert_eq!(mem.read_raw(va + 1024, 2), [126, 129]);
-    assert_eq!(
-        k.objects()
-            .get(ev)
-            .unwrap()
-            .is_signaled(),
-        Some(true)
-    );
+    assert_eq!(k.objects().get(ev).unwrap().is_signaled(), Some(true));
 }

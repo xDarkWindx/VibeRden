@@ -540,6 +540,24 @@ impl VideoSession {
         (effects, syncpoint)
     }
 
+    /// Flush and Stop cancel stalled work even if the GPU fence is not signaled.
+    pub fn has_pending_work(&self) -> bool {
+        self.started && (!self.inputs.is_empty() || !self.decoded.is_empty())
+    }
+
+    /// Re-evaluate pending input when a GPU release completes without a codec request.
+    /// No output is consumed here. Only the guest can dequeue a properties record.
+    pub fn resume_after_release(
+        &mut self,
+        reached: &dyn Fn(Fence) -> bool,
+        effects: &mut Effects,
+    ) -> Result<(), VideoError> {
+        if !self.has_pending_work() {
+            return Ok(());
+        }
+        self.pump(reached, effects)
+    }
+
     /// Writes decoded frames into every image the decoder may fill, decoding as needed.
     fn pump(
         &mut self,

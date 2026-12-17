@@ -34,7 +34,7 @@ use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
 use crate::services::{
     NvDrvState, ServiceSet, ViState,
-    graphics_supervisor::{PendingVideo, ready_native_waits},
+    graphics_supervisor::{PendingVideo, VideoWait, ready_native_waits},
 };
 use crate::svc::KernelState;
 
@@ -1316,6 +1316,7 @@ pub struct IpcRouter {
     vi_state: Option<Arc<Mutex<ViState>>>,
     audio_state: Option<Arc<Mutex<AudioState>>>,
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
+    video_waits: Vec<VideoWait>,
     ipc_buffer_allocs: u64,
     ipc_diag: IpcDiagStats,
     pending_stop_request: Option<SessionStopRequest>,
@@ -1364,6 +1365,7 @@ impl IpcRouter {
             vi_state: None,
             audio_state: None,
             nvdrv_state: None,
+            video_waits: Vec::new(),
             ipc_buffer_allocs: 0,
             ipc_diag: IpcDiagStats::default(),
             pending_stop_request: None,
@@ -1847,7 +1849,12 @@ impl IpcRouter {
         };
 
         if let Some(video) = &writeback.pending_video {
-            match video.execute(kernel, hle_mem, writeback.max_reply_bytes) {
+            match video.execute(
+                kernel,
+                hle_mem,
+                writeback.max_reply_bytes,
+                &mut self.video_waits,
+            ) {
                 Ok(reply) => tls_out = reply,
                 Err(code) => return code,
             }
@@ -1998,6 +2005,23 @@ impl IpcRouter {
             return ResultCode::KERNEL_INVALID_ADDRESS;
         }
 
+        // GPU release may satisfy a queued decoder while the guest is waiting for
+        // its acquisition. Progress before waking the syncpoint supervisor.
+        for i in (0..self.video_waits.len()).rev() {
+            let Some(wait) = self.video_waits.get_mut(i) else {
+                continue;
+            };
+            match wait.resume(kernel, hle_mem) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.video_waits.swap_remove(i);
+                }
+                Err(rc) => {
+                    self.video_waits.swap_remove(i);
+                    return rc;
+                }
+            }
+        }
         // Publish only after guest writes, including the image behind a video fence.
         if let Some(state) = &self.nvdrv_state {
             let Ok(mut nv) = state.lock() else {

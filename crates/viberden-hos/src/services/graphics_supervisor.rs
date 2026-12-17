@@ -4918,7 +4918,7 @@ mod video;
 #[cfg(test)]
 mod tests_video;
 use viberden_video_core::layout::ImageLayout;
-pub(crate) use video::PendingVideo;
+pub(crate) use video::{PendingVideo, VideoWait};
 use video::VideoCodec;
 #[cfg(test)]
 mod tests {

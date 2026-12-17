@@ -60,13 +60,26 @@ pub(crate) fn load_theme_catalog(custom_dir: Option<&str>) -> ThemeCatalog {
     discover_theme_packages(&refs)
 }
 
+enum CachedTextureEntry {
+    Loaded(TextureHandle, f32),
+    Failed,
+}
+
+#[derive(Default)]
+struct DpiTextureSlots {
+    scale_1x: Option<CachedTextureEntry>,
+    scale_2x: Option<CachedTextureEntry>,
+}
+
 /// Cached GPU textures (theme skin art + lazy game covers/icons) and registered TTF fonts.
 #[derive(Default)]
 pub(crate) struct ThemeAssetCache {
-    textures: BTreeMap<String, (TextureHandle, f32)>,
+    /// Two-level `(pkg_id -> rel_path -> 1x/2x)` map so steady-state texture lookups never allocate.
+    textures: BTreeMap<String, BTreeMap<String, DpiTextureSlots>>,
     art_textures: BTreeMap<String, TextureHandle>,
     failed_paths: BTreeSet<String>,
-    registered_fonts: BTreeSet<String>,
+    /// Pre-interned `Arc<str>` family names so `font_id()` avoids per-widget heap allocations.
+    registered_fonts: BTreeMap<String, Arc<str>>,
     /// Non-silent diagnostics for failed texture/font loads.
     pub(crate) diagnostics: Vec<String>,
 }
@@ -108,7 +121,7 @@ impl ThemeAssetCache {
                     continue;
                 };
                 let rel_key = format!("fonts/{file_name}");
-                if self.registered_fonts.contains(&rel_key) {
+                if self.registered_fonts.contains_key(&rel_key) {
                     continue;
                 }
                 match fs::read(&path) {
@@ -119,16 +132,17 @@ impl ThemeAssetCache {
                         if let Some(fallback) = defs.families.get(&FontFamily::Proportional) {
                             fam_list.extend(fallback.iter().cloned());
                         }
-                        defs.families.insert(
-                            FontFamily::Name(Arc::from(rel_key.as_str())),
-                            fam_list.clone(),
-                        );
+                        let family_arc: Arc<str> = Arc::from(rel_key.as_str());
+                        defs.families
+                            .insert(FontFamily::Name(Arc::clone(&family_arc)), fam_list.clone());
                         if file_name.starts_with("JetBrainsMono") {
+                            let jbm_arc: Arc<str> = Arc::from("JetBrains Mono");
                             defs.families
-                                .insert(FontFamily::Name(Arc::from("JetBrains Mono")), fam_list);
-                            self.registered_fonts.insert(String::from("JetBrains Mono"));
+                                .insert(FontFamily::Name(Arc::clone(&jbm_arc)), fam_list);
+                            self.registered_fonts
+                                .insert(String::from("JetBrains Mono"), jbm_arc);
                         }
-                        self.registered_fonts.insert(rel_key);
+                        self.registered_fonts.insert(rel_key, family_arc);
                         added_any = true;
                     }
                     Err(err) => {
@@ -150,8 +164,8 @@ impl ThemeAssetCache {
         let Some(name) = font else {
             return FontId::proportional(size);
         };
-        if self.registered_fonts.contains(name) {
-            return FontId::new(size, FontFamily::Name(Arc::from(name)));
+        if let Some(family) = self.registered_fonts.get(name) {
+            return FontId::new(size, FontFamily::Name(Arc::clone(family)));
         }
         if name.eq_ignore_ascii_case("monospace") {
             return FontId::monospace(size);
@@ -169,35 +183,65 @@ impl ThemeAssetCache {
     ) -> Option<(&TextureHandle, f32)> {
         let root = pkg.root_dir.as_deref()?;
         let prefer_2x = pixels_per_point >= 1.5;
-        let cache_key = format!(
-            "{}::{}::{}",
-            pkg.manifest.id,
-            rel_path,
-            if prefer_2x { "2x" } else { "1x" }
-        );
 
-        if self.textures.contains_key(&cache_key) {
-            return self.textures.get(&cache_key).map(|(h, s)| (h, *s));
-        }
-        if self.failed_paths.contains(&cache_key) {
-            return None;
+        let already_cached = self
+            .textures
+            .get(pkg.manifest.id.as_str())
+            .and_then(|m| m.get(rel_path))
+            .is_some_and(|slots| {
+                if prefer_2x {
+                    slots.scale_2x.is_some()
+                } else {
+                    slots.scale_1x.is_some()
+                }
+            });
+
+        if !already_cached {
+            let (resolved_path, scale) = pick_dpi_path(root, rel_path, prefer_2x);
+            let entry = match decode_file_color_image(&resolved_path) {
+                Ok(img) => {
+                    let tex_name = format!(
+                        "{}::{}::{}",
+                        pkg.manifest.id,
+                        rel_path,
+                        if prefer_2x { "2x" } else { "1x" }
+                    );
+                    let handle = ctx.load_texture(&tex_name, img, TextureOptions::NEAREST);
+                    CachedTextureEntry::Loaded(handle, scale)
+                }
+                Err(err) => {
+                    self.diagnostics.push(format!(
+                        "failed to load theme texture `{}`: {err}",
+                        resolved_path.display()
+                    ));
+                    CachedTextureEntry::Failed
+                }
+            };
+            let slots = self
+                .textures
+                .entry(pkg.manifest.id.clone())
+                .or_default()
+                .entry(rel_path.to_owned())
+                .or_default();
+            if prefer_2x {
+                slots.scale_2x = Some(entry);
+            } else {
+                slots.scale_1x = Some(entry);
+            }
         }
 
-        let (resolved_path, scale) = pick_dpi_path(root, rel_path, prefer_2x);
-        match decode_file_color_image(&resolved_path) {
-            Ok(img) => {
-                let handle = ctx.load_texture(&cache_key, img, TextureOptions::NEAREST);
-                self.textures.insert(cache_key.clone(), (handle, scale));
-                self.textures.get(&cache_key).map(|(h, s)| (h, *s))
-            }
-            Err(err) => {
-                self.failed_paths.insert(cache_key);
-                self.diagnostics.push(format!(
-                    "failed to load theme texture `{}`: {err}",
-                    resolved_path.display()
-                ));
-                None
-            }
+        let slots = self
+            .textures
+            .get(pkg.manifest.id.as_str())
+            .and_then(|m| m.get(rel_path))?;
+        let slot = if prefer_2x {
+            slots.scale_2x.as_ref()
+        } else {
+            slots.scale_1x.as_ref()
+        };
+        match slot {
+            Some(CachedTextureEntry::Loaded(handle, scale)) => Some((handle, *scale)),
+            Some(CachedTextureEntry::Failed) | None => None,
         }
     }
 

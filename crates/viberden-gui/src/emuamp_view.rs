@@ -382,18 +382,25 @@ fn render_controls_panel(
             ui_res.style.icons.get("restart").map(String::as_str),
             "RESET",
             assets,
-        ) {
+        ) && !runner.is_stopping()
+        {
             actions.push(EmuAmpCommand::RestartGame);
         }
+        let close_label = if runner.is_stopping() {
+            "PARANDO"
+        } else {
+            "CLOSE"
+        };
         if paint_tactile_button(
             ui,
             Vec2::new(btn_w, btn_h),
             pkg,
             right_look,
             ui_res.style.icons.get("stop").map(String::as_str),
-            "CLOSE",
+            close_label,
             assets,
-        ) {
+        ) && !runner.is_stopping()
+        {
             actions.push(EmuAmpCommand::StopGame);
         }
     });
@@ -560,7 +567,7 @@ fn render_screen_panel(
         child_ui.colored_label(Color32::from_rgb(255, 200, 90), msg);
         child_ui.add_space(4.0);
     }
-    if runner.is_running() {
+    if runner.is_running() || runner.is_stopping() {
         render_emuamp_running_screen(
             &mut child_ui,
             runner,
@@ -999,7 +1006,9 @@ fn render_emuamp_running_screen(
     actions: &mut Vec<EmuAmpCommand>,
 ) {
     ui.horizontal(|ui| {
-        let info = if telemetry.frame_num > 0 {
+        let info = if runner.is_stopping() {
+            format!("PARANDO: {}...", runner.active_title())
+        } else if telemetry.frame_num > 0 {
             format!(
                 "EXECUTANDO: {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
                 runner.active_title(),
@@ -1017,35 +1026,54 @@ fn render_emuamp_running_screen(
         };
         ui.label(RichText::new(info).strong().color(accent));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let toggle_lbl = if *show_console_log { "Vídeo" } else { "Log" };
-            if ui.button(toggle_lbl).clicked() {
-                *show_console_log = !*show_console_log;
-            }
-            if ui.button("REINICIAR").clicked() {
-                actions.push(EmuAmpCommand::RestartGame);
-            }
-            if ui.button("PARAR").clicked() {
-                actions.push(EmuAmpCommand::StopGame);
+            if runner.is_stopping() {
+                ui.add_enabled(false, egui::Button::new("PARANDO..."));
+            } else {
+                let toggle_lbl = if *show_console_log { "Vídeo" } else { "Log" };
+                if ui.button(toggle_lbl).clicked() {
+                    *show_console_log = !*show_console_log;
+                }
+                if ui.button("REINICIAR").clicked() {
+                    actions.push(EmuAmpCommand::RestartGame);
+                }
+                if ui.button("PARAR").clicked() {
+                    actions.push(EmuAmpCommand::StopGame);
+                }
             }
         });
     });
-    let hint = format!(
-        "INPUT: {input_label}  •  WASD: LS • Setas: D-Pad • Z/Enter: A • X: B • C/V: X/Y • Espaço: +"
-    );
-    ui.label(
-        RichText::new(hint)
-            .size(11.0)
-            .color(text_col.linear_multiply(0.75)),
-    );
+    if runner.is_running() {
+        let hint = format!(
+            "INPUT: {input_label}  •  WASD: LS • Setas: D-Pad • Z/Enter: A • X: B • C/V: X/Y • Espaço: +"
+        );
+        ui.label(
+            RichText::new(hint)
+                .size(11.0)
+                .color(text_col.linear_multiply(0.75)),
+        );
+    }
     ui.separator();
-    if !*show_console_log && let Some((tex, size)) = live_texture {
+    if runner.is_running()
+        && !*show_console_log
+        && let Some((tex, size)) = live_texture
+    {
         paint_live_video(ui, tex, *size);
     } else {
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
+        let total_rows = runner.log_lines.len();
         egui::ScrollArea::vertical()
+            .id_salt("emuamp_console_log_scroll")
             .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for line in &runner.log_lines {
-                    ui.label(RichText::new(line).monospace().size(12.0).color(text_col));
+            .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                for idx in row_range {
+                    if let Some(line) = runner.log_lines.get(idx) {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line).monospace().size(12.0).color(text_col),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
                 }
             });
     }
@@ -1168,7 +1196,9 @@ fn render_status_deck(
             .and_then(|n| n.states.as_ref())
             .and_then(|s| s.idle.as_ref())
             .and_then(|e| e.image.as_deref());
-        let perf_chip_text = if runner.is_running() && telemetry.fps > 0.0 {
+        let perf_chip_text = if runner.is_stopping() {
+            String::from("PARANDO...")
+        } else if runner.is_running() && telemetry.fps > 0.0 {
             if telemetry.width > 0 && telemetry.height > 0 {
                 format!(
                     "{}x{} {:.0}FPS",

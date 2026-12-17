@@ -159,7 +159,7 @@ pub(crate) fn show_standard_view(
                 ui.colored_label(Color32::from_rgb(255, 185, 80), msg);
                 ui.add_space(6.0);
             }
-            if runner.is_running() {
+            if runner.is_running() || runner.is_stopping() {
                 render_runner_panel(
                     ui,
                     runner,
@@ -438,7 +438,9 @@ fn render_runner_panel(
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let header = if telemetry.frame_num > 0 && runner.is_running() {
+                let header = if runner.is_stopping() {
+                    format!("⏹ Parando {}...", runner.active_title())
+                } else if telemetry.frame_num > 0 && runner.is_running() {
                     format!(
                         "▶ {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
                         runner.active_title(),
@@ -456,17 +458,21 @@ fn render_runner_panel(
                 };
                 ui.label(RichText::new(header).strong().color(pal.accent));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if runner.is_running() {
-                        let lbl = if *show_console_log { "Vídeo" } else { "Log" };
-                        if ui.button(lbl).clicked() {
-                            *show_console_log = !*show_console_log;
+                    if runner.is_stopping() {
+                        ui.add_enabled(false, egui::Button::new("Parando..."));
+                    } else {
+                        if runner.is_running() {
+                            let lbl = if *show_console_log { "Vídeo" } else { "Log" };
+                            if ui.button(lbl).clicked() {
+                                *show_console_log = !*show_console_log;
+                            }
                         }
-                    }
-                    if ui.button("Reiniciar").clicked() {
-                        actions.push(StandardCommand::RestartGame);
-                    }
-                    if runner.is_running() && ui.button("Parar").clicked() {
-                        actions.push(StandardCommand::StopGame);
+                        if ui.button("Reiniciar").clicked() {
+                            actions.push(StandardCommand::RestartGame);
+                        }
+                        if runner.is_running() && ui.button("Parar").clicked() {
+                            actions.push(StandardCommand::StopGame);
+                        }
                     }
                 });
             });
@@ -483,16 +489,29 @@ fn render_runner_panel(
             {
                 paint_live_video(ui, tex, *size);
             } else {
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
+                let total_rows = runner.log_lines.len();
                 egui::ScrollArea::vertical()
-                    .max_height(if runner.is_running() {
+                    .id_salt("std_console_log_scroll")
+                    .max_height(if runner.is_running() || runner.is_stopping() {
                         ui.available_height()
                     } else {
                         140.0
                     })
                     .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &runner.log_lines {
-                            ui.label(RichText::new(line).monospace().size(11.5).color(pal.text));
+                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                        for idx in row_range {
+                            if let Some(line) = runner.log_lines.get(idx) {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(pal.text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            }
                         }
                     });
             }
@@ -1100,7 +1119,9 @@ fn render_bottom_status_bar(
                     };
                     ui.label(RichText::new(clock).small().monospace().color(pal.muted));
                     ui.separator();
-                    let (fps_text, fps_color) = if runner.is_running() && telemetry.fps > 0.0 {
+                    let (fps_text, fps_color) = if runner.is_stopping() {
+                        (String::from("PARANDO..."), Color32::from_rgb(245, 195, 70))
+                    } else if runner.is_running() && telemetry.fps > 0.0 {
                         (
                             format!("{:.1} FPS", telemetry.fps),
                             Color32::from_rgb(80, 235, 130),

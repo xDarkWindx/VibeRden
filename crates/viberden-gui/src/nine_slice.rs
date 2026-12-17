@@ -15,6 +15,55 @@ pub(crate) fn to_color32_alpha(c: Rgba, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha)
 }
 
+/// Stack-allocated buffer holding up to 9 `(screen_rect, uv_rect)` quads without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NineSliceQuads {
+    quads: [(Rect, Rect); 9],
+    len: usize,
+}
+
+impl NineSliceQuads {
+    const fn new() -> Self {
+        Self {
+            quads: [(Rect::ZERO, Rect::ZERO); 9],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, quad: (Rect, Rect)) {
+        if let Some(slot) = self.quads.get_mut(self.len) {
+            *slot = quad;
+            self.len = self.len.saturating_add(1);
+        }
+    }
+
+    /// Returns the populated quads as a slice (`0..=9` elements).
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[(Rect, Rect)] {
+        self.quads.get(..self.len).unwrap_or(&[])
+    }
+
+    /// Number of populated quads (`0..=9`).
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by unit tests inspecting quad counts")
+    )]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when no quads were emitted.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "standard companion to len() for unit tests")
+    )]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Computes up to 9 `(screen_rect, uv_rect)` quads for a 9-slice frame.
 ///
 /// `slice` is `[top, right, bottom, left]` in 1x logical pixels; `tex_size` is `[width, height]`
@@ -25,11 +74,12 @@ pub(crate) fn compute_nine_slice_quads(
     tex_size: [u32; 2],
     slice: [u16; 4],
     tex_scale: f32,
-) -> Vec<(Rect, Rect)> {
+) -> NineSliceQuads {
+    let mut quads = NineSliceQuads::new();
     let tw = u16::try_from(tex_size[0]).map_or(4096.0, f32::from);
     let th = u16::try_from(tex_size[1]).map_or(4096.0, f32::from);
     if tw <= 0.0 || th <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
-        return Vec::new();
+        return quads;
     }
 
     let scale = tex_scale.max(1.0);
@@ -67,7 +117,6 @@ pub(crate) fn compute_nine_slice_quads(
     let us = [0.0, u_l, u_r, 1.0];
     let vs = [0.0, v_t, v_b, 1.0];
 
-    let mut quads = Vec::with_capacity(9);
     for row in 0..3 {
         let (Some(&y0), Some(&y1), Some(&v0), Some(&v1)) = (
             ys.get(row),
@@ -112,7 +161,8 @@ pub(crate) fn paint_nine_slice(
     let size = texture.size();
     let tex_w = u32::try_from(size[0]).unwrap_or(0);
     let tex_h = u32::try_from(size[1]).unwrap_or(0);
-    for (dst, uv) in compute_nine_slice_quads(rect, [tex_w, tex_h], frame.slice, tex_scale) {
+    let quads = compute_nine_slice_quads(rect, [tex_w, tex_h], frame.slice, tex_scale);
+    for &(dst, uv) in quads.as_slice() {
         painter.image(texture.id(), dst, uv, tint);
     }
 }
@@ -224,10 +274,18 @@ mod tests {
         let rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::new(100.0, 50.0));
         let quads = compute_nine_slice_quads(rect, [32, 32], [4, 4, 4, 4], 1.0);
         assert_eq!(quads.len(), 9);
-        assert!((quads[0].0.width() - 4.0).abs() < 1e-4);
-        assert!((quads[4].0.width() - 92.0).abs() < 1e-4);
-        assert!((quads[4].0.height() - 42.0).abs() < 1e-4);
-        assert!((quads[0].1.max.x - 0.125).abs() < 1e-4);
+        assert!(!quads.is_empty());
+        let slice = quads.as_slice();
+        assert!((slice[0].0.width() - 4.0).abs() < 1e-4);
+        assert!((slice[4].0.width() - 92.0).abs() < 1e-4);
+        assert!((slice[4].0.height() - 42.0).abs() < 1e-4);
+        assert!((slice[0].1.max.x - 0.125).abs() < 1e-4);
+        // Verify contiguous coverage across all 9 slices (total area equals destination rect area).
+        let total_area: f32 = slice
+            .iter()
+            .map(|(dst, _)| dst.width() * dst.height())
+            .sum();
+        assert!((total_area - 5000.0).abs() < 1e-2);
     }
 
     #[test]
@@ -236,13 +294,20 @@ mod tests {
         let quads = compute_nine_slice_quads(tiny, [64, 64], [4, 4, 4, 4], 2.0);
         // Center collapses to 0 width/height so only the 4 corners remain.
         assert_eq!(quads.len(), 4);
-        for (dst, _) in quads {
+        for &(dst, _) in quads.as_slice() {
             assert!(dst.width() > 0.0);
             assert!(dst.height() > 0.0);
         }
+        let empty = compute_nine_slice_quads(Rect::ZERO, [32, 32], [4, 4, 4, 4], 1.0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        // Zero-border slice emits a single center quad spanning the entire rect and full UV.
+        let single = compute_nine_slice_quads(tiny, [32, 32], [0, 0, 0, 0], 1.0);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single.as_slice()[0].0, tiny);
         assert_eq!(
-            compute_nine_slice_quads(Rect::ZERO, [32, 32], [4, 4, 4, 4], 1.0).len(),
-            0
+            single.as_slice()[0].1,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))
         );
     }
 }

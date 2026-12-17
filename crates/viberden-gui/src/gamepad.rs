@@ -1,6 +1,7 @@
 //! Native Windows `XInput` Xbox controller poller (simulating a Switch Pro Controller),
 //! radial deadzone scaling, remappable keyboard sampling, and seamless Xbox+Keyboard merging.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -393,68 +394,123 @@ pub(crate) fn format_input_source_label(
     }
 }
 
-/// Samples the current keyboard state using `settings.key_bindings` (with conflict-free defaults).
-#[must_use]
-pub(crate) fn sample_keyboard_input(
-    ctx: &egui::Context,
-    settings: &GuiSettings,
-) -> ControllerInputState {
-    let key_for = |action: KeyAction| -> Option<egui::Key> {
-        let token = settings
-            .key_bindings
-            .get(&action)
-            .map_or(action.default_key(), String::as_str);
-        parse_egui_key(token)
-    };
-    let is_token_bound = |needle: &str| -> bool {
-        settings
-            .key_bindings
-            .values()
-            .any(|v| v.eq_ignore_ascii_case(needle))
-    };
+const BUTTON_BINDING_SPECS: [(KeyAction, u64); 16] = [
+    (KeyAction::ButtonA, BTN_A),
+    (KeyAction::ButtonB, BTN_B),
+    (KeyAction::ButtonX, BTN_X),
+    (KeyAction::ButtonY, BTN_Y),
+    (KeyAction::ButtonL, BTN_L),
+    (KeyAction::ButtonR, BTN_R),
+    (KeyAction::ButtonZL, BTN_ZL),
+    (KeyAction::ButtonZR, BTN_ZR),
+    (KeyAction::ButtonL3, BTN_STICK_L),
+    (KeyAction::ButtonR3, BTN_STICK_R),
+    (KeyAction::ButtonPlus, BTN_PLUS),
+    (KeyAction::ButtonMinus, BTN_MINUS),
+    (KeyAction::DpadUp, BTN_UP),
+    (KeyAction::DpadDown, BTN_DOWN),
+    (KeyAction::DpadLeft, BTN_LEFT),
+    (KeyAction::DpadRight, BTN_RIGHT),
+];
 
-    ctx.input(|inp| {
-        let down = |action: KeyAction| -> bool { key_for(action).is_some_and(|k| inp.key_down(k)) };
+/// Precompiled `egui::Key` bindings rebuilt only when `GuiSettings::key_bindings` changes,
+/// eliminating ~1,500 per-frame ASCII string scans in `sample_keyboard_input`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompiledKeyBindings {
+    source: BTreeMap<KeyAction, String>,
+    buttons: [(Option<egui::Key>, u64); 16],
+    l_stick: [Option<egui::Key>; 4],
+    r_stick: [Option<egui::Key>; 4],
+    enter_alias_a: bool,
+    backspace_alias_b: bool,
+}
+
+impl CompiledKeyBindings {
+    /// Compiles a fixed key lookup table from persisted key bindings (falling back to defaults).
+    #[must_use]
+    pub(crate) fn from_bindings(bindings: &BTreeMap<KeyAction, String>) -> Self {
+        let key_for = |action: KeyAction| -> Option<egui::Key> {
+            let token = bindings
+                .get(&action)
+                .map_or(action.default_key(), String::as_str);
+            parse_egui_key(token)
+        };
+        let is_token_bound =
+            |needle: &str| -> bool { bindings.values().any(|v| v.eq_ignore_ascii_case(needle)) };
+
+        let mut buttons = [(None, 0u64); 16];
+        for (slot, &(action, mask)) in buttons.iter_mut().zip(BUTTON_BINDING_SPECS.iter()) {
+            *slot = (key_for(action), mask);
+        }
+
+        Self {
+            source: bindings.clone(),
+            buttons,
+            l_stick: [
+                key_for(KeyAction::LStickLeft),
+                key_for(KeyAction::LStickRight),
+                key_for(KeyAction::LStickUp),
+                key_for(KeyAction::LStickDown),
+            ],
+            r_stick: [
+                key_for(KeyAction::RStickLeft),
+                key_for(KeyAction::RStickRight),
+                key_for(KeyAction::RStickUp),
+                key_for(KeyAction::RStickDown),
+            ],
+            enter_alias_a: !is_token_bound("Enter"),
+            backspace_alias_b: !is_token_bound("Backspace"),
+        }
+    }
+
+    /// Recompiles the lookup table only if `bindings` changed since the last compile.
+    pub(crate) fn sync(&mut self, bindings: &BTreeMap<KeyAction, String>) {
+        if &self.source != bindings {
+            *self = Self::from_bindings(bindings);
+        }
+    }
+
+    /// Samples the current keyboard state from `ctx` using the precompiled key table.
+    #[must_use]
+    pub(crate) fn sample(&self, ctx: &egui::Context) -> ControllerInputState {
+        ctx.input(|inp| self.sample_from_input(inp))
+    }
+
+    #[must_use]
+    fn sample_from_input(&self, inp: &egui::InputState) -> ControllerInputState {
         let mut buttons = 0u64;
-
-        let button_map: &[(KeyAction, u64)] = &[
-            (KeyAction::ButtonA, BTN_A),
-            (KeyAction::ButtonB, BTN_B),
-            (KeyAction::ButtonX, BTN_X),
-            (KeyAction::ButtonY, BTN_Y),
-            (KeyAction::ButtonL, BTN_L),
-            (KeyAction::ButtonR, BTN_R),
-            (KeyAction::ButtonZL, BTN_ZL),
-            (KeyAction::ButtonZR, BTN_ZR),
-            (KeyAction::ButtonL3, BTN_STICK_L),
-            (KeyAction::ButtonR3, BTN_STICK_R),
-            (KeyAction::ButtonPlus, BTN_PLUS),
-            (KeyAction::ButtonMinus, BTN_MINUS),
-            (KeyAction::DpadUp, BTN_UP),
-            (KeyAction::DpadDown, BTN_DOWN),
-            (KeyAction::DpadLeft, BTN_LEFT),
-            (KeyAction::DpadRight, BTN_RIGHT),
-        ];
-        for &(action, mask) in button_map {
-            if down(action) {
+        for &(key, mask) in &self.buttons {
+            if key.is_some_and(|k| inp.key_down(k)) {
                 buttons |= mask;
             }
         }
         // Built-in ergonomic aliases: Enter -> A and Backspace -> B when not bound elsewhere.
-        if !is_token_bound("Enter") && inp.key_down(egui::Key::Enter) {
+        if self.enter_alias_a && inp.key_down(egui::Key::Enter) {
             buttons |= BTN_A;
         }
-        if !is_token_bound("Backspace") && inp.key_down(egui::Key::Backspace) {
+        if self.backspace_alias_b && inp.key_down(egui::Key::Backspace) {
             buttons |= BTN_B;
         }
 
         let (left_x, left_y) = digital_axes_to_stick(
-            [down(KeyAction::LStickLeft), down(KeyAction::LStickRight)],
-            [down(KeyAction::LStickUp), down(KeyAction::LStickDown)],
+            [
+                self.l_stick[0].is_some_and(|k| inp.key_down(k)),
+                self.l_stick[1].is_some_and(|k| inp.key_down(k)),
+            ],
+            [
+                self.l_stick[2].is_some_and(|k| inp.key_down(k)),
+                self.l_stick[3].is_some_and(|k| inp.key_down(k)),
+            ],
         );
         let (right_x, right_y) = digital_axes_to_stick(
-            [down(KeyAction::RStickLeft), down(KeyAction::RStickRight)],
-            [down(KeyAction::RStickUp), down(KeyAction::RStickDown)],
+            [
+                self.r_stick[0].is_some_and(|k| inp.key_down(k)),
+                self.r_stick[1].is_some_and(|k| inp.key_down(k)),
+            ],
+            [
+                self.r_stick[2].is_some_and(|k| inp.key_down(k)),
+                self.r_stick[3].is_some_and(|k| inp.key_down(k)),
+            ],
         );
 
         ControllerInputState {
@@ -464,7 +520,17 @@ pub(crate) fn sample_keyboard_input(
             right_x,
             right_y,
         }
-    })
+    }
+}
+
+/// Samples the current keyboard state using `settings.key_bindings` (with conflict-free defaults).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn sample_keyboard_input(
+    ctx: &egui::Context,
+    settings: &GuiSettings,
+) -> ControllerInputState {
+    CompiledKeyBindings::from_bindings(&settings.key_bindings).sample(ctx)
 }
 
 const fn digital_axes_to_stick(horiz: [bool; 2], vert: [bool; 2]) -> (i32, i32) {
@@ -732,6 +798,134 @@ mod tests {
                 &active
             ),
             "Handheld (Xbox #1) [A LS RS]"
+        );
+    }
+
+    fn legacy_sample_from_input(
+        inp: &egui::InputState,
+        settings: &GuiSettings,
+    ) -> ControllerInputState {
+        let key_for = |action: KeyAction| -> Option<egui::Key> {
+            let token = settings
+                .key_bindings
+                .get(&action)
+                .map_or(action.default_key(), String::as_str);
+            parse_egui_key(token)
+        };
+        let is_token_bound = |needle: &str| -> bool {
+            settings
+                .key_bindings
+                .values()
+                .any(|v| v.eq_ignore_ascii_case(needle))
+        };
+        let down = |action: KeyAction| -> bool { key_for(action).is_some_and(|k| inp.key_down(k)) };
+        let mut buttons = 0u64;
+        for &(action, mask) in &BUTTON_BINDING_SPECS {
+            if down(action) {
+                buttons |= mask;
+            }
+        }
+        if !is_token_bound("Enter") && inp.key_down(egui::Key::Enter) {
+            buttons |= BTN_A;
+        }
+        if !is_token_bound("Backspace") && inp.key_down(egui::Key::Backspace) {
+            buttons |= BTN_B;
+        }
+        let (left_x, left_y) = digital_axes_to_stick(
+            [down(KeyAction::LStickLeft), down(KeyAction::LStickRight)],
+            [down(KeyAction::LStickUp), down(KeyAction::LStickDown)],
+        );
+        let (right_x, right_y) = digital_axes_to_stick(
+            [down(KeyAction::RStickLeft), down(KeyAction::RStickRight)],
+            [down(KeyAction::RStickUp), down(KeyAction::RStickDown)],
+        );
+        ControllerInputState {
+            buttons,
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+        }
+    }
+
+    #[test]
+    fn compiled_key_bindings_match_legacy_lookup_across_all_actions_and_aliases() {
+        let mut settings = GuiSettings::default();
+        let mut compiled = CompiledKeyBindings::from_bindings(&settings.key_bindings);
+
+        // Verify every single bindable action + Enter/Backspace aliases with default bindings.
+        let all_keys = [
+            egui::Key::Enter,
+            egui::Key::Backspace,
+            egui::Key::Z,
+            egui::Key::X,
+            egui::Key::C,
+            egui::Key::V,
+            egui::Key::Q,
+            egui::Key::E,
+            egui::Key::Num1,
+            egui::Key::Num3,
+            egui::Key::F,
+            egui::Key::G,
+            egui::Key::Space,
+            egui::Key::Tab,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::W,
+            egui::Key::A,
+            egui::Key::S,
+            egui::Key::D,
+            egui::Key::I,
+            egui::Key::J,
+            egui::Key::K,
+            egui::Key::L,
+        ];
+        for key in all_keys {
+            let mut inp = egui::InputState::default();
+            inp.keys_down.insert(key);
+            assert_eq!(
+                compiled.sample_from_input(&inp),
+                legacy_sample_from_input(&inp, &settings),
+                "mismatch for default binding key {key:?}"
+            );
+        }
+
+        // Remap Enter -> ButtonPlus and Backspace -> ButtonMinus: aliases must be suppressed.
+        settings
+            .key_bindings
+            .insert(KeyAction::ButtonPlus, String::from("Enter"));
+        settings
+            .key_bindings
+            .insert(KeyAction::ButtonMinus, String::from("Backspace"));
+        settings
+            .key_bindings
+            .insert(KeyAction::LStickUp, String::from("T"));
+        compiled.sync(&settings.key_bindings);
+
+        for key in [
+            egui::Key::Enter,
+            egui::Key::Backspace,
+            egui::Key::T,
+            egui::Key::W,
+        ] {
+            let mut inp = egui::InputState::default();
+            inp.keys_down.insert(key);
+            let got = compiled.sample_from_input(&inp);
+            let expected = legacy_sample_from_input(&inp, &settings);
+            assert_eq!(got, expected, "mismatch after remap for key {key:?}");
+        }
+        let mut enter_inp = egui::InputState::default();
+        enter_inp.keys_down.insert(egui::Key::Enter);
+        let enter_state = compiled.sample_from_input(&enter_inp);
+        assert_eq!(enter_state.buttons, BTN_PLUS);
+        assert_eq!(enter_state.buttons & BTN_A, 0);
+
+        let ctx = egui::Context::default();
+        assert_eq!(
+            sample_keyboard_input(&ctx, &settings),
+            compiled.sample(&ctx)
         );
     }
 }

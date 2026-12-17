@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -123,15 +123,31 @@ pub(crate) fn format_active_buttons(buttons: u64) -> String {
     parts.join("+")
 }
 
-/// Latest decoded `RGBA8` framebuffer streamed from `viberden-cli`.
-#[derive(Debug, Clone)]
-pub(crate) struct LiveVideoFrame {
-    /// Frame width in pixels.
-    pub(crate) width: usize,
-    /// Frame height in pixels.
-    pub(crate) height: usize,
-    /// Raw `width * height * 4` `RGBA8` pixels.
-    pub(crate) rgba: Vec<u8>,
+/// Converts opaque `RGBA8` bytes from `viberden-cli` directly into an `egui::ColorImage`
+/// without alpha-premultiply math, reusing `reuse` backing storage when dimensions match.
+#[must_use]
+pub(crate) fn rgba_to_opaque_color_image(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    reuse: Option<Vec<egui::Color32>>,
+) -> egui::ColorImage {
+    let pixel_count = width.saturating_mul(height);
+    let mut pixels = reuse.unwrap_or_default();
+    pixels.clear();
+    if pixels.capacity() < pixel_count {
+        pixels.reserve_exact(pixel_count.saturating_sub(pixels.capacity()));
+    }
+    for &[r, g, b, _] in rgba.as_chunks::<4>().0.iter().take(pixel_count) {
+        pixels.push(egui::Color32::from_rgba_premultiplied(r, g, b, 255));
+    }
+    if pixels.len() < pixel_count {
+        pixels.resize(pixel_count, egui::Color32::BLACK);
+    }
+    egui::ColorImage {
+        size: [width, height],
+        pixels,
+    }
 }
 
 /// Aggregated statistics computed over a bounded [`RollingPerfWindow`].
@@ -246,6 +262,59 @@ enum RunnerEvent {
     SpawnError(String),
 }
 
+#[derive(Debug)]
+struct StopOutcome {
+    log_error: Option<String>,
+}
+
+struct PendingLaunch {
+    title: String,
+    target: PathBuf,
+    update_path: Option<PathBuf>,
+    dlc_path: Option<PathBuf>,
+    settings: GuiSettings,
+    runtime: RuntimeSettings,
+    egui_ctx: egui::Context,
+}
+
+#[derive(Default)]
+struct InputMailboxState {
+    pending: Option<[u8; VRIN_PACKET_SIZE]>,
+    closed: bool,
+}
+
+/// 1-slot latest-input mailbox decoupling the GUI UI thread from blocking TCP socket writes.
+struct InputMailbox {
+    state: Mutex<InputMailboxState>,
+    cv: Condvar,
+}
+
+impl InputMailbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InputMailboxState::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn publish(&self, pkt: [u8; VRIN_PACKET_SIZE]) {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.closed
+        {
+            guard.pending = Some(pkt);
+            self.cv.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            guard.pending = None;
+            self.cv.notify_all();
+        }
+    }
+}
+
 /// Current execution status of the launched game/homebrew.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RunStatus {
@@ -257,6 +326,11 @@ pub(crate) enum RunStatus {
         title: String,
         /// Target file/folder path.
         path: PathBuf,
+    },
+    /// Graceful stop / termination is running on a background thread.
+    Stopping {
+        /// Display title of the item currently stopping.
+        title: String,
     },
     /// Process exited cleanly or with an error code.
     Finished {
@@ -276,16 +350,23 @@ pub(crate) struct CliRunner {
     started_at: Option<Instant>,
     last_target: Option<(String, PathBuf, Option<PathBuf>, Option<PathBuf>)>,
     rx: Option<Receiver<RunnerEvent>>,
+    stop_rx: Option<Receiver<StopOutcome>>,
+    stop_thread: Option<thread::JoinHandle<()>>,
+    pending_launch: Option<PendingLaunch>,
     child: Arc<Mutex<Option<Child>>>,
-    latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
+    latest_frame: Arc<Mutex<Option<egui::ColorImage>>>,
+    recycle_pixels: Arc<Mutex<Option<Vec<egui::Color32>>>>,
     telemetry: Arc<Mutex<LiveTelemetry>>,
-    input_stream: Arc<Mutex<Option<TcpStream>>>,
+    input_mailbox: Arc<InputMailbox>,
     last_input: ControllerInputState,
     launch_seq: u64,
     active_control_pipe: Option<String>,
     active_log_file: Option<PathBuf>,
     /// Set right before a hard kill so the exit watcher does not report it as a crash.
     killed_by_gui: Arc<AtomicBool>,
+    /// Signals the active `VRFR` TCP receiver thread to exit cleanly.
+    receiver_stop: Arc<AtomicBool>,
+    egui_ctx: Option<egui::Context>,
 }
 
 const MAX_PROCESS_STDERR_LINES: usize = 20;
@@ -397,15 +478,21 @@ impl Default for CliRunner {
             started_at: None,
             last_target: None,
             rx: None,
+            stop_rx: None,
+            stop_thread: None,
+            pending_launch: None,
             child: Arc::new(Mutex::new(None)),
             latest_frame: Arc::new(Mutex::new(None)),
+            recycle_pixels: Arc::new(Mutex::new(None)),
             telemetry: Arc::new(Mutex::new(LiveTelemetry::default())),
-            input_stream: Arc::new(Mutex::new(None)),
+            input_mailbox: InputMailbox::new(),
             last_input: ControllerInputState::default(),
             launch_seq: 0,
             active_control_pipe: None,
             active_log_file: None,
             killed_by_gui: Arc::new(AtomicBool::new(false)),
+            receiver_stop: Arc::new(AtomicBool::new(false)),
+            egui_ctx: None,
         }
     }
 }
@@ -415,6 +502,12 @@ impl CliRunner {
     #[must_use]
     pub(crate) const fn is_running(&self) -> bool {
         matches!(self.status, RunStatus::Running { .. })
+    }
+
+    /// Returns true while a background stop sequence is in flight.
+    #[must_use]
+    pub(crate) const fn is_stopping(&self) -> bool {
+        matches!(self.status, RunStatus::Stopping { .. })
     }
 
     /// Returns elapsed active seconds (0 when idle).
@@ -439,15 +532,28 @@ impl CliRunner {
     #[must_use]
     pub(crate) fn active_title(&self) -> &str {
         match &self.status {
-            RunStatus::Running { title, .. } | RunStatus::Finished { title, .. } => title.as_str(),
+            RunStatus::Running { title, .. }
+            | RunStatus::Stopping { title }
+            | RunStatus::Finished { title, .. } => title.as_str(),
             RunStatus::Idle => "NENHUM JOGO CARREGADO",
         }
     }
 
-    /// Takes the latest decoded `VRFR` frame if a new one arrived since the last UI frame.
+    /// Takes the latest pre-built `egui::ColorImage` if a new frame arrived since the last UI pass.
     #[must_use]
-    pub(crate) fn take_latest_frame(&self) -> Option<LiveVideoFrame> {
+    pub(crate) fn take_latest_frame(&self) -> Option<egui::ColorImage> {
         self.latest_frame.lock().ok()?.take()
+    }
+
+    /// Returns a previously uploaded `Color32` pixel buffer to the receiver thread for zero-alloc reuse.
+    pub(crate) fn recycle_frame_pixels(&self, pixels: Vec<egui::Color32>) {
+        // Swap under lock and drop any displaced buffer outside the mutex.
+        let displaced = self
+            .recycle_pixels
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(pixels));
+        drop(displaced);
     }
 
     /// Returns a snapshot of the live telemetry counters and FPS sparkline history.
@@ -458,23 +564,33 @@ impl CliRunner {
             .map_or_else(|_| LiveTelemetry::default(), |t| t.clone())
     }
 
-    /// Sends a 28-byte `VRIN` packet over the loopback TCP stream whenever input state changes.
+    /// Publishes a 28-byte `VRIN` packet to the non-blocking input writer thread whenever state changes.
     pub(crate) fn send_input_if_changed(&mut self, state: ControllerInputState) {
         if state == self.last_input {
             return;
         }
         self.last_input = state;
-        let pkt = state.encode_vrin();
-        if let Ok(mut guard) = self.input_stream.lock()
-            && let Some(ref mut stream) = *guard
-            && stream.write_all(&pkt).is_err()
-        {
-            *guard = None;
-        }
+        self.input_mailbox.publish(state.encode_vrin());
     }
 
-    /// Polls queued output lines and exit events without blocking the UI thread.
+    /// Polls queued output lines, background stop completions, and exit events without blocking the UI thread.
     pub(crate) fn poll(&mut self) {
+        let stop_done = self.stop_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(outcome) = stop_done {
+            self.stop_rx = None;
+            if let Some(handle) = self.stop_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(err) = outcome.log_error {
+                self.push_error_line(&err);
+            }
+            self.status = RunStatus::Idle;
+            if let Some(pending) = self.pending_launch.take() {
+                self.launch_immediate(pending);
+                return;
+            }
+        }
+
         let mut events = Vec::new();
         if let Some(ref rx) = self.rx {
             while let Ok(ev) = rx.try_recv() {
@@ -507,6 +623,8 @@ impl CliRunner {
             }
         }
         if finished {
+            self.receiver_stop.store(true, Ordering::Release);
+            self.input_mailbox.close();
             self.active_control_pipe = None;
             self.rx = None;
             self.started_at = None;
@@ -519,6 +637,7 @@ impl CliRunner {
     }
 
     /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming and Wave 16/17/27 flags.
+    /// If a previous session is still running or stopping, queues the launch until the async stop finishes.
     #[expect(
         clippy::too_many_arguments,
         reason = "launch takes target path, optional auto-associated update/DLC paths, GUI/runtime settings, and egui context"
@@ -533,29 +652,64 @@ impl CliRunner {
         runtime: &RuntimeSettings,
         egui_ctx: &egui::Context,
     ) {
-        self.stop();
-        self.log_lines.clear();
-        if let Ok(mut f) = self.latest_frame.lock() {
-            *f = None;
+        let req = PendingLaunch {
+            title: title.to_owned(),
+            target: target.to_path_buf(),
+            update_path: update_path.map(Path::to_path_buf),
+            dlc_path: dlc_path.map(Path::to_path_buf),
+            settings: settings.clone(),
+            runtime: runtime.clone(),
+            egui_ctx: egui_ctx.clone(),
+        };
+        if self.is_stopping() {
+            self.pending_launch = Some(req);
+            return;
         }
+        if self.is_running() || self.has_live_child() {
+            self.stop();
+            if self.is_stopping() {
+                self.pending_launch = Some(req);
+                return;
+            }
+        }
+        self.launch_immediate(req);
+    }
+
+    fn has_live_child(&self) -> bool {
+        self.child.lock().is_ok_and(|mut guard| {
+            guard
+                .as_mut()
+                .is_some_and(|child| child.try_wait().ok().flatten().is_none())
+        })
+    }
+
+    fn launch_immediate(&mut self, req: PendingLaunch) {
+        self.log_lines.clear();
+        let old_frame = self.latest_frame.lock().ok().and_then(|mut f| f.take());
+        drop(old_frame);
+        let old_recycle = self.recycle_pixels.lock().ok().and_then(|mut r| r.take());
+        drop(old_recycle);
         if let Ok(mut t) = self.telemetry.lock() {
             *t = LiveTelemetry::default();
         }
-        if let Ok(mut s) = self.input_stream.lock() {
-            *s = None;
-        }
+        self.input_mailbox.close();
+        self.input_mailbox = InputMailbox::new();
         self.last_input = ControllerInputState::default();
+        self.receiver_stop.store(true, Ordering::Release);
+        self.receiver_stop = Arc::new(AtomicBool::new(false));
+        self.child = Arc::new(Mutex::new(None));
+        self.egui_ctx = Some(req.egui_ctx.clone());
         self.launch_seq = self.launch_seq.saturating_add(1);
         self.last_target = Some((
-            title.to_owned(),
-            target.to_path_buf(),
-            update_path.map(Path::to_path_buf),
-            dlc_path.map(Path::to_path_buf),
+            req.title.clone(),
+            req.target.clone(),
+            req.update_path.clone(),
+            req.dlc_path.clone(),
         ));
         self.started_at = Some(Instant::now());
         self.status = RunStatus::Running {
-            title: title.to_owned(),
-            path: target.to_path_buf(),
+            title: req.title.clone(),
+            path: req.target.clone(),
         };
 
         let frame_tcp = match TcpListener::bind("127.0.0.1:0") {
@@ -564,9 +718,11 @@ impl CliRunner {
                     spawn_frame_receiver(
                         listener,
                         Arc::clone(&self.latest_frame),
+                        Arc::clone(&self.recycle_pixels),
                         Arc::clone(&self.telemetry),
-                        Arc::clone(&self.input_stream),
-                        egui_ctx.clone(),
+                        Arc::clone(&self.input_mailbox),
+                        Arc::clone(&self.receiver_stop),
+                        req.egui_ctx.clone(),
                     );
                     Some(addr)
                 }
@@ -576,9 +732,10 @@ impl CliRunner {
         };
 
         let user_dirs = resolve_host_user_dirs();
-        let default_sd = ensure_default_sd_dir(settings, &user_dirs);
-        let (log_file, frametimes_csv) = prepare_session_log_paths(title, settings, &user_dirs);
-        let control_pipe = if cfg!(windows) || settings.debug_server_enabled {
+        let default_sd = ensure_default_sd_dir(&req.settings, &user_dirs);
+        let (log_file, frametimes_csv) =
+            prepare_session_log_paths(&req.title, &req.settings, &user_dirs);
+        let control_pipe = if cfg!(windows) || req.settings.debug_server_enabled {
             Some(format_gui_control_pipe(std::process::id(), self.launch_seq))
         } else {
             None
@@ -587,6 +744,7 @@ impl CliRunner {
         self.active_log_file.clone_from(&log_file);
         self.killed_by_gui = Arc::new(AtomicBool::new(false));
         let killed_by_gui = Arc::clone(&self.killed_by_gui);
+        let cancel_spawn = Arc::clone(&self.receiver_stop);
         let exit_log = log_file.clone();
         let extras = CliLaunchExtras {
             frame_tcp,
@@ -595,16 +753,16 @@ impl CliRunner {
             log_file,
             frametimes_csv,
             control_pipe,
-            update_path: update_path.map(Path::to_path_buf),
-            dlc_path: dlc_path.map(Path::to_path_buf),
-            shader_dump_dir: shader_dump_dir(title, settings, &user_dirs),
+            update_path: req.update_path,
+            dlc_path: req.dlc_path,
+            shader_dump_dir: shader_dump_dir(&req.title, &req.settings, &user_dirs),
         };
 
         let cli_bin = locate_cli_binary();
-        let args = build_cli_run_args(target, settings, runtime, &extras);
+        let args = build_cli_run_args(&req.target, &req.settings, &req.runtime, &extras);
         let mut cmd = Command::new(&cli_bin);
         cmd.args(&args);
-        let env_vars = build_cli_env_vars_with_inherited(settings, inherited_env_policy());
+        let env_vars = build_cli_env_vars_with_inherited(&req.settings, inherited_env_policy());
         for (k, v) in &env_vars {
             cmd.env(k, v);
         }
@@ -625,121 +783,104 @@ impl CliRunner {
 
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
-        let child_slot = Arc::clone(&self.child);
-
-        thread::spawn(move || {
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(err) => {
-                    if let Some(ref path) = exit_log
-                        && let Err(log_err) = record_spawn_failure(path, &cli_bin, &err)
-                    {
-                        let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {log_err}")));
-                    }
-                    let _ = tx.send(RunnerEvent::SpawnError(format!(
-                        "Não foi possível iniciar `{}`: {err}",
-                        cli_bin.display()
-                    )));
-                    return;
-                }
-            };
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
-            if let Ok(mut guard) = child_slot.lock() {
-                *guard = Some(child);
-            }
-
-            let tx_err = tx.clone();
-            let err_thread = stderr.map(|pipe| {
-                thread::spawn(move || {
-                    let mut tail = VecDeque::with_capacity(MAX_PROCESS_STDERR_LINES);
-                    for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                        push_stderr_tail_line(&mut tail, line.clone());
-                        let _ = tx_err.send(RunnerEvent::Line(format!("[stderr] {line}")));
-                    }
-                    Vec::from(tail)
-                })
-            });
-
-            if let Some(pipe) = stdout {
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                    let _ = tx.send(RunnerEvent::Line(line));
-                }
-            }
-            let stderr_tail = err_thread
-                .and_then(|handle| handle.join().ok())
-                .unwrap_or_default();
-
-            let exit_code = child_slot
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take())
-                .and_then(|mut c| c.wait().ok())
-                .and_then(|s| s.code());
-            if let Some(err) = maybe_record_child_exit(
-                exit_log.as_deref(),
-                &killed_by_gui,
-                exit_code,
-                &stderr_tail,
-            ) {
-                let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {err}")));
-            }
-            let _ = tx.send(RunnerEvent::Exited(exit_code));
-        });
+        spawn_cli_child_watcher(
+            cmd,
+            cli_bin,
+            exit_log,
+            Arc::clone(&self.child),
+            killed_by_gui,
+            cancel_spawn,
+            tx,
+            req.egui_ctx,
+        );
     }
 
-    /// Requests a graceful `quit` over the active control pipe (up to 5000 ms), falling back
-    /// to hard process termination only if the child remains alive.
+    /// Initiates a non-blocking graceful `quit` over the active control pipe (up to 5000 ms),
+    /// falling back to hard termination on a background thread so the GUI UI thread never stalls.
     pub(crate) fn stop(&mut self) {
-        const GRACEFUL_QUIT_POLL_ITERS: u32 = 200;
+        const GRACEFUL_QUIT_BUDGET: Duration = Duration::from_millis(5000);
+        const QUIT_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
+
+        self.pending_launch = None;
+        self.receiver_stop.store(true, Ordering::Release);
+        self.input_mailbox.close();
+        self.last_input = ControllerInputState::default();
+        let dropped_frame = self.latest_frame.lock().ok().and_then(|mut f| f.take());
+        drop(dropped_frame);
+
+        if self.is_stopping() {
+            return;
+        }
 
         let active_pipe = self.active_control_pipe.take();
         let active_log = self.active_log_file.take();
-        let mut log_error = None;
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(ref mut child) = *guard
-        {
-            let already_exited = child.try_wait().ok().flatten().is_some();
-            if !already_exited {
-                let mut exited_gracefully = false;
-                if let Some(ref pipe) = active_pipe
-                    && request_graceful_quit_on_pipe(pipe)
-                {
-                    for _ in 0..GRACEFUL_QUIT_POLL_ITERS {
-                        if child.try_wait().ok().flatten().is_some() {
-                            exited_gracefully = true;
-                            break;
+        self.rx = None;
+        self.started_at = None;
+
+        if !self.has_live_child() {
+            self.status = RunStatus::Idle;
+            return;
+        }
+
+        let title = self.active_title().to_owned();
+        self.status = RunStatus::Stopping { title };
+        let child_slot = Arc::clone(&self.child);
+        let killed_by_gui = Arc::clone(&self.killed_by_gui);
+        let wake_ctx = self.egui_ctx.clone();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        self.stop_rx = Some(stop_rx);
+
+        let handle = thread::spawn(move || {
+            let stop_started = Instant::now();
+            let mut log_error = None;
+            if let Ok(mut guard) = child_slot.lock()
+                && let Some(ref mut child) = *guard
+            {
+                let already_exited = child.try_wait().ok().flatten().is_some();
+                if !already_exited {
+                    let mut exited_gracefully = false;
+                    if let Some(ref pipe) = active_pipe
+                        && request_graceful_quit_on_pipe_with_timeout(pipe, QUIT_ACK_TIMEOUT)
+                    {
+                        while stop_started.elapsed() < GRACEFUL_QUIT_BUDGET {
+                            if child.try_wait().ok().flatten().is_some() {
+                                exited_gracefully = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(GRACEFUL_QUIT_POLL_MS));
                         }
-                        thread::sleep(Duration::from_millis(GRACEFUL_QUIT_POLL_MS));
                     }
-                }
-                if !exited_gracefully {
-                    self.killed_by_gui.store(true, Ordering::Release);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(ref path) = active_log {
-                        log_error = append_to_session_log(
-                            path,
-                            &[String::from(
-                                "[Process] cause=killed_by_gui detail=\"emulator did not exit after the stop request\"",
-                            )],
-                        )
-                        .err();
+                    if !exited_gracefully && child.try_wait().ok().flatten().is_none() {
+                        killed_by_gui.store(true, Ordering::Release);
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(ref path) = active_log {
+                            log_error = append_to_session_log(
+                                path,
+                                &[String::from(
+                                    "[Process] cause=killed_by_gui detail=\"emulator did not exit after the stop request\"",
+                                )],
+                            )
+                            .err();
+                        }
                     }
                 }
             }
+            let _ = stop_tx.send(StopOutcome { log_error });
+            if let Some(ctx) = wake_ctx {
+                ctx.request_repaint();
+            }
+        });
+        self.stop_thread = Some(handle);
+    }
+
+    /// Waits for any in-flight background stop thread to finish and applies its outcome.
+    pub(crate) fn wait_for_stop(&mut self) {
+        if let Some(handle) = self.stop_thread.take() {
+            let _ = handle.join();
         }
-        if let Ok(mut s) = self.input_stream.lock() {
-            *s = None;
-        }
-        self.last_input = ControllerInputState::default();
-        self.rx = None;
-        self.started_at = None;
-        self.status = RunStatus::Idle;
-        if let Some(err) = log_error {
-            self.push_error_line(&err);
-        }
+        self.poll();
     }
 
     /// Restarts the most recently launched target.
@@ -773,7 +914,87 @@ impl CliRunner {
 impl Drop for CliRunner {
     fn drop(&mut self) {
         self.stop();
+        self.wait_for_stop();
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "child watcher owns spawn command, exit-log path, shared child slot, stop flags, and UI wake channel"
+)]
+fn spawn_cli_child_watcher(
+    mut cmd: Command,
+    cli_bin: PathBuf,
+    exit_log: Option<PathBuf>,
+    child_slot: Arc<Mutex<Option<Child>>>,
+    killed_by_gui: Arc<AtomicBool>,
+    cancel_spawn: Arc<AtomicBool>,
+    tx: mpsc::Sender<RunnerEvent>,
+    wake_ctx: egui::Context,
+) {
+    thread::spawn(move || {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(ref path) = exit_log
+                    && let Err(log_err) = record_spawn_failure(path, &cli_bin, &err)
+                {
+                    let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {log_err}")));
+                }
+                let _ = tx.send(RunnerEvent::SpawnError(format!(
+                    "Não foi possível iniciar `{}`: {err}",
+                    cli_bin.display()
+                )));
+                wake_ctx.request_repaint();
+                return;
+            }
+        };
+        if cancel_spawn.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        if let Ok(mut guard) = child_slot.lock() {
+            *guard = Some(child);
+        }
+
+        let tx_err = tx.clone();
+        let err_thread = stderr.map(|pipe| {
+            thread::spawn(move || {
+                let mut tail = VecDeque::with_capacity(MAX_PROCESS_STDERR_LINES);
+                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                    push_stderr_tail_line(&mut tail, line.clone());
+                    let _ = tx_err.send(RunnerEvent::Line(format!("[stderr] {line}")));
+                }
+                Vec::from(tail)
+            })
+        });
+
+        if let Some(pipe) = stdout {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                let _ = tx.send(RunnerEvent::Line(line));
+            }
+        }
+        let stderr_tail = err_thread
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+
+        let exit_code = child_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .and_then(|mut c| c.wait().ok())
+            .and_then(|s| s.code());
+        if let Some(err) =
+            maybe_record_child_exit(exit_log.as_deref(), &killed_by_gui, exit_code, &stderr_tail)
+        {
+            let _ = tx.send(RunnerEvent::Line(format!("[ERRO] {err}")));
+        }
+        let _ = tx.send(RunnerEvent::Exited(exit_code));
+        wake_ctx.request_repaint();
+    });
 }
 
 /// Writes a JSON-RPC `quit` request to `stream`, flushes it, and waits for a single response
@@ -803,9 +1024,23 @@ const fn is_retryable_pipe_open_error(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-/// Sends a single JSON-RPC `quit` request over the child's control pipe so `viberden-cli` can
-/// flush its session `.log` and save `VkPipelineCache` before exiting.
-fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
+/// Sends a JSON-RPC `quit` request and waits for a response line up to `timeout` on a helper
+/// thread so a wedged child process can never hang the graceful shutdown path indefinitely.
+fn send_quit_and_read_ack_bounded<S: Read + std::io::Write + Send + 'static>(
+    mut stream: S,
+    timeout: Duration,
+) -> bool {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let ok = send_quit_and_read_ack(&mut stream);
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(timeout).unwrap_or(false)
+}
+
+/// Sends a single JSON-RPC `quit` request over the child's control pipe with a bounded ACK timeout
+/// so `viberden-cli` can flush its session `.log` and save `VkPipelineCache` before exiting.
+fn request_graceful_quit_on_pipe_with_timeout(pipe_path: &str, ack_timeout: Duration) -> bool {
     const OPEN_RETRIES: u32 = 5;
     const OPEN_RETRY_DELAY_MS: u64 = 20;
 
@@ -815,7 +1050,7 @@ fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
             .write(true)
             .open(pipe_path)
         {
-            Ok(mut pipe) => return send_quit_and_read_ack(&mut pipe),
+            Ok(pipe) => return send_quit_and_read_ack_bounded(pipe, ack_timeout),
             Err(err) if is_retryable_pipe_open_error(err.kind()) => {
                 thread::sleep(Duration::from_millis(OPEN_RETRY_DELAY_MS));
             }
@@ -825,70 +1060,216 @@ fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
     false
 }
 
+#[cfg(test)]
+fn request_graceful_quit_on_pipe(pipe_path: &str) -> bool {
+    request_graceful_quit_on_pipe_with_timeout(pipe_path, Duration::from_millis(1500))
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "best-effort Winsock2 SO_RCVBUF resize to 16 MiB on the loopback VRFR receiver socket"
+)]
+fn enlarge_tcp_recv_buffer(stream: &TcpStream) {
+    use std::os::windows::io::AsRawSocket as _;
+
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_RCVBUF: i32 = 0x1002;
+    const RECV_BUF_BYTES: i32 = 16 * 1024 * 1024;
+
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+
+    let Ok(sock) = usize::try_from(stream.as_raw_socket()) else {
+        return;
+    };
+    let buf_bytes = RECV_BUF_BYTES.to_ne_bytes();
+    let optlen = i32::try_from(buf_bytes.len()).unwrap_or(4);
+    // SAFETY: `sock` is an open Winsock2 handle owned by `stream`, and `buf_bytes` points to a
+    // valid 4-byte `i32` buffer matching `optlen` for the duration of this call.
+    let _ = unsafe { setsockopt(sock, SOL_SOCKET, SO_RCVBUF, buf_bytes.as_ptr(), optlen) };
+}
+
+#[cfg(not(windows))]
+const fn enlarge_tcp_recv_buffer(_stream: &TcpStream) {}
+
+/// Reads exactly `buf.len()` bytes while tolerating transient `TimedOut`/`WouldBlock`/`Interrupted`
+/// errors as long as `stop` is not set, preserving stream framing across long loading screens.
+fn read_exact_resilient<R: Read>(reader: &mut R, buf: &mut [u8], stop: &AtomicBool) -> bool {
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(slice) = buf.get_mut(offset..) else {
+            return false;
+        };
+        match reader.read(slice) {
+            Ok(0) => return false,
+            Ok(n) => {
+                offset = offset.saturating_add(n);
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if stop.load(Ordering::Acquire) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    thread::spawn(move || {
+        loop {
+            let pkt = {
+                let Ok(guard) = mailbox.state.lock() else {
+                    return;
+                };
+                let Ok(mut guard) = mailbox
+                    .cv
+                    .wait_while(guard, |s| s.pending.is_none() && !s.closed)
+                else {
+                    return;
+                };
+                if guard.closed {
+                    return;
+                }
+                guard.pending.take()
+            };
+            let Some(pkt) = pkt else {
+                continue;
+            };
+            if stream.write_all(&pkt).is_err() {
+                mailbox.close();
+                return;
+            }
+        }
+    });
+}
+
+fn receive_vrfr_stream<R: Read>(
+    stream: &mut R,
+    latest_frame: &Arc<Mutex<Option<egui::ColorImage>>>,
+    recycle_pixels: &Arc<Mutex<Option<Vec<egui::Color32>>>>,
+    telemetry: &Arc<Mutex<LiveTelemetry>>,
+    stop: &AtomicBool,
+    egui_ctx: &egui::Context,
+) {
+    let mut hdr_buf = [0u8; VRFR_HEADER_SIZE];
+    let mut rgba_buf: Vec<u8> = Vec::new();
+    let mut local_recycle: Option<Vec<egui::Color32>> = None;
+    let mut last_frame_at: Option<Instant> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        if !read_exact_resilient(stream, &mut hdr_buf, stop) {
+            break;
+        }
+        let Some((width, height, frame_num, _steps, draws_3d, clears_3d)) =
+            decode_vrfr_header(&hdr_buf)
+        else {
+            break;
+        };
+        let Some(payload_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4)) else {
+            break;
+        };
+        if rgba_buf.len() != payload_len {
+            rgba_buf.resize(payload_len, 0);
+        }
+        if !read_exact_resilient(stream, &mut rgba_buf, stop) {
+            break;
+        }
+        let now = Instant::now();
+        let (fps, frametime_ms) = last_frame_at.map_or((0.0, 0.0), |prev| {
+            compute_frame_timing(now.saturating_duration_since(prev).as_secs_f32())
+        });
+        last_frame_at = Some(now);
+
+        let reuse = local_recycle
+            .take()
+            .or_else(|| recycle_pixels.lock().ok().and_then(|mut slot| slot.take()));
+        let image = rgba_to_opaque_color_image(width, height, &rgba_buf, reuse);
+
+        // Swap the newest ColorImage in under lock and recycle/drop any displaced frame OUTSIDE the lock.
+        let displaced = latest_frame
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(image));
+        if let Some(old) = displaced {
+            local_recycle = Some(old.pixels);
+        }
+
+        if let Ok(mut t) = telemetry.lock() {
+            t.frame_num = frame_num;
+            t.width = u32::try_from(width).unwrap_or(0);
+            t.height = u32::try_from(height).unwrap_or(0);
+            t.fps = fps;
+            t.frametime_ms = frametime_ms;
+            t.draws_3d = draws_3d;
+            t.clears_3d = clears_3d;
+            t.perf_window.push(fps, frametime_ms);
+        }
+        egui_ctx.request_repaint();
+    }
+}
+
 fn spawn_frame_receiver(
     listener: TcpListener,
-    latest_frame: Arc<Mutex<Option<LiveVideoFrame>>>,
+    latest_frame: Arc<Mutex<Option<egui::ColorImage>>>,
+    recycle_pixels: Arc<Mutex<Option<Vec<egui::Color32>>>>,
     telemetry: Arc<Mutex<LiveTelemetry>>,
-    input_stream: Arc<Mutex<Option<TcpStream>>>,
+    input_mailbox: Arc<InputMailbox>,
+    stop: Arc<AtomicBool>,
     egui_ctx: egui::Context,
 ) {
     thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
+        let _ = listener.set_nonblocking(true);
+        let mut stream = loop {
+            if stop.load(Ordering::Acquire) {
+                input_mailbox.close();
+                return;
+            }
+            match listener.accept() {
+                Ok((s, _)) => break s,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => {
+                    input_mailbox.close();
+                    return;
+                }
+            }
         };
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        if let Ok(write_half) = stream.try_clone()
-            && let Ok(mut slot) = input_stream.lock()
-        {
-            *slot = Some(write_half);
+        // Short 1s poll timeout keeps stop responsive while `read_exact_resilient` tolerates
+        // arbitrarily long loading screens without dropping the connection.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        enlarge_tcp_recv_buffer(&stream);
+        if let Ok(write_half) = stream.try_clone() {
+            spawn_input_writer(write_half, Arc::clone(&input_mailbox));
         }
-        let mut hdr_buf = [0u8; VRFR_HEADER_SIZE];
-        let mut last_frame_at: Option<Instant> = None;
-        loop {
-            if stream.read_exact(&mut hdr_buf).is_err() {
-                break;
-            }
-            let Some((width, height, frame_num, _steps, draws_3d, clears_3d)) =
-                decode_vrfr_header(&hdr_buf)
-            else {
-                break;
-            };
-            let Some(payload_len) = width.checked_mul(height).and_then(|px| px.checked_mul(4))
-            else {
-                break;
-            };
-            let mut rgba = vec![0u8; payload_len];
-            if stream.read_exact(&mut rgba).is_err() {
-                break;
-            }
-            let now = Instant::now();
-            let (fps, frametime_ms) = last_frame_at.map_or((0.0, 0.0), |prev| {
-                compute_frame_timing(now.saturating_duration_since(prev).as_secs_f32())
-            });
-            last_frame_at = Some(now);
-            if let Ok(mut slot) = latest_frame.lock() {
-                *slot = Some(LiveVideoFrame {
-                    width,
-                    height,
-                    rgba,
-                });
-            }
-            if let Ok(mut t) = telemetry.lock() {
-                t.frame_num = frame_num;
-                t.width = u32::try_from(width).unwrap_or(0);
-                t.height = u32::try_from(height).unwrap_or(0);
-                t.fps = fps;
-                t.frametime_ms = frametime_ms;
-                t.draws_3d = draws_3d;
-                t.clears_3d = clears_3d;
-                t.perf_window.push(fps, frametime_ms);
-            }
-            egui_ctx.request_repaint();
-        }
-        if let Ok(mut slot) = input_stream.lock() {
-            *slot = None;
-        }
+        receive_vrfr_stream(
+            &mut stream,
+            &latest_frame,
+            &recycle_pixels,
+            &telemetry,
+            &stop,
+            &egui_ctx,
+        );
+        input_mailbox.close();
     });
 }
 
@@ -2280,6 +2661,7 @@ mod tests {
             assert!(launched.active_control_pipe.is_some());
         }
         launched.stop();
+        launched.wait_for_stop();
         assert!(launched.active_control_pipe.is_none());
         assert_eq!(launched.status, RunStatus::Idle);
 
@@ -2297,7 +2679,15 @@ mod tests {
                 .unwrap();
             *r_stop.child.lock().unwrap() = Some(child);
             r_stop.active_control_pipe = Some(stop_pipe.to_string_lossy().into_owned());
+            let t0 = Instant::now();
             r_stop.stop();
+            assert!(
+                t0.elapsed() < Duration::from_millis(250),
+                "stop() must return immediately without blocking the UI thread"
+            );
+            assert!(r_stop.is_stopping());
+            r_stop.wait_for_stop();
+            assert_eq!(r_stop.status, RunStatus::Idle);
             assert_eq!(
                 fs::read_to_string(&stop_pipe).unwrap(),
                 "{\"id\":1,\"method\":\"quit\"}\n"
@@ -2579,6 +2969,8 @@ mod tests {
             *r.child.lock().unwrap() = Some(child);
             r.active_log_file = Some(path.clone());
             r.stop();
+            assert!(r.is_stopping());
+            r.wait_for_stop();
             assert!(
                 fs::read_to_string(&path)
                     .unwrap()
@@ -2698,5 +3090,204 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ping_pong_frame_recycler_opaque_conversion_and_timeout_resilience() {
+        // 1. Opaque ColorImage conversion forces alpha=255 and reuses backing Vec<Color32> allocation.
+        let rgba1 = [10u8, 20, 30, 0, 200, 150, 100, 128];
+        let img1 = rgba_to_opaque_color_image(2, 1, &rgba1, None);
+        assert_eq!(img1.size, [2, 1]);
+        assert_eq!(
+            img1.pixels,
+            vec![
+                egui::Color32::from_rgba_premultiplied(10, 20, 30, 255),
+                egui::Color32::from_rgba_premultiplied(200, 150, 100, 255),
+            ]
+        );
+        let original_ptr = img1.pixels.as_ptr();
+        let rgba2 = [1u8, 2, 3, 42, 4, 5, 6, 0];
+        let img2 = rgba_to_opaque_color_image(2, 1, &rgba2, Some(img1.pixels));
+        assert_eq!(
+            img2.pixels.as_ptr(),
+            original_ptr,
+            "matching dimensions must reuse Vec<Color32> without reallocating"
+        );
+        assert_eq!(
+            img2.pixels,
+            vec![
+                egui::Color32::from_rgba_premultiplied(1, 2, 3, 255),
+                egui::Color32::from_rgba_premultiplied(4, 5, 6, 255),
+            ]
+        );
+
+        // 2. End-to-end VRFR receiver survives header read TimedOut pauses and exits cleanly on stop.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latest_frame = Arc::new(Mutex::new(None));
+        let recycle_pixels = Arc::new(Mutex::new(None));
+        let telemetry = Arc::new(Mutex::new(LiveTelemetry::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let egui_ctx = egui::Context::default();
+
+        let lf_bg = Arc::clone(&latest_frame);
+        let rp_bg = Arc::clone(&recycle_pixels);
+        let tel_bg = Arc::clone(&telemetry);
+        let stop_bg = Arc::clone(&stop);
+        let ctx_bg = egui_ctx.clone();
+        let receiver = thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            // Aggressive 40ms read timeout ensures multiple TimedOut cycles occur during idle pause.
+            srv.set_read_timeout(Some(Duration::from_millis(40)))
+                .unwrap();
+            receive_vrfr_stream(&mut srv, &lf_bg, &rp_bg, &tel_bg, &stop_bg, &ctx_bg);
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        let make_frame = |frame_num: u64, r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut pkt = vec![0u8; VRFR_HEADER_SIZE + 16];
+            copy_bytes(&mut pkt, 0, VRFR_MAGIC);
+            copy_bytes(&mut pkt, 4, &2u32.to_le_bytes());
+            copy_bytes(&mut pkt, 8, &2u32.to_le_bytes());
+            copy_bytes(&mut pkt, 12, &frame_num.to_le_bytes());
+            for chunk in pkt[VRFR_HEADER_SIZE..].as_chunks_mut::<4>().0 {
+                *chunk = [r, g, b, 0];
+            }
+            pkt
+        };
+
+        // Frame 1 arrives immediately.
+        client.write_all(&make_frame(1, 11, 22, 33)).unwrap();
+        let mut frame1 = None;
+        for _ in 0..100 {
+            if let Some(f) = latest_frame.lock().unwrap().take() {
+                frame1 = Some(f);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let frame1 = frame1.expect("frame 1 must be received");
+        assert_eq!(frame1.size, [2, 2]);
+        assert_eq!(
+            frame1.pixels[0],
+            egui::Color32::from_rgba_premultiplied(11, 22, 33, 255)
+        );
+        let recycled_ptr = frame1.pixels.as_ptr();
+        *recycle_pixels.lock().unwrap() = Some(frame1.pixels);
+
+        // Idle longer than 3x the 40ms socket timeout (simulating a long loading screen >30s).
+        thread::sleep(Duration::from_millis(140));
+
+        // Frame 2 must still be received on the SAME connection AND reuse the recycled buffer!
+        client.write_all(&make_frame(2, 44, 55, 66)).unwrap();
+        let mut frame2 = None;
+        for _ in 0..100 {
+            if let Some(f) = latest_frame.lock().unwrap().take() {
+                frame2 = Some(f);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let frame2 = frame2.expect("frame 2 must survive header TimedOut");
+        assert_eq!(
+            frame2.pixels.as_ptr(),
+            recycled_ptr,
+            "frame 2 must reuse recycled Vec<Color32> from frame 1"
+        );
+        assert_eq!(
+            frame2.pixels[0],
+            egui::Color32::from_rgba_premultiplied(44, 55, 66, 255)
+        );
+        assert_eq!(telemetry.lock().unwrap().frame_num, 2);
+
+        // Signaling stop must terminate the receiver promptly even while client stays open.
+        stop.store(true, Ordering::Release);
+        receiver.join().unwrap();
+        drop(client);
+    }
+
+    #[test]
+    fn bounded_quit_ack_times_out_on_wedged_peer_and_input_mailbox_is_non_blocking() {
+        // 1. Wedged peer accepts connection and never sends ACK -> bounded helper returns false quickly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (_srv, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let t0 = Instant::now();
+        assert!(!send_quit_and_read_ack_bounded(
+            client,
+            Duration::from_millis(60)
+        ));
+        assert!(
+            t0.elapsed() < Duration::from_millis(250),
+            "wedged peer must time out within bounded ACK window"
+        );
+        server.join().unwrap();
+
+        // 2. Non-blocking InputMailbox delivers latest VRIN state asynchronously over TCP.
+        let in_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let in_addr = in_listener.local_addr().unwrap();
+        let mailbox = InputMailbox::new();
+        let writer_stream = TcpStream::connect(in_addr).unwrap();
+        spawn_input_writer(writer_stream, Arc::clone(&mailbox));
+        let (mut reader_stream, _) = in_listener.accept().unwrap();
+        reader_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let state = ControllerInputState {
+            buttons: BTN_A | BTN_R,
+            left_x: 12_345,
+            left_y: -12_345,
+            right_x: 0,
+            right_y: 0,
+        };
+        mailbox.publish(state.encode_vrin());
+        let mut buf = [0u8; VRIN_PACKET_SIZE];
+        reader_stream.read_exact(&mut buf).unwrap();
+        assert_eq!(ControllerInputState::decode_vrin(&buf), Some(state));
+        mailbox.close();
+    }
+
+    #[test]
+    fn runner_stopping_state_transitions_and_non_blocking_idle_stop() {
+        let mut runner = CliRunner::default();
+        assert!(!runner.is_running());
+        assert!(!runner.is_stopping());
+        // Stopping when idle stays Idle without spawning a thread.
+        runner.stop();
+        assert_eq!(runner.status, RunStatus::Idle);
+        assert!(!runner.is_stopping());
+
+        // Simulated Stopping -> poll(StopOutcome) -> Idle transition.
+        let (tx, rx) = mpsc::channel();
+        runner.status = RunStatus::Stopping {
+            title: String::from("TestGame"),
+        };
+        runner.stop_rx = Some(rx);
+        assert!(runner.is_stopping());
+        assert!(!runner.is_running());
+        assert_eq!(runner.active_title(), "TestGame");
+
+        // Calling stop() again while Stopping is an idempotent no-op.
+        runner.stop();
+        assert!(runner.is_stopping());
+
+        tx.send(StopOutcome {
+            log_error: Some(String::from("simulated log write error")),
+        })
+        .unwrap();
+        runner.poll();
+        assert_eq!(runner.status, RunStatus::Idle);
+        assert!(!runner.is_stopping());
+        assert!(
+            runner
+                .log_lines
+                .iter()
+                .any(|l| l.contains("simulated log write error"))
+        );
     }
 }

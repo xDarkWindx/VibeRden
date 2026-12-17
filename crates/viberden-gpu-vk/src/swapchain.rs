@@ -217,9 +217,6 @@ pub(crate) fn select_window_swapchain_params(
     }
     let width = live_w.clamp(min_w, max_w);
     let height = live_h.clamp(min_h, max_h);
-    if width == 0 || height == 0 {
-        return Ok(None);
-    }
     if !caps
         .supported_usage_flags
         .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -2258,6 +2255,41 @@ mod tests {
                 "swapchain_color_attachment"
             ))
         );
+    }
+
+    #[test]
+    fn pure_select_window_swapchain_params_zero_clamping_and_extent_bounds() {
+        use viberden_session::VSyncMode;
+
+        let mut caps = base_caps();
+        caps.supported_usage_flags = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        caps.current_extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let rgba_and_bgra = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        let fifo_only = [vk::PresentModeKHR::FIFO];
+        let eval = |c: &vk::SurfaceCapabilitiesKHR, q: (u32, u32), m: u32| {
+            super::select_window_swapchain_params(
+                c,
+                &rgba_and_bgra,
+                &fifo_only,
+                q,
+                m,
+                VSyncMode::Fifo,
+            )
+        };
 
         // Zero extent (minimized window via current_extent or queried_extent) returns Ok(None).
         let mut zero_cur = caps;
@@ -2265,33 +2297,13 @@ mod tests {
             width: 0,
             height: 720,
         };
-        assert_eq!(
-            super::select_window_swapchain_params(
-                &zero_cur,
-                &rgba_and_bgra,
-                &fifo_only,
-                (640, 480),
-                8192,
-                VSyncMode::Fifo,
-            ),
-            Ok(None)
-        );
+        assert_eq!(eval(&zero_cur, (640, 480), 8192), Ok(None));
         let mut special_cur = caps;
         special_cur.current_extent = vk::Extent2D {
             width: u32::MAX,
             height: u32::MAX,
         };
-        assert_eq!(
-            super::select_window_swapchain_params(
-                &special_cur,
-                &rgba_and_bgra,
-                &fifo_only,
-                (640, 0),
-                8192,
-                VSyncMode::Fifo,
-            ),
-            Ok(None)
-        );
+        assert_eq!(eval(&special_cur, (640, 0), 8192), Ok(None));
 
         // Special u32::MAX current_extent clamps queried HWND extent to min..=min(max, max_dim).
         special_cur.min_image_extent = vk::Extent2D {
@@ -2302,16 +2314,7 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let clamped = super::select_window_swapchain_params(
-            &special_cur,
-            &rgba_and_bgra,
-            &fifo_only,
-            (4096, 32),
-            1024,
-            VSyncMode::Fifo,
-        )
-        .unwrap()
-        .unwrap();
+        let clamped = eval(&special_cur, (4096, 32), 1024).unwrap().unwrap();
         assert_eq!(
             clamped.surface.extent,
             vk::Extent2D {
@@ -2319,5 +2322,64 @@ mod tests {
                 height: 64,
             }
         );
+
+        // Zero max_image_extent on either axis returns Ok(None); exact min==max succeeds;
+        // inverted min > max on either axis fails closed with InvalidSwapchainExtent.
+        let mut zero_max_w = caps;
+        zero_max_w.max_image_extent = vk::Extent2D {
+            width: 0,
+            height: 720,
+        };
+        assert_eq!(eval(&zero_max_w, (640, 480), 8192), Ok(None));
+        let mut exact_min_max = caps;
+        exact_min_max.min_image_extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        exact_min_max.max_image_extent = vk::Extent2D {
+            width: 256,
+            height: 256,
+        };
+        assert_eq!(
+            eval(&exact_min_max, (256, 256), 256)
+                .unwrap()
+                .unwrap()
+                .surface
+                .extent,
+            vk::Extent2D {
+                width: 256,
+                height: 256,
+            }
+        );
+        for (min_e, max_e) in [
+            (
+                vk::Extent2D {
+                    width: 300,
+                    height: 1,
+                },
+                vk::Extent2D {
+                    width: 256,
+                    height: 256,
+                },
+            ),
+            (
+                vk::Extent2D {
+                    width: 1,
+                    height: 300,
+                },
+                vk::Extent2D {
+                    width: 256,
+                    height: 256,
+                },
+            ),
+        ] {
+            let mut inv = caps;
+            inv.min_image_extent = min_e;
+            inv.max_image_extent = max_e;
+            assert!(matches!(
+                eval(&inv, (640, 480), 8192),
+                Err(VkBackendError::InvalidSwapchainExtent { .. })
+            ));
+        }
     }
 }

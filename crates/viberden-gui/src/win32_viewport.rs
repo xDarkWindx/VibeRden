@@ -37,16 +37,10 @@ pub(crate) fn egui_rect_to_physical(
     rect: egui::Rect,
     pixels_per_point: f32,
 ) -> Option<ViewportPhysicalRect> {
-    if !pixels_per_point.is_finite()
-        || pixels_per_point <= 0.0
-        || !rect.min.x.is_finite()
-        || !rect.min.y.is_finite()
-        || !rect.max.x.is_finite()
-        || !rect.max.y.is_finite()
-    {
+    if !(pixels_per_point.is_finite() && pixels_per_point > 0.0) {
         return None;
     }
-    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+    if !(rect.width() > 0.0 && rect.height() > 0.0) {
         return None;
     }
     let x0 = f32_to_i32_checked((rect.min.x * pixels_per_point).round())?;
@@ -550,6 +544,32 @@ mod tests {
                 1.0
             ),
             None
+        );
+        assert_eq!(
+            egui_rect_to_physical(
+                Rect::from_min_size(pos2(10.0, 10.0), Vec2::new(50.0, 0.2)),
+                1.0
+            ),
+            None
+        );
+        assert_eq!(
+            egui_rect_to_physical(
+                Rect::from_min_max(pos2(100.0, 200.0), pos2(200.0, 100.0)),
+                1.0
+            ),
+            None
+        );
+        assert_eq!(
+            egui_rect_to_physical(
+                Rect::from_min_size(pos2(5.0, 6.0), Vec2::new(1.0, 1.0)),
+                1.0
+            ),
+            Some(ViewportPhysicalRect {
+                x: 5,
+                y: 6,
+                width: 1,
+                height: 1,
+            })
         );
         assert_eq!(
             egui_rect_to_physical(

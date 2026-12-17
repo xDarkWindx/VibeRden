@@ -1641,7 +1641,8 @@ fn read_tic_block_linear_chain(
         let mut tiled = vec![0u8; foot_usize];
         let mut linear_slice = vec![0u8; slice_usize];
         for layer in 0..array_layers {
-            let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
+            // TIC address names the view's first layer; base_layer is no extra prefix.
+            let abs_layer = u64::from(layer);
             let rel_off = abs_layer
                 .checked_mul(layer_stride)
                 .and_then(|lo| lo.checked_add(mip.offset))
@@ -1704,7 +1705,8 @@ fn read_tic_block_linear_chain(
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     let mut guest_ranges = Vec::with_capacity(usize::try_from(array_layers).unwrap_or(1));
     for layer in 0..array_layers {
-        let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
+        // TIC address names the view's first layer; base_layer is no extra prefix.
+        let abs_layer = u64::from(layer);
         let layer_base = abs_layer
             .checked_mul(layer_stride)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
@@ -2251,7 +2253,8 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
             for m in min_mip..=max_mip {
                 let mip = *mip_offsets.get(usize::try_from(m).ok()?)?;
                 for layer in 0..array_layers {
-                    let abs_layer = u64::from(tic.base_layer).saturating_add(u64::from(layer));
+                    // TIC address names the view's first layer; base_layer is no extra prefix.
+                    let abs_layer = u64::from(layer);
                     let rel_end = abs_layer
                         .checked_mul(layer_stride)?
                         .checked_add(mip.offset)?
@@ -25244,8 +25247,9 @@ mod tests {
         assert_eq!(arr_dec.pixels[0], 0xAA);
         assert_eq!(arr_dec.pixels[64], 0xBB);
 
-        // Single-layer view with base_layer=1 (w4[18:16] = 1) reads directly from +2048 (0xBB).
-        let mut bl1_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 2, 5);
+        // A single-layer view with base_layer=1 (w4[18:16] = 1): the TIC address already names the
+        // view's first layer, so base_layer is not added again. Address +2048 reads layer 1 (0xBB)...
+        let mut bl1_w = make_tic_a8b8g8r8(tex_va + 2048, 4, 4, true, 2, 5);
         bl1_w[4] |= 1 << 16; // base_layer = 1
         bl1_w[5] = (4 - 1) | (1 << 31); // depth(layers)=1
         let bl1_dec = super::read_tic_texture_data(
@@ -25255,6 +25259,16 @@ mod tests {
         .unwrap();
         assert_eq!(bl1_dec.array_layers, 1);
         assert_eq!(bl1_dec.pixels[0], 0xBB);
+        // ...and the same base_layer=1 view at the image base reads 0xAA, not base + 1*layer_stride.
+        let mut bl1_base_w = make_tic_a8b8g8r8(tex_va, 4, 4, true, 2, 5);
+        bl1_base_w[4] |= 1 << 16;
+        bl1_base_w[5] = (4 - 1) | (1 << 31);
+        let bl1_base_dec = super::read_tic_texture_data(
+            &viberden_hw_spec::maxwell::TicDescriptor::decode(bl1_base_w).unwrap(),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(bl1_base_dec.pixels[0], 0xAA);
 
         // compute_unnormalized_tex_masks tracks VS/FS bits and ignores normalized / slot >= 128.
         let make_tex = |stage, slot, normalized_coords| super::DecodedTexture2d {

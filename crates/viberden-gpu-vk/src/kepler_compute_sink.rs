@@ -574,12 +574,9 @@ pub(crate) fn resolve_storage_image_slice_layout(
         .ok_or(GpuExecError::InvalidSurface(
             "kepler_compute_storage_image_overflow",
         ))?;
-    let base_rel = u64::from(tic.base_layer)
-        .checked_mul(layer_stride)
-        .and_then(|lo| lo.checked_add(mip.offset))
-        .ok_or(GpuExecError::InvalidSurface(
-            "kepler_compute_storage_image_overflow",
-        ))?;
+    // `tic.address` already names the view's first layer; `base_layer` locates that layer inside
+    // the parent image and must not be added again (Vibeden `image_info.h` TextureImageAddress).
+    let base_rel = mip.offset;
     let guest_va = tic
         .address
         .checked_add(ByteLen::new(base_rel))

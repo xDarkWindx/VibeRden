@@ -111,10 +111,13 @@ const AM_APPLICATION_FUNCTIONS_CMDS: &[CommandCatalogEntry] = &[
     cmd!(181, "UpgradeLaunchRequiredVersion"),
     cmd!(190, "SendServerMaintenanceOverlayNotification"),
     cmd!(200, "GetLastApplicationExitReason"),
-    cmd!(210, "Unknown210"),
+    cmd!(210, "GetUnknownEvent210"),
     cmd!(220, "Unknown220"),
     cmd!(300, "CreateMovieWriter"),
     cmd!(310, "Unknown310"),
+    cmd!(320, "GetScreenShotAndContinuousRecordingInitiallyEnabled"),
+    cmd!(321, "Unknown321"),
+    cmd!(330, "Unknown330"),
     cmd!(1001, "PrepareForJit"),
 ];
 
@@ -695,6 +698,7 @@ const HID_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(210, "EndPermitVibrationSession"),
     cmd!(211, "IsVibrationDeviceMounted"),
     cmd!(212, "SendVibrationValueInBool"),
+    cmd!(214, "SendNativeVibrationValues"),
     cmd!(300, "ActivateConsoleSixAxisSensor"),
     cmd!(301, "StartConsoleSixAxisSensor"),
     cmd!(302, "StopConsoleSixAxisSensor"),
@@ -714,6 +718,12 @@ const HID_SERVER_CMDS: &[CommandCatalogEntry] = &[
     cmd!(1002, "SetTouchScreenConfiguration"),
     cmd!(1003, "IsFirmwareUpdateNeededForNotification"),
     cmd!(1004, "SetTouchScreenResolution"),
+    cmd!(3110, "RegisterJcmsMemory"),
+    cmd!(3136, "SetNmouseButtonConfigJoyLeftJcms"),
+    cmd!(3137, "SetNmouseButtonConfigJoyRightJcms"),
+    cmd!(3138, "SetMergedNmouseSourceTypes"),
+    cmd!(3139, "RegisterNativeInputMemory"),
+    cmd!(3150, "SetMouseLibraryVersion"),
 ];
 
 const NVDRV_SERVICES_CMDS: &[CommandCatalogEntry] = &[

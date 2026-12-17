@@ -1201,6 +1201,7 @@ pub struct ViState {
     next_vsync_deadline: Option<u64>,
     frame_present_hook: Option<FramePresentHook>,
     frame_present_info_hook: Option<FramePresentInfoHook>,
+    last_native_frame: Option<PresentedFrameInfo>,
 }
 
 impl Default for ViState {
@@ -1235,6 +1236,7 @@ impl ViState {
             next_vsync_deadline: None,
             frame_present_hook: None,
             frame_present_info_hook: None,
+            last_native_frame: None,
         }
     }
 
@@ -1251,6 +1253,28 @@ impl ViState {
         cb: Option<Arc<dyn Fn(PresentedFrameInfo) + Send + Sync>>,
     ) {
         self.frame_present_info_hook = cb.map(FramePresentInfoHook);
+    }
+
+    /// Presents a Switch 2 native `IVi2Session` frame directly through `ViState`, incrementing
+    /// `total_queued_frames` and firing both host present callbacks.
+    pub fn present_native_frame(&mut self, mut info: PresentedFrameInfo) -> u64 {
+        self.total_queued_frames = self.total_queued_frames.saturating_add(1);
+        let frame_number = self.total_queued_frames;
+        info.frame_number = frame_number;
+        self.last_native_frame = Some(info);
+        if let Some(hook) = &self.frame_present_hook {
+            (hook.0)(frame_number);
+        }
+        if let Some(hook) = &self.frame_present_info_hook {
+            (hook.0)(info);
+        }
+        frame_number
+    }
+
+    /// Returns the most recent frame presented via Switch 2 `IVi2Session::present_native_frame`.
+    #[must_use]
+    pub const fn last_native_frame(&self) -> Option<PresentedFrameInfo> {
+        self.last_native_frame
     }
 
     /// Opens a display by canonical name (`"Default"`, `"External"`, `"Edid"`, `"Internal"`,

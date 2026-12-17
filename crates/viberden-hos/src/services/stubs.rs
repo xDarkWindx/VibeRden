@@ -414,7 +414,15 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "auddmg:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "audin:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "audsmx:u",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
@@ -471,6 +479,10 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
     },
     DeclaredServiceEntry {
         name: "caps:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "chat:u",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {

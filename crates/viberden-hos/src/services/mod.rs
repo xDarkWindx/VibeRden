@@ -16,6 +16,7 @@ pub mod csrng;
 pub mod fatal;
 pub mod friend;
 pub mod fsp_srv;
+pub mod graphics_supervisor;
 pub mod hid;
 pub mod hwopus;
 pub mod ldn;
@@ -60,10 +61,13 @@ pub use applet::{
     AppletNotificationFlags, AppletPerformanceMode, AppletState, AppletStorage,
     ApplicationFunctions, ApplicationProxy, ApplicationProxyService, AudioController,
     CommonStateGetter, DEFAULT_MAIN_APPLET_VOLUME, DEFAULT_SESSION_ARUID, EmptyAppletSubInterface,
-    FocusHandlingMode, FocusState, LIBRARY_APPLET_CREATOR_COMMANDS, LOCK_ACCESSOR_COMMANDS,
+    FocusHandlingMode, FocusState, GRAPHICS_SCALING_PARAMETERS_FUNCTIONS_COMMANDS,
+    GraphicsScalingParametersFunctions, LIBRARY_APPLET_CREATOR_COMMANDS, LOCK_ACCESSOR_COMMANDS,
     LibraryAppletCreator, LockAccessor, MAX_ALLOWED_VOLUME, MAX_APPLET_CHANNEL_ITEMS,
-    MAX_APPLET_STORAGE_BYTES, MIN_ALLOWED_VOLUME, OperationMode, PLATFORM_REGION_GLOBAL,
-    STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController, StorageAccessor, WindowController,
+    MAX_APPLET_STORAGE_BYTES, MIN_ALLOWED_VOLUME, OperationMode, PERFORMANCE_FUNCTIONS_COMMANDS,
+    PLATFORM_REGION_GLOBAL, PROCESS_WINDING_CONTROLLER_COMMANDS, PerformanceFunctions,
+    ProcessWindingController, STORAGE_ACCESSOR_COMMANDS, STORAGE_COMMANDS, SelfController,
+    StorageAccessor, WindowController,
 };
 pub use audio::{
     AUDCTL_COMMANDS, AUDIN_COMMANDS, AUDIN_MANAGER_COMMANDS, AUDIO_CTL_TARGET_COUNT,
@@ -79,7 +83,21 @@ pub use audio::{
     AUDIO_UPDATE_DATA_HEADER_SIZE, AUDOUT_COMMANDS, AUDOUT_MANAGER_COMMANDS, AUDREN_COMMANDS,
     AUDREN_MANAGER_COMMANDS, AudioControllerService, AudioDevice, AudioIn, AudioInManager,
     AudioOut, AudioOutManager, AudioPcmSink, AudioRenderer, AudioRendererManager,
-    AudioRendererParams, AudioState, calc_work_buffer_size, decode_audio_revision,
+    AudioRendererParams, AudioState, NX2_AUD_U_COMMANDS, NX2_AUDDMG_MANAGER_COMMANDS,
+    NX2_AUDDMG_SERVICE_COMMANDS, NX2_AUDIO_PROPERTY_BLOCK_SIZE, NX2_AUDSMX_SERVICE_COMMANDS,
+    NX2_AUDSMX_SESSION_COMMANDS, NX2_AUDSMX_STREAM_COMMANDS, NX2_SYSMIX_DATA_OFFSET,
+    NX2_SYSMIX_DATA_OFFSET_EXTENDED, NX2_SYSMIX_MIN_BUFFER_SIZE, NativeAudioManager,
+    Nx2AudioDeviceManagerService, Nx2AudioSoundMixerService,
+    Nx2AudioVirtualDeviceManager, Nx2SysmixStreamSession, Nx2SysmixUserSession,
+    calc_work_buffer_size, decode_audio_revision, nx2_sysmix_buffer_usable, nx2_sysmix_open_valid,
+    nx2_sysmix_sample_bytes,
+};
+pub use graphics_supervisor::{
+    EVENT_SUPERVISOR_COMMANDS, EventSupervisor, GPU_SESSION_COMMANDS, GPU_WORKER_COMMANDS,
+    GRAPHICS_SUPERVISOR_COMMANDS, GpuSession, GpuWorker, GraphicsSupervisor,
+    NativeImageRequirements, SYNCPOINT_SUPERVISOR_COMMANDS, SyncpointSupervisor,
+    VI2_SESSION_COMMANDS, Vi2Session, calculate_native_image_requirements,
+    is_syncpoint_wait_satisfied, native_gpu_profile_for_bootstrap,
 };
 pub use bcat::{
     BCAT_CREATOR_COMMANDS, BCAT_DIRECTORY_SERVICE_COMMANDS, BCAT_FAILED_OPEN_ENTITY,
@@ -168,13 +186,17 @@ pub use nfp::{
     NFC_DEVICE_NOT_FOUND, NFC_SYSTEM_INTERFACE_COMMANDS, NFC_SYSTEM_MANAGER_COMMANDS,
     NFC_TAG_REMOVED, NFC_USER_INTERFACE_COMMANDS, NFC_USER_MANAGER_COMMANDS,
     NFC_WRONG_DEVICE_STATE, NFP_APPLICATION_AREA_SIZE, NFP_DEBUG_MANAGER_COMMANDS,
-    NFP_DEVICE_NOT_FOUND, NFP_INTERFACE_COMMANDS, NFP_INVALID_ARGUMENT,
+    NFP_DEVICE_NOT_FOUND, NFP_INTERFACE_COMMANDS, NFP_INVALID_ARGUMENT, NFP_INVALID_ARUID,
     NFP_SYSTEM_MANAGER_COMMANDS, NFP_TAG_REMOVED, NFP_USER_MANAGER_COMMANDS,
     NFP_WRONG_DEVICE_STATE, NfcAm, NfcAmManager, NfcDeviceState, NfcState, NfcSystem,
     NfcSystemManager, NfcUser, NfcUserManager, NfpDebug, NfpDebugManager, NfpState, NfpSystem,
     NfpSystemManager, NfpUser, NfpUserManager,
 };
 pub use ngc::{
+    CHAT_RESULT_ALREADY_TAKEN, CHAT_ROOM_INFO_SIZE, CHAT_USER_LAYOUT_COMMANDS,
+    CHAT_USER_SERVICE_COMMANDS, CHAT_USER_SHIM_COMMANDS,
+    ChatUserLayoutCustomizationShimScopedObject, ChatUserSelectiveTalkShimScopedObject,
+    ChatUserService, ChatUserShimScopedObject, ChatVirtualCameraShimScopedObject,
     NGC_CHECK_INPUT_SIZE, NGC_CHECK_V1_INPUT_SIZE, NGC_COMMANDS, NGC_CONTENT_VERSION,
     NGCT_COMMANDS, NgcService, NgcState, NgctService,
 };
@@ -220,11 +242,13 @@ pub use ptm::{
     PsmSession, PsmState,
 };
 pub use ro::{
-    MAX_NRO_INFOS, MAX_NRR_INFOS, NroEntry, NrrEntry, NrrKind, RO_COMMANDS, RO_DMNT_COMMANDS,
-    RO_PAGE_SIZE, RO_RESULT_ALREADY_LOADED, RO_RESULT_INVALID_ADDRESS, RO_RESULT_INVALID_PROCESS,
+    MAX_NRO_INFOS, MAX_NRR_INFOS, NRR_BODY_SIZE, NRR_LONG_BODY_OFFSET, NRR_MAGIC,
+    NRR_SHA256_HASH_SIZE, NRR_STANDARD_BODY_OFFSET, NroEntry, NrrEntry, NrrKind, NrrLayoutKind,
+    ParsedNrrHeader, RO_COMMANDS, RO_DMNT_COMMANDS, RO_PAGE_SIZE, RO_RESULT_ALREADY_LOADED,
+    RO_RESULT_INVALID_ADDRESS, RO_RESULT_INVALID_NRR, RO_RESULT_INVALID_PROCESS,
     RO_RESULT_INVALID_SESSION, RO_RESULT_INVALID_SIZE, RO_RESULT_NOT_LOADED,
     RO_RESULT_NOT_REGISTERED, RO_RESULT_TOO_MANY_NRO, RO_RESULT_TOO_MANY_NRR,
-    RoDebugMonitorService, RoService, RoState,
+    RoDebugMonitorService, RoService, RoState, parse_nrr_hashes, parse_nrr_header,
 };
 pub use romfs::{
     MemoryStorage, OverlayRomFsStorage, ROMFS_ENTRY_EMPTY, ROMFS_FILE_DATA_OFFSET,
@@ -381,8 +405,13 @@ impl ServiceSet {
     pub fn new() -> Self {
         let vi_state = Arc::new(Mutex::new(ViState::new()));
         let apm_state = Arc::new(Mutex::new(ApmState::new()));
+        let nvdrv_state = Arc::new(Mutex::new(NvDrvState::new()));
         let account = AccountState::new();
-        let mut applet = AppletState::with_shared(Arc::clone(&vi_state), Arc::clone(&apm_state));
+        let mut applet = AppletState::with_shared_and_nvdrv(
+            Arc::clone(&vi_state),
+            Arc::clone(&apm_state),
+            Arc::clone(&nvdrv_state),
+        );
         // Titles that ask HOME for a user at startup abort when this parameter is missing.
         applet
             .preselected_user_channel
@@ -393,7 +422,7 @@ impl ServiceSet {
             dir_tracker: Arc::new(OpenDirTracker::default()),
             save_data_fs: Arc::new(Mutex::new(BTreeMap::new())),
             vi_state,
-            nvdrv_state: Arc::new(Mutex::new(NvDrvState::new())),
+            nvdrv_state,
             applet_state,
             apm_state,
             audio_state: Arc::new(Mutex::new(AudioState::new())),
@@ -745,6 +774,22 @@ impl ServiceSet {
         registry.register("audin:u", move || {
             Box::new(AudioInManager::with_state(Arc::clone(&audin_state)))
         })?;
+        let aud_u_state = Arc::clone(&self.audio_state);
+        registry.register("aud:u", move || {
+            Box::new(NativeAudioManager::with_state(Arc::clone(&aud_u_state)))
+        })?;
+        let auddmg_state = Arc::clone(&self.audio_state);
+        registry.register("auddmg:u", move || {
+            Box::new(Nx2AudioDeviceManagerService::with_state(Arc::clone(
+                &auddmg_state,
+            )))
+        })?;
+        let audsmx_state = Arc::clone(&self.audio_state);
+        registry.register("audsmx:u", move || {
+            Box::new(Nx2AudioSoundMixerService::with_state(Arc::clone(
+                &audsmx_state,
+            )))
+        })?;
         Ok(())
     }
 
@@ -875,6 +920,7 @@ impl ServiceSet {
                 Box::new(NgctService::with_state(Arc::clone(&state)))
             })?;
         }
+        registry.register("chat:u", || Box::new(ChatUserService::new()))?;
 
         {
             let state = Arc::clone(&self.mii_state);
@@ -1454,9 +1500,10 @@ mod tests {
             "ldn:u", "ldn:s", "ldn:m", "olsc:u", "olsc:s", "hwopus", "bt", "btm:u",
         ];
         let extra_commercial_services = [
-            "acc:u0", "acc:u1", "audctl", "audout:u", "audren:u", "bsd:s", "bsd:u", "friend:u",
-            "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a", "pctl:s", "pctl:r", "sfdnsres",
-            "ssl",
+            "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
+            "bsd:s",
+            "bsd:u", "chat:u", "friend:u", "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a",
+            "pctl:s", "pctl:r", "sfdnsres", "ssl",
         ];
         assert_eq!(
             reg.len(),

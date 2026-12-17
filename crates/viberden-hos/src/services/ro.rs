@@ -31,6 +31,8 @@ const fn ro_result(description: u16) -> ResultCode {
 
 /// RO: module already loaded (`module = 22, desc = 3`).
 pub const RO_RESULT_ALREADY_LOADED: ResultCode = ro_result(3);
+/// RO: invalid NRR header or hash table (`module = 22, desc = 6`).
+pub const RO_RESULT_INVALID_NRR: ResultCode = ro_result(6);
 /// RO: too many NRO modules (`module = 22, desc = 7`).
 pub const RO_RESULT_TOO_MANY_NRO: ResultCode = ro_result(7);
 /// RO: too many NRR regions (`module = 22, desc = 8`).
@@ -47,6 +49,121 @@ pub const RO_RESULT_NOT_REGISTERED: ResultCode = ro_result(1029);
 pub const RO_RESULT_INVALID_SESSION: ResultCode = ro_result(1030);
 /// RO: invalid process (`module = 22, desc = 1031`).
 pub const RO_RESULT_INVALID_PROCESS: ResultCode = ro_result(1031);
+
+/// 4-byte NRR header magic (`"NRR0"`).
+pub const NRR_MAGIC: [u8; 4] = *b"NRR0";
+/// SHA-256 hash entry size in bytes inside an NRR hash table.
+pub const NRR_SHA256_HASH_SIZE: usize = 32;
+/// Body offset for standard Switch 1 NRR headers (`0x330`, `sizeof(NrrHeader) == 0x350`).
+pub const NRR_STANDARD_BODY_OFFSET: usize = 0x330;
+/// Body offset for Switch 2 extended NRR headers (`layout[6] == 1`, `0x4B0`).
+pub const NRR_LONG_BODY_OFFSET: usize = 0x4B0;
+/// Size of the fixed NRR metadata body following the signature region (`0x20` bytes).
+pub const NRR_BODY_SIZE: usize = 0x20;
+/// Byte offset of `hashes_offset` relative to the NRR metadata body (`+0x10`).
+const NRR_BODY_HASHES_OFFSET_REL: usize = 0x10;
+/// Byte offset of `num_hashes` relative to the NRR metadata body (`+0x14`).
+const NRR_BODY_NUM_HASHES_REL: usize = 0x14;
+
+/// Discriminant for standard (Switch 1) vs. extended (Switch 2) NRR header layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NrrLayoutKind {
+    /// Switch 1 standard NRR (`header[6] == 0`, metadata body at `0x330`).
+    Standard,
+    /// Switch 2 extended NRR (`header[6] == 1`, metadata body at `0x4B0`).
+    Switch2Extended,
+}
+
+/// Validated metadata parsed from an NRR binary header (standard or Switch 2 extended).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParsedNrrHeader {
+    /// Detected header layout variant.
+    pub layout: NrrLayoutKind,
+    /// Program ID recorded at `body_offset + 0x00`.
+    pub program_id: u64,
+    /// Declared NRR image size at `body_offset + 0x08`.
+    pub declared_size: u32,
+    /// Raw NRR kind byte at `body_offset + 0x0C`.
+    pub nrr_kind: u8,
+    /// Byte offset of the SHA-256 hash array (`body_offset + 0x10`).
+    pub hashes_offset: u32,
+    /// Number of 32-byte SHA-256 hashes (`body_offset + 0x14`).
+    pub num_hashes: u32,
+}
+
+/// Parses and validates a standard Switch 1 (`header[6] == 0`) or Switch 2 extended
+/// (`header[6] == 1`) NRR header against `nrr_size`, checking bounds for the SHA-256 hash list.
+///
+/// Reference: `Vibeden/src/core/hle/service/ro/ro.cpp:379-397`.
+pub fn parse_nrr_header(bytes: &[u8], nrr_size: u64) -> Result<ParsedNrrHeader, ResultCode> {
+    if bytes.get(0..4) != Some(NRR_MAGIC.as_slice()) {
+        return Err(RO_RESULT_INVALID_NRR);
+    }
+    let layout_flag = bytes.get(6).copied().ok_or(RO_RESULT_INVALID_NRR)?;
+    let (layout, body_offset) = match layout_flag {
+        0 => (NrrLayoutKind::Standard, NRR_STANDARD_BODY_OFFSET),
+        1 => (NrrLayoutKind::Switch2Extended, NRR_LONG_BODY_OFFSET),
+        _ => return Err(RO_RESULT_INVALID_NRR),
+    };
+    let min_header_len = body_offset
+        .checked_add(NRR_BODY_SIZE)
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let min_header_u64 = u64::try_from(min_header_len).map_err(|_| RO_RESULT_INVALID_NRR)?;
+    if nrr_size < min_header_u64 || bytes.len() < min_header_len {
+        return Err(RO_RESULT_INVALID_NRR);
+    }
+    let program_id = read_u64_le(bytes, body_offset).ok_or(RO_RESULT_INVALID_NRR)?;
+    let declared_size = read_u32_le(bytes, body_offset.saturating_add(8))
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let nrr_kind = bytes
+        .get(body_offset.saturating_add(12))
+        .copied()
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let hashes_offset = read_u32_le(bytes, body_offset.saturating_add(NRR_BODY_HASHES_OFFSET_REL))
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let num_hashes = read_u32_le(bytes, body_offset.saturating_add(NRR_BODY_NUM_HASHES_REL))
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+
+    let hashes_offset_u64 = u64::from(hashes_offset);
+    if hashes_offset_u64 > nrr_size {
+        return Err(RO_RESULT_INVALID_NRR);
+    }
+    let remaining = nrr_size.saturating_sub(hashes_offset_u64);
+    let max_hashes = remaining
+        .checked_div(NRR_SHA256_HASH_SIZE as u64)
+        .unwrap_or(0);
+    if u64::from(num_hashes) > max_hashes {
+        return Err(RO_RESULT_INVALID_NRR);
+    }
+
+    Ok(ParsedNrrHeader {
+        layout,
+        program_id,
+        declared_size,
+        nrr_kind,
+        hashes_offset,
+        num_hashes,
+    })
+}
+
+/// Extracts all validated 32-byte SHA-256 NRO hashes from a complete NRR image buffer (supporting
+/// both Switch 1 standard and Switch 2 extended `header[6] == 1` layouts).
+pub fn parse_nrr_hashes(bytes: &[u8]) -> Result<(ParsedNrrHeader, Vec<[u8; NRR_SHA256_HASH_SIZE]>), ResultCode> {
+    let nrr_size = u64::try_from(bytes.len()).map_err(|_| RO_RESULT_INVALID_NRR)?;
+    let header = parse_nrr_header(bytes, nrr_size)?;
+    let start = usize::try_from(header.hashes_offset).map_err(|_| RO_RESULT_INVALID_NRR)?;
+    let count = usize::try_from(header.num_hashes).map_err(|_| RO_RESULT_INVALID_NRR)?;
+    let total_bytes = count
+        .checked_mul(NRR_SHA256_HASH_SIZE)
+        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let end = start.checked_add(total_bytes).ok_or(RO_RESULT_INVALID_NRR)?;
+    let hash_slice = bytes.get(start..end).ok_or(RO_RESULT_INVALID_NRR)?;
+    let mut hashes = Vec::with_capacity(count);
+    for &chunk in hash_slice.as_chunks::<NRR_SHA256_HASH_SIZE>().0 {
+        hashes.push(chunk);
+    }
+    Ok((header, hashes))
+}
 
 /// NRR kind distinguishing user-mode `ldr:ro` from JIT plugin `ro:1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +381,13 @@ fn validate_address_and_size(address: u64, size: u64) -> Result<(), ResultCode> 
         return Err(RO_RESULT_INVALID_SIZE);
     }
     Ok(())
+}
+
+fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let slice = buf.get(offset..end)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
 }
 
 fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
@@ -711,5 +835,54 @@ mod tests {
             st.load_module(0x3000_0000, 0x1000, 0, 0),
             Err(RO_RESULT_TOO_MANY_NRO)
         );
+    }
+
+    #[test]
+    fn ro_parse_nrr_standard_and_switch2_extended_layout() {
+        // Standard Switch 1 NRR (layout[6] == 0, body at 0x330).
+        let mut std_nrr = vec![0u8; 0x1000];
+        std_nrr[0..4].copy_from_slice(&NRR_MAGIC);
+        std_nrr[0x330..0x338].copy_from_slice(&0x0100_1234_5678_0000_u64.to_le_bytes());
+        std_nrr[0x338..0x33C].copy_from_slice(&0x1000_u32.to_le_bytes());
+        std_nrr[0x33C] = 0;
+        std_nrr[0x340..0x344].copy_from_slice(&0x350_u32.to_le_bytes());
+        std_nrr[0x344..0x348].copy_from_slice(&1_u32.to_le_bytes());
+        std_nrr[0x350..0x370].fill(0xA5);
+
+        let (std_hdr, std_hashes) = parse_nrr_hashes(&std_nrr).expect("standard NRR");
+        assert_eq!(std_hdr.layout, NrrLayoutKind::Standard);
+        assert_eq!(std_hdr.program_id, 0x0100_1234_5678_0000);
+        assert_eq!(std_hdr.hashes_offset, 0x350);
+        assert_eq!(std_hdr.num_hashes, 1);
+        assert_eq!(std_hashes, vec![[0xA5; 32]]);
+
+        // Switch 2 extended NRR (layout[5] == 1, layout[6] == 1, body at 0x4B0).
+        let mut nx2_nrr = vec![0u8; 0x1000];
+        nx2_nrr[0..4].copy_from_slice(&NRR_MAGIC);
+        nx2_nrr[5] = 1;
+        nx2_nrr[6] = 1;
+        nx2_nrr[0x4B0..0x4B8].copy_from_slice(&0x0400_7EF0_1F8A_E000_u64.to_le_bytes());
+        nx2_nrr[0x4B8..0x4BC].copy_from_slice(&0x1000_u32.to_le_bytes());
+        nx2_nrr[0x4BC] = 0;
+        nx2_nrr[0x4C0..0x4C4].copy_from_slice(&0x4D0_u32.to_le_bytes());
+        nx2_nrr[0x4C4..0x4C8].copy_from_slice(&2_u32.to_le_bytes());
+        nx2_nrr[0x4D0..0x4F0].fill(0x11);
+        nx2_nrr[0x4F0..0x510].fill(0x22);
+
+        let (nx2_hdr, nx2_hashes) = parse_nrr_hashes(&nx2_nrr).expect("Switch 2 extended NRR");
+        assert_eq!(nx2_hdr.layout, NrrLayoutKind::Switch2Extended);
+        assert_eq!(nx2_hdr.program_id, 0x0400_7EF0_1F8A_E000);
+        assert_eq!(nx2_hdr.hashes_offset, 0x4D0);
+        assert_eq!(nx2_hdr.num_hashes, 2);
+        assert_eq!(nx2_hashes, vec![[0x11; 32], [0x22; 32]]);
+
+        // Reject truncated extended NRR (< 0x4B0 + 0x20) and OOB hash list fail-closed.
+        assert_eq!(
+            parse_nrr_header(&nx2_nrr[..0x4C0], 0x4C0),
+            Err(RO_RESULT_INVALID_NRR)
+        );
+        let mut bad_count = nx2_nrr.clone();
+        bad_count[0x4C4..0x4C8].copy_from_slice(&200_u32.to_le_bytes());
+        assert_eq!(parse_nrr_hashes(&bad_count), Err(RO_RESULT_INVALID_NRR));
     }
 }

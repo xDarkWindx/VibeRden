@@ -41,6 +41,8 @@ pub const NFP_INVALID_ARGUMENT: ResultCode = nfp_err(65);
 pub const NFP_WRONG_DEVICE_STATE: ResultCode = nfp_err(73);
 /// Horizon OS `nfp` result code: tag removed / no tag present (`module = 115, desc = 97`).
 pub const NFP_TAG_REMOVED: ResultCode = nfp_err(97);
+/// Horizon OS Switch 2 `nfp:user` `InitializeEx` (`cmd 300`) invalid ARUID error (`0x60a`).
+pub const NFP_INVALID_ARUID: ResultCode = ResultCode::from_raw(0x60a);
 
 /// Horizon OS `nfc` result code: device not found (`module = 127, desc = 64`).
 pub const NFC_DEVICE_NOT_FOUND: ResultCode = nfc_err(64);
@@ -908,6 +910,14 @@ macro_rules! define_nfp_interface {
                 ctx: &mut IpcContext<'_>,
                 req: &IpcRequest<'_>,
             ) -> IpcResponse {
+                if req.cmd_id == 300
+                    && let Some(aruid_slice) = req.raw_in.get(8..16)
+                    && let Some(aruid) = read_u64(aruid_slice)
+                    && aruid != 0
+                    && req.caller_pid.is_some_and(|pid| aruid != pid)
+                {
+                    return IpcResponse::err(NFP_INVALID_ARUID);
+                }
                 let op = match req.cmd_id {
                     0 | 300 => NfpOp::Initialize,
                     1 => NfpOp::Finalize,
@@ -1591,5 +1601,66 @@ mod tests {
             .result,
             ResultCode::SUCCESS
         );
+    }
+
+    #[test]
+    fn nfp_initialize_ex_cmd_300_validates_aruid() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH2);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("nfp:user", || Box::new(NfpUserManager::new()))
+            .unwrap();
+        let (_gh, mgr_sess) = open_direct_session(&mut kernel, &mut router, "nfp:user");
+        let mut mem = MockGuestMem::new();
+        let user_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]),
+        );
+        let user_sess = resolve_move_session(&kernel, user_resp.move_handles[0]);
+
+        // Mismatched non-zero ARUID fails with 0x60a (NFP_INVALID_ARUID).
+        let mut bad_in = [0u8; 16];
+        bad_in[8..16].copy_from_slice(&0xDEAD_BEEF_u64.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                user_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 300, &bad_in),
+            )
+            .result,
+            NFP_INVALID_ARUID
+        );
+
+        // Zero ARUID succeeds and transitions state to Initialized (1).
+        let ok_in = [0u8; 16];
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                user_sess,
+                &mut mem,
+                &build_cmif_req(true, &[], &[], &[], &[], &[], 300, &ok_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let st = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            user_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 19, &[]),
+        );
+        assert_eq!(st.raw_out.get(..4), Some(1_u32.to_le_bytes().as_slice()));
     }
 }

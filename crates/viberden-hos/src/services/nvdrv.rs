@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use viberden_types::{GuestVAddr, KernelObjectHandle};
 
+use crate::guest_report::NvdrvCallEvent;
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
     MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
@@ -41,7 +42,33 @@ const SUPPORTED_BIG_PAGE_SIZES: u32 = 0x3_0000;
 const VA_START_SHIFT: u32 = 10;
 const DEFAULT_VA_SPLIT: u64 = 1u64 << 34;
 const DEFAULT_VA_RANGE: u64 = 1u64 << 37;
+const NATIVE_VA_START: u64 = 0x800_0000;
+const NATIVE_VA_SPLIT: u64 = 3u64 << 38;
+const NATIVE_VA_RANGE: u64 = 1u64 << 40;
 const SMALL_PAGE_BITS: u32 = 12;
+
+/// Validates a Switch 2 small-pages-only shared `/dev/nvhost-as-gpu` view against its parent AS.
+const fn is_supported_native_as_view(
+    flags: u32,
+    big_page_size: u32,
+    reserved: u32,
+    req_start: u64,
+    req_split: u64,
+    req_end: u64,
+    parent_start: u64,
+    parent_split: u64,
+) -> bool {
+    let small_pages_only =
+        (flags == 5 && req_split == 0) || (flags == 0 && req_split == req_end);
+    small_pages_only
+        && big_page_size == 0x1000
+        && reserved == 0
+        && req_start >= parent_start
+        && req_start < req_end
+        && req_end <= parent_split
+        && (req_start & 0xFFF) == 0
+        && (req_end & 0xFFF) == 0
+}
 
 const MAPPING_FLAG_FIXED: u32 = 1;
 const MAPPING_FLAG_SPARSE: u32 = 1 << 1;
@@ -63,11 +90,253 @@ const SUBMIT_FLAG_INCREMENT_VALUE: u32 = 1 << 8;
 
 const GPU_CHAR_STRUCT_SIZE: usize = 0xA0;
 const GPU_CHAR_PACKET_SIZE: usize = 0x10 + GPU_CHAR_STRUCT_SIZE;
+/// Byte size of the Switch 2 native `NVGPU_GPU_IOCTL_GET_CHARACTERISTICS` structure (`0xD0`).
+pub const NATIVE_GPU_CHAR_SIZE: usize = 0xD0;
+/// Byte size of the extended Switch 2 native GPU characteristics structure (`0xD8`).
+pub const EXTENDED_NATIVE_GPU_CHAR_SIZE: usize = 0xD8;
+/// Maximum subcontext count per TSG on Switch 2 GA10B (`64`).
+pub const NATIVE_GPU_SUBCONTEXT_COUNT: u32 = 64;
+/// Byte size of one Switch 2 `NativeSparseRemapEntry` (`40`).
+pub const NATIVE_REMAP_ENTRY_SIZE: usize = 40;
+/// Maximum entries per `NativeRemap` batch (`65536`).
+pub const MAX_NATIVE_REMAP_ENTRIES: usize = 65_536;
 const VA_REGION_SIZE: usize = 24;
 const GET_VA_REGIONS_SIZE: usize = 16 + VA_REGION_SIZE * 2;
 const REMAP_ENTRY_SIZE: usize = 20;
 const GPFIFO_ENTRY_SIZE: u64 = 8;
 const MAX_GPFIFO_ENTRIES_PER_SUBMIT: usize = 65_536;
+
+/// Selected Turing/Ampere native PTE kind pair returned by [`select_native_memory_kind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMemoryKind {
+    /// Backend Tegra/Maxwell-equivalent PTE kind byte.
+    pub backend: u8,
+    /// Selected native Turing/Ampere kind byte echoed back to the SDK.
+    pub selected: u8,
+}
+
+/// Decodes a Turing/Ampere native PTE kind pair `(requested, fallback)` into `(backend, selected)`.
+///
+/// Mirrors `Vibeden/src/core/hle/service/nvdrv/devices/native_gpu_kind.h`.
+#[must_use]
+pub const fn select_native_memory_kind(requested: u8, fallback: u8) -> Option<NativeMemoryKind> {
+    if requested == fallback {
+        let backend = match requested {
+            0x00 => 0x00,        // PITCH
+            0x01 => 0x01,        // Z16
+            0x03 => 0xD0,        // S8Z24
+            0x04 => 0xE6,        // ZF32_X24S8
+            0x06 | 0x0F => 0xFE, // GENERIC_16BX2
+            _ => return None,
+        };
+        return Some(NativeMemoryKind {
+            backend,
+            selected: requested,
+        });
+    }
+    match (requested, fallback) {
+        (0x08 | 0x09, 0x06) => Some(NativeMemoryKind {
+            backend: 0xFE,
+            selected: 0x06,
+        }),
+        (0x0B, 0x01) => Some(NativeMemoryKind {
+            backend: 0x01,
+            selected: 0x01,
+        }),
+        (0x0C, 0x03) => Some(NativeMemoryKind {
+            backend: 0xD0,
+            selected: 0x03,
+        }),
+        (0x0D, 0x04) => Some(NativeMemoryKind {
+            backend: 0xE6,
+            selected: 0x04,
+        }),
+        _ => None,
+    }
+}
+
+/// 40-byte Switch 2 `/dev/nvhost-as-gpu` `NativeRemap` (cmd `0x0D`) entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NativeSparseRemapEntry {
+    /// Remap flags (`0x1000` = 4 KiB, `0x2000` = 64 KiB, `0x4000` = 128 KiB, `0x0004` = cacheable).
+    pub flags: u32,
+    /// Requested Turing/Ampere PTE kind (`0xFFFF` means use `fallback_kind`).
+    pub kind: u16,
+    /// Uncompressed fallback PTE kind (written back with selected kind on success).
+    pub fallback_kind: u16,
+    /// `/dev/nvmap` handle (`0` = unmap back to sparse).
+    pub handle: u32,
+    /// Reserved (must be `0`).
+    pub reserved: u32,
+    /// Offset in source `nvmap` handle in page units.
+    pub source_pages: u64,
+    /// Destination GPU VA in page units.
+    pub destination_pages: u64,
+    /// Number of pages to remap.
+    pub pages: u64,
+}
+
+impl NativeSparseRemapEntry {
+    /// Decodes a 40-byte little-endian `NativeSparseRemapEntry`.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < NATIVE_REMAP_ENTRY_SIZE {
+            return None;
+        }
+        Some(Self {
+            flags: get_u32_le(bytes, 0),
+            kind: u16::from_le_bytes([*bytes.get(4)?, *bytes.get(5)?]),
+            fallback_kind: u16::from_le_bytes([*bytes.get(6)?, *bytes.get(7)?]),
+            handle: get_u32_le(bytes, 8),
+            reserved: get_u32_le(bytes, 12),
+            source_pages: get_u64_le(bytes, 16),
+            destination_pages: get_u64_le(bytes, 24),
+            pages: get_u64_le(bytes, 32),
+        })
+    }
+
+    /// Encodes this entry into 40 little-endian bytes.
+    #[must_use]
+    pub fn encode(self) -> [u8; NATIVE_REMAP_ENTRY_SIZE] {
+        let mut out = [0u8; NATIVE_REMAP_ENTRY_SIZE];
+        put_u32_le(&mut out, 0, self.flags);
+        if let Some(dst) = out.get_mut(4..6) {
+            dst.copy_from_slice(&self.kind.to_le_bytes());
+        }
+        if let Some(dst) = out.get_mut(6..8) {
+            dst.copy_from_slice(&self.fallback_kind.to_le_bytes());
+        }
+        put_u32_le(&mut out, 8, self.handle);
+        put_u32_le(&mut out, 12, self.reserved);
+        put_u64_le(&mut out, 16, self.source_pages);
+        put_u64_le(&mut out, 24, self.destination_pages);
+        put_u64_le(&mut out, 32, self.pages);
+        out
+    }
+}
+
+/// Validated byte-range representation of a [`NativeSparseRemapEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSparseRange {
+    /// Destination GPU virtual address.
+    pub address: u64,
+    /// Byte length of the remap range.
+    pub size: u64,
+    /// Byte offset inside the backing `nvmap` handle (`0` when unmapping).
+    pub source_offset: u64,
+    /// `/dev/nvmap` handle ID (`0` = unmap to sparse).
+    pub handle: u32,
+}
+
+/// Validates and decodes a [`NativeSparseRemapEntry`] into byte coordinates.
+#[must_use]
+pub const fn decode_native_sparse_remap(entry: NativeSparseRemapEntry) -> Option<NativeSparseRange> {
+    let page_flags = entry.flags & 0x7000;
+    if entry.reserved != 0 || (entry.flags & !0xF004_u32) != 0 || !page_flags.is_power_of_two() {
+        return None;
+    }
+    let shift: u32 = match page_flags {
+        0x1000 => 12,
+        0x2000 => 16,
+        0x4000 => 17,
+        _ => return None,
+    };
+    let limit = u64::MAX >> shift;
+    if entry.pages == 0
+        || entry.pages > limit
+        || entry.source_pages > limit
+        || entry.destination_pages > limit
+    {
+        return None;
+    }
+    let size = entry.pages << shift;
+    let address = entry.destination_pages << shift;
+    let source = entry.source_pages << shift;
+    if address.checked_add(size).is_none()
+        || source.checked_add(size).is_none()
+        || (entry.handle == 0 && source != 0)
+    {
+        return None;
+    }
+    Some(NativeSparseRange {
+        address,
+        size,
+        source_offset: source,
+        handle: entry.handle,
+    })
+}
+
+/// Maps a Switch 2 Ampere/Turing engine class number to its `ctx_objs` slot index.
+#[must_use]
+pub const fn native_gpu_context_slot(class_num: u32) -> Option<usize> {
+    match class_num {
+        0xC797 => Some(1), // Ampere 3D
+        0xC7C0 => Some(2), // Ampere Compute
+        0xC7B5 => Some(4), // Ampere DMA Copy
+        0xC56F => Some(5), // Turing/Ampere GPFIFO
+        _ => None,
+    }
+}
+
+/// Updates SM/SPA version and channel interface level in a Switch 2 native characteristics buffer.
+pub fn apply_native_gpu_profile(characteristics: &mut [u8], profile: u32) -> bool {
+    if (profile != 0x807 && profile != 0x808) || characteristics.len() < 0x78 {
+        return false;
+    }
+    put_u32_le(characteristics, 0x3C, profile);
+    put_u32_le(characteristics, 0x40, profile);
+    let channel_level: u16 = if profile == 0x808 { 0x1F } else { 0x1D };
+    if let Some(dst) = characteristics.get_mut(0x76..0x78) {
+        dst.copy_from_slice(&channel_level.to_le_bytes());
+    }
+    true
+}
+
+/// Builds the Switch 2 GA10B native GPU characteristics payload (`0xD0` or `0xD8` bytes).
+#[must_use]
+pub fn build_native_gpu_characteristics(extended: bool, profile: Option<u32>) -> Vec<u8> {
+    let size = if extended {
+        EXTENDED_NATIVE_GPU_CHAR_SIZE
+    } else {
+        NATIVE_GPU_CHAR_SIZE
+    };
+    let legacy = build_gpu_characteristics_struct();
+    let mut out = vec![0u8; size];
+    if let (Some(dst), Some(src)) = (out.get_mut(0..0x70), legacy.get(0..0x70)) {
+        dst.copy_from_slice(src);
+    }
+    put_u32_le(&mut out, 0x00, 0x170); // GA10B arch
+    put_u32_le(&mut out, 0x04, 0x0E); // GA10B impl
+    let default_sm = if extended { 0x808 } else { 0x807 };
+    put_u32_le(&mut out, 0x3C, default_sm);
+    put_u32_le(&mut out, 0x40, default_sm);
+    put_u32_le(&mut out, 0x28, 0x1000); // big_page_size = 4 KiB preferred
+    let avail_pages = (get_u32_le(&legacy, 0x34) & 0x1_0000) | 0x1000;
+    put_u32_le(&mut out, 0x34, avail_pages);
+    let legacy_flags = get_u64_le(&legacy, 0x50);
+    let native_flags = legacy_flags
+        | (1u64 << 8)
+        | (1u64 << 22)
+        | (1u64 << 26)
+        | (1u64 << 34)
+        | (1u64 << 35)
+        | (0xFu64 << 40);
+    put_u64_le(&mut out, 0x50, native_flags);
+
+    let channel_level: i16 = if extended { 0x1F } else { 0x1D };
+    let levels: [i16; 9] = [0x1C, 0x0B, -1, channel_level, 0x14, 0, 0, 0, 0];
+    for (idx, level) in levels.iter().enumerate() {
+        let off = 0x70_usize.saturating_add(idx.saturating_mul(2));
+        if let Some(dst) = out.get_mut(off..off.saturating_add(2)) {
+            dst.copy_from_slice(&level.to_le_bytes());
+        }
+    }
+    put_u32_le(&mut out, 0xB4, NATIVE_GPU_SUBCONTEXT_COUNT);
+    if let Some(prof) = profile {
+        let _ = apply_native_gpu_profile(&mut out, prof);
+    }
+    out
+}
 
 /// Static command table for `nvdrv::INvDrvServices` (matches `hos_catalog` 1:1).
 pub const NVDRV_COMMANDS: &[ServiceCmdMeta] = &[
@@ -306,8 +575,16 @@ impl NvMapTable {
         if orig_size == 0 {
             return Err(NvResult::BadValue);
         }
-        let aligned_size = align_up_u64(u64::from(orig_size), NVDRV_PAGE_SIZE)
-            .ok_or(NvResult::InsufficientMemory)?;
+        self.create_handle_u64(u64::from(orig_size))
+    }
+
+    /// Creates a new `/dev/nvmap` handle with a 64-bit byte size (used by Switch 2 native memory).
+    pub(crate) fn create_handle_u64(&mut self, orig_size: u64) -> Result<u32, NvResult> {
+        if orig_size == 0 {
+            return Err(NvResult::BadValue);
+        }
+        let aligned_size =
+            align_up_u64(orig_size, NVDRV_PAGE_SIZE).ok_or(NvResult::InsufficientMemory)?;
         let id = self.next_id;
         if id == 0 {
             return Err(NvResult::InsufficientMemory);
@@ -318,7 +595,7 @@ impl NvMapTable {
             NvMapHandle {
                 id,
                 size: aligned_size,
-                orig_size,
+                orig_size: u32::try_from(orig_size).unwrap_or(u32::MAX),
                 align: 0,
                 flags: 0,
                 kind: 0,
@@ -329,6 +606,43 @@ impl NvMapTable {
             },
         );
         Ok(id)
+    }
+
+    /// Allocates an existing handle at `guest_va` with 4 KiB alignment (used by Switch 2 supervisor).
+    pub(crate) fn alloc_native(&mut self, id: u32, guest_va: u64) -> NvResult {
+        let Some(h) = self.get_public_mut(id) else {
+            return NvResult::BadValue;
+        };
+        if h.allocated {
+            return NvResult::InvalidState;
+        }
+        h.align = 0x1000;
+        h.guest_va = guest_va;
+        h.allocated = true;
+        NvResult::Success
+    }
+
+    /// Increments the user duplicate count of an existing handle.
+    pub(crate) fn dup_handle(&mut self, id: u32) -> NvResult {
+        let Some(h) = self.handles.get_mut(&id) else {
+            return NvResult::BadValue;
+        };
+        let Some(next) = h.dups.checked_add(1) else {
+            return NvResult::OverFlow;
+        };
+        h.dups = next;
+        NvResult::Success
+    }
+
+    /// Decrements `dups` and removes the handle once `dups == 0 && pins == 0`.
+    pub(crate) fn free_handle(&mut self, id: u32) -> Option<NvMapHandle> {
+        let h = self.handles.get_mut(&id)?;
+        h.dups = h.dups.saturating_sub(1);
+        let snap = h.clone();
+        if h.dups == 0 && h.pins == 0 {
+            self.handles.remove(&id);
+        }
+        Some(snap)
     }
 
     fn can_pin(&self, id: u32, extra: u32) -> bool {
@@ -415,6 +729,13 @@ impl SyncpointTable {
     pub fn slot(&self, id: u32) -> Option<SyncpointSlot> {
         let idx = usize::try_from(id).ok()?;
         self.slots.get(idx).copied()
+    }
+
+    /// Returns the completed counter (`min_val`) of an allocated syncpoint, or `None` if free/OOB.
+    #[must_use]
+    pub fn read_allocated(&self, id: u32) -> Option<u32> {
+        let s = self.slot(id)?;
+        s.allocated.then_some(s.min_val)
     }
 
     /// Synchronously advances both `max_val` and `min_val` for `id` by `delta`, returning the new
@@ -611,12 +932,16 @@ struct AsMapping {
     big_page: bool,
     #[expect(dead_code, reason = "retained for sparse unmap state tracking")]
     sparse_alloc: bool,
+    kind: u8,
     source: MappingSource,
 }
 
 #[derive(Debug)]
 struct NvHostAsGpuState {
     initialised: bool,
+    native_abi: bool,
+    shared_group: u64,
+    syncpoint_shim_va: Option<u64>,
     big_page_size: u32,
     big_page_size_bits: u32,
     va_range_start: u64,
@@ -633,6 +958,9 @@ impl Clone for NvHostAsGpuState {
     fn clone(&self) -> Self {
         Self {
             initialised: self.initialised,
+            native_abi: self.native_abi,
+            shared_group: self.shared_group,
+            syncpoint_shim_va: self.syncpoint_shim_va,
             big_page_size: self.big_page_size,
             big_page_size_bits: self.big_page_size_bits,
             va_range_start: self.va_range_start,
@@ -675,6 +1003,9 @@ impl Default for NvHostAsGpuState {
     fn default() -> Self {
         Self {
             initialised: false,
+            native_abi: false,
+            shared_group: 0,
+            syncpoint_shim_va: None,
             big_page_size: DEFAULT_BIG_PAGE_SIZE,
             big_page_size_bits: DEFAULT_BIG_PAGE_SIZE.trailing_zeros(),
             va_range_start: u64::from(DEFAULT_BIG_PAGE_SIZE) << VA_START_SHIFT,
@@ -695,6 +1026,23 @@ struct NvHostCtrlState {
 }
 
 #[derive(Debug, Clone)]
+struct NvHostTsgGpuState {
+    tsg_id: u32,
+    timeslice_us: u32,
+    channels: BTreeMap<i32, u32>,
+}
+
+impl NvHostTsgGpuState {
+    const fn new(tsg_id: u32) -> Self {
+        Self {
+            tsg_id,
+            timeslice_us: 0,
+            channels: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct NvHostGpuState {
     channel_syncpoint: u32,
     nvmap_fd: i32,
@@ -708,6 +1056,12 @@ struct NvHostGpuState {
     error_notifier_size: u64,
     error_notifier_mem: u32,
     bound_as_fd: Option<i32>,
+    tsg_id: Option<u32>,
+    tsg_fd: Option<i32>,
+    tsg_subcontext: u32,
+    graphics_preemption_mode: u32,
+    compute_preemption_mode: u32,
+    native_abi: bool,
     gpfifo_allocated: bool,
     next_obj_id: u64,
     ctx_objs: [Option<u64>; 6],
@@ -715,7 +1069,7 @@ struct NvHostGpuState {
 }
 
 impl NvHostGpuState {
-    const fn new(channel_syncpoint: u32) -> Self {
+    const fn new(channel_syncpoint: u32, native_abi: bool) -> Self {
         Self {
             channel_syncpoint,
             nvmap_fd: INVALID_NVDRV_FD,
@@ -729,6 +1083,12 @@ impl NvHostGpuState {
             error_notifier_size: 0,
             error_notifier_mem: 0,
             bound_as_fd: None,
+            tsg_id: None,
+            tsg_fd: None,
+            tsg_subcontext: 0,
+            graphics_preemption_mode: 0,
+            compute_preemption_mode: 0,
+            native_abi,
             gpfifo_allocated: false,
             next_obj_id: 1,
             ctx_objs: [None; 6],
@@ -816,6 +1176,7 @@ enum OpenDevice {
     HostCtrlGpu,
     HostAsGpu(Box<NvHostAsGpuState>),
     HostGpu(Box<NvHostGpuState>),
+    HostTsgGpu(Box<NvHostTsgGpuState>),
     HostMultimedia(Box<NvHostMultimediaState>),
     HostNvjpg { nvmap_fd: i32 },
 }
@@ -875,6 +1236,7 @@ struct ResolvedGpuMapping {
 pub struct OwnedNvGpuAsView {
     mappings: Option<BTreeMap<u64, ResolvedGpuMapping>>,
     mapping_generation: u64,
+    syncpoint_shim_va: Option<u64>,
 }
 
 impl OwnedNvGpuAsView {
@@ -884,7 +1246,14 @@ impl OwnedNvGpuAsView {
         Self {
             mappings: None,
             mapping_generation: 0,
+            syncpoint_shim_va: None,
         }
+    }
+
+    /// Returns the Switch 2 native syncpoint shim GPU VA page, if reserved on this address space.
+    #[must_use]
+    pub const fn syncpoint_shim_va(&self) -> Option<u64> {
+        self.syncpoint_shim_va
     }
 
     /// Returns the monotonic GMMU mapping generation captured for the bound address space (`0` if unbound).
@@ -942,6 +1311,8 @@ pub type SharedGpuChannelBackend = Arc<Mutex<Box<dyn NvGpuChannelBackend>>>;
 pub struct PendingGpuSubmit {
     /// Target `/dev/nvhost-gpu` file descriptor.
     pub channel_fd: i32,
+    /// Optional Switch 2 TSG group ID bound to `channel_fd` (for shared MME64 state across channels).
+    pub tsg_id: Option<u32>,
     /// Channel's allocated Host1x syncpoint ID.
     pub channel_syncpoint: u32,
     /// Number of GPFIFO entries in this submit (for rejection accounting on failure).
@@ -1098,11 +1469,24 @@ pub trait NvGpuChannelBackend: Send {
     /// Invoked when a `/dev/nvhost-gpu` channel file descriptor is closed so the backend can
     /// release per-channel executor state.
     fn on_channel_close(&mut self, _channel_fd: i32) {}
+
+    /// Optional hook invoked when a Switch 2 `/dev/nvhost-gpu` channel is bound to or unbound from
+    /// a `/dev/nvhost-tsg-gpu` group (`tsg_id = None` on unbind) so the GPU executor can share
+    /// MME64 macro state per TSG.
+    fn on_channel_tsg_bound(
+        &mut self,
+        _channel_fd: i32,
+        _tsg_id: Option<u32>,
+        _subcontext_id: u32,
+    ) {
+    }
 }
 
 /// Per-emulator-session shared `nvdrv` driver state (`Arc<Mutex<NvDrvState>>`).
 pub struct NvDrvState {
     next_fd: i32,
+    next_tsg_id: u32,
+    next_as_group: u64,
     open_fds: BTreeMap<i32, OpenDevice>,
     nvmap: NvMapTable,
     syncpoints: SyncpointTable,
@@ -1152,6 +1536,8 @@ impl NvDrvState {
     pub fn new() -> Self {
         Self {
             next_fd: 1,
+            next_tsg_id: 1,
+            next_as_group: 1,
             open_fds: BTreeMap::new(),
             nvmap: NvMapTable::new(),
             syncpoints: SyncpointTable::new(),
@@ -1241,6 +1627,11 @@ impl NvDrvState {
         &self.syncpoints
     }
 
+    /// Returns a mutable reference to the shared [`SyncpointTable`].
+    pub const fn syncpoints_mut(&mut self) -> &mut SyncpointTable {
+        &mut self.syncpoints
+    }
+
     /// Returns a reference to the shared [`ZbcTable`].
     #[must_use]
     pub const fn zbc(&self) -> &ZbcTable {
@@ -1267,17 +1658,58 @@ impl NvDrvState {
         self.gpfifo_empty_submits
     }
 
+    /// Returns the Switch 2 TSG group ID bound to `/dev/nvhost-gpu` `channel_fd`, if any.
+    #[must_use]
+    pub fn channel_tsg_id(&self, channel_fd: i32) -> Option<u32> {
+        match self.open_fds.get(&channel_fd) {
+            Some(OpenDevice::HostGpu(gpu)) => gpu.tsg_id,
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable reference to the shared [`NvMapTable`] (crate-internal for `IGraphicsSupervisor`).
+    pub(crate) const fn nvmap_mut(&mut self) -> &mut NvMapTable {
+        &mut self.nvmap
+    }
+
+    /// Opens a character device using the Switch 1 legacy ABI (`native_abi = false`).
+    #[cfg(test)]
     fn open_device(&mut self, path: &str) -> Result<i32, NvResult> {
+        self.open_device_with_abi(path, false)
+    }
+
+    /// Opens a character device, enabling Switch 2 native ABI features when `native_abi` is true.
+    pub(crate) fn open_device_with_abi(
+        &mut self,
+        path: &str,
+        native_abi: bool,
+    ) -> Result<i32, NvResult> {
         let device = match path {
             "/dev/nvmap" => OpenDevice::Map,
             "/dev/nvhost-ctrl" => OpenDevice::HostCtrl(NvHostCtrlState::default()),
             "/dev/nvhost-ctrl-gpu" => OpenDevice::HostCtrlGpu,
-            "/dev/nvhost-as-gpu" => OpenDevice::HostAsGpu(Box::default()),
+            "/dev/nvhost-as-gpu" => {
+                let group = self.next_as_group;
+                self.next_as_group = group.saturating_add(1);
+                OpenDevice::HostAsGpu(Box::new(NvHostAsGpuState {
+                    native_abi,
+                    shared_group: group,
+                    ..NvHostAsGpuState::default()
+                }))
+            }
             "/dev/nvhost-gpu" => {
                 let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
                     return Err(NvResult::InsufficientMemory);
                 };
-                OpenDevice::HostGpu(Box::new(NvHostGpuState::new(syncpt)))
+                OpenDevice::HostGpu(Box::new(NvHostGpuState::new(syncpt, native_abi)))
+            }
+            "/dev/nvhost-tsg-gpu" if native_abi => {
+                let tsg_id = self.next_tsg_id;
+                let Some(next_id) = tsg_id.checked_add(1) else {
+                    return Err(NvResult::InsufficientMemory);
+                };
+                self.next_tsg_id = next_id;
+                OpenDevice::HostTsgGpu(Box::new(NvHostTsgGpuState::new(tsg_id)))
             }
             "/dev/nvhost-nvdec" => {
                 let Some(syncpt) = self.syncpoints.allocate_syncpoint() else {
@@ -1325,6 +1757,7 @@ impl NvDrvState {
                 | OpenDevice::HostCtrl(_)
                 | OpenDevice::HostCtrlGpu
                 | OpenDevice::HostAsGpu(_)
+                | OpenDevice::HostTsgGpu(_)
                 | OpenDevice::HostNvjpg { .. } => {}
             }
             return Err(NvResult::ResourceError);
@@ -1334,15 +1767,31 @@ impl NvDrvState {
         Ok(fd)
     }
 
-    fn close_fd(&mut self, fd: i32) -> (NvResult, Option<SharedGpuChannelBackend>) {
+    pub(crate) fn close_fd(&mut self, fd: i32) -> (NvResult, Option<SharedGpuChannelBackend>) {
         let Some(dev) = self.open_fds.remove(&fd) else {
             return (NvResult::FileNotFound, None);
         };
         let mut closed_gpu_backend = None;
         match dev {
             OpenDevice::HostGpu(gpu) => {
+                if let Some(tsg_fd) = gpu.tsg_fd
+                    && let Some(OpenDevice::HostTsgGpu(tsg)) = self.open_fds.get_mut(&tsg_fd)
+                {
+                    tsg.channels.remove(&fd);
+                }
                 self.syncpoints.free_syncpoint(gpu.channel_syncpoint);
                 closed_gpu_backend = self.gpu_backend.as_ref().map(Arc::clone);
+            }
+            OpenDevice::HostTsgGpu(tsg) => {
+                for &chan_fd in tsg.channels.keys() {
+                    if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&chan_fd)
+                        && gpu.tsg_fd == Some(fd)
+                    {
+                        gpu.tsg_id = None;
+                        gpu.tsg_fd = None;
+                        gpu.tsg_subcontext = 0;
+                    }
+                }
             }
             OpenDevice::HostAsGpu(as_gpu) => {
                 for mapping in as_gpu.mapping_map.values() {
@@ -1363,7 +1812,17 @@ impl NvDrvState {
         (NvResult::Success, closed_gpu_backend)
     }
 
+    #[cfg(test)]
     fn validate_query_event(&self, fd: i32, event_id: u32) -> Result<bool, NvResult> {
+        self.validate_query_event_with_abi(fd, event_id, false)
+    }
+
+    fn validate_query_event_with_abi(
+        &self,
+        fd: i32,
+        event_id: u32,
+        native_abi: bool,
+    ) -> Result<bool, NvResult> {
         let Some(dev) = self.open_fds.get(&fd) else {
             return Err(NvResult::FileNotFound);
         };
@@ -1379,17 +1838,20 @@ impl NvDrvState {
                 1 | 2 => Ok(false),
                 _ => Err(NvResult::BadParameter),
             },
-            OpenDevice::HostGpu(_) => match event_id {
+            OpenDevice::HostGpu(gpu) => match event_id {
                 1..=3 => Ok(false),
+                7 if native_abi || gpu.native_abi => Ok(false),
                 _ => Err(NvResult::BadParameter),
             },
             OpenDevice::Map
             | OpenDevice::HostAsGpu(_)
+            | OpenDevice::HostTsgGpu(_)
             | OpenDevice::HostMultimedia(_)
             | OpenDevice::HostNvjpg { .. } => Err(NvResult::BadParameter),
         }
     }
 
+    #[cfg(test)]
     fn dispatch_ioctl1(
         &mut self,
         state_arc: &Arc<Mutex<Self>>,
@@ -1399,9 +1861,37 @@ impl NvDrvState {
         output: &mut [u8],
         gpu_time_ns: u64,
     ) -> (NvResult, Option<&'static str>, Option<PendingGpuSubmit>) {
+        let (r, p, ps, _, _) =
+            self.dispatch_ioctl1_with_abi(state_arc, fd, ioctl, input, output, gpu_time_ns, false);
+        (r, p, ps)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "forwards ioctl1 parameters, ABI flag, and deferred GPU/TSG/zero-fill outcomes"
+    )]
+    fn dispatch_ioctl1_with_abi(
+        &mut self,
+        state_arc: &Arc<Mutex<Self>>,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        gpu_time_ns: u64,
+        native_abi: bool,
+    ) -> (
+        NvResult,
+        Option<&'static str>,
+        Option<PendingGpuSubmit>,
+        Option<(u64, usize)>,
+        Option<(i32, Option<u32>, u32)>,
+    ) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
-            return (NvResult::FileNotFound, None, None);
+            return (NvResult::FileNotFound, None, None, None, None);
         };
+        let mut zero_fill = None;
+        let mut tsg_notify = None;
         let (res, pending) = match dev_tag {
             DeviceKind::Map => (self.nvmap_ioctl1(ioctl, input, output), None),
             DeviceKind::HostCtrl => (self.nvhost_ctrl_ioctl1(fd, ioctl, input, output), None),
@@ -1409,9 +1899,27 @@ impl NvDrvState {
                 self.nvhost_ctrl_gpu_ioctl1(ioctl, input, output, gpu_time_ns),
                 None,
             ),
-            DeviceKind::HostAsGpu => (self.nvhost_as_gpu_ioctl1(fd, ioctl, input, output), None),
+            DeviceKind::HostAsGpu => (
+                self.nvhost_as_gpu_ioctl1(fd, ioctl, input, output, native_abi),
+                None,
+            ),
             DeviceKind::HostGpu => {
-                self.nvhost_gpu_ioctl1(state_arc, fd, ioctl, input, output, gpu_time_ns)
+                let (r, p, zf) = self.nvhost_gpu_ioctl1(
+                    state_arc,
+                    fd,
+                    ioctl,
+                    input,
+                    output,
+                    gpu_time_ns,
+                    native_abi,
+                );
+                zero_fill = zf;
+                (r, p)
+            }
+            DeviceKind::HostTsgGpu => {
+                let (r, tn) = self.nvhost_tsg_gpu_ioctl1(fd, ioctl, input, output);
+                tsg_notify = tn;
+                (r, None)
             }
             DeviceKind::NvHostNvdec | DeviceKind::NvHostNvdec1 | DeviceKind::NvHostVic => (
                 self.nvhost_multimedia_ioctl1(fd, ioctl, input, output),
@@ -1419,12 +1927,13 @@ impl NvDrvState {
             ),
             DeviceKind::NvHostNvjpg => (self.nvhost_nvjpg_ioctl1(fd, ioctl, input, output), None),
         };
-        (res, Some(dev_tag.path()), pending)
+        (res, Some(dev_tag.path()), pending, zero_fill, tsg_notify)
     }
 
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
-        reason = "forwards ioctl2 input, inline input, output, and shared state handle for deferred GPU submit"
+        reason = "test convenience wrapper matching legacy ioctl2 signature"
     )]
     fn dispatch_ioctl2(
         &mut self,
@@ -1435,6 +1944,33 @@ impl NvDrvState {
         inline_input: &[u8],
         output: &mut [u8],
         gpu_time_ns: u64,
+    ) -> (NvResult, Option<&'static str>, Option<PendingGpuSubmit>) {
+        self.dispatch_ioctl2_with_abi(
+            state_arc,
+            fd,
+            ioctl,
+            input,
+            inline_input,
+            output,
+            gpu_time_ns,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards ioctl2 input, inline input, output, and shared state handle for deferred GPU submit"
+    )]
+    fn dispatch_ioctl2_with_abi(
+        &mut self,
+        state_arc: &Arc<Mutex<Self>>,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        inline_input: &[u8],
+        output: &mut [u8],
+        gpu_time_ns: u64,
+        native_abi: bool,
     ) -> (NvResult, Option<&'static str>, Option<PendingGpuSubmit>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
             return (NvResult::FileNotFound, None, None);
@@ -1448,6 +1984,7 @@ impl NvDrvState {
                 inline_input,
                 output,
                 gpu_time_ns,
+                native_abi,
             ),
             DeviceKind::NvHostNvdec | DeviceKind::NvHostNvdec1 | DeviceKind::NvHostVic => (
                 self.nvhost_multimedia_ioctl2(fd, ioctl, input, inline_input, output),
@@ -1457,11 +1994,13 @@ impl NvDrvState {
             | DeviceKind::HostCtrl
             | DeviceKind::HostCtrlGpu
             | DeviceKind::HostAsGpu
+            | DeviceKind::HostTsgGpu
             | DeviceKind::NvHostNvjpg => (NvResult::NotImplemented, None),
         };
         (res, Some(dev_tag.path()), pending)
     }
 
+    #[cfg(test)]
     fn dispatch_ioctl3(
         &mut self,
         fd: i32,
@@ -1470,19 +2009,42 @@ impl NvDrvState {
         output: &mut [u8],
         inline_output: &mut [u8],
     ) -> (NvResult, Option<&'static str>) {
+        self.dispatch_ioctl3_with_abi(fd, ioctl, input, output, inline_output, false, None)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards ioctl3 buffers along with Switch 2 native ABI profile"
+    )]
+    fn dispatch_ioctl3_with_abi(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+        inline_output: &mut [u8],
+        native_abi: bool,
+        native_gpu_profile: Option<u32>,
+    ) -> (NvResult, Option<&'static str>) {
         let Some(dev_tag) = self.open_fds.get(&fd).map(device_kind) else {
             return (NvResult::FileNotFound, None);
         };
         let res = match dev_tag {
-            DeviceKind::HostCtrlGpu => {
-                Self::nvhost_ctrl_gpu_ioctl3(ioctl, input, output, inline_output)
-            }
+            DeviceKind::HostCtrlGpu => Self::nvhost_ctrl_gpu_ioctl3(
+                ioctl,
+                input,
+                output,
+                inline_output,
+                native_abi,
+                native_gpu_profile,
+            ),
             DeviceKind::HostAsGpu => {
-                self.nvhost_as_gpu_ioctl3(fd, ioctl, input, output, inline_output)
+                self.nvhost_as_gpu_ioctl3(fd, ioctl, input, output, inline_output, native_abi)
             }
             DeviceKind::Map
             | DeviceKind::HostCtrl
             | DeviceKind::HostGpu
+            | DeviceKind::HostTsgGpu
             | DeviceKind::NvHostNvdec
             | DeviceKind::NvHostNvdec1
             | DeviceKind::NvHostVic
@@ -1822,12 +2384,46 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         inline_output: &mut [u8],
+        native_abi: bool,
+        native_gpu_profile: Option<u32>,
     ) -> NvResult {
         if ioctl.group != b'G' {
             return NvResult::NotImplemented;
         }
         match ioctl.cmd {
             0x05 => {
+                if ioctl.raw == 0xC0E0_4705 || ioctl.raw == 0xC0E8_4705 {
+                    if !native_abi {
+                        return NvResult::NotImplemented;
+                    }
+                    let extended = ioctl.raw == 0xC0E8_4705;
+                    let native_size = if extended {
+                        EXTENDED_NATIVE_GPU_CHAR_SIZE
+                    } else {
+                        NATIVE_GPU_CHAR_SIZE
+                    };
+                    let packet_size = 0x10_usize.saturating_add(native_size);
+                    if input.len() < packet_size
+                        || output.len() < packet_size
+                        || inline_output.len() < native_size
+                    {
+                        return NvResult::BadParameter;
+                    }
+                    let native = build_native_gpu_characteristics(extended, native_gpu_profile);
+                    output.fill(0);
+                    inline_output.fill(0);
+                    if let (Some(dst), Some(src)) = (output.get_mut(0..0x10), input.get(0..0x10)) {
+                        dst.copy_from_slice(src);
+                    }
+                    put_u64_le(output, 0, u64::try_from(native_size).unwrap_or(0));
+                    if let Some(dst) = output.get_mut(0x10..packet_size) {
+                        dst.copy_from_slice(&native);
+                    }
+                    if let Some(dst) = inline_output.get_mut(0..native_size) {
+                        dst.copy_from_slice(&native);
+                    }
+                    return NvResult::Success;
+                }
                 let packet = build_gpu_characteristics_packet();
                 store_fixed(output, &packet);
                 let gc = build_gpu_characteristics_struct();
@@ -1843,6 +2439,28 @@ impl NvDrvState {
                 let tcp_mask = get_u32_le(&buf, 16);
                 store_fixed(output, &buf);
                 store_fixed(inline_output, &tcp_mask.to_le_bytes());
+                NvResult::Success
+            }
+            0x13 if native_abi => {
+                // NVGPU_GPU_IOCTL_VSMS_MAPPING: 1 GPC with 2 TPCs of 2 SMs each (4 virtual SMs).
+                const SM_COUNT: usize = 4;
+                if ioctl.raw != 0xC008_4713
+                    || input.len() != 8
+                    || output.len() != 8
+                    || inline_output.len() < SM_COUNT * 2
+                {
+                    return NvResult::BadParameter;
+                }
+                store_fixed(output, input);
+                for sm in 0..SM_COUNT {
+                    let off = sm.saturating_mul(2);
+                    if let Some(slot) = inline_output.get_mut(off) {
+                        *slot = 0; // gpc_index
+                    }
+                    if let Some(slot) = inline_output.get_mut(off.saturating_add(1)) {
+                        *slot = u8::try_from(sm / 2).unwrap_or(0); // tpc_index
+                    }
+                }
                 NvResult::Success
             }
             _ => NvResult::NotImplemented,
@@ -1975,24 +2593,22 @@ impl NvDrvState {
         ioctl: Ioctl,
         input: &[u8],
         output: &mut [u8],
+        native_abi: bool,
     ) -> NvResult {
         if ioctl.group != b'A' {
             return NvResult::NotImplemented;
         }
         match ioctl.cmd {
             0x01 => self.as_bind_channel(fd, input, output),
-            0x02 => self.as_allocate_space(fd, input, output),
+            0x02 => self.as_allocate_space(fd, input, output, native_abi),
             0x03 => self.as_free_space(fd, input, output),
             0x05 => self.as_unmap_buffer(fd, input, output),
             0x06 => self.as_map_buffer_ex(fd, input, output),
-            0x08 => self.as_get_va_regions(fd, input, output, None),
-            0x09 => self.as_alloc_as_ex(fd, input, output),
-            0x0B => {
-                let buf = load_fixed::<16>(input);
-                store_fixed(output, &buf);
-                NvResult::NotSupported
-            }
-            0x0C => self.as_modify_kind(fd, input, output),
+            0x08 => self.as_get_va_regions(fd, input, output, None, native_abi),
+            0x09 => self.as_alloc_as_ex(fd, input, output, native_abi),
+            0x0B => self.as_get_syncpoint_shim_info(fd, input, output, native_abi),
+            0x0C => self.as_modify_kind(fd, input, output, native_abi),
+            0x0D if native_abi => self.as_native_remap_ioctl(fd, input, output),
             0x14 => self.as_remap(fd, input, output),
             _ => NvResult::NotImplemented,
         }
@@ -2005,17 +2621,79 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         inline_output: &mut [u8],
+        native_abi: bool,
     ) -> NvResult {
         if ioctl.group != b'A' {
             return NvResult::NotImplemented;
         }
         match ioctl.cmd {
-            0x08 => self.as_get_va_regions(fd, input, output, Some(inline_output)),
+            0x08 => self.as_get_va_regions(fd, input, output, Some(inline_output), native_abi),
             _ => NvResult::NotImplemented,
         }
     }
 
-    fn as_modify_kind(&self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+    fn as_get_syncpoint_shim_info(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        native_abi: bool,
+    ) -> NvResult {
+        let mut buf = load_fixed::<16>(input);
+        let (is_native, va_split, existing_shim) = match self.open_fds.get(&fd) {
+            Some(OpenDevice::HostAsGpu(as_gpu)) if as_gpu.initialised => (
+                native_abi || as_gpu.native_abi,
+                as_gpu.va_range_split,
+                as_gpu.syncpoint_shim_va,
+            ),
+            _ => {
+                store_fixed(output, &buf);
+                return NvResult::NotSupported;
+            }
+        };
+        if !is_native || va_split < NVDRV_PAGE_SIZE {
+            store_fixed(output, &buf);
+            return NvResult::NotSupported;
+        }
+        let shim_va = match existing_shim {
+            Some(va) => va,
+            None => {
+                let address = va_split.saturating_sub(NVDRV_PAGE_SIZE);
+                let mut alloc_in = [0u8; 24];
+                let mut alloc_out = [0u8; 24];
+                put_u32_le(&mut alloc_in, 0, 1); // pages
+                put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+                put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
+                put_u64_le(&mut alloc_in, 16, address);
+                let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
+                if res != NvResult::Success {
+                    store_fixed(output, &buf);
+                    return res;
+                }
+                if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+                    as_gpu.syncpoint_shim_va = Some(address);
+                }
+                address
+            }
+        };
+        put_u64_le(&mut buf, 0, shim_va);
+        put_u32_le(&mut buf, 8, 4); // stride = sizeof(u32)
+        put_u32_le(
+            &mut buf,
+            12,
+            u32::try_from(MAX_SYNCPOINTS).unwrap_or(192),
+        );
+        store_fixed(output, &buf);
+        NvResult::Success
+    }
+
+    fn as_modify_kind(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        native_abi: bool,
+    ) -> NvResult {
         let buf = load_fixed::<32>(input);
         let compressed_kind = u16::from_le_bytes([buf[0], buf[1]]);
         let uncompressed_kind = u16::from_le_bytes([buf[2], buf[3]]);
@@ -2040,21 +2718,412 @@ impl NvDrvState {
             return NvResult::BadParameter;
         }
 
-        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
-            return NvResult::FileNotFound;
+        if !native_abi {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised {
+                return NvResult::BadParameter;
+            }
+            let Some((&map_start, mapping)) = as_gpu.mapping_map.range(..=address).next_back()
+            else {
+                return NvResult::BadParameter;
+            };
+            let delta = address.saturating_sub(map_start);
+            if delta >= mapping.size || size > mapping.size.saturating_sub(delta) {
+                return NvResult::BadParameter;
+            }
+            return NvResult::NotSupported;
+        }
+
+        let req_u8 = if compressed_kind == 0xFFFF {
+            u8::try_from(uncompressed_kind).unwrap_or(0)
+        } else {
+            u8::try_from(compressed_kind).unwrap_or(0)
+        };
+        let fb_u8 = u8::try_from(uncompressed_kind).unwrap_or(0);
+        self.as_modify_native_kind(fd, address, size, req_u8, fb_u8)
+            .map_or_else(|err| err, |_| NvResult::Success)
+    }
+
+    /// Initializes a `/dev/nvhost-as-gpu` address space with default 128 KiB big pages (used by `IGpuSession`).
+    pub(crate) fn as_init_native(&mut self, fd: i32) -> NvResult {
+        let mut input = [0u8; 40];
+        let mut output = [0u8; 40];
+        put_u32_le(&mut input, 8, DEFAULT_BIG_PAGE_SIZE);
+        self.as_alloc_as_ex(fd, &input, &mut output, true)
+    }
+
+    /// Returns `(va_start, va_end_inclusive)` for an initialized `/dev/nvhost-as-gpu` fd.
+    pub(crate) fn as_va_bounds(&self, fd: i32) -> Option<(u64, u64)> {
+        let OpenDevice::HostAsGpu(as_gpu) = self.open_fds.get(&fd)? else {
+            return None;
         };
         if !as_gpu.initialised {
+            return None;
+        }
+        let small = as_gpu.small_page_allocator.as_ref()?;
+        let big = as_gpu.big_page_allocator.as_ref()?;
+        let begin = u64::from(small.start_page) << SMALL_PAGE_BITS;
+        let big_end = u64::from(big.limit_page) << as_gpu.big_page_size_bits;
+        Some((begin, big_end.saturating_sub(1)))
+    }
+
+    /// Maps a 4 KiB-aligned native GPU buffer at a fixed GPU VA in `fd` (used by `IGpuWorker`).
+    pub(crate) fn as_map_native_4k(
+        &mut self,
+        fd: i32,
+        handle_id: u32,
+        address: u64,
+        buffer_offset: u64,
+        size: u64,
+        kind: u8,
+    ) -> NvResult {
+        if size == 0
+            || !address.is_multiple_of(NVDRV_PAGE_SIZE)
+            || !size.is_multiple_of(NVDRV_PAGE_SIZE)
+            || !buffer_offset.is_multiple_of(NVDRV_PAGE_SIZE)
+        {
             return NvResult::BadParameter;
         }
-        let Some((&map_start, mapping)) = as_gpu.mapping_map.range(..=address).next_back() else {
+        let Some(handle) = self.nvmap.get(handle_id).cloned() else {
             return NvResult::BadParameter;
+        };
+        if !handle.allocated
+            || buffer_offset > handle.size
+            || size > handle.size.saturating_sub(buffer_offset)
+        {
+            return NvResult::BadParameter;
+        }
+        let Ok(pages) = u32::try_from(size >> SMALL_PAGE_BITS) else {
+            return NvResult::BadParameter;
+        };
+        {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised
+                || address < as_gpu.va_range_start
+                || address >= as_gpu.va_range_split
+                || size > as_gpu.va_range_split.saturating_sub(address)
+            {
+                return NvResult::BadParameter;
+            }
+            if let Some(end) = address.checked_add(size) {
+                if let Some((&next_va, _)) = as_gpu.allocation_map.range(address..).next()
+                    && next_va < end
+                {
+                    return NvResult::BadParameter;
+                }
+                if let Some((&prev_va, prev)) = as_gpu.allocation_map.range(..address).next_back()
+                    && prev_va.saturating_add(prev.size) > address
+                {
+                    return NvResult::BadParameter;
+                }
+            } else {
+                return NvResult::BadParameter;
+            }
+        }
+        let mut alloc_in = [0u8; 24];
+        let mut alloc_out = [0u8; 24];
+        put_u32_le(&mut alloc_in, 0, pages);
+        put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
+        put_u64_le(&mut alloc_in, 16, address);
+        let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
+        if res != NvResult::Success {
+            return res;
+        }
+        let Some(device_va) = handle.guest_va.checked_add(buffer_offset) else {
+            let _ = self.as_unmap_native_4k(fd, address, size);
+            return NvResult::BadParameter;
+        };
+        let can_pin = self.nvmap.can_pin(handle_id, 1);
+        let Ok(offset_i64) = i64::try_from(address) else {
+            let _ = self.as_unmap_native_4k(fd, address, size);
+            return NvResult::BadParameter;
+        };
+        match self.as_map_buffer_ex_commit(
+            fd,
+            handle_id,
+            0x1000,
+            device_va,
+            size,
+            offset_i64,
+            true,
+            can_pin,
+            kind,
+        ) {
+            Ok(_) => {
+                let _ = self.nvmap.pin(handle_id);
+                NvResult::Success
+            }
+            Err(err) => {
+                let _ = self.as_unmap_native_4k(fd, address, size);
+                err
+            }
+        }
+    }
+
+    /// Reserves a 4 KiB-page sparse VA range at `address` in `fd` (used by `IGpuWorker`).
+    pub(crate) fn as_reserve_native_sparse_4k(
+        &mut self,
+        fd: i32,
+        address: u64,
+        size: u64,
+    ) -> NvResult {
+        if size == 0
+            || !address.is_multiple_of(NVDRV_PAGE_SIZE)
+            || !size.is_multiple_of(NVDRV_PAGE_SIZE)
+        {
+            return NvResult::BadParameter;
+        }
+        let Ok(pages) = u32::try_from(size >> SMALL_PAGE_BITS) else {
+            return NvResult::BadParameter;
+        };
+        {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised
+                || address < as_gpu.va_range_start
+                || address >= as_gpu.va_range_split
+                || size > as_gpu.va_range_split.saturating_sub(address)
+            {
+                return NvResult::BadParameter;
+            }
+        }
+        let mut alloc_in = [0u8; 24];
+        let mut alloc_out = [0u8; 24];
+        put_u32_le(&mut alloc_in, 0, pages);
+        put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED | MAPPING_FLAG_SPARSE);
+        put_u64_le(&mut alloc_in, 16, address);
+        self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true)
+    }
+
+    /// Unmaps and frees a 4 KiB-page native VA range in `fd` (used by `IGpuWorker`).
+    pub(crate) fn as_unmap_native_4k(&mut self, fd: i32, address: u64, size: u64) -> NvResult {
+        if size == 0
+            || !address.is_multiple_of(NVDRV_PAGE_SIZE)
+            || !size.is_multiple_of(NVDRV_PAGE_SIZE)
+        {
+            return NvResult::BadParameter;
+        }
+        let Ok(pages) = u32::try_from(size >> SMALL_PAGE_BITS) else {
+            return NvResult::BadParameter;
+        };
+        let mut free_in = [0u8; 16];
+        let mut free_out = [0u8; 16];
+        put_u64_le(&mut free_in, 0, address);
+        put_u32_le(&mut free_in, 8, pages);
+        put_u32_le(&mut free_in, 12, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        self.as_free_space(fd, &free_in, &mut free_out)
+    }
+
+    /// Updates the native PTE kind for an existing GPU VA mapping in `fd`, returning `selected`.
+    pub(crate) fn as_modify_native_kind(
+        &mut self,
+        fd: i32,
+        address: u64,
+        size: u64,
+        requested: u8,
+        fallback: u8,
+    ) -> Result<u8, NvResult> {
+        let Some(kind) = select_native_memory_kind(requested, fallback) else {
+            return Err(NvResult::NotSupported);
+        };
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+            return Err(NvResult::FileNotFound);
+        };
+        if !as_gpu.initialised {
+            return Err(NvResult::BadParameter);
+        }
+        let Some((&map_start, mapping)) = as_gpu.mapping_map.range_mut(..=address).next_back()
+        else {
+            return Err(NvResult::BadParameter);
         };
         let delta = address.saturating_sub(map_start);
         if delta >= mapping.size || size > mapping.size.saturating_sub(delta) {
+            return Err(NvResult::BadParameter);
+        }
+        mapping.kind = kind.backend;
+        as_gpu.bump_mapping_generation();
+        self.mapping_generation.fetch_add(1, Ordering::Release);
+        Ok(kind.selected)
+    }
+
+    /// Applies a Switch 2 `NativeRemap` batch (up to 65536 40-byte entries) atomically to `fd`.
+    pub(crate) fn as_remap_native_sparse(
+        &mut self,
+        fd: i32,
+        entries: &mut [NativeSparseRemapEntry],
+    ) -> NvResult {
+        if entries.is_empty() || entries.len() > MAX_NATIVE_REMAP_ENTRIES {
             return NvResult::BadParameter;
         }
-        // Page-kind modification is not wired to GPU memory mapping yet; fail closed.
-        NvResult::NotSupported
+        let (staged, pin_deltas, selected_kinds) = {
+            let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            if !as_gpu.initialised {
+                return NvResult::BadParameter;
+            }
+            let mut staged = as_gpu.mapping_map.clone();
+            let mut pin_deltas: BTreeMap<u32, i64> = BTreeMap::new();
+            let mut selected_kinds: Vec<Option<NativeMemoryKind>> =
+                Vec::with_capacity(entries.len());
+
+            for entry in entries.iter() {
+                let Some(range) = decode_native_sparse_remap(*entry) else {
+                    return NvResult::BadParameter;
+                };
+                let Some(end) = range.address.checked_add(range.size) else {
+                    return NvResult::BadParameter;
+                };
+                let Some((&alloc_base, alloc)) =
+                    as_gpu.allocation_map.range(..=range.address).next_back()
+                else {
+                    return NvResult::BadParameter;
+                };
+                let Some(rel) = range.address.checked_sub(alloc_base) else {
+                    return NvResult::BadParameter;
+                };
+                if !alloc.sparse
+                    || alloc.big_pages
+                    || rel > alloc.size
+                    || range.size > alloc.size.saturating_sub(rel)
+                {
+                    return NvResult::BadParameter;
+                }
+
+                let (guest_va, selected) = if range.handle != 0 {
+                    let Some(h) = self.nvmap.get(range.handle) else {
+                        return NvResult::BadParameter;
+                    };
+                    if !h.allocated
+                        || range.source_offset > h.size
+                        || range.size > h.size.saturating_sub(range.source_offset)
+                    {
+                        return NvResult::BadParameter;
+                    }
+                    let req_k = if entry.kind == 0xFFFF {
+                        entry.fallback_kind
+                    } else {
+                        entry.kind
+                    };
+                    let fb_k = if entry.fallback_kind == 0xFFFF {
+                        req_k
+                    } else {
+                        entry.fallback_kind
+                    };
+                    if req_k > 255 || fb_k > 255 {
+                        return NvResult::NotImplemented;
+                    }
+                    let Some(kind) = select_native_memory_kind(
+                        u8::try_from(req_k).unwrap_or(0),
+                        u8::try_from(fb_k).unwrap_or(0),
+                    ) else {
+                        return NvResult::NotImplemented;
+                    };
+                    let Some(gva) = h.guest_va.checked_add(range.source_offset) else {
+                        return NvResult::BadParameter;
+                    };
+                    (gva, Some(kind))
+                } else {
+                    (0, None)
+                };
+
+                if let Err(err) = apply_staged_sparse_remap(
+                    &mut staged,
+                    &mut pin_deltas,
+                    range.address,
+                    end,
+                    range.size,
+                    range.handle,
+                    guest_va,
+                    false,
+                    selected.map_or(0, |k| k.backend),
+                ) {
+                    return err;
+                }
+                selected_kinds.push(selected);
+            }
+
+            if staged.len() > MAX_NATIVE_REMAP_ENTRIES {
+                return NvResult::InsufficientMemory;
+            }
+            for (&h, &delta) in &pin_deltas {
+                if delta.is_positive() {
+                    let Ok(extra) = u32::try_from(delta) else {
+                        return NvResult::OverFlow;
+                    };
+                    if !self.nvmap.can_pin(h, extra) {
+                        return NvResult::OverFlow;
+                    }
+                }
+            }
+            (staged, pin_deltas, selected_kinds)
+        };
+
+        if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+            as_gpu.mapping_map = staged;
+            as_gpu.bump_mapping_generation();
+        }
+        self.mapping_generation.fetch_add(1, Ordering::Release);
+        for (handle, delta) in pin_deltas {
+            match delta.cmp(&0) {
+                std::cmp::Ordering::Greater => {
+                    for _ in 0..delta {
+                        let _ = self.nvmap.pin(handle);
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    for _ in 0..delta.unsigned_abs() {
+                        self.nvmap.unpin(handle);
+                    }
+                }
+                std::cmp::Ordering::Equal => {}
+            }
+        }
+        for (entry, selected) in entries.iter_mut().zip(selected_kinds) {
+            if let Some(kind) = selected {
+                if entry.kind != u16::from(kind.selected) {
+                    entry.kind = 0xFFFF;
+                }
+                entry.fallback_kind = u16::from(kind.selected);
+            }
+        }
+        NvResult::Success
+    }
+
+    fn as_native_remap_ioctl(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+        store_fixed(output, input);
+        if input.is_empty() || !input.len().is_multiple_of(NATIVE_REMAP_ENTRY_SIZE) {
+            return NvResult::BadParameter;
+        }
+        let count = input.len() / NATIVE_REMAP_ENTRY_SIZE;
+        if count > MAX_NATIVE_REMAP_ENTRIES {
+            return NvResult::BadParameter;
+        }
+        let mut entries = Vec::with_capacity(count);
+        for chunk in input.as_chunks::<NATIVE_REMAP_ENTRY_SIZE>().0 {
+            let Some(entry) = NativeSparseRemapEntry::decode(chunk) else {
+                return NvResult::BadParameter;
+            };
+            entries.push(entry);
+        }
+        let res = self.as_remap_native_sparse(fd, &mut entries);
+        if res == NvResult::Success {
+            for (idx, entry) in entries.iter().enumerate() {
+                let off = idx.saturating_mul(NATIVE_REMAP_ENTRY_SIZE);
+                let end = off.saturating_add(NATIVE_REMAP_ENTRY_SIZE);
+                if let Some(dst) = output.get_mut(off..end) {
+                    dst.copy_from_slice(&entry.encode());
+                }
+            }
+        }
+        res
     }
 
     fn as_bind_channel(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
@@ -2083,38 +3152,90 @@ impl NvDrvState {
         NvResult::Success
     }
 
-    fn as_alloc_as_ex(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+    fn as_alloc_as_ex(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        native_abi: bool,
+    ) -> NvResult {
         let buf = load_fixed::<40>(input);
+        let flags = get_u32_le(&buf, 0);
+        let shared_as_fd = get_i32_le(&buf, 4);
         let big_page_size_in = get_u32_le(&buf, 8);
+        let reserved = get_u32_le(&buf, 12);
         let va_start_in = get_u64_le(&buf, 16);
         let va_end_in = get_u64_le(&buf, 24);
         let va_split_in = get_u64_le(&buf, 32);
         store_fixed(output, &buf);
 
-        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
-            return NvResult::FileNotFound;
+        let is_native = match self.open_fds.get(&fd) {
+            Some(OpenDevice::HostAsGpu(as_gpu)) => {
+                if as_gpu.initialised {
+                    return NvResult::InvalidState;
+                }
+                native_abi || as_gpu.native_abi
+            }
+            _ => return NvResult::FileNotFound,
         };
-        if as_gpu.initialised {
-            return NvResult::InvalidState;
-        }
 
-        let big_page_size = if big_page_size_in == 0 {
+        let shared_parent_group = if is_native && shared_as_fd != 0 {
+            if shared_as_fd == fd {
+                return NvResult::BadParameter;
+            }
+            let Some(OpenDevice::HostAsGpu(parent)) = self.open_fds.get(&shared_as_fd) else {
+                return NvResult::BadParameter;
+            };
+            if !parent.native_abi
+                || !parent.initialised
+                || !is_supported_native_as_view(
+                    flags,
+                    big_page_size_in,
+                    reserved,
+                    va_start_in,
+                    va_split_in,
+                    va_end_in,
+                    parent.va_range_start,
+                    parent.va_range_split,
+                )
+            {
+                return NvResult::BadParameter;
+            }
+            Some(parent.shared_group)
+        } else {
+            None
+        };
+
+        // Switch 2 native SDK passes 0x1000 as its preferred 4 KiB allocation size; keep a
+        // separate 64 KiB big-page pool internally matching NVDRV hardware behavior.
+        let effective_big_in = if is_native && big_page_size_in == 0x1000 {
+            0x1_0000
+        } else {
+            big_page_size_in
+        };
+
+        let big_page_size = if effective_big_in == 0 {
             DEFAULT_BIG_PAGE_SIZE
         } else {
-            if !big_page_size_in.is_power_of_two()
-                || (big_page_size_in & SUPPORTED_BIG_PAGE_SIZES) == 0
+            if !effective_big_in.is_power_of_two()
+                || (effective_big_in & SUPPORTED_BIG_PAGE_SIZES) == 0
             {
                 return NvResult::BadValue;
             }
-            big_page_size_in
+            effective_big_in
         };
         let big_page_bits = big_page_size.trailing_zeros();
 
-        let (va_start, va_split, va_end) = if va_start_in != 0 {
+        let (va_start, va_split, va_end) = if shared_parent_group.is_some() {
+            // Native small-pages-only view reserves inside the parent's region with empty big pool.
+            (va_start_in, va_end_in, va_end_in)
+        } else if va_start_in != 0 {
             if va_start_in > va_split_in || va_split_in > va_end_in {
                 return NvResult::BadValue;
             }
             (va_start_in, va_split_in, va_end_in)
+        } else if is_native {
+            (NATIVE_VA_START, NATIVE_VA_SPLIT, NATIVE_VA_RANGE)
         } else {
             (
                 u64::from(big_page_size) << VA_START_SHIFT,
@@ -2136,6 +3257,13 @@ impl NvDrvState {
             return NvResult::BadValue;
         };
 
+        let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
+            return NvResult::FileNotFound;
+        };
+        if let Some(group) = shared_parent_group {
+            as_gpu.shared_group = group;
+        }
+        as_gpu.native_abi = is_native;
         as_gpu.big_page_size = big_page_size;
         as_gpu.big_page_size_bits = big_page_bits;
         as_gpu.va_range_start = va_start;
@@ -2147,7 +3275,13 @@ impl NvDrvState {
         NvResult::Success
     }
 
-    fn as_allocate_space(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+    fn as_allocate_space(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        native_abi: bool,
+    ) -> NvResult {
         let mut buf = load_fixed::<24>(input);
         let pages = get_u32_le(&buf, 0);
         let page_size = get_u32_le(&buf, 4);
@@ -2168,7 +3302,7 @@ impl NvDrvState {
             }
             let is_fixed = (flags & MAPPING_FLAG_FIXED) != 0;
             let is_sparse = (flags & MAPPING_FLAG_SPARSE) != 0;
-            if is_sparse && !is_big {
+            if is_sparse && !is_big && !native_abi {
                 return NvResult::NotImplemented;
             }
             let Some(size) = u64::from(pages).checked_mul(u64::from(page_size)) else {
@@ -2343,6 +3477,7 @@ impl NvDrvState {
             offset,
             is_fixed,
             can_pin,
+            buf.get(4).copied().unwrap_or(0),
         ) {
             Ok(va) => va,
             Err(err) => {
@@ -2393,6 +3528,7 @@ impl NvDrvState {
         offset: i64,
         is_fixed: bool,
         can_pin: bool,
+        kind: u8,
     ) -> Result<u64, NvResult> {
         let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
             return Err(NvResult::FileNotFound);
@@ -2434,6 +3570,7 @@ impl NvDrvState {
                     fixed: true,
                     big_page: use_big,
                     sparse_alloc: is_sparse,
+                    kind,
                     source: MappingSource::MapBufferEx,
                 },
             );
@@ -2486,6 +3623,7 @@ impl NvDrvState {
                     fixed: false,
                     big_page,
                     sparse_alloc: false,
+                    kind,
                     source: MappingSource::MapBufferEx,
                 },
             );
@@ -2554,6 +3692,7 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         inline_output: Option<&mut [u8]>,
+        native_abi: bool,
     ) -> NvResult {
         let mut buf = load_fixed::<GET_VA_REGIONS_SIZE>(input);
         let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get(&fd) else {
@@ -2576,8 +3715,9 @@ impl NvDrvState {
         let small_pages = u64::from(small.limit_page.saturating_sub(small.start_page));
         let big_offset = u64::from(big.start_page) << as_gpu.big_page_size_bits;
         let big_pages = u64::from(big.limit_page.saturating_sub(big.start_page));
+        let single_region = (native_abi || as_gpu.native_abi) && big_pages == 0;
 
-        put_u32_le(&mut buf, 8, 48);
+        put_u32_le(&mut buf, 8, if single_region { 24 } else { 48 });
         put_u32_le(&mut buf, 12, 0);
 
         let mut regions = [0u8; VA_REGION_SIZE * 2];
@@ -2586,10 +3726,12 @@ impl NvDrvState {
         put_u32_le(&mut regions, 12, 0);
         put_u64_le(&mut regions, 16, small_pages);
 
-        put_u64_le(&mut regions, 24, big_offset);
-        put_u32_le(&mut regions, 32, as_gpu.big_page_size);
-        put_u32_le(&mut regions, 36, 0);
-        put_u64_le(&mut regions, 40, big_pages);
+        if !single_region {
+            put_u64_le(&mut regions, 24, big_offset);
+            put_u32_le(&mut regions, 32, as_gpu.big_page_size);
+            put_u32_le(&mut regions, 36, 0);
+            put_u64_le(&mut regions, 40, big_pages);
+        }
 
         if let Some(dst) = buf.get_mut(16..64) {
             dst.copy_from_slice(&regions);
@@ -2669,6 +3811,8 @@ impl NvDrvState {
                     size,
                     handle,
                     guest_va,
+                    true,
+                    0,
                 ) {
                     return err;
                 }
@@ -2714,8 +3858,108 @@ impl NvDrvState {
 
     // -------------------------------------------------------------------------
     // Device 5: /dev/nvhost-gpu (groups 0x00, 'H' = 0x48, 'G' = 0x47)
+    // and /dev/nvhost-tsg-gpu (group 'T' = 0x54, Switch 2)
     // -------------------------------------------------------------------------
 
+    fn nvhost_tsg_gpu_ioctl1(
+        &mut self,
+        fd: i32,
+        ioctl: Ioctl,
+        input: &[u8],
+        output: &mut [u8],
+    ) -> (NvResult, Option<(i32, Option<u32>, u32)>) {
+        if ioctl.raw == 0xC004_5408 {
+            if input.len() != 4 || output.len() != 4 {
+                return (NvResult::BadParameter, None);
+            }
+            let timeslice_us = get_u32_le(input, 0);
+            if timeslice_us == 0 {
+                return (NvResult::BadParameter, None);
+            }
+            if let Some(OpenDevice::HostTsgGpu(tsg)) = self.open_fds.get_mut(&fd) {
+                tsg.timeslice_us = timeslice_us;
+            }
+            store_fixed(output, input);
+            return (NvResult::Success, None);
+        }
+        if ioctl.raw != 0xC004_5401 && ioctl.raw != 0xC004_5402 && ioctl.raw != 0xC018_540B {
+            return (NvResult::NotImplemented, None);
+        }
+        let extended = ioctl.raw == 0xC018_540B;
+        let expected_len = if extended { 24 } else { 4 };
+        if input.len() != expected_len || output.len() != expected_len {
+            return (NvResult::BadParameter, None);
+        }
+        let channel_fd = get_i32_le(input, 0);
+        if channel_fd < 0 {
+            return (NvResult::BadParameter, None);
+        }
+        let subcontext_id = if extended {
+            let sub = get_u32_le(input, 4);
+            if sub >= NATIVE_GPU_SUBCONTEXT_COUNT
+                || input.get(8..).is_some_and(|rest| rest.iter().any(|&b| b != 0))
+            {
+                return (NvResult::BadParameter, None);
+            }
+            sub
+        } else {
+            0
+        };
+
+        if ioctl.cmd == 0x01 || ioctl.cmd == 0x0B {
+            let (tsg_id, already_in_tsg, channel_count) = match self.open_fds.get(&fd) {
+                Some(OpenDevice::HostTsgGpu(tsg)) => {
+                    (tsg.tsg_id, tsg.channels.contains_key(&channel_fd), tsg.channels.len())
+                }
+                _ => return (NvResult::FileNotFound, None),
+            };
+            if already_in_tsg {
+                return (NvResult::Busy, None);
+            }
+            if channel_count >= usize::try_from(NATIVE_GPU_SUBCONTEXT_COUNT).unwrap_or(64) {
+                return (NvResult::InsufficientMemory, None);
+            }
+            match self.open_fds.get_mut(&channel_fd) {
+                Some(OpenDevice::HostGpu(gpu)) => {
+                    if gpu.tsg_fd.is_some() {
+                        return (NvResult::Busy, None);
+                    }
+                    gpu.tsg_id = Some(tsg_id);
+                    gpu.tsg_fd = Some(fd);
+                    gpu.tsg_subcontext = subcontext_id;
+                }
+                _ => return (NvResult::BadParameter, None),
+            }
+            if let Some(OpenDevice::HostTsgGpu(tsg)) = self.open_fds.get_mut(&fd) {
+                tsg.channels.insert(channel_fd, subcontext_id);
+            }
+            store_fixed(output, input);
+            (NvResult::Success, Some((channel_fd, Some(tsg_id), subcontext_id)))
+        } else {
+            let was_bound = match self.open_fds.get_mut(&fd) {
+                Some(OpenDevice::HostTsgGpu(tsg)) => tsg.channels.remove(&channel_fd).is_some(),
+                _ => return (NvResult::FileNotFound, None),
+            };
+            if !was_bound {
+                return (NvResult::BadParameter, None);
+            }
+            if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd)
+                && gpu.tsg_fd == Some(fd)
+            {
+                gpu.tsg_id = None;
+                gpu.tsg_fd = None;
+                gpu.tsg_subcontext = 0;
+            }
+            store_fixed(output, input);
+            (NvResult::Success, Some((channel_fd, None, 0)))
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "forwards ioctl1 parameters across /dev/nvhost-gpu command surface"
+    )]
     fn nvhost_gpu_ioctl1(
         &mut self,
         state_arc: &Arc<Mutex<Self>>,
@@ -2724,13 +3968,14 @@ impl NvDrvState {
         input: &[u8],
         output: &mut [u8],
         gpu_time_ns: u64,
-    ) -> (NvResult, Option<PendingGpuSubmit>) {
+        native_abi: bool,
+    ) -> (NvResult, Option<PendingGpuSubmit>, Option<(u64, usize)>) {
         match (ioctl.group, ioctl.cmd) {
             (0x00, 0x03) => {
                 let mut buf = load_fixed::<8>(input);
                 put_u32_le(&mut buf, 4, 0);
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
             (b'H', 0x01) => {
                 let buf = load_fixed::<4>(input);
@@ -2739,7 +3984,7 @@ impl NvDrvState {
                     gpu.nvmap_fd = nvmap_fd;
                 }
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
             (b'H', 0x03) => {
                 let buf = load_fixed::<4>(input);
@@ -2748,19 +3993,23 @@ impl NvDrvState {
                     gpu.timeout = timeout;
                 }
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
-            (b'H', 0x08) => self.gpu_submit_gpfifo(
-                state_arc,
-                fd,
-                ioctl.is_out,
-                input,
-                None,
-                output,
-                false,
-                gpu_time_ns,
-            ),
-            (b'H', 0x09) => (self.gpu_alloc_obj_ctx(fd, input, output), None),
+            (b'H', 0x08) => {
+                let (r, p) = self.gpu_submit_gpfifo(
+                    state_arc,
+                    fd,
+                    ioctl.is_out,
+                    input,
+                    None,
+                    output,
+                    false,
+                    gpu_time_ns,
+                    native_abi,
+                );
+                (r, p, None)
+            }
+            (b'H', 0x09) => (self.gpu_alloc_obj_ctx(fd, input, output, native_abi), None, None),
             (b'H', 0x0B) => {
                 let buf = load_fixed::<16>(input);
                 if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
@@ -2768,17 +4017,33 @@ impl NvDrvState {
                     gpu.zcull_mode = get_u32_le(&buf, 8);
                 }
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
             (b'H', 0x0C) => {
                 let buf = load_fixed::<24>(input);
+                let offset = get_u64_le(&buf, 0);
+                let size = get_u64_le(&buf, 8);
+                let mem = get_u32_le(&buf, 16);
                 if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
-                    gpu.error_notifier_offset = get_u64_le(&buf, 0);
-                    gpu.error_notifier_size = get_u64_le(&buf, 8);
-                    gpu.error_notifier_mem = get_u32_le(&buf, 16);
+                    gpu.error_notifier_offset = offset;
+                    gpu.error_notifier_size = size;
+                    gpu.error_notifier_mem = mem;
                 }
+                let zero_fill = self.nvmap.get(mem).and_then(|h| {
+                    if h.guest_va != 0
+                        && size > 0
+                        && size <= 0x1_0000
+                        && offset.checked_add(size).is_some_and(|end| end <= h.size)
+                    {
+                        let va = h.guest_va.checked_add(offset)?;
+                        let len = usize::try_from(size).ok()?;
+                        Some((va, len))
+                    } else {
+                        None
+                    }
+                });
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, zero_fill)
             }
             (b'H', 0x0D) => {
                 let buf = load_fixed::<4>(input);
@@ -2788,36 +4053,62 @@ impl NvDrvState {
                     0x32 => 1300,
                     0x64 => 2600,
                     0x96 => 5200,
-                    _ => return (NvResult::BadParameter, None),
+                    _ => return (NvResult::BadParameter, None, None),
                 };
                 if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
                     gpu.priority = prio;
                     gpu.timeslice = timeslice;
                 }
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
-            (b'H', 0x18 | 0x1A) => (self.gpu_alloc_gpfifo_ex(fd, input, output), None),
-            (b'H', 0x1B) => self.gpu_submit_gpfifo(
-                state_arc,
-                fd,
-                ioctl.is_out,
-                input,
-                None,
-                output,
-                true,
-                gpu_time_ns,
-            ),
+            (b'H', 0x18 | 0x1A) => (self.gpu_alloc_gpfifo_ex(fd, input, output), None, None),
+            (b'H', 0x1B) => {
+                let (r, p) = self.gpu_submit_gpfifo(
+                    state_arc,
+                    fd,
+                    ioctl.is_out,
+                    input,
+                    None,
+                    output,
+                    true,
+                    gpu_time_ns,
+                    native_abi,
+                );
+                (r, p, None)
+            }
             (b'H', 0x1D) => {
                 let buf = load_fixed::<4>(input);
                 let ts = get_u32_le(&buf, 0);
                 store_fixed(output, &buf);
                 if !(1000..=5000).contains(&ts) {
-                    return (NvResult::BadParameter, None);
+                    return (NvResult::BadParameter, None, None);
                 }
                 if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
                     gpu.timeslice = ts;
                 }
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
+            }
+            (b'H', 0x1F) if native_abi && ioctl.raw == 0xC008_481F => {
+                let buf = load_fixed::<8>(input);
+                let graphics = get_u32_le(&buf, 0);
+                let compute = get_u32_le(&buf, 4);
+                store_fixed(output, &buf);
+                let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+                    return (NvResult::FileNotFound, None, None);
+                };
+                if !gpu.gpfifo_allocated {
+                    return (NvResult::InvalidState, None, None);
+                }
+                if graphics > 1 || compute > 2 {
+                    return (NvResult::NotSupported, None, None);
+                }
+                if graphics != 0 {
+                    gpu.graphics_preemption_mode = graphics;
+                }
+                if compute != 0 {
+                    gpu.compute_preemption_mode = compute;
+                }
+                (NvResult::Success, None, None)
             }
             (b'G', 0x14) => {
                 let buf = load_fixed::<8>(input);
@@ -2826,7 +4117,7 @@ impl NvDrvState {
                     gpu.user_data = data;
                 }
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
             (b'G', 0x15) => {
                 let mut buf = load_fixed::<8>(input);
@@ -2834,9 +4125,9 @@ impl NvDrvState {
                     put_u64_le(&mut buf, 0, gpu.user_data);
                 }
                 store_fixed(output, &buf);
-                (NvResult::Success, None)
+                (NvResult::Success, None, None)
             }
-            _ => (NvResult::NotImplemented, None),
+            _ => (NvResult::NotImplemented, None, None),
         }
     }
 
@@ -2853,6 +4144,7 @@ impl NvDrvState {
         inline_input: &[u8],
         output: &mut [u8],
         gpu_time_ns: u64,
+        native_abi: bool,
     ) -> (NvResult, Option<PendingGpuSubmit>) {
         if ioctl.group == b'H' && ioctl.cmd == 0x1B {
             self.gpu_submit_gpfifo(
@@ -2864,15 +4156,27 @@ impl NvDrvState {
                 output,
                 false,
                 gpu_time_ns,
+                native_abi,
             )
         } else {
             (NvResult::NotImplemented, None)
         }
     }
 
-    fn gpu_alloc_obj_ctx(&mut self, fd: i32, input: &[u8], output: &mut [u8]) -> NvResult {
+    fn gpu_alloc_obj_ctx(
+        &mut self,
+        fd: i32,
+        input: &[u8],
+        output: &mut [u8],
+        native_abi: bool,
+    ) -> NvResult {
         let mut buf = load_fixed::<16>(input);
         let class_num = get_u32_le(&buf, 0);
+        let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
+            store_fixed(output, &buf);
+            return NvResult::FileNotFound;
+        };
+        let allow_native = native_abi || gpu.native_abi;
         let slot_idx: usize = match class_num {
             0x902D => 0,
             0xB197 => 1,
@@ -2880,14 +4184,18 @@ impl NvDrvState {
             0xA140 => 3,
             0xB0B5 => 4,
             0xB06F => 5,
+            other if allow_native => {
+                if let Some(slot) = native_gpu_context_slot(other) {
+                    slot
+                } else {
+                    store_fixed(output, &buf);
+                    return NvResult::BadParameter;
+                }
+            }
             _ => {
                 store_fixed(output, &buf);
                 return NvResult::BadParameter;
             }
-        };
-        let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) else {
-            store_fixed(output, &buf);
-            return NvResult::FileNotFound;
         };
         let Some(slot) = gpu.ctx_objs.get_mut(slot_idx) else {
             store_fixed(output, &buf);
@@ -2945,6 +4253,7 @@ impl NvDrvState {
         output: &mut [u8],
         kickoff: bool,
         gpu_time_ns: u64,
+        native_abi: bool,
     ) -> (NvResult, Option<PendingGpuSubmit>) {
         let mut buf = load_fixed::<24>(input);
         let num_entries = get_u32_le(&buf, 8);
@@ -2965,13 +4274,29 @@ impl NvDrvState {
             return (NvResult::InvalidSize, None);
         }
 
-        let (syncpoint_id, bound_as_fd) = {
+        let (syncpoint_id, bound_as_fd, tsg_id, chan_native) = {
             let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get(&fd) else {
                 store_fixed(output, &buf);
                 return (NvResult::FileNotFound, None);
             };
-            (gpu.channel_syncpoint, gpu.bound_as_fd)
+            (
+                gpu.channel_syncpoint,
+                gpu.bound_as_fd,
+                gpu.tsg_id,
+                gpu.native_abi,
+            )
         };
+
+        let is_native = native_abi || chan_native;
+        let native_completion = if is_native && increment_value && !fence_increment {
+            fence_val_in
+        } else {
+            0
+        };
+        if native_completion > 64 {
+            store_fixed(output, &buf);
+            return (NvResult::BadParameter, None);
+        }
 
         if fence_wait {
             let wait_fence_id = get_i32_le(&buf, 16);
@@ -3031,6 +4356,7 @@ impl NvDrvState {
                 NvResult::Success,
                 Some(PendingGpuSubmit {
                     channel_fd: fd,
+                    tsg_id,
                     channel_syncpoint: syncpoint_id,
                     num_entries,
                     fence_delta: delta,
@@ -3106,22 +4432,49 @@ impl NvDrvState {
             return OwnedNvGpuAsView::unbound();
         };
         let mut mappings = BTreeMap::new();
-        for (&map_va, mapping) in &as_gpu.mapping_map {
-            if let Some(handle) = self.nvmap.get(mapping.handle)
-                && handle.guest_va != 0
-            {
-                mappings.insert(
-                    map_va,
-                    ResolvedGpuMapping {
-                        guest_va: mapping.guest_va,
-                        size: mapping.size,
-                    },
-                );
+        let group = as_gpu.shared_group;
+        let mut has_shared_peer = false;
+        let mut syncpoint_shim_va = as_gpu.syncpoint_shim_va;
+        for dev in self.open_fds.values() {
+            let OpenDevice::HostAsGpu(peer) = dev else {
+                continue;
+            };
+            let include = if group != 0 {
+                peer.shared_group == group
+            } else {
+                std::ptr::eq(peer.as_ref(), as_gpu)
+            };
+            if !include {
+                continue;
+            }
+            if !std::ptr::eq(peer.as_ref(), as_gpu) {
+                has_shared_peer = true;
+            }
+            if syncpoint_shim_va.is_none() {
+                syncpoint_shim_va = peer.syncpoint_shim_va;
+            }
+            for (&map_va, mapping) in &peer.mapping_map {
+                if let Some(handle) = self.nvmap.get(mapping.handle)
+                    && handle.guest_va != 0
+                {
+                    mappings.insert(
+                        map_va,
+                        ResolvedGpuMapping {
+                            guest_va: mapping.guest_va,
+                            size: mapping.size,
+                        },
+                    );
+                }
             }
         }
         OwnedNvGpuAsView {
             mappings: Some(mappings),
-            mapping_generation: as_gpu.mapping_generation(),
+            mapping_generation: if has_shared_peer {
+                self.mapping_generation.load(Ordering::Acquire)
+            } else {
+                as_gpu.mapping_generation()
+            },
+            syncpoint_shim_va,
         }
     }
 
@@ -3841,6 +5194,10 @@ impl NvDrvState {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "staged sparse remap helper shared by legacy Remap and Switch 2 NativeRemap"
+)]
 fn apply_staged_sparse_remap(
     staged: &mut BTreeMap<u64, AsMapping>,
     pin_deltas: &mut BTreeMap<u32, i64>,
@@ -3849,6 +5206,8 @@ fn apply_staged_sparse_remap(
     size: u64,
     handle: u32,
     guest_va: u64,
+    big_page: bool,
+    kind: u8,
 ) -> Result<(), NvResult> {
     let mut overlap_keys = Vec::new();
     if let Some((&prev_va, prev)) = staged.range(..va).next_back()
@@ -3883,8 +5242,9 @@ fn apply_staged_sparse_remap(
                     gpu_va: s,
                     size: va.saturating_sub(s),
                     fixed: true,
-                    big_page: true,
+                    big_page: m.big_page,
                     sparse_alloc: true,
+                    kind: m.kind,
                     source: MappingSource::SparseRemap,
                 });
             }
@@ -3896,8 +5256,9 @@ fn apply_staged_sparse_remap(
                     gpu_va: end,
                     size: e.saturating_sub(end),
                     fixed: true,
-                    big_page: true,
+                    big_page: m.big_page,
                     sparse_alloc: true,
+                    kind: m.kind,
                     source: MappingSource::SparseRemap,
                 });
             }
@@ -3921,8 +5282,9 @@ fn apply_staged_sparse_remap(
                 gpu_va: va,
                 size,
                 fixed: true,
-                big_page: true,
+                big_page,
                 sparse_alloc: true,
+                kind,
                 source: MappingSource::SparseRemap,
             },
         );
@@ -3937,6 +5299,7 @@ enum DeviceKind {
     HostCtrlGpu,
     HostAsGpu,
     HostGpu,
+    HostTsgGpu,
     NvHostNvdec,
     NvHostNvdec1,
     NvHostVic,
@@ -3951,6 +5314,7 @@ impl DeviceKind {
             Self::HostCtrlGpu => "/dev/nvhost-ctrl-gpu",
             Self::HostAsGpu => "/dev/nvhost-as-gpu",
             Self::HostGpu => "/dev/nvhost-gpu",
+            Self::HostTsgGpu => "/dev/nvhost-tsg-gpu",
             Self::NvHostNvdec => "/dev/nvhost-nvdec",
             Self::NvHostNvdec1 => "/dev/nvhost-nvdec1",
             Self::NvHostVic => "/dev/nvhost-vic",
@@ -3966,6 +5330,7 @@ const fn device_kind(dev: &OpenDevice) -> DeviceKind {
         OpenDevice::HostCtrlGpu => DeviceKind::HostCtrlGpu,
         OpenDevice::HostAsGpu(_) => DeviceKind::HostAsGpu,
         OpenDevice::HostGpu(_) => DeviceKind::HostGpu,
+        OpenDevice::HostTsgGpu(_) => DeviceKind::HostTsgGpu,
         OpenDevice::HostMultimedia(mm) => match mm.kind {
             MultimediaDeviceKind::Nvdec => DeviceKind::NvHostNvdec,
             MultimediaDeviceKind::Nvdec1 => DeviceKind::NvHostNvdec1,
@@ -3983,6 +5348,7 @@ pub struct NvDrvService {
     state: Arc<Mutex<NvDrvState>>,
     initialized: bool,
     aruid: u64,
+    native_gpu_profile: Option<u32>,
     session_fds: Vec<i32>,
     owned_events: BTreeMap<(i32, u32), KernelObjectHandle>,
 }
@@ -3996,9 +5362,41 @@ impl NvDrvService {
             state,
             initialized: false,
             aruid: 0,
+            native_gpu_profile: None,
             session_fds: Vec::new(),
             owned_events: BTreeMap::new(),
         }
+    }
+
+    /// Creates a pre-initialized Switch 2 `"nvdrv:gsv"` session bound to `aruid` and the
+    /// negotiated `native_gpu_profile` (`0x807` or `0x808`), returned by
+    /// `IGraphicsSupervisor::GetNvidiaDriver` (TIPC cmd `1402`).
+    #[must_use]
+    pub const fn new_gsv(
+        state: Arc<Mutex<NvDrvState>>,
+        aruid: u64,
+        native_gpu_profile: u32,
+    ) -> Self {
+        Self {
+            service_name: "nvdrv:gsv",
+            state,
+            initialized: true,
+            aruid,
+            native_gpu_profile: Some(native_gpu_profile),
+            session_fds: Vec::new(),
+            owned_events: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the negotiated Switch 2 native GPU profile (`0x807`/`0x808`), if set.
+    #[must_use]
+    pub const fn native_gpu_profile(&self) -> Option<u32> {
+        self.native_gpu_profile
+    }
+
+    fn uses_native_abi(&self, ctx: Option<&IpcContext<'_>>) -> bool {
+        self.native_gpu_profile.is_some()
+            || ctx.is_some_and(|c| c.platform() == viberden_hw_spec::PlatformFacts::SWITCH2)
     }
 
     /// Returns whether `Initialize` has been completed on this session.
@@ -4019,7 +5417,7 @@ impl NvDrvService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn handle_open(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_open(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         if !self.initialized {
             return open_response(0, NvResult::NotInitialized);
         }
@@ -4033,15 +5431,45 @@ impl NvDrvService {
             return open_response(INVALID_NVDRV_FD, NvResult::FileOperationFailed);
         };
         if path == "/dev/nvhost-prof-gpu" {
+            ctx.record_nvdrv_event(NvdrvCallEvent {
+                op: "open",
+                device: String::from(path),
+                fd: 0,
+                ioctl: 0,
+                in_len: path.len(),
+                out_len: 0,
+                result: NvResult::NotSupported as u32,
+            });
             return open_response(0, NvResult::NotSupported);
         }
-        let res = self.lock_state().open_device(path);
+        let native_abi = self.uses_native_abi(Some(ctx));
+        let res = self.lock_state().open_device_with_abi(path, native_abi);
         match res {
             Ok(fd) => {
                 self.session_fds.push(fd);
+                ctx.record_nvdrv_event(NvdrvCallEvent {
+                    op: "open",
+                    device: String::from(path),
+                    fd,
+                    ioctl: 0,
+                    in_len: path.len(),
+                    out_len: 0,
+                    result: NvResult::Success as u32,
+                });
                 open_response(fd, NvResult::Success)
             }
-            Err(err) => open_response(INVALID_NVDRV_FD, err),
+            Err(err) => {
+                ctx.record_nvdrv_event(NvdrvCallEvent {
+                    op: "open",
+                    device: String::from(path),
+                    fd: INVALID_NVDRV_FD,
+                    ioctl: 0,
+                    in_len: path.len(),
+                    out_len: 0,
+                    result: err as u32,
+                });
+                open_response(INVALID_NVDRV_FD, err)
+            }
         }
     }
 
@@ -4075,23 +5503,56 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let (nv_res, dev_path, pending_submit) = self.lock_state().dispatch_ioctl1(
-            &self.state,
-            fd,
-            ioctl,
-            input,
-            &mut out_buf,
-            gpu_time_ns,
-        );
+        let native_abi = self.uses_native_abi(ctx.as_deref());
+        let (nv_res, dev_path, pending_submit, zero_fill, tsg_notify, backend_arc) = {
+            let mut state = self.lock_state();
+            let (r, p, ps, zf, tn) = state.dispatch_ioctl1_with_abi(
+                &self.state,
+                fd,
+                ioctl,
+                input,
+                &mut out_buf,
+                gpu_time_ns,
+                native_abi,
+            );
+            let backend = if tn.is_some() {
+                state.gpu_backend.as_ref().map(Arc::clone)
+            } else {
+                None
+            };
+            (r, p, ps, zf, tn, backend)
+        };
+        if let (Some((chan_fd, tsg_id, subctx)), Some(backend_arc)) = (tsg_notify, backend_arc)
+            && let Ok(mut backend) = backend_arc.lock()
+        {
+            backend.on_channel_tsg_bound(chan_fd, tsg_id, subctx);
+        }
+        let mut ctx = ctx;
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.record_nvdrv_event(NvdrvCallEvent {
+                op: "ioctl1",
+                device: String::from(dev_path.unwrap_or("<unknown>")),
+                fd,
+                ioctl: raw_ioctl,
+                in_len: input.len(),
+                out_len: out_buf.len(),
+                result: nv_res as u32,
+            });
+        }
         if let Some(submit) = pending_submit {
             let Some(ctx) = ctx else {
                 return nv_response(NvResult::InvalidState);
             };
             ctx.defer_gpu_submit(submit);
-        } else if should_record_nvdrv_gap(nv_res, ioctl)
-            && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
+        } else if should_record_nvdrv_gap(nv_res, ioctl) {
+            if let (Some(ctx), Some(dev_path)) = (ctx, dev_path) {
+                ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
+            }
+        } else if nv_res == NvResult::Success
+            && let (Some((va, len)), Some(ctx)) = (zero_fill, ctx)
+            && ctx.is_range_mapped(GuestVAddr::new(va), u64::try_from(len).unwrap_or(0))
         {
-            ctx.record_unknown_nvdrv_ioctl(dev_path, raw_ioctl, req);
+            ctx.defer_guest_write(GuestVAddr::new(va), vec![0u8; len]);
         }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
@@ -4131,7 +5592,8 @@ impl NvDrvService {
             Vec::new()
         };
 
-        let (nv_res, dev_path, pending_submit) = self.lock_state().dispatch_ioctl2(
+        let native_abi = self.uses_native_abi(ctx.as_deref());
+        let (nv_res, dev_path, pending_submit) = self.lock_state().dispatch_ioctl2_with_abi(
             &self.state,
             fd,
             ioctl,
@@ -4139,7 +5601,20 @@ impl NvDrvService {
             inline_input,
             &mut out_buf,
             gpu_time_ns,
+            native_abi,
         );
+        let mut ctx = ctx;
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.record_nvdrv_event(NvdrvCallEvent {
+                op: "ioctl2",
+                device: String::from(dev_path.unwrap_or("<unknown>")),
+                fd,
+                ioctl: raw_ioctl,
+                in_len: input.len().saturating_add(inline_input.len()),
+                out_len: out_buf.len(),
+                result: nv_res as u32,
+            });
+        }
         if let Some(submit) = pending_submit {
             let Some(ctx) = ctx else {
                 return nv_response(NvResult::InvalidState);
@@ -4190,9 +5665,28 @@ impl NvDrvService {
             (Vec::new(), Vec::new())
         };
 
-        let (nv_res, dev_path) =
-            self.lock_state()
-                .dispatch_ioctl3(fd, ioctl, input, &mut out_buf, &mut inl_out_buf);
+        let native_abi = self.uses_native_abi(ctx.as_deref());
+        let (nv_res, dev_path) = self.lock_state().dispatch_ioctl3_with_abi(
+            fd,
+            ioctl,
+            input,
+            &mut out_buf,
+            &mut inl_out_buf,
+            native_abi,
+            self.native_gpu_profile,
+        );
+        let mut ctx = ctx;
+        if let Some(ctx) = ctx.as_deref_mut() {
+            ctx.record_nvdrv_event(NvdrvCallEvent {
+                op: "ioctl3",
+                device: String::from(dev_path.unwrap_or("<unknown>")),
+                fd,
+                ioctl: raw_ioctl,
+                in_len: input.len(),
+                out_len: out_buf.len().saturating_add(inl_out_buf.len()),
+                result: nv_res as u32,
+            });
+        }
         if should_record_nvdrv_gap(nv_res, ioctl)
             && let (Some(ctx), Some(dev_path)) = (ctx, dev_path)
         {
@@ -4213,7 +5707,21 @@ impl NvDrvService {
         if !self.initialized {
             return nv_response(NvResult::NotInitialized);
         }
+        let dev_name = self
+            .lock_state()
+            .open_fds
+            .get(&fd)
+            .map_or("<unknown>", |dev| device_kind(dev).path());
         let (nv_res, closed_gpu_backend) = self.lock_state().close_fd(fd);
+        ctx.record_nvdrv_event(NvdrvCallEvent {
+            op: "close",
+            device: String::from(dev_name),
+            fd,
+            ioctl: 0,
+            in_len: 0,
+            out_len: 0,
+            result: nv_res as u32,
+        });
         if let Some(backend_arc) = closed_gpu_backend
             && let Ok(mut backend) = backend_arc.lock()
         {
@@ -4257,9 +5765,40 @@ impl NvDrvService {
         if !self.initialized {
             return nv_response(NvResult::NotInitialized);
         }
-        let signaled = match self.lock_state().validate_query_event(fd, event_id) {
-            Ok(s) => s,
-            Err(nv_err) => return nv_response(nv_err),
+        let native_abi = self.uses_native_abi(Some(ctx));
+        let dev_name = self
+            .lock_state()
+            .open_fds
+            .get(&fd)
+            .map_or("<unknown>", |dev| device_kind(dev).path());
+        let signaled = match self
+            .lock_state()
+            .validate_query_event_with_abi(fd, event_id, native_abi)
+        {
+            Ok(s) => {
+                ctx.record_nvdrv_event(NvdrvCallEvent {
+                    op: "query_event",
+                    device: String::from(dev_name),
+                    fd,
+                    ioctl: event_id,
+                    in_len: 0,
+                    out_len: 0,
+                    result: NvResult::Success as u32,
+                });
+                s
+            }
+            Err(nv_err) => {
+                ctx.record_nvdrv_event(NvdrvCallEvent {
+                    op: "query_event",
+                    device: String::from(dev_name),
+                    fd,
+                    ioctl: event_id,
+                    in_len: 0,
+                    out_len: 0,
+                    result: nv_err as u32,
+                });
+                return nv_response(nv_err);
+            }
         };
         let key = (fd, event_id);
         let obj_h = if let Some(&existing) = self.owned_events.get(&key) {
@@ -4307,7 +5846,7 @@ impl ServiceHandler for NvDrvService {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 => self.handle_open(req),
+            0 => self.handle_open(ctx, req),
             1 => self.handle_ioctl1(ctx, req),
             2 => self.handle_close(ctx, req),
             3 => self.handle_initialize(req),
@@ -4656,7 +6195,8 @@ mod tests {
     use super::*;
     use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
     use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
-    use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::guest_report::NvdrvCallEvent;
+use crate::ipc::{IpcBridge, IpcRouter};
     use crate::services::test_harness::{
         BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, BUF_X1_VA, MockGuestMem, build_cmif_req,
         make_kernel, open_direct_session, send_cmif,
@@ -6827,7 +8367,8 @@ mod tests {
 
     #[test]
     fn unknown_nvdrv_ioctl_records_gaps_across_ioctl1_2_3_and_preserves_causal_pointer() {
-        use crate::ipc::{ServiceGapKey, ServiceGapKind};
+        use crate::guest_report::NvdrvCallEvent;
+use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv:a");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -7029,7 +8570,8 @@ mod tests {
 
     #[test]
     fn nvhost_ctrl_event_wait_fails_closed_for_unsatisfied_blocking_wait() {
-        use crate::ipc::{ServiceGapKey, ServiceGapKind};
+        use crate::guest_report::NvdrvCallEvent;
+use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -10312,5 +11854,423 @@ mod tests {
             .snapshot_as_view(Some(as_fd))
             .mapping_generation();
         assert!(snap_after_remap > snap_after_unmap);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "comprehensive Switch 2 native nvdrv ctrl-gpu, tsg-gpu, gpu, and as-gpu test"
+    )]
+    fn switch2_native_nvdrv_ctrl_tsg_gpu_and_as_ioctls() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[derive(Debug, Default)]
+        struct TsgRecordingBackend {
+            last_bound_tsg: AtomicU32,
+            last_bound_subctx: AtomicU32,
+        }
+
+        impl NvGpuChannelBackend for TsgRecordingBackend {
+            fn submit_gpfifo(
+                &mut self,
+                _channel_fd: i32,
+                _entries: &[u64],
+                _as_view: &OwnedNvGpuAsView,
+                _syncpoints: &mut SyncpointTable,
+                _gpu_time_ns: u64,
+            ) -> NvResult {
+                NvResult::Success
+            }
+
+            fn on_channel_tsg_bound(
+                &mut self,
+                _channel_fd: i32,
+                tsg_id: Option<u32>,
+                subcontext_id: u32,
+            ) {
+                self.last_bound_tsg
+                    .store(tsg_id.unwrap_or(0), Ordering::Relaxed);
+                self.last_bound_subctx
+                    .store(subcontext_id, Ordering::Relaxed);
+            }
+        }
+
+        let state = Arc::new(Mutex::new(NvDrvState::new()));
+        state
+            .lock()
+            .unwrap()
+            .attach_gpu_backend(Box::new(TsgRecordingBackend::default()));
+
+        // 1. Native GPU characteristics (0xD0 and 0xD8) and VSMS_MAPPING on /dev/nvhost-ctrl-gpu.
+        let ctrl_gpu_fd = state
+            .lock()
+            .unwrap()
+            .open_device_with_abi("/dev/nvhost-ctrl-gpu", true)
+            .expect("open ctrl-gpu");
+        let io_char_d0 = Ioctl::decode(0xC0E0_4705);
+        let io_char_d8 = Ioctl::decode(0xC0E8_4705);
+        let io_vsms = Ioctl::decode(0xC008_4713);
+
+        // Switch 1 (native_abi == false) rejects native characteristic ioctls.
+        let mut out_hdr_d0 = [0u8; 0xE0];
+        let mut out_d0 = [0u8; NATIVE_GPU_CHAR_SIZE];
+        let mut in_hdr_d0 = [0u8; 0xE0];
+        put_u64_le(&mut in_hdr_d0, 0, NATIVE_GPU_CHAR_SIZE as u64);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl3_with_abi(
+                    ctrl_gpu_fd,
+                    io_char_d0,
+                    &in_hdr_d0,
+                    &mut out_hdr_d0,
+                    &mut out_d0,
+                    false,
+                    None
+                )
+                .0,
+            NvResult::NotImplemented
+        );
+
+        // Switch 2 (native_abi == true, profile 0x808) returns GA10B characteristics.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl3_with_abi(
+                    ctrl_gpu_fd,
+                    io_char_d0,
+                    &in_hdr_d0,
+                    &mut out_hdr_d0,
+                    &mut out_d0,
+                    true,
+                    Some(0x808)
+                )
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&out_d0, 0x00), 0x170); // GA10B arch
+        assert_eq!(get_u32_le(&out_d0, 0x04), 0xE); // GA10B impl
+        assert_eq!(get_u32_le(&out_d0, 0x28), 0x1000); // big_page_size = 4 KiB
+        assert_eq!(get_u32_le(&out_d0, 0x3C), 0x808); // negotiated SM profile
+        assert_eq!(get_u32_le(&out_d0, 0x40), 0x808); // SPA profile
+        assert_eq!(get_u32_le(&out_d0, 0xB4), NATIVE_GPU_SUBCONTEXT_COUNT);
+        let flags = get_u64_le(&out_d0, 0x50);
+        assert_ne!(flags & (1u64 << 8), 0);
+        assert_ne!(flags & (1u64 << 35), 0);
+        assert_eq!((flags >> 40) & 0xF, 0xF);
+
+        let mut in_hdr_d8 = [0u8; 0xE8];
+        let mut out_hdr_d8 = [0u8; 0xE8];
+        let mut out_d8 = [0u8; EXTENDED_NATIVE_GPU_CHAR_SIZE];
+        put_u64_le(&mut in_hdr_d8, 0, EXTENDED_NATIVE_GPU_CHAR_SIZE as u64);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl3_with_abi(
+                    ctrl_gpu_fd,
+                    io_char_d8,
+                    &in_hdr_d8,
+                    &mut out_hdr_d8,
+                    &mut out_d8,
+                    true,
+                    Some(0x807)
+                )
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(get_u32_le(&out_d8, 0x3C), 0x807);
+
+        let vsms_hdr = [0u8; 8];
+        let mut vsms_out = [0u8; 32];
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl3_with_abi(
+                    ctrl_gpu_fd,
+                    io_vsms,
+                    &vsms_hdr,
+                    &mut [0u8; 8],
+                    &mut vsms_out,
+                    true,
+                    Some(0x807)
+                )
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(&vsms_out[0..8], &[0, 0, 0, 0, 0, 1, 0, 1]);
+
+        // 2. /dev/nvhost-tsg-gpu bind / bind_ex / timeslice / unbind + Ampere classes & QueryEvent(7).
+        let tsg_fd = state
+            .lock()
+            .unwrap()
+            .open_device_with_abi("/dev/nvhost-tsg-gpu", true)
+            .expect("open tsg");
+        let gpu_fd = state
+            .lock()
+            .unwrap()
+            .open_device_with_abi("/dev/nvhost-gpu", true)
+            .expect("open gpu");
+        let as_fd = state
+            .lock()
+            .unwrap()
+            .open_device_with_abi("/dev/nvhost-as-gpu", true)
+            .expect("open as");
+        assert_eq!(state.lock().unwrap().as_init_native(as_fd), NvResult::Success);
+
+        // QueryEvent(7) succeeds on native ABI, fails on legacy Switch 1 fd.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .validate_query_event_with_abi(gpu_fd, 7, true),
+            Ok(false)
+        );
+        let legacy_gpu_fd = state
+            .lock()
+            .unwrap()
+            .open_device("/dev/nvhost-gpu")
+            .expect("open legacy gpu");
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .validate_query_event_with_abi(legacy_gpu_fd, 7, false),
+            Err(NvResult::BadParameter)
+        );
+
+        // AllocObjCtx accepts Ampere/Turing classes (0xC797, 0xC7C0, 0xC7B5, 0xC56F).
+        let io_alloc_obj = Ioctl::decode(make_ioctl(b'H', 0x09, 16, true, true));
+        for class_num in [0xC797_u32, 0xC7C0, 0xC7B5, 0xC56F] {
+            let mut obj_in = [0u8; 16];
+            let mut obj_out = [0u8; 16];
+            put_u32_le(&mut obj_in, 0, class_num);
+            assert_eq!(
+                state
+                    .lock()
+                    .unwrap()
+                    .dispatch_ioctl1_with_abi(
+                        &state,
+                        gpu_fd,
+                        io_alloc_obj,
+                        &obj_in,
+                        &mut obj_out,
+                        0,
+                        true
+                    )
+                    .0,
+                NvResult::Success,
+                "class {class_num:#x} should succeed on Switch 2"
+            );
+        }
+
+        // AllocGpfifoEx + SetPreemptionModes (0xC008481F): valid (1, 2) ok, invalid (2, 2) -> NotSupported.
+        let mut gpfifo_in = [0u8; 32];
+        put_u32_le(&mut gpfifo_in, 0, 16);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    gpu_fd,
+                    Ioctl::decode(make_ioctl(b'H', 0x1A, 32, true, true)),
+                    &gpfifo_in,
+                    &mut [0u8; 32],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
+        let mut preempt_in = [0u8; 8];
+        put_u32_le(&mut preempt_in, 0, 1);
+        put_u32_le(&mut preempt_in, 4, 2);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    gpu_fd,
+                    Ioctl::decode(0xC008_481F),
+                    &preempt_in,
+                    &mut [0u8; 8],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
+        put_u32_le(&mut preempt_in, 0, 2);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    gpu_fd,
+                    Ioctl::decode(0xC008_481F),
+                    &preempt_in,
+                    &mut [0u8; 8],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::NotSupported
+        );
+
+        // TSG SET_TIMESLICE + BIND_CHANNEL_EX (subcontext 3 valid, subcontext 64 invalid) + UNBIND.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    tsg_fd,
+                    Ioctl::decode(0xC004_5408),
+                    &2000u32.to_le_bytes(),
+                    &mut [0u8; 4],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
+        let mut bind_ex = [0u8; 24];
+        put_i32_le(&mut bind_ex, 0, gpu_fd);
+        put_u32_le(&mut bind_ex, 4, 3);
+        let (bind_rc, _, _, _, tsg_notify) = state.lock().unwrap().dispatch_ioctl1_with_abi(
+            &state,
+            tsg_fd,
+            Ioctl::decode(0xC018_540B),
+            &bind_ex,
+            &mut [0u8; 24],
+            0,
+            true,
+        );
+        assert_eq!(bind_rc, NvResult::Success);
+        let (chan, tsg_id_opt, subctx) = tsg_notify.expect("tsg notify");
+        assert_eq!(chan, gpu_fd);
+        assert!(tsg_id_opt.is_some());
+        assert_eq!(subctx, 3);
+        assert_eq!(state.lock().unwrap().channel_tsg_id(gpu_fd), tsg_id_opt);
+
+        // Out-of-range subcontext (>= 64) rejected.
+        put_u32_le(&mut bind_ex, 4, NATIVE_GPU_SUBCONTEXT_COUNT);
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    tsg_fd,
+                    Ioctl::decode(0xC018_540B),
+                    &bind_ex,
+                    &mut [0u8; 24],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::BadParameter
+        );
+
+        // Unbind clears channel_tsg_id.
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    tsg_fd,
+                    Ioctl::decode(0xC004_5402),
+                    &gpu_fd.to_le_bytes(),
+                    &mut [0u8; 4],
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
+        assert_eq!(state.lock().unwrap().channel_tsg_id(gpu_fd), None);
+
+        // 3. /dev/nvhost-as-gpu ModifyKind (0x0C) and NativeRemap (0x0D) with kind downgrade writeback.
+        let mem_id = {
+            let mut s = state.lock().unwrap();
+            let id = s.nvmap_mut().create_handle_u64(0x2_0000).expect("nvmap");
+            assert_eq!(s.nvmap_mut().alloc_native(id, 0x10_0000), NvResult::Success);
+            id
+        };
+        let (va_start, _) = state.lock().unwrap().as_va_bounds(as_fd).expect("va bounds");
+        let sparse_va = (va_start + 0x10_0000) & !0xFFFF;
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .as_reserve_native_sparse_4k(as_fd, sparse_va, 0x2_0000),
+            NvResult::Success
+        );
+        // NativeRemap cmd 0x0D: 40-byte entry mapping 64 KiB page with downgrade kind (0x08 -> 0x06).
+        let mut remap_in = [0u8; NATIVE_REMAP_ENTRY_SIZE];
+        let mut remap_out = [0u8; NATIVE_REMAP_ENTRY_SIZE];
+        put_u32_le(&mut remap_in, 0, 0x1004); // 4K flag + cacheable
+        remap_in[4..6].copy_from_slice(&0x08u16.to_le_bytes()); // requested kind -> downgrades to fallback 0x06
+        remap_in[6..8].copy_from_slice(&0x06u16.to_le_bytes()); // fallback_kind
+        put_u32_le(&mut remap_in, 8, mem_id);
+        put_u64_le(&mut remap_in, 16, 0);
+        put_u64_le(&mut remap_in, 24, sparse_va >> 12);
+        put_u64_le(&mut remap_in, 32, 16); // 16 * 4 KiB = 64 KiB
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    as_fd,
+                    Ioctl::decode(make_ioctl(
+                        b'A',
+                        0x0D,
+                        u16::try_from(NATIVE_REMAP_ENTRY_SIZE).unwrap(),
+                        true,
+                        true,
+                    )),
+                    &remap_in,
+                    &mut remap_out,
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
+        // Selected kind written back into fallback_kind (offset 6).
+        assert_eq!(u16::from_le_bytes([remap_out[6], remap_out[7]]), 0x06);
+
+        // ModifyKind cmd 0x0C updates kind to 0x00 (pitch linear).
+        let mut mod_in = [0u8; 32];
+        let mut mod_out = [0u8; 32];
+        mod_in[0..2].copy_from_slice(&0x0000u16.to_le_bytes()); // compressed_kind
+        mod_in[2..4].copy_from_slice(&0x0000u16.to_le_bytes()); // uncompressed_kind
+        put_u64_le(&mut mod_in, 8, 0); // buffer_offset
+        put_u64_le(&mut mod_in, 16, 0x1_0000); // size
+        put_u64_le(&mut mod_in, 24, sparse_va); // mapping_base
+        assert_eq!(
+            state
+                .lock()
+                .unwrap()
+                .dispatch_ioctl1_with_abi(
+                    &state,
+                    as_fd,
+                    Ioctl::decode(make_ioctl(b'A', 0x0C, 32, true, true)),
+                    &mod_in,
+                    &mut mod_out,
+                    0,
+                    true
+                )
+                .0,
+            NvResult::Success
+        );
     }
 }

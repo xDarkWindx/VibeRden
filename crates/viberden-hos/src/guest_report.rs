@@ -5,7 +5,7 @@
 //! when a game runs for seconds without presenting a frame), so the session log names the stuck
 //! thread instead of only the stop reason. Capturing only reads guest state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use viberden_types::{GuestVAddr, KernelObjectHandle};
 use crate::kernel_objects::{KObject, KThread, ThreadState};
 use crate::memory_types::{MemoryPermission, MemoryState};
 use crate::result::ResultCode;
-use crate::svc::KernelState;
+use crate::svc::{FailedSvcEvent, KernelState, RecentSvcEvent};
 
 /// Maximum frames walked per thread. Frame records are guest data and may form a cycle.
 pub const MAX_BACKTRACE_FRAMES: usize = 32;
@@ -41,16 +41,68 @@ pub struct ServiceCallCounters {
     pub last_failure: ResultCode,
 }
 
+/// Maximum recent chronological service calls retained per session.
+const MAX_RECENT_CALLS: usize = 16;
+/// Maximum recent `nvdrv` device/ioctl operations retained per session.
+const MAX_RECENT_NVDRV: usize = 24;
+/// Maximum distinct non-success `nvdrv` operations retained per session.
+const MAX_FAILED_NVDRV: usize = 16;
+
+/// One `nvdrv` device or ioctl operation recorded for crash diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NvdrvCallEvent {
+    /// Operation tag (`"open"`, `"ioctl1"`, `"ioctl2"`, `"ioctl3"`, `"close"`, `"query_event"`).
+    pub op: &'static str,
+    /// Device path opened or targeted by `fd`.
+    pub device: String,
+    /// `nvdrv` file descriptor (`-1` on failed open).
+    pub fd: i32,
+    /// Raw ioctl command word (or event id for `query_event`, `0` for `open`/`close`).
+    pub ioctl: u32,
+    /// Input buffer byte length.
+    pub in_len: usize,
+    /// Output buffer byte length (or inline output length sum).
+    pub out_len: usize,
+    /// Raw `NvResult` code (`0` = success).
+    pub result: u32,
+}
+
 /// Per-command service call counters owned by the IPC router.
 #[derive(Debug, Clone, Default)]
 pub struct ServiceCallStats {
     entries: BTreeMap<(&'static str, u32), ServiceCallCounters>,
+    recent: VecDeque<(&'static str, u32, ResultCode)>,
+    recent_nvdrv: VecDeque<NvdrvCallEvent>,
+    failed_nvdrv: Vec<NvdrvCallEvent>,
     untracked_calls: u64,
 }
 
 impl ServiceCallStats {
+    /// Records one `nvdrv` operation into the bounded chronological and failure rings.
+    pub fn record_nvdrv(&mut self, event: NvdrvCallEvent) {
+        if event.result != 0 && self.failed_nvdrv.len() < MAX_FAILED_NVDRV {
+            let dup = self.failed_nvdrv.iter().any(|e| {
+                e.op == event.op
+                    && e.device == event.device
+                    && e.ioctl == event.ioctl
+                    && e.result == event.result
+            });
+            if !dup {
+                self.failed_nvdrv.push(event.clone());
+            }
+        }
+        if self.recent_nvdrv.len() >= MAX_RECENT_NVDRV {
+            let _ = self.recent_nvdrv.pop_front();
+        }
+        self.recent_nvdrv.push_back(event);
+    }
+
     /// Counts one dispatched request and its result.
     pub fn record(&mut self, interface: &'static str, cmd_id: u32, result: ResultCode) {
+        if self.recent.len() >= MAX_RECENT_CALLS {
+            let _ = self.recent.pop_front();
+        }
+        self.recent.push_back((interface, cmd_id, result));
         let key = (interface, cmd_id);
         if self.entries.len() >= MAX_TRACKED_CALLS && !self.entries.contains_key(&key) {
             self.untracked_calls = self.untracked_calls.saturating_add(1);
@@ -176,6 +228,20 @@ pub struct GuestSnapshot {
     pub busiest_calls: Vec<ServiceCallLine>,
     /// Service commands that returned failures.
     pub failing_calls: Vec<ServiceCallLine>,
+    /// Most recent service calls in chronological order.
+    recent_calls: Vec<(&'static str, u32, ResultCode)>,
+    /// Most recent `nvdrv` operations in chronological order.
+    recent_nvdrv: Vec<NvdrvCallEvent>,
+    /// Distinct non-success `nvdrv` operations.
+    failed_nvdrv: Vec<NvdrvCallEvent>,
+    /// Recorded non-success SVCs (`imm`, `result`, `detail`).
+    failed_svcs: Vec<FailedSvcEvent>,
+    /// Most recent SVC calls in chronological order.
+    recent_svcs: Vec<RecentSvcEvent>,
+    /// Instruction words sampled around the active thread's `pc` (`(va, word)`).
+    code_words: Vec<(u64, u32)>,
+    /// Printable ASCII string previews pointed to by active-thread GPRs at capture time.
+    reg_strings: Vec<(usize, u64, String)>,
 }
 
 impl GuestSnapshot {
@@ -218,12 +284,27 @@ impl GuestSnapshot {
                     .collect(),
             });
         }
+        let reg_strings = active_regs
+            .as_ref()
+            .map(|(_, regs)| sample_register_strings(mem, regs))
+            .unwrap_or_default();
+        let code_words = active_regs
+            .as_ref()
+            .map(|(_, regs)| sample_code_words(mem, regs.pc))
+            .unwrap_or_default();
         Self {
             tick: kernel.system_tick(),
             threads,
             active: active_regs,
             busiest_calls: calls.top_by(|c| c.calls),
             failing_calls: calls.top_by(|c| c.failures),
+            recent_calls: calls.recent.iter().copied().collect(),
+            recent_nvdrv: calls.recent_nvdrv.iter().cloned().collect(),
+            failed_nvdrv: calls.failed_nvdrv.clone(),
+            failed_svcs: kernel.failed_svcs().to_vec(),
+            recent_svcs: kernel.recent_svcs().iter().copied().collect(),
+            code_words,
+            reg_strings,
         }
     }
 
@@ -280,8 +361,190 @@ impl GuestSnapshot {
                 out.push(line);
             }
         }
+        if let Some((_, regs)) = &self.active
+            && !self.code_words.is_empty()
+        {
+            let mut line = format!("[Guest][code] pc=0x{:x}", regs.pc);
+            for &(addr, word) in &self.code_words {
+                if addr == regs.pc {
+                    let _ = write!(line, " [0x{addr:x}:0x{word:08x}]");
+                } else {
+                    let _ = write!(line, " 0x{addr:x}:0x{word:08x}");
+                }
+            }
+            out.push(line);
+        }
+        for &(iface, cmd_id, res) in &self.recent_calls {
+            out.push(format!(
+                "[Guest][recent] {iface} cmd={cmd_id} result=0x{:x}",
+                res.raw()
+            ));
+        }
+        for ev in &self.failed_nvdrv {
+            out.push(format!(
+                "[Guest][nvdrv_err] op={} dev=\"{}\" fd={} ioctl=0x{:x} in={} out={} res=0x{:x}",
+                ev.op, ev.device, ev.fd, ev.ioctl, ev.in_len, ev.out_len, ev.result
+            ));
+        }
+        for ev in &self.recent_nvdrv {
+            out.push(format!(
+                "[Guest][nvdrv] op={} dev=\"{}\" fd={} ioctl=0x{:x} in={} out={} res=0x{:x}",
+                ev.op, ev.device, ev.fd, ev.ioctl, ev.in_len, ev.out_len, ev.result
+            ));
+        }
+        for ev in &self.failed_svcs {
+            out.push(format!(
+                "[Guest][svc_err] imm=0x{:02x} result=0x{:x} ({}-{}) detail=0x{:x}",
+                ev.imm,
+                ev.result.raw(),
+                ev.result.module(),
+                ev.result.description(),
+                ev.detail
+            ));
+        }
+        for ev in &self.recent_svcs {
+            out.push(format!(
+                "[Guest][recent_svc] imm=0x{:02x} arg0=0x{:x} arg1=0x{:x} result=0x{:x} out=0x{:x}",
+                ev.imm,
+                ev.arg0,
+                ev.arg1,
+                ev.result.raw(),
+                ev.out_val
+            ));
+        }
+        for &(idx, addr, ref text) in &self.reg_strings {
+            out.push(format!("[Guest][mem_str] x{idx}@0x{addr:x}=\"{text}\""));
+        }
         out
     }
+}
+
+fn sample_code_words(mem: &mut dyn GuestMemoryAccess, pc: u64) -> Vec<(u64, u32)> {
+    let base = pc & !3u64;
+    let mut out = Vec::with_capacity(6);
+    for delta in [-8_i64, -4, 0, 4, 8, 12] {
+        let Some(addr) = base.checked_add_signed(delta) else {
+            continue;
+        };
+        let mut buf = [0u8; 4];
+        if mem.read_bytes(GuestVAddr::new(addr), &mut buf).is_ok() {
+            out.push((addr, u32::from_le_bytes(buf)));
+        }
+    }
+    out
+}
+
+fn read_printable_cstr(mem: &mut dyn GuestMemoryAccess, addr: u64) -> Option<String> {
+    if !(0x10000..=0x0000_007F_FFFF_FFFF).contains(&addr) {
+        return None;
+    }
+    let mut buf = [0_u8; 160];
+    let mut len = 0usize;
+    for (i, slot) in buf.iter_mut().enumerate() {
+        let mut b = [0_u8; 1];
+        if mem
+            .read_bytes(GuestVAddr::new(addr.wrapping_add(i as u64)), &mut b)
+            .is_err()
+        {
+            break;
+        }
+        if b[0] == 0 {
+            break;
+        }
+        if !(0x20..=0x7E).contains(&b[0]) && b[0] != b'\n' && b[0] != b'\r' && b[0] != b'\t' {
+            break;
+        }
+        *slot = b[0];
+        len = i.saturating_add(1);
+    }
+    if len < 4 {
+        return None;
+    }
+    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    Some(
+        s.replace('\n', "\\n")
+            .replace('\r', "\\r")
+            .replace('\t', "\\t"),
+    )
+}
+
+fn sample_register_strings(
+    mem: &mut dyn GuestMemoryAccess,
+    regs: &ThreadRegisters,
+) -> Vec<(usize, u64, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (idx, &val) in regs.gprs.iter().enumerate() {
+        if let Some(s) = read_printable_cstr(mem, val) {
+            if seen.insert(val) {
+                out.push((idx, val, s));
+            }
+            continue;
+        }
+        // Check 1-level pointer indirection (e.g. C++ exception/string wrapper) at offsets 0..=32.
+        if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&val) && (val & 7) == 0 {
+            for off in [0_u64, 8, 16, 24, 32] {
+                let mut ptr_bytes = [0_u8; 8];
+                if mem
+                    .read_bytes(GuestVAddr::new(val.wrapping_add(off)), &mut ptr_bytes)
+                    .is_ok()
+                {
+                    let ptr = u64::from_le_bytes(ptr_bytes);
+                    if let Some(s) = read_printable_cstr(mem, ptr) {
+                        if seen.insert(ptr) {
+                            out.push((idx, ptr, s));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Scan the top 1 KiB of the active thread stack for C-string pointers (va_list / exception objects).
+    if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&regs.sp) && (regs.sp & 7) == 0 {
+        let mut stack_hits = 0usize;
+        for step in 0..128_u64 {
+            if stack_hits >= 24 {
+                break;
+            }
+            let slot_va = regs.sp.wrapping_add(step.saturating_mul(8));
+            let mut ptr_bytes = [0_u8; 8];
+            if mem
+                .read_bytes(GuestVAddr::new(slot_va), &mut ptr_bytes)
+                .is_err()
+            {
+                break;
+            }
+            let ptr = u64::from_le_bytes(ptr_bytes);
+            if let Some(s) = read_printable_cstr(mem, ptr)
+                && seen.insert(ptr)
+            {
+                out.push((100 + usize::try_from(step).unwrap_or(0), ptr, s));
+                stack_hits = stack_hits.saturating_add(1);
+                continue;
+            }
+            // Check 1-level pointer indirection inside exception/string structs on the stack.
+            if (0x10000..=0x0000_007F_FFFF_FFFF).contains(&ptr) && (ptr & 7) == 0 {
+                for off in [8_u64, 16, 24, 32] {
+                    let mut inner_bytes = [0_u8; 8];
+                    if mem
+                        .read_bytes(GuestVAddr::new(ptr.wrapping_add(off)), &mut inner_bytes)
+                        .is_ok()
+                    {
+                        let inner = u64::from_le_bytes(inner_bytes);
+                        if let Some(s) = read_printable_cstr(mem, inner)
+                            && seen.insert(inner)
+                        {
+                            out.push((200 + usize::try_from(step).unwrap_or(0), inner, s));
+                            stack_hits = stack_hits.saturating_add(1);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Hand-off between the host, which asks for snapshots, and the runner, which owns the guest.

@@ -1280,6 +1280,65 @@ impl KPageTable {
         })
     }
 
+    /// Updates the Switch 2 `GPU_ACCESSIBLE` (`0x20`) memory attribute (`svcSetGpuMemoryAttribute`,
+    /// SVC `0x80`), enforcing `(value & !mask) == 0` and `((mask | value) & !0x20) == 0`.
+    pub fn set_gpu_memory_attribute(
+        &mut self,
+        addr: GuestVAddr,
+        size: ByteLen,
+        mask: MemoryAttribute,
+        value: MemoryAttribute,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let gpu_bit = MemoryAttribute::GPU_ACCESSIBLE.raw();
+        if (value.raw() & !mask.raw()) != 0 || ((mask.raw() | value.raw()) & !gpu_bit) != 0 {
+            return Err(PageTableError::InvalidAttributeCombination { mask, value });
+        }
+
+        let (start, end) = self.validate_page_aligned_range(addr, size)?;
+        let runs = self.collect_mapped_runs(start, end)?;
+        for run in &runs {
+            if !run.region.state.can_change_attribute()
+                || (run.region.attribute.raw() & ATTR_CHANGE_FORBIDDEN_ATTRS) != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory { addr, len: size });
+            }
+        }
+
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(self.boundary_split_growth(start, end));
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(start, end);
+
+        let mut va_updates = Vec::with_capacity(runs.len());
+        let mut physical_stamps = Vec::with_capacity(runs.len());
+        for run in &runs {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.attribute = entry.attribute.without(mask).with(value);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: run.region.permission,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(start, end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
     /// Maps an existing shared-memory backing `[paddr, paddr + size)` at `[addr, addr + size)`
     /// as [`MemoryState::Shared`], advancing [`MappingEpochClock`] and returning the
     /// [`MappingChangeBatch`] to publish.

@@ -25,6 +25,8 @@ use crate::ipc::{
 };
 use crate::result::ResultCode;
 use crate::services::acc::DEFAULT_USER_ID;
+use crate::services::graphics_supervisor::GraphicsSupervisor;
+use crate::services::nvdrv::NvDrvState;
 use crate::services::set::LANG_EN_US;
 use crate::services::stubs::ApmState;
 use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
@@ -351,8 +353,18 @@ pub struct AppletState {
     pub vi_state: Arc<Mutex<ViState>>,
     /// Shared per-session APM state updated by `ICommonStateGetter::SetCpuBoostMode`.
     pub apm_state: Arc<Mutex<ApmState>>,
+    /// Shared per-session `nvdrv` state wired into Switch 2 `IGraphicsSupervisor`.
+    nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     /// Most recent error code parsed from Error Applet (`0x1000`) input storage.
     pub last_error_applet_code: Option<u32>,
+    /// Whether graphics-scale-change notifications are enabled
+    /// (`IGraphicsScalingParametersFunctions::SetGraphicsScaleChangedNotificationEnabled`).
+    pub graphics_scale_changed_notification_enabled: bool,
+    /// Whether CPU overclock is enabled (`IPerformanceFunctions::SetCpuOverclockEnabled`).
+    pub cpu_overclock_enabled: bool,
+    /// Whether RTC screen-sharing audio is enabled
+    /// (`ISelfController::SetRtcScreenSharingAudioEnabled`).
+    pub rtc_screen_sharing_audio_enabled: bool,
 }
 
 impl Default for AppletState {
@@ -463,8 +475,40 @@ impl AppletState {
             },
             vi_state,
             apm_state,
+            nvdrv_state: None,
             last_error_applet_code: None,
+            graphics_scale_changed_notification_enabled: false,
+            cpu_overclock_enabled: false,
+            rtc_screen_sharing_audio_enabled: false,
         }
+    }
+
+    /// Creates a deterministic default [`AppletState`] sharing `vi_state`, `apm_state`, and
+    /// `nvdrv_state` (required so Switch 2 `ISelfController::GetGraphicsSupervisor` shares
+    /// syncpoints, `nvmap`, and GPU address spaces with `nvdrv:*`).
+    #[must_use]
+    pub fn with_shared_and_nvdrv(
+        vi_state: Arc<Mutex<ViState>>,
+        apm_state: Arc<Mutex<ApmState>>,
+        nvdrv_state: Arc<Mutex<NvDrvState>>,
+    ) -> Self {
+        let mut state = Self::with_shared(vi_state, apm_state);
+        state.nvdrv_state = Some(nvdrv_state);
+        state
+    }
+
+    /// Binds a shared [`NvDrvState`] to this [`AppletState`] for Switch 2 `IGraphicsSupervisor`.
+    pub fn set_nvdrv_state(&mut self, nvdrv_state: Arc<Mutex<NvDrvState>>) {
+        self.nvdrv_state = Some(nvdrv_state);
+    }
+
+    /// Returns a cloned handle to the shared [`NvDrvState`], lazily creating one if unbound.
+    #[must_use]
+    pub fn nvdrv_state(&mut self) -> Arc<Mutex<NvDrvState>> {
+        Arc::clone(
+            self.nvdrv_state
+                .get_or_insert_with(|| Arc::new(Mutex::new(NvDrvState::new()))),
+        )
     }
 
     /// Updates the applet operation mode and aligns [`AppletPerformanceMode`]
@@ -569,6 +613,11 @@ pub const APPLICATION_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 10,
+        name: "GetProcessWindingController",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 11,
         name: "GetLibraryAppletCreator",
         status: ServiceCmdStatus::Implemented,
@@ -579,8 +628,90 @@ pub const APPLICATION_PROXY_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 40,
+        name: "GetPerformanceFunctions",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 60,
+        name: "GetGraphicsScalingParametersFunctions",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 1000,
         name: "GetDebugFunctions",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::IProcessWindingController`.
+pub const PROCESS_WINDING_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetLaunchReason",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "OpenCallingLibraryApplet",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 23,
+        name: "CancelWindingReservation",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::IPerformanceFunctions`.
+pub const PERFORMANCE_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "IsCpuOverclockEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "SetCpuOverclockEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `am::IGraphicsScalingParametersFunctions`.
+pub const GRAPHICS_SCALING_PARAMETERS_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "GetGraphicsScalingParameters",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1000,
+        name: "SetSupportingGraphicsScalingParametersForDebug",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1010,
+        name: "SetGpuQuotaForDebug",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1020,
+        name: "ClearGpuQuotaForDebug",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1030,
+        name: "SetScreenRatioForDebug",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1040,
+        name: "ClearScreenRatioForDebug",
+        status: ServiceCmdStatus::StubOk,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1050,
+        name: "SetGraphicsScaleChangedNotificationEnabled",
         status: ServiceCmdStatus::Implemented,
     },
 ];
@@ -984,6 +1115,26 @@ pub const SELF_CONTROLLER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "SetRecordVolumeMuted",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 230,
+        name: "Unknown230",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 240,
+        name: "Unknown240",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2000,
+        name: "GetGraphicsSupervisor",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2400,
+        name: "SetRtcScreenSharingAudioEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `am::IWindowController`.
@@ -1239,6 +1390,26 @@ pub const APPLICATION_FUNCTIONS_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 160,
         name: "GetHealthWarningDisappearedSystemEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 210,
+        name: "GetUnknownEvent210",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 320,
+        name: "GetScreenShotAndContinuousRecordingInitiallyEnabled",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 321,
+        name: "Unknown321",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 330,
+        name: "Unknown330",
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
@@ -1632,11 +1803,20 @@ impl ServiceHandler for ApplicationProxy {
                 self.service,
                 Arc::clone(&self.state),
             )),
+            10 => Box::new(ProcessWindingController::new(self.service)),
             11 => Box::new(LibraryAppletCreator::with_state(
                 self.service,
                 Arc::clone(&self.state),
             )),
             20 => Box::new(ApplicationFunctions::new(
+                self.service,
+                Arc::clone(&self.state),
+            )),
+            40 => Box::new(PerformanceFunctions::new(
+                self.service,
+                Arc::clone(&self.state),
+            )),
+            60 => Box::new(GraphicsScalingParametersFunctions::new(
                 self.service,
                 Arc::clone(&self.state),
             )),
@@ -2541,6 +2721,49 @@ impl ServiceHandler for SelfController {
                 &mut self.accumulated_suspended_tick_event,
                 ctx,
             ),
+            230 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok_raw(0_u16.to_le_bytes().to_vec())
+            }
+            240 => {
+                if read_u32_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            2000 => {
+                let (aruid, vi_state, nvdrv_state) = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    (guard.aruid, guard.vi_state(), guard.nvdrv_state())
+                };
+                let supervisor = GraphicsSupervisor::new(
+                    aruid,
+                    Arc::clone(&self.state),
+                    vi_state,
+                    nvdrv_state,
+                );
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopySession(Box::new(supervisor))],
+                    always_move_handles: false,
+                }
+            }
+            2400 => {
+                let Some(&flag) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.rtc_screen_sharing_audio_enabled = flag != 0;
+                }
+                IpcResponse::ok()
+            }
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -2571,6 +2794,159 @@ impl ServiceHandler for SelfController {
         if let Ok(mut vi_guard) = vi_state.lock() {
             for layer_id in layers {
                 let _ = vi_guard.destroy_managed_layer(layer_id);
+            }
+        }
+    }
+}
+
+/// Horizon OS `am::IProcessWindingController` sub-interface (`IApplicationProxy` cmd `10`).
+#[derive(Debug)]
+pub struct ProcessWindingController {
+    service: &'static str,
+}
+
+impl ProcessWindingController {
+    /// Creates an `am::IProcessWindingController` bound to `service`.
+    #[must_use]
+    pub const fn new(service: &'static str) -> Self {
+        Self { service }
+    }
+}
+
+impl ServiceHandler for ProcessWindingController {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IProcessWindingController"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        PROCESS_WINDING_CONTROLLER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => IpcResponse::ok_raw(0_u32.to_le_bytes().to_vec()),
+            11 => IpcResponse::err(ResultCode::KERNEL_NOT_FOUND),
+            23 => IpcResponse::ok(),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `am::IPerformanceFunctions` sub-interface (`IApplicationProxy` cmd `40`).
+#[derive(Debug)]
+pub struct PerformanceFunctions {
+    service: &'static str,
+    state: Arc<Mutex<AppletState>>,
+}
+
+impl PerformanceFunctions {
+    /// Creates an `am::IPerformanceFunctions` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
+        Self { service, state }
+    }
+}
+
+impl ServiceHandler for PerformanceFunctions {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IPerformanceFunctions"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        PERFORMANCE_FUNCTIONS_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let enabled = self
+                    .state
+                    .lock()
+                    .is_ok_and(|s| s.cpu_overclock_enabled);
+                IpcResponse::ok_raw(vec![u8::from(enabled)])
+            }
+            1 => {
+                let Some(&flag) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.cpu_overclock_enabled = flag != 0;
+                }
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `am::IGraphicsScalingParametersFunctions` sub-interface
+/// (`IApplicationProxy` cmd `60`).
+#[derive(Debug)]
+pub struct GraphicsScalingParametersFunctions {
+    service: &'static str,
+    state: Arc<Mutex<AppletState>>,
+}
+
+impl GraphicsScalingParametersFunctions {
+    /// Creates an `am::IGraphicsScalingParametersFunctions` bound to `service` and `state`.
+    #[must_use]
+    pub const fn new(service: &'static str, state: Arc<Mutex<AppletState>>) -> Self {
+        Self { service, state }
+    }
+}
+
+impl ServiceHandler for GraphicsScalingParametersFunctions {
+    fn service_name(&self) -> &'static str {
+        self.service
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IGraphicsScalingParametersFunctions"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        GRAPHICS_SCALING_PARAMETERS_FUNCTIONS_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            10 => {
+                let mut raw = Vec::with_capacity(12);
+                raw.extend_from_slice(&10_u32.to_le_bytes());
+                raw.extend_from_slice(&1_u32.to_le_bytes());
+                raw.extend_from_slice(&1_u32.to_le_bytes());
+                IpcResponse::ok_raw(raw)
+            }
+            1000 | 1010 | 1020 | 1030 | 1040 => {
+                ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+                IpcResponse::ok()
+            }
+            1050 => {
+                let Some(&flag) = req.raw_in.first() else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.graphics_scale_changed_notification_enabled = flag != 0;
+                }
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
             }
         }
     }
@@ -2727,6 +3103,7 @@ pub struct ApplicationFunctions {
     friend_invitation_event: Option<KernelObjectHandle>,
     notification_event: Option<KernelObjectHandle>,
     health_warning_event: Option<KernelObjectHandle>,
+    unknown_event_210: Option<KernelObjectHandle>,
 }
 
 impl ApplicationFunctions {
@@ -2740,6 +3117,7 @@ impl ApplicationFunctions {
             friend_invitation_event: None,
             notification_event: None,
             health_warning_event: None,
+            unknown_event_210: None,
         }
     }
     fn pop_storage_response(&self, data: Option<Vec<u8>>) -> IpcResponse {
@@ -3035,6 +3413,23 @@ impl ServiceHandler for ApplicationFunctions {
                 self.pop_storage_response(popped)
             }
             160 => CommonStateGetter::get_or_create_event(&mut self.health_warning_event, ctx),
+            210 => CommonStateGetter::get_or_create_event(&mut self.unknown_event_210, ctx),
+            // Switch 2 [20.0.0+] GetScreenShotAndContinuousRecordingInitiallyEnabled:
+            // Out<bool> out_screenshot_enabled, Out<bool> out_recording_enabled.
+            320 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                // ScreenshotPermission: 0 = Inherit, 1 = Enable, 2 = Disable.
+                let screenshot_enabled = guard.screenshot_permission != 2;
+                let recording_enabled = false;
+                IpcResponse::ok_raw(vec![
+                    u8::from(screenshot_enabled),
+                    u8::from(recording_enabled),
+                ])
+            }
+            // Switch 2 [20.0.0+] Unknown321 (Out<bool> = false) & Unknown330 (Out<u8> = 0).
+            321 | 330 => IpcResponse::ok_raw(vec![0u8]),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -3048,6 +3443,7 @@ impl ServiceHandler for ApplicationFunctions {
             &mut self.friend_invitation_event,
             &mut self.notification_event,
             &mut self.health_warning_event,
+            &mut self.unknown_event_210,
         ] {
             if let Some(obj_h) = slot.take() {
                 let _ = ctx.release_service_ref(obj_h);
@@ -8652,5 +9048,136 @@ mod tests {
         let out_bytes = mem.read_raw(BUF_B0_VA, 10);
         assert_eq!(out_bytes.get(0..4), Some(&0_u32.to_le_bytes()[..]));
         assert_eq!(out_bytes.get(4..9), Some(b"Hiaa\0".as_slice()));
+    }
+
+    #[test]
+    fn application_functions_nx2_screenshot_and_unknown_cmds_320_321_330() {
+        use crate::services::test_harness::resolve_move_session;
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH2);
+        let mut router = IpcRouter::new().unwrap();
+        let state = Arc::new(Mutex::new(AppletState::new()));
+        let s_clone = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("appletOE", move || {
+                Box::new(ApplicationProxyService::with_state(Arc::clone(&s_clone)))
+            })
+            .unwrap();
+        let (_gh, oe_sess) = open_direct_session(&mut kernel, &mut router, "appletOE");
+        let mut mem = MockGuestMem::new();
+
+        let proxy_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            oe_sess,
+            &mut mem,
+            &build_cmif_req(
+                true,
+                &[crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS],
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                &0_u64.to_le_bytes(),
+            ),
+        );
+        assert_eq!(proxy_resp.result, ResultCode::SUCCESS);
+        let proxy_sess = resolve_move_session(&kernel, proxy_resp.move_handles[0]);
+
+        let self_ctrl_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+        );
+        let self_ctrl = resolve_move_session(&kernel, self_ctrl_resp.move_handles[0]);
+        let app_funcs_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 20, &[]),
+        );
+        let app_funcs = resolve_move_session(&kernel, app_funcs_resp.move_handles[0]);
+
+        // Default cmd 320 -> screenshot=true (1), recording=false (0).
+        let r320_default = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            app_funcs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 320, &[]),
+        );
+        assert_eq!(r320_default.result, ResultCode::SUCCESS);
+        assert_eq!(r320_default.raw_out.get(0..2), Some([1u8, 0u8].as_slice()));
+
+        // SetScreenShotPermission(Disable = 2) -> cmd 320 reports screenshot=false (0).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                self_ctrl,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &2_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let r320_disabled = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            app_funcs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 320, &[]),
+        );
+        assert_eq!(r320_disabled.result, ResultCode::SUCCESS);
+        assert_eq!(r320_disabled.raw_out.get(0..2), Some([0u8, 0u8].as_slice()));
+
+        // SetScreenShotPermission(Enable = 1) -> cmd 320 reports screenshot=true (1).
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                self_ctrl,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &1_u32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let r320_enabled = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            app_funcs,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 320, &[]),
+        );
+        assert_eq!(r320_enabled.result, ResultCode::SUCCESS);
+        assert_eq!(r320_enabled.raw_out.get(0..2), Some([1u8, 0u8].as_slice()));
+
+        // cmd 321 (Unknown321) -> false (0), cmd 330 (Unknown330) -> 0u8.
+        for cmd_id in [321_u32, 330_u32] {
+            let resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                app_funcs,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd_id, &[]),
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS);
+            assert_eq!(resp.raw_out.first().copied(), Some(0u8));
+        }
     }
 }

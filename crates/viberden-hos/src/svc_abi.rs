@@ -440,6 +440,9 @@ fn handle_svc_with_regs<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
         SvcId::SetMemoryAttribute => {
             handle_set_memory_attribute(spec, &ins, caller, ctx, kernel, host)
         }
+        SvcId::SetGpuMemoryAttribute => {
+            handle_set_gpu_memory_attribute(spec, &ins, caller, ctx, kernel, host)
+        }
         SvcId::MapMemory => handle_map_memory(spec, &ins, caller, ctx, kernel, host),
         SvcId::UnmapMemory => handle_unmap_memory(spec, &ins, caller, ctx, kernel, host),
         SvcId::QueryMemory => {
@@ -1130,7 +1133,7 @@ fn handle_break_svc<I: IpcBridge>(
         size,
         payload_u32,
     };
-    let _ = kernel.dispatch_svc(
+    let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::Break {
             reason: ev.reason,
@@ -1140,8 +1143,13 @@ fn handle_break_svc<I: IpcBridge>(
         },
         None,
     );
-    let _ = ipc.gaps_mut().mark_last_causal();
-    SvcOutcome::GuestBreak(ev)
+    match resp.effect {
+        SvcEffect::BreakTriggered(triggered) => {
+            let _ = ipc.gaps_mut().mark_last_causal();
+            SvcOutcome::GuestBreak(triggered)
+        }
+        _ => SvcOutcome::Continue,
+    }
 }
 
 fn handle_unimplemented_svc<R: SvcRegFile, I: IpcBridge>(
@@ -1296,6 +1304,31 @@ fn handle_set_memory_attribute<R: SvcRegFile, H: SvcHostOps>(
     let resp = kernel.dispatch_svc(
         caller,
         SvcRequest::SetMemoryAttribute {
+            addr: GuestVAddr::new(ins[0]),
+            size: ByteLen::new(ins[1]),
+            mask: MemoryAttribute::from_raw(as_u32(ins[2])),
+            value: MemoryAttribute::from_raw(as_u32(ins[3])),
+        },
+        None,
+    );
+    if let Some(batch) = resp.mapping_batch {
+        host.publish_batch(&batch)?;
+    }
+    write_svc_outputs(spec, ctx, &[u64::from(resp.result.raw())]);
+    Ok(SvcOutcome::Continue)
+}
+
+fn handle_set_gpu_memory_attribute<R: SvcRegFile, H: SvcHostOps>(
+    spec: &SvcAbiSpec,
+    ins: &[u64; 6],
+    caller: KernelObjectHandle,
+    ctx: &mut R,
+    kernel: &mut KernelState,
+    host: &mut H,
+) -> Result<SvcOutcome, H::Error> {
+    let resp = kernel.dispatch_svc(
+        caller,
+        SvcRequest::SetGpuMemoryAttribute {
             addr: GuestVAddr::new(ins[0]),
             size: ByteLen::new(ins[1]),
             mask: MemoryAttribute::from_raw(as_u32(ins[2])),

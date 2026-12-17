@@ -514,6 +514,17 @@ pub const SVC_ABI_TABLE: &[SvcAbiSpec] = &[
         ],
         outputs: OUT_RES,
     },
+    SvcAbiSpec {
+        id: SvcId::SetGpuMemoryAttribute,
+        a32_supported: false,
+        inputs: &[
+            SvcRegSlot::same(K_USIZE, 0),
+            SvcRegSlot::same(K_USIZE, 1),
+            SvcRegSlot::same(K_U32, 2),
+            SvcRegSlot::same(K_U32, 3),
+        ],
+        outputs: OUT_RES,
+    },
 ];
 
 #[expect(
@@ -946,8 +957,9 @@ mod tests {
 
     #[test]
     fn declarative_table_matches_vibeden_64from32_wrapper_fixture() {
-        assert_eq!(SVC_ABI_TABLE.len(), 53);
-        assert_eq!(VIBEDEN_64FROM32_FIXTURE.len(), SVC_ABI_TABLE.len());
+        assert_eq!(SVC_ABI_TABLE.len(), 54);
+        let a32_count = SVC_ABI_TABLE.iter().filter(|s| s.a32_supported).count();
+        assert_eq!(VIBEDEN_64FROM32_FIXTURE.len(), a32_count);
 
         for expected in VIBEDEN_64FROM32_FIXTURE {
             let spec = svc_abi_spec(expected.id).expect("every SvcId must be in SVC_ABI_TABLE");

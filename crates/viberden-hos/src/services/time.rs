@@ -475,6 +475,17 @@ fn write_context_slot(
     write_bytes(buf, base.saturating_add(16), &state.clock_source_id);
 }
 
+fn write_continuous_adjustment_slot(
+    buf: &mut [u8; TIME_SHARED_MEMORY_SIZE],
+    slot_is_one: bool,
+    uuid: &[u8; 16],
+) {
+    // `LockFreeAtomicType<ContinuousAdjustmentTimePoint>` at `0x0D0`: `u32 m_counter` + 4 B pad,
+    // followed by two `0x38`-byte slots (`0x0D8`, `0x110`), each with `clock_source_id` at `+0x28`.
+    let base: usize = if slot_is_one { 0x110 } else { 0x0D8 };
+    write_bytes(buf, base.saturating_add(0x28), uuid);
+}
+
 fn encode_shared_memory_transition(
     prev: SystemClockState,
     next: SystemClockState,
@@ -525,8 +536,11 @@ fn encode_shared_memory_transition(
     // 0x0C8: automatic_corrections (m_counter = 1, m_value = [0, 0], pad = [0, 0]).
     write_u32_le(&mut buf, TIME_SHM_AUTO_CORRECTION_OFFSET, 1);
 
-    // 0x0D0: continuous_adjustment_time_points (m_counter = 1, zeroed slots).
-    write_u32_le(&mut buf, TIME_SHM_CONTINUOUS_ADJUST_OFFSET, 1);
+    // 0x0D0: continuous_adjustment_time_points (LockFreeAtomicType<ContinuousAdjustmentTimePoint>,
+    // 0x38 B per slot; must carry the active steady `clock_source_id` or `clock_gettime` returns EAGAIN).
+    write_u32_le(&mut buf, TIME_SHM_CONTINUOUS_ADJUST_OFFSET, next.update_counter);
+    write_continuous_adjustment_slot(&mut buf, prev_slot_is_one, &prev.clock_source_id);
+    write_continuous_adjustment_slot(&mut buf, next_slot_is_one, &next.clock_source_id);
 
     buf
 }

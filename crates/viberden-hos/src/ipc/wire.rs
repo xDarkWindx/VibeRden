@@ -1393,6 +1393,15 @@ pub fn build_tipc_response_with_max_bytes(
     spec: &TipcResponseSpec<'_>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, WireError> {
+    build_tipc_response_with_type_and_max_bytes(CommandType::Invalid, spec, max_bytes)
+}
+
+/// Builds a TIPC response frame echoing `command_type` in word 0 (`CommandType::Tipc(cmd_id)`).
+pub fn build_tipc_response_with_type_and_max_bytes(
+    command_type: CommandType,
+    spec: &TipcResponseSpec<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
     let max_words = max_bytes / 4;
     let has_handles = !spec.copy_handles.is_empty() || !spec.move_handles.is_empty();
     let mut header_buf = [0u8; IPC_BUFFER_SIZE];
@@ -1439,7 +1448,7 @@ pub fn build_tipc_response_with_max_bytes(
     }
     let data_words = u16::try_from(data_words_usize).map_err(|_| WireError::ResponseTooLarge)?;
     let cmd_hdr = CommandHeader {
-        command_type: CommandType::Invalid,
+        command_type,
         num_buf_x: 0,
         num_buf_a: 0,
         num_buf_b: 0,

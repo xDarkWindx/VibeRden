@@ -20,7 +20,7 @@ use viberden_types::{
     ByteLen, GuestPAddr, GuestVAddr, Handle, KernelObjectHandle, SlotMap, TitleId, WriterId,
 };
 
-use crate::guest_report::ServiceCallStats;
+use crate::guest_report::{NvdrvCallEvent, ServiceCallStats};
 use crate::handle_table::{GuestHandle, ResolvedHandle};
 use crate::kernel_objects::{KObject, KSharedMemory, KTransferMemory};
 use crate::memory_types::MemoryPermission;
@@ -197,6 +197,9 @@ pub enum OutObject {
     /// Newly created HLE interface (becomes a `DomainObjectId` in domain sessions unless
     /// `always_move_handles == true`, otherwise becomes a new `KClientSession` move handle).
     Interface(Box<dyn ServiceHandler>),
+    /// Newly created HLE interface always materialized as a plain `KClientSession` and returned
+    /// via a **copy handle** slot (required by `ISelfController::GetGraphicsSupervisor`).
+    CopySession(Box<dyn ServiceHandler>),
 }
 
 impl fmt::Debug for OutObject {
@@ -206,6 +209,10 @@ impl fmt::Debug for OutObject {
             Self::MoveHandle(h) => f.debug_tuple("MoveHandle").field(h).finish(),
             Self::Interface(handler) => f
                 .debug_tuple("Interface")
+                .field(&handler.interface_name())
+                .finish(),
+            Self::CopySession(handler) => f
+                .debug_tuple("CopySession")
                 .field(&handler.interface_name())
                 .finish(),
         }
@@ -627,10 +634,12 @@ pub struct IpcContext<'a> {
     pending_time_commit: Option<PendingTimeClockCommit>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
     pending_storage_read: Option<PendingStorageRead>,
     pending_storage_write: Option<PendingStorageWrite>,
     direct_storage_write_bytes: u64,
     pending_stop_request: Option<SessionStopRequest>,
+    nvdrv_event: Option<NvdrvCallEvent>,
     input_lookup: Option<InputObjectLookup<'a>>,
     buffers_a_descs: &'a [BufferDescriptorABW],
     buffers_b_descs: &'a [BufferDescriptorABW],
@@ -717,6 +726,59 @@ impl IpcContext<'_> {
             dst,
             len,
         });
+    }
+
+    /// Defers a direct write into guest virtual memory to IPC Step 3 (outside `KernelLock`).
+    /// Only applied when the service response succeeds.
+    pub fn defer_guest_write(&mut self, address: GuestVAddr, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.pending_guest_writes.push((address, bytes));
+        }
+    }
+
+    /// Returns `true` when `[addr, addr + size)` is mapped in the current process page table.
+    #[must_use]
+    pub fn is_range_mapped(&self, addr: GuestVAddr, size: u64) -> bool {
+        if size == 0 || addr.get().checked_add(size).is_none() {
+            return false;
+        }
+        self.kernel
+            .page_table()
+            .translate_va(addr, ByteLen::new(size))
+            .is_ok()
+    }
+
+    /// Validates that `[addr, addr + size)` lies within the current process address space and
+    /// every mapped page carries `MemoryAttribute::GPU_ACCESSIBLE` (`0x20`).
+    pub fn validate_gpu_accessible_range(
+        &self,
+        addr: GuestVAddr,
+        size: u64,
+    ) -> Result<(), ResultCode> {
+        let Some(end) = addr.get().checked_add(size) else {
+            return Err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        };
+        if size == 0 || end > self.kernel.page_table().address_limit() {
+            return Err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+        }
+        let mut cur = addr.get();
+        while cur < end {
+            let (info, _page) = self.kernel.page_table().query_memory(GuestVAddr::new(cur));
+            if !info
+                .attribute
+                .contains(crate::memory_types::MemoryAttribute::GPU_ACCESSIBLE)
+            {
+                return Err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+            }
+            let Some(next) = info.base_address.get().checked_add(info.size.get()) else {
+                return Err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+            };
+            if next <= cur {
+                return Err(ResultCode::KERNEL_INVALID_CURRENT_MEMORY);
+            }
+            cur = next;
+        }
+        Ok(())
     }
 
     /// Records a typed session-level stop request (e.g. `fatal:u` or `ISelfController::Exit`).
@@ -827,6 +889,11 @@ impl IpcContext<'_> {
     /// Records an [`ServiceGapKind::UnknownNvdrvIoctl`] gap for `device_path` and `raw_ioctl`
     /// while preserving `gap_recorded_this_call = true` so `dispatch_service_call` does not clear
     /// the causal pointer when the outer CMIF reply returns `ResultCode::SUCCESS`.
+    /// Records one `nvdrv` device or ioctl outcome for session crash diagnostics.
+    pub fn record_nvdrv_event(&mut self, event: NvdrvCallEvent) {
+        self.nvdrv_event = Some(event);
+    }
+
     pub fn record_unknown_nvdrv_ioctl(
         &mut self,
         device_path: &str,
@@ -2529,11 +2596,14 @@ impl IpcRouter {
             Err(rc) => return PreparedIpcWriteback::error_only(rc),
         };
 
-        let out_buffers_b = collect_out_buffers_b(
+        let mut out_buffers_b = collect_out_buffers_b(
             &precopied.descriptors.buffers_b,
             invoked.response.out_buffers_b,
             &mut self.ipc_diag,
         );
+        if is_success {
+            out_buffers_b.extend(invoked.pending_guest_writes);
+        }
         let out_buffers_c = collect_out_buffers_c(
             &precopied.descriptors.buffers_c,
             invoked.response.out_buffers_c,
@@ -2543,6 +2613,7 @@ impl IpcRouter {
         let max_wire_reply = precopied.user_buffer_size.min(MAX_HIPC_WIRE_FRAME_BYTES);
         match encode_service_response(
             is_tipc,
+            cmd_id,
             is_domain,
             invoked.response.result,
             &invoked.response.raw_out,
@@ -2662,10 +2733,12 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
                 direct_storage_write_bytes: 0,
                 pending_stop_request: None,
+                nvdrv_event: None,
                 input_lookup: Some(InputObjectLookup {
                     handlers: &self.handlers,
                     domains: &self.domains,
@@ -2683,14 +2756,19 @@ impl IpcRouter {
                 pending_time_commit: ctx.pending_time_commit,
                 pending_gpu_submit: ctx.pending_gpu_submit,
                 pending_tmem_reads: ctx.pending_tmem_reads,
+                pending_guest_writes: ctx.pending_guest_writes,
                 pending_storage_read: ctx.pending_storage_read,
                 pending_storage_write: ctx.pending_storage_write,
                 direct_storage_write_bytes: ctx.direct_storage_write_bytes,
                 pending_stop_request: ctx.pending_stop_request,
+                nvdrv_event: ctx.nvdrv_event,
             }
         };
         self.call_stats
             .record(handler.interface_name(), cmd_id, output.response.result);
+        if let Some(ev) = output.nvdrv_event.clone() {
+            self.call_stats.record_nvdrv(ev);
+        }
         if let Ok(slot) = self.handlers.get_mut(hid) {
             slot.handler = Some(handler);
         }
@@ -2746,6 +2824,9 @@ impl IpcRouter {
                     sub_handler,
                     &mut out,
                 ),
+                OutObject::CopySession(sub_handler) => {
+                    self.materialize_copy_session(kernel, sub_handler, &mut out)
+                }
             };
 
             if let Err(rc) = step_res {
@@ -2773,7 +2854,7 @@ impl IpcRouter {
                     let _ = kernel.discard_uninserted_ipc_object(obj_h);
                 }
                 OutObject::MoveHandle(None) => {}
-                OutObject::Interface(mut sub_handler) => {
+                OutObject::Interface(mut sub_handler) | OutObject::CopySession(mut sub_handler) => {
                     let service_name = sub_handler.service_name();
                     let mut ctx = IpcContext {
                         kernel,
@@ -2787,10 +2868,12 @@ impl IpcRouter {
                         pending_time_commit: None,
                         pending_gpu_submit: None,
                         pending_tmem_reads: Vec::new(),
+                        pending_guest_writes: Vec::new(),
                         pending_storage_read: None,
                         pending_storage_write: None,
                         direct_storage_write_bytes: 0,
                         pending_stop_request: None,
+                        nvdrv_event: None,
                         input_lookup: None,
                         buffers_a_descs: &[],
                         buffers_b_descs: &[],
@@ -2827,10 +2910,12 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
                 direct_storage_write_bytes: 0,
                 pending_stop_request: None,
+                nvdrv_event: None,
                 input_lookup: None,
                 buffers_a_descs: &[],
                 buffers_b_descs: &[],
@@ -2878,6 +2963,59 @@ impl IpcRouter {
             out.move_handles_out.push(gh.raw());
             Ok(())
         }
+    }
+
+    fn materialize_copy_session(
+        &mut self,
+        kernel: &mut KernelState,
+        mut sub_handler: Box<dyn ServiceHandler>,
+        out: &mut MaterializedOutObjects,
+    ) -> Result<(), ResultCode> {
+        let sub_service_name = sub_handler.service_name();
+        if self.handlers.len() >= MAX_IPC_HANDLERS {
+            let mut ctx = IpcContext {
+                kernel,
+                registry: &mut self.registry,
+                gaps: &mut self.gaps,
+                sd_fs: &mut *self.sd_fs,
+                hid_shared_memory_paddr: self.hid_shared_memory_paddr,
+                time_shared_memory_paddr: self.time_shared_memory_paddr,
+                current_service_name: sub_service_name,
+                gap_recorded_this_call: false,
+                pending_time_commit: None,
+                pending_gpu_submit: None,
+                pending_tmem_reads: Vec::new(),
+                pending_guest_writes: Vec::new(),
+                pending_storage_read: None,
+                pending_storage_write: None,
+                direct_storage_write_bytes: 0,
+                pending_stop_request: None,
+                nvdrv_event: None,
+                input_lookup: None,
+                buffers_a_descs: &[],
+                buffers_b_descs: &[],
+                deferred_buffers_a: &[],
+            };
+            sub_handler.on_close(&mut ctx);
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        let Ok(sub_hid) = self.handlers.insert(RefCountedHandler {
+            refcount: 1,
+            handler: Some(sub_handler),
+        }) else {
+            return Err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        };
+        let (new_sess, gh) = match kernel.create_and_insert_ipc_session(sub_service_name) {
+            Ok(pair) => pair,
+            Err(rc) => {
+                self.release_handler(kernel, sub_hid);
+                return Err(rc);
+            }
+        };
+        self.sessions.insert(new_sess, SessionMode::Plain(sub_hid));
+        out.created_guest_handles.push(gh);
+        out.copy_handles_out.push(gh.raw());
+        Ok(())
     }
 
     fn rollback_writeback(
@@ -2942,10 +3080,12 @@ impl IpcRouter {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
                 direct_storage_write_bytes: 0,
                 pending_stop_request: None,
+                nvdrv_event: None,
                 input_lookup: None,
                 buffers_a_descs: &[],
                 buffers_b_descs: &[],
@@ -3292,10 +3432,12 @@ struct HandlerInvokeOutput {
     pending_time_commit: Option<PendingTimeClockCommit>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
     pending_storage_read: Option<PendingStorageRead>,
     pending_storage_write: Option<PendingStorageWrite>,
     direct_storage_write_bytes: u64,
     pending_stop_request: Option<SessionStopRequest>,
+    nvdrv_event: Option<NvdrvCallEvent>,
 }
 
 fn validate_streaming_guest_range(
@@ -3543,6 +3685,7 @@ fn resolve_incoming_handles<'a>(
 
 fn encode_service_response(
     is_tipc: bool,
+    cmd_id: u32,
     is_domain: bool,
     result: ResultCode,
     raw_out: &[u8],
@@ -3550,7 +3693,9 @@ fn encode_service_response(
     max_response_bytes: usize,
 ) -> Result<Vec<u8>, WireError> {
     if is_tipc {
-        wire::build_tipc_response_with_max_bytes(
+        let cmd_type = u16::try_from(cmd_id).map_or(CommandType::Invalid, CommandType::Tipc);
+        wire::build_tipc_response_with_type_and_max_bytes(
+            cmd_type,
             &TipcResponseSpec {
                 result,
                 raw_out,
@@ -5522,10 +5667,12 @@ mod tests {
                 pending_time_commit: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+                pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
                 direct_storage_write_bytes: 0,
                 pending_stop_request: None,
+                nvdrv_event: None,
                 input_lookup: None,
                 buffers_a_descs: &[],
                 buffers_b_descs: &[],

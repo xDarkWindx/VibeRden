@@ -1005,7 +1005,7 @@ impl KernelScheduler {
     /// Only these priorities are time-sliced; any other thread runs until it blocks or yields.
     pub(crate) fn rotate_preemption_priorities(&mut self, objects: &mut KernelObjectStore) {
         for core in 0..self.core_count {
-            let preemption_priority = if core == SYSTEM_CORE {
+            let preemption_priority = if self.core_count <= 4 && core == SYSTEM_CORE {
                 SYSTEM_CORE_PREEMPTION_PRIORITY
             } else {
                 APPLICATION_CORE_PREEMPTION_PRIORITY

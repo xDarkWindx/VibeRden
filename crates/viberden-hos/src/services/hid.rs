@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use viberden_types::{ByteLen, KernelObjectHandle};
 
+use crate::handle_table::ResolvedHandle;
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
     ServiceHandler,
@@ -1838,6 +1839,41 @@ pub const HID_SERVER_COMMANDS: &[ServiceCmdMeta] = &[
         name: "SetTouchScreenResolution",
         status: ServiceCmdStatus::Implemented,
     },
+    ServiceCmdMeta {
+        cmd_id: 214,
+        name: "SendNativeVibrationValues",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3110,
+        name: "RegisterJcmsMemory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3136,
+        name: "SetNmouseButtonConfigJoyLeftJcms",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3137,
+        name: "SetNmouseButtonConfigJoyRightJcms",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3138,
+        name: "SetMergedNmouseSourceTypes",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3139,
+        name: "RegisterNativeInputMemory",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3150,
+        name: "SetMouseLibraryVersion",
+        status: ServiceCmdStatus::Implemented,
+    },
 ];
 
 /// Static command table for `hid::IAppletResource`.
@@ -2010,6 +2046,7 @@ struct HidNpadConfigInner {
     unintended_home_protection: [bool; HID_NPAD_PLAYER_SLOT_COUNT],
     analog_stick_use_center_clamp: bool,
     capture_button_assignment: u64,
+    native_input_memories: Vec<NativeInputMemoryRegistration>,
 }
 
 impl Default for HidNpadConfigInner {
@@ -2033,6 +2070,7 @@ impl Default for HidNpadConfigInner {
             unintended_home_protection: [false; HID_NPAD_PLAYER_SLOT_COUNT],
             analog_stick_use_center_clamp: false,
             capture_button_assignment: 0,
+            native_input_memories: Vec::new(),
         }
     }
 }
@@ -2152,6 +2190,22 @@ const HID_FLAG_SEVEN_SIXAXIS_INITIALIZED: u8 = 1 << 3;
 const HID_FLAG_SEVEN_SIXAXIS_STARTED: u8 = 1 << 4;
 const HID_FLAG_GESTURE_ACTIVATED: u8 = 1 << 5;
 
+const MAX_NATIVE_INPUT_MEMORY_REGISTRATIONS: usize = 64;
+const MAX_NATIVE_INPUT_MEMORY_SIZE: u64 = 0x100_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NativeInputMemoryRegistration {
+    tmem_handle: KernelObjectHandle,
+    aruid: u64,
+    size: u64,
+    mode: u8,
+    parameter0: u32,
+    parameter1: u32,
+    parameter2: u32,
+    merged_source_types: u32,
+    jcms_button_configurations: [u64; 2],
+}
+
 /// Horizon OS `hid::IHidServer` service handler.
 #[derive(Debug)]
 pub struct HidServer {
@@ -2163,6 +2217,7 @@ pub struct HidServer {
     seven_sixaxis_timestamp_resets: u64,
     npad_style_update_event: Option<KernelObjectHandle>,
     sixaxis_lifo_shm: Option<KernelObjectHandle>,
+    owned_native_input_tmem: Vec<KernelObjectHandle>,
 }
 
 impl Default for HidServer {
@@ -2190,6 +2245,7 @@ impl HidServer {
             seven_sixaxis_timestamp_resets: 0,
             npad_style_update_event: None,
             sixaxis_lifo_shm: None,
+            owned_native_input_tmem: Vec::new(),
         }
     }
 
@@ -3282,6 +3338,271 @@ impl HidServer {
         }
         IpcResponse::ok()
     }
+
+    fn check_native_input_aruid(ctx: &IpcContext<'_>, aruid: u64) -> Result<(), ResultCode> {
+        if aruid == 0 || aruid == ctx.process_id() {
+            Ok(())
+        } else {
+            Err(ResultCode::from_raw(0x60A))
+        }
+    }
+
+    fn register_native_input_memory(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+        mode: u8,
+        parameter0: u32,
+        parameter1: u32,
+        parameter2: u32,
+        aruid: u64,
+        size: u64,
+    ) -> IpcResponse {
+        let eff_aruid = req.caller_pid.unwrap_or(aruid);
+        if eff_aruid != ctx.process_id() {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        }
+        let Some(ResolvedHandle::Object(obj_h)) = req.copy_handles.first().copied() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        let Some(tmem) = ctx.transfer_memory_info(obj_h) else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
+        };
+        if mode > 1 || size == 0 || size != tmem.size.get() || size > MAX_NATIVE_INPUT_MEMORY_SIZE {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
+        }
+        let Ok(mut guard) = self.shared.inner.lock() else {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        };
+        if guard.native_input_memories.len() >= MAX_NATIVE_INPUT_MEMORY_REGISTRATIONS {
+            return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+        }
+        if guard
+            .native_input_memories
+            .iter()
+            .any(|reg| reg.tmem_handle == obj_h)
+        {
+            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+        }
+        if let Err(rc) = ctx.acquire_service_ref(obj_h) {
+            return IpcResponse::err(rc);
+        }
+        guard
+            .native_input_memories
+            .push(NativeInputMemoryRegistration {
+                tmem_handle: obj_h,
+                aruid: eff_aruid,
+                size,
+                mode,
+                parameter0,
+                parameter1,
+                parameter2,
+                merged_source_types: 0,
+                jcms_button_configurations: [0; 2],
+            });
+        self.owned_native_input_tmem.push(obj_h);
+        IpcResponse::ok()
+    }
+
+    fn handle_nx2_native_input_cmd(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
+        const INVALID_FLAGS_LO: ResultCode = ResultCode::from_raw(0x0028_5ACA);
+        const INVALID_FLAGS_HI: ResultCode = ResultCode::from_raw(0x0028_5CCA);
+
+        match req.cmd_id {
+            138 | 3143 => {
+                let (Some(aruid), Some(_value)) =
+                    (read_u64_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            213 => {
+                if req.raw_in.len() < 32 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let Some(aruid) = read_u64_le(req.raw_in, 24) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            214 => {
+                if req.raw_in.len() < 16 {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                let flags = u16::from_le_bytes([req.raw_in[0], req.raw_in[1]]);
+                if flags != 0 && flags != 2 {
+                    return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+                }
+                self.handle_send_vibration_values(req)
+            }
+            220 => {
+                let (Some(_val), Some(aruid)) =
+                    (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok_raw(vec![0]),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3110 => {
+                let (Some(aruid), Some(size)) =
+                    (read_u64_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                self.register_native_input_memory(ctx, req, 1, 0, 0, 0, aruid, size)
+            }
+            3111 | 3131 => {
+                let Some(aruid) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3112 | 3113 => {
+                let (Some(flags), Some(aruid)) =
+                    (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if let Err(rc) = Self::check_native_input_aruid(ctx, aruid) {
+                    return IpcResponse::err(rc);
+                }
+                if (flags & 0xF8) != 0 {
+                    return IpcResponse::err(INVALID_FLAGS_LO);
+                }
+                if (flags & 0xFE00) != 0 {
+                    return IpcResponse::err(INVALID_FLAGS_HI);
+                }
+                IpcResponse::ok()
+            }
+            3132 | 3135 => {
+                let Some(aruid) = read_u64_le(req.raw_in, 8) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3133 => {
+                let Some(aruid) = read_u64_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok_raw(0_u64.to_le_bytes().to_vec()),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3136 | 3137 => {
+                let (Some(aruid), Some(config)) =
+                    (read_u64_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let eff_aruid = req.caller_pid.unwrap_or(aruid);
+                let side = usize::from(req.cmd_id == 3137);
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(reg) = guard
+                    .native_input_memories
+                    .iter_mut()
+                    .find(|r| r.aruid == eff_aruid && r.mode == 0)
+                else {
+                    return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+                };
+                reg.jcms_button_configurations[side] = config;
+                IpcResponse::ok()
+            }
+            3138 => {
+                let (Some(source_types), Some(aruid)) =
+                    (read_u32_le(req.raw_in, 0), read_u64_le(req.raw_in, 8))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if (source_types & !6) != 0 {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
+                }
+                let eff_aruid = req.caller_pid.unwrap_or(aruid);
+                let Ok(mut guard) = self.shared.inner.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(reg) = guard
+                    .native_input_memories
+                    .iter_mut()
+                    .find(|r| r.aruid == eff_aruid && r.mode == 0)
+                else {
+                    return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+                };
+                reg.merged_source_types = source_types;
+                IpcResponse::ok()
+            }
+            3139 => {
+                let (
+                    Some(&mode),
+                    Some(p0),
+                    Some(p1),
+                    Some(p2),
+                    Some(aruid),
+                    Some(size),
+                ) = (
+                    req.raw_in.first(),
+                    read_u32_le(req.raw_in, 4),
+                    read_u32_le(req.raw_in, 8),
+                    read_u32_le(req.raw_in, 12),
+                    read_u64_le(req.raw_in, 16),
+                    read_u64_le(req.raw_in, 24),
+                )
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                self.register_native_input_memory(ctx, req, mode, p0, p1, p2, aruid, size)
+            }
+            3150 => {
+                if read_u64_le(req.raw_in, 0).is_none() {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                }
+                IpcResponse::ok()
+            }
+            3140 | 3141 => {
+                let (Some(aruid), Some(_val)) =
+                    (read_u64_le(req.raw_in, 8), read_u64_le(req.raw_in, 16))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            3142 => {
+                let Some(aruid) = read_u64_le(req.raw_in, 16) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                match Self::check_native_input_aruid(ctx, aruid) {
+                    Ok(()) => IpcResponse::ok(),
+                    Err(rc) => IpcResponse::err(rc),
+                }
+            }
+            _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        }
+    }
 }
 
 impl ServiceHandler for HidServer {
@@ -3429,6 +3750,10 @@ impl ServiceHandler for HidServer {
                 }
                 IpcResponse::ok()
             }
+            // Switch 2 (NX2) native input / vibration commands.
+            138 | 213 | 214 | 220 | 3110..=3113 | 3131..=3133 | 3135..=3143 | 3150 => {
+                self.handle_nx2_native_input_cmd(ctx, req)
+            }
             // IsUsbFullKeyControllerEnabled (400): returns false.
             400 => IpcResponse::ok_raw(vec![0]),
             _ => {
@@ -3444,6 +3769,17 @@ impl ServiceHandler for HidServer {
         }
         if let Some(obj_h) = self.sixaxis_lifo_shm.take() {
             let _ = ctx.release_service_ref(obj_h);
+        }
+        let drained: Vec<KernelObjectHandle> = self.owned_native_input_tmem.drain(..).collect();
+        if !drained.is_empty() {
+            if let Ok(mut guard) = self.shared.inner.lock() {
+                guard
+                    .native_input_memories
+                    .retain(|reg| !drained.contains(&reg.tmem_handle));
+            }
+            for obj_h in drained {
+                let _ = ctx.release_service_ref(obj_h);
+            }
         }
     }
 }
@@ -7275,5 +7611,71 @@ mod tests {
             apply_hid_npad_sample_dirty_ranges(&mut short_buf, cfg, sample),
             ([None, None], false)
         );
+    }
+
+    #[test]
+    fn hid_nx2_native_input_commands_validate_aruid_and_flags() {
+        let mut env = HidTestEnv::new();
+        let pid = env.kernel.process_id();
+        let bad_aruid_rc = ResultCode::from_raw(0x60A);
+
+        // cmd 138 & 3143: (aruid, value)
+        for cmd_id in [138_u32, 3143] {
+            let mut ok_in = [0u8; 16];
+            ok_in[0..8].copy_from_slice(&pid.to_le_bytes());
+            assert_eq!(env.cmd(cmd_id, &ok_in).result, ResultCode::SUCCESS);
+            ok_in[0..8].copy_from_slice(&0xDEAD_BEEFu64.to_le_bytes());
+            assert_eq!(env.cmd(cmd_id, &ok_in).result, bad_aruid_rc);
+        }
+
+        // cmd 213: 32 bytes with aruid at offset 24
+        let mut in213 = [0u8; 32];
+        in213[24..32].copy_from_slice(&pid.to_le_bytes());
+        assert_eq!(env.cmd(213, &in213).result, ResultCode::SUCCESS);
+        in213[24..32].copy_from_slice(&999u64.to_le_bytes());
+        assert_eq!(env.cmd(213, &in213).result, bad_aruid_rc);
+
+        // cmd 220: (u32, aruid) -> bool(false)
+        let mut in220 = [0u8; 16];
+        in220[8..16].copy_from_slice(&pid.to_le_bytes());
+        let r220 = env.cmd(220, &in220);
+        assert_eq!(r220.result, ResultCode::SUCCESS);
+        assert_eq!(r220.raw_out.first().copied(), Some(0));
+
+        // cmd 3111, 3131, 3133
+        assert_eq!(env.cmd(3111, &0u64.to_le_bytes()).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(3131, &pid.to_le_bytes()).result, ResultCode::SUCCESS);
+        let r3133 = env.cmd(3133, &pid.to_le_bytes());
+        assert_eq!(r3133.result, ResultCode::SUCCESS);
+        assert_eq!(&r3133.raw_out[0..8], &0u64.to_le_bytes());
+
+        // cmd 3112 & 3113: valid flags (bits 0..2, 8) succeed; bits 3..7 -> 0x285ACA, bits 9..15 -> 0x285CCA.
+        for cmd_id in [3112_u32, 3113] {
+            let mut raw = [0u8; 16];
+            raw[0..4].copy_from_slice(&0x0107u32.to_le_bytes());
+            raw[8..16].copy_from_slice(&pid.to_le_bytes());
+            assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::SUCCESS);
+
+            raw[0..4].copy_from_slice(&0x0008u32.to_le_bytes());
+            assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::from_raw(0x0028_5ACA));
+
+            raw[0..4].copy_from_slice(&0x0200u32.to_le_bytes());
+            assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::from_raw(0x0028_5CCA));
+        }
+
+        // cmd 3132, 3135, 3140, 3141, 3142
+        let mut in16 = [0u8; 16];
+        in16[8..16].copy_from_slice(&pid.to_le_bytes());
+        assert_eq!(env.cmd(3132, &in16).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(3135, &in16).result, ResultCode::SUCCESS);
+
+        let mut in24 = [0u8; 24];
+        in24[8..16].copy_from_slice(&pid.to_le_bytes());
+        assert_eq!(env.cmd(3140, &in24).result, ResultCode::SUCCESS);
+        assert_eq!(env.cmd(3141, &in24).result, ResultCode::SUCCESS);
+
+        let mut in24_f = [0u8; 24];
+        in24_f[16..24].copy_from_slice(&pid.to_le_bytes());
+        assert_eq!(env.cmd(3142, &in24_f).result, ResultCode::SUCCESS);
     }
 }

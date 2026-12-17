@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use viberden_types::KernelObjectHandle;
+use viberden_types::{GuestVAddr, KernelObjectHandle};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
@@ -698,6 +698,8 @@ pub struct AudioState {
     ctl_active_target: u32,
     pcm_sink: Option<Arc<dyn AudioPcmSink>>,
     timeline: Option<AudioTimeline>,
+    nx2_sysmix_streams: BTreeMap<u32, Nx2SysmixStream>,
+    nx2_sysmix_next_id: u32,
 }
 
 impl Default for AudioState {
@@ -727,12 +729,21 @@ impl AudioState {
             ctl_active_target: 2,
             pcm_sink: None,
             timeline: None,
+            nx2_sysmix_streams: BTreeMap::new(),
+            nx2_sysmix_next_id: 1,
         }
     }
 
     /// Attaches an optional Layer 2 [`AudioPcmSink`] for PCM output observation.
     pub fn set_pcm_sink(&mut self, sink: Arc<dyn AudioPcmSink>) {
         self.pcm_sink = Some(sink);
+    }
+
+    /// Returns `(buffer_va, size, open, engaged)` for a Switch 2 `audsmx:u` stream by ID.
+    #[must_use]
+    pub fn nx2_sysmix_stream_info(&self, stream_id: u32) -> Option<(u64, u64, bool, bool)> {
+        let s = self.nx2_sysmix_streams.get(&stream_id)?;
+        Some((s.buffer, s.size, s.open, s.engaged))
     }
 
     /// Paces `audout` and `audren` events on the guest clock.
@@ -2948,6 +2959,872 @@ impl ServiceHandler for AudioIn {
     }
 }
 
+/// Switch 2 (`NX2`) sysmix minimum ring buffer size (`WriteIndexOffset + 4 = 0x1008`).
+pub const NX2_SYSMIX_MIN_BUFFER_SIZE: u64 = 0x1008;
+/// Switch 2 (`NX2`) sysmix base data offset inside a stream ring buffer (`0x1040`).
+pub const NX2_SYSMIX_DATA_OFFSET: u64 = 0x1040;
+/// Switch 2 (`NX2`) sysmix extended data offset increment when open flag bit 0 is set (`0x80`).
+pub const NX2_SYSMIX_DATA_OFFSET_EXTENDED: u64 = 0x80;
+/// Switch 2 (`NX2`) virtual audio device property block size (`0x228`).
+pub const NX2_AUDIO_PROPERTY_BLOCK_SIZE: usize = 0x228;
+const NX2_VIRTUAL_DEVICE_NAME: &str = "AudioVirtualOutput0";
+const NX2_SYSMIX_MAX_FRAMES: u32 = 48_000;
+const NX2_SYSMIX_MAX_CHANNELS: u32 = 8;
+
+/// Static command table for `auddmg:u::INx2AudioDeviceManagerService`.
+pub const NX2_AUDDMG_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "OpenVirtualDeviceManager",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `auddmg:u::INx2AudioVirtualDeviceManager`.
+pub const NX2_AUDDMG_MANAGER_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "ListVirtualOutputDevices",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 100,
+        name: "GetDefaultVirtualOutputDevice",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 300,
+        name: "IsVirtualOutputDeviceStreamFormatSupported",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 401,
+        name: "GetVirtualOutputDeviceProperties",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 500,
+        name: "AcquireVirtualOutputDeviceStateEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 700,
+        name: "AttachStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 800,
+        name: "DetachStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audsmx:u::INx2AudioSoundMixerService`.
+pub const NX2_AUDSMX_SERVICE_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 0,
+    name: "OpenUserSession",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+/// Static command table for `audsmx:u::INx2SysmixUserSession`.
+pub const NX2_AUDSMX_SESSION_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "CreateStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "EngageStreams",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "DisengageStreams",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Static command table for `audsmx:u::INx2SysmixStreamSession`.
+pub const NX2_AUDSMX_STREAM_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "OpenStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "CloseStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetStreamState",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetStreamGain",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 4,
+        name: "SetStreamGain",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 5,
+        name: "AcquireStreamStateChangeEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "ReleaseStreamStateChangeEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 7,
+        name: "AcquireStreamDataEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "ReleaseStreamDataEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 9,
+        name: "ClockStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 10,
+        name: "PrimeStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 11,
+        name: "PurgeStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 12,
+        name: "RenameStream",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+#[derive(Debug, Clone)]
+struct Nx2SysmixStream {
+    buffer: u64,
+    size: u64,
+    sample_type: u32,
+    channels: u32,
+    sample_rate: u32,
+    frames: u32,
+    data_offset: u64,
+    open: bool,
+    engaged: bool,
+    data_mode: u32,
+    data_threshold: i32,
+    gain: f32,
+    state_event: Option<KernelObjectHandle>,
+    data_event: Option<KernelObjectHandle>,
+}
+
+/// Returns the sample size in bytes for a Switch 2 sysmix sample type (`2 = PCM16`, `5 = f32`).
+#[must_use]
+pub const fn nx2_sysmix_sample_bytes(sample_type: u32) -> u32 {
+    match sample_type {
+        2 => 2,
+        5 => 4,
+        _ => 0,
+    }
+}
+
+/// Validates a Switch 2 `audsmx:u` ring-buffer address and size (`>= 0x1008`, 4-byte aligned, no wrap).
+#[must_use]
+pub const fn nx2_sysmix_buffer_usable(buffer: u64, size: u64) -> bool {
+    size >= NX2_SYSMIX_MIN_BUFFER_SIZE
+        && buffer.checked_add(size).is_some()
+        && buffer.is_multiple_of(4)
+}
+
+/// Validates Switch 2 `audsmx:u` `OpenStream` parameters against the ring-buffer size.
+#[must_use]
+pub const fn nx2_sysmix_open_valid(
+    sample_type: u32,
+    channels: u32,
+    frames: u32,
+    data_offset: u64,
+    buffer_size: u64,
+) -> bool {
+    if frames == 0 || frames > NX2_SYSMIX_MAX_FRAMES || channels == 0 || channels > NX2_SYSMIX_MAX_CHANNELS {
+        return false;
+    }
+    let bytes = nx2_sysmix_sample_bytes(sample_type);
+    if bytes == 0 {
+        return true;
+    }
+    let cap = (frames as u64).saturating_add(1);
+    let Some(frame_channels) = cap.checked_mul(channels as u64) else {
+        return false;
+    };
+    let Some(ring_bytes) = frame_channels.checked_mul(bytes as u64) else {
+        return false;
+    };
+    match data_offset.checked_add(ring_bytes) {
+        Some(total) => total <= buffer_size,
+        None => false,
+    }
+}
+
+fn nx2_copy_device_name(dst: &mut [u8], name: &str) {
+    let max_copy = AUDIO_DEVICE_NAME_SIZE.saturating_sub(1).min(dst.len());
+    let src = name.as_bytes();
+    let n = src.len().min(max_copy);
+    if let (Some(d), Some(s)) = (dst.get_mut(..n), src.get(..n)) {
+        d.copy_from_slice(s);
+    }
+}
+
+fn nx2_build_device_properties(requested_name: &[u8]) -> Vec<u8> {
+    let mut block = vec![0u8; NX2_AUDIO_PROPERTY_BLOCK_SIZE];
+    let name_len = requested_name
+        .len()
+        .min(AUDIO_DEVICE_NAME_SIZE.saturating_sub(1));
+    if let (Some(d), Some(s)) = (block.get_mut(..name_len), requested_name.get(..name_len)) {
+        d.copy_from_slice(s);
+    }
+    let put32 = |buf: &mut [u8], off: usize, v: u32| {
+        if let Some(d) = buf.get_mut(off..off.saturating_add(4)) {
+            d.copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    put32(&mut block, 0x100, 3);
+    put32(&mut block, 0x104, 2);
+    put32(&mut block, 0x108, AUDIO_OUT_DEFAULT_CHANNELS);
+    put32(&mut block, 0x10C, AUDIO_OUT_DEFAULT_SAMPLE_RATE);
+    if let Some(phys) = block.get_mut(0x110..0x210) {
+        nx2_copy_device_name(phys, ACTIVE_AUDIO_DEVICE_NAME);
+    }
+    if let Some(lat) = block.get_mut(0x218..0x220) {
+        lat.copy_from_slice(&10_000_000_u64.to_le_bytes());
+    }
+    put32(&mut block, 0x220, 1);
+    block
+}
+
+fn nx2_set_streams_engaged(
+    state: &Arc<Mutex<AudioState>>,
+    ctx: &mut IpcContext<'_>,
+    ids: &[u32],
+    engaged: bool,
+) {
+    let mut events_to_signal = Vec::new();
+    if let Ok(mut guard) = state.lock() {
+        for &id in ids {
+            if let Some(stream) = guard.nx2_sysmix_streams.get_mut(&id) {
+                stream.engaged = engaged;
+                if let Some(ev) = stream.state_event {
+                    events_to_signal.push(ev);
+                }
+            }
+        }
+    }
+    for ev in events_to_signal {
+        let _ = ctx.signal_event(ev);
+    }
+}
+
+fn read_nx2_in_buffer<'a>(req: &'a IpcRequest<'_>, idx: usize) -> &'a [u8] {
+    req.buffers_a
+        .get(idx)
+        .or_else(|| req.buffers_x.get(idx))
+        .map_or(&[], Vec::as_slice)
+}
+
+fn push_nx2_out_buffer(req: &IpcRequest<'_>, resp: &mut IpcResponse, data: Vec<u8>) {
+    if let Some(&cap) = req.buffer_b_lens.first() {
+        let mut trimmed = data;
+        trimmed.truncate(cap);
+        resp.out_buffers_b.push((0, trimmed));
+    } else if let Some(&cap) = req.buffer_c_lens.first() {
+        let mut trimmed = data;
+        trimmed.truncate(cap);
+        resp.out_buffers_c.push((0, trimmed));
+    }
+}
+
+fn nx2_out_buffer_cap(req: &IpcRequest<'_>) -> usize {
+    req.buffer_b_lens
+        .first()
+        .or_else(|| req.buffer_c_lens.first())
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Horizon OS Switch 2 `auddmg:u` (`auddmg:u::INx2AudioDeviceManagerService`) root service.
+#[derive(Debug)]
+pub struct Nx2AudioDeviceManagerService {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Nx2AudioDeviceManagerService {
+    /// Creates an `auddmg:u` service sharing `state` with `audsmx:u`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for Nx2AudioDeviceManagerService {
+    fn service_name(&self) -> &'static str {
+        "auddmg:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "auddmg:u::INx2AudioDeviceManagerService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUDDMG_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id == 0 {
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(
+                    Nx2AudioVirtualDeviceManager::new(Arc::clone(&self.state)),
+                ))],
+                always_move_handles: false,
+            }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `auddmg:u::INx2AudioVirtualDeviceManager` sub-interface.
+#[derive(Debug)]
+pub struct Nx2AudioVirtualDeviceManager {
+    state: Arc<Mutex<AudioState>>,
+    state_event: Option<KernelObjectHandle>,
+}
+
+impl Nx2AudioVirtualDeviceManager {
+    const fn new(state: Arc<Mutex<AudioState>>) -> Self {
+        Self {
+            state,
+            state_event: None,
+        }
+    }
+}
+
+impl ServiceHandler for Nx2AudioVirtualDeviceManager {
+    fn service_name(&self) -> &'static str {
+        "auddmg:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "auddmg:u::INx2AudioVirtualDeviceManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUDDMG_MANAGER_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let count = u32::from(nx2_out_buffer_cap(req) >= AUDIO_DEVICE_NAME_SIZE);
+                let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
+                if count != 0 {
+                    let mut buf = vec![0u8; AUDIO_DEVICE_NAME_SIZE];
+                    nx2_copy_device_name(&mut buf, NX2_VIRTUAL_DEVICE_NAME);
+                    push_nx2_out_buffer(req, &mut resp, buf);
+                }
+                resp
+            }
+            100 => {
+                let mut buf = vec![0u8; AUDIO_DEVICE_NAME_SIZE];
+                nx2_copy_device_name(&mut buf, NX2_VIRTUAL_DEVICE_NAME);
+                let mut resp = IpcResponse::ok();
+                push_nx2_out_buffer(req, &mut resp, buf);
+                resp
+            }
+            300 => IpcResponse::ok(),
+            401 => {
+                let name = read_nx2_in_buffer(req, 0);
+                let block = nx2_build_device_properties(name);
+                let mut resp = IpcResponse::ok();
+                push_nx2_out_buffer(req, &mut resp, block);
+                resp
+            }
+            500 => AudioDevice::ensure_event(&mut self.state_event, ctx, false),
+            700 => {
+                let Ok(stream_id) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                nx2_set_streams_engaged(&self.state, ctx, &[stream_id], true);
+                IpcResponse::ok()
+            }
+            800 => {
+                let Ok(stream_id) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                nx2_set_streams_engaged(&self.state, ctx, &[stream_id], false);
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if let Some(ev) = self.state_event.take() {
+            let _ = ctx.release_service_ref(ev);
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `audsmx:u` (`audsmx:u::INx2AudioSoundMixerService`) root service.
+#[derive(Debug)]
+pub struct Nx2AudioSoundMixerService {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Nx2AudioSoundMixerService {
+    /// Creates an `audsmx:u` service sharing `state` with `auddmg:u`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for Nx2AudioSoundMixerService {
+    fn service_name(&self) -> &'static str {
+        "audsmx:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audsmx:u::INx2AudioSoundMixerService"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUDSMX_SERVICE_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        if req.cmd_id == 0 {
+            IpcResponse {
+                result: ResultCode::SUCCESS,
+                raw_out: Vec::new(),
+                out_buffers_b: Vec::new(),
+                out_buffers_c: Vec::new(),
+                out_objects: vec![OutObject::Interface(Box::new(Nx2SysmixUserSession::new(
+                    Arc::clone(&self.state),
+                )))],
+                always_move_handles: false,
+            }
+        } else {
+            ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+/// Static command table for Switch 2 `aud:u` (`aud:u::INativeAudioManager`).
+pub const NX2_AUD_U_COMMANDS: &[ServiceCmdMeta] = &[
+    ServiceCmdMeta {
+        cmd_id: 0,
+        name: "GetAudioInManager",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 1,
+        name: "GetAudioOutManager",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 2,
+        name: "GetAudioRendererManager",
+        status: ServiceCmdStatus::Implemented,
+    },
+];
+
+/// Switch 2 unified native audio manager (`aud:u`) returning `IAudioInManager`,
+/// `IAudioOutManager`, and `IAudioRendererManager` over the shared [`AudioState`].
+#[derive(Debug)]
+pub struct NativeAudioManager {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl NativeAudioManager {
+    /// Creates an `aud:u` manager backed by `state`.
+    #[must_use]
+    pub const fn with_state(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for NativeAudioManager {
+    fn service_name(&self) -> &'static str {
+        "aud:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "aud:u::INativeAudioManager"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUD_U_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let iface: Box<dyn ServiceHandler> = match req.cmd_id {
+            0 => Box::new(AudioInManager::with_state(Arc::clone(&self.state))),
+            1 => Box::new(AudioOutManager::with_state(Arc::clone(&self.state))),
+            2 => Box::new(AudioRendererManager::with_state(Arc::clone(&self.state))),
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::Interface(iface)],
+            always_move_handles: false,
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `audsmx:u::INx2SysmixUserSession` sub-interface.
+#[derive(Debug)]
+pub struct Nx2SysmixUserSession {
+    state: Arc<Mutex<AudioState>>,
+}
+
+impl Nx2SysmixUserSession {
+    const fn new(state: Arc<Mutex<AudioState>>) -> Self {
+        Self { state }
+    }
+}
+
+impl ServiceHandler for Nx2SysmixUserSession {
+    fn service_name(&self) -> &'static str {
+        "audsmx:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audsmx:u::INx2SysmixUserSession"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUDSMX_SESSION_COMMANDS
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                // CreateStream(u32 kind, u32 flags, u64 pid, u64 buffer, u64 size)
+                let (Ok(_kind), Ok(_flags), Ok(_pid), Ok(buffer), Ok(size)) = (
+                    read_u32_le(req.raw_in, 0),
+                    read_u32_le(req.raw_in, 4),
+                    read_u64_le(req.raw_in, 8),
+                    read_u64_le(req.raw_in, 16),
+                    read_u64_le(req.raw_in, 24),
+                ) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                if !nx2_sysmix_buffer_usable(buffer, size)
+                    || !ctx.is_range_mapped(GuestVAddr::new(buffer), size)
+                {
+                    return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                }
+                let Ok(state_ev) = ctx.create_owned_event(false) else {
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                };
+                let Ok(data_ev) = ctx.create_owned_event(false) else {
+                    let _ = ctx.release_service_ref(state_ev);
+                    return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
+                };
+                let Ok(mut guard) = self.state.lock() else {
+                    let _ = ctx.release_service_ref(state_ev);
+                    let _ = ctx.release_service_ref(data_ev);
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let stream_id = guard.nx2_sysmix_next_id;
+                let next = stream_id.wrapping_add(1);
+                guard.nx2_sysmix_next_id = if next == 0 { 1 } else { next };
+                guard.nx2_sysmix_streams.insert(
+                    stream_id,
+                    Nx2SysmixStream {
+                        buffer,
+                        size,
+                        sample_type: 0,
+                        channels: 0,
+                        sample_rate: 0,
+                        frames: 0,
+                        data_offset: NX2_SYSMIX_DATA_OFFSET,
+                        open: false,
+                        engaged: false,
+                        data_mode: 0,
+                        data_threshold: 0,
+                        gain: 1.0,
+                        state_event: Some(state_ev),
+                        data_event: Some(data_ev),
+                    },
+                );
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: stream_id.to_le_bytes().to_vec(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::Interface(Box::new(Nx2SysmixStreamSession {
+                        state: Arc::clone(&self.state),
+                        stream_id,
+                    }))],
+                    always_move_handles: false,
+                }
+            }
+            2 | 3 => {
+                let raw = read_nx2_in_buffer(req, 0);
+                let (chunks, _) = raw.as_chunks::<4>();
+                let ids: Vec<u32> = chunks.iter().map(|c| u32::from_le_bytes(*c)).collect();
+                nx2_set_streams_engaged(&self.state, ctx, &ids, req.cmd_id == 2);
+                IpcResponse::ok()
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Horizon OS Switch 2 `audsmx:u::INx2SysmixStreamSession` sub-interface.
+#[derive(Debug)]
+pub struct Nx2SysmixStreamSession {
+    state: Arc<Mutex<AudioState>>,
+    stream_id: u32,
+}
+
+impl ServiceHandler for Nx2SysmixStreamSession {
+    fn service_name(&self) -> &'static str {
+        "audsmx:u"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "audsmx:u::INx2SysmixStreamSession"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        NX2_AUDSMX_STREAM_COMMANDS
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches the cohesive Switch 2 audsmx:u stream session command table"
+    )]
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            0 => {
+                let (
+                    Ok(sample_type),
+                    Ok(channels),
+                    Ok(sample_rate),
+                    Ok(frames),
+                    Ok(_prefill),
+                    Ok(flags),
+                ) = (
+                    read_u32_le(req.raw_in, 0),
+                    read_u32_le(req.raw_in, 4),
+                    read_u32_le(req.raw_in, 8),
+                    read_u32_le(req.raw_in, 12),
+                    read_u32_le(req.raw_in, 16),
+                    read_u32_le(req.raw_in, 20),
+                )
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let data_offset = NX2_SYSMIX_DATA_OFFSET.saturating_add(if (flags & 1) != 0 {
+                    NX2_SYSMIX_DATA_OFFSET_EXTENDED
+                } else {
+                    0
+                });
+                let state_ev = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    let Some(stream) = guard.nx2_sysmix_streams.get_mut(&self.stream_id) else {
+                        return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
+                    };
+                    if !nx2_sysmix_open_valid(sample_type, channels, frames, data_offset, stream.size)
+                    {
+                        return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
+                    }
+                    stream.sample_type = sample_type;
+                    stream.channels = channels;
+                    stream.sample_rate = sample_rate;
+                    stream.frames = frames;
+                    stream.data_offset = data_offset;
+                    stream.open = true;
+                    stream.state_event
+                };
+                if let Some(ev) = state_ev {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            1 => {
+                let state_ev = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    let Some(stream) = guard.nx2_sysmix_streams.get_mut(&self.stream_id) else {
+                        return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
+                    };
+                    stream.open = false;
+                    stream.state_event
+                };
+                if let Some(ev) = state_ev {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse::ok()
+            }
+            2 => {
+                let state_val = self.state.lock().ok().map_or(0u32, |g| {
+                    g.nx2_sysmix_streams.get(&self.stream_id).map_or(0, |s| {
+                        if !s.open {
+                            0
+                        } else if s.engaged {
+                            2
+                        } else {
+                            1
+                        }
+                    })
+                });
+                IpcResponse::ok_raw(state_val.to_le_bytes().to_vec())
+            }
+            3 => {
+                let gain = self.state.lock().ok().map_or(1.0_f32, |g| {
+                    g.nx2_sysmix_streams
+                        .get(&self.stream_id)
+                        .map_or(1.0_f32, |s| s.gain)
+                });
+                IpcResponse::ok_raw(gain.to_bits().to_le_bytes().to_vec())
+            }
+            4 => {
+                let Ok(bits) = read_u32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let gain = f32::from_bits(bits);
+                let clamped = if gain.is_finite() {
+                    gain.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if let Ok(mut guard) = self.state.lock()
+                    && let Some(stream) = guard.nx2_sysmix_streams.get_mut(&self.stream_id)
+                {
+                    stream.gain = clamped;
+                }
+                IpcResponse::ok()
+            }
+            5 => {
+                let ev = self.state.lock().ok().and_then(|g| {
+                    g.nx2_sysmix_streams
+                        .get(&self.stream_id)
+                        .and_then(|s| s.state_event)
+                });
+                match ev {
+                    Some(h) => IpcResponse {
+                        result: ResultCode::SUCCESS,
+                        raw_out: Vec::new(),
+                        out_buffers_b: Vec::new(),
+                        out_buffers_c: Vec::new(),
+                        out_objects: vec![OutObject::CopyHandle(h)],
+                        always_move_handles: false,
+                    },
+                    None => IpcResponse::err(AUDIO_RESULT_NOT_FOUND),
+                }
+            }
+            6 | 8 | 9 | 12 => IpcResponse::ok(),
+            7 => {
+                let (Ok(mode), Ok(threshold)) =
+                    (read_u32_le(req.raw_in, 0), read_i32_le(req.raw_in, 4))
+                else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let (ev_opt, should_signal) = {
+                    let Ok(mut guard) = self.state.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    let Some(stream) = guard.nx2_sysmix_streams.get_mut(&self.stream_id) else {
+                        return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
+                    };
+                    stream.data_mode = mode;
+                    stream.data_threshold = threshold;
+                    let sig = mode != 0
+                        && stream.open
+                        && i64::from(stream.frames) >= i64::from(threshold);
+                    (stream.data_event, sig)
+                };
+                let Some(ev) = ev_opt else {
+                    return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
+                };
+                if should_signal {
+                    let _ = ctx.signal_event(ev);
+                }
+                IpcResponse {
+                    result: ResultCode::SUCCESS,
+                    raw_out: Vec::new(),
+                    out_buffers_b: Vec::new(),
+                    out_buffers_c: Vec::new(),
+                    out_objects: vec![OutObject::CopyHandle(ev)],
+                    always_move_handles: false,
+                }
+            }
+            10 | 11 => {
+                let Ok(frames) = read_i32_le(req.raw_in, 0) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let echoed = u32::try_from(frames.max(0)).unwrap_or(0);
+                IpcResponse::ok_raw(echoed.to_le_bytes().to_vec())
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+
+    fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        let removed = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut g| g.nx2_sysmix_streams.remove(&self.stream_id));
+        if let Some(stream) = removed {
+            if let Some(ev) = stream.state_event {
+                let _ = ctx.release_service_ref(ev);
+            }
+            if let Some(ev) = stream.data_event {
+                let _ = ctx.release_service_ref(ev);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -5091,5 +5968,378 @@ mod tests {
         );
         assert_eq!(env.call(in_sess, 14, &[]).raw_out.first().copied(), Some(1));
         assert_eq!(env.call(in_sess, 2, &[]).result, ResultCode::SUCCESS);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end Switch 2 auddmg:u and audsmx:u stream lifecycle integration test"
+    )]
+    fn nx2_auddmg_and_audsmx_full_stream_lifecycle() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH2);
+        let mut router = IpcRouter::new().unwrap();
+        let state = Arc::new(Mutex::new(AudioState::new()));
+        let s1 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("auddmg:u", move || {
+                Box::new(Nx2AudioDeviceManagerService::with_state(Arc::clone(&s1)))
+            })
+            .unwrap();
+        let s2 = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("audsmx:u", move || {
+                Box::new(Nx2AudioSoundMixerService::with_state(Arc::clone(&s2)))
+            })
+            .unwrap();
+        let mut mem = MockGuestMem::new();
+
+        // Map guest heap for the sysmix ring buffer.
+        let ring_va = kernel.page_table().heap_region().start;
+        let resv = kernel
+            .page_table_mut()
+            .begin_heap_growth(viberden_types::ByteLen::new(0x20_0000), |_| {
+                Some(viberden_types::GuestPAddr::new(0x8000_0000))
+            })
+            .unwrap();
+        let receipt = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: resv.inner.paddr,
+            len: resv.inner.len,
+            kind: viberden_memory_model::KernelZeroKind::HeapGrowthZero,
+        };
+        kernel
+            .page_table_mut()
+            .commit_heap_growth(resv, receipt)
+            .unwrap();
+
+        let (_, dmg_root) = open_direct_session(&mut kernel, &mut router, "auddmg:u");
+        let dmg_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dmg_root,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 0, &[0u8; 16]),
+        );
+        assert_eq!(dmg_open.result, ResultCode::SUCCESS);
+        let dmg_mgr = resolve_move_session(&kernel, dmg_open.move_handles[0]);
+
+        // ListVirtualOutputDevices (0) + GetDefaultVirtualOutputDevice (100) + Properties (401).
+        let b_name = [BufferDescriptorABW {
+            size: AUDIO_DEVICE_NAME_SIZE as u64,
+            address: BUF_B0_VA,
+            flags: 0,
+        }];
+        let list_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dmg_mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &b_name, &[], 0, &0u32.to_le_bytes()),
+        );
+        assert_eq!(list_resp.result, ResultCode::SUCCESS);
+        assert_eq!(&list_resp.raw_out[0..4], &1u32.to_le_bytes());
+        let name_bytes = mem.read_raw(BUF_B0_VA, AUDIO_DEVICE_NAME_SIZE);
+        assert!(name_bytes.starts_with(b"AudioVirtualOutput0\0"));
+
+        mem.write_raw(BUF_A0_VA, b"AudioVirtualOutput0\0");
+        let a_name = [BufferDescriptorABW {
+            size: 20,
+            address: BUF_A0_VA,
+            flags: 0,
+        }];
+        let b_props = [BufferDescriptorABW {
+            size: NX2_AUDIO_PROPERTY_BLOCK_SIZE as u64,
+            address: BUF_B0_VA,
+            flags: 0,
+        }];
+        let props_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dmg_mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a_name, &b_props, &[], 401, &0u32.to_le_bytes()),
+        );
+        assert_eq!(props_resp.result, ResultCode::SUCCESS);
+        let props = mem.read_raw(BUF_B0_VA, NX2_AUDIO_PROPERTY_BLOCK_SIZE);
+        assert_eq!(u32::from_le_bytes(props[0x108..0x10C].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(props[0x10C..0x110].try_into().unwrap()),
+            48_000
+        );
+        assert!(props[0x110..].starts_with(b"AudioTvOutput\0"));
+        assert_eq!(u32::from_le_bytes(props[0x220..0x224].try_into().unwrap()), 1);
+
+        // Open audsmx:u user session and create + open + attach + engage a stream.
+        let (_, smx_root) = open_direct_session(&mut kernel, &mut router, "audsmx:u");
+        let smx_open = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            smx_root,
+            &mut mem,
+            &build_cmif_req(true, &[], &[], &[], &[], &[], 0, &[0u8; 16]),
+        );
+        assert_eq!(smx_open.result, ResultCode::SUCCESS);
+        let smx_sess = resolve_move_session(&kernel, smx_open.move_handles[0]);
+
+        // Unmapped / too-small buffer fails closed with AUDIO_RESULT_INVALID_ARGUMENT.
+        let mut bad_create = [0u8; 32];
+        bad_create[16..24].copy_from_slice(&ring_va.get().to_le_bytes());
+        bad_create[24..32].copy_from_slice(&0x100u64.to_le_bytes());
+        let bad_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            smx_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a_name, &[], &[], 1, &bad_create),
+        );
+        assert_eq!(bad_resp.result, AUDIO_RESULT_INVALID_ARGUMENT);
+
+        // Valid CreateStream.
+        let mut create_in = [0u8; 32];
+        create_in[16..24].copy_from_slice(&ring_va.get().to_le_bytes());
+        create_in[24..32].copy_from_slice(&0x4_0000u64.to_le_bytes());
+        let create_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            smx_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a_name, &[], &[], 1, &create_in),
+        );
+        assert_eq!(create_resp.result, ResultCode::SUCCESS);
+        let stream_id = u32::from_le_bytes(create_resp.raw_out[0..4].try_into().unwrap());
+        assert_eq!(stream_id, 1);
+        let stream_sess = resolve_move_session(&kernel, create_resp.move_handles[0]);
+        assert_eq!(
+            state.lock().unwrap().nx2_sysmix_stream_info(stream_id),
+            Some((ring_va.get(), 0x4_0000, false, false))
+        );
+
+        // OpenStream (PCM16, 2ch, 48kHz, 1024 frames).
+        let mut open_in = [0u8; 24];
+        open_in[0..4].copy_from_slice(&2u32.to_le_bytes());
+        open_in[4..8].copy_from_slice(&2u32.to_le_bytes());
+        open_in[8..12].copy_from_slice(&48_000u32.to_le_bytes());
+        open_in[12..16].copy_from_slice(&1024u32.to_le_bytes());
+        let open_stream = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &open_in),
+        );
+        assert_eq!(open_stream.result, ResultCode::SUCCESS);
+        // State == 1 (open, not engaged).
+        let st1 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(&st1.raw_out[0..4], &1u32.to_le_bytes());
+
+        // AttachStream via auddmg:u engages the stream -> state == 2.
+        let mut attach_in = [0u8; 8];
+        attach_in[0..4].copy_from_slice(&stream_id.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dmg_mgr,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &a_name, &[], &[], 700, &attach_in),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let st2 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 2, &[]),
+        );
+        assert_eq!(&st2.raw_out[0..4], &2u32.to_le_bytes());
+
+        // AcquireDataEvent (cmd 7) signals immediately when mode != 0 and frames >= threshold.
+        let mut data_ev_in = [0u8; 8];
+        data_ev_in[0..4].copy_from_slice(&1u32.to_le_bytes());
+        data_ev_in[4..8].copy_from_slice(&256i32.to_le_bytes());
+        let data_ev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 7, &data_ev_in),
+        );
+        assert_eq!(data_ev_resp.result, ResultCode::SUCCESS);
+        assert_eq!(data_ev_resp.copy_handles.len(), 1);
+
+        // SetStreamGain / GetStreamGain + PrimeStream / PurgeStream + Detach + Close.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                stream_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &0.75_f32.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let gain = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 3, &[]),
+        );
+        assert_eq!(&gain.raw_out[0..4], &0.75_f32.to_bits().to_le_bytes());
+        let prime = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            stream_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 10, &512i32.to_le_bytes()),
+        );
+        assert_eq!(&prime.raw_out[0..4], &512u32.to_le_bytes());
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dmg_mgr,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 800, &stream_id.to_le_bytes()),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                stream_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 1, &[]),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn audio_device_output_notifications_cmds_17_and_18() {
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH2);
+        let mut router = IpcRouter::new().unwrap();
+        router
+            .registry_mut()
+            .register("audren:u", || Box::new(AudioRendererManager::new()))
+            .unwrap();
+        let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "audren:u");
+        let mut mem = MockGuestMem::new();
+
+        // OpenAudioRendererAudioDevice (cmd 4: aruid + revision).
+        let mut dev_in = [0u8; 16];
+        dev_in[0..8].copy_from_slice(&1_u64.to_le_bytes());
+        dev_in[8..12].copy_from_slice(&0x5245_5639_u32.to_le_bytes());
+        let dev_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &dev_in),
+        );
+        assert_eq!(dev_resp.result, ResultCode::SUCCESS);
+        let dev_sess = resolve_move_session(&kernel, dev_resp.move_handles[0]);
+
+        // cmd 17: AcquireAudioOutputDeviceNotification(42) -> copy handle.
+        let id = 42_u64.to_le_bytes();
+        let r17 = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dev_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 17, &id),
+        );
+        assert_eq!(r17.result, ResultCode::SUCCESS);
+        assert_eq!(r17.copy_handles.len(), 1);
+
+        // Duplicate notification_id fails with AUDIO_RESULT_INVALID_ARGUMENT.
+        let r17_dup = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dev_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 17, &id),
+        );
+        assert_eq!(r17_dup.result, AUDIO_RESULT_INVALID_ARGUMENT);
+
+        // cmd 18: ReleaseAudioOutputDeviceNotification(42) succeeds, second call -> NOT_FOUND.
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dev_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &id),
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                dev_sess,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 18, &id),
+            )
+            .result,
+            AUDIO_RESULT_NOT_FOUND
+        );
+
+        // Acquire another and verify reclaim_session releases service event ref cleanly.
+        let id2 = 99_u64.to_le_bytes();
+        let r17_b = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dev_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 17, &id2),
+        );
+        assert_eq!(r17_b.result, ResultCode::SUCCESS);
+        let crate::handle_table::ResolvedHandle::Object(ev_obj) = kernel
+            .handle_table()
+            .resolve(r17_b.copy_handles[0])
+            .unwrap()
+        else {
+            panic!("expected event");
+        };
+        assert_eq!(kernel.service_ref_count(ev_obj), 1);
+        router.reclaim_session(&mut kernel, dev_sess);
+        assert_eq!(kernel.service_ref_count(ev_obj), 0);
     }
 }

@@ -156,6 +156,8 @@ pub enum SvcId {
     UnmapTransferMemory = 0x52,
     /// `svcFlushProcessDataCache` (`0x5F`).
     FlushProcessDataCache = 0x5F,
+    /// `svcSetGpuMemoryAttribute` (`0x80`, Switch 2 / NX2).
+    SetGpuMemoryAttribute = 0x80,
 }
 
 impl SvcId {
@@ -217,6 +219,7 @@ impl SvcId {
             0x51 => Some(Self::MapTransferMemory),
             0x52 => Some(Self::UnmapTransferMemory),
             0x5F => Some(Self::FlushProcessDataCache),
+            0x80 => Some(Self::SetGpuMemoryAttribute),
             _ => None,
         }
     }
@@ -401,6 +404,17 @@ pub enum SvcRequest {
         /// Attribute mask.
         mask: MemoryAttribute,
         /// Attribute value.
+        value: MemoryAttribute,
+    },
+    /// `svcSetGpuMemoryAttribute(addr, size, mask, value)` (`0x80`, Switch 2).
+    SetGpuMemoryAttribute {
+        /// Base virtual address.
+        addr: GuestVAddr,
+        /// Byte length.
+        size: ByteLen,
+        /// Attribute mask (only `MemoryAttribute::GPU_ACCESSIBLE` = `0x20`).
+        mask: MemoryAttribute,
+        /// Attribute value (`0` or `0x20`).
         value: MemoryAttribute,
     },
     /// `svcMapMemory(dst, src, size)`
@@ -740,6 +754,7 @@ impl SvcRequest {
             Self::SetHeapSize { .. } => SvcId::SetHeapSize.as_u8(),
             Self::SetMemoryPermission { .. } => SvcId::SetMemoryPermission.as_u8(),
             Self::SetMemoryAttribute { .. } => SvcId::SetMemoryAttribute.as_u8(),
+            Self::SetGpuMemoryAttribute { .. } => SvcId::SetGpuMemoryAttribute.as_u8(),
             Self::MapMemory { .. } => SvcId::MapMemory.as_u8(),
             Self::UnmapMemory { .. } => SvcId::UnmapMemory.as_u8(),
             Self::QueryMemory { .. } => SvcId::QueryMemory.as_u8(),
@@ -890,6 +905,22 @@ pub enum SvcEffect {
     BreakTriggered(BreakEvent),
 }
 
+/// Converts an internal 19.2 MHz scheduler tick count into the target platform's generic timer
+/// domain (`31_250_000` Hz on Switch 2, identity on Switch 1), matching `Vibeden/src/core/guest_clock.h`.
+#[must_use]
+pub const fn convert_19_2mhz_ticks_to_platform(ticks_19_2mhz: u64, platform: PlatformFacts) -> u64 {
+    const SWITCH1_HZ: u64 = 19_200_000;
+    let target_hz = platform.cntfrq_hz as u64;
+    if target_hz == SWITCH1_HZ {
+        return ticks_19_2mhz;
+    }
+    let whole_secs = ticks_19_2mhz / SWITCH1_HZ;
+    let rem_ticks = ticks_19_2mhz % SWITCH1_HZ;
+    whole_secs
+        .saturating_mul(target_hz)
+        .saturating_add(rem_ticks.saturating_mul(target_hz) / SWITCH1_HZ)
+}
+
 /// Complete response from [`KernelState::dispatch_svc`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SvcResponse {
@@ -932,6 +963,35 @@ impl SvcResponse {
     }
 }
 
+/// Diagnostic record of a non-success SVC return (bounded per session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailedSvcEvent {
+    /// 8-bit SVC immediate.
+    pub imm: u8,
+    /// Returned Horizon OS result code.
+    pub result: ResultCode,
+    /// Context-specific argument (e.g. `info_id` for `GetInfo`, `size` for memory SVCs).
+    pub detail: u64,
+}
+
+/// Diagnostic record of a recent SVC call (bounded ring per session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecentSvcEvent {
+    /// 8-bit SVC immediate.
+    pub imm: u8,
+    /// Primary input argument (`info_type`, `addr`, `size`, etc.).
+    pub arg0: u64,
+    /// Secondary input argument (`info_sub_id`, `size`, etc.).
+    pub arg1: u64,
+    /// Returned Horizon OS result code.
+    pub result: ResultCode,
+    /// Returned `X1`/`W1` payload value (`0` if none).
+    pub out_val: u64,
+}
+
+const MAX_FAILED_SVC_EVENTS: usize = 32;
+const MAX_RECENT_SVC_EVENTS: usize = 24;
+
 /// Pure Layer 1 Horizon OS kernel state (`#![forbid(unsafe_code)]`).
 ///
 /// Owns `KPageTable`, `PublishedPageTable`, `KHandleTable`, `KernelObjectStore`,
@@ -957,6 +1017,8 @@ pub struct KernelState {
     svc_counts: [u64; 256],
     unimplemented_a32_svc_count: u64,
     break_events: Vec<BreakEvent>,
+    failed_svcs: Vec<FailedSvcEvent>,
+    recent_svcs: std::collections::VecDeque<RecentSvcEvent>,
     debug_log: Vec<String>,
     named_ports: BTreeMap<String, KernelObjectHandle>,
     object_ref_counts: BTreeMap<KernelObjectHandle, u32>,
@@ -999,6 +1061,8 @@ impl KernelState {
             svc_counts: [0; 256],
             unimplemented_a32_svc_count: 0,
             break_events: Vec::new(),
+            failed_svcs: Vec::new(),
+            recent_svcs: std::collections::VecDeque::with_capacity(MAX_RECENT_SVC_EVENTS),
             debug_log: Vec::new(),
             named_ports: BTreeMap::new(),
             object_ref_counts: BTreeMap::new(),
@@ -1027,6 +1091,18 @@ impl KernelState {
     /// before guest code runs.
     pub fn set_process_local_region(&mut self, region: GuestVAddr) {
         self.process_local_region = Some(region);
+    }
+
+    /// Returns the recorded non-success SVC events (bounded to `MAX_FAILED_SVC_EVENTS`).
+    #[must_use]
+    pub fn failed_svcs(&self) -> &[FailedSvcEvent] {
+        &self.failed_svcs
+    }
+
+    /// Returns the most recent SVC calls in chronological order (bounded ring).
+    #[must_use]
+    pub fn recent_svcs(&self) -> &std::collections::VecDeque<RecentSvcEvent> {
+        &self.recent_svcs
     }
 
     /// Returns the immutable [`PlatformFacts`] for this kernel instance.
@@ -1481,10 +1557,41 @@ impl KernelState {
             *slot = slot.saturating_add(1);
         }
 
-        match req {
+        let (arg0, arg1) = match &req {
+            SvcRequest::GetInfo {
+                info_type,
+                info_sub_id,
+                ..
+            } => (u64::from(*info_type), *info_sub_id),
+            SvcRequest::SetHeapSize { size } => (size.get(), 0),
+            SvcRequest::MapPhysicalMemory { addr, size }
+            | SvcRequest::UnmapPhysicalMemory { addr, size }
+            | SvcRequest::CreateTransferMemory { addr, size, .. }
+            | SvcRequest::SetMemoryPermission { addr, size, .. }
+            | SvcRequest::SetMemoryAttribute { addr, size, .. }
+            | SvcRequest::SetGpuMemoryAttribute { addr, size, .. } => (addr.get(), size.get()),
+            SvcRequest::QueryMemory { addr } => (addr.get(), 0),
+            SvcRequest::MapMemory { dst, src, size } => (dst.get(), src.get() ^ size.get()),
+            SvcRequest::CreateThread(p) => (u64::from(p.ideal_core.cast_unsigned()), p.entry.get()),
+            SvcRequest::SetThreadCoreMask {
+                ideal_core,
+                affinity_mask,
+                ..
+            } => (u64::from(ideal_core.cast_unsigned()), *affinity_mask),
+            SvcRequest::Unknown { imm: raw } => (u64::from(*raw), 0),
+            _ => (0, 0),
+        };
+        let detail = if imm == SvcId::GetInfo.as_u8() {
+            (arg0 << 32) | (arg1 & 0xFFFF_FFFF)
+        } else {
+            arg0
+        };
+
+        let resp = match req {
             SvcRequest::SetHeapSize { .. }
             | SvcRequest::SetMemoryPermission { .. }
             | SvcRequest::SetMemoryAttribute { .. }
+            | SvcRequest::SetGpuMemoryAttribute { .. }
             | SvcRequest::MapMemory { .. }
             | SvcRequest::UnmapMemory { .. }
             | SvcRequest::QueryMemory { .. }
@@ -1538,7 +1645,37 @@ impl KernelState {
             | SvcRequest::GetResourceLimitCurrentValue { .. }
             | SvcRequest::SynchronizePreemptionState => self.dispatch_misc_svc(caller, req),
             SvcRequest::Unknown { .. } => SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
+        };
+        let out_val = match resp.payload {
+            SvcPayload::U64(v) => v,
+            SvcPayload::U32(v) => u64::from(v),
+            SvcPayload::Handle(h) => u64::from(h.raw()),
+            SvcPayload::QueryMemory { info, .. } => info.base_address.get(),
+            _ => 0,
+        };
+        if imm != SvcId::QueryMemory.as_u8() {
+            if self.recent_svcs.len() >= MAX_RECENT_SVC_EVENTS {
+                let _ = self.recent_svcs.pop_front();
+            }
+            self.recent_svcs.push_back(RecentSvcEvent {
+                imm,
+                arg0,
+                arg1,
+                result: resp.result,
+                out_val,
+            });
         }
+        if !resp.result.is_success()
+            && resp.result != ResultCode::KERNEL_TIMED_OUT
+            && self.failed_svcs.len() < MAX_FAILED_SVC_EVENTS
+        {
+            self.failed_svcs.push(FailedSvcEvent {
+                imm,
+                result: resp.result,
+                detail,
+            });
+        }
+        resp
     }
 
     fn dispatch_memory_svc(&mut self, req: &SvcRequest) -> SvcResponse {
@@ -1573,6 +1710,26 @@ impl KernelState {
                 },
                 Err(e) => SvcResponse::err(e.to_result_code()),
             },
+            SvcRequest::SetGpuMemoryAttribute {
+                addr,
+                size,
+                mask,
+                value,
+            } => {
+                if self.platform() != PlatformFacts::SWITCH2 {
+                    return SvcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
+                }
+                match self
+                    .page_table
+                    .set_gpu_memory_attribute(addr, size, mask, value)
+                {
+                    Ok(batch) => match self.published_page_table.apply_batch(&batch) {
+                        Ok(()) => SvcResponse::ok_with_batch(SvcPayload::None, batch),
+                        Err(e) => SvcResponse::err(e.to_result_code()),
+                    },
+                    Err(e) => SvcResponse::err(e.to_result_code()),
+                }
+            }
             SvcRequest::MapMemory { dst, src, size } => {
                 match self.page_table.map_memory_alias(dst, src, size) {
                     Ok((_, batch)) => match self.published_page_table.apply_batch(&batch) {
@@ -2469,6 +2626,13 @@ impl KernelState {
                 size,
                 payload_u32,
             } => {
+                // Horizon OS `BreakReason::NotificationOnlyFlag` (bit 31) is a non-fatal
+                // debugger/runtime notification (e.g. DLL load/unload or SDK markers) and
+                // returns `ResultSuccess` without halting the process.
+                const BREAK_REASON_NOTIFICATION_ONLY_FLAG: u32 = 0x8000_0000;
+                if (reason & BREAK_REASON_NOTIFICATION_ONLY_FLAG) != 0 {
+                    return SvcResponse::ok(SvcPayload::None);
+                }
                 let ev = BreakEvent {
                     reason,
                     address,
@@ -3303,6 +3467,21 @@ mod tests {
         );
         assert_eq!(k.break_events().len(), 1);
 
+        // NotificationOnlyFlag (bit 31) breaks are non-fatal and must return SvcEffect::None.
+        let notif = k.dispatch_svc(
+            main_t,
+            SvcRequest::Break {
+                reason: 0x8000_0007,
+                address: 0,
+                size: 0,
+                payload_u32: None,
+            },
+            None,
+        );
+        assert_eq!(notif.result, ResultCode::SUCCESS);
+        assert_eq!(notif.effect, SvcEffect::None);
+        assert_eq!(k.break_events().len(), 1);
+
         k.register_named_port("sm:", 4).unwrap();
         let conn = k.dispatch_svc(
             main_t,
@@ -3394,6 +3573,7 @@ mod tests {
             SvcId::MapTransferMemory,
             SvcId::UnmapTransferMemory,
             SvcId::FlushProcessDataCache,
+            SvcId::SetGpuMemoryAttribute,
         ];
         for id in all_svcs {
             assert_eq!(SvcId::from_imm(id.as_u8()), Some(id));
@@ -6458,6 +6638,234 @@ mod tests {
             )
             .result,
             ResultCode::KERNEL_INVALID_STATE
+        );
+    }
+
+    #[test]
+    fn svc_0x80_set_gpu_memory_attribute_switch2_and_switch1_gating() {
+        use crate::memory_types::MemoryAttribute;
+
+        // Switch 1 rejects SVC 0x80 fail-closed with KERNEL_NOT_IMPLEMENTED.
+        let (mut k1, main_t1) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        assert_eq!(
+            k1.dispatch_svc(
+                main_t1,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: GuestVAddr::new(0x1_0000_0000),
+                    size: ByteLen::new(0x1000),
+                    mask: MemoryAttribute::GPU_ACCESSIBLE,
+                    value: MemoryAttribute::GPU_ACCESSIBLE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_NOT_IMPLEMENTED
+        );
+
+        // Switch 2 sets and clears GPU_ACCESSIBLE on mapped heap pages and rejects bad inputs.
+        let (mut k2, main_t2) = make_kernel(PlatformFacts::SWITCH2, DramLayout::Gb12);
+        let heap_base = k2.page_table().heap_region().start;
+        let resv = k2
+            .page_table_mut()
+            .begin_heap_growth(ByteLen::new(0x20_0000), |_| {
+                Some(viberden_types::GuestPAddr::new(0x8000_0000))
+            })
+            .unwrap();
+        let receipt = crate::page_table::ZeroedPhysicalReceipt {
+            paddr: resv.inner.paddr,
+            len: resv.inner.len,
+            kind: viberden_memory_model::KernelZeroKind::HeapGrowthZero,
+        };
+        k2.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+
+        // Invalid mask (does not include GPU_ACCESSIBLE) -> KERNEL_INVALID_COMBINATION.
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: heap_base,
+                    size: ByteLen::new(0x4000),
+                    mask: MemoryAttribute::from_raw(0x08),
+                    value: MemoryAttribute::from_raw(0x08),
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_COMBINATION
+        );
+        // Unaligned addr -> KERNEL_INVALID_ADDRESS.
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: GuestVAddr::new(heap_base.get() + 0x100),
+                    size: ByteLen::new(0x1000),
+                    mask: MemoryAttribute::GPU_ACCESSIBLE,
+                    value: MemoryAttribute::GPU_ACCESSIBLE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_ADDRESS
+        );
+        // Zero size -> KERNEL_INVALID_SIZE.
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: heap_base,
+                    size: ByteLen::ZERO,
+                    mask: MemoryAttribute::GPU_ACCESSIBLE,
+                    value: MemoryAttribute::GPU_ACCESSIBLE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_SIZE
+        );
+
+        // Set GPU_ACCESSIBLE on first 0x4000 bytes.
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: heap_base,
+                    size: ByteLen::new(0x4000),
+                    mask: MemoryAttribute::GPU_ACCESSIBLE,
+                    value: MemoryAttribute::GPU_ACCESSIBLE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let (info, _) = k2.page_table().query_memory(heap_base);
+        assert!(info.attribute.contains(MemoryAttribute::GPU_ACCESSIBLE));
+        let (tail_info, _) = k2
+            .page_table()
+            .query_memory(GuestVAddr::new(heap_base.get() + 0x4000));
+        assert!(!tail_info.attribute.contains(MemoryAttribute::GPU_ACCESSIBLE));
+
+        // Clear GPU_ACCESSIBLE back off.
+        assert_eq!(
+            k2.dispatch_svc(
+                main_t2,
+                SvcRequest::SetGpuMemoryAttribute {
+                    addr: heap_base,
+                    size: ByteLen::new(0x4000),
+                    mask: MemoryAttribute::GPU_ACCESSIBLE,
+                    value: MemoryAttribute::NONE,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        let (cleared_info, _) = k2.page_table().query_memory(heap_base);
+        assert!(!cleared_info.attribute.contains(MemoryAttribute::GPU_ACCESSIBLE));
+    }
+
+    #[test]
+    fn switch2_six_cores_and_31_25_mhz_clock() {
+        use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
+
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH2, DramLayout::Gb12);
+        assert_eq!(k.scheduler().core_count(), 6);
+        assert_eq!(k.platform().cntfrq_hz, 31_250_000);
+
+        // InfoType::CoreMask reports 6 cores (0x3F).
+        let core_mask_resp = k.dispatch_svc(
+            main_t,
+            SvcRequest::GetInfo {
+                info_type: InfoType::CoreMask as u32,
+                handle: PSEUDO_HANDLE_CURRENT_PROCESS,
+                info_sub_id: 0,
+            },
+            None,
+        );
+        assert_eq!(core_mask_resp.result, ResultCode::SUCCESS);
+        assert_eq!(core_mask_resp.payload, SvcPayload::U64(0x3F));
+
+        // CreateThread accepts cores 0..=5 and rejects core 6.
+        let mut last_thread_handle = 0u32;
+        for core in 0..6_i32 {
+            let resp = k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: GuestVAddr::new(0x0800_1000),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x0900_0000),
+                    tls_addr: GuestVAddr::new(0x0A00_0000),
+                    priority: 44,
+                    ideal_core: core,
+                    affinity_mask: 0,
+                }),
+                None,
+            );
+            assert_eq!(resp.result, ResultCode::SUCCESS, "core {core} failed");
+            let SvcPayload::Handle(gh) = resp.payload else {
+                panic!("expected handle");
+            };
+            last_thread_handle = gh.raw();
+        }
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::CreateThread(ThreadCreateParams {
+                    entry: GuestVAddr::new(0x0800_1000),
+                    arg: 0,
+                    stack_top: GuestVAddr::new(0x0900_0000),
+                    tls_addr: GuestVAddr::new(0x0A00_0000),
+                    priority: 44,
+                    ideal_core: 6,
+                    affinity_mask: 0,
+                }),
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_CORE_ID
+        );
+
+        // SetThreadCoreMask allows mask 0x3F and core 5, rejects bit 6 (0x40).
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadCoreMask {
+                    handle: last_thread_handle,
+                    ideal_core: 5,
+                    affinity_mask: 0x3F,
+                },
+                None,
+            )
+            .result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            k.dispatch_svc(
+                main_t,
+                SvcRequest::SetThreadCoreMask {
+                    handle: last_thread_handle,
+                    ideal_core: 6,
+                    affinity_mask: 0x40,
+                },
+                None,
+            )
+            .result,
+            ResultCode::KERNEL_INVALID_CORE_ID
+        );
+
+        // GetSystemTick advances natively at 31.25 MHz and conversion matches guest_clock.h.
+        k.advance_ticks(31_250_000);
+        let tick_resp = k.dispatch_svc(main_t, SvcRequest::GetSystemTick, None);
+        assert_eq!(tick_resp.result, ResultCode::SUCCESS);
+        assert_eq!(tick_resp.payload, SvcPayload::U64(31_250_000));
+        assert_eq!(
+            super::convert_19_2mhz_ticks_to_platform(19_200_000, PlatformFacts::SWITCH2),
+            31_250_000
+        );
+        assert_eq!(
+            super::convert_19_2mhz_ticks_to_platform(19_200_000, PlatformFacts::SWITCH1),
+            19_200_000
         );
     }
 }

@@ -58,8 +58,7 @@ const fn is_supported_native_as_view(
     parent_start: u64,
     parent_split: u64,
 ) -> bool {
-    let small_pages_only =
-        (flags == 5 && req_split == 0) || (flags == 0 && req_split == req_end);
+    let small_pages_only = (flags == 5 && req_split == 0) || (flags == 0 && req_split == req_end);
     small_pages_only
         && big_page_size == 0x1000
         && reserved == 0
@@ -230,7 +229,9 @@ pub struct NativeSparseRange {
 
 /// Validates and decodes a [`NativeSparseRemapEntry`] into byte coordinates.
 #[must_use]
-pub const fn decode_native_sparse_remap(entry: NativeSparseRemapEntry) -> Option<NativeSparseRange> {
+pub const fn decode_native_sparse_remap(
+    entry: NativeSparseRemapEntry,
+) -> Option<NativeSparseRange> {
     let page_flags = entry.flags & 0x7000;
     if entry.reserved != 0 || (entry.flags & !0xF004_u32) != 0 || !page_flags.is_power_of_two() {
         return None;
@@ -2689,7 +2690,11 @@ impl NvDrvState {
                 let mut alloc_in = [0u8; 24];
                 let mut alloc_out = [0u8; 24];
                 put_u32_le(&mut alloc_in, 0, 1); // pages
-                put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+                put_u32_le(
+                    &mut alloc_in,
+                    4,
+                    u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+                );
                 put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
                 put_u64_le(&mut alloc_in, 16, address);
                 let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
@@ -2705,11 +2710,7 @@ impl NvDrvState {
         };
         put_u64_le(&mut buf, 0, shim_va);
         put_u32_le(&mut buf, 8, 4); // stride = sizeof(u32)
-        put_u32_le(
-            &mut buf,
-            12,
-            u32::try_from(MAX_SYNCPOINTS).unwrap_or(192),
-        );
+        put_u32_le(&mut buf, 12, u32::try_from(MAX_SYNCPOINTS).unwrap_or(192));
         store_fixed(output, &buf);
         NvResult::Success
     }
@@ -2854,7 +2855,11 @@ impl NvDrvState {
         let mut alloc_in = [0u8; 24];
         let mut alloc_out = [0u8; 24];
         put_u32_le(&mut alloc_in, 0, pages);
-        put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        put_u32_le(
+            &mut alloc_in,
+            4,
+            u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+        );
         put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED);
         put_u64_le(&mut alloc_in, 16, address);
         let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
@@ -2871,15 +2876,7 @@ impl NvDrvState {
             return NvResult::BadParameter;
         };
         match self.as_map_buffer_ex_commit(
-            fd,
-            handle_id,
-            0x1000,
-            device_va,
-            size,
-            offset_i64,
-            true,
-            can_pin,
-            kind,
+            fd, handle_id, 0x1000, device_va, size, offset_i64, true, can_pin, kind,
         ) {
             Ok(_) => {
                 let _ = self.nvmap.pin(handle_id);
@@ -2923,7 +2920,11 @@ impl NvDrvState {
         let mut alloc_in = [0u8; 24];
         let mut alloc_out = [0u8; 24];
         put_u32_le(&mut alloc_in, 0, pages);
-        put_u32_le(&mut alloc_in, 4, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        put_u32_le(
+            &mut alloc_in,
+            4,
+            u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+        );
         put_u32_le(&mut alloc_in, 8, MAPPING_FLAG_FIXED | MAPPING_FLAG_SPARSE);
         put_u64_le(&mut alloc_in, 16, address);
         self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true)
@@ -2944,7 +2945,11 @@ impl NvDrvState {
         let mut free_out = [0u8; 16];
         put_u64_le(&mut free_in, 0, address);
         put_u32_le(&mut free_in, 8, pages);
-        put_u32_le(&mut free_in, 12, u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000));
+        put_u32_le(
+            &mut free_in,
+            12,
+            u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+        );
         self.as_free_space(fd, &free_in, &mut free_out)
     }
 
@@ -3924,7 +3929,9 @@ impl NvDrvState {
         let subcontext_id = if extended {
             let sub = get_u32_le(input, 4);
             if sub >= NATIVE_GPU_SUBCONTEXT_COUNT
-                || input.get(8..).is_some_and(|rest| rest.iter().any(|&b| b != 0))
+                || input
+                    .get(8..)
+                    .is_some_and(|rest| rest.iter().any(|&b| b != 0))
             {
                 return (NvResult::BadParameter, None);
             }
@@ -3935,9 +3942,11 @@ impl NvDrvState {
 
         if ioctl.cmd == 0x01 || ioctl.cmd == 0x0B {
             let (tsg_id, already_in_tsg, channel_count) = match self.open_fds.get(&fd) {
-                Some(OpenDevice::HostTsgGpu(tsg)) => {
-                    (tsg.tsg_id, tsg.channels.contains_key(&channel_fd), tsg.channels.len())
-                }
+                Some(OpenDevice::HostTsgGpu(tsg)) => (
+                    tsg.tsg_id,
+                    tsg.channels.contains_key(&channel_fd),
+                    tsg.channels.len(),
+                ),
                 _ => return (NvResult::FileNotFound, None),
             };
             if already_in_tsg {
@@ -3961,7 +3970,10 @@ impl NvDrvState {
                 tsg.channels.insert(channel_fd, subcontext_id);
             }
             store_fixed(output, input);
-            (NvResult::Success, Some((channel_fd, Some(tsg_id), subcontext_id)))
+            (
+                NvResult::Success,
+                Some((channel_fd, Some(tsg_id), subcontext_id)),
+            )
         } else {
             let was_bound = match self.open_fds.get_mut(&fd) {
                 Some(OpenDevice::HostTsgGpu(tsg)) => tsg.channels.remove(&channel_fd).is_some(),
@@ -4036,7 +4048,11 @@ impl NvDrvState {
                 );
                 (r, p, None)
             }
-            (b'H', 0x09) => (self.gpu_alloc_obj_ctx(fd, input, output, native_abi), None, None),
+            (b'H', 0x09) => (
+                self.gpu_alloc_obj_ctx(fd, input, output, native_abi),
+                None,
+                None,
+            ),
             (b'H', 0x0B) => {
                 let buf = load_fixed::<16>(input);
                 if let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&fd) {
@@ -5448,7 +5464,7 @@ impl NvDrvService {
         if !self.initialized {
             return open_response(0, NvResult::NotInitialized);
         }
-        let raw_path = read_auto_in(req, 0);
+        let raw_path = req.auto_in(0);
         let path_len = raw_path
             .iter()
             .position(|&b| b == 0)
@@ -5519,9 +5535,9 @@ impl NvDrvService {
             return nv_response(NvResult::NotInitialized);
         }
         let ioctl = Ioctl::decode(raw_ioctl);
-        let input = read_auto_in(req, 0);
+        let input = req.auto_in(0);
         let mut out_buf = if ioctl.is_out {
-            let out_cap = auto_out_cap(req, 0);
+            let out_cap = req.auto_out_cap(0);
             if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC {
                 return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
             }
@@ -5583,7 +5599,7 @@ impl NvDrvService {
         }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
-            push_auto_out(req, &mut resp, 0, out_buf);
+            resp.push_auto_out(req, 0, out_buf);
         }
         resp
     }
@@ -5607,10 +5623,10 @@ impl NvDrvService {
             return nv_response(NvResult::NotInitialized);
         }
         let ioctl = Ioctl::decode(raw_ioctl);
-        let input = read_auto_in(req, 0);
-        let inline_input = read_auto_in(req, 1);
+        let input = req.auto_in(0);
+        let inline_input = req.auto_in(1);
         let mut out_buf = if ioctl.is_out {
-            let out_cap = auto_out_cap(req, 0);
+            let out_cap = req.auto_out_cap(0);
             if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC {
                 return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
             }
@@ -5654,7 +5670,7 @@ impl NvDrvService {
         }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
-            push_auto_out(req, &mut resp, 0, out_buf);
+            resp.push_auto_out(req, 0, out_buf);
         }
         resp
     }
@@ -5676,10 +5692,10 @@ impl NvDrvService {
             return nv_response(NvResult::NotInitialized);
         }
         let ioctl = Ioctl::decode(raw_ioctl);
-        let input = read_auto_in(req, 0);
+        let input = req.auto_in(0);
         let (mut out_buf, mut inl_out_buf) = if ioctl.is_out {
-            let out_cap = auto_out_cap(req, 0);
-            let inl_out_cap = auto_out_cap(req, 1);
+            let out_cap = req.auto_out_cap(0);
+            let inl_out_cap = req.auto_out_cap(1);
             let total_cap = out_cap.checked_add(inl_out_cap);
             if out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
                 || inl_out_cap > MAX_BUFFER_COPY_BYTES_PER_DESC
@@ -5721,8 +5737,8 @@ impl NvDrvService {
         }
         let mut resp = nv_response(nv_res);
         if ioctl.is_out {
-            push_auto_out(req, &mut resp, 0, out_buf);
-            push_auto_out(req, &mut resp, 1, inl_out_buf);
+            resp.push_auto_out(req, 0, out_buf);
+            resp.push_auto_out(req, 1, inl_out_buf);
         }
         resp
     }
@@ -6001,43 +6017,6 @@ fn nv_response(res: NvResult) -> IpcResponse {
     IpcResponse::ok_raw(res.to_le_bytes().to_vec())
 }
 
-fn read_auto_in<'a>(req: &'a IpcRequest<'a>, idx: usize) -> &'a [u8] {
-    if let Some(buf) = req.buffers_a.get(idx)
-        && !buf.is_empty()
-    {
-        return buf.as_slice();
-    }
-    if let Some(buf) = req.buffers_x.get(idx)
-        && !buf.is_empty()
-    {
-        return buf.as_slice();
-    }
-    &[]
-}
-
-fn auto_out_cap(req: &IpcRequest<'_>, idx: usize) -> usize {
-    if let Some(&len) = req.buffer_b_lens.get(idx)
-        && len > 0
-    {
-        return len;
-    }
-    req.buffer_c_lens.get(idx).copied().unwrap_or(0)
-}
-
-fn push_auto_out(req: &IpcRequest<'_>, resp: &mut IpcResponse, idx: usize, mut bytes: Vec<u8>) {
-    if let Some(&cap) = req.buffer_b_lens.get(idx)
-        && cap > 0
-    {
-        bytes.truncate(cap);
-        resp.out_buffers_b.push((idx, bytes));
-    } else if let Some(&cap) = req.buffer_c_lens.get(idx)
-        && cap > 0
-    {
-        bytes.truncate(cap);
-        resp.out_buffers_c.push((idx, bytes));
-    }
-}
-
 fn deterministic_gpu_time_ns(ctx: &IpcContext<'_>) -> u64 {
     let tick = u128::from(ctx.system_tick());
     let freq = u128::from(ctx.platform().cntfrq_hz.max(1));
@@ -6220,10 +6199,10 @@ mod tests {
     use viberden_types::KernelObjectHandle;
 
     use super::*;
+    use crate::guest_report::NvdrvCallEvent;
     use crate::handle_table::PSEUDO_HANDLE_CURRENT_PROCESS;
     use crate::ipc::wire::{BufferDescriptorABW, BufferDescriptorC, BufferDescriptorX};
-    use crate::guest_report::NvdrvCallEvent;
-use crate::ipc::{IpcBridge, IpcRouter};
+    use crate::ipc::{IpcBridge, IpcRouter};
     use crate::services::test_harness::{
         BUF_A0_VA, BUF_B0_VA, BUF_C0_VA, BUF_X0_VA, BUF_X1_VA, MockGuestMem, build_cmif_req,
         make_kernel, open_direct_session, send_cmif,
@@ -7263,16 +7242,16 @@ use crate::ipc::{IpcBridge, IpcRouter};
 
         // auto_out_cap / push_auto_out: b_len == 0 falls back to c_len > 0; both 0 pushes nothing.
         let req_fallback = make_direct_req(1, &[], &[0], &[16], &[]);
-        assert_eq!(auto_out_cap(&req_fallback, 0), 16);
+        assert_eq!(req_fallback.auto_out_cap(0), 16);
         let mut resp = IpcResponse::ok();
-        push_auto_out(&req_fallback, &mut resp, 0, vec![1, 2, 3, 4]);
+        resp.push_auto_out(&req_fallback, 0, vec![1, 2, 3, 4]);
         assert_eq!(resp.out_buffers_b, Vec::new());
         assert_eq!(resp.out_buffers_c.len(), 1);
 
         let req_zero = make_direct_req(1, &[], &[], &[0], &[]);
-        assert_eq!(auto_out_cap(&req_zero, 0), 0);
+        assert_eq!(req_zero.auto_out_cap(0), 0);
         let mut resp_zero = IpcResponse::ok();
-        push_auto_out(&req_zero, &mut resp_zero, 0, Vec::new());
+        resp_zero.push_auto_out(&req_zero, 0, Vec::new());
         assert_eq!(resp_zero.out_buffers_b, Vec::new());
         assert_eq!(resp_zero.out_buffers_c, Vec::new());
     }
@@ -8395,7 +8374,7 @@ use crate::ipc::{IpcBridge, IpcRouter};
     #[test]
     fn unknown_nvdrv_ioctl_records_gaps_across_ioctl1_2_3_and_preserves_causal_pointer() {
         use crate::guest_report::NvdrvCallEvent;
-use crate::ipc::{ServiceGapKey, ServiceGapKind};
+        use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv:a");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -8598,7 +8577,7 @@ use crate::ipc::{ServiceGapKey, ServiceGapKind};
     #[test]
     fn nvhost_ctrl_event_wait_fails_closed_for_unsatisfied_blocking_wait() {
         use crate::guest_report::NvdrvCallEvent;
-use crate::ipc::{ServiceGapKey, ServiceGapKind};
+        use crate::ipc::{ServiceGapKey, ServiceGapKind};
 
         let mut env = NvTestEnv::new("nvdrv");
         assert_eq!(env.initialize(), NvResult::Success.as_u32());
@@ -12049,7 +12028,10 @@ use crate::ipc::{ServiceGapKey, ServiceGapKind};
             .unwrap()
             .open_device_with_abi("/dev/nvhost-as-gpu", true)
             .expect("open as");
-        assert_eq!(state.lock().unwrap().as_init_native(as_fd), NvResult::Success);
+        assert_eq!(
+            state.lock().unwrap().as_init_native(as_fd),
+            NvResult::Success
+        );
 
         // QueryEvent(7) succeeds on native ABI, fails on legacy Switch 1 fd.
         assert_eq!(
@@ -12234,7 +12216,11 @@ use crate::ipc::{ServiceGapKey, ServiceGapKind};
             assert_eq!(s.nvmap_mut().alloc_native(id, 0x10_0000), NvResult::Success);
             id
         };
-        let (va_start, _) = state.lock().unwrap().as_va_bounds(as_fd).expect("va bounds");
+        let (va_start, _) = state
+            .lock()
+            .unwrap()
+            .as_va_bounds(as_fd)
+            .expect("va bounds");
         let sparse_va = (va_start + 0x10_0000) & !0xFFFF;
         assert_eq!(
             state

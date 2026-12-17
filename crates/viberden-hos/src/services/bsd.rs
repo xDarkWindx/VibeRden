@@ -304,12 +304,7 @@ impl EventFd {
     fn io(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
         let mut resp = bsd_ret_errno(8, BsdErrno::Success);
         if req.cmd_id == 24 {
-            let Some(bytes) = req
-                .buffers_a
-                .first()
-                .or_else(|| req.buffers_x.first())
-                .and_then(|v| v.first_chunk::<8>())
-            else {
+            let Some(bytes) = req.auto_in(0).first_chunk::<8>() else {
                 return bsd_ret_errno(-1, BsdErrno::Inval);
             };
             let n = u64::from_le_bytes(*bytes);
@@ -321,7 +316,7 @@ impl EventFd {
             };
             self.counter = sum;
         } else {
-            if req.buffer_b_lens.first().copied().unwrap_or(0) < 8 {
+            if req.auto_out_cap(0) < 8 {
                 return bsd_ret_errno(-1, BsdErrno::Inval);
             }
             if self.counter == 0 {
@@ -329,7 +324,7 @@ impl EventFd {
             }
             let n = if self.semaphore { 1 } else { self.counter };
             self.counter = self.counter.saturating_sub(n);
-            resp.out_buffers_b.push((0, n.to_le_bytes().to_vec()));
+            resp.push_auto_out(req, 0, n.to_le_bytes().to_vec());
         }
         resp
     }
@@ -526,9 +521,9 @@ impl BsdService {
         // `Vibeden bsd.cpp:871-872, 925`) so a guest-controlled Buffer B length cannot OOM the host.
         let max_fd_set_bytes = MAX_BSD_FDS / 8;
         let mut resp = bsd_ret_errno(0, BsdErrno::Success);
-        for (idx, &len) in req.buffer_b_lens.iter().take(3).enumerate() {
-            resp.out_buffers_b
-                .push((idx, vec![0_u8; len.min(max_fd_set_bytes)]));
+        for idx in 0..3 {
+            let len = req.auto_out_cap(idx);
+            resp.push_auto_out(req, idx, vec![0_u8; len.min(max_fd_set_bytes)]);
         }
         resp
     }
@@ -556,15 +551,8 @@ impl BsdService {
             return bsd_ret_errno(0, BsdErrno::Success);
         }
         let needed_bytes = nfds_usize.saturating_mul(BSD_POLLFD_SIZE);
-        let Some(in_buf) = req
-            .buffers_a
-            .first()
-            .or_else(|| req.buffers_x.first())
-            .map(Vec::as_slice)
-        else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
-        };
-        let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        let in_buf = req.auto_in(0);
+        let out_cap = req.auto_out_cap(0);
         if in_buf.len() < needed_bytes || out_cap < needed_bytes {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         }
@@ -606,7 +594,7 @@ impl BsdService {
                 guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
         let mut resp = bsd_ret_errno(ready_count, BsdErrno::Success);
-        resp.out_buffers_b.push((0, out));
+        resp.push_auto_out(req, 0, out);
         resp
     }
 
@@ -614,14 +602,7 @@ impl BsdService {
         let Some(fd) = read_i32_le(req.raw_in, 0) else {
             return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
         };
-        let Some(addr_buf) = req
-            .buffers_a
-            .first()
-            .or_else(|| req.buffers_x.first())
-            .map(Vec::as_slice)
-        else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
-        };
+        let addr_buf = req.auto_in(0);
         let Some(raw_addr) = addr_buf.get(..BSD_SOCKADDR_IN_SIZE) else {
             return bsd_ret_errno(-1, BsdErrno::Inval);
         };
@@ -653,7 +634,7 @@ impl BsdService {
             empty[1] = 2; // AF_INET
             empty
         });
-        let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        let out_cap = req.auto_out_cap(0);
         let write_len = out_cap.min(addr.len());
         let mut resp =
             bsd_ret_errno_len(0, BsdErrno::Success, u32::try_from(write_len).unwrap_or(0));
@@ -664,7 +645,7 @@ impl BsdService {
             if let Some(first) = out.first_mut() {
                 *first = u8::try_from(write_len).unwrap_or(16);
             }
-            resp.out_buffers_b.push((0, out));
+            resp.push_auto_out(req, 0, out);
         }
         resp
     }
@@ -687,14 +668,14 @@ impl BsdService {
             Ok(bytes) => bytes,
             Err(errno) => return bsd_ret_errno_len(-1, errno, 0),
         };
-        let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
+        let out_cap = req.auto_out_cap(0);
         let write_len = out_cap.min(val_bytes.len());
         let mut resp =
             bsd_ret_errno_len(0, BsdErrno::Success, u32::try_from(write_len).unwrap_or(0));
         if write_len != 0
             && let Some(slice) = val_bytes.get(..write_len)
         {
-            resp.out_buffers_b.push((0, slice.to_vec()));
+            resp.push_auto_out(req, 0, slice.to_vec());
         }
         resp
     }
@@ -713,11 +694,7 @@ impl BsdService {
         let Some(sock) = guard.get_mut(fd) else {
             return bsd_ret_errno(-1, BsdErrno::Badf);
         };
-        let optval = req
-            .buffers_a
-            .first()
-            .or_else(|| req.buffers_x.first())
-            .map_or(&[][..], Vec::as_slice);
+        let optval = req.auto_in(0);
         match write_sock_opt_bytes(sock, level, optname, optval) {
             Ok(()) => bsd_ret_errno(0, BsdErrno::Success),
             Err(errno) => bsd_ret_errno(-1, errno),
@@ -1219,6 +1196,50 @@ mod tests {
             i32::from_le_bytes(raw[0..4].try_into().unwrap()),
             u32::from_le_bytes(raw[4..8].try_into().unwrap()),
         )
+    }
+
+    #[test]
+    fn poll_reads_pollfds_from_x_and_writes_them_to_c() {
+        // Ocarina's gRPC poller: an empty A next to the X pollfd list, a 0-byte B next to C.
+        let state = Arc::new(Mutex::new(BsdState::default()));
+        let fd = state
+            .lock()
+            .unwrap()
+            .alloc_slot(super::Descriptor::Event(Arc::new(Mutex::new(
+                super::EventFd {
+                    counter: 1,
+                    semaphore: false,
+                    nonblocking: true,
+                },
+            ))))
+            .unwrap();
+        let svc = BsdService::new("bsd:u", true, Arc::clone(&state));
+        let mut pollfd = fd.to_le_bytes().to_vec();
+        pollfd.extend_from_slice(&1_u32.to_le_bytes()); // events = POLLIN, revents = 0
+        let raw_in = [1_i32.to_le_bytes(), (-1_i32).to_le_bytes()].concat();
+        let buffers_a = [Vec::new()];
+        let buffers_x = [pollfd];
+        let req = crate::ipc::IpcRequest {
+            is_tipc: false,
+            cmd_id: 6,
+            caller_pid: None,
+            raw_in: &raw_in,
+            buffers_x: &buffers_x,
+            buffers_a: &buffers_a,
+            buffer_b_lens: &[0],
+            buffer_c_lens: &[8],
+            copy_handles: &[],
+            move_handles: &[],
+            domain_in_objects: &[],
+        };
+        let resp = svc.handle_poll(&req);
+        assert_eq!(parse_ret_errno(&resp.raw_out), (1, 0));
+        assert!(resp.out_buffers_b.is_empty());
+        let [(0, out)] = resp.out_buffers_c.as_slice() else {
+            panic!("pollfd list goes to C: {resp:?}")
+        };
+        assert_eq!(out[..6], buffers_x[0][..6]);
+        assert_eq!(u16::from_le_bytes([out[6], out[7]]), 1);
     }
 
     #[test]
@@ -2158,7 +2179,7 @@ mod tests {
 
         // 1. Direct `handle_select` call proves bounded 16-byte allocation (`MAX_BSD_FDS / 8`)
         //    and zero host OOM for huge guest Buffer B lengths.
-        let req = IpcRequest {
+        let req = crate::ipc::IpcRequest {
             is_tipc: false,
             cmd_id: 5,
             raw_in: &sel,
@@ -2222,7 +2243,7 @@ mod tests {
             (-1_i32, -1_i32, BsdErrno::Inval as u32, 0usize),
         ] {
             let sel_raw = make_sel_raw(nfds);
-            let req = IpcRequest {
+            let req = crate::ipc::IpcRequest {
                 is_tipc: false,
                 cmd_id: 5,
                 raw_in: &sel_raw,

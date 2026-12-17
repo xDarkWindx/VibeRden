@@ -194,6 +194,29 @@ pub struct IpcRequest<'a> {
     pub domain_in_objects: &'a [u32],
 }
 
+impl<'a> IpcRequest<'a> {
+    /// `HipcAutoSelect` input `idx`: the non-empty `A` buffer, else the `X` buffer. Clients send
+    /// both descriptors and leave the unused one empty.
+    #[must_use]
+    pub fn auto_in(&self, idx: usize) -> &'a [u8] {
+        match (self.buffers_a.get(idx), self.buffers_x.get(idx)) {
+            (Some(a), _) if !a.is_empty() => a,
+            (_, Some(x)) => x,
+            _ => &[],
+        }
+    }
+
+    /// `HipcAutoSelect` output capacity at `idx`: the non-empty `B` descriptor, else `C`.
+    #[must_use]
+    pub fn auto_out_cap(&self, idx: usize) -> usize {
+        match (self.buffer_b_lens.get(idx), self.buffer_c_lens.get(idx)) {
+            (Some(&b), _) if b > 0 => b,
+            (_, Some(&c)) => c,
+            _ => 0,
+        }
+    }
+}
+
 /// Outgoing kernel object or HLE sub-interface returned in [`IpcResponse::out_objects`].
 pub enum OutObject {
     /// Existing kernel object returned via a copy handle slot.
@@ -244,6 +267,22 @@ pub struct IpcResponse {
 }
 
 impl IpcResponse {
+    /// Writes `bytes` (truncated to the capacity) into the `HipcAutoSelect` output `idx` that
+    /// [`IpcRequest::auto_out_cap`] chose; nothing when both descriptors are empty.
+    pub fn push_auto_out(&mut self, req: &IpcRequest<'_>, idx: usize, mut bytes: Vec<u8>) {
+        if let Some(&cap) = req.buffer_b_lens.get(idx)
+            && cap > 0
+        {
+            bytes.truncate(cap);
+            self.out_buffers_b.push((idx, bytes));
+        } else if let Some(&cap) = req.buffer_c_lens.get(idx)
+            && cap > 0
+        {
+            bytes.truncate(cap);
+            self.out_buffers_c.push((idx, bytes));
+        }
+    }
+
     /// Constructs an empty `SUCCESS` response.
     #[must_use]
     pub const fn ok() -> Self {

@@ -28,6 +28,7 @@ use crate::os_vm::{
     release_virtual_range, reserve_virtual_range, to_usize, uncommit_virtual_range,
     validate_address_space_bits, validate_aligned_range, validate_byte_range,
 };
+use crate::run_map::{RunMap, RunValue};
 
 static ARENA_RELEASE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static LIVE_ARENA_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -72,7 +73,7 @@ pub(crate) struct MappedView {
 #[derive(Default)]
 struct ArenaState {
     /// Absent entries are uncommitted / unmapped (`NoAccess`).
-    committed_pages: BTreeMap<HostPageIndex, VmProtect>,
+    committed_pages: RunMap<VmProtect>,
     /// Active shared-physical views keyed by `va_start` (disjoint, aligned to
     /// `view_granularity`). Only populated in [`FastmemBackingMode::SharedPhysicalBacking`].
     mapped_views: BTreeMap<u64, MappedView>,
@@ -378,8 +379,7 @@ impl FastmemArena {
         for page in start_page..=end_page {
             let prot = state
                 .committed_pages
-                .get(&HostPageIndex::new(page))
-                .copied()
+                .get(page)
                 .unwrap_or(VmProtect::NoAccess);
             out.push(prot);
         }
@@ -571,9 +571,11 @@ impl FastmemArena {
             }
 
             let (start_page, end_page) = self.host_page_indices(cut_start, cut_end);
-            for page in start_page..=end_page {
-                state.committed_pages.remove(&HostPageIndex::new(page));
-            }
+            let _ = state.committed_pages.assign(
+                start_page,
+                end_page.saturating_sub(start_page).saturating_add(1),
+                None,
+            );
         }
         Ok(())
     }
@@ -650,11 +652,15 @@ impl FastmemArena {
 
         state.mapped_views.insert(va_offset, view);
         let (start_page, _end_page) = self.host_page_indices(va_offset, va_end);
-        for (i, &prot) in page_protects.iter().enumerate() {
-            let idx = u64::try_from(i).unwrap_or(u64::MAX);
-            state
-                .committed_pages
-                .insert(HostPageIndex::new(start_page.saturating_add(idx)), prot);
+        let mut run_start = 0_usize;
+        while let Some(&prot) = page_protects.get(run_start) {
+            let run_len = page_protects
+                .get(run_start..)
+                .map_or(1, |rest| rest.iter().take_while(|&&p| p == prot).count());
+            let first = start_page.saturating_add(u64::try_from(run_start).unwrap_or(u64::MAX));
+            let count = u64::try_from(run_len).unwrap_or(u64::MAX);
+            let _ = state.committed_pages.assign(first, count, Some(prot));
+            run_start = run_start.saturating_add(run_len.max(1));
         }
         Ok(())
     }
@@ -751,6 +757,34 @@ impl FastmemArena {
         self.unmap_views_locked(ops, section, &mut state, va_offset, va_end)
     }
 
+    /// Shared-physical views overlapping `[va_offset, va_offset + len)`, clipped to it, as
+    /// ascending `(va, len, paddr)`.
+    #[must_use]
+    pub(crate) fn mapped_view_pieces(&self, va_offset: u64, len: u64) -> Vec<(u64, u64, u64)> {
+        let end = va_offset.saturating_add(len);
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let left = state
+            .mapped_views
+            .range(..va_offset)
+            .next_back()
+            .filter(|(va, view)| va.saturating_add(view.len) > va_offset);
+        left.into_iter()
+            .chain(state.mapped_views.range(va_offset..end))
+            .map(|(&view_va, view)| {
+                let start = view_va.max(va_offset);
+                let stop = view_va.saturating_add(view.len).min(end);
+                (
+                    start,
+                    stop.saturating_sub(start),
+                    view.paddr_start
+                        .saturating_add(start.saturating_sub(view_va)),
+                )
+            })
+            .collect()
+    }
+
     /// Returns the mapped physical base address for a `view_granularity`-aligned `va_offset`
     /// if the entire `[va_offset, va_offset + view_granularity)` granule is currently backed
     /// by a shared view.
@@ -816,11 +850,7 @@ impl FastmemArena {
         let first_hp = va_offset.checked_div(hp_bytes).unwrap_or(0);
         let last_hp = end_incl.checked_div(hp_bytes).unwrap_or(0);
         for hp in first_hp..=last_hp {
-            let prot = state
-                .committed_pages
-                .get(&HostPageIndex::new(hp))
-                .copied()
-                .unwrap_or(VmProtect::NoAccess);
+            let prot = state.committed_pages.get(hp).unwrap_or(VmProtect::NoAccess);
             let allowed = if is_write {
                 prot == VmProtect::ReadWrite
             } else {
@@ -843,11 +873,11 @@ impl FastmemArena {
         // SAFETY: `[ptr, ptr + len_usize)` is host-page-aligned and strictly within `self.base`.
         unsafe { commit_virtual_range(ptr, len_usize, protect) }?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
-        for page in start_page..=end_page {
-            state
-                .committed_pages
-                .insert(HostPageIndex::new(page), protect);
-        }
+        let _ = state.committed_pages.assign(
+            start_page,
+            end_page.saturating_sub(start_page).saturating_add(1),
+            Some(protect),
+        );
         Ok(())
     }
 
@@ -862,9 +892,11 @@ impl FastmemArena {
         // serialized under `state` with no live Rust references.
         unsafe { uncommit_virtual_range(ptr, len_usize) }?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
-        for page in start_page..=end_page {
-            state.committed_pages.remove(&HostPageIndex::new(page));
-        }
+        let _ = state.committed_pages.assign(
+            start_page,
+            end_page.saturating_sub(start_page).saturating_add(1),
+            None,
+        );
         Ok(())
     }
 
@@ -881,13 +913,14 @@ impl FastmemArena {
         let end = validate_aligned_range(offset, len, self.host_page_size.get(), self.arena_size)?;
         let mut state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
-        for page in start_page..=end_page {
-            if !state
-                .committed_pages
-                .contains_key(&HostPageIndex::new(page))
-            {
-                return Err(OsVmError::UncommittedRange { offset, len });
-            }
+        let page_count = end_page.saturating_sub(start_page).saturating_add(1);
+        if state
+            .committed_pages
+            .pieces(start_page, page_count)
+            .iter()
+            .any(|piece| piece.2.is_none())
+        {
+            return Err(OsVmError::UncommittedRange { offset, len });
         }
         #[cfg(windows)]
         if self.shares_physical_backing() {
@@ -918,11 +951,9 @@ impl FastmemArena {
             // by `self`.
             unsafe { protect_virtual_range(ptr, len_usize, protect) }?;
         }
-        for page in start_page..=end_page {
-            state
-                .committed_pages
-                .insert(HostPageIndex::new(page), protect);
-        }
+        let _ = state
+            .committed_pages
+            .assign(start_page, page_count, Some(protect));
         Ok(())
     }
 
@@ -941,7 +972,7 @@ impl FastmemArena {
         let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(&prot) = state.committed_pages.get(&HostPageIndex::new(page)) else {
+            let Some(prot) = state.committed_pages.get(page) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_readable() {
@@ -972,7 +1003,7 @@ impl FastmemArena {
         let state = self.state.lock().map_err(|_| OsVmError::LockPoisoned)?;
         let (start_page, end_page) = self.host_page_indices(offset, end);
         for page in start_page..=end_page {
-            let Some(&prot) = state.committed_pages.get(&HostPageIndex::new(page)) else {
+            let Some(prot) = state.committed_pages.get(page) else {
                 return Err(OsVmError::UncommittedRange { offset, len });
             };
             if !prot.is_writable() {
@@ -1065,115 +1096,47 @@ pub struct HostPageTransition {
     pub new_protect: VmProtect,
 }
 
-#[derive(Debug, Clone, Default)]
-enum SubpageMap {
-    #[default]
-    Empty,
-    One(PageIndex, VmProtect),
-    Many(BTreeMap<PageIndex, VmProtect>),
+/// A run of host pages whose effective protection changes uniformly from `old_protect` to
+/// `new_protect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HostPageRangeTransition {
+    /// First host page of the run.
+    pub first: HostPageIndex,
+    /// Number of host pages in the run.
+    pub count: u64,
+    /// Previous effective protection of every page of the run.
+    pub old_protect: VmProtect,
+    /// New effective protection of every page of the run.
+    pub new_protect: VmProtect,
 }
 
-impl SubpageMap {
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
+impl RunValue for VmProtect {
+    fn advance(&self, _n: u64) -> Self {
+        *self
     }
+}
 
-    fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One(..) => 1,
-            Self::Many(map) => map.len(),
-        }
+/// A run of guest subpages `(first, count, protection)`, `None` when unmapped.
+pub type SubpageProtectionRun = (PageIndex, u64, Option<VmProtect>);
+
+/// Appends `(first, count, protect)`, extending the last run when it continues with the same
+/// protection.
+fn push_protect_run(
+    out: &mut Vec<(u64, u64, VmProtect)>,
+    first: u64,
+    count: u64,
+    protect: VmProtect,
+) {
+    if count == 0 {
+        return;
     }
-
-    fn get(&self, key: PageIndex) -> Option<VmProtect> {
-        match self {
-            Self::Empty => None,
-            Self::One(k, v) => (*k == key).then_some(*v),
-            Self::Many(map) => map.get(&key).copied(),
-        }
-    }
-
-    fn insert(&mut self, key: PageIndex, val: VmProtect) {
-        match self {
-            Self::Empty => *self = Self::One(key, val),
-            Self::One(k, v) => {
-                if *k == key {
-                    *v = val;
-                } else {
-                    let mut map = BTreeMap::new();
-                    map.insert(*k, *v);
-                    map.insert(key, val);
-                    *self = Self::Many(map);
-                }
-            }
-            Self::Many(map) => {
-                map.insert(key, val);
-            }
-        }
-    }
-
-    fn remove(&mut self, key: PageIndex) -> Option<VmProtect> {
-        match self {
-            Self::Empty => None,
-            Self::One(k, v) => {
-                if *k == key {
-                    let old = *v;
-                    *self = Self::Empty;
-                    Some(old)
-                } else {
-                    None
-                }
-            }
-            Self::Many(map) => {
-                let removed = map.remove(&key)?;
-                if map.len() == 1
-                    && let Some((&k, &v)) = map.iter().next()
-                {
-                    *self = Self::One(k, v);
-                } else if map.is_empty() {
-                    *self = Self::Empty;
-                }
-                Some(removed)
-            }
-        }
-    }
-
-    fn values_fold<F>(&self, init: VmProtect, f: F) -> VmProtect
-    where
-        F: FnMut(VmProtect, VmProtect) -> VmProtect,
+    if let Some(last) = out.last_mut()
+        && last.0.saturating_add(last.1) == first
+        && last.2 == protect
     {
-        match self {
-            Self::Empty => init,
-            Self::One(_, v) => {
-                let mut f = f;
-                f(init, *v)
-            }
-            Self::Many(map) => map.values().copied().fold(init, f),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct HostPageEntry {
-    subpages: SubpageMap,
-    effective: Option<VmProtect>,
-}
-
-impl HostPageEntry {
-    fn effective_protect(&self) -> VmProtect {
-        self.effective.unwrap_or(VmProtect::NoAccess)
-    }
-
-    fn recompute_effective(&mut self, subpages_per_host_page: usize) -> VmProtect {
-        let next = if self.subpages.is_empty() || self.subpages.len() < subpages_per_host_page {
-            VmProtect::NoAccess
-        } else {
-            self.subpages
-                .values_fold(VmProtect::ReadWrite, VmProtect::most_restrictive)
-        };
-        self.effective = Some(next);
-        next
+        last.1 = last.1.saturating_add(count);
+    } else {
+        out.push((first, count, protect));
     }
 }
 
@@ -1184,25 +1147,26 @@ impl HostPageEntry {
 /// `host_page_size / GUEST_PAGE_SIZE` guest 4 KiB subpages, where any unmapped subpage counts as
 /// `NoAccess` (partial host pages on `> 4 KiB` hosts always remain `NoAccess`; when all subpages
 /// are mapped, any `NoAccess` dominates `ReadOnly`, which dominates `ReadWrite`). Transitions are
-/// emitted only when the effective protection changes.
+/// emitted only when the effective protection changes. Subpage protections are kept as runs, so
+/// a range update costs its number of runs, not its number of pages.
 #[derive(Debug, Clone)]
 pub struct HostPageProtectionTable {
     host_page_size: HostPageSize,
-    pages: BTreeMap<HostPageIndex, HostPageEntry>,
+    subpages: RunMap<VmProtect>,
 }
 
 impl HostPageProtectionTable {
     /// Creates an empty protection table for the given runtime-probed [`HostPageSize`].
     #[must_use]
-    pub const fn new(host_page_size: HostPageSize) -> Self {
+    pub fn new(host_page_size: HostPageSize) -> Self {
         Self {
             host_page_size,
-            pages: BTreeMap::new(),
+            subpages: RunMap::new(),
         }
     }
 
-    fn subpages_per_host_page(&self) -> usize {
-        usize::try_from(self.host_page_size.guest_pages_per_host_page()).unwrap_or(usize::MAX)
+    fn subpages_per_host_page(&self) -> u64 {
+        self.host_page_size.guest_pages_per_host_page().max(1)
     }
 
     /// Returns the [`HostPageSize`] governing subpage-to-host-page grouping.
@@ -1214,25 +1178,132 @@ impl HostPageProtectionTable {
     /// Returns the number of host pages currently containing at least one mapped guest subpage.
     #[must_use]
     pub fn tracked_host_pages(&self) -> usize {
-        self.pages.len()
+        let per = self.subpages_per_host_page();
+        let mut count = 0_u64;
+        let mut covered_end = 0_u64;
+        for (start, len, _) in self.subpages.iter() {
+            let first = start.checked_div(per).unwrap_or(0).max(covered_end);
+            let end = start.saturating_add(len).div_ceil(per);
+            count = count.saturating_add(end.saturating_sub(first));
+            covered_end = covered_end.max(end);
+        }
+        usize::try_from(count).unwrap_or(usize::MAX)
     }
 
     /// Returns the current effective protection of `host_page` (`NoAccess` if no subpages are
     /// mapped).
     #[must_use]
     pub fn effective_protection(&self, host_page: HostPageIndex) -> VmProtect {
-        self.pages
-            .get(&host_page)
-            .map_or(VmProtect::NoAccess, HostPageEntry::effective_protect)
+        self.effective_runs(host_page.get(), 1)
+            .first()
+            .map_or(VmProtect::NoAccess, |r| r.2)
+    }
+
+    /// Effective protections of host pages `[first, first + count)` as maximal runs.
+    #[must_use]
+    pub fn effective_protection_runs(
+        &self,
+        first: HostPageIndex,
+        count: u64,
+    ) -> Vec<(HostPageIndex, u64, VmProtect)> {
+        self.effective_runs(first.get(), count)
+            .into_iter()
+            .map(|(p, n, prot)| (HostPageIndex::new(p), n, prot))
+            .collect()
+    }
+
+    fn effective_runs(&self, first: u64, count: u64) -> Vec<(u64, u64, VmProtect)> {
+        let per = self.subpages_per_host_page();
+        let mut out = Vec::new();
+        let start = first.saturating_mul(per);
+        let len = count.saturating_mul(per);
+        // Host page being folded across pieces, with the most restrictive protection so far.
+        let mut pending: Option<(u64, VmProtect)> = None;
+        for (piece_start, piece_len, value) in self.subpages.pieces(start, len) {
+            let protect = value.unwrap_or(VmProtect::NoAccess);
+            let piece_end = piece_start.saturating_add(piece_len);
+            let mut cursor = piece_start;
+            while cursor < piece_end {
+                let host_page = cursor.checked_div(per).unwrap_or(0);
+                let host_end = host_page.saturating_add(1).saturating_mul(per);
+                if cursor.is_multiple_of(per) && piece_end >= host_end {
+                    let whole = piece_end
+                        .saturating_sub(cursor)
+                        .checked_div(per)
+                        .unwrap_or(0);
+                    push_protect_run(&mut out, host_page, whole, protect);
+                    cursor = cursor.saturating_add(whole.saturating_mul(per));
+                } else {
+                    let folded = pending
+                        .filter(|&(page, _)| page == host_page)
+                        .map_or(protect, |(_, acc)| acc.most_restrictive(protect));
+                    cursor = piece_end.min(host_end);
+                    if cursor == host_end {
+                        push_protect_run(&mut out, host_page, 1, folded);
+                        pending = None;
+                    } else {
+                        pending = Some((host_page, folded));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Returns the currently tracked protection of `guest_page`, or `None` if unmapped.
     #[must_use]
     pub fn subpage_protection(&self, guest_page: PageIndex) -> Option<VmProtect> {
-        let host_page = self.host_page_size.host_page_of(guest_page);
-        self.pages
-            .get(&host_page)
-            .and_then(|entry| entry.subpages.get(guest_page))
+        self.subpages.get(guest_page.get())
+    }
+
+    /// Tracked protections of guest pages `[start, start + count)` as maximal pieces, `None`
+    /// for unmapped pages.
+    #[must_use]
+    pub fn subpage_protection_runs(
+        &self,
+        start: PageIndex,
+        count: u64,
+    ) -> Vec<(PageIndex, u64, Option<VmProtect>)> {
+        self.subpages
+            .pieces(start.get(), count)
+            .into_iter()
+            .map(|(p, n, prot)| (PageIndex::new(p), n, prot))
+            .collect()
+    }
+
+    /// Maps (`Some`) or unmaps (`None`) guest pages `[start, start + count)`, returning the host
+    /// page runs whose effective protection changed and the pieces the range held before.
+    pub fn set_range(
+        &mut self,
+        start: PageIndex,
+        count: u64,
+        protect: Option<VmProtect>,
+    ) -> (Vec<HostPageRangeTransition>, Vec<SubpageProtectionRun>) {
+        let per = self.subpages_per_host_page();
+        let first_host = start.get().checked_div(per).unwrap_or(0);
+        let end_host = start.get().saturating_add(count).div_ceil(per);
+        let host_count = end_host.saturating_sub(first_host);
+        let before = self.effective_runs(first_host, host_count);
+        let old = self.subpages.assign(start.get(), count, protect);
+        let after = self.effective_runs(first_host, host_count);
+        let old = old
+            .into_iter()
+            .map(|(p, n, prot)| (PageIndex::new(p), n, prot))
+            .collect();
+        (diff_protect_runs(&before, &after), old)
+    }
+
+    fn single_transition(
+        &mut self,
+        guest_page: PageIndex,
+        protect: Option<VmProtect>,
+    ) -> Option<HostPageTransition> {
+        let (transitions, _) = self.set_range(guest_page, 1, protect);
+        transitions.first().map(|t| HostPageTransition {
+            host_page_index: t.first,
+            old_protect: t.old_protect,
+            new_protect: t.new_protect,
+        })
     }
 
     /// Maps or updates the protection of a 4 KiB `guest_page`, returning `Some(transition)` only
@@ -1242,21 +1313,7 @@ impl HostPageProtectionTable {
         guest_page: PageIndex,
         protect: VmProtect,
     ) -> Option<HostPageTransition> {
-        let subpages_per_host = self.subpages_per_host_page();
-        let host_page = self.host_page_size.host_page_of(guest_page);
-        let entry = self.pages.entry(host_page).or_default();
-        let old_protect = entry.effective_protect();
-        entry.subpages.insert(guest_page, protect);
-        let new_protect = entry.recompute_effective(subpages_per_host);
-        if old_protect == new_protect {
-            None
-        } else {
-            Some(HostPageTransition {
-                host_page_index: host_page,
-                old_protect,
-                new_protect,
-            })
-        }
+        self.single_transition(guest_page, Some(protect))
     }
 
     /// Maps or updates a 4 KiB `guest_page` from logical [`GuestPagePerms`].
@@ -1271,39 +1328,82 @@ impl HostPageProtectionTable {
     /// Unmaps a 4 KiB `guest_page`, returning `Some(transition)` only if the containing host
     /// page's effective protection changed.
     pub fn unmap_subpage(&mut self, guest_page: PageIndex) -> Option<HostPageTransition> {
-        let subpages_per_host = self.subpages_per_host_page();
-        let host_page = self.host_page_size.host_page_of(guest_page);
-        let entry = self.pages.get_mut(&host_page)?;
-        entry.subpages.remove(guest_page)?;
-        let old_protect = entry.effective_protect();
-        let new_protect = entry.recompute_effective(subpages_per_host);
-        if entry.subpages.is_empty() {
-            self.pages.remove(&host_page);
+        self.subpage_protection(guest_page)?;
+        self.single_transition(guest_page, None)
+    }
+
+    /// Clears all tracked subpage entries and returns the runs of host pages whose effective
+    /// protection was readable or writable before clearing (`D21`).
+    pub fn clear_and_drain_active_runs(&mut self) -> Vec<(HostPageIndex, u64)> {
+        let per = self.subpages_per_host_page();
+        let end = self
+            .subpages
+            .iter()
+            .last()
+            .map_or(0, |(start, len, _)| start.saturating_add(len).div_ceil(per));
+        // Holes read `NoAccess`, so one pass from page 0 finds every active run.
+        let mut active: Vec<(HostPageIndex, u64)> = Vec::new();
+        for (page, count, protect) in self.effective_runs(0, end) {
+            if protect == VmProtect::NoAccess {
+                continue;
+            }
+            match active.last_mut() {
+                Some(last) if last.0.get().saturating_add(last.1) == page => {
+                    last.1 = last.1.saturating_add(count);
+                }
+                _ => active.push((HostPageIndex::new(page), count)),
+            }
         }
-        if old_protect == new_protect {
-            None
-        } else {
-            Some(HostPageTransition {
-                host_page_index: host_page,
-                old_protect,
-                new_protect,
-            })
-        }
+        self.subpages.clear();
+        active
     }
 
     /// Clears all tracked subpage entries and returns the host pages whose effective protection
     /// was readable or writable before clearing (`D21`).
     pub fn clear_and_drain_active_pages(&mut self) -> Vec<HostPageIndex> {
-        let active = self
-            .pages
-            .iter()
-            .filter_map(|(&host_page, entry)| {
-                (entry.effective_protect() != VmProtect::NoAccess).then_some(host_page)
+        self.clear_and_drain_active_runs()
+            .into_iter()
+            .flat_map(|(first, count)| {
+                (first.get()..first.get().saturating_add(count)).map(HostPageIndex::new)
             })
-            .collect();
-        self.pages.clear();
-        active
+            .collect()
     }
+}
+
+/// Runs where two effective-protection run lists over the same host pages differ.
+///
+/// Both lists are contiguous and coalesced, so every boundary of either list changes the
+/// `(old, new)` pair and each differing span is already maximal.
+fn diff_protect_runs(
+    before: &[(u64, u64, VmProtect)],
+    after: &[(u64, u64, VmProtect)],
+) -> Vec<HostPageRangeTransition> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0_usize, 0_usize);
+    let mut cursor = before.first().map_or(0, |b| b.0);
+    while let (Some(&(b_first, b_count, b_prot)), Some(&(a_first, a_count, a_prot))) =
+        (before.get(i), after.get(j))
+    {
+        let b_end = b_first.saturating_add(b_count);
+        let a_end = a_first.saturating_add(a_count);
+        let end = b_end.min(a_end);
+        if b_prot != a_prot {
+            out.push(HostPageRangeTransition {
+                first: HostPageIndex::new(cursor),
+                count: end.saturating_sub(cursor),
+                old_protect: b_prot,
+                new_protect: a_prot,
+            });
+        }
+        cursor = end;
+        if b_end == end {
+            i = i.saturating_add(1);
+        }
+        if a_end == end {
+            j = j.saturating_add(1);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1396,42 +1496,139 @@ mod tests {
             .unmap_views_locked(ops, section, &mut state, gran.saturating_mul(2), gran)
             .unwrap();
         assert_eq!(state.mapped_views.len(), 2);
+        drop(state);
+        // A view ending exactly where a query starts contributes nothing.
+        assert_eq!(arena.mapped_view_pieces(gran, gran.saturating_mul(3)), []);
+        assert_eq!(
+            arena.mapped_view_pieces(gran / 2, gran.saturating_mul(4)),
+            [
+                (gran / 2, gran / 2, gran / 2),
+                (gran.saturating_mul(4), gran / 2, gran.saturating_mul(4)),
+            ]
+        );
     }
 
     #[test]
-    fn subpage_map_and_host_page_protection_table_transitions_4k_16k_64k() {
-        let mut map = SubpageMap::default();
-        assert!(map.is_empty());
-        assert_eq!(map.len(), 0);
-        assert_eq!(map.get(PageIndex::new(0)), None);
-        assert_eq!(map.remove(PageIndex::new(0)), None);
-
-        // Empty -> One
-        map.insert(PageIndex::new(0), VmProtect::ReadWrite);
-        assert!(!map.is_empty());
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get(PageIndex::new(0)), Some(VmProtect::ReadWrite));
-        // Update in-place in One
-        map.insert(PageIndex::new(0), VmProtect::ReadOnly);
-        assert_eq!(map.len(), 1);
-        assert_eq!(map.get(PageIndex::new(0)), Some(VmProtect::ReadOnly));
+    fn protection_table_range_updates_emit_runs_and_fold_partial_host_pages() {
+        // 4 KiB host pages: a 2.5M-page range is one run and one transition.
+        let mut tbl = HostPageProtectionTable::new(HostPageSize::new(4096).unwrap());
+        let (tr, old) = tbl.set_range(PageIndex::new(16), 2_510_848, Some(VmProtect::ReadWrite));
+        assert_eq!(old, [(PageIndex::new(16), 2_510_848, None)]);
         assert_eq!(
-            map.values_fold(VmProtect::ReadWrite, VmProtect::most_restrictive),
-            VmProtect::ReadOnly
+            tr,
+            [HostPageRangeTransition {
+                first: HostPageIndex::new(16),
+                count: 2_510_848,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadWrite,
+            }]
+        );
+        assert_eq!(tbl.tracked_host_pages(), 2_510_848);
+        // Arming a middle page reports just that page; re-setting the same value reports nothing.
+        let (tr, _) = tbl.set_range(PageIndex::new(100), 1, Some(VmProtect::ReadOnly));
+        assert_eq!(
+            tr,
+            [HostPageRangeTransition {
+                first: HostPageIndex::new(100),
+                count: 1,
+                old_protect: VmProtect::ReadWrite,
+                new_protect: VmProtect::ReadOnly,
+            }]
+        );
+        assert_eq!(
+            tbl.set_range(PageIndex::new(100), 1, Some(VmProtect::ReadOnly))
+                .0,
+            []
+        );
+        assert_eq!(
+            tbl.effective_protection_runs(HostPageIndex::new(99), 3),
+            [
+                (HostPageIndex::new(99), 1, VmProtect::ReadWrite),
+                (HostPageIndex::new(100), 1, VmProtect::ReadOnly),
+                (HostPageIndex::new(101), 1, VmProtect::ReadWrite),
+            ]
+        );
+        assert_eq!(
+            tbl.clear_and_drain_active_runs(),
+            [(HostPageIndex::new(16), 2_510_848)]
         );
 
-        // One -> Many -> One -> Empty
-        map.insert(PageIndex::new(1), VmProtect::ReadWrite);
-        assert_eq!(map.len(), 2);
-        assert!(matches!(map, SubpageMap::Many(_)));
-        assert_eq!(map.remove(PageIndex::new(0)), Some(VmProtect::ReadOnly));
-        assert_eq!(map.len(), 1);
-        assert!(matches!(map, SubpageMap::One(_, VmProtect::ReadWrite)));
-        assert_eq!(map.remove(PageIndex::new(99)), None);
-        assert_eq!(map.remove(PageIndex::new(1)), Some(VmProtect::ReadWrite));
-        assert!(map.is_empty());
-        assert!(matches!(map, SubpageMap::Empty));
+        // 16 KiB host pages: a host page stays NoAccess until all 4 subpages are mapped, and
+        // folds to the most restrictive subpage.
+        let mut tbl = HostPageProtectionTable::new(HostPageSize::new(16384).unwrap());
+        let (tr, _) = tbl.set_range(PageIndex::new(2), 8, Some(VmProtect::ReadWrite));
+        assert_eq!(
+            tr,
+            [HostPageRangeTransition {
+                first: HostPageIndex::new(1),
+                count: 1,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadWrite,
+            }]
+        );
+        assert_eq!(
+            tbl.effective_protection(HostPageIndex::new(0)),
+            VmProtect::NoAccess
+        );
+        assert_eq!(
+            tbl.effective_protection(HostPageIndex::new(2)),
+            VmProtect::NoAccess
+        );
+        let (tr, _) = tbl.set_range(PageIndex::new(0), 2, Some(VmProtect::ReadOnly));
+        assert_eq!(
+            tr,
+            [HostPageRangeTransition {
+                first: HostPageIndex::new(0),
+                count: 1,
+                old_protect: VmProtect::NoAccess,
+                new_protect: VmProtect::ReadOnly,
+            }]
+        );
+        assert_eq!(tbl.tracked_host_pages(), 3);
+        // Partial host page 0 folds to ReadOnly and joins the full ReadOnly host page 1.
+        let mut folded = tbl.clone();
+        let _ = folded.set_range(PageIndex::new(1), 7, Some(VmProtect::ReadOnly));
+        let _ = folded.set_range(PageIndex::new(0), 1, Some(VmProtect::ReadWrite));
+        assert_eq!(
+            folded.effective_protection_runs(HostPageIndex::new(0), 3),
+            [
+                (HostPageIndex::new(0), 2, VmProtect::ReadOnly),
+                (HostPageIndex::new(2), 1, VmProtect::NoAccess),
+            ]
+        );
+        assert_eq!(
+            folded.clear_and_drain_active_runs(),
+            [(HostPageIndex::new(0), 2)]
+        );
+        let (tr, old) = tbl.set_range(PageIndex::new(1), 6, None);
+        assert_eq!(
+            old,
+            [
+                (PageIndex::new(1), 1, Some(VmProtect::ReadOnly)),
+                (PageIndex::new(2), 5, Some(VmProtect::ReadWrite)),
+            ]
+        );
+        assert_eq!(
+            tr,
+            [
+                HostPageRangeTransition {
+                    first: HostPageIndex::new(0),
+                    count: 1,
+                    old_protect: VmProtect::ReadOnly,
+                    new_protect: VmProtect::NoAccess,
+                },
+                HostPageRangeTransition {
+                    first: HostPageIndex::new(1),
+                    count: 1,
+                    old_protect: VmProtect::ReadWrite,
+                    new_protect: VmProtect::NoAccess,
+                },
+            ]
+        );
+    }
 
+    #[test]
+    fn host_page_protection_table_transitions_4k_16k_64k() {
         // HostPageProtectionTable across 4 KiB, 16 KiB, and 64 KiB
         for host_bytes in [4096_u64, 16384_u64, 65536_u64] {
             let hp = HostPageSize::new(host_bytes).unwrap();

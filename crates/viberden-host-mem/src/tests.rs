@@ -3734,7 +3734,8 @@ fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
         },
     )
     .unwrap();
-    assert_eq!(host.counters().fastmem_protection_updates, 3);
+    // One OS call for the two-page run, one for the boundary page.
+    assert_eq!(host.counters().fastmem_protection_updates, 2);
 
     let pattern = [0x5A_u8; 8];
     arena.write_committed(0, &pattern).unwrap();
@@ -3747,7 +3748,7 @@ fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
         va_update(0, hp_bytes, Some(GuestPagePerms::READ_ONLY)),
         2,
     );
-    assert_eq!(host.counters().fastmem_protection_updates, 4);
+    assert_eq!(host.counters().fastmem_protection_updates, 3);
     let mut readback = [0_u8; 8];
     arena.read_committed(0, &mut readback).unwrap();
     assert_eq!(readback, pattern);
@@ -3758,11 +3759,11 @@ fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
 
     // RO -> RW, then unmap page 0.
     apply_va_only_update(&host, va_update(0, hp_bytes, rw), 3);
-    assert_eq!(host.counters().fastmem_protection_updates, 5);
+    assert_eq!(host.counters().fastmem_protection_updates, 4);
     arena.write_committed(0, &[0xA5_u8; 8]).unwrap();
 
     apply_va_only_update(&host, va_update(0, hp_bytes, None), 4);
-    assert_eq!(host.counters().fastmem_protection_updates, 6);
+    assert_eq!(host.counters().fastmem_protection_updates, 5);
     assert_eq!(
         arena.read_committed(0, &mut readback),
         Err(OsVmError::UncommittedRange { offset: 0, len: 8 })
@@ -3774,7 +3775,7 @@ fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
     host.begin_shutdown();
     host.drain_and_close();
     assert_eq!(host.admission_state(), AdmissionState::Drained);
-    assert_eq!(host.counters().fastmem_protection_updates, 8);
+    assert_eq!(host.counters().fastmem_protection_updates, 7);
     for off in [hp_bytes, last_va] {
         assert_eq!(
             arena.read_committed(off, &mut readback),
@@ -3785,7 +3786,7 @@ fn d21_host_memory_with_fastmem_lifecycle_and_drain_disarm() {
         );
     }
     host.drain_and_close();
-    assert_eq!(host.counters().fastmem_protection_updates, 8);
+    assert_eq!(host.counters().fastmem_protection_updates, 7);
 }
 
 /// `D21`: `apply_va_mapping_change` pre-validates all `va_updates` before mutating ledger,

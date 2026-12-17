@@ -1,6 +1,6 @@
 //! Session-owned [`HostMemory`] and SPSC [`HostMemoryAccessGuard`] (`[B1]`–`[B4]`, `[B9]`).
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::ops::ControlFlow;
@@ -32,6 +32,7 @@ use crate::error::HostMemoryError;
 use crate::exclusive::PhysicalExclusiveMonitor;
 use crate::fastmem::{FastmemAccessCause, FastmemArena, HostPageProtectionTable};
 use crate::os_vm::VmProtect;
+use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
@@ -201,101 +202,78 @@ fn scan_read_producers(
     Ok((None, shadow_verify))
 }
 
-#[derive(Clone)]
-enum VaPageSet {
-    One(PageIndex),
-    Many(BTreeSet<PageIndex>),
+/// Guest physical page and permissions a guest virtual page maps to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VaTarget {
+    pa_page: u64,
+    perms: GuestPagePerms,
 }
 
-impl VaPageSet {
-    fn is_empty(&self) -> bool {
-        matches!(self, Self::Many(set) if set.is_empty())
-    }
-
-    fn insert(&mut self, vpage: PageIndex) {
-        match self {
-            Self::One(existing) => {
-                if *existing != vpage {
-                    let mut set = BTreeSet::new();
-                    set.insert(*existing);
-                    set.insert(vpage);
-                    *self = Self::Many(set);
-                }
-            }
-            Self::Many(set) => {
-                set.insert(vpage);
-            }
-        }
-    }
-
-    fn remove(&mut self, vpage: PageIndex) -> bool {
-        match self {
-            Self::One(existing) => {
-                if *existing == vpage {
-                    *self = Self::Many(BTreeSet::new());
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Many(set) => {
-                let removed = set.remove(&vpage);
-                if removed
-                    && set.len() == 1
-                    && let Some(&sole) = set.iter().next()
-                {
-                    *self = Self::One(sole);
-                }
-                removed
-            }
-        }
-    }
-
-    fn extend_into(&self, out: &mut Vec<PageIndex>) {
-        match self {
-            Self::One(vp) => out.push(*vp),
-            Self::Many(set) => out.extend(set.iter().copied()),
+impl RunValue for VaTarget {
+    fn advance(&self, n: u64) -> Self {
+        Self {
+            pa_page: self.pa_page.saturating_add(n),
+            perms: self.perms,
         }
     }
 }
 
-fn insert_pa_to_va(
-    pa_to_vas: &mut BTreeMap<PageIndex, VaPageSet>,
-    pa_page: PageIndex,
-    vpage: PageIndex,
-) {
-    match pa_to_vas.entry(pa_page) {
-        Entry::Vacant(e) => {
-            e.insert(VaPageSet::One(vpage));
-        }
-        Entry::Occupied(mut e) => {
-            e.get_mut().insert(vpage);
-        }
-    }
-}
+/// Guest virtual pages mapping one physical page, ascending (one unless the page is aliased).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VaAliases(Vec<u64>);
 
-fn remove_pa_to_va(
-    pa_to_vas: &mut BTreeMap<PageIndex, VaPageSet>,
-    pa_page: PageIndex,
-    vpage: PageIndex,
-) {
-    if let Some(set) = pa_to_vas.get_mut(&pa_page) {
-        let _ = set.remove(vpage);
-        if set.is_empty() {
-            pa_to_vas.remove(&pa_page);
-        }
+impl RunValue for VaAliases {
+    fn advance(&self, n: u64) -> Self {
+        Self(self.0.iter().map(|va| va.saturating_add(n)).collect())
     }
 }
 
 #[derive(Clone)]
 struct FastmemMirrorState {
     prot_table: HostPageProtectionTable,
-    /// Per-4KiB guest virtual page -> `(GuestPAddr, GuestPagePerms)` for shared-physical view
+    /// Guest virtual page runs -> `(physical page, permissions)` for shared-physical view
     /// synthesis and reverse lookup.
-    va_mappings: BTreeMap<PageIndex, (GuestPAddr, GuestPagePerms)>,
-    /// Reverse index from 4 KiB physical page -> guest virtual pages mapping it (for syncing
-    /// `Armed -> Quiet` transitions on CPU trap writes).
-    pa_to_vas: BTreeMap<PageIndex, VaPageSet>,
+    va_mappings: RunMap<VaTarget>,
+    /// Physical page runs -> guest virtual pages mapping them (for syncing `Armed -> Quiet`
+    /// transitions on CPU trap writes).
+    pa_to_vas: RunMap<VaAliases>,
+}
+
+impl FastmemMirrorState {
+    fn new(prot_table: HostPageProtectionTable) -> Self {
+        Self {
+            prot_table,
+            va_mappings: RunMap::new(),
+            pa_to_vas: RunMap::new(),
+        }
+    }
+
+    /// Records that guest pages `[va_page, va_page + len)` map physical `[pa_page, ..)`.
+    fn add_alias(&mut self, pa_page: u64, len: u64, va_page: u64) {
+        for (start, count, aliases) in self.pa_to_vas.pieces(pa_page, len) {
+            let va = va_page.saturating_add(start.saturating_sub(pa_page));
+            let mut vas = aliases.map_or_else(Vec::new, |a| a.0);
+            if let Err(pos) = vas.binary_search(&va) {
+                vas.insert(pos, va);
+            }
+            let _ = self.pa_to_vas.assign(start, count, Some(VaAliases(vas)));
+        }
+    }
+
+    /// Drops the record that guest pages `[va_page, ..)` map physical `[pa_page, pa_page + len)`.
+    fn remove_alias(&mut self, pa_page: u64, len: u64, va_page: u64) {
+        for (start, count, aliases) in self.pa_to_vas.pieces(pa_page, len) {
+            let Some(VaAliases(mut vas)) = aliases else {
+                continue;
+            };
+            let va = va_page.saturating_add(start.saturating_sub(pa_page));
+            if let Ok(pos) = vas.binary_search(&va) {
+                vas.remove(pos);
+            }
+            let kept = (!vas.is_empty()).then_some(VaAliases(vas));
+            let _ = self.pa_to_vas.assign(start, count, kept);
+        }
+    }
 }
 
 struct FastmemBinding {
@@ -310,9 +288,8 @@ struct FastmemBinding {
 struct StagedFastmemCommit<'a> {
     binding: &'a FastmemBinding,
     mirror: MutexGuard<'a, FastmemMirrorState>,
-    prot_undo: Vec<(PageIndex, Option<VmProtect>)>,
-    undo_log: Vec<(u64, VmProtect, VmProtect)>,
-    hp_bytes: u64,
+    prot_undo: Vec<(PageIndex, u64, Option<VmProtect>)>,
+    undo_log: Vec<(u64, u64, VmProtect, VmProtect)>,
 }
 
 const fn ledger_state_cap(state: PageProtectionState) -> VmProtect {
@@ -402,93 +379,171 @@ fn prevalidate_va_backing_updates(
     Ok(())
 }
 
+/// Records `va_updates` in the mirror and returns the granule-aligned guest page ranges whose
+/// mapping changed, ascending and merged.
 fn record_va_backing_updates(
     mirror: &mut FastmemMirrorState,
     va_updates: &[VaBackingUpdate],
     gran: u64,
-) -> BTreeSet<u64> {
+) -> Vec<(u64, u64)> {
     let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1).max(1);
-    let mut affected_granules: BTreeSet<u64> = BTreeSet::new();
+    let mut affected: Vec<(u64, u64)> = Vec::new();
     for update in va_updates {
-        let start_vpage = update
-            .va_start
-            .get()
-            .checked_div(GUEST_PAGE_SIZE)
-            .unwrap_or(0);
-        let page_count = update.len.get().checked_div(GUEST_PAGE_SIZE).unwrap_or(0);
-        for idx in 0..page_count {
-            let vpage_raw = start_vpage.saturating_add(idx);
-            let vpage = PageIndex::new(vpage_raw);
-            let new_entry = update.mapping.map(|(base_paddr, perms)| {
-                let paddr = GuestPAddr::new(
-                    base_paddr
-                        .get()
-                        .saturating_add(idx.saturating_mul(GUEST_PAGE_SIZE)),
-                );
-                (paddr, perms)
-            });
-            if mirror.va_mappings.get(&vpage).copied() == new_entry {
+        let start = update.va_start.get() / GUEST_PAGE_SIZE;
+        let count = update.len.get() / GUEST_PAGE_SIZE;
+        let new = update.mapping.map(|(paddr, perms)| VaTarget {
+            pa_page: paddr.page_index().get(),
+            perms,
+        });
+        for (piece_start, piece_len, old) in mirror.va_mappings.assign(start, count, new) {
+            let new_here = new.map(|t| t.advance(piece_start.saturating_sub(start)));
+            if old == new_here {
                 continue;
             }
-            if let Some((old_paddr, _)) = mirror.va_mappings.remove(&vpage) {
-                remove_pa_to_va(&mut mirror.pa_to_vas, old_paddr.page_index(), vpage);
+            if let Some(old) = old {
+                mirror.remove_alias(old.pa_page, piece_len, piece_start);
             }
-            if let Some((paddr, perms)) = new_entry {
-                mirror.va_mappings.insert(vpage, (paddr, perms));
-                insert_pa_to_va(&mut mirror.pa_to_vas, paddr.page_index(), vpage);
+            if let Some(new_here) = new_here {
+                mirror.add_alias(new_here.pa_page, piece_len, piece_start);
             }
-            affected_granules.insert(vpage_raw.checked_div(pages_per_gran).unwrap_or(0));
+            let first = piece_start
+                .checked_div(pages_per_gran)
+                .unwrap_or(0)
+                .saturating_mul(pages_per_gran);
+            let end = piece_start
+                .saturating_add(piece_len)
+                .div_ceil(pages_per_gran)
+                .saturating_mul(pages_per_gran);
+            affected.push((first, end.saturating_sub(first)));
         }
     }
-    affected_granules
+    merge_page_runs(affected)
 }
 
-fn find_eligible_granule_paddr(
-    mirror: &FastmemMirrorState,
-    gran_start_vpage: u64,
-    gran: u64,
-    pages_per_gran: u64,
-    dram_bytes: u64,
-) -> Option<u64> {
-    let &(first_pa, _) = mirror.va_mappings.get(&PageIndex::new(gran_start_vpage))?;
-    let base_pa = first_pa.get();
-    if !base_pa.is_multiple_of(gran) || base_pa.saturating_add(gran) > dram_bytes {
-        return None;
-    }
-    for i in 1..pages_per_gran {
-        let vp = PageIndex::new(gran_start_vpage.saturating_add(i));
-        let expected_pa = base_pa.saturating_add(i.saturating_mul(GUEST_PAGE_SIZE));
-        if mirror
-            .va_mappings
-            .get(&vp)
-            .is_none_or(|&(pa, _)| pa.get() != expected_pa)
+/// Sorts `(start, len)` runs and merges overlapping or touching ones.
+fn merge_page_runs(mut runs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    runs.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for (start, len) in runs {
+        if let Some(last) = out.last_mut()
+            && last.0.saturating_add(last.1) >= start
         {
-            return None;
+            let end = last.0.saturating_add(last.1).max(start.saturating_add(len));
+            last.1 = end.saturating_sub(last.0);
+        } else {
+            out.push((start, len));
         }
     }
-    Some(base_pa)
+    out
 }
 
-/// Groups ascending indices into `(first, count)` runs of consecutive values.
-fn contiguous_runs(sorted: BTreeSet<u64>) -> Vec<(u64, u64)> {
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    for idx in sorted {
-        match runs.last_mut() {
-            Some((first, count)) if first.saturating_add(*count) == idx => {
-                *count = count.saturating_add(1);
-            }
-            _ => runs.push((idx, 1)),
+/// Splits the granule-aligned guest pages `[start, start + count)` into runs of granules that
+/// can be backed by a shared view (`Some(first physical page)`: one physically contiguous,
+/// granule-aligned mapping, whatever the permissions) and runs that cannot (`None`). Mappings
+/// were validated inside DRAM before they entered the mirror.
+fn granule_eligibility_runs(
+    mirror: &FastmemMirrorState,
+    start: u64,
+    count: u64,
+    pages_per_gran: u64,
+) -> Vec<(u64, u64, Option<u64>)> {
+    // Physically contiguous segments: `(va, len, Some(pa))`, holes as `None`.
+    let mut segments: Vec<(u64, u64, Option<u64>)> = Vec::new();
+    for (piece_start, piece_len, target) in mirror.va_mappings.pieces(start, count) {
+        let pa = target.map(|t| t.pa_page);
+        if let Some(last) = segments.last_mut()
+            && let (Some(last_pa), Some(pa)) = (last.2, pa)
+            && last_pa.saturating_add(last.1) == pa
+        {
+            last.1 = last.1.saturating_add(piece_len);
+            continue;
+        }
+        segments.push((piece_start, piece_len, pa));
+    }
+    let mut eligible: Vec<(u64, u64, u64)> = Vec::new();
+    for (seg_start, seg_len, pa) in segments {
+        let Some(pa) = pa else {
+            continue;
+        };
+        let first = seg_start
+            .div_ceil(pages_per_gran)
+            .saturating_mul(pages_per_gran);
+        let end = seg_start
+            .saturating_add(seg_len)
+            .checked_div(pages_per_gran)
+            .unwrap_or(0)
+            .saturating_mul(pages_per_gran);
+        let first_pa = pa.saturating_add(first.saturating_sub(seg_start));
+        if first < end && first_pa.is_multiple_of(pages_per_gran) {
+            eligible.push((first, end.saturating_sub(first), first_pa));
         }
     }
-    runs
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for (first, len, pa) in eligible {
+        if first > cursor {
+            out.push((cursor, first.saturating_sub(cursor), None));
+        }
+        out.push((first, len, Some(pa)));
+        cursor = first.saturating_add(len);
+    }
+    let end = start.saturating_add(count);
+    if cursor < end {
+        out.push((cursor, end.saturating_sub(cursor), None));
+    }
+    out
+}
+
+/// Effective host protections of physical pages `[pa_page, pa_page + len)` mapped with `perms`,
+/// as `(first physical page, len, protection)` runs (see [`effective_shared_page_protect`]).
+fn effective_shared_protect_runs(
+    ledger: &PageLedger,
+    reserved_pages: &[PageIndex],
+    pa_page: u64,
+    len: u64,
+    perms: GuestPagePerms,
+) -> Vec<(u64, u64, VmProtect)> {
+    let guest_prot = VmProtect::from_guest_perms(perms);
+    let mut runs: Vec<(u64, u64, VmProtect)> =
+        match ledger.protection_state_runs(PageIndex::new(pa_page), len) {
+            Ok(states) => states
+                .into_iter()
+                .map(|(page, count, state)| {
+                    (
+                        page.get(),
+                        count,
+                        guest_prot.most_restrictive(ledger_state_cap(state)),
+                    )
+                })
+                .collect(),
+            Err(_) => vec![(pa_page, len, VmProtect::NoAccess)],
+        };
+    let mut reserved: Vec<u64> = reserved_pages.iter().map(|p| p.get()).collect();
+    reserved.sort_unstable();
+    reserved.dedup();
+    let mut out: Vec<(u64, u64, VmProtect)> = Vec::with_capacity(runs.len().saturating_add(2));
+    for (first, count, protect) in runs.drain(..) {
+        let run_end = first.saturating_add(count);
+        let mut cursor = first;
+        for &page in reserved.iter().filter(|p| (first..run_end).contains(p)) {
+            if page > cursor {
+                out.push((cursor, page.saturating_sub(cursor), protect));
+            }
+            out.push((page, 1, protect.most_restrictive(VmProtect::ReadOnly)));
+            cursor = page.saturating_add(1);
+        }
+        if cursor < run_end {
+            out.push((cursor, run_end.saturating_sub(cursor), protect));
+        }
+    }
+    out
 }
 
 fn execute_shared_fastmem_ops(
     binding: &FastmemBinding,
-    hp_bytes: u64,
     unmap_runs: &[(u64, u64)],
     map_runs: &[(u64, u64, u64, Vec<VmProtect>)],
-    protect_ops: &[(u64, VmProtect)],
+    protect_ops: &[(u64, u64, VmProtect)],
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
 ) -> Result<(), HostMemoryError> {
@@ -513,8 +568,8 @@ fn execute_shared_fastmem_ops(
         }
         applied = applied.saturating_add(1);
     }
-    for &(off, prot) in protect_ops {
-        if binding.arena.protect_range(off, hp_bytes, prot).is_err() {
+    for &(off, len, prot) in protect_ops {
+        if binding.arena.protect_range(off, len, prot).is_err() {
             binding.faulted.store(true, Ordering::Release);
             vm_failures.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
@@ -525,11 +580,21 @@ fn execute_shared_fastmem_ops(
     Ok(())
 }
 
+/// Appends byte run `(start, len)`, extending the last one when it touches it.
+fn push_byte_run(runs: &mut Vec<(u64, u64)>, start: u64, len: u64) {
+    if let Some(last) = runs.last_mut()
+        && last.0.saturating_add(last.1) == start
+    {
+        last.1 = last.1.saturating_add(len);
+    } else {
+        runs.push((start, len));
+    }
+}
+
 fn apply_shared_fastmem_backing_updates(
     binding: &FastmemBinding,
     ledger: &PageLedger,
     reserved_pages: &[PageIndex],
-    dram_bytes: u64,
     va_updates: &[VaBackingUpdate],
     vm_failures: &AtomicU64,
     protection_updates: &AtomicU64,
@@ -545,89 +610,113 @@ fn apply_shared_fastmem_backing_updates(
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
     let gran = binding.arena.view_granularity();
-    let hp_bytes = binding.arena.host_page_size().get();
-    let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1);
-    let host_pages_per_gran = gran.checked_div(hp_bytes).unwrap_or(1);
-    let affected_granules = record_va_backing_updates(&mut mirror, va_updates, gran);
-    if affected_granules.is_empty() {
-        return Ok(());
-    }
+    let hp_bytes = binding.arena.host_page_size().get().max(1);
+    let pages_per_gran = gran.checked_div(GUEST_PAGE_SIZE).unwrap_or(1).max(1);
+    let affected = record_va_backing_updates(&mut mirror, va_updates, gran);
 
     let mut unmap_runs: Vec<(u64, u64)> = Vec::new();
     let mut map_runs: Vec<(u64, u64, u64, Vec<VmProtect>)> = Vec::new();
-    let mut protect_ops: Vec<(u64, VmProtect)> = Vec::new();
-    let mut transitions = Vec::new();
-    let mut gran_prots = Vec::with_capacity(usize::try_from(host_pages_per_gran).unwrap_or(0));
+    let mut protect_ops: Vec<(u64, u64, VmProtect)> = Vec::new();
 
-    for g in affected_granules {
-        transitions.clear();
-        gran_prots.clear();
-        let gran_va = g.saturating_mul(gran);
-        let gran_start_vpage = gran_va / GUEST_PAGE_SIZE;
-        let Some(target_paddr) = find_eligible_granule_paddr(
-            &mirror,
-            gran_start_vpage,
-            gran,
-            pages_per_gran,
-            dram_bytes,
-        ) else {
-            for i in 0..pages_per_gran {
+    for (start, count) in affected {
+        for (run_start, run_len, target) in
+            granule_eligibility_runs(&mirror, start, count, pages_per_gran)
+        {
+            let run_va = run_start.saturating_mul(GUEST_PAGE_SIZE);
+            let run_bytes = run_len.saturating_mul(GUEST_PAGE_SIZE);
+            let views = binding.arena.mapped_view_pieces(run_va, run_bytes);
+            let Some(first_pa) = target else {
                 let _ = mirror
                     .prot_table
-                    .unmap_subpage(PageIndex::new(gran_start_vpage.saturating_add(i)));
+                    .set_range(PageIndex::new(run_start), run_len, None);
+                for (va, len, _) in views {
+                    push_byte_run(&mut unmap_runs, va, len);
+                }
+                continue;
+            };
+
+            let mut transitions = Vec::new();
+            for (piece_start, piece_len, target) in mirror.va_mappings.pieces(run_start, run_len) {
+                let Some(target) = target else {
+                    continue;
+                };
+                for (pa, len, protect) in effective_shared_protect_runs(
+                    ledger,
+                    reserved_pages,
+                    target.pa_page,
+                    piece_len,
+                    target.perms,
+                ) {
+                    let va_page = piece_start.saturating_add(pa.saturating_sub(target.pa_page));
+                    let (tr, _) =
+                        mirror
+                            .prot_table
+                            .set_range(PageIndex::new(va_page), len, Some(protect));
+                    transitions.extend(tr);
+                }
             }
-            if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
-                if let Some(last) = unmap_runs.last_mut()
-                    && last.0.saturating_add(last.1) == gran_va
-                {
-                    last.1 = last.1.saturating_add(gran);
+
+            // Parts already viewing the right physical pages only need their protection
+            // transitions; the rest is (re)mapped with the full table protections.
+            let run_paddr = first_pa.saturating_mul(GUEST_PAGE_SIZE);
+            let mut remap: Vec<(u64, u64)> = Vec::new();
+            let mut kept: Vec<(u64, u64)> = Vec::new();
+            let mut cursor = run_va;
+            for (va, len, paddr) in views {
+                if va > cursor {
+                    push_byte_run(&mut remap, cursor, va.saturating_sub(cursor));
+                }
+                if paddr == run_paddr.saturating_add(va.saturating_sub(run_va)) {
+                    push_byte_run(&mut kept, va, len);
                 } else {
-                    unmap_runs.push((gran_va, gran));
+                    push_byte_run(&mut remap, va, len);
                 }
+                cursor = va.saturating_add(len);
             }
-            continue;
-        };
+            let run_end = run_va.saturating_add(run_bytes);
+            if cursor < run_end {
+                push_byte_run(&mut remap, cursor, run_end.saturating_sub(cursor));
+            }
 
-        for i in 0..pages_per_gran {
-            let vp = PageIndex::new(gran_start_vpage.saturating_add(i));
-            if let Some(&(pa, perms)) = mirror.va_mappings.get(&vp) {
-                let eff = effective_shared_page_protect(ledger, reserved_pages, pa, perms);
-                if let Some(tr) = mirror.prot_table.set_subpage_protection(vp, eff) {
-                    transitions.push(tr);
+            for tr in transitions {
+                let tr_start = tr.first.get().saturating_mul(hp_bytes);
+                let tr_end = tr_start.saturating_add(tr.count.saturating_mul(hp_bytes));
+                for &(keep_start, keep_len) in &kept {
+                    let start = tr_start.max(keep_start);
+                    let end = tr_end.min(keep_start.saturating_add(keep_len));
+                    if start < end {
+                        protect_ops.push((start, end.saturating_sub(start), tr.new_protect));
+                    }
                 }
             }
-        }
 
-        if binding.arena.mapped_paddr_for_granule(gran_va) == Some(target_paddr) {
-            for tr in &transitions {
-                if let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes) {
-                    protect_ops.push((off, tr.new_protect));
+            for (va, len) in remap {
+                let mut prots = Vec::new();
+                for (_, count, protect) in mirror.prot_table.effective_protection_runs(
+                    HostPageIndex::new(va.checked_div(hp_bytes).unwrap_or(0)),
+                    len.checked_div(hp_bytes).unwrap_or(0),
+                ) {
+                    prots.extend(std::iter::repeat_n(
+                        protect,
+                        usize::try_from(count).unwrap_or(0),
+                    ));
                 }
-            }
-        } else {
-            let start_hp = gran_va.checked_div(hp_bytes).unwrap_or(0);
-            for h in 0..host_pages_per_gran {
-                gran_prots.push(
-                    mirror
-                        .prot_table
-                        .effective_protection(HostPageIndex::new(start_hp.saturating_add(h))),
-                );
-            }
-            if let Some(last) = map_runs.last_mut()
-                && last.0.saturating_add(last.2) == gran_va
-                && last.1.saturating_add(last.2) == target_paddr
-            {
-                last.2 = last.2.saturating_add(gran);
-                last.3.extend_from_slice(&gran_prots);
-            } else {
-                map_runs.push((gran_va, target_paddr, gran, gran_prots.clone()));
+                let paddr = run_paddr.saturating_add(va.saturating_sub(run_va));
+                if let Some(last) = map_runs.last_mut()
+                    && last.0.saturating_add(last.2) == va
+                    && last.1.saturating_add(last.2) == paddr
+                {
+                    last.2 = last.2.saturating_add(len);
+                    last.3.extend_from_slice(&prots);
+                } else {
+                    map_runs.push((va, paddr, len, prots));
+                }
             }
         }
     }
 
     execute_shared_fastmem_ops(
         binding,
-        hp_bytes,
         &unmap_runs,
         &map_runs,
         &protect_ops,
@@ -660,8 +749,8 @@ fn sync_shared_fastmem_for_physical_pages(
     let gran = binding.arena.view_granularity();
     let mut updated_vas = Vec::new();
     for &pa_page in pages {
-        if let Some(vas) = mirror.pa_to_vas.get(&pa_page) {
-            vas.extend_into(&mut updated_vas);
+        if let Some(vas) = mirror.pa_to_vas.get(pa_page.get()) {
+            updated_vas.extend(vas.0.into_iter().map(PageIndex::new));
         }
     }
     updated_vas.sort_unstable();
@@ -669,9 +758,11 @@ fn sync_shared_fastmem_for_physical_pages(
     let mut protect_ops: Vec<(u64, VmProtect)> = Vec::new();
     let mut dirty_pas: Vec<GuestPAddr> = Vec::new();
     for vpage in updated_vas {
-        let Some(&(mapped_pa, perms)) = mirror.va_mappings.get(&vpage) else {
+        let Some(target) = mirror.va_mappings.get(vpage.get()) else {
             continue;
         };
+        let mapped_pa = GuestPAddr::new(target.pa_page.saturating_mul(GUEST_PAGE_SIZE));
+        let perms = target.perms;
         let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, perms);
         if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
             && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
@@ -772,19 +863,29 @@ fn remark_shared_fastmem_rw_dirty(
     let Ok(mirror) = binding.mirror.lock() else {
         return;
     };
-    let mut tmp = Vec::new();
-    for (&pa_page, vas) in mirror
-        .pa_to_vas
-        .range(PageIndex::new(start_pa_page)..PageIndex::new(end_pa_page))
-    {
-        tmp.clear();
-        vas.extend_into(&mut tmp);
-        if tmp
-            .iter()
-            .any(|vpage| mirror.prot_table.subpage_protection(*vpage) == Some(VmProtect::ReadWrite))
-        {
-            let pa_aligned = GuestPAddr::new(pa_page.get().saturating_mul(GUEST_PAGE_SIZE));
-            device_memory.mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
+    // A physical page is dirty-able when any guest page aliasing it is mapped writable.
+    let span = end_pa_page.saturating_sub(start_pa_page);
+    for (pa_start, count, vas) in mirror.pa_to_vas.pieces(start_pa_page, span) {
+        let Some(vas) = vas else {
+            continue;
+        };
+        let mut writable: Vec<(u64, u64)> = Vec::new();
+        for &va in &vas.0 {
+            for (vpage, n, protect) in mirror
+                .prot_table
+                .subpage_protection_runs(PageIndex::new(va), count)
+            {
+                if protect == Some(VmProtect::ReadWrite) {
+                    let pa = pa_start.saturating_add(vpage.get().saturating_sub(va));
+                    writable.push((pa, n));
+                }
+            }
+        }
+        for (pa, n) in merge_page_runs(writable) {
+            device_memory.mark_physical_dirty(
+                GuestPAddr::new(pa.saturating_mul(GUEST_PAGE_SIZE)),
+                ByteLen::new(n.saturating_mul(GUEST_PAGE_SIZE)),
+            );
         }
     }
 }
@@ -826,15 +927,14 @@ fn prevalidate_va_updates(
 
 fn rollback_fastmem_ops(
     binding: &FastmemBinding,
-    undo_log: &[(u64, VmProtect, VmProtect)],
-    hp_bytes: u64,
+    undo_log: &[(u64, u64, VmProtect, VmProtect)],
     rollback_failures: &AtomicU64,
 ) {
-    for &(offset, old_protect, new_protect) in undo_log.iter().rev() {
+    for &(offset, len, old_protect, new_protect) in undo_log.iter().rev() {
         let res = match (old_protect, new_protect) {
-            (VmProtect::NoAccess, _) => binding.arena.uncommit_range(offset, hp_bytes),
-            (old, VmProtect::NoAccess) => binding.arena.commit_range(offset, hp_bytes, old),
-            (old, _) => binding.arena.protect_range(offset, hp_bytes, old),
+            (VmProtect::NoAccess, _) => binding.arena.uncommit_range(offset, len),
+            (old, VmProtect::NoAccess) => binding.arena.commit_range(offset, len, old),
+            (old, _) => binding.arena.protect_range(offset, len, old),
         };
         if res.is_err() {
             binding.faulted.store(true, Ordering::Release);
@@ -845,17 +945,10 @@ fn rollback_fastmem_ops(
 
 fn rollback_prot_table(
     prot_table: &mut HostPageProtectionTable,
-    prot_undo: &[(PageIndex, Option<VmProtect>)],
+    prot_undo: &[(PageIndex, u64, Option<VmProtect>)],
 ) {
-    for &(guest_page, prev_protect) in prot_undo.iter().rev() {
-        match prev_protect {
-            Some(prot) => {
-                let _ = prot_table.set_subpage_protection(guest_page, prot);
-            }
-            None => {
-                let _ = prot_table.unmap_subpage(guest_page);
-            }
-        }
+    for &(guest_page, count, prev_protect) in prot_undo.iter().rev() {
+        let _ = prot_table.set_range(guest_page, count, prev_protect);
     }
 }
 
@@ -872,42 +965,37 @@ fn apply_fastmem_va_updates<'a>(
         .mirror
         .lock()
         .map_err(|_| HostMemoryError::GatePoisoned)?;
-    let mut prot_undo: Vec<(PageIndex, Option<VmProtect>)> = Vec::new();
-    let mut undo_log: Vec<(u64, VmProtect, VmProtect)> = Vec::new();
+    let mut prot_undo: Vec<(PageIndex, u64, Option<VmProtect>)> = Vec::new();
+    let mut undo_log: Vec<(u64, u64, VmProtect, VmProtect)> = Vec::new();
     let hp_bytes = binding.arena.host_page_size().get();
     for update in va_updates {
-        let start_page = update.va_start.get() / GUEST_PAGE_SIZE;
+        let start_page = PageIndex::new(update.va_start.get() / GUEST_PAGE_SIZE);
         let page_count = update.len.get() / GUEST_PAGE_SIZE;
-        for idx in 0..page_count {
-            let guest_page = PageIndex::new(start_page.saturating_add(idx));
-            let prev = mirror.prot_table.subpage_protection(guest_page);
-            prot_undo.push((guest_page, prev));
-            let transition = match update.perms {
-                Some(perms) => mirror.prot_table.set_subpage_perms(guest_page, perms),
-                None => mirror.prot_table.unmap_subpage(guest_page),
+        let protect = update.perms.map(VmProtect::from_guest_perms);
+        let (transitions, old) = mirror.prot_table.set_range(start_page, page_count, protect);
+        prot_undo.extend(old);
+        for transition in transitions {
+            let (Some(offset), Some(len)) = (
+                transition.first.get().checked_mul(hp_bytes),
+                transition.count.checked_mul(hp_bytes),
+            ) else {
+                rollback_prot_table(&mut mirror.prot_table, &prot_undo);
+                rollback_fastmem_ops(binding, &undo_log, rollback_failures);
+                vm_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
             };
-            if let Some(transition) = transition {
-                let Some(offset) = transition.host_page_index.get().checked_mul(hp_bytes) else {
-                    rollback_prot_table(&mut mirror.prot_table, &prot_undo);
-                    rollback_fastmem_ops(binding, &undo_log, hp_bytes, rollback_failures);
-                    vm_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
-                };
-                let res = match (transition.old_protect, transition.new_protect) {
-                    (VmProtect::NoAccess, next) => {
-                        binding.arena.commit_range(offset, hp_bytes, next)
-                    }
-                    (_, VmProtect::NoAccess) => binding.arena.uncommit_range(offset, hp_bytes),
-                    (_, next) => binding.arena.protect_range(offset, hp_bytes, next),
-                };
-                if res.is_err() {
-                    rollback_prot_table(&mut mirror.prot_table, &prot_undo);
-                    rollback_fastmem_ops(binding, &undo_log, hp_bytes, rollback_failures);
-                    vm_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
-                }
-                undo_log.push((offset, transition.old_protect, transition.new_protect));
+            let res = match (transition.old_protect, transition.new_protect) {
+                (VmProtect::NoAccess, next) => binding.arena.commit_range(offset, len, next),
+                (_, VmProtect::NoAccess) => binding.arena.uncommit_range(offset, len),
+                (_, next) => binding.arena.protect_range(offset, len, next),
+            };
+            if res.is_err() {
+                rollback_prot_table(&mut mirror.prot_table, &prot_undo);
+                rollback_fastmem_ops(binding, &undo_log, rollback_failures);
+                vm_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
             }
+            undo_log.push((offset, len, transition.old_protect, transition.new_protect));
         }
     }
     Ok(StagedFastmemCommit {
@@ -915,7 +1003,6 @@ fn apply_fastmem_va_updates<'a>(
         mirror,
         prot_undo,
         undo_log,
-        hp_bytes,
     })
 }
 
@@ -1021,11 +1108,7 @@ impl<T, L> HostMemory<T, L> {
             lander,
             Some(FastmemBinding {
                 arena,
-                mirror: Mutex::new(FastmemMirrorState {
-                    prot_table,
-                    va_mappings: BTreeMap::new(),
-                    pa_to_vas: BTreeMap::new(),
-                }),
+                mirror: Mutex::new(FastmemMirrorState::new(prot_table)),
                 faulted: AtomicBool::new(false),
             }),
         )
@@ -1204,18 +1287,19 @@ impl<T, L> HostMemory<T, L> {
             match binding.mirror.lock() {
                 Ok(mut mirror) => {
                     let hp_bytes = binding.arena.host_page_size().get();
-                    let active_pages = mirror.prot_table.clear_and_drain_active_pages();
+                    let active_runs = mirror.prot_table.clear_and_drain_active_runs();
                     if binding.arena.shares_physical_backing() {
-                        let gran = binding.arena.view_granularity();
-                        let mut active_granules = BTreeSet::new();
-                        for host_page in active_pages {
-                            if let Some(offset) = host_page.get().checked_mul(hp_bytes) {
-                                active_granules.insert(offset.checked_div(gran).unwrap_or(0));
-                            }
+                        let gran = binding.arena.view_granularity().max(1);
+                        let mut granule_runs = Vec::new();
+                        for (first, count) in active_runs {
+                            let start = first.get().saturating_mul(hp_bytes);
+                            let end = start.saturating_add(count.saturating_mul(hp_bytes));
+                            let g0 = start.checked_div(gran).unwrap_or(0);
+                            granule_runs.push((g0, end.div_ceil(gran).saturating_sub(g0)));
                         }
                         // One call per contiguous run: peeling a multi-GiB view granule by granule
                         // remaps and reprotects its whole remainder every time (quadratic).
-                        for (first, count) in contiguous_runs(active_granules) {
+                        for (first, count) in merge_page_runs(granule_runs) {
                             let run_va = first.saturating_mul(gran);
                             let run_len = count.saturating_mul(gran);
                             if binding.arena.unmap_physical_range(run_va, run_len).is_ok() {
@@ -1229,14 +1313,17 @@ impl<T, L> HostMemory<T, L> {
                         mirror.va_mappings.clear();
                         mirror.pa_to_vas.clear();
                     } else {
-                        for host_page in active_pages {
-                            if let Some(offset) = host_page.get().checked_mul(hp_bytes)
-                                && binding.arena.uncommit_range(offset, hp_bytes).is_ok()
+                        for (first, count) in active_runs {
+                            if let (Some(offset), Some(len)) = (
+                                first.get().checked_mul(hp_bytes),
+                                count.checked_mul(hp_bytes),
+                            ) && binding.arena.uncommit_range(offset, len).is_ok()
                             {
                                 self.fastmem_protection_updates
-                                    .fetch_add(1, Ordering::Relaxed);
+                                    .fetch_add(count, Ordering::Relaxed);
                             } else {
-                                self.fastmem_drain_failures.fetch_add(1, Ordering::Relaxed);
+                                self.fastmem_drain_failures
+                                    .fetch_add(count, Ordering::Relaxed);
                             }
                         }
                     }
@@ -1631,7 +1718,6 @@ impl<T, L> HostMemory<T, L> {
                     rollback_fastmem_ops(
                         staged.binding,
                         &staged.undo_log,
-                        staged.hp_bytes,
                         &self.fastmem_rollback_failures,
                     );
                 }
@@ -1717,7 +1803,6 @@ impl<T, L> HostMemory<T, L> {
                 binding,
                 &state.ledger,
                 &reserved_pages,
-                self.device_memory.len().get(),
                 va_updates,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
@@ -3115,12 +3200,102 @@ mod tests {
     use viberden_policy::ReadTrapMode;
     use viberden_types::{ByteLen, GUEST_PAGE_SIZE, GuestPAddr, GuestVAddr};
 
+    fn backing(
+        va_page: u64,
+        pages: u64,
+        pa_page: Option<u64>,
+        perms: GuestPagePerms,
+    ) -> VaBackingUpdate {
+        VaBackingUpdate {
+            va_start: GuestVAddr::new(va_page.saturating_mul(GUEST_PAGE_SIZE)),
+            len: ByteLen::new(pages.saturating_mul(GUEST_PAGE_SIZE)),
+            mapping: pa_page.map(|pa| (GuestPAddr::new(pa.saturating_mul(GUEST_PAGE_SIZE)), perms)),
+        }
+    }
+
     #[test]
-    fn contiguous_runs_groups_adjacent_indices_and_splits_on_gaps() {
-        assert_eq!(super::contiguous_runs(BTreeSet::new()), vec![]);
+    fn mirror_tracks_aliases_and_reports_only_changed_granules() {
+        let hp = probe_host_page_size().unwrap();
+        let mut mirror = super::FastmemMirrorState::new(HostPageProtectionTable::new(hp));
+        let rw = GuestPagePerms::READ_WRITE;
+        let gran = 4 * GUEST_PAGE_SIZE;
+        // Two VA ranges alias physical pages 100..108; a huge range stays one run.
+        let changed = super::record_va_backing_updates(
+            &mut mirror,
+            &[
+                backing(0, 8, Some(100), rw),
+                backing(64, 8, Some(100), rw),
+                backing(1 << 20, 2_510_848, Some(4096), rw),
+            ],
+            gran,
+        );
+        assert_eq!(changed, [(0, 8), (64, 8), (1 << 20, 2_510_848)]);
+        assert_eq!(mirror.pa_to_vas.get(103).map(|a| a.0), Some(vec![3, 67]));
         assert_eq!(
-            super::contiguous_runs(BTreeSet::from([0, 1, 2, 5, 7, 8])),
-            vec![(0, 3), (5, 1), (7, 2)]
+            mirror.pa_to_vas.get(4096 + 9).map(|a| a.0),
+            Some(vec![(1 << 20) + 9])
+        );
+        // Remapping identically changes nothing; unmapping one alias keeps the other.
+        let changed =
+            super::record_va_backing_updates(&mut mirror, &[backing(0, 8, Some(100), rw)], gran);
+        assert_eq!(changed, []);
+        let changed =
+            super::record_va_backing_updates(&mut mirror, &[backing(65, 1, None, rw)], gran);
+        assert_eq!(changed, [(64, 4)]);
+        assert_eq!(mirror.pa_to_vas.get(101).map(|a| a.0), Some(vec![1]));
+        assert_eq!(mirror.pa_to_vas.get(102).map(|a| a.0), Some(vec![2, 66]));
+        let _ = super::record_va_backing_updates(&mut mirror, &[backing(0, 2, None, rw)], gran);
+        assert_eq!(mirror.pa_to_vas.get(100).map(|a| a.0), Some(vec![64]));
+        assert_eq!(mirror.pa_to_vas.get(101), None);
+    }
+
+    #[test]
+    fn granule_eligibility_needs_one_aligned_contiguous_mapping_per_granule() {
+        let hp = probe_host_page_size().unwrap();
+        let mut mirror = super::FastmemMirrorState::new(HostPageProtectionTable::new(hp));
+        let rw = GuestPagePerms::READ_WRITE;
+        let ro = GuestPagePerms::READ_ONLY;
+        let gran = 4 * GUEST_PAGE_SIZE;
+        let _ = super::record_va_backing_updates(
+            &mut mirror,
+            &[
+                // Granules 0..2: aligned and contiguous across a permission change.
+                backing(0, 6, Some(40), rw),
+                backing(6, 2, Some(46), ro),
+                // Granule 2: misaligned physical base.
+                backing(8, 4, Some(61), rw),
+                // Granule 3: half mapped.
+                backing(12, 2, Some(80), rw),
+                // Granule 4: contiguous but its second page continues elsewhere.
+                backing(16, 2, Some(88), rw),
+                backing(18, 2, Some(200), rw),
+                // Granules 5..7: aligned and contiguous.
+                backing(20, 8, Some(92), rw),
+            ],
+            gran,
+        );
+        // A range ending on an eligible run has no trailing hole.
+        assert_eq!(
+            super::granule_eligibility_runs(&mirror, 0, 8, 4),
+            [(0, 8, Some(40))]
+        );
+        assert_eq!(
+            super::granule_eligibility_runs(&mirror, 0, 32, 4),
+            [
+                (0, 8, Some(40)),
+                (8, 12, None),
+                (20, 8, Some(92)),
+                (28, 4, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_page_runs_sorts_and_joins_touching_or_overlapping_runs() {
+        assert_eq!(super::merge_page_runs(Vec::new()), vec![]);
+        assert_eq!(
+            super::merge_page_runs(vec![(7, 2), (0, 2), (2, 1), (5, 1), (1, 1), (8, 3)]),
+            vec![(0, 3), (5, 1), (7, 4)]
         );
     }
 
@@ -3192,60 +3367,15 @@ mod tests {
     }
 
     #[test]
-    fn va_page_set_single_and_aliased_insert_remove_transitions() {
-        let p0 = PageIndex::new(10);
-        let p1 = PageIndex::new(20);
-        let p2 = PageIndex::new(30);
-
-        let mut set = super::VaPageSet::One(p0);
-        assert!(!set.is_empty());
-        let mut out = Vec::new();
-        set.extend_into(&mut out);
-        assert_eq!(out, vec![p0]);
-
-        // Duplicate insert stays One
-        set.insert(p0);
-        assert!(matches!(set, super::VaPageSet::One(p) if p == p0));
-
-        // Removing absent page from One is a no-op
-        assert!(!set.remove(p1));
-        assert!(!set.is_empty());
-
-        // One -> Many
-        set.insert(p1);
-        set.insert(p2);
-        assert!(matches!(set, super::VaPageSet::Many(_)));
-        out.clear();
-        set.extend_into(&mut out);
-        assert_eq!(out, vec![p0, p1, p2]);
-
-        // Remove middle -> still Many; remove second -> collapses to One(p0)
-        assert!(set.remove(p1));
-        assert!(matches!(set, super::VaPageSet::Many(_)));
-        assert!(set.remove(p2));
-        assert!(matches!(set, super::VaPageSet::One(p) if p == p0));
-        assert!(!set.is_empty());
-
-        // Remove sole entry -> empty
-        assert!(set.remove(p0));
-        assert!(set.is_empty());
-        out.clear();
-        set.extend_into(&mut out);
-        assert_eq!(out, []);
-    }
-
-    #[test]
     fn apply_fastmem_va_updates_rollback_restores_prot_table_on_mid_batch_failure() {
         let hp = probe_host_page_size().unwrap();
         let hp_bytes = hp.get();
         let arena = Arc::new(FastmemArena::new(20).unwrap());
         let binding = super::FastmemBinding {
             arena: Arc::clone(&arena),
-            mirror: Mutex::new(super::FastmemMirrorState {
-                prot_table: HostPageProtectionTable::new(hp),
-                va_mappings: BTreeMap::new(),
-                pa_to_vas: BTreeMap::new(),
-            }),
+            mirror: Mutex::new(super::FastmemMirrorState::new(
+                HostPageProtectionTable::new(hp),
+            )),
             faulted: AtomicBool::new(false),
         };
         let vm_failures = AtomicU64::new(0);
@@ -3403,5 +3533,112 @@ mod tests {
         arena.write_committed(0, &[0xCD; 4]).unwrap();
         arena.read_committed(0, &mut buf).unwrap();
         assert_eq!(buf, [0xCD; 4]);
+    }
+
+    #[test]
+    fn extending_a_mapping_around_an_existing_view_remaps_only_the_gaps() {
+        let hp = probe_host_page_size().unwrap();
+        let gran = probe_allocation_granularity().unwrap().max(hp.get());
+        let dram_bytes = ByteLen::new(gran.saturating_mul(4));
+        let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
+        let cfg = HostMemoryConfig {
+            dram_bytes,
+            host_page_size: hp,
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::default(),
+            write_log_max_writers: 2,
+            write_log_capacity_per_writer: 8,
+            max_land_revalidation_retries: 2,
+        };
+        let host = HostMemory::with_fastmem(
+            cfg,
+            dev_mem,
+            FlatGuestMap::new(),
+            NoopProducerLander,
+            Arc::clone(&arena),
+        )
+        .unwrap();
+        let identity = |start: u64, len: u64, perms: GuestPagePerms, epoch: u64| {
+            host.apply_va_backing_change(
+                &[(GuestPAddr::new(start), ByteLen::new(len))],
+                &[VaBackingUpdate {
+                    va_start: GuestVAddr::new(start),
+                    len: ByteLen::new(len),
+                    mapping: Some((GuestPAddr::new(start), perms)),
+                }],
+                MappingEpoch::new(epoch),
+                |_t| Ok(()),
+                |_t, ()| {},
+            )
+            .unwrap();
+        };
+        identity(gran, gran, GuestPagePerms::READ_WRITE, 1);
+        arena.write_committed(gran, &[0x11; 4]).unwrap();
+        let updates = host.counters().fastmem_protection_updates;
+        // The middle granule already views the right pages: it only changes protection, and
+        // the gap on each side of it is mapped.
+        identity(0, gran.saturating_mul(3), GuestPagePerms::READ_ONLY, 2);
+        assert_eq!(host.counters().fastmem_protection_updates, updates + 3);
+        assert_eq!(
+            arena.mapped_view_pieces(0, gran.saturating_mul(4)),
+            [
+                (0, gran, 0),
+                (gran, gran, gran),
+                (gran.saturating_mul(2), gran, gran.saturating_mul(2)),
+            ]
+        );
+        let mut buf = [0u8; 4];
+        arena.read_committed(gran, &mut buf).unwrap();
+        assert_eq!(buf, [0x11; 4]);
+        arena.read_committed(0, &mut buf).unwrap();
+        arena
+            .read_committed(gran.saturating_mul(2), &mut buf)
+            .unwrap();
+        arena.write_committed(gran, &[0x22; 4]).unwrap_err();
+    }
+
+    #[test]
+    fn effective_shared_protect_runs_cap_reserved_pages_to_read_only() {
+        let hp = probe_host_page_size().unwrap();
+        let ledger = PageLedger::new(64, hp, PageRewatchConfig::Always).unwrap();
+        let rw = GuestPagePerms::READ_WRITE;
+        let reserved = [
+            PageIndex::new(10),
+            PageIndex::new(12),
+            PageIndex::new(19),
+            PageIndex::new(25),
+        ];
+        assert_eq!(
+            super::effective_shared_protect_runs(&ledger, &reserved, 10, 10, rw),
+            [
+                (10, 1, VmProtect::ReadOnly),
+                (11, 1, VmProtect::ReadWrite),
+                (12, 1, VmProtect::ReadOnly),
+                (13, 6, VmProtect::ReadWrite),
+                (19, 1, VmProtect::ReadOnly),
+            ]
+        );
+        assert_eq!(
+            super::effective_shared_protect_runs(&ledger, &reserved[1..2], 10, 10, rw),
+            [
+                (10, 2, VmProtect::ReadWrite),
+                (12, 1, VmProtect::ReadOnly),
+                (13, 7, VmProtect::ReadWrite),
+            ]
+        );
+        // A reserved page just past the range is not part of it.
+        assert_eq!(
+            super::effective_shared_protect_runs(&ledger, &reserved[2..], 13, 6, rw),
+            [(13, 6, VmProtect::ReadWrite)]
+        );
+        assert_eq!(
+            super::effective_shared_protect_runs(&ledger, &[], 10, 10, GuestPagePerms::READ_ONLY),
+            [(10, 10, VmProtect::ReadOnly)]
+        );
+        // Pages past the ledger cannot be accessed.
+        assert_eq!(
+            super::effective_shared_protect_runs(&ledger, &reserved, 60, 8, rw),
+            [(60, 8, VmProtect::NoAccess)]
+        );
     }
 }

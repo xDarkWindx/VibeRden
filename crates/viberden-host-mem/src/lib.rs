@@ -13,6 +13,7 @@ pub mod fastmem;
 pub mod host_info;
 pub mod host_memory;
 pub mod os_vm;
+pub(crate) mod run_map;
 pub mod scratch;
 
 pub use admission::AdmissionState;
@@ -29,7 +30,8 @@ pub use exclusive::{
     EXCLUSIVE_GRANULE_BYTES, ExclusiveCommitHook, ExclusiveReservation, PhysicalExclusiveMonitor,
 };
 pub use fastmem::{
-    FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageTransition,
+    FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageRangeTransition,
+    HostPageTransition,
     arena_release_failures, live_arena_count,
 };
 pub use host_info::{HostSystemInfo, probe_host_system_info};

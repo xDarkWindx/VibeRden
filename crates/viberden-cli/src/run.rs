@@ -164,6 +164,8 @@ const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
 const SM_MAX_SESSIONS: u32 = 64;
+/// Default guest resource budget (Vibeden k_resource_limit.cpp, not host workers).
+const GUEST_THREAD_LIMIT: u32 = 800;
 /// Main thread default priority (`44`, matching standard Horizon homebrew).
 const MAIN_THREAD_PRIORITY: u8 = 44;
 /// JIT code cache size for `dynarmic-base`.
@@ -3020,7 +3022,7 @@ fn create_boot_kernel_and_main_thread(
         },
         handle_table_size: 256,
         max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
-        max_threads: 64,
+        max_threads: GUEST_THREAD_LIMIT,
         program_id: TitleId::new(0x0100_0000_0000_0001),
         process_id: 1,
     };
@@ -3883,7 +3885,7 @@ fn boot_exefs_guest_with_resources<P: MappingPublisher>(
         },
         handle_table_size: plan.npdm.handle_table_size,
         max_kernel_objects: DEFAULT_MAX_KERNEL_OBJECTS,
-        max_threads: 64,
+        max_threads: GUEST_THREAD_LIMIT,
         program_id: TitleId::new(plan.npdm.aci.title_id),
         process_id: 1,
     };

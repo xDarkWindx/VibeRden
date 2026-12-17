@@ -2953,7 +2953,8 @@ impl KernelState {
             let rl_handle = if let Some(h) = self.resource_limit_handle {
                 h
             } else {
-                let obj_cap = i64::from(self.max_threads.max(256));
+                // Unrelated quotas must not grow with the guest thread budget.
+                let obj_cap = 256;
                 let rl = KResourceLimit {
                     limits: [
                         i64::try_from(self.page_table.application_memory_limit().get())

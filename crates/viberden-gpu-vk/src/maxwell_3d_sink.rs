@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -32,7 +33,7 @@ use viberden_hw_spec::maxwell::{
     TextureType, TicDescriptor, TicHeaderVersion, TscDescriptor, WrapMode,
 };
 use viberden_policy::{GpuResidencyMode, PolicySet};
-use viberden_session::ResolutionScale;
+use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
@@ -77,6 +78,7 @@ use crate::resident_surfaces::{
     DirtySurfaceIndex, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
     canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
 };
+use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
 /// Maximum Maxwell SASS code bytes fetched after the 80-byte SPH header (`64 KiB`).
@@ -100,6 +102,15 @@ const DESCRIPTOR_BYTES: u64 = 32;
 /// Byte length of the Maxwell SPH header as `u64`.
 const SPH_HEADER_BYTES_U64: u64 = 80;
 
+/// Configuration for hosting a direct WSI swapchain presenter inside [`VkMaxwell3dSink`].
+#[derive(Debug, Clone)]
+pub struct VkMaxwell3dWindowPresentConfig {
+    /// Raw Win32 `HWND` owned by the caller (must outlive [`VkMaxwell3dSink`]).
+    pub hwnd: isize,
+    /// Declarative display presentation config (filter, post-AA, aspect ratio, letterbox color, `VSync`).
+    pub display: DisplayConfig,
+}
+
 /// Configuration for [`VkMaxwell3dSink`].
 #[derive(Debug, Clone)]
 pub struct VkMaxwell3dSinkConfig {
@@ -115,6 +126,9 @@ pub struct VkMaxwell3dSinkConfig {
     pub pipeline_cache_path: Option<std::path::PathBuf>,
     /// GPU residency validation mode for texture decode caching (`#375 [D5]`).
     pub residency_mode: GpuResidencyMode,
+    /// Optional direct WSI swapchain hosted on the sink's single Vulkan context for zero-copy
+    /// VRAM-to-swapchain presentation.
+    pub window_present: Option<VkMaxwell3dWindowPresentConfig>,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -126,6 +140,7 @@ impl Default for VkMaxwell3dSinkConfig {
             resolution_scale: ResolutionScale::Native,
             pipeline_cache_path: None,
             residency_mode: GpuResidencyMode::Exact,
+            window_present: None,
         }
     }
 }
@@ -4003,6 +4018,23 @@ enum WorkerMsg {
         keys: Vec<ResidentSurfaceKey>,
         reply: SyncSender<u64>,
     },
+    TryPresentResident {
+        phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        flip_v: bool,
+        reply: SyncSender<Result<bool, VkBackendError>>,
+    },
+    PresentRgba8Fallback {
+        src_rgba: Vec<u8>,
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+        reply: SyncSender<Result<(), VkBackendError>>,
+    },
+    CaptureWindowScreenshot {
+        reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
+    },
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
@@ -4050,6 +4082,7 @@ struct WorkerState {
     resident_batch_flushes: Arc<AtomicU64>,
     mirror_epoch: Arc<AtomicU64>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
+    swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -4120,10 +4153,18 @@ impl WorkerState {
                 extra_device_extensions: Vec::new(),
                 device_name_filter: self.config.device_name_filter.clone(),
             };
-            #[cfg(test)]
-            let ctx = VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, self.allow_d24_unorm_s8)?;
-            #[cfg(not(test))]
-            let ctx = VkHeadlessContext::new(&vk_cfg)?;
+            let ctx = if let Some(wp) = self.config.window_present.as_ref() {
+                VkHeadlessContext::new_for_external_win32_hwnd(&vk_cfg, wp.hwnd)?
+            } else {
+                #[cfg(test)]
+                {
+                    VkHeadlessContext::new_with_d24_unorm_s8(&vk_cfg, self.allow_d24_unorm_s8)?
+                }
+                #[cfg(not(test))]
+                {
+                    VkHeadlessContext::new(&vk_cfg)?
+                }
+            };
             let mut session_cfg = Maxwell3dSessionConfig::from_policy_set_rt(
                 target.width,
                 target.height,
@@ -4146,7 +4187,10 @@ impl WorkerState {
                 .unwrap_or(MaxwellDepthFormat::D32SfloatS8Uint);
             session_cfg.sample_count = target.sample_count;
             session_cfg.residency_mode = self.config.residency_mode;
-            let session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            if let Some(wp) = self.config.window_present.as_ref() {
+                session.attach_window_swapchain(wp.hwnd, wp.display)?;
+            }
             *self
                 .synced_device_caps
                 .lock()
@@ -4159,6 +4203,7 @@ impl WorkerState {
                 Ordering::Release,
             );
             self.session = Some(session);
+            self.sync_swapchain_stats();
         }
         let session = self
             .session
@@ -4581,6 +4626,82 @@ impl WorkerState {
         dirty_count
     }
 
+    fn sync_swapchain_stats(&self) {
+        if let Some(stats) = self
+            .session
+            .as_ref()
+            .and_then(Maxwell3dVkSession::swapchain_stats)
+        {
+            *self
+                .swapchain_stats
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = stats;
+        }
+    }
+
+    fn handle_try_present_resident(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        width: u32,
+        height: u32,
+        flip_v: bool,
+    ) -> Result<bool, VkBackendError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let res = session.try_present_resident(phys_ranges, width, height, flip_v);
+        self.sync_resident_batch_flushes();
+        self.sync_swapchain_stats();
+        res
+    }
+
+    fn handle_present_rgba8_fallback(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+    ) -> Result<(), VkBackendError> {
+        if self.session.is_none() {
+            let init_target = ActiveSessionKey {
+                width: src_w.max(1),
+                height: src_h.max(1),
+                formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
+                depth_format: None,
+                sample_count: Maxwell3dSampleCount::S1,
+            };
+            let _ = self.ensure_session(&init_target)?;
+        }
+        let session = self
+            .session
+            .as_mut()
+            .ok_or(VkBackendError::RecorderStateViolation(
+                "missing_active_vk_session",
+            ))?;
+        let res = session.present_rgba8_fallback(src_rgba, src_w, src_h, flip_v);
+        self.sync_swapchain_stats();
+        res
+    }
+
+    fn handle_capture_window_screenshot(&mut self) -> Result<PresentedScreenshot, VkBackendError> {
+        let Some(session) = self.session.as_mut() else {
+            return Err(VkBackendError::SwapchainStateViolation(
+                "no_presented_frame_for_screenshot",
+            ));
+        };
+        let res = session.capture_window_screenshot();
+        self.sync_resident_batch_flushes();
+        self.sync_swapchain_stats();
+        res
+    }
+
+    fn poll_idle_window_repaint(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.poll_window_repaint();
+            self.sync_swapchain_stats();
+        }
+    }
+
     fn publish_dirty_surfaces(&self) {
         self.dirty_surfaces.publish(
             self.session
@@ -4589,149 +4710,218 @@ impl WorkerState {
         );
     }
 
-    fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                WorkerMsg::QueryDeviceCaps { target, reply } => {
-                    let res = self
-                        .ensure_session(&target)
-                        .map(|s| s.device_limits().to_shader_device_caps());
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::Clear {
-                    target,
+    fn handle_shutdown(&mut self) -> Result<ValidationReport, VkBackendError> {
+        self.close_rdc_capture();
+        self.save_pipeline_cache_if_configured();
+        self.sync_swapchain_stats();
+        let res = match self.session.take() {
+            Some(session) => session.finish(),
+            None => Ok(ValidationReport::default()),
+        };
+        self.mirror_epoch.fetch_add(1, Ordering::Release);
+        res
+    }
+
+    fn handle_flush_pending_batch(&mut self) -> Result<(), VkBackendError> {
+        let res = match self.session.as_mut() {
+            Some(s) => s.flush_pending_batch(),
+            None => Ok(()),
+        };
+        self.sync_resident_batch_flushes();
+        res
+    }
+
+    fn handle_readback_dirty_surfaces(
+        &mut self,
+        phys_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<Vec<DirtySurfaceReadback>, VkBackendError> {
+        let res = match self.session.as_mut() {
+            Some(s) => s
+                .flush_pending_batch()
+                .and_then(|()| s.readback_dirty_resident_surfaces(phys_ranges)),
+            None => Ok(Vec::new()),
+        };
+        self.sync_resident_batch_flushes();
+        res
+    }
+
+    fn handle_evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
+        let dirty_count = if let Some(s) = self.session.as_mut() {
+            s.evict_resident_surfaces(keys)
+        } else {
+            0
+        };
+        self.mirror_epoch.fetch_add(1, Ordering::Release);
+        self.publish_dirty_surfaces();
+        dirty_count
+    }
+
+    fn handle_msg(&mut self, msg: WorkerMsg) -> bool {
+        match msg {
+            WorkerMsg::QueryDeviceCaps { target, reply } => {
+                let res = self
+                    .ensure_session(&target)
+                    .map(|s| s.device_limits().to_shader_device_caps());
+                let _ = reply.send(res);
+            }
+            WorkerMsg::Clear {
+                target,
+                clear_color,
+                initial_rt_pixels,
+                clear_rect,
+                reply,
+            } => {
+                let res = self.handle_clear(
+                    &target,
                     clear_color,
-                    initial_rt_pixels,
+                    initial_rt_pixels.as_deref(),
                     clear_rect,
-                    reply,
-                } => {
-                    let res = self.handle_clear(
-                        &target,
-                        clear_color,
-                        initial_rt_pixels.as_deref(),
-                        clear_rect,
-                    );
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::Draw { mut req, reply } => {
-                    let res = self.handle_draw(&mut req);
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
-                WorkerMsg::QueryResidentSurfaces { reply } => {
-                    let res = Ok(self.session.as_ref().map_or_else(
-                        || Arc::from([]),
-                        Maxwell3dVkSession::resident_surface_snapshots,
-                    ));
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::ResidentClear {
-                    target,
-                    color,
-                    zeta,
+                );
+                let _ = reply.send(res);
+            }
+            WorkerMsg::Draw { mut req, reply } => {
+                let _ = reply.send(self.handle_draw(&mut req));
+            }
+            WorkerMsg::RdcCapture(capture, step) => self.handle_rdc_capture(&capture, step),
+            WorkerMsg::QueryResidentSurfaces { reply } => {
+                let res = Ok(self.session.as_ref().map_or_else(
+                    || Arc::from([]),
+                    Maxwell3dVkSession::resident_surface_snapshots,
+                ));
+                let _ = reply.send(res);
+            }
+            WorkerMsg::ResidentClear {
+                target,
+                color,
+                zeta,
+                force_flush,
+                reply,
+            } => {
+                let res = self.handle_resident_clear(
+                    &target,
+                    color.as_deref(),
+                    zeta.as_deref(),
                     force_flush,
-                    reply,
-                } => {
-                    let res = self.handle_resident_clear(
-                        &target,
-                        color.as_deref(),
-                        zeta.as_deref(),
-                        force_flush,
-                    );
-                    self.sync_resident_batch_flushes();
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
-                    self.publish_dirty_surfaces();
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::ResidentDraw {
-                    mut req,
-                    force_flush,
-                    reply,
-                } => {
-                    let res = self.handle_resident_draw(&mut req, force_flush);
-                    self.sync_resident_batch_flushes();
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
-                    self.publish_dirty_surfaces();
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::ResidentBlit2d { req, reply } => {
-                    let res = self.handle_resident_blit_2d(*req);
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::FlushPendingBatch { reply } => {
-                    let res = match self.session.as_mut() {
-                        Some(s) => s.flush_pending_batch(),
-                        None => Ok(()),
-                    };
-                    self.sync_resident_batch_flushes();
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
-                    let res = match self.session.as_mut() {
-                        Some(s) => s.flush_pending_batch().and_then(|()| {
-                            s.readback_dirty_resident_surfaces(phys_ranges.as_deref())
-                        }),
-                        None => Ok(Vec::new()),
-                    };
-                    self.sync_resident_batch_flushes();
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::CheckProducerGen { image_id, reply } => {
-                    let gen_opt = self
-                        .session
+                );
+                self.sync_resident_batch_flushes();
+                self.mirror_epoch.fetch_add(1, Ordering::Release);
+                self.publish_dirty_surfaces();
+                let _ = reply.send(res);
+            }
+            WorkerMsg::ResidentDraw {
+                mut req,
+                force_flush,
+                reply,
+            } => {
+                let res = self.handle_resident_draw(&mut req, force_flush);
+                self.sync_resident_batch_flushes();
+                self.mirror_epoch.fetch_add(1, Ordering::Release);
+                self.publish_dirty_surfaces();
+                let _ = reply.send(res);
+            }
+            WorkerMsg::ResidentBlit2d { req, reply } => {
+                let _ = reply.send(self.handle_resident_blit_2d(*req));
+            }
+            WorkerMsg::FlushPendingBatch { reply } => {
+                let _ = reply.send(self.handle_flush_pending_batch());
+            }
+            WorkerMsg::ReadbackDirtySurfaces { phys_ranges, reply } => {
+                let _ = reply.send(self.handle_readback_dirty_surfaces(phys_ranges.as_deref()));
+            }
+            WorkerMsg::CheckProducerGen { image_id, reply } => {
+                let _ = reply.send(
+                    self.session
                         .as_ref()
-                        .and_then(|s| s.resident_producer_gen(image_id));
-                    let _ = reply.send(gen_opt);
-                }
-                WorkerMsg::MarkSurfaceClean {
+                        .and_then(|s| s.resident_producer_gen(image_id)),
+                );
+            }
+            WorkerMsg::MarkSurfaceClean {
+                image_id,
+                expected_producer_gen,
+                fresh_page_stamps,
+                fresh_region_write_epoch,
+                reply,
+            } => {
+                let _ = reply.send(self.handle_mark_surface_clean(
                     image_id,
                     expected_producer_gen,
                     fresh_page_stamps,
                     fresh_region_write_epoch,
-                    reply,
-                } => {
-                    let dirty_count = self.handle_mark_surface_clean(
-                        image_id,
-                        expected_producer_gen,
-                        fresh_page_stamps,
-                        fresh_region_write_epoch,
-                    );
-                    let _ = reply.send(dirty_count);
+                ));
+            }
+            WorkerMsg::ReadbackResidentSurface { key, reply } => {
+                let res = match self.session.as_mut() {
+                    Some(s) => s
+                        .flush_pending_batch()
+                        .and_then(|()| s.readback_resident_surface_by_key(&key)),
+                    None => Ok(None),
+                };
+                let _ = reply.send(res);
+            }
+            WorkerMsg::EvictResidentSurfaces { keys, reply } => {
+                let _ = reply.send(self.handle_evict_resident_surfaces(&keys));
+            }
+            WorkerMsg::TryPresentResident {
+                phys_ranges,
+                width,
+                height,
+                flip_v,
+                reply,
+            } => {
+                let _ = reply.send(self.handle_try_present_resident(
+                    &phys_ranges,
+                    width,
+                    height,
+                    flip_v,
+                ));
+            }
+            WorkerMsg::PresentRgba8Fallback {
+                src_rgba,
+                src_w,
+                src_h,
+                flip_v,
+                reply,
+            } => {
+                let _ =
+                    reply.send(self.handle_present_rgba8_fallback(&src_rgba, src_w, src_h, flip_v));
+            }
+            WorkerMsg::CaptureWindowScreenshot { reply } => {
+                let _ = reply.send(self.handle_capture_window_screenshot());
+            }
+            WorkerMsg::Shutdown { reply } => {
+                let _ = reply.send(self.handle_shutdown());
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
+        if self.config.window_present.is_some() {
+            const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);
+            loop {
+                match rx.recv_timeout(IDLE_REPAINT_POLL) {
+                    Ok(msg) => {
+                        if !self.handle_msg(msg) {
+                            break;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.poll_idle_window_repaint();
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                WorkerMsg::ReadbackResidentSurface { key, reply } => {
-                    let res = match self.session.as_mut() {
-                        Some(s) => s
-                            .flush_pending_batch()
-                            .and_then(|()| s.readback_resident_surface_by_key(&key)),
-                        None => Ok(None),
-                    };
-                    let _ = reply.send(res);
-                }
-                WorkerMsg::EvictResidentSurfaces { keys, reply } => {
-                    let dirty_count = if let Some(s) = self.session.as_mut() {
-                        s.evict_resident_surfaces(&keys)
-                    } else {
-                        0
-                    };
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
-                    self.publish_dirty_surfaces();
-                    let _ = reply.send(dirty_count);
-                }
-                WorkerMsg::Shutdown { reply } => {
-                    self.close_rdc_capture();
-                    self.save_pipeline_cache_if_configured();
-                    let res = match self.session.take() {
-                        Some(session) => session.finish(),
-                        None => Ok(ValidationReport::default()),
-                    };
-                    self.mirror_epoch.fetch_add(1, Ordering::Release);
-                    let _ = reply.send(res);
+            }
+        } else {
+            while let Ok(msg) = rx.recv() {
+                if !self.handle_msg(msg) {
                     break;
                 }
             }
         }
         self.close_rdc_capture();
         self.save_pipeline_cache_if_configured();
+        self.sync_swapchain_stats();
         if let Some(session) = self.session.take() {
             let _ = session.finish();
         }
@@ -4809,6 +4999,7 @@ pub struct VkMaxwell3dSink {
     mirror_epoch: Arc<AtomicU64>,
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_mirror_epoch: u64,
+    swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
 }
 
 const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 512;
@@ -4851,6 +5042,117 @@ impl PhysRangeCache {
             self.entries.insert(key, Arc::clone(&arc));
         }
         Ok(arc)
+    }
+}
+
+/// Thread-safe handle for zero-copy VRAM-to-swapchain presentation hosted on [`VkMaxwell3dSink`]'s
+/// single Vulkan owner thread.
+#[derive(Clone)]
+pub struct VkMaxwell3dPresentHandle {
+    worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+}
+
+impl fmt::Debug for VkMaxwell3dPresentHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkMaxwell3dPresentHandle")
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VkMaxwell3dPresentHandle {
+    fn current_worker_tx(&self) -> Option<SyncSender<WorkerMsg>> {
+        self.worker_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Attempts to present a live resident Color RT covering `phys_ranges` (`width x height`)
+    /// directly from VRAM onto the hosted swapchain without CPU readback or swizzle.
+    ///
+    /// Returns `Ok(true)` if presented from VRAM (or cleanly skipped on `0x0` minimized window),
+    /// or `Ok(false)` when no matching live resident Color RT exists so the caller can fall back
+    /// to CPU upload via [`Self::present_rgba8_fallback`].
+    pub fn try_present_resident(
+        &self,
+        mut phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        flip_v: bool,
+    ) -> Result<bool, VkBackendError> {
+        normalize_phys_ranges(&mut phys_ranges);
+        if phys_ranges.is_empty() || width == 0 || height == 0 {
+            return Ok(false);
+        }
+        let Some(tx) = self.current_worker_tx() else {
+            return Ok(false);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::TryPresentResident {
+            phys_ranges,
+            width,
+            height,
+            flip_v,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Uploads canonical `RGBA8` pixels from CPU RAM onto the hosted swapchain (fallback path when
+    /// the presented surface is not resident in VRAM).
+    pub fn present_rgba8_fallback(
+        &self,
+        src_rgba: Vec<u8>,
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+    ) -> Result<(), VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::PresentRgba8Fallback {
+            src_rgba,
+            src_w,
+            src_h,
+            flip_v,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Captures a canonical `RGBA8` screenshot of the most recently presented swapchain frame.
+    pub fn capture_screenshot(&self) -> Result<PresentedScreenshot, VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::CaptureWindowScreenshot { reply: reply_tx })
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Returns a snapshot of cumulative presentation telemetry for the hosted swapchain.
+    #[must_use]
+    pub fn stats(&self) -> SwapchainPresentStats {
+        self.swapchain_stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -5281,7 +5583,12 @@ impl VkMaxwell3dSink {
         let translate_config =
             TranslateConfig::from_policy_set(&config.policies, ShaderDeviceCaps::default());
         let residency_mode = config.residency_mode;
-        Self {
+        let has_window_present = config.window_present.is_some();
+        let initial_vsync = config
+            .window_present
+            .as_ref()
+            .map_or(VSyncMode::Fifo, |wp| wp.display.vsync);
+        let mut sink = Self {
             rdc_capture: None,
             config,
             #[cfg(test)]
@@ -5336,7 +5643,14 @@ impl VkMaxwell3dSink {
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Arc::from([]),
             cached_mirror_epoch: 0,
+            swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
+        };
+        if has_window_present {
+            // Spawn the worker immediately so CPU-fallback presents and screenshots work even
+            // before the first Maxwell 3D draw/clear arrives.
+            let _ = sink.ensure_worker();
         }
+        sink
     }
 
     /// Returns cumulative resident GPU-to-GPU 2D blits executed via [`Self::try_resident_blit_2d`].
@@ -5691,6 +6005,17 @@ impl VkMaxwell3dSink {
             dirty_surfaces: Arc::clone(&self.dirty_surfaces),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
         }
+    }
+
+    /// Returns a cloneable [`VkMaxwell3dPresentHandle`] when direct WSI window presentation is
+    /// configured via [`VkMaxwell3dSinkConfig::window_present`], or `None` in headless mode.
+    #[must_use]
+    pub fn present_handle(&self) -> Option<VkMaxwell3dPresentHandle> {
+        self.config.window_present.as_ref()?;
+        Some(VkMaxwell3dPresentHandle {
+            worker_tx: Arc::clone(&self.worker_tx_shared),
+            swapchain_stats: Arc::clone(&self.swapchain_stats),
+        })
     }
 
     /// Returns cumulative resident RT/ZETA hits.
@@ -6224,6 +6549,7 @@ impl VkMaxwell3dSink {
             let worker_resident_batch_flushes = Arc::clone(&self.resident_batch_flushes);
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
+            let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -6251,6 +6577,7 @@ impl VkMaxwell3dSink {
                         resident_batch_flushes: worker_resident_batch_flushes,
                         mirror_epoch: worker_mirror_epoch,
                         dirty_surfaces: worker_dirty_surfaces,
+                        swapchain_stats: worker_swapchain_stats,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -27695,5 +28022,210 @@ mod tests {
             .unwrap();
         assert_eq!(landed_bytes, [0, 255, 0, 255]);
         assert_eq!(sink.finish().unwrap().error_count, 0);
+    }
+
+    #[cfg(windows)]
+    fn make_direct_present_clear(
+        rt_va: u64,
+        rt_w: u32,
+        rt_h: u32,
+        color: [f32; 4],
+        scissor: Option<viberden_gpu_core::Maxwell3dScissor>,
+    ) -> Maxwell3dClearSnapshot {
+        let pitch = rt_w.saturating_mul(4);
+        let rt_bytes = u64::from(pitch).saturating_mul(u64::from(rt_h));
+        Maxwell3dClearSnapshot {
+            rt_index: 0,
+            layer: 0,
+            rt: Some(Maxwell3dRenderTarget {
+                slot: 0,
+                address: GpuVAddr::new(rt_va),
+                width: pitch,
+                height: rt_h,
+                depth: 1,
+                format: 0xD5,
+                layout: Maxwell3dSurfaceLayout::Linear,
+                range: GpuVAddrRange::new(GpuVAddr::new(rt_va), ByteLen::new(rt_bytes)).unwrap(),
+            }),
+            zeta: None,
+            clear_color: color,
+            clear_color_bits: [0; 4],
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            clear_r: true,
+            clear_g: true,
+            clear_b: true,
+            clear_a: true,
+            clear_z: false,
+            clear_s: false,
+            scissor,
+            window_origin: Maxwell3dWindowOrigin::default(),
+            surface_clip: Maxwell3dSurfaceClip::default(),
+            framebuffer_srgb: false,
+        }
+    }
+
+    #[cfg(windows)]
+    fn screenshot_px_at(shot: &crate::PresentedScreenshot, x: usize, y: usize) -> [u8; 4] {
+        let w = usize::try_from(shot.width).unwrap();
+        let off = y.saturating_mul(w).saturating_add(x).saturating_mul(4);
+        [
+            shot.rgba8[off],
+            shot.rgba8[off.saturating_add(1)],
+            shot.rgba8[off.saturating_add(2)],
+            shot.rgba8[off.saturating_add(3)],
+        ]
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resident_vram_direct_swapchain_present_and_flip_zero_vl_errors() {
+        use viberden_gpu_core::{Maxwell3dScissor as CoreScissor, PresentFilterMode};
+        use viberden_policy::GpuResidencyMode;
+        use viberden_session::{DisplayConfig, PresentAaMode, VSyncMode};
+
+        use super::VkMaxwell3dWindowPresentConfig;
+        use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
+
+        let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+        let win = Win32HiddenWindow::create().unwrap();
+        win.resize(128, 128, 8192).unwrap();
+
+        let (rt_w, rt_h) = (64u32, 64u32);
+        let rt_bytes = usize::try_from(rt_w * rt_h * 4).unwrap();
+        let rt_va = 0x0050_0000u64;
+
+        let mut bus = ResidentTestBus::new(0xD_0000_0000);
+        bus.inner.map_zero(rt_va, rt_bytes);
+        let mut phys_ranges = Vec::new();
+        bus.resolve_gpu_physical_ranges(
+            GpuVAddr::new(rt_va),
+            ByteLen::new(u64::try_from(rt_bytes).unwrap()),
+            &mut phys_ranges,
+        )
+        .unwrap();
+
+        let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            validation: true,
+            residency_mode: GpuResidencyMode::Resident,
+            window_present: Some(VkMaxwell3dWindowPresentConfig {
+                hwnd: win.hwnd(),
+                display: DisplayConfig {
+                    present_filter: PresentFilterMode::ScaleForce,
+                    present_aa: PresentAaMode::None,
+                    vsync: VSyncMode::Fifo,
+                    background_rgba: [0, 0, 0, 255],
+                    ..DisplayConfig::default()
+                },
+            }),
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        let present_handle = sink
+            .present_handle()
+            .expect("present_handle must exist when window_present is configured");
+
+        // Render top-half RED, bottom-half BLUE into resident Color RT (zero landings).
+        sink.clear(
+            &make_direct_present_clear(rt_va, rt_w, rt_h, [1.0, 0.0, 0.0, 1.0], None),
+            &mut bus,
+        )
+        .unwrap();
+        sink.clear(
+            &make_direct_present_clear(
+                rt_va,
+                rt_w,
+                rt_h,
+                [0.0, 0.0, 1.0, 1.0],
+                Some(CoreScissor {
+                    enabled: true,
+                    min_x: 0,
+                    min_y: 32,
+                    max_x: 64,
+                    max_y: 64,
+                }),
+            ),
+            &mut bus,
+        )
+        .unwrap();
+        assert_eq!(sink.resident_rt_landings(), 0);
+
+        // 1. Direct zero-copy VRAM present (flip_v = false).
+        assert!(
+            present_handle
+                .try_present_resident(phys_ranges.clone(), rt_w, rt_h, false)
+                .unwrap()
+        );
+        assert_eq!(sink.resident_rt_landings(), 0);
+        let stats1 = present_handle.stats();
+        assert_eq!(stats1.resident_vram_presents, 1);
+        assert_eq!(stats1.fallback_cpu_presents, 0);
+        assert_eq!(stats1.frames_presented, 1);
+
+        let shot_normal = present_handle.capture_screenshot().unwrap();
+        assert_eq!((shot_normal.width, shot_normal.height), (128, 128));
+        let top_normal = screenshot_px_at(&shot_normal, 64, 32);
+        let bot_normal = screenshot_px_at(&shot_normal, 64, 96);
+        assert!(top_normal[0] > 200 && top_normal[2] < 50, "{top_normal:?}");
+        assert!(bot_normal[2] > 200 && bot_normal[0] < 50, "{bot_normal:?}");
+
+        // 2. Direct zero-copy VRAM present with vertical flip (flip_v = true).
+        assert!(
+            present_handle
+                .try_present_resident(phys_ranges.clone(), rt_w, rt_h, true)
+                .unwrap()
+        );
+        assert_eq!(sink.resident_rt_landings(), 0);
+        let shot_flipped = present_handle.capture_screenshot().unwrap();
+        let top_flipped = screenshot_px_at(&shot_flipped, 64, 32);
+        let bot_flipped = screenshot_px_at(&shot_flipped, 64, 96);
+        assert!(
+            top_flipped[2] > 200 && top_flipped[0] < 50,
+            "{top_flipped:?}"
+        );
+        assert!(
+            bot_flipped[0] > 200 && bot_flipped[2] < 50,
+            "{bot_flipped:?}"
+        );
+
+        // 3. Post-present re-clear on the same resident Color RT (0 Sync Validation hazards).
+        sink.clear(
+            &make_direct_present_clear(rt_va, rt_w, rt_h, [0.0, 1.0, 0.0, 1.0], None),
+            &mut bus,
+        )
+        .unwrap();
+        assert!(
+            present_handle
+                .try_present_resident(phys_ranges, rt_w, rt_h, false)
+                .unwrap()
+        );
+        let shot_green = present_handle.capture_screenshot().unwrap();
+        let mid_green = screenshot_px_at(&shot_green, 64, 64);
+        assert!(
+            mid_green[1] > 200 && mid_green[0] < 50 && mid_green[2] < 50,
+            "{mid_green:?}"
+        );
+        assert_eq!(sink.resident_rt_landings(), 0);
+
+        // 4. Non-resident physical range returns Ok(false) and CPU fallback increments counter.
+        assert!(
+            !present_handle
+                .try_present_resident(vec![(0x9_9999_0000, 0x4000)], rt_w, rt_h, false)
+                .unwrap()
+        );
+        present_handle
+            .present_rgba8_fallback(vec![255u8; 32 * 32 * 4], 32, 32, false)
+            .unwrap();
+        let stats_final = present_handle.stats();
+        assert_eq!(stats_final.fallback_cpu_presents, 1);
+        assert!(stats_final.resident_vram_presents >= 3);
+
+        // 5. Clean teardown with 0 Validation Layer / Sync Validation errors and live external HWND.
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(
+            crate::win32_headless::query_hwnd_client_extent(win.hwnd()).unwrap(),
+            (128, 128)
+        );
+        win.destroy();
     }
 }

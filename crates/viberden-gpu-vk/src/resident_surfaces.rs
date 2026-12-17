@@ -152,6 +152,42 @@ pub(crate) fn normalize_phys_ranges(ranges: &mut Vec<(u64, u64)>) {
     *ranges = merged;
 }
 
+/// Returns `true` if `inner` is non-empty and every byte covered by `inner` is contained in
+/// `outer` (both slices assumed normalized via [`normalize_phys_ranges`]).
+#[must_use]
+pub(crate) fn ranges_cover(outer: &[(u64, u64)], inner: &[(u64, u64)]) -> bool {
+    let mut has_inner = false;
+    for &(in_start, in_len) in inner {
+        if in_len == 0 {
+            continue;
+        }
+        has_inner = true;
+        let in_end = in_start.saturating_add(in_len);
+        let covered = outer.iter().any(|&(out_start, out_len)| {
+            out_len > 0 && out_start <= in_start && in_end <= out_start.saturating_add(out_len)
+        });
+        if !covered {
+            return false;
+        }
+    }
+    has_inner
+}
+
+/// Returns `true` when `canonical_format` is a normalized/float color format safe to sample with
+/// `PresentPassExecutor`'s float `sampler2D` without unwanted sRGB decoding or integer format VUIDs.
+#[must_use]
+pub(crate) const fn is_presentable_color_vk_format(canonical_format: vk::Format) -> bool {
+    matches!(
+        canonical_format,
+        vk::Format::R8G8B8A8_UNORM
+            | vk::Format::B8G8R8A8_UNORM
+            | vk::Format::R5G6B5_UNORM_PACK16
+            | vk::Format::A2B10G10R10_UNORM_PACK32
+            | vk::Format::R16G16B16A16_SFLOAT
+            | vk::Format::B10G11R11_UFLOAT_PACK32
+    )
+}
+
 /// Returns `true` if any non-empty interval in `a` overlaps any non-empty interval in `b`.
 pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
     for &(a_start, a_len) in a {
@@ -402,6 +438,58 @@ impl ResidentSurfaceTable {
             .filter(|k| ranges_overlap(&k.phys_ranges, phys_ranges))
             .cloned()
             .collect()
+    }
+
+    /// Finds the most recently used live single-sample Color RT matching `(phys_ranges, width, height)`
+    /// suitable for zero-copy VRAM-to-swapchain presentation.
+    ///
+    /// Matches exact normalized physical ranges first, then tolerates trailing alignment padding
+    /// differences between VI `tiled_size` and Maxwell block-linear RT footprint while rejecting
+    /// depth/stencil, MSAA, uninitialized, and integer-format surfaces.
+    #[must_use]
+    pub(crate) fn find_presentable_color_key(
+        &self,
+        phys_ranges: &[(u64, u64)],
+        width: u32,
+        height: u32,
+    ) -> Option<ResidentSurfaceKey> {
+        if phys_ranges.is_empty() || width == 0 || height == 0 {
+            return None;
+        }
+        let eligible = |key: &ResidentSurfaceKey, entry: &ResidentSurfaceEntry| -> bool {
+            !key.is_depth_stencil
+                && key.sample_count == Maxwell3dSampleCount::S1
+                && key.width == width
+                && key.height == height
+                && is_presentable_color_vk_format(key.canonical_format)
+                && entry.current_layout != vk::ImageLayout::UNDEFINED
+        };
+        if let Some((key, _)) = self
+            .entries
+            .iter()
+            .filter(|(k, e)| eligible(k, e) && k.phys_ranges.as_ref() == phys_ranges)
+            .max_by_key(|(_, e)| e.last_used_seq)
+        {
+            return Some(key.clone());
+        }
+        if let Some((key, _)) = self
+            .entries
+            .iter()
+            .filter(|(k, e)| eligible(k, e) && ranges_cover(phys_ranges, &k.phys_ranges))
+            .max_by_key(|(_, e)| e.last_used_seq)
+        {
+            return Some(key.clone());
+        }
+        let query_first_start = phys_ranges.first().map(|&(s, _)| s);
+        self.entries
+            .iter()
+            .filter(|(k, e)| {
+                eligible(k, e)
+                    && k.phys_ranges.first().map(|&(s, _)| s) == query_first_start
+                    && ranges_cover(&k.phys_ranges, phys_ranges)
+            })
+            .max_by_key(|(_, e)| e.last_used_seq)
+            .map(|(k, _)| k.clone())
     }
 
     /// Returns keys of all dirty surfaces, optionally filtered to those overlapping `phys_ranges`.
@@ -734,5 +822,114 @@ mod tests {
         assert!(table.get(&z24s8).is_some());
         assert!(table.get(&s8z24).is_some());
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn find_presentable_color_key_handles_exact_and_padded_ranges() {
+        let mut table = ResidentSurfaceTable::default();
+
+        // UNDEFINED layout must not be matched for direct presentation.
+        let undef = dummy_entry(0x1000, 0x2000, 0x2000, true, 1, false);
+        assert!(table.insert_or_replace(undef, &[]).is_empty());
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x1000, 0x2000)], 64, 64)
+                .is_none()
+        );
+
+        // Live Color RT with initialized layout replaces `undef` at the same key and matches exact,
+        // VI-padded superset, and GOB-padded subset.
+        let mut live = dummy_entry(0x1000, 0x2000, 0x2000, true, 2, false);
+        live.current_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let live_key = live.key.clone();
+        assert_eq!(table.insert_or_replace(live, &[]).len(), 1);
+
+        assert_eq!(
+            table.find_presentable_color_key(&[(0x1000, 0x2000)], 64, 64),
+            Some(live_key.clone())
+        );
+        // VI allocation with trailing 4 KiB padding pages covers Maxwell RT footprint.
+        assert_eq!(
+            table.find_presentable_color_key(&[(0x1000, 0x3000)], 64, 64),
+            Some(live_key.clone())
+        );
+        // Maxwell GOB-padded footprint covers slightly smaller VI unpadded byte count at same base.
+        assert_eq!(
+            table.find_presentable_color_key(&[(0x1000, 0x1800)], 64, 64),
+            Some(live_key)
+        );
+        // Wrong base physical address or dimensions must miss cleanly.
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x1800, 0x800)], 64, 64)
+                .is_none()
+        );
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x1000, 0x2000)], 128, 64)
+                .is_none()
+        );
+
+        // Depth/stencil and integer color formats must never be selected for presentation.
+        let mut depth = dummy_entry(0x8000, 0x2000, 0x2000, true, 3, true);
+        depth.current_layout = vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        assert!(table.insert_or_replace(depth, &[]).is_empty());
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x8000, 0x2000)], 64, 64)
+                .is_none()
+        );
+
+        let mut int_rt = dummy_entry(0xC000, 0x2000, 0x2000, true, 4, false);
+        int_rt.key.canonical_format = vk::Format::R8G8B8A8_UINT;
+        int_rt.current_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        assert!(table.insert_or_replace(int_rt, &[]).is_empty());
+        assert!(
+            table
+                .find_presentable_color_key(&[(0xC000, 0x2000)], 64, 64)
+                .is_none()
+        );
+
+        // Degenerate zero-dimension or empty-range entries must never be returned.
+        let mut zero_w = dummy_entry(0x1_0000, 0x2000, 0x2000, true, 5, false);
+        zero_w.key.width = 0;
+        zero_w.current_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        assert!(table.insert_or_replace(zero_w, &[]).is_empty());
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x1_0000, 0x2000)], 0, 64)
+                .is_none()
+        );
+
+        let mut zero_h = dummy_entry(0x1_4000, 0x2000, 0x2000, true, 6, false);
+        zero_h.key.height = 0;
+        zero_h.current_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        assert!(table.insert_or_replace(zero_h, &[]).is_empty());
+        assert!(
+            table
+                .find_presentable_color_key(&[(0x1_4000, 0x2000)], 64, 0)
+                .is_none()
+        );
+
+        let mut empty_phys = dummy_entry(0x1_8000, 0x2000, 0x2000, true, 7, false);
+        empty_phys.key.phys_ranges = Arc::from([]);
+        empty_phys.current_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        assert!(table.insert_or_replace(empty_phys, &[]).is_empty());
+        assert!(table.find_presentable_color_key(&[], 64, 64).is_none());
+    }
+
+    #[test]
+    fn ranges_cover_enforces_exact_containment_and_nonzero_lengths() {
+        assert!(ranges_cover(&[(0x1000, 0x2000)], &[(0x1000, 0x2000)]));
+        assert!(ranges_cover(&[(0x1000, 0x3000)], &[(0x1000, 0x2000)]));
+        assert!(ranges_cover(&[(0x1000, 0x3000)], &[(0x1800, 0x1000)]));
+        // Inner extending beyond outer end must return false.
+        assert!(!ranges_cover(&[(0x1000, 0x1000)], &[(0x1000, 0x2000)]));
+        assert!(!ranges_cover(&[(0x1000, 0x1000)], &[(0x1800, 0x1000)]));
+        // Zero-length outer segment must never cover a non-empty inner segment, even at u64::MAX.
+        assert!(!ranges_cover(&[(u64::MAX, 0)], &[(u64::MAX, 1)]));
+        // Empty or all-zero-length inner ranges are never covered.
+        assert!(!ranges_cover(&[(0x1000, 0x2000)], &[]));
+        assert!(!ranges_cover(&[(0x1000, 0x2000)], &[(0x1000, 0)]));
     }
 }

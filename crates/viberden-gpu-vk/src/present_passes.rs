@@ -172,6 +172,30 @@ pub(crate) fn resolve_wait_teardown(wait_raw: Result<(), vk::Result>) -> (Res<()
     }
 }
 
+/// Builds a Vulkan 1.1+ viewport for `target_rect`, applying vertical inversion via negative height
+/// when `flip_v` is `true` so only the image inside `target_rect` flips without moving letterbox bounds.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "present surface dimensions (<= 16384) fit losslessly in IEEE-754 f32 mantissa"
+)]
+pub(crate) fn viewport_for_target_rect(target_rect: PresentRect, flip_v: bool) -> vk::Viewport {
+    let rect_y = target_rect.y as f32;
+    let rect_h = target_rect.height as f32;
+    let (y, height) = if flip_v {
+        (rect_y + rect_h, -rect_h)
+    } else {
+        (rect_y, rect_h)
+    };
+    vk::Viewport {
+        x: target_rect.x as f32,
+        y,
+        width: target_rect.width as f32,
+        height,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }
+}
+
 /// Validates present chain step count, `target_rect`, and source/destination extents.
 pub fn validate_present_bounds(
     step_count: usize,
@@ -751,7 +775,6 @@ impl PresentPassExecutor {
 
     #[expect(
         clippy::too_many_arguments,
-        clippy::cast_precision_loss,
         reason = "internal single-pass fullscreen draw helper binding descriptor, dynamic rendering, and push constants"
     )]
     fn record_single_pass(
@@ -769,6 +792,7 @@ impl PresentPassExecutor {
         dst_h: u32,
         target_rect: PresentRect,
         clear_rgba: [f32; 4],
+        flip_v: bool,
     ) -> Res<()> {
         let ds = self
             .descriptor_sets
@@ -816,14 +840,7 @@ impl PresentPassExecutor {
         // SAFETY: `cmd` is recording on `dev` and `dst_view` is in `COLOR_ATTACHMENT_OPTIMAL`.
         unsafe { dev.cmd_begin_rendering(cmd, &ri) };
 
-        let vp = vk::Viewport {
-            x: target_rect.x as f32,
-            y: target_rect.y as f32,
-            width: target_rect.width as f32,
-            height: target_rect.height as f32,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
+        let vp = viewport_for_target_rect(target_rect, flip_v);
         let sc = vk::Rect2D {
             offset: vk::Offset2D {
                 x: target_rect.x,
@@ -892,6 +909,7 @@ impl PresentPassExecutor {
         dst_h: u32,
         dst_format: vk::Format,
         background_rgba: [u8; 4],
+        flip_v: bool,
     ) -> Res<()> {
         self.ensure_owner_device(ctx)?;
         self.poll_pending_submission(ctx)?;
@@ -945,6 +963,7 @@ impl PresentPassExecutor {
                     dst_h,
                     chain.target_rect(),
                     background_clear_rgba_f32(background_rgba),
+                    flip_v,
                 )?;
             } else {
                 let (out_w, out_h) =
@@ -986,6 +1005,7 @@ impl PresentPassExecutor {
                     out_h,
                     full_rect,
                     [0.0, 0.0, 0.0, 1.0],
+                    false,
                 )?;
                 transition_image(
                     dev,
@@ -1320,6 +1340,7 @@ impl PresentPassExecutor {
             dst_img.height,
             dst_img.format,
             background_rgba,
+            false,
         )?;
 
         transition_image(
@@ -2427,5 +2448,30 @@ mod tests {
             .unwrap();
         assert_eq!(ctx.finish().unwrap().error_count, 0);
         assert_eq!(foreign_ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn viewport_for_target_rect_flips_only_inside_rect() {
+        let rect = PresentRect {
+            x: 16,
+            y: 8,
+            width: 224,
+            height: 128,
+        };
+        let normal = super::viewport_for_target_rect(rect, false);
+        assert_eq!(normal.x.to_bits(), 16.0_f32.to_bits());
+        assert_eq!(normal.y.to_bits(), 8.0_f32.to_bits());
+        assert_eq!(normal.width.to_bits(), 224.0_f32.to_bits());
+        assert_eq!(normal.height.to_bits(), 128.0_f32.to_bits());
+        assert_eq!(normal.min_depth.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(normal.max_depth.to_bits(), 1.0_f32.to_bits());
+
+        let flipped = super::viewport_for_target_rect(rect, true);
+        assert_eq!(flipped.x.to_bits(), 16.0_f32.to_bits());
+        assert_eq!(flipped.y.to_bits(), 136.0_f32.to_bits());
+        assert_eq!(flipped.width.to_bits(), 224.0_f32.to_bits());
+        assert_eq!(flipped.height.to_bits(), (-128.0_f32).to_bits());
+        assert_eq!(flipped.min_depth.to_bits(), 0.0_f32.to_bits());
+        assert_eq!(flipped.max_depth.to_bits(), 1.0_f32.to_bits());
     }
 }

@@ -20,7 +20,7 @@ use viberden_hw_spec::maxwell::{
     ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
 };
 use viberden_policy::{DepthD24EarlyZMode, GpuResidencyMode, PolicyId, PolicySet};
-use viberden_session::{Extent2D, ResolutionScale};
+use viberden_session::{DisplayConfig, Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
@@ -62,6 +62,8 @@ use crate::resources::{
     create_2d_image_mutable_with_formats, dev_handles,
 };
 use crate::shaders::validate_spirv_words;
+use crate::swapchain::WindowSwapchainParams;
+use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats, WindowSwapchainCore};
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
 type Res<T> = Result<T, E>;
@@ -5880,9 +5882,23 @@ struct SamplerCacheEntry {
     last_used: u64,
 }
 
+#[derive(Debug, Clone)]
+enum LastPresentedSource {
+    None,
+    Resident {
+        key: ResidentSurfaceKey,
+        flip_v: bool,
+    },
+    CpuFallback {
+        flip_v: bool,
+    },
+}
+
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
+    swapchain: Option<WindowSwapchainCore>,
+    last_presented: LastPresentedSource,
     targets: Vec<MaxwellColorTarget>,
     depth_target: Option<MaxwellDepthTarget>,
     native_width: u32,
@@ -6121,6 +6137,8 @@ impl Maxwell3dVkSession {
         );
         Ok(Self {
             context: Some(context),
+            swapchain: None,
+            last_presented: LastPresentedSource::None,
             targets: vec![target],
             depth_target: Some(depth_target),
             native_width: config.width,
@@ -10269,10 +10287,252 @@ impl Maxwell3dVkSession {
         MarkCleanOutcome::NotFound
     }
 
+    fn wait_swapchain_idle(&mut self) -> Res<()> {
+        if let (Some(ctx), Some(sc)) = (self.context.as_ref(), self.swapchain.as_mut()) {
+            sc.wait_previous_submit(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// Attaches a direct WSI swapchain presenter sharing this session's single `VkHeadlessContext`.
+    pub(crate) fn attach_window_swapchain(
+        &mut self,
+        hwnd: isize,
+        display: DisplayConfig,
+    ) -> Res<()> {
+        if self.swapchain.is_some() {
+            return Ok(());
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let core = WindowSwapchainCore::new(ctx, hwnd, display)?;
+        self.swapchain = Some(core);
+        Ok(())
+    }
+
+    /// Returns a snapshot of the attached swapchain's presentation telemetry, if present.
+    #[must_use]
+    pub(crate) fn swapchain_stats(&self) -> Option<SwapchainPresentStats> {
+        self.swapchain.as_ref().map(WindowSwapchainCore::stats)
+    }
+
+    fn present_resident_by_key(
+        &mut self,
+        key: &ResidentSurfaceKey,
+        flip_v: bool,
+        params_override: Option<WindowSwapchainParams>,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
+    ) -> Res<bool> {
+        self.flush_pending_batch()?;
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        let (image, view, mut layout, w, h) = {
+            let Some(entry) = self.resident_surfaces.get_mut(key) else {
+                return Ok(false);
+            };
+            let view = entry.get_or_create_view(
+                dev,
+                (
+                    key.canonical_format,
+                    vk::ImageAspectFlags::COLOR,
+                    IDENTITY_SWIZZLE,
+                    vk::ImageViewType::TYPE_2D,
+                ),
+            )?;
+            (
+                entry.image,
+                view,
+                entry.current_layout,
+                key.width,
+                key.height,
+            )
+        };
+        self.resident_surfaces.touch(key);
+        let sc = self
+            .swapchain
+            .as_mut()
+            .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+        let present_res = if let Some(params) = params_override {
+            sc.present_external_image_view_with_params(
+                ctx,
+                params,
+                image,
+                view,
+                &mut layout,
+                w,
+                h,
+                flip_v,
+                screenshot_out,
+            )
+        } else {
+            sc.present_external_image_view(
+                ctx,
+                image,
+                view,
+                &mut layout,
+                w,
+                h,
+                flip_v,
+                screenshot_out,
+            )
+            .map(|()| true)
+        };
+        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+            entry.current_layout = layout;
+        }
+        present_res
+    }
+
+    /// Presents a live resident Color RT directly from VRAM onto the attached swapchain without
+    /// CPU readback or swizzle. Returns `Ok(true)` if matched and presented, or `Ok(false)` to
+    /// fall back to CPU upload.
+    pub(crate) fn try_present_resident(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        width: u32,
+        height: u32,
+        flip_v: bool,
+    ) -> Res<bool> {
+        if self.swapchain.is_none() {
+            return Err(E::SwapchainStateViolation("window_swapchain_not_attached"));
+        }
+        self.flush_pending_batch()?;
+        let Some(key) =
+            self.resident_surfaces
+                .find_presentable_color_key(phys_ranges, width, height)
+        else {
+            return Ok(false);
+        };
+        let presented = self.present_resident_by_key(&key, flip_v, None, None)?;
+        if presented {
+            self.last_presented = LastPresentedSource::Resident { key, flip_v };
+        }
+        Ok(presented)
+    }
+
+    /// Presents CPU RGBA8 pixels onto the attached swapchain (fallback when not resident in VRAM).
+    pub(crate) fn present_rgba8_fallback(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+    ) -> Res<()> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let sc = self
+            .swapchain
+            .as_mut()
+            .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+        sc.present_rgba8_with_flip(ctx, src_rgba, src_w, src_h, flip_v, None)?;
+        self.last_presented = LastPresentedSource::CpuFallback { flip_v };
+        Ok(())
+    }
+
+    /// Polls for idle/paused window resize or out-of-date repaint on the attached swapchain.
+    pub(crate) fn poll_window_repaint(&mut self) -> Res<bool> {
+        if self.swapchain.is_none() {
+            return Ok(false);
+        }
+        match self.last_presented.clone() {
+            LastPresentedSource::None => Ok(false),
+            LastPresentedSource::Resident { key, flip_v } => {
+                if self.resident_surfaces.get(&key).is_some() {
+                    let params = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let sc = self
+                            .swapchain
+                            .as_mut()
+                            .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                        sc.needs_repaint(ctx, false, false)?
+                    };
+                    let Some(params) = params else {
+                        return Ok(false);
+                    };
+                    return self.present_resident_by_key(&key, flip_v, Some(params), None);
+                }
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let sc = self
+                    .swapchain
+                    .as_mut()
+                    .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                sc.repaint_if_resized_or_requested_with_flip(ctx, false, false, None)
+            }
+            LastPresentedSource::CpuFallback { flip_v } => {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let sc = self
+                    .swapchain
+                    .as_mut()
+                    .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                sc.repaint_if_resized_or_requested_with_flip(ctx, false, flip_v, None)
+            }
+        }
+    }
+
+    /// Captures a canonical RGBA8 screenshot of the most recently presented swapchain frame.
+    pub(crate) fn capture_window_screenshot(&mut self) -> Res<PresentedScreenshot> {
+        if self.swapchain.is_none() {
+            return Err(E::SwapchainStateViolation("window_swapchain_not_attached"));
+        }
+        let mut shot: Option<PresentedScreenshot> = None;
+        match self.last_presented.clone() {
+            LastPresentedSource::None => {
+                return Err(E::SwapchainStateViolation(
+                    "no_presented_frame_for_screenshot",
+                ));
+            }
+            LastPresentedSource::Resident { key, flip_v } => {
+                if self.resident_surfaces.get(&key).is_some() {
+                    let params = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let sc = self
+                            .swapchain
+                            .as_mut()
+                            .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                        sc.needs_repaint(ctx, true, true)?
+                    };
+                    if let Some(params) = params {
+                        let _ = self.present_resident_by_key(
+                            &key,
+                            flip_v,
+                            Some(params),
+                            Some(&mut shot),
+                        )?;
+                    }
+                } else {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let sc = self
+                        .swapchain
+                        .as_mut()
+                        .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                    let _ = sc.repaint_if_resized_or_requested_with_flip(
+                        ctx,
+                        true,
+                        false,
+                        Some(&mut shot),
+                    )?;
+                }
+            }
+            LastPresentedSource::CpuFallback { flip_v } => {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let sc = self
+                    .swapchain
+                    .as_mut()
+                    .ok_or(E::SwapchainStateViolation("window_swapchain_not_attached"))?;
+                let _ = sc.repaint_if_resized_or_requested_with_flip(
+                    ctx,
+                    true,
+                    flip_v,
+                    Some(&mut shot),
+                )?;
+            }
+        }
+        shot.ok_or(E::SwapchainStateViolation("screenshot_unavailable"))
+    }
+
     pub(crate) fn evict_resident_surfaces(&mut self, keys: &[ResidentSurfaceKey]) -> u64 {
         let retired = self.resident_surfaces.evict_by_keys(keys);
         if !retired.is_empty() {
             let _ = self.flush_pending_batch();
+            let _ = self.wait_swapchain_idle();
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -10304,6 +10564,7 @@ impl Maxwell3dVkSession {
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
             self.flush_pending_batch()?;
+            self.wait_swapchain_idle()?;
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -10357,6 +10618,7 @@ impl Maxwell3dVkSession {
             .insert_or_replace(entry, protected_keys);
         if !retired.is_empty() {
             self.flush_pending_batch()?;
+            self.wait_swapchain_idle()?;
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -10388,6 +10650,7 @@ impl Maxwell3dVkSession {
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if !overlap_retired.is_empty() {
             self.flush_pending_batch()?;
+            self.wait_swapchain_idle()?;
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -10445,6 +10708,7 @@ impl Maxwell3dVkSession {
             .insert_or_replace(entry, protected_keys);
         if !retired.is_empty() {
             self.flush_pending_batch()?;
+            self.wait_swapchain_idle()?;
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -12349,6 +12613,11 @@ impl Maxwell3dVkSession {
         let outcome = classify_wait_result("vkDeviceWaitIdle", unsafe { dev.device_wait_idle() });
         if matches!(outcome, WaitOutcome::StillInFlight(_)) {
             return outcome;
+        }
+        if let Some(mut sc) = self.swapchain.take()
+            && let Err(err) = sc.teardown_handles_after_device_idle(ctx)
+        {
+            return WaitOutcome::StillInFlight(err);
         }
         self.pool.destroy_cached_pipelines(dev);
         if self.reusable_desc_pool != vk::DescriptorPool::null() {

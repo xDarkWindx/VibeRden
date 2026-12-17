@@ -34,7 +34,8 @@ use viberden_gpu_core::{
 };
 use viberden_gpu_vk::{
     VkFermi2dSink, VkFermi2dSinkConfig, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
-    VkMaxwell3dLandHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    VkMaxwell3dWindowPresentConfig,
 };
 use viberden_hos::homebrew::{
     DEFAULT_ARGV, DEFAULT_MAIN_STACK_SIZE, EXIT_TRAMPOLINE_PAGE_SIZE, HomebrewBootConfig,
@@ -2065,6 +2066,7 @@ struct CliMaxwellGpuBackend {
     sink_compute: VkKeplerComputeSink,
     sink_2d: VkFermi2dSink,
     land_handle: Option<VkMaxwell3dLandHandle>,
+    present_handle: Option<VkMaxwell3dPresentHandle>,
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
@@ -2229,6 +2231,7 @@ impl CliMaxwellGpuBackend {
         shader_dump: Option<viberden_gpu_vk::ShaderDumpTarget>,
         live_control: Option<Arc<LiveControlMetrics>>,
         trace_recorder: Option<SharedLiveTraceRecorder>,
+        window_present: Option<VkMaxwell3dWindowPresentConfig>,
     ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
@@ -2239,6 +2242,7 @@ impl CliMaxwellGpuBackend {
         // so dangling junctions/symlinks are rejected even on direct callers (#326 [B]).
         let verified_cache_path = pipeline_cache_path
             .and_then(|p| normalize_path_for_containment(&p).map(|(resolved, _)| resolved));
+        let wants_window_present = window_present.is_some();
         let mut sink_3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
             residency_mode: policies.gpu_residency_mode(),
             policies: policies.clone(),
@@ -2246,7 +2250,32 @@ impl CliMaxwellGpuBackend {
             device_name_filter: gpu_adapter.clone(),
             resolution_scale,
             pipeline_cache_path: verified_cache_path,
+            window_present,
         });
+        let present_handle = sink_3d.present_handle();
+        // When `--present-hwnd` is configured, `VkMaxwell3dSink::new` eagerly initializes its
+        // worker and swapchain on the single Vulkan device; surface any startup failure cleanly
+        // before attaching host memory landers or booting the guest.
+        if wants_window_present {
+            if let Some(err) = sink_3d.last_vk_error() {
+                return Err(format!("failed to open Vulkan swapchain presenter: {err}"));
+            }
+            let Some(ref handle) = present_handle else {
+                return Err(String::from(
+                    "failed to open Vulkan swapchain presenter: swapchain handle unavailable",
+                ));
+            };
+            let init_stats = handle.stats();
+            if init_stats.present_errors > 0 {
+                let detail = init_stats
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("swapchain initialization failed");
+                return Err(format!(
+                    "failed to open Vulkan swapchain presenter: {detail}"
+                ));
+            }
+        }
         sink_3d.set_shader_dump(shader_dump);
         sink_3d.set_rdc_capture(
             live_control
@@ -2280,6 +2309,7 @@ impl CliMaxwellGpuBackend {
             sink_compute,
             sink_2d,
             land_handle,
+            present_handle,
             diag,
             live_control,
             trace_recorder,
@@ -2299,11 +2329,16 @@ impl CliMaxwellGpuBackend {
             None,
             None,
             None,
+            None,
         )
     }
 
     fn diagnostics(&self) -> Arc<Mutex<CliGpuExecDiagnostics>> {
         Arc::clone(&self.diag)
+    }
+
+    fn present_handle(&self) -> Option<VkMaxwell3dPresentHandle> {
+        self.present_handle.clone()
     }
 }
 
@@ -2467,7 +2502,14 @@ fn attach_maxwell_gpu_backend_with_options(
     failed_shader_dump_dir: Option<viberden_gpu_vk::ShaderDumpTarget>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
-) -> Result<Arc<Mutex<CliGpuExecDiagnostics>>, String> {
+    window_present: Option<VkMaxwell3dWindowPresentConfig>,
+) -> Result<
+    (
+        Arc<Mutex<CliGpuExecDiagnostics>>,
+        Option<VkMaxwell3dPresentHandle>,
+    ),
+    String,
+> {
     let backend = CliMaxwellGpuBackend::new_with_options(
         hosts,
         policies.clone(),
@@ -2478,13 +2520,15 @@ fn attach_maxwell_gpu_backend_with_options(
         failed_shader_dump_dir,
         live_control,
         trace_recorder,
+        window_present,
     )?;
     let diag = backend.diagnostics();
+    let present_handle = backend.present_handle();
     let mut guard = nvdrv_state
         .lock()
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
     guard.attach_gpu_backend(Box::new(backend));
-    Ok(diag)
+    Ok((diag, present_handle))
 }
 
 /// Detaches the GPU backend from `nvdrv_state` so [`CliMaxwellGpuBackend::drop`] flushes the
@@ -2513,7 +2557,9 @@ fn attach_maxwell_gpu_backend(
         None,
         None,
         None,
+        None,
     )
+    .map(|(diag, _)| diag)
 }
 
 /// Bootstrapped kernel, IPC router, main thread, and `HomebrewBootPlan` ready for execution.
@@ -4027,8 +4073,10 @@ fn format_swapchain_present_summary_line(
     frames_dropped: u64,
 ) -> String {
     let mut line = format!(
-        "swapchain_present: frames_presented={} frames_dropped={} out_of_date_recreates={} suboptimal={} zero_extent_skips={} present_errors={} mode_req={} mode_actual={} mode_fallback={} format={} extent={}x{}\n",
+        "swapchain_present: frames_presented={} vram_presents={} fallback_presents={} frames_dropped={} out_of_date_recreates={} suboptimal={} zero_extent_skips={} present_errors={} mode_req={} mode_actual={} mode_fallback={} format={} extent={}x{}\n",
         stats.frames_presented,
+        stats.resident_vram_presents,
+        stats.fallback_cpu_presents,
         frames_dropped,
         stats.out_of_date_recreates,
         stats.suboptimal_events,
@@ -4869,8 +4917,6 @@ type ScreenshotReplyTx = std::sync::mpsc::SyncSender<
 
 /// Maximum wall-clock wait for an on-demand `screenshot` RPC before failing closed with a timeout.
 const SCREENSHOT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-/// Idle wakeup cadence on the direct swapchain presenter thread to handle window resizes while paused.
-const SWAPCHAIN_IDLE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[derive(Default)]
 struct PresentMailboxState {
@@ -4885,7 +4931,6 @@ struct PresentMailboxState {
     present_pass_errors: u64,
     last_present_pass_error: Option<String>,
     send_errors: u64,
-    swapchain_stats: Option<viberden_gpu_vk::SwapchainPresentStats>,
     #[cfg(test)]
     test_paused: bool,
 }
@@ -5205,245 +5250,6 @@ fn run_presenter_worker<S: FrameStreamSink>(
     }
 }
 
-enum SwapchainWorkItem {
-    Frame {
-        frame: PendingPresentFrame,
-        screenshot_tx: Option<ScreenshotReplyTx>,
-    },
-    IdleCheck {
-        screenshot_tx: Option<ScreenshotReplyTx>,
-    },
-    Shutdown,
-}
-
-fn next_swapchain_work_item(
-    mailbox: &(Mutex<PresentMailboxState>, Condvar),
-    recycler: &PresentBufferRecycler,
-    has_presented_frame: bool,
-) -> SwapchainWorkItem {
-    let (lock, cvar) = mailbox;
-    let Ok(mut state) = lock.lock() else {
-        return SwapchainWorkItem::Shutdown;
-    };
-    loop {
-        if is_mailbox_paused(&state) && state.closed {
-            let leftover = state.pending.take();
-            let pending_shot = state.screenshot_req.take();
-            drop(state);
-            if let Some(old) = leftover {
-                recycler.recycle(old.payload.into_buf());
-            }
-            fail_pending_screenshot(pending_shot, "swapchain presenter closed");
-            return SwapchainWorkItem::Shutdown;
-        }
-        if !is_mailbox_paused(&state) {
-            if let Some(frame) = state.pending.take() {
-                let screenshot_tx = state.screenshot_req.take();
-                state.in_flight = true;
-                return SwapchainWorkItem::Frame {
-                    frame,
-                    screenshot_tx,
-                };
-            }
-            if has_presented_frame && state.screenshot_req.is_some() {
-                let screenshot_tx = state.screenshot_req.take();
-                state.in_flight = true;
-                return SwapchainWorkItem::IdleCheck { screenshot_tx };
-            }
-        }
-        if state.closed {
-            let pending_shot = state.screenshot_req.take();
-            drop(state);
-            fail_pending_screenshot(pending_shot, "swapchain presenter closed");
-            return SwapchainWorkItem::Shutdown;
-        }
-        let Ok((guard, wait_res)) = cvar.wait_timeout(state, SWAPCHAIN_IDLE_POLL_INTERVAL) else {
-            return SwapchainWorkItem::Shutdown;
-        };
-        state = guard;
-        if wait_res.timed_out()
-            && !state.closed
-            && !is_mailbox_paused(&state)
-            && state.pending.is_none()
-        {
-            return SwapchainWorkItem::IdleCheck {
-                screenshot_tx: None,
-            };
-        }
-    }
-}
-
-fn handle_swapchain_frame(
-    frame: PendingPresentFrame,
-    screenshot_tx: Option<ScreenshotReplyTx>,
-    swapchain: &mut viberden_gpu_vk::VkSwapchainPresenter,
-    telemetry_writer: &mut Option<crate::frame_stream::FrameStreamWriter>,
-    decode_scratch: &mut crate::frame_stream::FrameDecodeScratch,
-    recycler: &PresentBufferRecycler,
-) -> (bool, Option<ScreenshotReplyTx>) {
-    let PendingPresentFrame {
-        payload,
-        frame_index,
-        steps,
-        draws_3d,
-        clears_3d,
-    } = frame;
-    let Some((width, height, owned_rgba)) = decode_present_frame(payload, decode_scratch, recycler)
-    else {
-        return (true, screenshot_tx);
-    };
-    let rgba_slice: &[u8] = owned_rgba.as_deref().unwrap_or(&decode_scratch.rgba);
-    let mut shot_out: Option<viberden_gpu_vk::PresentedScreenshot> = None;
-    let present_res = swapchain.present_rgba8(
-        rgba_slice,
-        width,
-        height,
-        screenshot_tx.as_ref().map(|_| &mut shot_out),
-    );
-    if let Some(buf) = owned_rgba {
-        recycler.recycle(buf);
-    }
-    let mut requeue_shot = None;
-    if let Some(reply_tx) = screenshot_tx {
-        if let Some(shot) = shot_out {
-            let _ = reply_tx.send(Ok(crate::control_server::CapturedScreenshot {
-                width: shot.width,
-                height: shot.height,
-                rgba8: shot.rgba8,
-            }));
-        } else if let Err(ref err) = present_res {
-            let _ = reply_tx.send(Err(
-                viberden_control::protocol::ControlError::InvalidRequest(format!(
-                    "swapchain present failed during screenshot: {err}"
-                )),
-            ));
-        } else {
-            // Surface temporarily had zero extent (minimized); keep request pending for next frame.
-            requeue_shot = Some(reply_tx);
-        }
-    }
-    if let Some(writer) = telemetry_writer.as_mut()
-        && !writer.is_disconnected()
-    {
-        let hdr = crate::frame_stream::FrameStreamHeader {
-            width,
-            height,
-            frame_index,
-            steps,
-            draws_3d,
-            clears_3d,
-        };
-        let _ = writer.send_telemetry(hdr);
-    }
-    (false, requeue_shot)
-}
-
-fn handle_swapchain_idle_check(
-    screenshot_tx: Option<ScreenshotReplyTx>,
-    swapchain: &mut viberden_gpu_vk::VkSwapchainPresenter,
-) -> Option<ScreenshotReplyTx> {
-    let force_repaint = screenshot_tx.is_some();
-    let mut shot_out: Option<viberden_gpu_vk::PresentedScreenshot> = None;
-    let repaint_res = swapchain.repaint_if_resized_or_requested(
-        force_repaint,
-        screenshot_tx.as_ref().map(|_| &mut shot_out),
-    );
-    let reply_tx = screenshot_tx?;
-    if let Some(shot) = shot_out {
-        let _ = reply_tx.send(Ok(crate::control_server::CapturedScreenshot {
-            width: shot.width,
-            height: shot.height,
-            rgba8: shot.rgba8,
-        }));
-        None
-    } else if let Err(err) = repaint_res {
-        let _ = reply_tx.send(Err(
-            viberden_control::protocol::ControlError::InvalidRequest(format!(
-                "swapchain idle screenshot failed: {err}"
-            )),
-        ));
-        None
-    } else {
-        Some(reply_tx)
-    }
-}
-
-fn run_swapchain_presenter_worker(
-    mailbox: &Arc<(Mutex<PresentMailboxState>, Condvar)>,
-    recycler: &Arc<PresentBufferRecycler>,
-    mut swapchain: viberden_gpu_vk::VkSwapchainPresenter,
-    mut telemetry_writer: Option<crate::frame_stream::FrameStreamWriter>,
-) {
-    let mut decode_scratch = crate::frame_stream::FrameDecodeScratch::default();
-    let (lock, cvar) = &**mailbox;
-    loop {
-        let has_presented = swapchain.stats().frames_presented > 0;
-        let (decode_error, requeue_shot) =
-            match next_swapchain_work_item(mailbox, recycler.as_ref(), has_presented) {
-                SwapchainWorkItem::Frame {
-                    frame,
-                    screenshot_tx,
-                } => handle_swapchain_frame(
-                    frame,
-                    screenshot_tx,
-                    &mut swapchain,
-                    &mut telemetry_writer,
-                    &mut decode_scratch,
-                    recycler.as_ref(),
-                ),
-                SwapchainWorkItem::IdleCheck { screenshot_tx } => (
-                    false,
-                    handle_swapchain_idle_check(screenshot_tx, &mut swapchain),
-                ),
-                SwapchainWorkItem::Shutdown => break,
-            };
-
-        if let Ok(mut state) = lock.lock() {
-            state.swapchain_stats = Some(swapchain.stats());
-            if let Some(writer) = telemetry_writer.as_ref() {
-                state.frames_sent = writer.frames_sent();
-                state.sender_drops = writer.frames_dropped();
-                state.send_errors = writer.send_errors();
-            }
-            if decode_error {
-                state.frame_decode_errors = state.frame_decode_errors.saturating_add(1);
-            }
-            if let Some(tx) = requeue_shot {
-                if state.closed {
-                    fail_pending_screenshot(Some(tx), "swapchain presenter closed");
-                } else if state.screenshot_req.is_none() {
-                    state.screenshot_req = Some(tx);
-                }
-            }
-            state.in_flight = false;
-            cvar.notify_all();
-        }
-    }
-
-    let mut final_stats = swapchain.stats();
-    if let Err(err) = swapchain.destroy() {
-        let msg = format!("swapchain_present_destroy_error={err}");
-        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("[Log] {msg}\n"));
-        final_stats.present_errors = final_stats.present_errors.saturating_add(1);
-        if final_stats.last_error.is_none() {
-            final_stats.last_error = Some(msg);
-        }
-    }
-    if let Ok(mut state) = lock.lock() {
-        let pending_shot = state.screenshot_req.take();
-        state.swapchain_stats = Some(final_stats);
-        if let Some(writer) = telemetry_writer.as_ref() {
-            state.frames_sent = writer.frames_sent();
-            state.sender_drops = writer.frames_dropped();
-            state.send_errors = writer.send_errors();
-        }
-        state.in_flight = false;
-        cvar.notify_all();
-        drop(state);
-        fail_pending_screenshot(pending_shot, "swapchain presenter closed");
-    }
-}
-
 fn request_presenter_screenshot(
     mailbox: &Arc<(Mutex<PresentMailboxState>, Condvar)>,
     timeout: std::time::Duration,
@@ -5488,8 +5294,7 @@ fn request_presenter_screenshot(
 }
 
 /// Dedicated background presenter fed by a 1-slot latest-frame mailbox so VI Present unswizzle,
-/// Vulkan presentation (`VkSwapchainPresenter` or `PresentPassExecutor`), and TCP writes never
-/// block the guest execution thread.
+/// `--frame-tcp` `PresentPassExecutor` passes, and TCP writes never block the guest thread.
 struct AsyncFramePresenter {
     mailbox: Arc<(Mutex<PresentMailboxState>, Condvar)>,
     recycler: Arc<PresentBufferRecycler>,
@@ -5526,74 +5331,10 @@ impl AsyncFramePresenter {
         })
     }
 
-    fn spawn_swapchain(
-        cfg: viberden_gpu_vk::SwapchainPresentConfig,
-        telemetry_writer: Option<crate::frame_stream::FrameStreamWriter>,
-    ) -> Result<Self, String> {
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-        let mailbox = Arc::new((Mutex::new(PresentMailboxState::default()), Condvar::new()));
-        let recycler = Arc::new(PresentBufferRecycler::default());
-        let mailbox_bg = Arc::clone(&mailbox);
-        let recycler_bg = Arc::clone(&recycler);
-        let join = std::thread::Builder::new()
-            .name(String::from("viberden-swapchain-presenter"))
-            .spawn(move || {
-                let swapchain = match viberden_gpu_vk::VkSwapchainPresenter::new(&cfg) {
-                    Ok(presenter) => presenter,
-                    Err(err) => {
-                        let _ = init_tx.send(Err(format!(
-                            "failed to open Vulkan swapchain presenter: {err}"
-                        )));
-                        return;
-                    }
-                };
-                if let Ok(mut state) = mailbox_bg.0.lock() {
-                    state.swapchain_stats = Some(swapchain.stats());
-                }
-                let _ = init_tx.send(Ok(()));
-                run_swapchain_presenter_worker(
-                    &mailbox_bg,
-                    &recycler_bg,
-                    swapchain,
-                    telemetry_writer,
-                );
-            })
-            .map_err(|err| format!("failed to spawn swapchain presenter thread: {err}"))?;
-        match init_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                mailbox,
-                recycler,
-                join: Some(join),
-                #[cfg(test)]
-                present_pipeline_worker_alive: None,
-            }),
-            Ok(Err(err)) => {
-                let _ = join.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = join.join();
-                Err(String::from(
-                    "swapchain presenter thread terminated during init",
-                ))
-            }
-        }
-    }
-
     fn screenshot_responder(&self) -> crate::control_server::ScreenshotResponder {
         let mailbox = Arc::clone(&self.mailbox);
         crate::control_server::ScreenshotResponder::new(move || {
             request_presenter_screenshot(&mailbox, SCREENSHOT_REQUEST_TIMEOUT)
-        })
-    }
-
-    fn swapchain_stats_snapshot(&self) -> Option<(viberden_gpu_vk::SwapchainPresentStats, u64)> {
-        let (lock, _) = &*self.mailbox;
-        lock.lock().ok().and_then(|state| {
-            state
-                .swapchain_stats
-                .clone()
-                .map(|stats| (stats, state.mailbox_drops))
         })
     }
 
@@ -5695,13 +5436,53 @@ impl Drop for AsyncFramePresenter {
     }
 }
 
+fn build_window_present_config(
+    log_args: &crate::args::RunLogArgs,
+    effective_present_filter: viberden_policy::PresentFilterMode,
+) -> Result<Option<VkMaxwell3dWindowPresentConfig>, String> {
+    let Some(raw_hwnd) = log_args.present_hwnd else {
+        return Ok(None);
+    };
+    if raw_hwnd == 0 {
+        return Err(String::from(
+            "invalid `--present-hwnd`: `0` (expected non-zero Win32 HWND)",
+        ));
+    }
+    let hwnd = isize::try_from(raw_hwnd).map_err(|_| {
+        format!("invalid `--present-hwnd` `{raw_hwnd}` (exceeds signed pointer handle range)")
+    })?;
+    let mut display = log_args.display;
+    display.present_filter = effective_present_filter;
+    Ok(Some(VkMaxwell3dWindowPresentConfig { hwnd, display }))
+}
+
+fn make_direct_present_screenshot_responder(
+    handle: VkMaxwell3dPresentHandle,
+) -> crate::control_server::ScreenshotResponder {
+    crate::control_server::ScreenshotResponder::new(move || {
+        handle
+            .capture_screenshot()
+            .map(|shot| crate::control_server::CapturedScreenshot {
+                width: shot.width,
+                height: shot.height,
+                rgba8: shot.rgba8,
+            })
+            .map_err(|err| {
+                viberden_control::protocol::ControlError::InvalidRequest(format!(
+                    "swapchain screenshot failed: {err}"
+                ))
+            })
+    })
+}
+
 struct LiveInputHub {
     gamepad: crate::gamepad::GamepadSelection,
     layout: crate::gamepad::GamepadLayout,
     xinput: Option<crate::gamepad::XInputPoller>,
     frame_input: Option<crate::frame_stream::FrameStreamInputReader>,
     frame_presenter: Option<AsyncFramePresenter>,
-    uses_swapchain: bool,
+    telemetry_writer: Option<crate::frame_stream::FrameStreamWriter>,
+    present_handle: Option<VkMaxwell3dPresentHandle>,
     publisher: HidShmPublisher,
     active_sources: ActiveHidSources,
     control_state: Option<Arc<Mutex<ControlSessionState>>>,
@@ -5719,21 +5500,16 @@ impl LiveInputHub {
         Self::open_with_filter(log_args, log_args.display.present_filter)
     }
 
-    #[cfg(test)]
     fn open_with_filter(
         log_args: &crate::args::RunLogArgs,
         effective_present_filter: viberden_policy::PresentFilterMode,
     ) -> Result<Option<Self>, String> {
-        Self::open_with_options(log_args, effective_present_filter, false)
-    }
-
-    fn open_with_options(
-        log_args: &crate::args::RunLogArgs,
-        effective_present_filter: viberden_policy::PresentFilterMode,
-        vk_validation: bool,
-    ) -> Result<Option<Self>, String> {
         let gamepad = log_args.effective_gamepad();
         let has_present_hwnd = log_args.present_hwnd.is_some();
+        if has_present_hwnd {
+            // Validate `--present-hwnd` range eagerly before connecting sockets or booting guest.
+            let _ = build_window_present_config(log_args, effective_present_filter)?;
+        }
         let tcp_split = if let Some(addr) = log_args.frame_tcp {
             Some(crate::frame_stream::FrameStreamClient::connect(addr)?.split())
         } else if let Some(addr) = log_args.input_tcp {
@@ -5752,26 +5528,14 @@ impl LiveInputHub {
         }
         let mut effective_display = log_args.display;
         effective_display.present_filter = effective_present_filter;
-        let (frame_input, frame_presenter, uses_swapchain) = if let Some(raw_hwnd) =
-            log_args.present_hwnd
-        {
-            let hwnd = isize::try_from(raw_hwnd).map_err(|_| {
-                format!(
-                    "invalid `--present-hwnd` `{raw_hwnd}` (exceeds signed pointer handle range)"
-                )
-            })?;
-            let (reader, telemetry_writer) = match tcp_split {
+        let (frame_input, frame_presenter, telemetry_writer) = if has_present_hwnd {
+            // Direct swapchain presentation lives on `VkMaxwell3dSink`'s single Vulkan device;
+            // keep only the lightweight `--input-tcp` reader + 36-byte `VRTM` telemetry writer.
+            let (reader, writer) = match tcp_split {
                 Some((r, w)) => (Some(r), Some(w)),
                 None => (None, None),
             };
-            let swapchain_cfg = viberden_gpu_vk::SwapchainPresentConfig {
-                hwnd,
-                require_validation: vk_validation,
-                device_name_filter: log_args.gpu.clone(),
-                display: effective_display,
-            };
-            let presenter = AsyncFramePresenter::spawn_swapchain(swapchain_cfg, telemetry_writer)?;
-            (reader, Some(presenter), true)
+            (reader, None, writer)
         } else if log_args.frame_tcp.is_some() {
             match tcp_split {
                 Some((reader, writer)) => {
@@ -5784,14 +5548,14 @@ impl LiveInputHub {
                         None
                     };
                     let presenter = AsyncFramePresenter::spawn(writer, present_pipeline)?;
-                    (Some(reader), Some(presenter), false)
+                    (Some(reader), Some(presenter), None)
                 }
-                None => (None, None, false),
+                None => (None, None, None),
             }
         } else {
             // `--input-tcp` without `--present-hwnd`: keep inbound `VRIN`/`VRKB` only.
             let reader = tcp_split.map(|(r, _w)| r);
-            (reader, None, false)
+            (reader, None, None)
         };
         let xinput = if gamepad == crate::gamepad::GamepadSelection::Off {
             None
@@ -5804,7 +5568,8 @@ impl LiveInputHub {
             xinput,
             frame_input,
             frame_presenter,
-            uses_swapchain,
+            telemetry_writer,
+            present_handle: None,
             publisher: HidShmPublisher::new(),
             active_sources: ActiveHidSources::default(),
             control_state: None,
@@ -5826,6 +5591,28 @@ impl LiveInputHub {
         self.frame_presenter.is_some()
     }
 
+    fn present_handle(&self) -> Option<VkMaxwell3dPresentHandle> {
+        self.present_handle.clone()
+    }
+
+    fn attach_present_handle(&mut self, handle: VkMaxwell3dPresentHandle) {
+        let responder = make_direct_present_screenshot_responder(handle.clone());
+        if let Some(ctrl_arc) = self.control_state.as_ref()
+            && let Ok(mut state) = ctrl_arc.lock()
+        {
+            state.screenshot_responder = Some(responder);
+        }
+        self.present_handle = Some(handle);
+    }
+
+    fn send_telemetry(&mut self, hdr: crate::frame_stream::FrameStreamHeader) {
+        if let Some(writer) = self.telemetry_writer.as_mut()
+            && !writer.is_disconnected()
+        {
+            let _ = writer.send_telemetry(hdr);
+        }
+    }
+
     fn is_frame_stream_disconnected(&self) -> bool {
         self.frame_input
             .as_ref()
@@ -5833,25 +5620,20 @@ impl LiveInputHub {
     }
 
     fn should_capture_present_frames(&self) -> bool {
-        if self.frame_presenter.is_none() {
-            return false;
-        }
-        if self.uses_swapchain {
-            return true;
-        }
-        !self.is_frame_stream_disconnected()
+        self.frame_presenter.is_some() && !self.is_frame_stream_disconnected()
     }
 
     fn screenshot_responder(&self) -> Option<crate::control_server::ScreenshotResponder> {
+        if let Some(handle) = self.present_handle.as_ref() {
+            return Some(make_direct_present_screenshot_responder(handle.clone()));
+        }
         self.frame_presenter
             .as_ref()
             .map(AsyncFramePresenter::screenshot_responder)
     }
 
     fn swapchain_present_snapshot(&self) -> Option<(viberden_gpu_vk::SwapchainPresentStats, u64)> {
-        self.frame_presenter
-            .as_ref()
-            .and_then(AsyncFramePresenter::swapchain_stats_snapshot)
+        self.present_handle.as_ref().map(|h| (h.stats(), 0))
     }
 
     fn take_present_buffer(&self) -> Vec<u8> {
@@ -6199,6 +5981,7 @@ struct SingleCpuRuntimeOptions<'a> {
     run_started: Instant,
     live_input: Option<Arc<Mutex<LiveInputHub>>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
+    window_present: Option<VkMaxwell3dWindowPresentConfig>,
 }
 
 impl SingleCpuRuntimeOptions<'_> {
@@ -6224,7 +6007,19 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
             run_started: Instant::now(),
             live_input: None,
             trace_recorder: None,
+            window_present: None,
         }
+    }
+}
+
+fn attach_present_handle_to_live_input(
+    live_input: Option<&Arc<Mutex<LiveInputHub>>>,
+    handle: Option<&VkMaxwell3dPresentHandle>,
+) {
+    if let (Some(hub_arc), Some(present_handle)) = (live_input, handle)
+        && let Ok(mut hub) = hub_arc.lock()
+    {
+        hub.attach_present_handle(present_handle.clone());
     }
 }
 
@@ -6270,6 +6065,7 @@ where
             run_started: Instant::now(),
             live_input: None,
             trace_recorder: None,
+            window_present: None,
         },
         make_core,
     )
@@ -6354,7 +6150,7 @@ where
     let initial_ctx_a32 = booted
         .initial_context_a32
         .ok_or_else(|| String::from("internal error: missing A32 initial context"))?;
-    let gpu_diag = attach_maxwell_gpu_backend_with_options(
+    let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
         policies,
@@ -6365,7 +6161,9 @@ where
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
+        opts.window_present.take(),
     )?;
+    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -6545,7 +6343,7 @@ where
         &mut publisher,
         resources,
     )?;
-    let gpu_diag = attach_maxwell_gpu_backend_with_options(
+    let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
         policies,
@@ -6556,7 +6354,9 @@ where
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
+        opts.window_present.take(),
     )?;
+    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -7798,6 +7598,7 @@ where
             run_started: Instant::now(),
             live_input: None,
             trace_recorder: None,
+            window_present: None,
         },
         make_cores,
     )
@@ -7843,7 +7644,7 @@ where
         &mut publisher,
         resources,
     )?;
-    let gpu_diag = attach_maxwell_gpu_backend_with_options(
+    let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
         policies,
@@ -7854,7 +7655,9 @@ where
         opts.failed_shader_dump_dir.take(),
         opts.live_control(),
         opts.trace_recorder.clone(),
+        opts.window_present.take(),
     )?;
+    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -10114,6 +9917,197 @@ fn record_vi_present_for_trace(
     }
 }
 
+#[derive(Default)]
+struct DirectPresentScratch {
+    tiled: Vec<u8>,
+    linear: Vec<u8>,
+    rgba: Vec<u8>,
+}
+
+struct DirectPresentOutcome {
+    telemetry_dims: Option<(u32, u32)>,
+    undecodable: Option<String>,
+    present_error: Option<String>,
+}
+
+fn is_full_frame_crop(info: viberden_hos::PresentedFrameInfo) -> bool {
+    if info.crop == [0, 0, 0, 0] {
+        return true;
+    }
+    let (Ok(w), Ok(h)) = (i32::try_from(info.width), i32::try_from(info.height)) else {
+        return false;
+    };
+    info.crop == [0, 0, w, h]
+}
+
+type PresentedPhysRanges = (GuestVAddr, usize, Vec<(u64, u64)>);
+
+/// Resolves the guest framebuffer VA and translates its Tegra block-linear footprint into guest
+/// physical segments without landing resident VRAM surfaces or reading guest DRAM.
+fn resolve_presented_phys_ranges(
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+) -> Option<PresentedPhysRanges> {
+    let tiled_size = crate::frame_stream::presented_frame_tiled_size(info)?;
+    let guest_va = {
+        let nv_guard = nvdrv_state.lock().ok()?;
+        let handle = nv_guard.nvmap().get(info.buffer_handle)?;
+        resolve_nvmap_framebuffer_va(handle, info.offset, tiled_size)?
+    };
+    let len_u64 = u64::try_from(tiled_size).ok()?;
+    let mut phys_segs = Vec::new();
+    let guard = host.open_producer_view(GPU_WRITER_ID).ok()?;
+    guard
+        .translate_guest_range(guest_va, ByteLen::new(len_u64), &mut phys_segs)
+        .ok()?;
+    drop(guard);
+    if phys_segs.is_empty() {
+        return None;
+    }
+    let phys_ranges: Vec<(u64, u64)> = phys_segs
+        .iter()
+        .map(|seg| (seg.paddr.get(), seg.len.get()))
+        .collect();
+    Some((guest_va, tiled_size, phys_ranges))
+}
+
+fn present_frame_direct_swapchain(
+    present_handle: &VkMaxwell3dPresentHandle,
+    host: &CliHostMemory,
+    nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    info: viberden_hos::PresentedFrameInfo,
+    scratch_mutex: &Mutex<DirectPresentScratch>,
+) -> DirectPresentOutcome {
+    let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
+    let supported_direct_transform = (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
+    if supported_direct_transform
+        && is_full_frame_crop(info)
+        && let Some((_guest_va, _tiled_size, phys_ranges)) =
+            resolve_presented_phys_ranges(host, nvdrv_state, info)
+    {
+        match present_handle.try_present_resident(phys_ranges, info.width, info.height, flip_v) {
+            Ok(true) => {
+                return DirectPresentOutcome {
+                    telemetry_dims: Some((info.width, info.height)),
+                    undecodable: None,
+                    present_error: None,
+                };
+            }
+            Err(err) => {
+                return DirectPresentOutcome {
+                    telemetry_dims: None,
+                    undecodable: None,
+                    present_error: Some(format!("direct swapchain present failed: {err}")),
+                };
+            }
+            Ok(false) => {
+                // Frame is not resident in GPU VRAM (e.g. `exact` mode or CPU-rendered surface):
+                // fall through to guest DRAM readback + decode + RGBA8 fallback on the same device.
+            }
+        }
+    }
+
+    let decoded = scratch_mutex.lock().ok().and_then(|mut scratch| {
+        let tiled_size =
+            read_presented_tiled_frame_into(host, nvdrv_state, info, &mut scratch.tiled)?;
+        let DirectPresentScratch {
+            tiled,
+            linear,
+            rgba,
+        } = &mut *scratch;
+        let (out_w, out_h) = crate::frame_stream::decode_presented_rgba8_into(
+            info,
+            tiled.get(..tiled_size)?,
+            linear,
+            rgba,
+        )?;
+        let owned_rgba = std::mem::take(rgba);
+        Some((out_w, out_h, owned_rgba))
+    });
+    let Some((out_w, out_h, owned_rgba)) = decoded else {
+        return DirectPresentOutcome {
+            telemetry_dims: None,
+            undecodable: Some(describe_undecodable_frame(info)),
+            present_error: None,
+        };
+    };
+    // `decode_presented_rgba8_into` already applies `info.transform` (including `TRANSFORM_FLIP_V`),
+    // so pass `flip_v = false` to avoid double-flipping.
+    match present_handle.present_rgba8_fallback(owned_rgba, out_w, out_h, false) {
+        Ok(()) => DirectPresentOutcome {
+            telemetry_dims: Some((out_w, out_h)),
+            undecodable: None,
+            present_error: None,
+        },
+        Err(err) => DirectPresentOutcome {
+            telemetry_dims: None,
+            undecodable: None,
+            present_error: Some(format!("swapchain fallback present failed: {err}")),
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards session log, tracker, counters, and optional present/stream warnings explicitly"
+)]
+fn log_vi_present_outcome(
+    log_arc: &Arc<Mutex<SessionLogWriter>>,
+    tracker: &Mutex<ViPresentTracker>,
+    started: Instant,
+    total_draws: u64,
+    total_clears: u64,
+    swapchain_error: Option<String>,
+    undecodable: Option<String>,
+    disconnect_warning: Option<String>,
+) {
+    let now = Instant::now();
+    let event = tracker
+        .lock()
+        .ok()
+        .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
+    let Ok(mut writer) = log_arc.lock() else {
+        return;
+    };
+    if let Some(reason) = swapchain_error
+        && let Err(err) = writer.record_critical_error("swapchain_present", &reason)
+    {
+        writer.record_deferred_error(err);
+    }
+    if let Some(reason) = undecodable
+        && let Err(err) = writer.record_critical_error("frame_stream", &reason)
+    {
+        writer.record_deferred_error(err);
+    }
+    if let Some(reason) = disconnect_warning
+        && let Err(err) = writer.emit_stats_line(
+            viberden_policy::LogGroup::Gpu,
+            viberden_policy::StatsLevel::Basic,
+            false,
+            &format!("frame_stream_warning: disconnected ({reason})"),
+        )
+    {
+        writer.record_deferred_error(err);
+    }
+    if let Some(ev) = event {
+        let res = match ev {
+            ViPresentEvent::FirstFrame { latency_ms } => writer
+                .emit_stats_line(
+                    viberden_policy::LogGroup::Perf,
+                    viberden_policy::StatsLevel::Basic,
+                    false,
+                    &format!("first_frame_latency_ms={latency_ms:.3} frame=1"),
+                )
+                .map(|_| ()),
+            ViPresentEvent::Interval(sample) => writer.record_frametime(sample).map(|_| ()),
+        };
+        if let Err(err) = res {
+            writer.record_deferred_error(err);
+        }
+    }
+}
+
 fn install_vi_present_hook(
     vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
@@ -10136,13 +10130,18 @@ fn install_vi_present_hook(
     }
     let input_cb = opts.live_input.clone();
     let trace_cb = opts.trace_recorder.clone();
-    let stream_frames = input_cb
+    let direct_present = input_cb
         .as_ref()
-        .is_some_and(|arc| arc.lock().is_ok_and(|h| h.has_frame_presenter()));
+        .and_then(|arc| arc.lock().ok().and_then(|h| h.present_handle()));
+    let stream_frames = direct_present.is_none()
+        && input_cb
+            .as_ref()
+            .is_some_and(|arc| arc.lock().is_ok_and(|h| h.has_frame_presenter()));
     let host_cb = Arc::clone(host);
     let nvdrv_cb = Arc::clone(nvdrv_state);
     let started = opts.run_started;
     let tracker = Mutex::new(ViPresentTracker::default());
+    let direct_scratch = Mutex::new(DirectPresentScratch::default());
     if let Ok(mut vi_guard) = vi_state.lock() {
         vi_guard.set_frame_present_info_callback(Some(Arc::new(move |info| {
             let steps = live_cb.as_ref().map_or(0, |live| {
@@ -10159,7 +10158,36 @@ fn install_vi_present_hook(
             }
             let mut disconnect_warning: Option<String> = None;
             let mut undecodable: Option<String> = None;
-            if stream_frames {
+            let mut swapchain_error: Option<String> = None;
+            if let Some(ref present_handle) = direct_present {
+                let outcome = present_frame_direct_swapchain(
+                    present_handle,
+                    host_cb.as_ref(),
+                    &nvdrv_cb,
+                    info,
+                    &direct_scratch,
+                );
+                undecodable = outcome.undecodable;
+                swapchain_error = outcome.present_error;
+                if let Some(input_arc) = &input_cb
+                    && let Ok(mut hub) = input_arc.lock()
+                {
+                    if undecodable.is_some() {
+                        hub.record_frame_decode_error();
+                    }
+                    if let Some((width, height)) = outcome.telemetry_dims {
+                        hub.send_telemetry(crate::frame_stream::FrameStreamHeader {
+                            width,
+                            height,
+                            frame_index: info.frame_number,
+                            steps,
+                            draws_3d: u32::try_from(total_draws).unwrap_or(u32::MAX),
+                            clears_3d: u32::try_from(total_clears).unwrap_or(u32::MAX),
+                        });
+                    }
+                    disconnect_warning = hub.take_unlogged_disconnect_reason();
+                }
+            } else if stream_frames {
                 let maybe_buf = input_cb.as_ref().and_then(|arc| {
                     let hub = arc.lock().ok()?;
                     if !hub.should_capture_present_frames() {
@@ -10198,46 +10226,16 @@ fn install_vi_present_hook(
                 }
             }
             if let Some(log_arc) = &log_cb {
-                let now = Instant::now();
-                let event = tracker
-                    .lock()
-                    .ok()
-                    .map(|mut t| t.on_present_at(now, started, total_draws, total_clears));
-                if let Ok(mut writer) = log_arc.lock() {
-                    if let Some(reason) = undecodable
-                        && let Err(err) = writer.record_critical_error("frame_stream", &reason)
-                    {
-                        writer.record_deferred_error(err);
-                    }
-                    if let Some(reason) = disconnect_warning
-                        && let Err(err) = writer.emit_stats_line(
-                            viberden_policy::LogGroup::Gpu,
-                            viberden_policy::StatsLevel::Basic,
-                            false,
-                            &format!("frame_stream_warning: disconnected ({reason})"),
-                        )
-                    {
-                        writer.record_deferred_error(err);
-                    }
-                    if let Some(ev) = event {
-                        let res = match ev {
-                            ViPresentEvent::FirstFrame { latency_ms } => writer
-                                .emit_stats_line(
-                                    viberden_policy::LogGroup::Perf,
-                                    viberden_policy::StatsLevel::Basic,
-                                    false,
-                                    &format!("first_frame_latency_ms={latency_ms:.3} frame=1"),
-                                )
-                                .map(|_| ()),
-                            ViPresentEvent::Interval(sample) => {
-                                writer.record_frametime(sample).map(|_| ())
-                            }
-                        };
-                        if let Err(err) = res {
-                            writer.record_deferred_error(err);
-                        }
-                    }
-                }
+                log_vi_present_outcome(
+                    log_arc,
+                    &tracker,
+                    started,
+                    total_draws,
+                    total_clears,
+                    swapchain_error,
+                    undecodable,
+                    disconnect_warning,
+                );
             }
         })));
     }
@@ -11221,34 +11219,39 @@ fn run_guest_image_with_meta(
             return Err(err);
         }
     };
-    let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
-    let live_input = match LiveInputHub::open_with_options(
-        &args.log,
-        resolved.policies.present_filter_mode(),
-        vk_validation,
-    ) {
-        Ok(hub) => hub.map(|mut h| {
-            if let Some(ctrl) = control_ctx.as_ref() {
-                ctrl.live.hid_attached.store(true, Ordering::Release);
-                h.attach_control(Arc::clone(&ctrl.ctrl_state));
-                if let Some(responder) = h.screenshot_responder()
-                    && let Ok(mut state) = ctrl.ctrl_state.lock()
-                {
-                    state.screenshot_responder = Some(responder);
-                }
+    let window_present =
+        match build_window_present_config(&args.log, resolved.policies.present_filter_mode()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                finish_session_log_on_error(session_log.as_ref(), "swapchain_present", &err, 0);
+                return Err(err);
             }
-            Arc::new(Mutex::new(h))
-        }),
-        Err(err) => {
-            let category = if args.log.present_hwnd.is_some() {
-                "swapchain_present"
-            } else {
-                "frame_stream"
-            };
-            finish_session_log_on_error(session_log.as_ref(), category, &err, 0);
-            return Err(err);
-        }
-    };
+        };
+    let control_ref = control_ctx.as_ref().map(|c| (&c.live, &c.quit));
+    let live_input =
+        match LiveInputHub::open_with_filter(&args.log, resolved.policies.present_filter_mode()) {
+            Ok(hub) => hub.map(|mut h| {
+                if let Some(ctrl) = control_ctx.as_ref() {
+                    ctrl.live.hid_attached.store(true, Ordering::Release);
+                    h.attach_control(Arc::clone(&ctrl.ctrl_state));
+                    if let Some(responder) = h.screenshot_responder()
+                        && let Ok(mut state) = ctrl.ctrl_state.lock()
+                    {
+                        state.screenshot_responder = Some(responder);
+                    }
+                }
+                Arc::new(Mutex::new(h))
+            }),
+            Err(err) => {
+                let category = if args.log.present_hwnd.is_some() {
+                    "swapchain_present"
+                } else {
+                    "frame_stream"
+                };
+                finish_session_log_on_error(session_log.as_ref(), category, &err, 0);
+                return Err(err);
+            }
+        };
     let live_input_summary = live_input.clone();
     let trace_recorder = match open_live_trace_recorder(args, resolved, build_info) {
         Ok(rec) => rec,
@@ -11282,6 +11285,7 @@ fn run_guest_image_with_meta(
                 run_started,
                 live_input,
                 trace_recorder: trace_recorder.clone(),
+                window_present,
             },
         },
         sd_fs,
@@ -19027,6 +19031,7 @@ mod tests {
             run_started: started,
             live_input: None,
             trace_recorder: None,
+            window_present: None,
         };
         super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log);
         let binder_id = {
@@ -19607,6 +19612,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -19629,6 +19635,7 @@ mod tests {
             None,
             None,
             Some(std::sync::Arc::clone(&live)),
+            None,
             None,
         )
         .unwrap();
@@ -19702,6 +19709,7 @@ mod tests {
                         run_started: std::time::Instant::now(),
                         live_input: None,
                         trace_recorder: None,
+                        window_present: None,
                     },
                     |_facts| Ok((InterpA64::new(), InterpA64::new())),
                 )
@@ -19755,6 +19763,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )
@@ -19790,6 +19799,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok((InterpA64::new(), InterpA64::new())),
             )
@@ -20035,6 +20045,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: Some(std::sync::Arc::clone(&hub)),
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok(InterpA64::new()),
             )?;
@@ -20597,6 +20608,7 @@ mod tests {
                 run_started: std::time::Instant::now(),
                 live_input: Some(std::sync::Arc::clone(&hub)),
                 trace_recorder: None,
+                window_present: None,
             },
         );
 
@@ -20668,7 +20680,8 @@ mod tests {
             xinput: None,
             frame_input: None,
             frame_presenter: None,
-            uses_swapchain: false,
+            telemetry_writer: None,
+            present_handle: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
@@ -20955,7 +20968,8 @@ mod tests {
             xinput: None,
             frame_input: None,
             frame_presenter: None,
-            uses_swapchain: false,
+            telemetry_writer: None,
+            present_handle: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
@@ -21629,7 +21643,8 @@ mod tests {
             xinput: None,
             frame_input: None,
             frame_presenter: None,
-            uses_swapchain: false,
+            telemetry_writer: None,
+            present_handle: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
@@ -22002,7 +22017,8 @@ mod tests {
             xinput: None,
             frame_input: None,
             frame_presenter: None,
-            uses_swapchain: false,
+            telemetry_writer: None,
+            present_handle: None,
             publisher: super::HidShmPublisher::new(),
             active_sources: super::ActiveHidSources::default(),
             control_state: None,
@@ -22471,7 +22487,7 @@ mod tests {
             &linear1_bgra,
             &linear2_rgba,
         );
-        let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+        let (gpu_diag, _) = super::attach_maxwell_gpu_backend_with_options(
             &booted.nvdrv_state,
             vec![std::sync::Arc::clone(&host)],
             &resolved.policies,
@@ -22482,6 +22498,7 @@ mod tests {
             None,
             None,
             Some(std::sync::Arc::clone(&recorder)),
+            None,
         )
         .unwrap();
         super::install_vi_present_hook(
@@ -22501,6 +22518,7 @@ mod tests {
                 run_started: std::time::Instant::now(),
                 live_input: None,
                 trace_recorder: Some(std::sync::Arc::clone(&recorder)),
+                window_present: None,
             },
         );
 
@@ -22707,6 +22725,7 @@ mod tests {
                 None,
                 None,
                 Some(std::sync::Arc::clone(&recorder)),
+                None,
             )?;
             let base_va = 0x2000_0000_u64;
             super::map_fresh_region(
@@ -23201,6 +23220,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
             )
@@ -23252,6 +23272,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |_facts| Ok(viberden_cpu_interp::InterpA32::new()),
             )
@@ -23310,6 +23331,7 @@ mod tests {
                     run_started: std::time::Instant::now(),
                     live_input: None,
                     trace_recorder: None,
+                    window_present: None,
                 },
                 |facts| {
                     super::create_dynarmic_a32_core(
@@ -24497,13 +24519,14 @@ mod tests {
                 &mut publisher,
             )?;
             let policies = PolicySet::resolve(&[], None).effective;
-            let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+            let (gpu_diag, _) = super::attach_maxwell_gpu_backend_with_options(
                 &booted.nvdrv_state,
                 vec![Arc::clone(host)],
                 &policies,
                 false,
                 None,
                 viberden_session::ResolutionScale::Native,
+                None,
                 None,
                 None,
                 None,
@@ -25064,13 +25087,14 @@ mod tests {
                 &mut publisher,
             )?;
             let policies = PolicySet::resolve(&[], None).effective;
-            let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+            let (gpu_diag, _) = super::attach_maxwell_gpu_backend_with_options(
                 &booted.nvdrv_state,
                 vec![Arc::clone(host)],
                 &policies,
                 false,
                 None,
                 viberden_session::ResolutionScale::Native,
+                None,
                 None,
                 None,
                 None,
@@ -25510,7 +25534,7 @@ mod tests {
                     &mut publisher,
                 )?;
                 let policies = PolicySet::resolve(&[], None).effective;
-                let gpu_diag = super::attach_maxwell_gpu_backend_with_options(
+                let (gpu_diag, _) = super::attach_maxwell_gpu_backend_with_options(
                     &booted.nvdrv_state,
                     vec![Arc::clone(host)],
                     &policies,
@@ -25518,6 +25542,7 @@ mod tests {
                     None,
                     viberden_session::ResolutionScale::Native,
                     Some(path),
+                    None,
                     None,
                     None,
                     None,
@@ -27274,6 +27299,8 @@ mod tests {
     fn swapchain_present_summary_line_and_present_path_label_format_all_fields() {
         let stats_ok = viberden_gpu_vk::SwapchainPresentStats {
             frames_presented: 120,
+            resident_vram_presents: 100,
+            fallback_cpu_presents: 20,
             out_of_date_recreates: 2,
             suboptimal_events: 1,
             zero_extent_skips: 3,
@@ -27288,7 +27315,7 @@ mod tests {
         let line_ok = super::format_swapchain_present_summary_line(&stats_ok, 4);
         assert_eq!(
             line_ok,
-            "swapchain_present: frames_presented=120 frames_dropped=4 out_of_date_recreates=2 suboptimal=1 zero_extent_skips=3 present_errors=0 mode_req=mailbox mode_actual=fifo mode_fallback=true format=B8G8R8A8_UNORM extent=1920x1080\n"
+            "swapchain_present: frames_presented=120 vram_presents=100 fallback_presents=20 frames_dropped=4 out_of_date_recreates=2 suboptimal=1 zero_extent_skips=3 present_errors=0 mode_req=mailbox mode_actual=fifo mode_fallback=true format=B8G8R8A8_UNORM extent=1920x1080\n"
         );
 
         let stats_err = viberden_gpu_vk::SwapchainPresentStats {
@@ -27358,6 +27385,8 @@ mod tests {
         .unwrap();
         let sw_stats = viberden_gpu_vk::SwapchainPresentStats {
             frames_presented: 17,
+            resident_vram_presents: 15,
+            fallback_cpu_presents: 2,
             out_of_date_recreates: 1,
             suboptimal_events: 0,
             zero_extent_skips: 0,
@@ -27406,18 +27435,22 @@ mod tests {
             "txt={txt}"
         );
         assert!(
-            txt.contains("[Stop] swapchain_present: frames_presented=17 frames_dropped=2"),
+            txt.contains(
+                "[Stop] swapchain_present: frames_presented=17 vram_presents=15 fallback_presents=2 frames_dropped=2"
+            ),
             "txt={txt}"
         );
         assert!(
-            txt.contains("[Crash] swapchain_present: frames_presented=17 frames_dropped=2"),
+            txt.contains(
+                "[Crash] swapchain_present: frames_presented=17 vram_presents=15 fallback_presents=2 frames_dropped=2"
+            ),
             "txt={txt}"
         );
-        assert!(
-            txt.lines()
-                .any(|l| l.starts_with("swapchain_present: frames_presented=17 frames_dropped=2")),
-            "txt={txt}"
-        );
+        assert!(txt.lines().any(|l| {
+            l.starts_with(
+                "swapchain_present: frames_presented=17 vram_presents=15 fallback_presents=2 frames_dropped=2",
+            )
+        }), "txt={txt}");
 
         let report_text =
             super::format_run_report_text(&resolved, "<memory>", &report, false, None, None);
@@ -27480,5 +27513,183 @@ mod tests {
         // Once presenter closes, screenshot requests fail closed immediately.
         presenter.finish();
         assert!(responder.capture().is_err());
+    }
+
+    #[test]
+    fn direct_window_present_config_crop_and_vrtm_telemetry() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+
+        // 1. `build_window_present_config` validates HWND bounds and applies effective filter.
+        assert!(
+            super::build_window_present_config(
+                &RunLogArgs::default(),
+                viberden_policy::PresentFilterMode::Bilinear,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            super::build_window_present_config(
+                &RunLogArgs {
+                    present_hwnd: Some(0),
+                    ..RunLogArgs::default()
+                },
+                viberden_policy::PresentFilterMode::Bilinear,
+            )
+            .is_err()
+        );
+        assert!(
+            super::build_window_present_config(
+                &RunLogArgs {
+                    present_hwnd: Some(u64::MAX),
+                    ..RunLogArgs::default()
+                },
+                viberden_policy::PresentFilterMode::Bilinear,
+            )
+            .is_err()
+        );
+        let cfg = super::build_window_present_config(
+            &RunLogArgs {
+                present_hwnd: Some(0x1234),
+                ..RunLogArgs::default()
+            },
+            viberden_policy::PresentFilterMode::Fsr1,
+        )
+        .unwrap()
+        .expect("valid HWND produces window_present config");
+        assert_eq!(cfg.hwnd, 0x1234_isize);
+        assert_eq!(
+            cfg.display.present_filter,
+            viberden_policy::PresentFilterMode::Fsr1
+        );
+
+        // 2. `is_full_frame_crop` accepts implicit [0,0,0,0] and exact full-frame [0,0,w,h],
+        //    and rejects genuine sub-crops so CPU fallback handles them.
+        let mut info = viberden_hos::PresentedFrameInfo {
+            frame_number: 1,
+            width: 16,
+            height: 8,
+            stride: 16,
+            format: crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            transform: crate::frame_stream::TRANSFORM_FLIP_V,
+            crop: [0, 0, 0, 0],
+            buffer_handle: 1,
+            offset: 0,
+        };
+        assert!(super::is_full_frame_crop(info));
+        info.crop = [0, 0, 16, 8];
+        assert!(super::is_full_frame_crop(info));
+        info.crop = [2, 0, 16, 8];
+        assert!(!super::is_full_frame_crop(info));
+
+        // 3. `LiveInputHub::open_with_filter` under `--present-hwnd` + `--input-tcp` skips
+        //    spawning a redundant `AsyncFramePresenter` and sends 36-byte `VRTM` telemetry only.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0_u8; crate::frame_stream::VRFR_HEADER_SIZE];
+            sock.read_exact(&mut buf)?;
+            Ok::<[u8; crate::frame_stream::VRFR_HEADER_SIZE], std::io::Error>(buf)
+        });
+        let mut hub = super::LiveInputHub::open_with_filter(
+            &RunLogArgs {
+                present_hwnd: Some(0x1234),
+                input_tcp: Some(addr),
+                ..RunLogArgs::default()
+            },
+            viberden_policy::PresentFilterMode::Bilinear,
+        )
+        .unwrap()
+        .expect("present_hwnd opens lightweight LiveInputHub");
+        assert!(!hub.has_frame_presenter());
+        assert!(hub.has_frame_client());
+        let expected_hdr = crate::frame_stream::FrameStreamHeader {
+            width: 1280,
+            height: 720,
+            frame_index: 7,
+            steps: 42_000,
+            draws_3d: 9,
+            clears_3d: 2,
+        };
+        hub.send_telemetry(expected_hdr);
+        let wire = accept_thread.join().unwrap().unwrap();
+        assert_eq!(wire, expected_hdr.encode_vrtm());
+    }
+
+    #[test]
+    fn resolve_presented_phys_ranges_translates_without_dram_read_and_fails_closed() {
+        let (nro_bytes, _) = build_synthetic_nro(&SyntheticNroSpec {
+            text_insns: &[0xD65F_03C0],
+            rodata: &[],
+            data: &[],
+            bss_size: 0,
+            build_id: [0x7E; 0x20],
+            include_mod0: true,
+        })
+        .unwrap();
+        let host = std::sync::Arc::new(create_host_memory(TEST_DRAM_BYTES).unwrap());
+        let mut publisher = HostMappingPublisher::new(host.as_ref());
+        let mut booted = super::boot_guest_image_with_resources(
+            &GuestImage::Nro(&nro_bytes),
+            Platform::Switch1,
+            DramLayout::Gb4,
+            TEST_DRAM_BYTES,
+            None,
+            Box::new(MemorySdFs::new()),
+            &mut publisher,
+            super::BootHostResources::default(),
+        )
+        .unwrap();
+        let dummy_4x2 = [0xAA_u8; 4 * 2 * 4];
+        let (handle1, _handle2, handle_zero_va) = test_setup_swizzled_nvmap_surfaces(
+            host.as_ref(),
+            &mut booted,
+            &mut publisher,
+            &dummy_4x2,
+            &dummy_4x2,
+        );
+        let fb_info = viberden_hos::PresentedFrameInfo {
+            frame_number: 1,
+            width: 4,
+            height: 2,
+            stride: 4,
+            format: crate::frame_stream::PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            transform: crate::frame_stream::TRANSFORM_FLIP_V,
+            crop: [0, 0, 0, 0],
+            buffer_handle: handle1,
+            offset: 0,
+        };
+        let tiled_size = crate::frame_stream::presented_frame_tiled_size(fb_info).unwrap();
+        let expected_va = booted.kernel.page_table().alias_region().start;
+        let (resolved_va, resolved_size, phys_ranges) =
+            super::resolve_presented_phys_ranges(host.as_ref(), &booted.nvdrv_state, fb_info)
+                .expect("mapped nvmap framebuffer resolves to physical ranges");
+        assert_eq!(resolved_va, expected_va);
+        assert_eq!(resolved_size, tiled_size);
+        let covered_bytes: u64 = phys_ranges.iter().map(|&(_, len)| len).sum();
+        assert_eq!(covered_bytes, u64::try_from(tiled_size).unwrap());
+        let zero_va_info = viberden_hos::PresentedFrameInfo {
+            buffer_handle: handle_zero_va,
+            ..fb_info
+        };
+        assert!(
+            super::resolve_presented_phys_ranges(host.as_ref(), &booted.nvdrv_state, zero_va_info)
+                .is_none()
+        );
+        let missing_info = viberden_hos::PresentedFrameInfo {
+            buffer_handle: 9999,
+            ..fb_info
+        };
+        assert!(
+            super::resolve_presented_phys_ranges(host.as_ref(), &booted.nvdrv_state, missing_info)
+                .is_none()
+        );
+        teardown_host_memory(&host).unwrap();
     }
 }

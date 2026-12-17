@@ -53,6 +53,8 @@ pub struct SwapchainPresentConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwapchainPresentStats {
     pub frames_presented: u64,
+    pub resident_vram_presents: u64,
+    pub fallback_cpu_presents: u64,
     pub out_of_date_recreates: u64,
     pub suboptimal_events: u64,
     pub zero_extent_skips: u64,
@@ -63,6 +65,27 @@ pub struct SwapchainPresentStats {
     pub swapchain_format: &'static str,
     pub last_extent: (u32, u32),
     pub last_error: Option<String>,
+}
+
+impl SwapchainPresentStats {
+    #[must_use]
+    pub(crate) const fn initial(vsync: VSyncMode) -> Self {
+        Self {
+            frames_presented: 0,
+            resident_vram_presents: 0,
+            fallback_cpu_presents: 0,
+            out_of_date_recreates: 0,
+            suboptimal_events: 0,
+            zero_extent_skips: 0,
+            present_errors: 0,
+            present_mode_requested: vsync,
+            present_mode_actual: vsync,
+            present_mode_fell_back: false,
+            swapchain_format: "UNINITIALIZED",
+            last_extent: (0, 0),
+            last_error: None,
+        }
+    }
 }
 
 /// Canonical RGBA8 screenshot captured on demand from a presented swapchain frame.
@@ -298,15 +321,64 @@ fn record_image_to_readback_copy(
     }
 }
 
-/// Thread-affine (`!Send + !Sync`) single-queue Vulkan WSI presenter bound to an external Win32
-/// `HWND`.
-pub struct VkSwapchainPresenter {
+fn stage_access_for_external_src_layout(
+    layout: vk::ImageLayout,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    match layout {
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        ),
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_WRITE,
+        ),
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
+            vk::PipelineStageFlags::TRANSFER,
+            vk::AccessFlags::TRANSFER_READ,
+        ),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::AccessFlags::SHADER_READ,
+        ),
+        vk::ImageLayout::GENERAL => (
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::AccessFlags::MEMORY_WRITE.bitor(vk::AccessFlags::MEMORY_READ),
+        ),
+        _ => (
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::AccessFlags::empty(),
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PresentSourceKind {
+    Cached {
+        upload_src: bool,
+    },
+    External {
+        image: vk::Image,
+        view: vk::ImageView,
+        layout: vk::ImageLayout,
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Borrowable Vulkan 1.3 WSI swapchain core operating on a caller-owned [`VkHeadlessContext`].
+///
+/// Owns a dedicated `present_cmd_pool` / `present_cmd_buf` and `submit_fence` so it can be hosted
+/// directly inside [`crate::Maxwell3dVkSession`] without conflicting with 3D command recording,
+/// presenting resident VRAM `VkImageView`s with zero CPU readback or swizzle.
+pub(crate) struct WindowSwapchainCore {
     hwnd: isize,
     display: DisplayConfig,
-    ctx: VkHeadlessContext,
     executor: Option<PresentPassExecutor>,
     swapchain: Option<HeadlessSwapchain>,
     retired_swapchains: VecDeque<RetiredSwapchain>,
+    present_cmd_pool: vk::CommandPool,
+    present_cmd_buf: vk::CommandBuffer,
     submit_fence: vk::Fence,
     submit_in_flight: bool,
     pending_screenshot: Option<PendingScreenshotResources>,
@@ -317,12 +389,11 @@ pub struct VkSwapchainPresenter {
     stats: SwapchainPresentStats,
     #[cfg(test)]
     source_allocations: u64,
-    _not_send_or_sync: PhantomData<*const ()>,
 }
 
-impl fmt::Debug for VkSwapchainPresenter {
+impl fmt::Debug for WindowSwapchainCore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VkSwapchainPresenter")
+        f.debug_struct("WindowSwapchainCore")
             .field("hwnd", &self.hwnd)
             .field("has_swapchain", &self.swapchain.is_some())
             .field("retired_swapchains", &self.retired_swapchains.len())
@@ -332,48 +403,68 @@ impl fmt::Debug for VkSwapchainPresenter {
     }
 }
 
-impl VkSwapchainPresenter {
-    /// Initializes a Vulkan 1.3 WSI presenter targeting `cfg.hwnd` over `VK_KHR_win32_surface`.
-    ///
-    /// Fails closed when `cfg.hwnd` is null/invalid, on non-Windows hosts, or if Vulkan 1.3
-    /// baseline/validation requirements are not satisfied.
-    pub fn new(cfg: &SwapchainPresentConfig) -> Res<Self> {
-        let headless_cfg = VkHeadlessConfig {
-            require_validation: cfg.require_validation,
-            extra_instance_extensions: Vec::new(),
-            extra_device_extensions: Vec::new(),
-            device_name_filter: cfg.device_name_filter.clone(),
-        };
-        let ctx = VkHeadlessContext::new_for_external_win32_hwnd(&headless_cfg, cfg.hwnd)?;
-        let executor = match PresentPassExecutor::new(&ctx) {
-            Ok(exec) => exec,
+impl WindowSwapchainCore {
+    pub(crate) fn new(ctx: &VkHeadlessContext, hwnd: isize, display: DisplayConfig) -> Res<Self> {
+        let executor = PresentPassExecutor::new(ctx)?;
+        let (h, dev) = match dev_handles(ctx) {
+            Ok(pair) => pair,
             Err(err) => {
-                let _ = ctx.finish();
+                let _ = executor.destroy(ctx);
                 return Err(err);
             }
         };
-        let submit_fence = {
-            let res = dev_handles(&ctx).and_then(|(_, dev)| {
-                // SAFETY: `dev` is live; creates unsignaled fence for frame-submit synchronization.
-                unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
-                    .map_err(|e| vk_err("vkCreateFence", e))
-            });
-            match res {
-                Ok(f) => f,
-                Err(err) => {
-                    let _ = executor.destroy(&ctx);
-                    let _ = ctx.finish();
-                    return Err(err);
-                }
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+            .queue_family_index(h.queue_family_index);
+        // SAFETY: `dev` is live and `h.queue_family_index` is the graphics/present queue family.
+        let present_cmd_pool = match unsafe { dev.create_command_pool(&pool_info, None) } {
+            Ok(pool) => pool,
+            Err(e) => {
+                let _ = executor.destroy(ctx);
+                return Err(vk_err("vkCreateCommandPool", e));
             }
         };
-        let mut presenter = Self {
-            hwnd: cfg.hwnd,
-            display: cfg.display,
-            ctx,
+        let alloc_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(present_cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `dev` and `present_cmd_pool` are live.
+        let alloc_res = unsafe { dev.allocate_command_buffers(&alloc_info) }
+            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))
+            .and_then(|cbs| {
+                cbs.first().copied().ok_or(E::VulkanApi {
+                    op: "vkAllocateCommandBuffers",
+                    code: vk::Result::ERROR_UNKNOWN.as_raw(),
+                })
+            });
+        let present_cmd_buf = match alloc_res {
+            Ok(cb) => cb,
+            Err(err) => {
+                // SAFETY: `present_cmd_pool` is unused after allocation failure.
+                unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+                let _ = executor.destroy(ctx);
+                return Err(err);
+            }
+        };
+        // SAFETY: `dev` is live; creates unsignaled fence for frame-submit synchronization.
+        let submit_fence = match unsafe { dev.create_fence(&vk::FenceCreateInfo::default(), None) }
+        {
+            Ok(f) => f,
+            Err(e) => {
+                // SAFETY: `present_cmd_pool` is unused after fence creation failure.
+                unsafe { dev.destroy_command_pool(present_cmd_pool, None) };
+                let _ = executor.destroy(ctx);
+                return Err(vk_err("vkCreateFence", e));
+            }
+        };
+        let mut core = Self {
+            hwnd,
+            display,
             executor: Some(executor),
             swapchain: None,
             retired_swapchains: VecDeque::new(),
+            present_cmd_pool,
+            present_cmd_buf,
             submit_fence,
             submit_in_flight: false,
             pending_screenshot: None,
@@ -381,42 +472,25 @@ impl VkSwapchainPresenter {
             completed_fence_raw: 0,
             cached_src: None,
             needs_recreate: false,
-            stats: SwapchainPresentStats {
-                frames_presented: 0,
-                out_of_date_recreates: 0,
-                suboptimal_events: 0,
-                zero_extent_skips: 0,
-                present_errors: 0,
-                present_mode_requested: cfg.display.vsync,
-                present_mode_actual: cfg.display.vsync,
-                present_mode_fell_back: false,
-                swapchain_format: "UNINITIALIZED",
-                last_extent: (0, 0),
-                last_error: None,
-            },
+            stats: SwapchainPresentStats::initial(display.vsync),
             #[cfg(test)]
             source_allocations: 0,
-            _not_send_or_sync: PhantomData,
         };
         // Eagerly create the initial swapchain when the HWND currently has a non-zero extent;
         // if the window starts minimized (`0x0`), defer swapchain creation cleanly.
-        if let Some(params) = presenter.query_live_window_params()? {
-            presenter.recreate_swapchain(params)?;
+        if let Some(params) = core.query_live_window_params(ctx)? {
+            core.recreate_swapchain(ctx, params)?;
         }
-        Ok(presenter)
+        Ok(core)
     }
 
-    /// Uploads `src_rgba` (`src_w * src_h * 4` bytes) into persistent GPU staging/source storage,
-    /// executes the configured [`DisplayConfig`] pass chain directly onto the swapchain image, and
-    /// presents it.
-    ///
-    /// When `screenshot_out` is `Some(slot)`, captures the presented swapchain pixels on demand
-    /// (zero readback overhead on normal frames) and stores them as canonical `RGBA8` in `*slot`.
-    pub fn present_rgba8(
+    pub(crate) fn present_rgba8_with_flip(
         &mut self,
+        ctx: &VkHeadlessContext,
         src_rgba: &[u8],
         src_w: u32,
         src_h: u32,
+        flip_v: bool,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<()> {
         if src_w == 0 || src_h == 0 {
@@ -430,75 +504,155 @@ impl VkSwapchainPresenter {
             return Err(E::ReadbackError(String::from("src_rgba_len_mismatch")));
         }
 
-        let Some(params) = self.query_live_window_params()? else {
+        let Some(params) = self.query_live_window_params(ctx)? else {
             self.stats.zero_extent_skips = self.stats.zero_extent_skips.saturating_add(1);
             return Ok(());
         };
-        self.wait_previous_submit()?;
-        self.ensure_cached_source(src_w, src_h)?;
+        self.wait_previous_submit(ctx)?;
+        self.ensure_cached_source(ctx, src_w, src_h)?;
         if let Some(cached) = self.cached_src.as_ref() {
-            cached.upload_buf.write_host(&self.ctx, src_rgba)?;
+            cached.upload_buf.write_host(ctx, src_rgba)?;
         }
-        let _ = self.render_and_present(params, true, screenshot_out)?;
+        let _ = self.render_and_present(
+            ctx,
+            params,
+            PresentSourceKind::Cached { upload_src: true },
+            None,
+            flip_v,
+            screenshot_out,
+        )?;
         Ok(())
     }
 
-    /// Re-presents the last uploaded GPU source frame without re-uploading CPU pixels when
-    /// `force_repaint` is set, the window extent changed, a prior frame signaled
-    /// `SUBOPTIMAL`/`OUT_OF_DATE`, or an on-demand screenshot was requested.
-    ///
-    /// Returns `Ok(true)` if a frame was presented, or `Ok(false)` when no source frame exists
-    /// yet, the window is `0x0` (minimized), or no repaint was required.
-    pub fn repaint_if_resized_or_requested(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "presents caller-owned resident VkImage/VkImageView directly onto swapchain with layout tracking"
+    )]
+    pub(crate) fn present_external_image_view(
         &mut self,
+        ctx: &VkHeadlessContext,
+        src_image: vk::Image,
+        src_view: vk::ImageView,
+        src_layout: &mut vk::ImageLayout,
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
+    ) -> Res<()> {
+        if src_w == 0 || src_h == 0 {
+            return Err(E::InvalidSwapchainExtent {
+                width: src_w,
+                height: src_h,
+            });
+        }
+        self.wait_previous_submit(ctx)?;
+        let Some(params) = self.query_live_window_params(ctx)? else {
+            self.stats.zero_extent_skips = self.stats.zero_extent_skips.saturating_add(1);
+            return Ok(());
+        };
+        let _ = self.present_external_image_view_with_params(
+            ctx,
+            params,
+            src_image,
+            src_view,
+            src_layout,
+            src_w,
+            src_h,
+            flip_v,
+            screenshot_out,
+        )?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "presents caller-owned resident VkImage/VkImageView using pre-queried window params"
+    )]
+    pub(crate) fn present_external_image_view_with_params(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        params: WindowSwapchainParams,
+        src_image: vk::Image,
+        src_view: vk::ImageView,
+        src_layout: &mut vk::ImageLayout,
+        src_w: u32,
+        src_h: u32,
+        flip_v: bool,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
+    ) -> Res<bool> {
+        self.wait_previous_submit(ctx)?;
+        let layout_val = *src_layout;
+        self.render_and_present(
+            ctx,
+            params,
+            PresentSourceKind::External {
+                image: src_image,
+                view: src_view,
+                layout: layout_val,
+                width: src_w,
+                height: src_h,
+            },
+            Some(src_layout),
+            flip_v,
+            screenshot_out,
+        )
+    }
+
+    pub(crate) fn needs_repaint(
+        &mut self,
+        ctx: &VkHeadlessContext,
         force_repaint: bool,
+        has_screenshot: bool,
+    ) -> Res<Option<WindowSwapchainParams>> {
+        let Some(params) = self.query_live_window_params(ctx)? else {
+            self.stats.zero_extent_skips = self.stats.zero_extent_skips.saturating_add(1);
+            return Ok(None);
+        };
+        let live_extent = (params.surface.extent.width, params.surface.extent.height);
+        let needs_present = force_repaint
+            || self.needs_recreate
+            || has_screenshot
+            || self.swapchain.is_none()
+            || live_extent != self.stats.last_extent;
+        if !needs_present {
+            return Ok(None);
+        }
+        Ok(Some(params))
+    }
+
+    pub(crate) fn repaint_if_resized_or_requested_with_flip(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        force_repaint: bool,
+        flip_v: bool,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
         if self.cached_src.is_none() {
             return Ok(false);
         }
-        let Some(params) = self.query_live_window_params()? else {
-            self.stats.zero_extent_skips = self.stats.zero_extent_skips.saturating_add(1);
+        let Some(params) = self.needs_repaint(ctx, force_repaint, screenshot_out.is_some())? else {
             return Ok(false);
         };
-        let live_extent = (params.surface.extent.width, params.surface.extent.height);
-        let needs_present = force_repaint
-            || self.needs_recreate
-            || screenshot_out.is_some()
-            || self.swapchain.is_none()
-            || live_extent != self.stats.last_extent;
-        if !needs_present {
-            return Ok(false);
-        }
-        self.wait_previous_submit()?;
-        self.render_and_present(params, false, screenshot_out)
+        self.wait_previous_submit(ctx)?;
+        self.render_and_present(
+            ctx,
+            params,
+            PresentSourceKind::Cached { upload_src: false },
+            None,
+            flip_v,
+            screenshot_out,
+        )
     }
 
-    /// Returns a snapshot of cumulative presentation stats and negotiated WSI parameters.
     #[must_use]
-    pub fn stats(&self) -> SwapchainPresentStats {
+    pub(crate) fn stats(&self) -> SwapchainPresentStats {
         self.stats.clone()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn validation_report(&self) -> crate::ValidationReport {
-        self.ctx.validation_report()
     }
 
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn source_allocations(&self) -> u64 {
         self.source_allocations
-    }
-
-    /// Drains all in-flight GPU work and destroys swapchain, views, retired swapchains, staging,
-    /// executor, and Vulkan context cleanly without destroying the externally owned Win32 `HWND`.
-    pub fn destroy(mut self) -> Res<()> {
-        let teardown_res = self.teardown_handles();
-        let validation_res = self.ctx.assert_no_validation_errors();
-        teardown_res?;
-        validation_res
     }
 
     fn record_error(&mut self, err: &E) {
@@ -513,7 +667,10 @@ impl VkSwapchainPresenter {
         self.stats.last_extent = (sc.width, sc.height);
     }
 
-    fn query_live_window_params(&mut self) -> Res<Option<WindowSwapchainParams>> {
+    fn query_live_window_params(
+        &mut self,
+        ctx: &VkHeadlessContext,
+    ) -> Res<Option<WindowSwapchainParams>> {
         #[cfg(windows)]
         let queried_extent = match crate::win32_headless::query_hwnd_client_extent(self.hwnd) {
             Ok(ext) => ext,
@@ -528,8 +685,8 @@ impl VkSwapchainPresenter {
         if queried_extent.0 == 0 || queried_extent.1 == 0 {
             return Ok(None);
         }
-        let (h, _) = dev_handles(&self.ctx)?;
-        let max_dim = self.ctx.policy().caps.max_image_dimension_2d;
+        let (h, _) = dev_handles(ctx)?;
+        let max_dim = ctx.policy().caps.max_image_dimension_2d;
         match query_window_surface_params(h, queried_extent, max_dim, self.display.vsync) {
             Ok(opt) => Ok(opt),
             Err(err) => {
@@ -539,11 +696,11 @@ impl VkSwapchainPresenter {
         }
     }
 
-    fn wait_previous_submit(&mut self) -> Res<()> {
+    pub(crate) fn wait_previous_submit(&mut self, ctx: &VkHeadlessContext) -> Res<()> {
         if !self.submit_in_flight {
             return Ok(());
         }
-        let (_, dev) = dev_handles(&self.ctx)?;
+        let (_, dev) = dev_handles(ctx)?;
         // SAFETY: `self.submit_fence` was submitted to `h.queue` on `dev` and is still owned here.
         let wait_raw =
             unsafe { dev.wait_for_fences(&[self.submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
@@ -557,7 +714,7 @@ impl VkSwapchainPresenter {
         self.submit_in_flight = false;
         self.completed_fence_raw = self.next_fence_raw;
         if let Some(pending) = self.pending_screenshot.take() {
-            pending.destroy(&self.ctx);
+            pending.destroy(ctx);
         }
         if wait_res.is_ok() {
             // SAFETY: `self.submit_fence` signaled above and is idle on `dev`.
@@ -569,7 +726,7 @@ impl VkSwapchainPresenter {
         wait_res
     }
 
-    fn ensure_cached_source(&mut self, src_w: u32, src_h: u32) -> Res<()> {
+    fn ensure_cached_source(&mut self, ctx: &VkHeadlessContext, src_w: u32, src_h: u32) -> Res<()> {
         if self
             .cached_src
             .as_ref()
@@ -578,20 +735,20 @@ impl VkSwapchainPresenter {
             return Ok(());
         }
         if let Some(old) = self.cached_src.take() {
-            old.destroy(&self.ctx);
+            old.destroy(ctx);
         }
         let (byte_len_u64, _) = checked_rgba8_byte_len(src_w, src_h, "src_size_overflow")?;
         let host_flags =
             vk::MemoryPropertyFlags::HOST_VISIBLE.bitor(vk::MemoryPropertyFlags::HOST_COHERENT);
         let upload_buf = VkBufferEntry::create(
-            &self.ctx,
+            ctx,
             byte_len_u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             host_flags,
             false,
         )?;
         let src_img = match ScratchImage::create(
-            &self.ctx,
+            ctx,
             src_w,
             src_h,
             vk::Format::R8G8B8A8_UNORM,
@@ -599,7 +756,7 @@ impl VkSwapchainPresenter {
         ) {
             Ok(img) => img,
             Err(err) => {
-                upload_buf.destroy(&self.ctx);
+                upload_buf.destroy(ctx);
                 return Err(err);
             }
         };
@@ -616,8 +773,12 @@ impl VkSwapchainPresenter {
         Ok(())
     }
 
-    fn recreate_swapchain(&mut self, params: WindowSwapchainParams) -> Res<()> {
-        let (h, dev) = dev_handles(&self.ctx)?;
+    fn recreate_swapchain(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        params: WindowSwapchainParams,
+    ) -> Res<()> {
+        let (h, dev) = dev_handles(ctx)?;
         let completed_seq = GpuFenceSeq::new(self.completed_fence_raw);
         let _ = reap_retired_swapchains(dev, &mut self.retired_swapchains, false, completed_seq)?;
         let old_needs_retirement = self
@@ -651,7 +812,7 @@ impl VkSwapchainPresenter {
         let old_handle = old
             .as_ref()
             .map_or(vk::SwapchainKHR::null(), |o| o.swapchain);
-        let maint1 = self.ctx.swapchain_maintenance1_enabled();
+        let maint1 = ctx.swapchain_maintenance1_enabled();
         match create_window_swapchain(h, dev, params, old_handle, maint1) {
             Ok(created) => {
                 retire_old_swapchain(dev, old, &mut self.retired_swapchains, true, maint1);
@@ -668,9 +829,9 @@ impl VkSwapchainPresenter {
         }
     }
 
-    fn acquire_swapchain_image(&mut self) -> Res<Option<(u32, usize)>> {
+    fn acquire_swapchain_image(&mut self, ctx: &VkHeadlessContext) -> Res<Option<(u32, usize)>> {
         for attempt in 0..2_u8 {
-            let (_, dev) = dev_handles(&self.ctx)?;
+            let (_, dev) = dev_handles(ctx)?;
             let acquire_res = {
                 let sc = self
                     .swapchain
@@ -733,12 +894,12 @@ impl VkSwapchainPresenter {
                     self.stats.out_of_date_recreates =
                         self.stats.out_of_date_recreates.saturating_add(1);
                     if attempt == 0 {
-                        let Some(fresh) = self.query_live_window_params()? else {
+                        let Some(fresh) = self.query_live_window_params(ctx)? else {
                             self.stats.zero_extent_skips =
                                 self.stats.zero_extent_skips.saturating_add(1);
                             return Ok(None);
                         };
-                        self.recreate_swapchain(fresh)?;
+                        self.recreate_swapchain(ctx, fresh)?;
                         continue;
                     }
                     self.needs_recreate = true;
@@ -759,7 +920,7 @@ impl VkSwapchainPresenter {
     }
 
     fn allocate_screenshot_resources(
-        &self,
+        ctx: &VkHeadlessContext,
         dst_w: u32,
         dst_h: u32,
         vk_format: vk::Format,
@@ -771,16 +932,13 @@ impl VkSwapchainPresenter {
         if !supports_transfer_src && !supports_transfer_dst {
             return Err(E::MissingBaselineFeature("swapchain_transfer_dst"));
         }
-        let readback_buf = VkBufferEntry::create_readback(
-            &self.ctx,
-            dst_bytes_u64,
-            vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        let readback_buf =
+            VkBufferEntry::create_readback(ctx, dst_bytes_u64, vk::BufferUsageFlags::TRANSFER_DST)?;
         let offscreen_img = if supports_transfer_src {
             None
         } else {
             match ScratchImage::create(
-                &self.ctx,
+                ctx,
                 dst_w,
                 dst_h,
                 vk::Format::R8G8B8A8_UNORM,
@@ -788,7 +946,7 @@ impl VkSwapchainPresenter {
             ) {
                 Ok(img) => Some(img),
                 Err(err) => {
-                    readback_buf.destroy(&self.ctx);
+                    readback_buf.destroy(ctx);
                     return Err(err);
                 }
             }
@@ -805,26 +963,39 @@ impl VkSwapchainPresenter {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "records optional upload, present pass chain, optional screenshot copy, and present barrier"
+        reason = "records optional upload/layout transition, present pass chain, optional screenshot copy, and present barrier"
     )]
     fn record_frame_commands(
         &mut self,
-        upload_src: bool,
+        ctx: &VkHeadlessContext,
+        source: PresentSourceKind,
         swapchain_img: vk::Image,
         swapchain_view: vk::ImageView,
         dst_w: u32,
         dst_h: u32,
         vk_format: vk::Format,
+        flip_v: bool,
         screenshot: Option<&PendingScreenshotResources>,
     ) -> Res<()> {
-        let src = self
-            .cached_src
-            .as_ref()
-            .ok_or(E::RecorderStateViolation("missing_cached_source_surface"))?;
+        let (src_view, src_w, src_h) = match source {
+            PresentSourceKind::Cached { .. } => {
+                let src = self
+                    .cached_src
+                    .as_ref()
+                    .ok_or(E::RecorderStateViolation("missing_cached_source_surface"))?;
+                (src.src_img.view, src.width, src.height)
+            }
+            PresentSourceKind::External {
+                view,
+                width,
+                height,
+                ..
+            } => (view, width, height),
+        };
         let chain = plan_present_chain(
             Extent2D {
-                width: src.width,
-                height: src.height,
+                width: src_w,
+                height: src_h,
             },
             Extent2D {
                 width: dst_w,
@@ -833,8 +1004,8 @@ impl VkSwapchainPresenter {
             &self.display,
         )
         .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
-        let (h, dev) = dev_handles(&self.ctx)?;
-        let cmd = h.command_buffer;
+        let (_, dev) = dev_handles(ctx)?;
+        let cmd = self.present_cmd_buf;
         // SAFETY: Previous submission waited on `submit_fence`, so `cmd` is idle and resettable.
         unsafe { dev.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }
             .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
@@ -844,95 +1015,90 @@ impl VkSwapchainPresenter {
         unsafe { dev.begin_command_buffer(cmd, &begin) }
             .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
 
-        if upload_src {
-            record_buffer_to_image_upload(dev, cmd, src);
+        match source {
+            PresentSourceKind::Cached { upload_src: true } => {
+                if let Some(src) = self.cached_src.as_ref() {
+                    record_buffer_to_image_upload(dev, cmd, src);
+                }
+            }
+            PresentSourceKind::Cached { upload_src: false } => {}
+            PresentSourceKind::External { image, layout, .. } => {
+                if layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+                    let (src_stage, src_access) = stage_access_for_external_src_layout(layout);
+                    transition_image(
+                        dev,
+                        cmd,
+                        image,
+                        layout,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        src_stage,
+                        src_access,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::SHADER_READ,
+                    );
+                }
+            }
         }
+        self.record_present_passes_and_screenshot(
+            ctx,
+            dev,
+            cmd,
+            &chain,
+            src_view,
+            src_w,
+            src_h,
+            swapchain_img,
+            swapchain_view,
+            dst_w,
+            dst_h,
+            vk_format,
+            flip_v,
+            screenshot,
+        )?;
+        // SAFETY: `cmd` is recording on `dev`.
+        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "records present pass chain, optional screenshot readback copy, and final PRESENT_SRC_KHR transition"
+    )]
+    fn record_present_passes_and_screenshot(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        dev: &ash::Device,
+        cmd: vk::CommandBuffer,
+        chain: &viberden_session::PresentPassChain,
+        src_view: vk::ImageView,
+        src_w: u32,
+        src_h: u32,
+        swapchain_img: vk::Image,
+        swapchain_view: vk::ImageView,
+        dst_w: u32,
+        dst_h: u32,
+        vk_format: vk::Format,
+        flip_v: bool,
+        screenshot: Option<&PendingScreenshotResources>,
+    ) -> Res<()> {
         let executor = self
             .executor
             .as_mut()
             .ok_or(E::RecorderStateViolation("present_executor_destroyed"))?;
-        if let Some(shot) = screenshot {
-            if let Some(offscreen) = shot.offscreen_img.as_ref() {
-                executor.record_chain(
-                    &self.ctx,
-                    cmd,
-                    &chain,
-                    src.src_img.view,
-                    src.width,
-                    src.height,
-                    offscreen.image,
-                    offscreen.view,
-                    dst_w,
-                    dst_h,
-                    offscreen.format,
-                    self.display.background_rgba,
-                )?;
-                record_image_to_readback_copy(
-                    dev,
-                    cmd,
-                    offscreen.image,
-                    shot.readback_buf.buffer,
-                    dst_w,
-                    dst_h,
-                );
-                record_offscreen_to_swapchain_transfer(
-                    dev,
-                    cmd,
-                    offscreen.image,
-                    swapchain_img,
-                    dst_w,
-                    dst_h,
-                    vk_format,
-                )?;
-            } else {
-                executor.record_chain(
-                    &self.ctx,
-                    cmd,
-                    &chain,
-                    src.src_img.view,
-                    src.width,
-                    src.height,
-                    swapchain_img,
-                    swapchain_view,
-                    dst_w,
-                    dst_h,
-                    vk_format,
-                    self.display.background_rgba,
-                )?;
-                record_image_to_readback_copy(
-                    dev,
-                    cmd,
-                    swapchain_img,
-                    shot.readback_buf.buffer,
-                    dst_w,
-                    dst_h,
-                );
-                transition_image(
-                    dev,
-                    cmd,
-                    swapchain_img,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::PRESENT_SRC_KHR,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    vk::AccessFlags::empty(),
-                );
-            }
-        } else {
+        let Some(shot) = screenshot else {
             executor.record_chain(
-                &self.ctx,
+                ctx,
                 cmd,
-                &chain,
-                src.src_img.view,
-                src.width,
-                src.height,
+                chain,
+                src_view,
+                src_w,
+                src_h,
                 swapchain_img,
                 swapchain_view,
                 dst_w,
                 dst_h,
                 vk_format,
                 self.display.background_rgba,
+                flip_v,
             )?;
             transition_image(
                 dev,
@@ -945,18 +1111,90 @@ impl VkSwapchainPresenter {
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::AccessFlags::empty(),
             );
+            return Ok(());
+        };
+        if let Some(offscreen) = shot.offscreen_img.as_ref() {
+            executor.record_chain(
+                ctx,
+                cmd,
+                chain,
+                src_view,
+                src_w,
+                src_h,
+                offscreen.image,
+                offscreen.view,
+                dst_w,
+                dst_h,
+                offscreen.format,
+                self.display.background_rgba,
+                flip_v,
+            )?;
+            record_image_to_readback_copy(
+                dev,
+                cmd,
+                offscreen.image,
+                shot.readback_buf.buffer,
+                dst_w,
+                dst_h,
+            );
+            record_offscreen_to_swapchain_transfer(
+                dev,
+                cmd,
+                offscreen.image,
+                swapchain_img,
+                dst_w,
+                dst_h,
+                vk_format,
+            )?;
+        } else {
+            executor.record_chain(
+                ctx,
+                cmd,
+                chain,
+                src_view,
+                src_w,
+                src_h,
+                swapchain_img,
+                swapchain_view,
+                dst_w,
+                dst_h,
+                vk_format,
+                self.display.background_rgba,
+                flip_v,
+            )?;
+            record_image_to_readback_copy(
+                dev,
+                cmd,
+                swapchain_img,
+                shot.readback_buf.buffer,
+                dst_w,
+                dst_h,
+            );
+            transition_image(
+                dev,
+                cmd,
+                swapchain_img,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::AccessFlags::empty(),
+            );
         }
-
-        // SAFETY: `cmd` is recording on `dev`.
-        unsafe { dev.end_command_buffer(cmd) }.map_err(|e| vk_err("vkEndCommandBuffer", e))
+        Ok(())
     }
 
     fn render_and_present(
         &mut self,
+        ctx: &VkHeadlessContext,
         params: WindowSwapchainParams,
-        upload_src: bool,
+        source: PresentSourceKind,
+        external_layout_out: Option<&mut vk::ImageLayout>,
+        flip_v: bool,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
+        let is_external = matches!(source, PresentSourceKind::External { .. });
         let live_extent = (params.surface.extent.width, params.surface.extent.height);
         let must_recreate = self.needs_recreate
             || self.swapchain.as_ref().is_none_or(|sc| {
@@ -965,9 +1203,9 @@ impl VkSwapchainPresenter {
                     || sc.present_mode_selection.requested != self.display.vsync
             });
         if must_recreate {
-            self.recreate_swapchain(params)?;
+            self.recreate_swapchain(ctx, params)?;
         }
-        let Some((img_idx, idx)) = self.acquire_swapchain_image()? else {
+        let Some((img_idx, idx)) = self.acquire_swapchain_image(ctx)? else {
             return Ok(false);
         };
         let (
@@ -1012,21 +1250,25 @@ impl VkSwapchainPresenter {
         };
 
         let shot_res = if screenshot_out.is_some() {
-            Some(self.allocate_screenshot_resources(dst_w, dst_h, vk_format, sup_tsrc, sup_tdst)?)
+            Some(Self::allocate_screenshot_resources(
+                ctx, dst_w, dst_h, vk_format, sup_tsrc, sup_tdst,
+            )?)
         } else {
             None
         };
         if let Err(err) = self.record_frame_commands(
-            upload_src,
+            ctx,
+            source,
             swapchain_img,
             swapchain_view,
             dst_w,
             dst_h,
             vk_format,
+            flip_v,
             shot_res.as_ref(),
         ) {
             if let Some(shot) = shot_res {
-                shot.destroy(&self.ctx);
+                shot.destroy(ctx);
             }
             self.record_error(&err);
             return Err(err);
@@ -1036,29 +1278,38 @@ impl VkSwapchainPresenter {
             .next_fence_raw
             .checked_add(1)
             .ok_or(E::FenceExhausted)?;
-        let (h, dev) = dev_handles(&self.ctx)?;
-        let cmds = [h.command_buffer];
+        let (h, dev) = dev_handles(ctx)?;
+        let cmds = [self.present_cmd_buf];
         let sig_sems = [render_sem];
         let submit = vk::SubmitInfo::default()
             .command_buffers(&cmds)
             .signal_semaphores(&sig_sems);
-        // SAFETY: `h.queue`, `cmd`, `render_sem`, and `self.submit_fence` are live and idle on `dev`.
+        // SAFETY: `h.queue`, `present_cmd_buf`, `render_sem`, and `self.submit_fence` are live and idle on `dev`.
         if let Err(code) = unsafe { dev.queue_submit(h.queue, &[submit], self.submit_fence) } {
             if let Some(shot) = shot_res {
-                shot.destroy(&self.ctx);
+                shot.destroy(ctx);
             }
             let err = vk_err("vkQueueSubmit", code);
             self.record_error(&err);
             return Err(err);
         }
+        if let Some(layout_slot) = external_layout_out {
+            *layout_slot = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        }
         self.submit_in_flight = true;
         self.next_fence_raw = submitted_raw;
         self.pending_screenshot = shot_res;
 
-        let present_res =
-            self.queue_present(img_idx, idx, render_sem, GpuFenceSeq::new(submitted_raw));
+        let present_res = self.queue_present(
+            ctx,
+            img_idx,
+            idx,
+            render_sem,
+            GpuFenceSeq::new(submitted_raw),
+            is_external,
+        );
         if let Some(slot) = screenshot_out {
-            self.finish_screenshot_readback(slot)?;
+            self.finish_screenshot_readback(ctx, slot)?;
         }
         present_res?;
         Ok(true)
@@ -1066,13 +1317,15 @@ impl VkSwapchainPresenter {
 
     fn queue_present(
         &mut self,
+        ctx: &VkHeadlessContext,
         img_idx: u32,
         idx: usize,
         render_sem: vk::Semaphore,
         submitted_seq: GpuFenceSeq,
+        is_external: bool,
     ) -> Res<()> {
-        let (h, _) = dev_handles(&self.ctx)?;
-        let maint1 = self.ctx.swapchain_maintenance1_enabled();
+        let (h, _) = dev_handles(ctx)?;
+        let maint1 = ctx.swapchain_maintenance1_enabled();
         let sc = self
             .swapchain
             .as_mut()
@@ -1099,6 +1352,13 @@ impl VkSwapchainPresenter {
             Ok(suboptimal) => {
                 sc.on_present_succeeded(img_idx, idx, used_present_fence, submitted_seq);
                 self.stats.frames_presented = self.stats.frames_presented.saturating_add(1);
+                if is_external {
+                    self.stats.resident_vram_presents =
+                        self.stats.resident_vram_presents.saturating_add(1);
+                } else {
+                    self.stats.fallback_cpu_presents =
+                        self.stats.fallback_cpu_presents.saturating_add(1);
+                }
                 if suboptimal {
                     self.stats.suboptimal_events = self.stats.suboptimal_events.saturating_add(1);
                     self.needs_recreate = true;
@@ -1126,11 +1386,15 @@ impl VkSwapchainPresenter {
         }
     }
 
-    fn finish_screenshot_readback(&mut self, slot: &mut Option<PresentedScreenshot>) -> Res<()> {
+    fn finish_screenshot_readback(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        slot: &mut Option<PresentedScreenshot>,
+    ) -> Res<()> {
         if !self.submit_in_flight {
             return Ok(());
         }
-        let (_, dev) = dev_handles(&self.ctx)?;
+        let (_, dev) = dev_handles(ctx)?;
         // SAFETY: `self.submit_fence` was submitted above and belongs to `dev`.
         let wait_raw =
             unsafe { dev.wait_for_fences(&[self.submit_fence], true, SUBMIT_WAIT_TIMEOUT_NS) };
@@ -1146,7 +1410,7 @@ impl VkSwapchainPresenter {
         let read_res = match (&wait_res, self.pending_screenshot.as_ref()) {
             (Ok(()), Some(pending_shot)) => pending_shot
                 .readback_buf
-                .read_host(&self.ctx, pending_shot.byte_len)
+                .read_host(ctx, pending_shot.byte_len)
                 .map(|mut rgba8| {
                     if pending_shot.needs_bgra_swizzle {
                         swizzle_bgra8_to_rgba8_in_place(&mut rgba8);
@@ -1161,7 +1425,7 @@ impl VkSwapchainPresenter {
             (Ok(()), None) => Ok(None),
         };
         if let Some(pending) = self.pending_screenshot.take() {
-            pending.destroy(&self.ctx);
+            pending.destroy(ctx);
         }
         if wait_res.is_ok() {
             // SAFETY: `self.submit_fence` signaled and is idle immediately after wait.
@@ -1181,29 +1445,20 @@ impl VkSwapchainPresenter {
         }
     }
 
-    fn teardown_handles(&mut self) -> Res<()> {
-        let Ok((_, dev)) = dev_handles(&self.ctx) else {
-            return Ok(());
-        };
-        // SAFETY: Single-owner teardown drain before destroying swapchain, views, staging, and device.
-        let wait = unsafe { dev.device_wait_idle() };
-        let mut device_lost = false;
-        match classify_wait_result("vkDeviceWaitIdle", wait) {
-            WaitOutcome::Completed => {}
-            WaitOutcome::DeviceLost => device_lost = true,
-            WaitOutcome::StillInFlight(err) => {
-                self.ctx.abandon_in_flight();
-                return Err(err);
-            }
-        }
+    /// Destroys all swapchain, staging, command-pool, fence, and pass-executor handles assuming
+    /// the caller has already drained the device via `vkDeviceWaitIdle`.
+    pub(crate) fn teardown_handles_after_device_idle(
+        &mut self,
+        ctx: &VkHeadlessContext,
+    ) -> Res<()> {
         self.submit_in_flight = false;
         if let Some(pending) = self.pending_screenshot.take() {
-            pending.destroy(&self.ctx);
+            pending.destroy(ctx);
         }
         if let Some(cached) = self.cached_src.take() {
-            cached.destroy(&self.ctx);
+            cached.destroy(ctx);
         }
-        if let Ok((_, dev)) = dev_handles(&self.ctx) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
             if let Some(sc) = self.swapchain.take() {
                 sc.destroy_after_device_idle(dev);
             }
@@ -1215,18 +1470,162 @@ impl VkSwapchainPresenter {
                 unsafe { dev.destroy_fence(self.submit_fence, None) };
                 self.submit_fence = vk::Fence::null();
             }
+            if self.present_cmd_pool != vk::CommandPool::null() {
+                // SAFETY: Device is idle (or lost) and `present_cmd_pool` belongs to `dev`.
+                unsafe { dev.destroy_command_pool(self.present_cmd_pool, None) };
+                self.present_cmd_pool = vk::CommandPool::null();
+                self.present_cmd_buf = vk::CommandBuffer::null();
+            }
         }
         if let Some(executor) = self.executor.take()
-            && let Err((_, err)) = executor.destroy(&self.ctx)
+            && let Err((_, err)) = executor.destroy(ctx)
         {
-            self.ctx.abandon_in_flight();
             return Err(err);
         }
-        self.ctx.destroy_handles_after_idle();
+        Ok(())
+    }
+
+    pub(crate) fn teardown_handles(
+        &mut self,
+        ctx: &mut VkHeadlessContext,
+        destroy_ctx_after_idle: bool,
+    ) -> Res<()> {
+        let Ok((_, dev)) = dev_handles(ctx) else {
+            return Ok(());
+        };
+        // SAFETY: Single-owner teardown drain before destroying swapchain, views, staging, and device.
+        let wait = unsafe { dev.device_wait_idle() };
+        let mut device_lost = false;
+        match classify_wait_result("vkDeviceWaitIdle", wait) {
+            WaitOutcome::Completed => {}
+            WaitOutcome::DeviceLost => device_lost = true,
+            WaitOutcome::StillInFlight(err) => {
+                ctx.abandon_in_flight();
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.teardown_handles_after_device_idle(ctx) {
+            ctx.abandon_in_flight();
+            return Err(err);
+        }
+        if destroy_ctx_after_idle {
+            ctx.destroy_handles_after_idle();
+        }
         if device_lost {
             return Err(vk_err("vkDeviceWaitIdle", vk::Result::ERROR_DEVICE_LOST));
         }
         Ok(())
+    }
+}
+
+/// Thread-affine (`!Send + !Sync`) single-queue Vulkan WSI presenter bound to an external Win32
+/// `HWND`.
+pub struct VkSwapchainPresenter {
+    ctx: VkHeadlessContext,
+    core: WindowSwapchainCore,
+    _not_send_or_sync: PhantomData<*const ()>,
+}
+
+impl fmt::Debug for VkSwapchainPresenter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VkSwapchainPresenter")
+            .field("core", &self.core)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VkSwapchainPresenter {
+    /// Initializes a Vulkan 1.3 WSI presenter targeting `cfg.hwnd` over `VK_KHR_win32_surface`.
+    ///
+    /// Fails closed when `cfg.hwnd` is null/invalid, on non-Windows hosts, or if Vulkan 1.3
+    /// baseline/validation requirements are not satisfied.
+    pub fn new(cfg: &SwapchainPresentConfig) -> Res<Self> {
+        let headless_cfg = VkHeadlessConfig {
+            require_validation: cfg.require_validation,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: cfg.device_name_filter.clone(),
+        };
+        let ctx = VkHeadlessContext::new_for_external_win32_hwnd(&headless_cfg, cfg.hwnd)?;
+        let core = match WindowSwapchainCore::new(&ctx, cfg.hwnd, cfg.display) {
+            Ok(core) => core,
+            Err(err) => {
+                let _ = ctx.finish();
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            ctx,
+            core,
+            _not_send_or_sync: PhantomData,
+        })
+    }
+
+    /// Uploads `src_rgba` (`src_w * src_h * 4` bytes) into persistent GPU staging/source storage,
+    /// executes the configured [`DisplayConfig`] pass chain directly onto the swapchain image, and
+    /// presents it.
+    ///
+    /// When `screenshot_out` is `Some(slot)`, captures the presented swapchain pixels on demand
+    /// (zero readback overhead on normal frames) and stores them as canonical `RGBA8` in `*slot`.
+    pub fn present_rgba8(
+        &mut self,
+        src_rgba: &[u8],
+        src_w: u32,
+        src_h: u32,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
+    ) -> Res<()> {
+        self.core
+            .present_rgba8_with_flip(&self.ctx, src_rgba, src_w, src_h, false, screenshot_out)
+    }
+
+    /// Re-presents the last uploaded GPU source frame without re-uploading CPU pixels when
+    /// `force_repaint` is set, the window extent changed, a prior frame signaled
+    /// `SUBOPTIMAL`/`OUT_OF_DATE`, or an on-demand screenshot was requested.
+    ///
+    /// Returns `Ok(true)` if a frame was presented, or `Ok(false)` when no source frame exists
+    /// yet, the window is `0x0` (minimized), or no repaint was required.
+    pub fn repaint_if_resized_or_requested(
+        &mut self,
+        force_repaint: bool,
+        screenshot_out: Option<&mut Option<PresentedScreenshot>>,
+    ) -> Res<bool> {
+        self.core.repaint_if_resized_or_requested_with_flip(
+            &self.ctx,
+            force_repaint,
+            false,
+            screenshot_out,
+        )
+    }
+
+    /// Returns a snapshot of cumulative presentation stats and negotiated WSI parameters.
+    #[must_use]
+    pub fn stats(&self) -> SwapchainPresentStats {
+        self.core.stats()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn validation_report(&self) -> crate::ValidationReport {
+        self.ctx.validation_report()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn source_allocations(&self) -> u64 {
+        self.core.source_allocations()
+    }
+
+    /// Drains all in-flight GPU work and destroys swapchain, views, retired swapchains, staging,
+    /// executor, and Vulkan context cleanly without destroying the externally owned Win32 `HWND`.
+    pub fn destroy(mut self) -> Res<()> {
+        let teardown_res = self.teardown_handles();
+        let validation_res = self.ctx.assert_no_validation_errors();
+        teardown_res?;
+        validation_res
+    }
+
+    fn teardown_handles(&mut self) -> Res<()> {
+        self.core.teardown_handles(&mut self.ctx, true)
     }
 }
 

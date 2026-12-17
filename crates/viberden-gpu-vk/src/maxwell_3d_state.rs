@@ -1909,6 +1909,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: viberden_shader::TexTarget::Color2D,
+            query_only: false,
         }];
         let fs = [
             Texture2dBinding {
@@ -1916,12 +1917,14 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: viberden_shader::TexTarget::Color2D,
+                query_only: false,
             },
             Texture2dBinding {
                 binding: fs_base + 1,
                 cbuf_binding: None,
                 cbuf_byte_offset: 4,
                 target: viberden_shader::TexTarget::Color2D,
+                query_only: false,
             },
         ];
         let merged = merge_tex2d_bindings(&vs, &fs, 2).unwrap();
@@ -1961,6 +1964,7 @@ mod tests {
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
                     target: viberden_shader::TexTarget::Color2D,
+                    query_only: false,
                 }],
                 &[],
                 MAX_TEXTURE_2D_SLOTS
@@ -1977,6 +1981,7 @@ mod tests {
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
                     target: viberden_shader::TexTarget::Color2D,
+                    query_only: false,
                 }],
                 MAX_TEXTURE_2D_SLOTS
             ),
@@ -1992,12 +1997,14 @@ mod tests {
                         cbuf_binding: None,
                         cbuf_byte_offset: 0,
                         target: viberden_shader::TexTarget::Color2D,
+                        query_only: false,
                     },
                     Texture2dBinding {
                         binding: vs_base,
                         cbuf_binding: None,
                         cbuf_byte_offset: 4,
                         target: viberden_shader::TexTarget::Color2D,
+                        query_only: false,
                     },
                 ],
                 &[],

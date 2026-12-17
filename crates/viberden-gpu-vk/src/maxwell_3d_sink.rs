@@ -1936,6 +1936,78 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
     res
 }
 
+/// Builds a metadata-only [`TicDecodedData`] directly from the 32-byte TIC header without reading
+/// or unswizzling any guest texel memory. Used for `Texture2dBinding::query_only` (`TXQ` size/level
+/// queries) so they never trigger guest RAM reads or false writable-alias conflicts.
+pub(crate) fn decode_tic_metadata_only(tic: &TicDescriptor) -> Result<TicDecodedData, GpuExecError> {
+    let target = map_tic_texture_type(tic.texture_type)?;
+    if tic.msaa_mode != MsaaMode::Msaa1x1 {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_msaa",
+        });
+    }
+    let (depth, array_layers) = match target {
+        TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
+        TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
+            (1, tic.depth.max(1))
+        }
+        TexTarget::Color3D => (tic.depth.max(1), 1),
+        TexTarget::ColorCube => (1, 6),
+        TexTarget::ColorArrayCube => (1, tic.depth.max(1).saturating_mul(6)),
+    };
+    let is_1d = matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D);
+    let is_3d = target == TexTarget::Color3D;
+    let (min_mip, max_mip) = if tic.texture_type == TextureType::Texture2DNoMipmap {
+        (0u32, 0u32)
+    } else {
+        let max_valid_mip = tic.max_mip_level;
+        let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
+        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
+            u32::from(tic.res_max_mip_level.min(max_valid_mip))
+        } else {
+            u32::from(max_valid_mip)
+        }
+        .max(min_m);
+        (min_m, max_m)
+    };
+    let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
+    let view_w = (tic.width >> min_mip).max(1);
+    let view_h = if is_1d {
+        1
+    } else {
+        (tic.height >> min_mip).max(1)
+    };
+    let view_d = if is_3d { (depth >> min_mip).max(1) } else { 1 };
+    validate_texture_view_geometry(
+        target,
+        false,
+        view_w,
+        view_h,
+        view_d,
+        array_layers,
+        mip_levels,
+        None,
+    )
+    .map_err(GpuExecError::InvalidSurface)?;
+    Ok(TicDecodedData {
+        vk_format: vk::Format::R8G8B8A8_UNORM,
+        is_bc: false,
+        aspect: vk::ImageAspectFlags::COLOR,
+        target,
+        width: view_w,
+        height: view_h,
+        depth: view_d,
+        array_layers,
+        mip_levels,
+        swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+        mip_regions: Vec::new(),
+        guest_footprint: 0,
+        guest_ranges: Vec::new(),
+        content_id: 0,
+        pixels: Arc::from([]),
+    })
+}
+
 fn read_tic_texture_data_with_reader(
     tic: &TicDescriptor,
     turing_gob_swap: bool,
@@ -2778,6 +2850,11 @@ pub(crate) fn retarget_decoded_texture(
 fn keep_first_layers(decoded: &mut TicDecodedData, kept: u32) -> Option<()> {
     let layers = usize::try_from(decoded.array_layers).ok()?;
     let kept_layers = usize::try_from(kept).ok()?;
+    if decoded.mip_regions.is_empty() && decoded.pixels.is_empty() {
+        decoded.array_layers = kept;
+        decoded.guest_ranges.truncate(kept_layers);
+        return Some(());
+    }
     let mut ends: Vec<usize> = decoded
         .mip_regions
         .iter()
@@ -3222,7 +3299,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
         }
         let tic = TicDescriptor::decode(header_words)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
-        if tic.address.get() == 0
+        if (!tex.query_only && tic.address.get() == 0)
             || tic.width == 0
             || tic.height == 0
             || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
@@ -3233,6 +3310,41 @@ fn fetch_maxwell_textures_2d_inner_diag(
             out.push(make_null_decoded_texture_2d(
                 stage, slot, tex.target, sampler,
             ));
+            continue;
+        }
+        if tex.query_only {
+            let decoded = decode_tic_metadata_only(&tic)?;
+            let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
+                if let Some(c) = null_tex_counter {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                out.push(make_null_decoded_texture_2d(
+                    stage, slot, tex.target, sampler,
+                ));
+                continue;
+            };
+            out.push(DecodedTexture2d {
+                stage,
+                slot,
+                width: decoded.width,
+                height: decoded.height,
+                depth: decoded.depth,
+                array_layers: decoded.array_layers,
+                mip_levels: decoded.mip_levels,
+                target: decoded.target,
+                format: PixelFormat::Rgba8Unorm,
+                vk_format: decoded.vk_format,
+                is_bc: false,
+                aspect: decoded.aspect,
+                swizzle: decoded.swizzle,
+                mip_regions: Vec::new(),
+                normalized_coords: tic.normalized_coords,
+                guest_range: None,
+                guest_ranges: Vec::new(),
+                content_id: 0,
+                pixels: Arc::from([]),
+                sampler,
+            });
             continue;
         }
         if let Some(res_ctx) = resident_ctx.as_deref_mut()
@@ -12963,6 +13075,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset,
             target: TexTarget::Color2D,
+            query_only: false,
         };
 
         let decoded = fetch_maxwell_textures_2d(
@@ -14034,6 +14147,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: off,
                 target: TexTarget::Color2D,
+                query_only: false,
             }]
         };
 
@@ -14099,6 +14213,7 @@ mod tests {
                         cbuf_binding: None,
                         cbuf_byte_offset: 0,
                         target: TexTarget::Color2D,
+                        query_only: false,
                     }],
                     &cbufs,
                     0,
@@ -14119,6 +14234,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &cbufs,
             0,
@@ -14143,6 +14259,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &cbufs,
             0,
@@ -14171,6 +14288,7 @@ mod tests {
                         cbuf_binding: None,
                         cbuf_byte_offset: 0,
                         target: TexTarget::Color2D,
+                        query_only: false,
                     }],
                     &cbufs,
                     0,
@@ -15663,6 +15781,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "existing B3/B4/ZETA fail-closed test grew 3 lines from Texture2dBinding::query_only"
+    )]
     fn unit_b3_b4_and_zeta_helpers_fail_closed() {
         let mut bus = SparseBus::default();
         let (cb_va, header_va, sampler_va, tex_va) = (0x1000u64, 0x2000u64, 0x3000u64, 0x4000u64);
@@ -15693,6 +15815,7 @@ mod tests {
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
+                    query_only: false,
                 }],
                 &cbufs,
                 18,
@@ -15740,6 +15863,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &cbufs,
             0,
@@ -15762,6 +15886,7 @@ mod tests {
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
+                    query_only: false,
                 }],
                 &cbufs,
                 0,
@@ -20085,6 +20210,7 @@ mod tests {
                 cbuf_binding: Some(2),
                 cbuf_byte_offset: 4,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &cbufs,
             0,
@@ -20110,6 +20236,7 @@ mod tests {
                     cbuf_binding: Some(1),
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
+                    query_only: false,
                 }],
                 &cbufs,
                 0,
@@ -20128,6 +20255,7 @@ mod tests {
                     cbuf_binding: Some(18),
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
+                    query_only: false,
                 }],
                 &cbufs,
                 0,
@@ -24996,6 +25124,7 @@ mod tests {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &[Some(Maxwell3dConstBufferBinding {
                 address: GpuVAddr::new(cb_va),
@@ -25605,6 +25734,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let mut tex_pool = cmd.tic_pool;
         tex_pool.limit = 2;
@@ -26517,6 +26647,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let header_pool = Maxwell3dDescriptorPool {
             address: GpuVAddr::new(header_va),
@@ -28095,6 +28226,7 @@ mod tests {
             cbuf_binding: Some(0),
             cbuf_byte_offset: 0,
             target: viberden_shader::TexTarget::Color2D,
+            query_only: false,
         }];
         let mut cbufs = [None; 16];
         cbufs[0] = Some(Maxwell3dConstBufferBinding {
@@ -30440,6 +30572,7 @@ mod tests {
                 cbuf_binding: Some(26),
                 cbuf_byte_offset: 0x10,
                 target: TexTarget::Color2D,
+                query_only: false,
             }],
             &[None; 18],
             Some(&rt),

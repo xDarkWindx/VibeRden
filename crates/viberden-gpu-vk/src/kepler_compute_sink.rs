@@ -41,8 +41,8 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
     ShaderDumpTarget, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc, TicDecodedData,
     build_sampler_from_tsc, check_surface_limit, compute_block_linear_mip_layout,
-    fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles, fetch_stage_ssbos,
-    find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
+    decode_tic_metadata_only, fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles,
+    fetch_stage_ssbos, find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
     record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
     trim_overcap_ssbo_cluster_tails,
@@ -862,6 +862,7 @@ struct ComputeSampledTextureReq {
     swizzle: [vk::ComponentSwizzle; 4],
     mip_regions: Vec<Maxwell3dMipCopyRegion>,
     pixels: Vec<u8>,
+    metadata_only: bool,
     sampler: Maxwell3dSamplerConfig,
 }
 
@@ -1163,6 +1164,7 @@ fn make_null_compute_texture(
             buffer_image_height: 0,
         }],
         pixels,
+        metadata_only: false,
         sampler,
     }
 }
@@ -1308,7 +1310,7 @@ fn fetch_compute_textures_2d_inner(
         }
         let tic = TicDescriptor::decode(tic_words)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor"))?;
-        if tic.address.get() == 0
+        if (!tex.query_only && tic.address.get() == 0)
             || tic.width == 0
             || tic.height == 0
             || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
@@ -1317,6 +1319,46 @@ fn fetch_compute_textures_2d_inner(
                 *c = c.saturating_add(1);
             }
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
+            continue;
+        }
+        if tex.query_only {
+            // `TXQ` (`OpImageQuerySizeLod` / `OpImageQueryLevels`) only inspects image metadata:
+            // skip guest texel reads and omit from writable-alias checks so `imageSize(dst)` on a
+            // writable storage image never causes a false alias rejection.
+            let decoded = decode_tic_metadata_only(&tic)?;
+            if let Err(err) = validate_compute_tic_view(&tic, &decoded) {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format_compute_tic_view_diagnostic(
+                        "sampled_texture_query_only",
+                        &tic,
+                        &decoded,
+                    ));
+                }
+                return Err(err);
+            }
+            let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
+                if let Some(c) = null_tex_counter.as_deref_mut() {
+                    *c = c.saturating_add(1);
+                }
+                reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
+                continue;
+            };
+            reqs.push(ComputeSampledTextureReq {
+                binding: tex.binding,
+                target: decoded.target,
+                vk_format: decoded.vk_format,
+                aspect: decoded.aspect,
+                width: decoded.width,
+                height: decoded.height,
+                depth: decoded.depth,
+                array_layers: decoded.array_layers,
+                mip_levels: decoded.mip_levels,
+                swizzle: decoded.swizzle,
+                mip_regions: Vec::new(),
+                pixels: Vec::new(),
+                metadata_only: true,
+                sampler,
+            });
             continue;
         }
         if !tic.normalized_coords {
@@ -1419,6 +1461,7 @@ fn fetch_compute_textures_2d_inner(
             swizzle: decoded.swizzle,
             mip_regions: decoded.mip_regions,
             pixels: decoded.pixels.to_vec(),
+            metadata_only: false,
             sampler,
         });
     }
@@ -1991,7 +2034,7 @@ struct TransientImage {
     memory: vk::DeviceMemory,
     view: vk::ImageView,
     sampler: Option<vk::Sampler>,
-    staging: VkBufferEntry,
+    staging: Option<VkBufferEntry>,
     aspect: vk::ImageAspectFlags,
     width: u32,
     height: u32,
@@ -2001,6 +2044,7 @@ struct TransientImage {
     mip_regions: Vec<Maxwell3dMipCopyRegion>,
     binding: u32,
     writable: bool,
+    metadata_only: bool,
     byte_len: usize,
 }
 
@@ -2018,7 +2062,9 @@ impl TransientImage {
             // SAFETY: `image` destroyed; `memory` belongs to `dev`.
             unsafe { dev.free_memory(self.memory, None) };
         }
-        self.staging.destroy(ctx);
+        if let Some(staging) = self.staging {
+            staging.destroy(ctx);
+        }
     }
 }
 
@@ -2038,6 +2084,7 @@ struct TransientImageDesc<'a> {
     pixels: &'a [u8],
     binding: u32,
     writable: bool,
+    metadata_only: bool,
 }
 
 fn create_general_image_and_mem(
@@ -2157,31 +2204,35 @@ fn create_transient_image(
     } else {
         None
     };
-    let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
-    let staging = match if desc.writable {
-        VkBufferEntry::create_readback(ctx, staging_len, STAGING_BUF_USAGE)
+    let staging = if desc.metadata_only {
+        None
     } else {
-        VkBufferEntry::create(
-            ctx,
-            staging_len,
-            STAGING_BUF_USAGE,
-            HOST_VISIBLE_COHERENT,
-            true,
-        )
-    } {
-        Ok(b) => b,
-        Err(e) => {
-            if let Some(s) = sampler {
-                // SAFETY: Roll back sampler on error.
-                unsafe { dev.destroy_sampler(s, None) };
+        let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
+        match if desc.writable {
+            VkBufferEntry::create_readback(ctx, staging_len, STAGING_BUF_USAGE)
+        } else {
+            VkBufferEntry::create(
+                ctx,
+                staging_len,
+                STAGING_BUF_USAGE,
+                HOST_VISIBLE_COHERENT,
+                true,
+            )
+        } {
+            Ok(b) => Some(b),
+            Err(e) => {
+                if let Some(s) = sampler {
+                    // SAFETY: Roll back sampler on error.
+                    unsafe { dev.destroy_sampler(s, None) };
+                }
+                // SAFETY: Roll back view, image, memory on error.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: View was just destroyed.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: Image was just destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(e);
             }
-            // SAFETY: Roll back view, image, memory on error.
-            unsafe { dev.destroy_image_view(view, None) };
-            // SAFETY: View was just destroyed.
-            unsafe { dev.destroy_image(image, None) };
-            // SAFETY: Image was just destroyed.
-            unsafe { dev.free_memory(memory, None) };
-            return Err(e);
         }
     };
     let ti = TransientImage {
@@ -2199,9 +2250,12 @@ fn create_transient_image(
         mip_regions: desc.mip_regions.to_vec(),
         binding: desc.binding,
         writable: desc.writable,
+        metadata_only: desc.metadata_only,
         byte_len: desc.pixels.len(),
     };
-    if let Err(e) = ti.staging.write_host(ctx, desc.pixels) {
+    if let Some(staging) = ti.staging.as_ref()
+        && let Err(e) = staging.write_host(ctx, desc.pixels)
+    {
         ti.destroy(ctx);
         return Err(e);
     }
@@ -2338,6 +2392,30 @@ impl ComputeWorker {
                 )
             }))
         {
+            if img.metadata_only {
+                // Query-only (`TXQ`) image: transition directly to `SHADER_READ_ONLY_OPTIMAL`
+                // without staging buffer allocation or texel copy.
+                cmd_image_layout_barrier(
+                    dev,
+                    cmd,
+                    img.image,
+                    ImageBarrierSpec {
+                        old_layout: vk::ImageLayout::UNDEFINED,
+                        new_layout: final_layout,
+                        src_stage: vk::PipelineStageFlags::TOP_OF_PIPE,
+                        src_access: vk::AccessFlags::empty(),
+                        dst_stage: vk::PipelineStageFlags::COMPUTE_SHADER,
+                        dst_access: final_access,
+                        aspect: img.aspect,
+                        mip_levels: img.mip_levels,
+                        array_layers: img.array_layers,
+                    },
+                );
+                continue;
+            }
+            let Some(staging) = img.staging.as_ref() else {
+                continue;
+            };
             cmd_image_layout_barrier(
                 dev,
                 cmd,
@@ -2391,11 +2469,11 @@ impl ComputeWorker {
                     })
                     .collect()
             };
-            // SAFETY: `cmd` is recording; `img.staging.buffer` and `img.image` are valid.
+            // SAFETY: `cmd` is recording; `staging.buffer` and `img.image` are valid.
             unsafe {
                 dev.cmd_copy_buffer_to_image(
                     cmd,
-                    img.staging.buffer,
+                    staging.buffer,
                     img.image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &copies,
@@ -2426,6 +2504,9 @@ impl ComputeWorker {
         state: &TransientDispatchState,
     ) {
         for img in state.storage_imgs.iter().filter(|i| i.writable) {
+            let Some(staging) = img.staging.as_ref() else {
+                continue;
+            };
             cmd_image_layout_barrier(
                 dev,
                 cmd,
@@ -2454,13 +2535,13 @@ impl ComputeWorker {
                     height: img.height,
                     depth: img.depth,
                 });
-            // SAFETY: `cmd` is recording; `img.image` and `img.staging.buffer` are valid.
+            // SAFETY: `cmd` is recording; `img.image` and `staging.buffer` are valid.
             unsafe {
                 dev.cmd_copy_image_to_buffer(
                     cmd,
                     img.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    img.staging.buffer,
+                    staging.buffer,
                     std::slice::from_ref(&region),
                 );
             }
@@ -2629,8 +2710,10 @@ impl ComputeWorker {
         }
         let mut img_out = Vec::new();
         for img in &state.storage_imgs {
-            if img.writable {
-                match img.staging.read_host(&self.ctx, img.byte_len) {
+            if img.writable
+                && let Some(staging) = img.staging.as_ref()
+            {
+                match staging.read_host(&self.ctx, img.byte_len) {
                     Ok(bytes) => img_out.push((img.binding, bytes)),
                     Err(e) => {
                         state.destroy(&self.ctx);
@@ -2755,6 +2838,7 @@ impl ComputeWorker {
                     pixels: &img.pixels,
                     binding: img.binding,
                     writable: img.writable,
+                    metadata_only: false,
                 },
             )?;
             state.storage_imgs.push(ti);
@@ -2778,6 +2862,7 @@ impl ComputeWorker {
                     pixels: &tex.pixels,
                     binding: tex.binding,
                     writable: false,
+                    metadata_only: tex.metadata_only,
                 },
             )?;
             state.sampled_imgs.push(ti);
@@ -4342,6 +4427,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let limits = ComputeDeviceLimits::default();
         let (fetched_via, tex_ranges) =
@@ -4696,6 +4782,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let handle_tic0_tsc1: u32 = 1 << 20;
         let cb_ind = vec![(
@@ -5212,6 +5299,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let cb_unnorm = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
         assert_eq!(
@@ -5356,6 +5444,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let limits = ComputeDeviceLimits::default();
         // Compressed sampled textures (ASTC -> RGBA8 decode) are now supported in compute;
@@ -5410,6 +5499,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: bad_target,
+                query_only: false,
             };
             assert_eq!(
                 fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap_err(),
@@ -5426,6 +5516,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::ColorArray2D,
+            query_only: false,
         };
         let (arr_reqs, _) = fetch_compute_textures_2d(&[arr_tex], &cb0, &snap, &limits, &mut bus)
             .expect("Color2D TIC -> ColorArray2D retarget must succeed");
@@ -5438,6 +5529,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color3D,
+            query_only: false,
         };
         let (reqs_3d, _) = fetch_compute_textures_2d(&[tex_3d], &cb0, &snap, &limits, &mut bus)
             .expect("incompatible Color2D TIC -> Color3D falls back to null 3D texture");
@@ -5450,6 +5542,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let (reqs, _) = fetch_compute_textures_2d(&[ok_tex], &cb0, &snap, &limits, &mut bus)
             .expect("Color2D shader + 2D TIC control must succeed");
@@ -6094,24 +6187,28 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             },
             Texture2dBinding {
                 binding: 97,
                 cbuf_binding: None,
                 cbuf_byte_offset: 4,
                 target: TexTarget::ColorArray2D,
+                query_only: false,
             },
             Texture2dBinding {
                 binding: 98,
                 cbuf_binding: None,
                 cbuf_byte_offset: 8,
                 target: TexTarget::Color3D,
+                query_only: false,
             },
             Texture2dBinding {
                 binding: 99,
                 cbuf_binding: None,
                 cbuf_byte_offset: 12,
                 target: TexTarget::Color2D,
+                query_only: false,
             },
         ];
         let mut diag: Option<String> = None;
@@ -6499,6 +6596,7 @@ mod tests {
                     pixels: &req.pixels,
                     binding: req.binding,
                     writable: req.writable,
+                    metadata_only: false,
                 },
             )
             .unwrap();
@@ -6613,6 +6711,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: slot * 4,
                 target,
+                query_only: false,
             };
             fetch_compute_textures_2d(&[b], &cbufs, &snap, &limits, bus)
                 .unwrap()
@@ -6763,6 +6862,7 @@ mod tests {
             cbuf_binding: None,
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
+            query_only: false,
         };
         let err = fetch_compute_textures_2d_with_counter(
             &[tex_b],
@@ -6813,5 +6913,166 @@ mod tests {
         assert!(msg.contains("dims=64x32x1"), "msg={msg}");
         assert!(msg.contains("res_mips=1..=2"), "msg={msg}");
         assert!(msg.contains("base_layer=2"), "msg={msg}");
+    }
+
+    #[test]
+    fn probe29_compute_txq_query_only_same_tic_as_writable_sust_vk() {
+        let mut bus = SparseBus::default();
+        let prog_va = 0x0010_0000u64;
+        let cb_va = 0x0020_0000u64;
+        let ssbo_va = 0x0030_0000u64;
+        let header_va = 0x0040_0000u64;
+        let sampler_va = 0x0050_0000u64;
+        let img_va = 0x0060_0000u64;
+
+        // 1) Verify `query_only: true` reads ZERO guest texel bytes (unmapped texel VA succeeds!)
+        //    and produces ZERO alias ranges.
+        let unmapped_va = 0x0090_0000u64;
+        bus.map_zero(header_va, 0x1000);
+        bus.map_zero(sampler_va, 0x1000);
+        let tic_unmapped = make_pitch_rgba8_tic(unmapped_va, 128, 64, 512);
+        let mut tic_raw = [0u8; 32];
+        for (i, w) in tic_unmapped.iter().enumerate() {
+            tic_raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(header_va + 32, &tic_raw); // TIC slot 1
+
+        // 2) Live Vulkan 1.3 VL compute dispatch executing BOTH:
+        //    - `TXQ.B` (bindless on `c[0][0xe8]` -> `query_only: true`) reading `(width, height)`
+        //      and storing them to SSBO (`STG.E`), AND
+        //    - `SUST.P.2D` (bound at `0xe8 / 4 = 0x3a` -> `cb=0:0xe8`, EXACT SAME TIC slot 0!)
+        //      writing RGBA pixel `(1.0, 0.5, 0.25, 1.0)` to `(0, 0)` of the 12x8 Pitch RGBA8 image!
+        let enc_ldc32 = |dest: u8, bank: u8, byte_off: u16| -> u64 {
+            (0xEF90u64 << 48)
+                | (4u64 << 48) // U32
+                | (u64::from(bank & 0x1F) << 36)
+                | (u64::from(byte_off) << 20)
+                | PRED_PT
+                | (255u64 << 8)
+                | u64::from(dest)
+        };
+        let enc_txq_b_dims = |dest: u8, handle_reg: u8, mask: u8| -> u64 {
+            (0xDF50u64 << 48)
+                | (u64::from(mask & 0xF) << 31)
+                | (1u64 << 22) // Dimension mode
+                | PRED_PT
+                | (u64::from(handle_reg) << 8)
+                | u64::from(dest)
+        };
+
+        let code = pack_bundles(&[
+            // R0:R1 = 64-bit SSBO pointer from c[0][0x00]
+            enc_ldc64(0, 0, 0x00),
+            // R2 = bindless texture handle from c[0][0xe8], R3 = lod 0
+            enc_ldc32(2, 0, 0xE8),
+            enc_mov32i(3, 0),
+            // R4, R5 = TXQ.B(handle=R2, lod=R3, mask=0x3 -> width, height)
+            enc_txq_b_dims(4, 2, 0x3),
+            // Write queried width & height into SSBO[0] and SSBO[4]
+            enc_stg_e_u32(4, 0, 0),
+            enc_stg_e_u32(5, 0, 4),
+            // R6 = 0, R7 = 0 (coord 0, 0); R8..R11 = (1.0, 0.5, 0.25, 1.0)
+            enc_mov32i(6, 0),
+            enc_mov32i(7, 0),
+            enc_mov32i(8, 1.0f32.to_bits()),
+            enc_mov32i(9, 0.5f32.to_bits()),
+            enc_mov32i(10, 0.25f32.to_bits()),
+            enc_mov32i(11, 1.0f32.to_bits()),
+            // SUST.P.2D at bound offset 0x3a (0x3a * 4 = 0xe8, exact same handle as TXQ.B!)
+            enc_sust_p_2d_bound(8, 6, 0xE8 / 4),
+            enc_exit(),
+        ]);
+
+        let img_w = 12u32;
+        let img_h = 8u32;
+        let pitch = 64u32; // >= 12 * 4 = 48, 32-byte aligned
+        let tic0 = make_pitch_rgba8_tic(img_va, img_w, img_h, pitch);
+        let mut slot0_raw = [0u8; 32];
+        for (i, w) in tic0.iter().enumerate() {
+            slot0_raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(header_va, &slot0_raw); // TIC slot 0
+        bus.map_zero(img_va, usize::try_from(pitch * img_h).unwrap());
+        bus.map_zero(ssbo_va, 64);
+        bus.write_bytes(prog_va, &code);
+
+        // Constant buffer 0: [0x00..0x08] = ssbo_va, [0xe8..0xec] = TIC index 0.
+        let mut cb0 = vec![0u8; 0x100];
+        cb0[0x00..0x08].copy_from_slice(&ssbo_va.to_le_bytes());
+        cb0[0xE8..0xEC].copy_from_slice(&0u32.to_le_bytes());
+        bus.write_bytes(cb_va, &cb0);
+
+        let mut qmd = sample_qmd([1, 1, 1], [1, 1, 1], 0);
+        qmd.constant_buffers[0] = QmdConstBuffer {
+            valid: true,
+            address: GpuVAddr::new(cb_va),
+            size: 0x100,
+        };
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(prog_va),
+            qmd,
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 8,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(sampler_va),
+                limit: 8,
+            },
+            local_memory_base: GpuVAddr::ZERO,
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        };
+
+        // Also check direct fetch of unmapped query_only TIC slot 1 returns exact metadata & 0 ranges.
+        let qo_cb = vec![(ShaderStage::Compute, 0u32, 1u32.to_le_bytes().to_vec())];
+        let qo_binding = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+            query_only: true,
+        };
+        let (qo_reqs, qo_ranges) = fetch_compute_textures_2d(
+            &[qo_binding],
+            &qo_cb,
+            &snap,
+            &ComputeDeviceLimits::default(),
+            &mut bus,
+        )
+        .expect("query_only TIC must succeed without reading unmapped texel memory");
+        assert_eq!(qo_ranges.len(), 0);
+        assert_eq!(qo_reqs.len(), 1);
+        assert!(qo_reqs[0].metadata_only);
+        assert_eq!((qo_reqs[0].width, qo_reqs[0].height), (128, 64));
+        assert_eq!(qo_reqs[0].pixels.len(), 0);
+
+        // Now run the full live Vulkan VL dispatch with TXQ.B + writable SUST on the SAME handle!
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: true,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.dispatch(&snap, &mut bus).unwrap();
+        assert_eq!(sink.dispatches_executed(), 1);
+        assert_eq!(sink.ssbo_alias_rejects(), 0);
+        assert_eq!(sink.last_vk_error(), None);
+
+        // Verify TXQ.B wrote exact (width=12, height=8) to SSBO.
+        let out_w = u32::from_le_bytes(bus.read_bytes(ssbo_va, 4).try_into().unwrap());
+        let out_h = u32::from_le_bytes(bus.read_bytes(ssbo_va + 4, 4).try_into().unwrap());
+        assert_eq!((out_w, out_h), (img_w, img_h));
+
+        // Verify SUST wrote expected RGBA8 pixel to (0, 0) in guest memory.
+        let px = bus.read_bytes(img_va, 4);
+        assert_eq!(px[0], 255);
+        assert!((127..=128).contains(&px[1]), "g={}", px[1]);
+        assert!((63..=64).contains(&px[2]), "b={}", px[2]);
+        assert_eq!(px[3], 255);
+
+        let report = sink.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(report.warning_count, 0, "{:?}", report.messages);
     }
 }

@@ -6028,7 +6028,7 @@ struct FusedDsUpload {
 
 struct FusedTexUpload {
     image: vk::Image,
-    staging_idx: usize,
+    staging_idx: Option<usize>,
     aspect: vk::ImageAspectFlags,
     mip_levels: u32,
     array_layers: u32,
@@ -6966,8 +6966,7 @@ impl Maxwell3dVkSession {
                 | ShaderStage::Geometry
                 | ShaderStage::Fragment
         ) || slot >= MAX_TEXTURE_2D_SLOTS
-            || upload.data.is_empty()
-            || upload.mip_regions.is_empty()
+            || (upload.data.is_empty() != upload.mip_regions.is_empty())
         {
             return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
         }
@@ -7169,6 +7168,7 @@ impl Maxwell3dVkSession {
             }
         }
 
+        let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
         let data_len = u64::try_from(upload.data.len())
             .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
@@ -7183,31 +7183,40 @@ impl Maxwell3dVkSession {
                     return Err(e);
                 }
             };
-            let staging =
-                match VkBufferEntry::create(ctx, data_len, BufUse::TRANSFER_SRC, host_flags, false)
-                {
+            let staging = if metadata_only {
+                None
+            } else {
+                let buf = match VkBufferEntry::create(
+                    ctx,
+                    data_len,
+                    BufUse::TRANSFER_SRC,
+                    host_flags,
+                    false,
+                ) {
                     Ok(buf) => buf,
                     Err(e) => {
                         tex.destroy(dev);
                         return Err(e);
                     }
                 };
-            if let Err(e) = staging.write_host(ctx, upload.data) {
-                staging.destroy(ctx);
-                tex.destroy(dev);
-                return Err(e);
-            }
+                if let Err(e) = buf.write_host(ctx, upload.data) {
+                    buf.destroy(ctx);
+                    tex.destroy(dev);
+                    return Err(e);
+                }
+                Some(buf)
+            };
             (tex, view, staging)
         };
         let copy_res = self.record_and_submit_tex_upload(
             tex.image,
-            &staging,
+            staging.as_ref(),
             upload.aspect,
             upload.mip_levels,
             upload.array_layers,
             &upload.mip_regions,
         );
-        if let Some(ctx) = self.context.as_ref() {
+        if let (Some(ctx), Some(staging)) = (self.context.as_ref(), staging) {
             staging.destroy(ctx);
         }
         if let Err(e) = copy_res {
@@ -7244,7 +7253,7 @@ impl Maxwell3dVkSession {
     fn record_and_submit_tex_upload(
         &mut self,
         image: vk::Image,
-        staging: &VkBufferEntry,
+        staging: Option<&VkBufferEntry>,
         aspect: vk::ImageAspectFlags,
         mip_levels: u32,
         array_layers: u32,
@@ -7261,45 +7270,57 @@ impl Maxwell3dVkSession {
                 base_array_layer: 0,
                 layer_count: array_layers,
             };
-            cmd_image_barrier_range(
-                dev,
-                cb,
-                image,
-                full_range,
-                Lay::UNDEFINED,
-                Lay::TRANSFER_DST_OPTIMAL,
-            );
-            let copies: Vec<vk::BufferImageCopy> = regions
-                .iter()
-                .map(|r| {
-                    vk::BufferImageCopy::default()
-                        .buffer_offset(r.buffer_offset)
-                        .buffer_row_length(r.buffer_row_length)
-                        .buffer_image_height(r.buffer_image_height)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: aspect,
-                            mip_level: r.mip_level,
-                            base_array_layer: 0,
-                            layer_count: array_layers,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: r.width,
-                            height: r.height,
-                            depth: r.depth,
-                        })
-                })
-                .collect();
-            // SAFETY: `staging.buffer` holds all mip regions and `image` is in `TRANSFER_DST_OPTIMAL`.
-            unsafe {
-                dev.cmd_copy_buffer_to_image(
+            if let Some(staging) = staging {
+                cmd_image_barrier_range(
+                    dev,
                     cb,
-                    staging.buffer,
                     image,
+                    full_range,
+                    Lay::UNDEFINED,
                     Lay::TRANSFER_DST_OPTIMAL,
-                    &copies,
+                );
+                let copies: Vec<vk::BufferImageCopy> = regions
+                    .iter()
+                    .map(|r| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(r.buffer_offset)
+                            .buffer_row_length(r.buffer_row_length)
+                            .buffer_image_height(r.buffer_image_height)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: aspect,
+                                mip_level: r.mip_level,
+                                base_array_layer: 0,
+                                layer_count: array_layers,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: r.width,
+                                height: r.height,
+                                depth: r.depth,
+                            })
+                    })
+                    .collect();
+                // SAFETY: `staging.buffer` holds all mip regions and `image` is in `TRANSFER_DST_OPTIMAL`.
+                unsafe {
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        staging.buffer,
+                        image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &copies,
+                    );
+                }
+                cmd_tex_to_shader_read_range(dev, cb, image, full_range);
+            } else {
+                // Metadata-only (`TXQ` query-only) image: transition directly without staging copy.
+                cmd_image_barrier_range(
+                    dev,
+                    cb,
+                    image,
+                    full_range,
+                    Lay::UNDEFINED,
+                    Lay::SHADER_READ_ONLY_OPTIMAL,
                 );
             }
-            cmd_tex_to_shader_read_range(dev, cb, image, full_range);
         }
         self.submit_and_wait(cb)
     }
@@ -9463,6 +9484,7 @@ impl Maxwell3dVkSession {
                 );
                 continue;
             }
+            let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
             let data_len = u64::try_from(upload.data.len())
                 .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
             let (tex, view, staging) = {
@@ -9476,29 +9498,37 @@ impl Maxwell3dVkSession {
                         return Err(e);
                     }
                 };
-                let staging = match VkBufferEntry::create(
-                    ctx,
-                    data_len,
-                    BufUse::TRANSFER_SRC,
-                    host_flags,
-                    false,
-                ) {
-                    Ok(buf) => buf,
-                    Err(e) => {
+                let staging = if metadata_only {
+                    None
+                } else {
+                    let buf = match VkBufferEntry::create(
+                        ctx,
+                        data_len,
+                        BufUse::TRANSFER_SRC,
+                        host_flags,
+                        false,
+                    ) {
+                        Ok(buf) => buf,
+                        Err(e) => {
+                            tex.destroy(dev);
+                            return Err(e);
+                        }
+                    };
+                    if let Err(e) = buf.write_host(ctx, upload.data) {
+                        buf.destroy(ctx);
                         tex.destroy(dev);
                         return Err(e);
                     }
+                    Some(buf)
                 };
-                if let Err(e) = staging.write_host(ctx, upload.data) {
-                    staging.destroy(ctx);
-                    tex.destroy(dev);
-                    return Err(e);
-                }
                 (tex, view, staging)
             };
             let image = tex.image;
-            let staging_idx = transient.tex_stagings.len();
-            transient.tex_stagings.push(staging);
+            let staging_idx = staging.map(|buf| {
+                let idx = transient.tex_stagings.len();
+                transient.tex_stagings.push(buf);
+                idx
+            });
             if content_id != 0 {
                 transient.pending_textures.push((res_key, tex));
             } else {
@@ -9796,10 +9826,6 @@ impl Maxwell3dVkSession {
         transient: &DrawTransient,
     ) -> Res<()> {
         for up in tex_uploads {
-            let staging = transient
-                .tex_stagings
-                .get(up.staging_idx)
-                .ok_or_else(finished_err)?;
             let full_range = vk::ImageSubresourceRange {
                 aspect_mask: up.aspect,
                 base_mip_level: 0,
@@ -9807,6 +9833,22 @@ impl Maxwell3dVkSession {
                 base_array_layer: 0,
                 layer_count: up.array_layers,
             };
+            let Some(staging_idx) = up.staging_idx else {
+                // Metadata-only (`TXQ` query-only) image: transition directly without staging copy.
+                cmd_image_barrier_range(
+                    dev,
+                    cb,
+                    up.image,
+                    full_range,
+                    Lay::UNDEFINED,
+                    Lay::SHADER_READ_ONLY_OPTIMAL,
+                );
+                continue;
+            };
+            let staging = transient
+                .tex_stagings
+                .get(staging_idx)
+                .ok_or_else(finished_err)?;
             cmd_image_barrier_range(
                 dev,
                 cb,

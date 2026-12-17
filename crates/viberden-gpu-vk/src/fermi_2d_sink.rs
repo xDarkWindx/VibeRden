@@ -245,11 +245,39 @@ pub(crate) fn compute_fermi2d_blit_regions(
     let src_row1 =
         i128::from(op.src_y0).saturating_add(off_row_end.saturating_mul(i128::from(op.dv_dy)));
 
-    let left_s = fixed_32_32_to_i32_exact(src_col0, op.src.width)?;
-    let top_s = fixed_32_32_to_i32_exact(src_row0, op.src.height)?;
-    let right_s = fixed_32_32_to_i32_exact(src_col1, op.src.width)?;
-    let bottom_s = fixed_32_32_to_i32_exact(src_row1, op.src.height)?;
     let fixed_one = 1_i64 << 32;
+    let is_corner_point_1to1 = op.origin == Fermi2dOrigin::Corner
+        && op.filter == Fermi2dFilter::Point
+        && op.du_dx == fixed_one
+        && op.dv_dy == fixed_one;
+    let (left_s, top_s, right_s, bottom_s) = if is_corner_point_1to1 {
+        // For `origin == Corner`, `filter == Point`, `du_dx == dv_dy == 1.0`, Tegra hardware
+        // evaluates `floor(src0 + k) = (src0 >> 32) + k` for any non-negative fractional offset in
+        // `[0, 1)`. NVN/Vulkan drivers emit `src0 = N + 0.5` (`0x8000_0000`) for exact 1:1 pixel
+        // copies, which is bit-exact with `vkCmdBlitImage(VK_FILTER_NEAREST)` over integer
+        // `[left_s, right_s] x [top_s, bottom_s]`.
+        let to_floor_i32 = |val: i128, max_dim: u32| -> Result<i32, GpuExecError> {
+            let int_part = val >> 32;
+            if val < 0 || int_part < 0 || int_part > i128::from(max_dim) {
+                return Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"));
+            }
+            i32::try_from(int_part)
+                .map_err(|_| GpuExecError::InvalidSurface("fermi2d_coord_overflow"))
+        };
+        (
+            to_floor_i32(src_col0, op.src.width)?,
+            to_floor_i32(src_row0, op.src.height)?,
+            to_floor_i32(src_col1, op.src.width)?,
+            to_floor_i32(src_row1, op.src.height)?,
+        )
+    } else {
+        (
+            fixed_32_32_to_i32_exact(src_col0, op.src.width)?,
+            fixed_32_32_to_i32_exact(src_row0, op.src.height)?,
+            fixed_32_32_to_i32_exact(src_col1, op.src.width)?,
+            fixed_32_32_to_i32_exact(src_row1, op.src.height)?,
+        )
+    };
     if op.origin == Fermi2dOrigin::Corner && (op.du_dx != fixed_one || op.dv_dy != fixed_one) {
         return Err(GpuExecError::UnsupportedOp {
             op: "fermi2d_corner_scaled_unsupported",
@@ -1494,9 +1522,11 @@ mod tests {
             Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
         );
 
-        // [B2] Fractional 32.32 src coords, negative step (flip), Corner+Bilinear, and cross-class
-        // format pairs all fail closed (no silent truncation/clamp, VUID-00229/00230/00231).
+        // [B2] Fractional 32.32 src coords (for Center or scaled blits), negative step (flip),
+        // Corner+Bilinear, and cross-class format pairs all fail closed (no silent truncation/clamp,
+        // VUID-00229/00230/00231).
         let mut frac = base_op(surf, surf);
+        frac.origin = Fermi2dOrigin::Center;
         frac.src_x0 = 0x8000_0000; // 0.5
         assert_eq!(
             compute_fermi2d_blit_regions(&frac),
@@ -2230,5 +2260,274 @@ mod tests {
                 op: "fermi2d_format"
             })
         ));
+    }
+
+    #[test]
+    fn probe29_fermi2d_corner_point_1to1_fractional_coords_and_resident_eligibility() {
+        use crate::{VkMaxwell3dSink, VkMaxwell3dSinkConfig};
+        use viberden_policy::GpuResidencyMode;
+
+        let surf = Fermi2dSurface {
+            address: GpuVAddr::new(0x1_0000),
+            format: 0xE5, // R8G8B8A8/A8R8G8B8 linear/BL format used in NVN blits
+            width: 8,
+            height: 8,
+            depth: 1,
+            layer: 0,
+            layout: Fermi2dSurfaceLayout::Linear { pitch: 32 },
+        };
+
+        // 1) Full 1:1 Corner+Point copy with src0 = (0.5, 0.5) -> exact integer [0, 8] x [0, 8].
+        let mut op = base_op(surf, surf);
+        op.src_x0 = 0x8000_0000;
+        op.src_y0 = 0x8000_0000;
+        let (src_off, dst_off) = compute_fermi2d_blit_regions(&op).unwrap().unwrap();
+        assert_eq!((src_off[0].x, src_off[0].y, src_off[1].x, src_off[1].y), (0, 0, 8, 8));
+        assert_eq!((dst_off[0].x, dst_off[0].y, dst_off[1].x, dst_off[1].y), (0, 0, 8, 8));
+
+        // Both standalone VkFermi2dSink and resident VkMaxwell3dSink accept this blit.
+        let s2d = VkFermi2dSink::new(VkFermi2dSinkConfig::default());
+        assert!(s2d.can_execute_2d_blit(&op));
+        assert_eq!(s2d.explain_2d_blit_reject(&op), None);
+        let s3d = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+            residency_mode: GpuResidencyMode::Resident,
+            ..VkMaxwell3dSinkConfig::default()
+        });
+        assert!(s3d.can_execute_resident_2d_blit(&op));
+
+        // 2) Non-zero integer base (2.5, 1.5) + clip_rect intersecting dst_rect [1..5, 2..6] ->
+        //    off_start = (1, 2), off_end = (5, 6) => src = [3..7, 3..7], dst = [1..5, 2..6].
+        let mut clipped = base_op(surf, surf);
+        clipped.src_x0 = (2_i64 << 32) | 0x8000_0000;
+        clipped.src_y0 = (1_i64 << 32) | 0x8000_0000;
+        clipped.clip_rect = Some(Fermi2dRect {
+            x0: 1,
+            y0: 2,
+            x1: 5,
+            y1: 6,
+        });
+        let (c_src, c_dst) = compute_fermi2d_blit_regions(&clipped).unwrap().unwrap();
+        assert_eq!((c_src[0].x, c_src[0].y, c_src[1].x, c_src[1].y), (3, 3, 7, 7));
+        assert_eq!((c_dst[0].x, c_dst[0].y, c_dst[1].x, c_dst[1].y), (1, 2, 5, 6));
+
+        // 3) Center + 0.5 MUST still fail closed with `fermi2d_fractional_src_coord`.
+        let mut center_frac = op.clone();
+        center_frac.origin = Fermi2dOrigin::Center;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&center_frac),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_fractional_src_coord"
+            })
+        );
+
+        // 4) Scaled Corner + Point + 0.5 MUST still fail closed with `fermi2d_fractional_src_coord`.
+        let mut scaled_frac = op.clone();
+        scaled_frac.du_dx = 2_i64 << 32;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&scaled_frac),
+            Err(GpuExecError::UnsupportedOp {
+                op: "fermi2d_fractional_src_coord"
+            })
+        );
+
+        // 5) OOB Corner + Point + 0.5 (negative start or right > width) MUST fail closed with OOB.
+        let mut neg_frac = op.clone();
+        neg_frac.src_x0 = -0x8000_0000;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&neg_frac),
+            Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
+        );
+        let mut oob_frac = op;
+        oob_frac.src_x0 = (1_i64 << 32) | 0x8000_0000;
+        assert_eq!(
+            compute_fermi2d_blit_regions(&oob_frac),
+            Err(GpuExecError::InvalidSurface("fermi2d_src_coord_oob"))
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "differential Vulkan VL vs CPU oracle test for Linear and Turing BlockLinear Corner+Point 0.5 blits"
+    )]
+    fn probe29_fermi2d_corner_point_half_pixel_vk_vs_cpu_oracle_linear_and_turing_bl() {
+        use viberden_gpu_core::maxwell::{
+            FailClosed3dSink, FailClosedComputeSink, MaxwellChannelExecutor, fermi2d_reg,
+            swizzle_subrect_with_gob_swap,
+        };
+        use viberden_hw_spec::maxwell::MaxwellEngineClass;
+        use viberden_types::WorkSeq;
+
+        let hdr_inc = |subch: u32, method: u16, count: u32| -> u32 {
+            (1u32 << 29) | ((count & 0x1FFF) << 16) | ((subch & 7) << 13) | (u32::from(method) & 0x1FFF)
+        };
+        let gpfifo_entry = |va: u64, words: usize| -> u64 {
+            let len = u64::try_from(words).unwrap();
+            (va & 0x00FF_FFFF_FFFC) | (len << 42)
+        };
+
+        let pb_va = 0x0001_0000_u64;
+        let src_va = 0x0002_0000_u64;
+        let dst_va = 0x0004_0000_u64;
+        let width = 16_u32;
+        let height = 8_u32;
+        let row_bytes = width * 4;
+        let lin_len = usize::try_from(row_bytes * height).unwrap();
+        let src_linear: Vec<u8> = (0..lin_len)
+            .map(|i| u8::try_from((i.wrapping_mul(37).wrapping_add(19)) & 0xFF).unwrap())
+            .collect();
+
+        // 1) Linear -> Linear with origin=Corner (bit 0 = 1), filter=Point (bit 4 = 0),
+        //    du_dx = 1.0, dv_dy = 1.0, src0 = (0.5, 0.5) [frac = 0x8000_0000], format = 0xE5.
+        {
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(3, 0x0000, 1), MaxwellEngineClass::Fermi2d as u32]);
+            pb.push(hdr_inc(3, fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xE5, 1, 0, 1, 0, row_bytes, width, height, 0, u32::try_from(dst_va).unwrap(),
+            ]);
+            pb.push(hdr_inc(3, fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xE5, 1, 0, 1, 0, row_bytes, width, height, 0, u32::try_from(src_va).unwrap(),
+            ]);
+            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::OPERATION, 1), 3]);
+            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1), 0x01]);
+            pb.push(hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[
+                0, 0, width, height, 0, 1, 0, 1, 0x8000_0000, 0, 0x8000_0000, 0,
+            ]);
+            let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+            let mut bus_cpu = TestGpuBus::default();
+            bus_cpu.write_bytes(src_va, &src_linear);
+            bus_cpu.write_bytes(dst_va, &vec![0xAA_u8; lin_len]);
+            bus_cpu.write_bytes(pb_va, &pb_bytes);
+            let mut exec_cpu =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(1, 1).unwrap())
+                    .unwrap();
+            exec_cpu
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo_entry(pb_va, pb.len())], &mut bus_cpu)
+                .unwrap();
+
+            let mut bus_vk = TestGpuBus::default();
+            bus_vk.write_bytes(src_va, &src_linear);
+            bus_vk.write_bytes(dst_va, &vec![0xAA_u8; lin_len]);
+            bus_vk.write_bytes(pb_va, &pb_bytes);
+            let mut exec_vk =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(2, 1).unwrap())
+                    .unwrap();
+            let mut s3d = FailClosed3dSink;
+            let mut sc = FailClosedComputeSink;
+            let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+                validation: true,
+                ..VkFermi2dSinkConfig::default()
+            });
+            let stats = exec_vk
+                .submit_gpfifo_with_all_sinks(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_vk,
+                    &mut s3d,
+                    &mut sc,
+                    &mut s2d,
+                )
+                .unwrap();
+            assert_eq!(stats.blits_2d, 1);
+            assert_eq!(stats.blits_2d_cpu_fallback, 0);
+            assert_eq!(s2d.blits_executed(), 1);
+            assert_eq!(s2d.finish().unwrap().error_count, 0);
+            assert_eq!(bus_vk.read_bytes(dst_va, lin_len), bus_cpu.read_bytes(dst_va, lin_len));
+            assert_eq!(bus_vk.read_bytes(dst_va, lin_len), src_linear);
+        }
+
+        // 2) BlockLinear -> BlockLinear with Turing GOB swap (`turing_gob_swap: true`, Ampere 3D
+        //    class `0xC797` bound on subch 0), origin=Corner, filter=Point, src0=(0.5, 0.5), 0xE5.
+        {
+            let bl_size = usize::try_from(
+                block_linear_footprint_bytes(row_bytes, height, 1, 0, 0)
+                    .unwrap()
+                    .get(),
+            )
+            .unwrap();
+            let full_rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: row_bytes,
+                    height,
+                    depth: 1,
+                    block_height_log2: 0,
+                    block_depth_log2: 0,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: row_bytes,
+                num_lines: height,
+                pitch_linear: row_bytes,
+                reverse_linear_rows: false,
+            };
+            let mut src_turing = vec![0_u8; bl_size];
+            swizzle_subrect_with_gob_swap(&mut src_turing, &src_linear, full_rect, true).unwrap();
+
+            let mut pb = Vec::new();
+            pb.extend_from_slice(&[hdr_inc(0, 0x0000, 1), MaxwellEngineClass::Ampere3d as u32]);
+            pb.extend_from_slice(&[hdr_inc(3, 0x0000, 1), MaxwellEngineClass::Fermi2d as u32]);
+            pb.push(hdr_inc(3, fermi2d_reg::DST_BASE, 10));
+            pb.extend_from_slice(&[
+                0xE5, 0, 0, 1, 0, 0, width, height, 0, u32::try_from(dst_va).unwrap(),
+            ]);
+            pb.push(hdr_inc(3, fermi2d_reg::SRC_BASE, 10));
+            pb.extend_from_slice(&[
+                0xE5, 0, 0, 1, 0, 0, width, height, 0, u32::try_from(src_va).unwrap(),
+            ]);
+            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::OPERATION, 1), 3]);
+            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1), 0x01]);
+            pb.push(hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
+            pb.extend_from_slice(&[
+                0, 0, width, height, 0, 1, 0, 1, 0x8000_0000, 0, 0x8000_0000, 0,
+            ]);
+            let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+            let mut bus_cpu = TestGpuBus::default();
+            bus_cpu.write_bytes(src_va, &src_turing);
+            bus_cpu.write_bytes(dst_va, &vec![0x55_u8; bl_size]);
+            bus_cpu.write_bytes(pb_va, &pb_bytes);
+            let mut exec_cpu =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(3, 1).unwrap())
+                    .unwrap();
+            exec_cpu
+                .submit_gpfifo(WorkSeq::new(1), &[gpfifo_entry(pb_va, pb.len())], &mut bus_cpu)
+                .unwrap();
+
+            let mut bus_vk = TestGpuBus::default();
+            bus_vk.write_bytes(src_va, &src_turing);
+            bus_vk.write_bytes(dst_va, &vec![0x55_u8; bl_size]);
+            bus_vk.write_bytes(pb_va, &pb_bytes);
+            let mut exec_vk =
+                MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(4, 1).unwrap())
+                    .unwrap();
+            let mut s3d = FailClosed3dSink;
+            let mut sc = FailClosedComputeSink;
+            let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
+                validation: true,
+                turing_gob_swap: true,
+                ..VkFermi2dSinkConfig::default()
+            });
+            let stats = exec_vk
+                .submit_gpfifo_with_all_sinks(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_vk,
+                    &mut s3d,
+                    &mut sc,
+                    &mut s2d,
+                )
+                .unwrap();
+            assert_eq!(stats.blits_2d, 1);
+            assert_eq!(stats.blits_2d_cpu_fallback, 0);
+            assert_eq!(s2d.blits_executed(), 1);
+            assert_eq!(s2d.finish().unwrap().error_count, 0);
+            assert_eq!(bus_vk.read_bytes(dst_va, bl_size), bus_cpu.read_bytes(dst_va, bl_size));
+            assert_eq!(bus_vk.read_bytes(dst_va, bl_size), src_turing);
+        }
     }
 }

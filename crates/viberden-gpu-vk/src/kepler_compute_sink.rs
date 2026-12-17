@@ -4629,6 +4629,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let limits = ComputeDeviceLimits::default();
         let (fetched_via, tex_ranges) =
@@ -4984,6 +4985,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let handle_tic0_tsc1: u32 = 1 << 20;
         let cb_ind = vec![(
@@ -5501,6 +5503,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let cb_unnorm = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
         assert_eq!(
@@ -5646,6 +5649,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let limits = ComputeDeviceLimits::default();
         // Compressed sampled textures (ASTC -> RGBA8 decode) are now supported in compute;
@@ -5701,6 +5705,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: bad_target,
                 query_only: false,
+                array: None,
             };
             assert_eq!(
                 fetch_compute_textures_2d(&[tex], &cb0, &snap, &limits, &mut bus).unwrap_err(),
@@ -5718,6 +5723,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::ColorArray2D,
             query_only: false,
+            array: None,
         };
         let (arr_reqs, _) = fetch_compute_textures_2d(&[arr_tex], &cb0, &snap, &limits, &mut bus)
             .expect("Color2D TIC -> ColorArray2D retarget must succeed");
@@ -5731,6 +5737,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color3D,
             query_only: false,
+            array: None,
         };
         let (reqs_3d, _) = fetch_compute_textures_2d(&[tex_3d], &cb0, &snap, &limits, &mut bus)
             .expect("incompatible Color2D TIC -> Color3D falls back to null 3D texture");
@@ -5744,6 +5751,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let (reqs, _) = fetch_compute_textures_2d(&[ok_tex], &cb0, &snap, &limits, &mut bus)
             .expect("Color2D shader + 2D TIC control must succeed");
@@ -6389,6 +6397,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             },
             Texture2dBinding {
                 binding: 97,
@@ -6396,6 +6405,7 @@ mod tests {
                 cbuf_byte_offset: 4,
                 target: TexTarget::ColorArray2D,
                 query_only: false,
+                array: None,
             },
             Texture2dBinding {
                 binding: 98,
@@ -6403,6 +6413,7 @@ mod tests {
                 cbuf_byte_offset: 8,
                 target: TexTarget::Color3D,
                 query_only: false,
+                array: None,
             },
             Texture2dBinding {
                 binding: 99,
@@ -6410,6 +6421,7 @@ mod tests {
                 cbuf_byte_offset: 12,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             },
         ];
         let mut diag: Option<String> = None;
@@ -7013,6 +7025,7 @@ mod tests {
                 cbuf_byte_offset: slot * 4,
                 target,
                 query_only: false,
+                array: None,
             };
             fetch_compute_textures_2d(&[b], &cbufs, &snap, &limits, bus)
                 .unwrap()
@@ -7164,6 +7177,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let err = fetch_compute_textures_2d_with_counter(
             &[tex_b],
@@ -7335,6 +7349,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: true,
+            array: None,
         };
         let (qo_reqs, qo_ranges) = fetch_compute_textures_2d(
             &[qo_binding],

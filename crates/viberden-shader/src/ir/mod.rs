@@ -352,6 +352,9 @@ pub enum Inst {
     SampleTex2d {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         coord_u: ValueId,
         coord_v: ValueId,
     },
@@ -359,6 +362,9 @@ pub enum Inst {
     FetchTex2d {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         coord_x: ValueId,
         coord_y: ValueId,
         lod: ValueId,
@@ -367,6 +373,9 @@ pub enum Inst {
     SampleTex2dGrad {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         coord_u: ValueId,
         coord_v: ValueId,
         ddx_x: ValueId,
@@ -378,6 +387,9 @@ pub enum Inst {
     QueryTex2dSize {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         lod: ValueId,
         component: u8,
     },
@@ -385,12 +397,18 @@ pub enum Inst {
     QueryTex2dLevels {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
     },
     /// General texture sample (`TEXS` extended modes, `TEX`/`TEX_b` with LOD/bias/dref/aoffi/targets).
     /// Result is `IrType::F32` when `dref.is_some()`, otherwise `IrType::Vec4F32`.
     SampleTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         lod: TexLodMode,
@@ -401,6 +419,9 @@ pub enum Inst {
     FetchTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         lod: ValueId,
@@ -411,6 +432,9 @@ pub enum Inst {
     GatherTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         component: u8,
@@ -421,6 +445,9 @@ pub enum Inst {
     GatherTexPtp {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         component: u8,
@@ -431,6 +458,9 @@ pub enum Inst {
     QueryTexLod {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
     },
@@ -438,6 +468,9 @@ pub enum Inst {
     SampleTexGrad {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Element of a dynamically indexed descriptor array (`c[b][base + (i << shift)]`), or
+        /// `None` for a single descriptor.
+        array_index: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         ddx: [Option<ValueId>; 3],
@@ -846,6 +879,40 @@ pub enum TexLodMode {
     ExplicitLod(ValueId),
 }
 
+/// Descriptor array read through a dynamic constant buffer offset `c[b][base + (i << shift)]`
+/// (Vibeden `texture_pass.cpp` dynamic descriptors): element `i` takes its handle from that word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TexDescriptorArray {
+    /// Number of descriptors (`>= 2`); the shader clamps its index to `count - 1`.
+    pub count: u32,
+    /// Byte stride between handles, as a shift (`stride = 1 << size_shift`).
+    pub size_shift: u32,
+}
+
+/// Handle stride assumed for a dynamic texture offset of unknown alignment (8-byte handles).
+pub const TEX_DESCRIPTOR_SIZE_SHIFT: u32 = 3;
+/// Most descriptors a dynamic texture array declares (Vibeden `DESCRIPTOR_MAX_COUNT`).
+pub const TEX_DESCRIPTOR_MAX_COUNT: u32 = 1024;
+
+impl TexDescriptorArray {
+    /// Descriptor count for an array at `base_offset` with stride `1 << size_shift` that stays
+    /// inside the 16 KiB texture-handle window (Vibeden `DynamicDescriptorCount`).
+    #[must_use]
+    pub const fn count_for(base_offset: u32, size_shift: u32) -> u32 {
+        let window = 16u32.saturating_mul(TEX_DESCRIPTOR_MAX_COUNT);
+        let handle_bytes = 1u32 << TEX_DESCRIPTOR_SIZE_SHIFT;
+        if size_shift >= 31 || base_offset >= window || window - base_offset < handle_bytes {
+            return 1;
+        }
+        let available = 1 + (window - base_offset - handle_bytes) / (1u32 << size_shift);
+        if available < TEX_DESCRIPTOR_MAX_COUNT {
+            available
+        } else {
+            TEX_DESCRIPTOR_MAX_COUNT
+        }
+    }
+}
+
 /// Bound/bindless combined image sampler descriptor usage summary (unbounded slot count).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Texture2dBinding {
@@ -860,6 +927,8 @@ pub struct Texture2dBinding {
     pub target: TexTarget,
     /// True when this binding is only used by metadata queries (TXQ: `QueryTex2dSize` / `QueryTex2dLevels`) and never reads texel memory.
     pub query_only: bool,
+    /// Dynamic descriptor array starting at `cbuf_byte_offset`, or `None` for one descriptor.
+    pub array: Option<TexDescriptorArray>,
 }
 
 /// Reserved metadata for Ampere/Switch 2 bindless, storage, and BDA pointer tracking (§8.3).
@@ -937,6 +1006,9 @@ pub struct IrProgram {
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
+    /// Dynamic texture descriptor arrays keyed by `(cbuf_binding, base_byte_offset)`, recorded by
+    /// the frontend for texture instructions that carry an `array_index`.
+    pub tex_arrays: BTreeMap<(Option<u32>, u32), TexDescriptorArray>,
     next_value_id: u32,
     next_block_id: u32,
     next_local_id: u32,
@@ -958,6 +1030,7 @@ impl IrProgram {
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),
+            tex_arrays: BTreeMap::new(),
             next_value_id: 0,
             next_block_id: 0,
             next_local_id: 0,

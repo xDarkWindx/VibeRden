@@ -1339,7 +1339,7 @@ fn emit_storage_image_inst(
                         reason: "undeclared storage image binding (run collect_resources first)",
                     })?;
             let img_val = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
+            b.load_tex(img_ty, img_val, var_id);
             let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
             let raw_ty = if format.is_float() {
                 b.ty_vec4_f32
@@ -1381,7 +1381,7 @@ fn emit_storage_image_inst(
                         reason: "undeclared storage image binding (run collect_resources first)",
                     })?;
             let img_val = b.alloc_id();
-            push_op(&mut b.body, OP_LOAD, &[img_ty, img_val, var_id]);
+            b.load_tex(img_ty, img_val, var_id);
             let coord_id = emit_storage_image_coords(b, dim, coords, val_map)?;
             let (elem_ty, vec_ty) = if format.is_float() {
                 (b.ty_f32, b.ty_vec4_f32)

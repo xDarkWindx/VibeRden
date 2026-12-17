@@ -18,7 +18,7 @@ use crate::backend::spirv::ops::{
     BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID, BUILTIN_SUBGROUP_LT_MASK,
     BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER, BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX,
     BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
-    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
+    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_NON_UNIFORM, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
     DEC_OFFSET, DEC_PATCH, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS,
     EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY, EXEC_MODE_INPUT_POINTS,
     EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS, EXEC_MODE_ISOLINES,
@@ -46,7 +46,7 @@ use crate::contract::{
 use crate::header::PixelImap;
 use crate::ir::{
     AttrId, BlockId, Inst, IrProgram, IrType, LocalId, StorageImageDim, StorageImageFormat,
-    StorageImageHandle, TexTarget, ValueId,
+    StorageImageHandle, TexDescriptorArray, TexTarget, ValueId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +127,14 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
     pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), (u32, TexTarget, u32)>,
+    /// Texture variables declared as descriptor arrays, mapped to their element count.
+    pub(super) tex2d_array_vars: BTreeMap<u32, u32>,
+    /// SPIR-V index of the texture instruction being emitted when it reads a descriptor array.
+    /// Set by `emit_tex_inst` around one instruction, so every lookup it makes selects the
+    /// same element.
+    pub(super) tex_array_index: Option<u32>,
+    /// Element pointers taken with a possibly non-uniform index; loads from them are decorated.
+    pub(super) nonuniform_tex_ptrs: std::collections::BTreeSet<u32>,
     pub(super) ssbo_u32_types: Option<(u32, u32)>,
     pub(super) ssbo_f32_types: Option<(u32, u32)>,
     pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
@@ -177,6 +185,9 @@ impl<'a> SpirvBuilder<'a> {
             interface_order: Vec::new(),
             cbuf_vars: BTreeMap::new(),
             tex2d_vars: BTreeMap::new(),
+            tex2d_array_vars: BTreeMap::new(),
+            tex_array_index: None,
+            nonuniform_tex_ptrs: std::collections::BTreeSet::new(),
             ssbo_u32_types: None,
             ssbo_f32_types: None,
             ssbo_vars: BTreeMap::new(),
@@ -1266,6 +1277,7 @@ impl<'a> SpirvBuilder<'a> {
         cbuf_byte_offset: u32,
         target: TexTarget,
         rank: u32,
+        array: Option<TexDescriptorArray>,
     ) -> Result<(), ShaderError> {
         if self
             .tex2d_vars
@@ -1279,12 +1291,35 @@ impl<'a> SpirvBuilder<'a> {
                 detail: "CubeArray texture requires VkPhysicalDeviceFeatures::imageCubeArray",
             });
         }
-        let ptr_ty = if self.is_tex_buffer(target, rank) {
-            self.ty_ptr_uc_image_for_rank(target, rank)
-        } else {
-            self.ty_ptr_uc_sampled_image_for_rank(target, rank)
+        let ptr_ty = match array {
+            None if self.is_tex_buffer(target, rank) => self.ty_ptr_uc_image_for_rank(target, rank),
+            None => self.ty_ptr_uc_sampled_image_for_rank(target, rank),
+            Some(arr) => {
+                if self.is_tex_buffer(target, rank) {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "dynamic descriptor array of texel buffers",
+                    });
+                }
+                if !self.device_caps.supports_descriptor_indexing {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "dynamic texture descriptor array requires DeviceCaps::supports_descriptor_indexing",
+                    });
+                }
+                let elem = self.ty_sampled_image_for_rank(target, rank);
+                let len_const = self.const_u32(arr.count);
+                let arr_ty = self.intern_type(SpvTypeKey::Array { elem, len_const });
+                self.intern_type(SpvTypeKey::Pointer {
+                    storage: STORAGE_UNIFORM_CONSTANT,
+                    pointee: arr_ty,
+                })
+            }
         };
         let var_id = self.alloc_id();
+        if let Some(arr) = array {
+            self.tex2d_array_vars.insert(var_id, arr.count);
+        }
         push_op(
             &mut self.annotations,
             OP_DECORATE,
@@ -1305,18 +1340,54 @@ impl<'a> SpirvBuilder<'a> {
         Ok(())
     }
 
+    /// Returns the pointer to load the texture from: the variable itself, or for a descriptor
+    /// array the element selected by [`Self::tex_array_index`] (element `0` for a use without one).
     pub(super) fn lookup_tex_var(
-        &self,
+        &mut self,
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
     ) -> Result<(u32, TexTarget, u32), ShaderError> {
-        self.tex2d_vars
+        let (var_id, target, rank) = self
+            .tex2d_vars
             .get(&(cbuf_binding, cbuf_byte_offset))
             .copied()
             .ok_or(ShaderError::InvalidSpirv {
                 word_offset: 0,
                 reason: "undeclared texture binding (run collect_resources first)",
-            })
+            })?;
+        if !self.tex2d_array_vars.contains_key(&var_id) {
+            return Ok((var_id, target, rank));
+        }
+        let index = match self.tex_array_index {
+            Some(index) => index,
+            None => self.const_u32(0),
+        };
+        self.capabilities.enable(SpvCapabilities::SHADER_NON_UNIFORM);
+        self.capabilities
+            .enable(SpvCapabilities::SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+        let elem_ptr_ty = self.ty_ptr_uc_sampled_image_for_rank(target, rank);
+        let elem_ptr = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[elem_ptr_ty, elem_ptr, var_id, index],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[elem_ptr, DEC_NON_UNIFORM],
+        );
+        self.nonuniform_tex_ptrs.insert(elem_ptr);
+        Ok((elem_ptr, target, rank))
+    }
+
+    /// Loads a texture or image from a pointer returned by [`Self::lookup_tex_var`], marking the
+    /// value `NonUniform` when it came from a descriptor array element.
+    pub(super) fn load_tex(&mut self, ty: u32, id: u32, ptr: u32) {
+        push_op(&mut self.body, OP_LOAD, &[ty, id, ptr]);
+        if self.nonuniform_tex_ptrs.contains(&ptr) {
+            push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_NON_UNIFORM]);
+        }
     }
 
     pub(super) fn is_tex_unnormalized(&self, rank: u32) -> bool {
@@ -1730,7 +1801,7 @@ fn emit_block_inst(
             })?;
             let res = b.alloc_id();
             let ty_id = b.type_id(ty);
-            push_op(&mut b.body, OP_LOAD, &[ty_id, res, var_id]);
+            b.load_tex(ty_id, res, var_id);
             Ok(Some(res))
         }
         &Inst::StoreLocal { local, value } => {
@@ -2049,6 +2120,13 @@ fn assemble_spirv_module(
             &encode_literal_string("SPV_EXT_demote_to_helper_invocation"),
         );
     }
+    if b.capabilities.contains(SpvCapabilities::SHADER_NON_UNIFORM) {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_descriptor_indexing"),
+        );
+    }
 
     let mut ext_ops = vec![b.glsl_ext_id];
     ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
@@ -2146,6 +2224,7 @@ fn declare_program_resources(
             tex.cbuf_byte_offset,
             tex.target,
             u32::try_from(rank).unwrap_or(u32::MAX),
+            tex.array,
         )?;
     }
     for ssbo in &program.resources.ssbos {
@@ -2949,6 +3028,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                array_index: None,
                 coord_u: f1,
                 coord_v: f2,
             },
@@ -2959,6 +3039,7 @@ mod tests {
             Inst::FetchTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                array_index: None,
                 coord_x: u1,
                 coord_y: u2,
                 lod: u1,
@@ -3224,6 +3305,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 coord_u: f0,
                 coord_v: f0,
             },
@@ -3302,6 +3384,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                array_index: None,
                 coord_u: f0,
                 coord_v: f0,
             },
@@ -3673,6 +3756,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 lod,
                 component: 3,
             },
@@ -4238,6 +4322,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 lod: loaded,
                 component: 0,
             },
@@ -4248,6 +4333,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
             },
         );
         let qsum = prog.emit(blk, Some(IrType::U32), Inst::IAdd(qsize, qlevels));

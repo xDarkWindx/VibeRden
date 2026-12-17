@@ -13105,6 +13105,7 @@ mod tests {
             cbuf_byte_offset,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
 
         let decoded = fetch_maxwell_textures_2d(
@@ -14177,6 +14178,7 @@ mod tests {
                 cbuf_byte_offset: off,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }]
         };
 
@@ -14243,6 +14245,7 @@ mod tests {
                         cbuf_byte_offset: 0,
                         target: TexTarget::Color2D,
                         query_only: false,
+                        array: None,
                     }],
                     &cbufs,
                     0,
@@ -14264,6 +14267,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &cbufs,
             0,
@@ -14289,6 +14293,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &cbufs,
             0,
@@ -14318,6 +14323,7 @@ mod tests {
                         cbuf_byte_offset: 0,
                         target: TexTarget::Color2D,
                         query_only: false,
+                        array: None,
                     }],
                     &cbufs,
                     0,
@@ -15845,6 +15851,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 &cbufs,
                 18,
@@ -15893,6 +15900,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &cbufs,
             0,
@@ -15916,6 +15924,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 &cbufs,
                 0,
@@ -20240,6 +20249,7 @@ mod tests {
                 cbuf_byte_offset: 4,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &cbufs,
             0,
@@ -20266,6 +20276,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 &cbufs,
                 0,
@@ -20285,6 +20296,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 &cbufs,
                 0,
@@ -25196,6 +25208,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &[Some(Maxwell3dConstBufferBinding {
                 address: GpuVAddr::new(cb_va),
@@ -25817,6 +25830,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let mut tex_pool = cmd.tic_pool;
         tex_pool.limit = 2;
@@ -26730,6 +26744,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: TexTarget::Color2D,
             query_only: false,
+            array: None,
         };
         let header_pool = Maxwell3dDescriptorPool {
             address: GpuVAddr::new(header_va),
@@ -28309,6 +28324,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: viberden_shader::TexTarget::Color2D,
             query_only: false,
+            array: None,
         }];
         let mut cbufs = [None; 16];
         cbufs[0] = Some(Maxwell3dConstBufferBinding {
@@ -30655,6 +30671,7 @@ mod tests {
                 cbuf_byte_offset: 0x10,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }],
             &[None; 18],
             Some(&rt),

@@ -1949,6 +1949,7 @@ mod tests {
             cbuf_byte_offset: 0,
             target: viberden_shader::TexTarget::Color2D,
             query_only: false,
+            array: None,
         }];
         let fs = [
             Texture2dBinding {
@@ -1957,6 +1958,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: viberden_shader::TexTarget::Color2D,
                 query_only: false,
+                array: None,
             },
             Texture2dBinding {
                 binding: fs_base + 1,
@@ -1964,6 +1966,7 @@ mod tests {
                 cbuf_byte_offset: 4,
                 target: viberden_shader::TexTarget::Color2D,
                 query_only: false,
+                array: None,
             },
         ];
         let merged = merge_tex2d_bindings(&vs, &fs, 2).unwrap();
@@ -2004,6 +2007,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: viberden_shader::TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 &[],
                 MAX_TEXTURE_2D_SLOTS
@@ -2021,6 +2025,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     target: viberden_shader::TexTarget::Color2D,
                     query_only: false,
+                    array: None,
                 }],
                 MAX_TEXTURE_2D_SLOTS
             ),
@@ -2037,6 +2042,7 @@ mod tests {
                         cbuf_byte_offset: 0,
                         target: viberden_shader::TexTarget::Color2D,
                         query_only: false,
+                        array: None,
                     },
                     Texture2dBinding {
                         binding: vs_base,
@@ -2044,6 +2050,7 @@ mod tests {
                         cbuf_byte_offset: 4,
                         target: viberden_shader::TexTarget::Color2D,
                         query_only: false,
+                        array: None,
                     },
                 ],
                 &[],

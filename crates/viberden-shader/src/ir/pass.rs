@@ -361,6 +361,10 @@ fn finalize_collected_resources(
             cbuf_byte_offset,
             target: target.unwrap_or(TexTarget::Color2D),
             query_only,
+            array: program
+                .tex_arrays
+                .get(&(cbuf_binding, cbuf_byte_offset))
+                .copied(),
         });
     }
     program.resources.textures_2d = textures_2d;
@@ -481,6 +485,7 @@ fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderEr
         | Inst::QueryTex2dLevels {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
         } => ((cbuf_binding, cbuf_byte_offset), None, true),
         Inst::SampleTex {
             cbuf_binding,
@@ -1087,6 +1092,7 @@ mod tests {
                 Inst::SampleTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
+                    array_index: None,
                     coord_u: u,
                     coord_v: v,
                 },
@@ -1099,6 +1105,7 @@ mod tests {
                 Inst::FetchTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
+                    array_index: None,
                     coord_x: ix,
                     coord_y: ix,
                     lod: ix,
@@ -1123,6 +1130,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }
         );
         assert_eq!(
@@ -1133,6 +1141,7 @@ mod tests {
                 cbuf_byte_offset: 76,
                 target: TexTarget::Color2D,
                 query_only: false,
+                array: None,
             }
         );
         assert_eq!(
@@ -1155,6 +1164,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0xe8,
+                array_index: None,
                 lod: zero_u,
                 component: 0,
             },
@@ -1165,6 +1175,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0xe8,
+                array_index: None,
             },
         );
         let _ = prog.emit(
@@ -1189,6 +1200,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x98,
+                array_index: None,
                 lod: zero_u,
                 component: 1,
             },
@@ -1199,6 +1211,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x98,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(zero_f), Some(zero_f), None, None],
                 lod: crate::ir::TexLodMode::Implicit,
@@ -1214,6 +1227,7 @@ mod tests {
             Inst::FetchTex {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x40,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(zero_u), Some(zero_u), None, None],
                 lod: zero_u,
@@ -1227,6 +1241,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x40,
+                array_index: None,
             },
         );
 
@@ -1716,6 +1731,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: crate::ir::TexTarget::Color2D,
                 coords: [Some(zero), Some(zero), None, None],
                 lod: crate::ir::TexLodMode::Implicit,
@@ -1729,6 +1745,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: crate::ir::TexTarget::Color3D,
                 coords: [Some(zero), Some(zero), Some(zero), None],
                 lod: crate::ir::TexLodMode::Implicit,

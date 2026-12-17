@@ -1036,7 +1036,7 @@ fn emit_sample_tex_general(
     }
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
     let si_id = b.alloc_id();
-    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    b.load_tex(ty_si, si_id, var_id);
     let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
 
     let mut img_mask = 0u32;
@@ -1122,11 +1122,11 @@ fn emit_fetch_tex_general(
     };
     let img_id = b.alloc_id();
     if is_buf {
-        push_op(&mut b.body, OP_LOAD, &[ty_img, img_id, var_id]);
+        b.load_tex(ty_img, img_id, var_id);
     } else {
         let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
         let si_id = b.alloc_id();
-        push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+        b.load_tex(ty_si, si_id, var_id);
         push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
     }
 
@@ -1243,7 +1243,7 @@ fn emit_gather_tex_general(
         b.ty_vec4_f32
     };
     let si_id = b.alloc_id();
-    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    b.load_tex(ty_si, si_id, var_id);
     let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
 
     let mut ops = Vec::with_capacity(8);
@@ -1301,7 +1301,7 @@ fn emit_sample_tex_grad_general(
     }
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
     let si_id = b.alloc_id();
-    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    b.load_tex(ty_si, si_id, var_id);
     let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
 
     let dims = usize::from(target.spatial_dims());
@@ -1394,7 +1394,39 @@ fn emit_sample_tex_grad_general(
     }
 }
 
+/// Descriptor-array element a texture instruction selects, if any.
+const fn tex_inst_array_index(inst: &Inst) -> Option<ValueId> {
+    match *inst {
+        Inst::SampleTex2d { array_index, .. }
+        | Inst::FetchTex2d { array_index, .. }
+        | Inst::SampleTex2dGrad { array_index, .. }
+        | Inst::QueryTex2dSize { array_index, .. }
+        | Inst::QueryTex2dLevels { array_index, .. }
+        | Inst::SampleTex { array_index, .. }
+        | Inst::FetchTex { array_index, .. }
+        | Inst::GatherTex { array_index, .. }
+        | Inst::GatherTexPtp { array_index, .. }
+        | Inst::QueryTexLod { array_index, .. }
+        | Inst::SampleTexGrad { array_index, .. } => array_index,
+        _ => None,
+    }
+}
+
 pub(super) fn emit_tex_inst(
+    b: &mut SpirvBuilder,
+    inst: &Inst,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<Option<u32>, ShaderError> {
+    b.tex_array_index = match tex_inst_array_index(inst) {
+        Some(index) => Some(lookup_val(index, val_map)?),
+        None => None,
+    };
+    let res = emit_tex_inst_inner(b, inst, val_map);
+    b.tex_array_index = None;
+    res
+}
+
+fn emit_tex_inst_inner(
     b: &mut SpirvBuilder,
     inst: &Inst,
     val_map: &BTreeMap<ValueId, u32>,
@@ -1403,6 +1435,7 @@ pub(super) fn emit_tex_inst(
         Inst::SampleTex2d {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             coord_u,
             coord_v,
         } => emit_sample_tex_general(
@@ -1419,6 +1452,7 @@ pub(super) fn emit_tex_inst(
         Inst::FetchTex2d {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             coord_x,
             coord_y,
             lod,
@@ -1436,6 +1470,7 @@ pub(super) fn emit_tex_inst(
         Inst::SampleTex {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
             lod,
@@ -1455,6 +1490,7 @@ pub(super) fn emit_tex_inst(
         Inst::FetchTex {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
             lod,
@@ -1474,6 +1510,7 @@ pub(super) fn emit_tex_inst(
         Inst::GatherTex {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
             component,
@@ -1493,6 +1530,7 @@ pub(super) fn emit_tex_inst(
         Inst::GatherTexPtp {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
             component,
@@ -1512,6 +1550,7 @@ pub(super) fn emit_tex_inst(
         Inst::QueryTexLod {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
         } => emit_query_tex_lod_inst(b, cbuf_binding, cbuf_byte_offset, target, coords, val_map)?,
@@ -1529,6 +1568,7 @@ pub(super) fn emit_tex_query_or_grad(
         Inst::SampleTex2dGrad {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             coord_u,
             coord_v,
             ddx_x,
@@ -1549,6 +1589,7 @@ pub(super) fn emit_tex_query_or_grad(
         Inst::SampleTexGrad {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             target,
             coords,
             ddx,
@@ -1568,6 +1609,7 @@ pub(super) fn emit_tex_query_or_grad(
         Inst::QueryTex2dSize {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
             lod,
             component,
         } => {
@@ -1586,12 +1628,12 @@ pub(super) fn emit_tex_query_or_grad(
                 let size_id = if b.is_tex_buffer(decl_target, rank) {
                     let ty_img = b.ty_image_for_rank(decl_target, rank);
                     let img_id = b.alloc_id();
-                    push_op(&mut b.body, OP_LOAD, &[ty_img, img_id, var_id]);
+                    b.load_tex(ty_img, img_id, var_id);
                     emit_query_size_vec_from_img(b, decl_target, true, img_id, ll)
                 } else {
                     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
                     let si_id = b.alloc_id();
-                    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                    b.load_tex(ty_si, si_id, var_id);
                     emit_query_size_vec(b, decl_target, rank, si_id, ll)
                 };
                 if comps == 1 {
@@ -1610,6 +1652,7 @@ pub(super) fn emit_tex_query_or_grad(
         Inst::QueryTex2dLevels {
             cbuf_binding,
             cbuf_byte_offset,
+            array_index: _,
         } => {
             let (var_id, decl_target, rank) = b.lookup_tex_var(cbuf_binding, cbuf_byte_offset)?;
             if decl_target.is_ms() || b.is_tex_buffer(decl_target, rank) {
@@ -1622,7 +1665,7 @@ pub(super) fn emit_tex_query_or_grad(
                 let si_id = b.alloc_id();
                 let img_id = b.alloc_id();
                 let res_id = b.alloc_id();
-                push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+                b.load_tex(ty_si, si_id, var_id);
                 push_op(&mut b.body, OP_IMAGE, &[ty_img, img_id, si_id]);
                 push_op(
                     &mut b.body,
@@ -1693,7 +1736,7 @@ fn emit_gather_tex_ptp_inst(
         b.ty_vec4_f32
     };
     let si_id = b.alloc_id();
-    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    b.load_tex(ty_si, si_id, var_id);
     let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
     let ty_ivec2 = b.ty_vec_i32(2);
     let len4 = b.const_u32(4);
@@ -1761,7 +1804,7 @@ fn emit_query_tex_lod_inst(
     }
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
     let si_id = b.alloc_id();
-    push_op(&mut b.body, OP_LOAD, &[ty_si, si_id, var_id]);
+    b.load_tex(ty_si, si_id, var_id);
     let spatial = usize::from(target.spatial_dims());
     let coord_id = if spatial == 1 {
         let vid = coords[0].ok_or(ShaderError::InvalidSpirv {
@@ -2298,6 +2341,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(f05), Some(f05), None, None],
                 lod: TexLodMode::Implicit,
@@ -2349,6 +2393,7 @@ mod tests {
                 Inst::SampleTex {
                     cbuf_binding: None,
                     cbuf_byte_offset: off,
+                    array_index: None,
                     target: TexTarget::Color2D,
                     coords: [Some(f05), Some(f05), None, None],
                     lod: TexLodMode::Implicit,
@@ -2397,6 +2442,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(f05), Some(f05), None, None],
                 lod: TexLodMode::Implicit,
@@ -2436,6 +2482,7 @@ mod tests {
             Inst::GatherTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(f05), Some(f05), None, None],
                 component: 2,
@@ -2489,6 +2536,7 @@ mod tests {
             Inst::FetchTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2DMs,
                 coords: [Some(zero_u), Some(zero_u), None, None],
                 lod: zero_u,
@@ -2525,6 +2573,7 @@ mod tests {
             Inst::FetchTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::ColorArray2D,
                 coords: [Some(zu), Some(zu), Some(zu), None],
                 lod: zu,
@@ -2564,6 +2613,7 @@ mod tests {
             Inst::FetchTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2DMs,
                 coords: [Some(z), Some(z), None, None],
                 lod: z,
@@ -2577,6 +2627,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
             },
         );
         p_ms.emit(blk, None, Inst::Return);
@@ -2598,6 +2649,7 @@ mod tests {
                 Inst::GatherTex {
                     cbuf_binding: None,
                     cbuf_byte_offset: 0,
+                    array_index: None,
                     target: TexTarget::Color2D,
                     coords: [Some(f05), Some(f05), None, None],
                     component: 0,
@@ -2638,6 +2690,7 @@ mod tests {
             Inst::SampleTexGrad {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                array_index: None,
                 target: TexTarget::Color2D,
                 coords: [Some(f05), Some(f05), None, None],
                 ddx: [Some(f01), Some(f01), None],

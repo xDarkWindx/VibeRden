@@ -931,6 +931,93 @@ impl<'a> AmpereLowerCtx<'a> {
         Ok(f)
     }
 
+    /// Resolves a texture handle to its descriptor: `(bank, byte_offset, None)` for one handle, or
+    /// `(bank, base_offset, Some(index))` when it is read through a dynamic constant buffer offset
+    /// `c[b][base + (i << shift)]`, which selects one descriptor of an array (Vibeden
+    /// `texture_pass.cpp` dynamic descriptors).
+    pub(super) fn resolve_tex_handle(
+        &mut self,
+        val: ValueId,
+        tracked: Option<CbufOrigin>,
+        insn_offset: u32,
+    ) -> Result<(u32, u32, Option<ValueId>), ShaderError> {
+        if tracked.is_none()
+            && let Some((bank, base, index)) = self.dynamic_tex_array_index(val, insn_offset)?
+        {
+            return Ok((bank, base, Some(index)));
+        }
+        let (bank, off) = self.resolve_cbuf_handle(val, tracked, insn_offset)?;
+        Ok((bank, off, None))
+    }
+
+    fn const_operand(&self, val: ValueId) -> Option<u32> {
+        match self.program.get_inst(val).map(|n| &n.inst) {
+            Some(&Inst::ConstU32(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Matches `handle = LDC c[bank][dyn + base]` and returns `(bank, base, clamped index)`.
+    fn dynamic_tex_array_index(
+        &mut self,
+        val: ValueId,
+        insn_offset: u32,
+    ) -> Result<Option<(u32, u32, ValueId)>, ShaderError> {
+        let mut root = val;
+        while let Some(&(Inst::BitcastF32ToU32(src) | Inst::BitcastU32ToF32(src))) =
+            self.program.get_inst(root).map(|n| &n.inst)
+        {
+            root = src;
+        }
+        let Some(&Inst::LoadCbufDynamic {
+            binding,
+            byte_offset,
+        }) = self.program.get_inst(root).map(|n| &n.inst)
+        else {
+            return Ok(None);
+        };
+        let (base, dynamic) = match self.program.get_inst(byte_offset).map(|n| &n.inst) {
+            Some(&Inst::IAdd(a, b)) => match (self.const_operand(a), self.const_operand(b)) {
+                (_, Some(k)) => (k, a),
+                (Some(k), None) => (k, b),
+                (None, None) => return Ok(None),
+            },
+            _ => (0, byte_offset),
+        };
+        // The stride is the dynamic part's alignment: `x << s` steps by `1 << s`; otherwise the
+        // 8-byte handle size. A shift below the handle size does not form an array.
+        let size_shift = match self.program.get_inst(dynamic).map(|n| &n.inst) {
+            Some(&Inst::Shl(_, amount)) => match self.const_operand(amount) {
+                Some(s) if (crate::ir::TEX_DESCRIPTOR_SIZE_SHIFT..31).contains(&s) => s,
+                _ => return Ok(None),
+            },
+            _ => crate::ir::TEX_DESCRIPTOR_SIZE_SHIFT,
+        };
+        let count = crate::ir::TexDescriptorArray::count_for(base, size_shift);
+        if count < 2 {
+            return Ok(None);
+        }
+        let array = crate::ir::TexDescriptorArray { count, size_shift };
+        let key = (Some(binding), base);
+        match self.program.tex_arrays.get(&key) {
+            Some(prev) if *prev != array => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: insn_offset,
+                    detail: "Ampere dynamic texture array used with two different strides",
+                });
+            }
+            Some(_) => {}
+            None => {
+                self.program.tex_arrays.insert(key, array);
+            }
+        }
+        let shift = self.const_u32(size_shift);
+        let raw_index = self.emit(Some(IrType::U32), Inst::ShrU(dynamic, shift));
+        let last = self.const_u32(count - 1);
+        let index = self.emit(Some(IrType::U32), Inst::UMin(raw_index, last));
+        Ok(Some((binding, base, index)))
+    }
+
     /// Resolves a register or uniform register SSA value to a unique `(cbuf_bank, byte_offset)`.
     pub(super) fn resolve_cbuf_handle(
         &mut self,

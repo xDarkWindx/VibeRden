@@ -7145,7 +7145,8 @@ impl Maxwell3dVkSession {
             array_layers: upload.array_layers,
             swizzle: upload.swizzle,
         };
-        let sampler = self.get_or_create_sampler(upload.sampler)?;
+        let sampler =
+            self.get_or_create_sampler(upload.sampler.for_view_format(upload.vk_format))?;
         if content_id != 0 && self.resident_textures.contains_key(&res_key) {
             self.resident_texture_seq = self.resident_texture_seq.saturating_add(1);
             let seq = self.resident_texture_seq;
@@ -7348,7 +7349,7 @@ impl Maxwell3dVkSession {
             array_layers: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         };
-        let sampler = self.get_or_create_sampler(upload.sampler)?;
+        let sampler = self.get_or_create_sampler(upload.sampler.for_view_format(vk_format))?;
         let (tex, view, staging) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let mut tex = ResidentTextureImage::create_2d(

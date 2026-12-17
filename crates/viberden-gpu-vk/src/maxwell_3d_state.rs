@@ -698,6 +698,24 @@ pub struct Maxwell3dSamplerConfig {
     pub border_color: Maxwell3dBorderColor,
 }
 
+impl Maxwell3dSamplerConfig {
+    /// The sampler actually applied to a view of `vk_format`. Integer formats have no filtering:
+    /// Tegra point-samples them whatever the TSC says, and Vulkan forbids LINEAR filtering,
+    /// LINEAR mipmapping and anisotropy on them (VUID-vkCmdDraw-magFilter-04553).
+    #[must_use]
+    pub const fn for_view_format(mut self, vk_format: vk::Format) -> Self {
+        if crate::maxwell_3d_sink::is_uint_vk_format(vk_format)
+            || crate::maxwell_3d_sink::is_sint_vk_format(vk_format)
+        {
+            self.min_filter = Maxwell3dFilter::Nearest;
+            self.mag_filter = Maxwell3dFilter::Nearest;
+            self.mipmap_mode = Maxwell3dMipmapMode::Nearest;
+            self.max_anisotropy_bits = 1.0f32.to_bits();
+        }
+        self
+    }
+}
+
 impl Default for Maxwell3dSamplerConfig {
     fn default() -> Self {
         Self {
@@ -1632,6 +1650,27 @@ mod tests {
     use crate::VkBackendError;
 
     #[test]
+    fn integer_views_get_point_sampling_and_float_views_keep_the_tsc_filter() {
+        let linear = Maxwell3dSamplerConfig {
+            min_filter: Maxwell3dFilter::Linear,
+            mag_filter: Maxwell3dFilter::Linear,
+            mipmap_mode: super::Maxwell3dMipmapMode::Linear,
+            max_anisotropy_bits: 8.0f32.to_bits(),
+            ..Maxwell3dSamplerConfig::default()
+        };
+        let int_view = linear.for_view_format(vk::Format::R32_UINT);
+        assert_eq!(int_view.min_filter, Maxwell3dFilter::Nearest);
+        assert_eq!(int_view.mag_filter, Maxwell3dFilter::Nearest);
+        assert_eq!(int_view.mipmap_mode, super::Maxwell3dMipmapMode::Nearest);
+        assert_eq!(f32::from_bits(int_view.max_anisotropy_bits), 1.0);
+        assert_eq!(
+            linear.for_view_format(vk::Format::R16G16B16A16_SINT).mag_filter,
+            Maxwell3dFilter::Nearest
+        );
+        assert_eq!(linear.for_view_format(vk::Format::R8G8B8A8_UNORM), linear);
+    }
+
+    #[test]
     fn compare_op_and_blend_enum_vk_mappings_cover_all_variants() {
         assert_eq!(CompareOp::Never.to_vk(), vk::CompareOp::NEVER);
         assert_eq!(CompareOp::Less.to_vk(), vk::CompareOp::LESS);
@@ -2428,7 +2467,7 @@ mod tests {
         let full = Maxwell3dSamplerConfig {
             min_filter: Maxwell3dFilter::Linear,
             mag_filter: Maxwell3dFilter::Linear,
-            mipmap_mode: Maxwell3dMipmapMode::Linear,
+            mipmap_mode: super::Maxwell3dMipmapMode::Linear,
             address_u: Maxwell3dAddressMode::ClampToBorder,
             address_v: Maxwell3dAddressMode::MirrorClampToEdge,
             address_w: Maxwell3dAddressMode::Repeat,

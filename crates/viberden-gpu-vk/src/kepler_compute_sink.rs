@@ -2258,7 +2258,9 @@ fn create_transient_image(
         }
     };
     let sampler = if let Some(sc) = desc.sampler_cfg {
-        let info = sc.to_vk_create_info(false, 1.0, 0.0);
+        let info = sc
+            .for_view_format(desc.vk_format)
+            .to_vk_create_info(false, 1.0, 0.0);
         // SAFETY: `dev` is live and `info` has no dangling pointers.
         match unsafe { dev.create_sampler(&info, None) } {
             Ok(s) => Some(s),

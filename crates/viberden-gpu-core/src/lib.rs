@@ -11,7 +11,7 @@ pub mod vrtrace;
 pub use viberden_policy::PresentFilterMode;
 
 pub use maxwell::{
-    ComputeDescriptorPool, DRAW_ARRAYS_INDIRECT_COMMAND_BYTES,
+    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, DRAW_ARRAYS_INDIRECT_COMMAND_BYTES,
     DRAW_ELEMENTS_INDIRECT_COMMAND_BYTES, DirtyMask, DmaInterruptType, DrawArraysIndirectCommand,
     DrawElementsIndirectCommand, FERMI_2D_DIRTY_WORDS, FERMI_2D_REG_COUNT, FailClosed3dSink,
     FailClosedComputeSink, FailClosedFermi2dSink, Fermi2dBlitSink, Fermi2dEngine, Fermi2dFilter,
@@ -32,13 +32,21 @@ pub use maxwell::{
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl,
     Maxwell3dViewportSnapshot, Maxwell3dZetaTarget, MaxwellComputeEngine, MaxwellMmeState,
     MaxwellRtFormat, MaxwellRtFormatInfo, MmeCounters, MmeEmittedMethod, MmeError, MmeLimits,
-    MmeMethodAddress, MmeRegisterFile, NUM_BIND_GROUP_STAGES, NUM_COMPUTE_CONST_BUFFERS,
-    QMD_BYTE_SIZE, QMD_WORDS, QmdConstBuffer, QmdDecodeError, QmdDescriptor, QmdProgramLocation,
-    QmdSamplerIndex, QmdVersion, RegisterBank, RenderTargetNumericClass, ShadowRamControl,
-    decode_qmd, decode_qmd_bytes, depth_format_bpp, fermi2d_reg,
-    fetch_draw_arrays_indirect_command, fetch_draw_elements_indirect_command, maxwell_compute_reg,
-    maxwell3d_reg, render_target_format_bpp, resolve_optional_stage_programs,
-    should_dispatch_compute, validate_indirect_draw_range,
+    MmeMethodAddress, MmeRegisterFile, NATIVE_QMD_DEFAULT_MAX_STATES, NUM_BIND_GROUP_STAGES,
+    NUM_COMPUTE_CONST_BUFFERS, NativeQmdDiagnosticState, NativeQmdScheduler,
+    NativeQmdSignalOutcome, NativeRootTables, QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS,
+    QmdConstBuffer, QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion,
+    RegisterBank, RenderTargetNumericClass, ShadowRamControl, TURING_MME_CODE_WORDS,
+    TURING_MME_DEFAULT_MAX_EMITTED_METHODS, TURING_MME_DEFAULT_MAX_STEPS,
+    TURING_MME_DMA_FIFO_WORDS, TURING_MME_DRAM_WORDS, TURING_MME_GPR_COUNT,
+    TURING_MME_MACRO_COUNT, TURING_MME_MAX_INSTRUCTIONS, TuringMmeCounters, TuringMmeError,
+    TuringMmeExecReport, TuringMmeInstruction, TuringMmeInterpreter, TuringMmeLimits,
+    TuringMmeProgramStore, TuringMmeSharedContext, block_linear_byte_offset_turing,
+    block_linear_byte_offset_with_gob_swap, decode_qmd, decode_qmd_bytes, depth_format_bpp,
+    fermi2d_reg, fetch_draw_arrays_indirect_command, fetch_draw_elements_indirect_command,
+    maxwell_compute_reg, maxwell3d_reg, render_target_format_bpp, resolve_optional_stage_programs,
+    should_dispatch_compute, swizzle_subrect_turing, swizzle_subrect_with_gob_swap,
+    unswizzle_subrect_turing, unswizzle_subrect_with_gob_swap, validate_indirect_draw_range,
 };
 pub use pipeline::{
     AttachmentKind, AttachmentUse, BufferUsage, ColorSpace, DepthConvention, GpuOp, GpuOpKind,

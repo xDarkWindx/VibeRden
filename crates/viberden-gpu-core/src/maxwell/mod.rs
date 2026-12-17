@@ -22,6 +22,7 @@ pub mod engine_compute;
 pub mod exec;
 pub mod exec_3d;
 pub mod mme;
+pub mod mme_turing;
 pub mod puller;
 pub mod reg_file;
 
@@ -47,21 +48,25 @@ pub use engine_3d::{
     Maxwell3dTessellationState, Maxwell3dUserClipState, Maxwell3dVertexAttrib,
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl, Maxwell3dWindowOrigin,
     Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
-    maxwell3d_reg, validate_indirect_draw_range,
+    NativeRootTables, maxwell3d_reg, validate_indirect_draw_range,
 };
 pub use engine_compute::{
-    ComputeDescriptorPool, FailClosedComputeSink, KeplerComputeDispatchSnapshot,
-    KeplerComputeEngine, KeplerComputeSink, MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT,
-    MaxwellComputeEngine, NUM_COMPUTE_CONST_BUFFERS, QMD_BYTE_SIZE, QMD_WORDS, QmdConstBuffer,
-    QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion, decode_qmd,
-    decode_qmd_bytes, maxwell_compute_reg, should_dispatch_compute,
+    AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink,
+    KeplerComputeDispatchSnapshot, KeplerComputeEngine, KeplerComputeSink,
+    MAXWELL_COMPUTE_DIRTY_WORDS, MAXWELL_COMPUTE_REG_COUNT, MaxwellComputeEngine,
+    NATIVE_QMD_DEFAULT_MAX_STATES, NUM_COMPUTE_CONST_BUFFERS, NativeQmdDiagnosticState,
+    NativeQmdScheduler, NativeQmdSignalOutcome, QMD_BYTE_SIZE, QMD_WORDS, QMD3_RELEASE_WORDS,
+    QmdConstBuffer, QmdDecodeError, QmdDescriptor, QmdProgramLocation, QmdSamplerIndex, QmdVersion,
+    decode_qmd, decode_qmd_bytes, maxwell_compute_reg, should_dispatch_compute,
 };
 pub use exec::{
     BlockLinearSubrect, BlockLinearSurfaceDesc, DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
     DEFAULT_MAX_SURFACE_BYTES, FailClosedFermi2dSink, Fermi2dBlitSink, GpuExecError, GpuExecLimits,
     GpuMemoryBus, MaxwellChannelExecutor, SignedBlitRect, SignedPitchedCopy, SubmitStats,
-    block_linear_byte_offset, execute_blit2d_rect, execute_pitched_copy_signed, swizzle_subrect,
-    unswizzle_subrect,
+    block_linear_byte_offset, block_linear_byte_offset_turing,
+    block_linear_byte_offset_with_gob_swap, execute_blit2d_rect, execute_pitched_copy_signed,
+    swizzle_subrect, swizzle_subrect_turing, swizzle_subrect_with_gob_swap, unswizzle_subrect,
+    unswizzle_subrect_turing, unswizzle_subrect_with_gob_swap,
 };
 pub use exec_3d::{
     FailClosed3dSink, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
@@ -73,6 +78,13 @@ pub use mme::{
     LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
     LOAD_MME_START_ADDRESS_RAM_POINTER, MME_CODE_WORDS, MME_MACRO_COUNT, MaxwellMmeState,
     MmeCounters, MmeEmittedMethod, MmeError, MmeLimits, MmeMethodAddress, MmeRegisterFile,
+};
+pub use mme_turing::{
+    TURING_MME_CODE_WORDS, TURING_MME_DEFAULT_MAX_EMITTED_METHODS, TURING_MME_DEFAULT_MAX_STEPS,
+    TURING_MME_DMA_FIFO_WORDS, TURING_MME_DRAM_WORDS, TURING_MME_GPR_COUNT,
+    TURING_MME_MACRO_COUNT, TURING_MME_MAX_INSTRUCTIONS, TuringMmeCounters, TuringMmeError,
+    TuringMmeExecReport, TuringMmeInstruction, TuringMmeInterpreter, TuringMmeLimits,
+    TuringMmeProgramStore, TuringMmeSharedContext,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
@@ -92,6 +104,8 @@ pub enum MaxwellFrontError {
     Spec(MaxwellSpecError),
     /// Underlying MME macro upload or interpreter error.
     Mme(MmeError),
+    /// Underlying Turing/Ampere MME64 macro upload or interpreter error.
+    TuringMme(TuringMmeError),
     /// Caller supplied an invalid [`PullerLimits`] configuration.
     InvalidLimit(&'static str),
     /// Subchannel index outside `0..8`.
@@ -174,11 +188,18 @@ impl From<MmeError> for MaxwellFrontError {
     }
 }
 
+impl From<TuringMmeError> for MaxwellFrontError {
+    fn from(err: TuringMmeError) -> Self {
+        Self::TuringMme(err)
+    }
+}
+
 impl fmt::Display for MaxwellFrontError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Spec(err) => write!(f, "Maxwell spec error: {err}"),
             Self::Mme(err) => write!(f, "Maxwell MME error: {err}"),
+            Self::TuringMme(err) => write!(f, "Turing MME64 error: {err}"),
             Self::InvalidLimit(msg) => write!(f, "invalid puller limit: {msg}"),
             Self::SubchannelOutOfRange(sub) => write!(f, "subchannel out of range: {sub}"),
             Self::UnboundSubchannel { subchannel, method } => {

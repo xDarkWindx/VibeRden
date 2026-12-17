@@ -3,7 +3,9 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/maxwell_3d.h` and
 //! `NVIDIA/open-gpu-doc/classes/3d/clb197.h`.
 
-use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError, i2m_reg};
+use std::sync::{Arc, Mutex};
+
+use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError, ampere_3d_reg, i2m_reg};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle};
 
@@ -12,12 +14,13 @@ use crate::pipeline::{
 };
 
 use super::{
-    EngineMethodDispatch, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
-    LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS,
-    MAXWELL_3D_REG_COUNT, MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError,
-    MaxwellI2mState, MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
-    block_linear_footprint_bytes, combine_gpu_va_40, depth_format_bpp, make_gpu_range,
-    reg_file::Maxwell3dProvisionalView, render_target_format_bpp,
+    EngineMethodDispatch, GpuMemoryBus, I2mUploadOp, LOAD_MME_INSTRUCTION_RAM,
+    LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+    LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
+    MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
+    MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
+    TuringMmeInterpreter, TuringMmeSharedContext, block_linear_footprint_bytes, combine_gpu_va_40,
+    depth_format_bpp, make_gpu_range, reg_file::Maxwell3dProvisionalView, render_target_format_bpp,
 };
 
 /// Maxwell 3D (`0xB197`) register word offsets (`byte_offset / 4`, verified in `maxwell_3d.h`).
@@ -36,6 +39,12 @@ pub mod maxwell3d_reg {
     pub const TESS_LEVEL_INNER_BASE: u16 = 0x00CD;
     /// `RASTERIZE_ENABLE` (`0x037C / 4`, power-on default `1`).
     pub const RASTERIZE_ENABLE: u16 = 0x00DF;
+    /// Ampere 3D `SET_ROOT_TABLE_SELECTOR` (`0x0504 / 4`).
+    pub const SET_ROOT_TABLE_SELECTOR: u16 = super::ampere_3d_reg::SET_ROOT_TABLE_SELECTOR;
+    /// Ampere 3D `SET_ROOT_TABLE_DATA` (`0x0508 / 4`).
+    pub const SET_ROOT_TABLE_DATA: u16 = super::ampere_3d_reg::SET_ROOT_TABLE_DATA;
+    /// Ampere 3D `SET_MESH_CONTROL` (`0x114C / 4`).
+    pub const SET_MESH_CONTROL: u16 = super::ampere_3d_reg::SET_MESH_CONTROL;
     /// `RT[0]` base (`0x0800 / 4`), stride `0x10` words (`8` render targets).
     pub const RT_BASE: u16 = 0x0200;
     /// Stride between consecutive `RT[i]` blocks in 32-bit words (`0x40 / 4`).
@@ -287,6 +296,146 @@ const NUM_SHADER_STAGES: usize = 6;
 pub const NUM_BIND_GROUP_STAGES: usize = 5;
 /// Number of shader-visible constant buffer slots per stage (`0..18`).
 pub const MAX_CONST_BUFFER_SLOTS: usize = 18;
+
+/// Switch 2 / Ampere 3D inline root tables (`0x0141` selector, `0x0142` data word),
+/// mapped to constant buffer banks `24..=31` (8 tables × 256 bytes = 64 `u32` words each).
+///
+/// Reference: `Vibeden/src/video_core/native_root_table.h`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeRootTables {
+    tables: [[u32; Self::WORDS_PER_TABLE]; Self::COUNT],
+    generations: [u64; Self::COUNT],
+    selected: usize,
+    offset: usize,
+}
+
+impl Default for NativeRootTables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeRootTables {
+    /// First constant buffer bank index mapped to native root tables (`24`).
+    pub const FIRST_BANK: u32 = 24;
+    /// Number of native root table banks (`8`: banks `24..=31`).
+    pub const COUNT: usize = 8;
+    const COUNT_U32: u32 = 8;
+    /// Size of each root table in bytes (`256`).
+    pub const SIZE_BYTES: usize = 256;
+    /// Size of each root table in 32-bit words (`64`).
+    pub const WORDS_PER_TABLE: usize = Self::SIZE_BYTES / 4;
+    /// `SET_ROOT_TABLE_SELECTOR` method word offset (`0x0504 / 4 = 0x0141`).
+    pub const SELECTOR_METHOD: u16 = ampere_3d_reg::SET_ROOT_TABLE_SELECTOR;
+    /// `SET_ROOT_TABLE_DATA` method word offset (`0x0508 / 4 = 0x0142`).
+    pub const LOAD_METHOD: u16 = ampere_3d_reg::SET_ROOT_TABLE_DATA;
+
+    /// Creates zero-initialized root tables for banks `24..=31`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            tables: [[0_u32; Self::WORDS_PER_TABLE]; Self::COUNT],
+            generations: [0_u64; Self::COUNT],
+            selected: 0,
+            offset: 0,
+        }
+    }
+
+    /// Returns `true` if `bank` lies in `24..=31`.
+    #[must_use]
+    pub const fn is_bank(bank: u32) -> bool {
+        bank >= Self::FIRST_BANK && bank.wrapping_sub(Self::FIRST_BANK) < Self::COUNT_U32
+    }
+
+    /// Handles `SET_ROOT_TABLE_SELECTOR` (`0x0141`): selects bank index (`bits [2:0]`) and byte
+    /// offset (`bits [15:8]`).
+    pub fn select(&mut self, value: u32) {
+        self.selected = (value & 7) as usize;
+        self.offset = ((value >> 8) & 0xFF) as usize;
+    }
+
+    /// Handles `SET_ROOT_TABLE_DATA` (`0x0142`): writes one 32-bit word at `(selected, offset)`
+    /// and advances `offset` by `4`. Returns `false` if `offset` is misaligned or `>= 256`.
+    pub fn load(&mut self, value: u32) -> bool {
+        if !self.offset.is_multiple_of(4) || self.offset >= Self::SIZE_BYTES {
+            return false;
+        }
+        let word_idx = self.offset / 4;
+        if let Some(table) = self.tables.get_mut(self.selected)
+            && let Some(dst) = table.get_mut(word_idx)
+        {
+            if *dst != value {
+                *dst = value;
+                if let Some(gen_slot) = self.generations.get_mut(self.selected) {
+                    *gen_slot = gen_slot.wrapping_add(1);
+                }
+            }
+            self.offset = self.offset.saturating_add(4);
+            return true;
+        }
+        false
+    }
+
+    /// Returns the mutation generation counter for constant buffer `bank` (`24..=31`), or `0`.
+    #[must_use]
+    pub fn generation(&self, bank: u32) -> u64 {
+        if !Self::is_bank(bank) {
+            return 0;
+        }
+        let idx = bank.wrapping_sub(Self::FIRST_BANK) as usize;
+        self.generations.get(idx).copied().unwrap_or(0)
+    }
+
+    /// Returns the 64-word (`256`-byte) table for constant buffer `bank` (`24..=31`), if in range.
+    #[must_use]
+    pub fn data(&self, bank: u32) -> Option<&[u32; Self::WORDS_PER_TABLE]> {
+        if !Self::is_bank(bank) {
+            return None;
+        }
+        let idx = bank.wrapping_sub(Self::FIRST_BANK) as usize;
+        self.tables.get(idx)
+    }
+
+    /// Returns all 8 root tables (`banks 24..=31`).
+    #[must_use]
+    pub const fn tables(&self) -> &[[u32; Self::WORDS_PER_TABLE]; Self::COUNT] {
+        &self.tables
+    }
+
+    /// Returns all 8 bank mutation generations (`banks 24..=31`).
+    #[must_use]
+    pub const fn generations(&self) -> &[u64; Self::COUNT] {
+        &self.generations
+    }
+
+    /// Replaces the table contents and generation counter for `bank` (`24..=31`).
+    pub fn set_bank(&mut self, bank: u32, data: [u32; Self::WORDS_PER_TABLE], generation: u64) {
+        if !Self::is_bank(bank) {
+            return;
+        }
+        let idx = bank.wrapping_sub(Self::FIRST_BANK) as usize;
+        if let Some(slot) = self.tables.get_mut(idx) {
+            *slot = data;
+        }
+        if let Some(gen_slot) = self.generations.get_mut(idx) {
+            *gen_slot = generation;
+        }
+    }
+
+    /// Reads one aligned 32-bit word from `bank` (`24..=31`) at `byte_offset`, returning `0` if
+    /// out of range or misaligned.
+    #[must_use]
+    pub fn read(&self, bank: u32, byte_offset: u32) -> u32 {
+        let off = byte_offset as usize;
+        if !Self::is_bank(bank) || !off.is_multiple_of(4) || off >= Self::SIZE_BYTES {
+            return 0;
+        }
+        self.data(bank)
+            .and_then(|table| table.get(off / 4))
+            .copied()
+            .unwrap_or(0)
+    }
+}
 
 /// Memory layout of a Maxwell 3D render target or depth/stencil surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1130,6 +1279,14 @@ pub struct Maxwell3dDrawState {
     pub user_clip_op: u8,
     /// Raw `ANTI_ALIAS_SAMPLES_MODE` (`0x0574`) register word decoded into [`Maxwell3dMsaaMode`].
     pub anti_alias_samples_mode_raw: u32,
+    /// `true` when captured from Ampere 3D (`0xC797`), selecting 64-bit per-stage shader VAs and
+    /// Switch 2 Ampere SASS/shader translation (`false` for Switch 1 Maxwell `0xB197`).
+    pub is_ampere_shader: bool,
+    /// Per-stage 64-bit GPU virtual addresses (`PIPELINES[stage]` words `5` high + `6` low)
+    /// populated when `is_ampere_shader` is `true` (`[None; 6]` on Maxwell).
+    pub ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
+    /// Snapshot of Ampere inline root tables (`banks 24..=31`) when `is_ampere_shader` is `true`.
+    pub native_root_tables: Option<Box<NativeRootTables>>,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -1292,12 +1449,22 @@ impl Maxwell3dOp {
     }
 }
 
-/// Pure Maxwell 3D (`0xB197`) engine owning its shadow register bank, MME state, and inline upload
-/// state.
+struct CapturedProgramAndRootTables {
+    program_region: GpuVAddr,
+    ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
+    native_root_tables: Option<Box<NativeRootTables>>,
+}
+
+/// Pure Maxwell 3D (`0xB197`) and Ampere 3D (`0xC797`) engine owning its shadow register bank,
+/// MME/MME64 state, native root tables, and inline upload state.
 #[derive(Debug, Clone)]
 pub struct Maxwell3dEngine {
     regs: RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     mme: MaxwellMmeState,
+    turing_mme: TuringMmeInterpreter,
+    turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    ampere_mode: bool,
+    native_root_tables: NativeRootTables,
     upload: MaxwellI2mState,
     max_upload_bytes: usize,
     pending_macro: Option<u16>,
@@ -1393,6 +1560,10 @@ impl Maxwell3dEngine {
         Ok(Self {
             regs,
             mme: MaxwellMmeState::new(mme_limits)?,
+            turing_mme: TuringMmeInterpreter::default(),
+            turing_shared: TuringMmeSharedContext::new_shared(),
+            ampere_mode: false,
+            native_root_tables: NativeRootTables::new(),
             upload: MaxwellI2mState::default(),
             max_upload_bytes,
             pending_macro: None,
@@ -1401,6 +1572,42 @@ impl Maxwell3dEngine {
             draw_instance_offset: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
         })
+    }
+
+    /// Returns `true` when Ampere 3D (`0xC797`) mode is active (Turing MME64, `NativeRootTables`,
+    /// 64-bit per-stage shader GPU VAs).
+    #[must_use]
+    pub const fn is_ampere_mode(&self) -> bool {
+        self.ampere_mode
+    }
+
+    /// Explicitly enables or disables Ampere 3D (`0xC797`) mode.
+    pub fn set_ampere_mode(&mut self, enabled: bool) {
+        self.ampere_mode = enabled;
+    }
+
+    /// Returns a shared reference to the Ampere inline root tables (`banks 24..=31`).
+    #[must_use]
+    pub const fn native_root_tables(&self) -> &NativeRootTables {
+        &self.native_root_tables
+    }
+
+    /// Returns a shared reference to the owned Turing MME64 interpreter.
+    #[must_use]
+    pub const fn turing_mme(&self) -> &TuringMmeInterpreter {
+        &self.turing_mme
+    }
+
+    /// Returns a cloned handle to the TSG-shared MME64 program store context.
+    #[must_use]
+    pub fn shared_turing_context(&self) -> Arc<Mutex<TuringMmeSharedContext>> {
+        Arc::clone(&self.turing_shared)
+    }
+
+    /// Attaches a TSG-shared MME64 program store context so 3D (`0xC797`) and Compute (`0xC7C0`)
+    /// channels bound to the same TSG share MME64 instruction RAM and macro start addresses.
+    pub fn set_shared_turing_context(&mut self, ctx: Arc<Mutex<TuringMmeSharedContext>>) {
+        self.turing_shared = ctx;
     }
 
     /// Returns the currently bound per-stage constant buffer slots (`[stage][0..18]`).
@@ -1440,8 +1647,8 @@ impl Maxwell3dEngine {
         &mut self.mme
     }
 
-    /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197`, appending zero
-    /// or more [`Maxwell3dOp`]s to caller-owned `out`.
+    /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197` or `0xC797`,
+    /// appending zero or more [`Maxwell3dOp`]s to caller-owned `out`.
     pub fn call_method(
         &mut self,
         pos: WritePos,
@@ -1449,13 +1656,27 @@ impl Maxwell3dEngine {
         dispatch: EngineMethodDispatch,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
-        if dispatch.class != MaxwellEngineClass::Maxwell3d {
+        self.call_method_with_bus(pos, channel, dispatch, None, out)
+    }
+
+    /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197` or `0xC797`,
+    /// supplying an optional [`GpuMemoryBus`] for Ampere MME64 FIFO DMA reads (`op 7`).
+    pub fn call_method_with_bus(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        dispatch: EngineMethodDispatch,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        if !dispatch.class.is_3d() {
             return Err(MaxwellFrontError::InvalidEngineConfig(
                 "dispatch class is not Maxwell3d",
             ));
         }
+        self.ampere_mode = dispatch.class == MaxwellEngineClass::Ampere3d;
         if dispatch.method >= maxwell3d_reg::MACRO_REGISTERS_START {
-            return self.process_macro_dispatch(pos, channel, dispatch, out);
+            return self.process_macro_dispatch(pos, channel, dispatch, bus, out);
         }
         if self.pending_macro.is_some() {
             return Err(MaxwellFrontError::InvalidEngineConfig(
@@ -1493,6 +1714,7 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         dispatch: EngineMethodDispatch,
+        bus: Option<&mut dyn GpuMemoryBus>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         let macro_method = match self.pending_macro {
@@ -1538,7 +1760,21 @@ impl Maxwell3dEngine {
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
         let mut emitted: Vec<MmeEmittedMethod> = Vec::new();
-        {
+        if self.ampere_mode {
+            let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
+            let ctx = self.turing_shared.lock().map_err(|_| {
+                MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
+            })?;
+            let _ = self.turing_mme.execute_macro(
+                ctx.graphics(),
+                macro_index,
+                &params,
+                &mut provisional_view,
+                bus,
+                &mut emitted,
+            )?;
+            drop(ctx);
+        } else {
             let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
             self.mme.execute_macro_with_registers(
                 macro_index,
@@ -1554,6 +1790,11 @@ impl Maxwell3dEngine {
         let mme_snapshot = Box::new(self.mme.clone());
         let upload_snapshot = Box::new(self.upload.clone());
         let const_buffers_snapshot = Box::new(self.const_buffers);
+        let root_tables_snapshot = if self.ampere_mode {
+            Some(Box::new(self.native_root_tables.clone()))
+        } else {
+            None
+        };
         let start_out = out.len();
         for item in emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
@@ -1567,6 +1808,9 @@ impl Maxwell3dEngine {
                 self.mme = *mme_snapshot;
                 self.upload = *upload_snapshot;
                 self.const_buffers = *const_buffers_snapshot;
+                if let Some(rt) = root_tables_snapshot {
+                    self.native_root_tables = *rt;
+                }
                 out.truncate(start_out);
                 return Err(err);
             }
@@ -1600,25 +1844,55 @@ impl Maxwell3dEngine {
                 );
                 self.apply_bind_group_cb(stage, resolved)?;
             }
+            maxwell3d_reg::SET_ROOT_TABLE_SELECTOR => {
+                if self.ampere_mode {
+                    self.native_root_tables.select(resolved);
+                }
+            }
+            maxwell3d_reg::SET_ROOT_TABLE_DATA => {
+                if self.ampere_mode && !self.native_root_tables.load(resolved) {
+                    return Err(MaxwellFrontError::InvalidEngineConfig(
+                        "invalid native root table upload",
+                    ));
+                }
+            }
             LOAD_MME_INSTRUCTION_RAM_POINTER
             | LOAD_MME_INSTRUCTION_RAM
             | LOAD_MME_START_ADDRESS_RAM_POINTER
             | LOAD_MME_START_ADDRESS_RAM => {
-                self.mme.write_upload_method(method, resolved)?;
-                if method == LOAD_MME_INSTRUCTION_RAM {
-                    let next = self
-                        .regs
-                        .read(LOAD_MME_INSTRUCTION_RAM_POINTER)
-                        .wrapping_add(1);
-                    self.regs
-                        .write_direct(LOAD_MME_INSTRUCTION_RAM_POINTER, next)?;
-                } else if method == LOAD_MME_START_ADDRESS_RAM {
-                    let next = self
-                        .regs
-                        .read(LOAD_MME_START_ADDRESS_RAM_POINTER)
-                        .wrapping_add(1);
-                    self.regs
-                        .write_direct(LOAD_MME_START_ADDRESS_RAM_POINTER, next)?;
+                if self.ampere_mode {
+                    let mut ctx = self.turing_shared.lock().map_err(|_| {
+                        MaxwellFrontError::InvalidEngineConfig(
+                            "Turing MME64 shared context lock poisoned",
+                        )
+                    })?;
+                    ctx.graphics_mut().write_upload_method(method, resolved)?;
+                    drop(ctx);
+                    if method == LOAD_MME_START_ADDRESS_RAM {
+                        let next = self
+                            .regs
+                            .read(LOAD_MME_START_ADDRESS_RAM_POINTER)
+                            .wrapping_add(1);
+                        self.regs
+                            .write_direct(LOAD_MME_START_ADDRESS_RAM_POINTER, next)?;
+                    }
+                } else {
+                    self.mme.write_upload_method(method, resolved)?;
+                    if method == LOAD_MME_INSTRUCTION_RAM {
+                        let next = self
+                            .regs
+                            .read(LOAD_MME_INSTRUCTION_RAM_POINTER)
+                            .wrapping_add(1);
+                        self.regs
+                            .write_direct(LOAD_MME_INSTRUCTION_RAM_POINTER, next)?;
+                    } else if method == LOAD_MME_START_ADDRESS_RAM {
+                        let next = self
+                            .regs
+                            .read(LOAD_MME_START_ADDRESS_RAM_POINTER)
+                            .wrapping_add(1);
+                        self.regs
+                            .write_direct(LOAD_MME_START_ADDRESS_RAM_POINTER, next)?;
+                    }
                 }
             }
             _ => {}
@@ -2160,13 +2434,10 @@ impl Maxwell3dEngine {
             self.decode_descriptor_pool(maxwell3d_reg::TEX_HEADER_BASE, "maxwell3d_tic_pool")?;
         let sampler_pool =
             self.decode_descriptor_pool(maxwell3d_reg::TEX_SAMPLER_BASE, "maxwell3d_tsc_pool")?;
-        let program_region = combine_gpu_va_40(
-            self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
-            self.regs
-                .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
-            "maxwell3d_program_region",
-        )?;
-
+        let captured_prog = self.capture_program_and_root_tables()?;
+        let program_region = captured_prog.program_region;
+        let ampere_shader_addresses = captured_prog.ampere_shader_addresses;
+        let native_root_tables = captured_prog.native_root_tables;
         let shader_offsets = self.decode_shader_offsets();
 
         let base_vertex = self
@@ -2256,7 +2527,34 @@ impl Maxwell3dEngine {
                 enable: self.regs.read(maxwell3d_reg::LOGIC_OP_ENABLE) != 0,
                 op: self.regs.read(maxwell3d_reg::LOGIC_OP_FUNC),
             },
+            is_ampere_shader: self.ampere_mode,
+            ampere_shader_addresses,
+            native_root_tables,
         })
+    }
+
+    fn capture_program_and_root_tables(
+        &self,
+    ) -> Result<CapturedProgramAndRootTables, MaxwellFrontError> {
+        if self.ampere_mode {
+            Ok(CapturedProgramAndRootTables {
+                program_region: GpuVAddr::ZERO,
+                ampere_shader_addresses: self.decode_ampere_shader_addresses(),
+                native_root_tables: Some(Box::new(self.native_root_tables.clone())),
+            })
+        } else {
+            let program_region = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
+                self.regs
+                    .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
+                "maxwell3d_program_region",
+            )?;
+            Ok(CapturedProgramAndRootTables {
+                program_region,
+                ampere_shader_addresses: [None; NUM_SHADER_STAGES],
+                native_root_tables: None,
+            })
+        }
     }
 
     fn decode_stencil_state(&self) -> Maxwell3dStencilState {
@@ -2462,6 +2760,30 @@ impl Maxwell3dEngine {
             }
         }
         shader_offsets
+    }
+
+    /// Decodes Ampere 3D (`0xC797`) per-stage 64-bit (40-bit GMMU) shader program GPU VAs from
+    /// `PIPELINES[stage]` words `5` (`reserved[0] & 0xFF`) and `6` (`reserved[1]`), matching
+    /// `Vibeden/src/video_core/shader_cache.cpp:239`.
+    fn decode_ampere_shader_addresses(&self) -> [Option<GpuVAddr>; NUM_SHADER_STAGES] {
+        let mut addrs = [None; NUM_SHADER_STAGES];
+        for (stage, slot) in addrs.iter_mut().enumerate() {
+            let p_base = maxwell3d_reg::PIPELINES_BASE
+                .wrapping_add(u16::try_from(stage).unwrap_or(0).wrapping_mul(0x10));
+            let enabled = (self.regs.read(p_base) & 1) != 0 || stage == 1;
+            if enabled {
+                let hi = self
+                    .regs
+                    .read(p_base.wrapping_add(ampere_3d_reg::PIPELINE_PROGRAM_ADDR_HIGH_OFFSET))
+                    & 0xFF;
+                let lo = self
+                    .regs
+                    .read(p_base.wrapping_add(ampere_3d_reg::PIPELINE_PROGRAM_ADDR_LOW_OFFSET));
+                let raw = u64::from(hi).wrapping_shl(32).wrapping_add(u64::from(lo));
+                *slot = Some(GpuVAddr::new(raw));
+            }
+        }
+        addrs
     }
 
     fn decode_scissor0(&self) -> Maxwell3dScissor {

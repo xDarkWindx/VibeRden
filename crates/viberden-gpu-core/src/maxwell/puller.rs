@@ -115,6 +115,9 @@ pub struct Puller {
     /// Current and stored sub-device masks; the Switch has one GPU, sub-device 0 (bit 0).
     subdevice_mask: u16,
     stored_subdevice_mask: u16,
+    /// `true` once any Switch 2 / Ampere native class (`0xC797`, `0xC7C0`, `0xC7B5`, `0xC56F`)
+    /// has been bound on this channel via `SET_OBJECT`.
+    native_ampere_mode: bool,
     faulted: bool,
 }
 
@@ -140,8 +143,16 @@ impl Puller {
             dma: MaxwellDmaState::default(),
             subdevice_mask: ALL_SUBDEVICES,
             stored_subdevice_mask: ALL_SUBDEVICES,
+            native_ampere_mode: false,
             faulted: false,
         })
+    }
+
+    /// Returns `true` if a Switch 2 / Ampere native class (`0xC797`, `0xC7C0`, `0xC7B5`, `0xC56F`)
+    /// has been bound on this channel.
+    #[must_use]
+    pub const fn is_native_ampere_mode(&self) -> bool {
+        self.native_ampere_mode
     }
 
     /// Returns `true` if a prior error faulted this channel and [`Self::reset`] has not yet been
@@ -167,6 +178,7 @@ impl Puller {
         self.dma = MaxwellDmaState::default();
         self.subdevice_mask = ALL_SUBDEVICES;
         self.stored_subdevice_mask = ALL_SUBDEVICES;
+        self.native_ampere_mode = false;
         self.faulted = false;
     }
 
@@ -450,13 +462,17 @@ impl Puller {
                     )?;
                 }
             }
-            MaxwellEngineClass::MaxwellDma => {
-                let outcome = self.dma.call_method(method, arg)?;
+            MaxwellEngineClass::MaxwellDma | MaxwellEngineClass::AmpereDma => {
+                let outcome = self.dma.call_method_with_class(class, method, arg)?;
                 self.emit_dma_outcome(channel, work_seq, outcome, start_len, out)?;
             }
             MaxwellEngineClass::Fermi2d
             | MaxwellEngineClass::Maxwell3d
-            | MaxwellEngineClass::MaxwellCompute => {
+            | MaxwellEngineClass::Ampere3d
+            | MaxwellEngineClass::MaxwellCompute
+            | MaxwellEngineClass::AmpereCompute
+            | MaxwellEngineClass::Nv01Timer
+            | MaxwellEngineClass::AmpereChannelGpfifo => {
                 self.emit_op(
                     channel,
                     work_seq,
@@ -499,6 +515,9 @@ impl Puller {
                     .get_mut(usize::from(subchannel))
                     .ok_or(MaxwellFrontError::SubchannelOutOfRange(subchannel))?;
                 *slot = Some(class);
+                if class.is_ampere() {
+                    self.native_ampere_mode = true;
+                }
                 self.counters.subchannel_binds = self.counters.subchannel_binds.saturating_add(1);
                 self.emit_op(
                     channel,
@@ -2308,5 +2327,88 @@ mod tests {
         puller.finish_submit().expect("submit complete");
         assert_eq!(out.len(), 0);
         assert_eq!(puller.counters().methods_masked, 1);
+    }
+
+    #[test]
+    fn ampere_classes_native_mode_dma_gob_swap_and_semaphore_bit24() {
+        let ch = test_channel(7);
+        let mut puller = new_test_puller(PullerLimits::default());
+        assert!(!puller.is_native_ampere_mode());
+        let mut out = Vec::new();
+
+        // Bind NV01_TIMER first: non-Ampere class must NOT enable native_ampere_mode.
+        let mut words = Vec::new();
+        push_inc(&mut words, 0, puller_method::SET_OBJECT, &[0x0004]);
+        puller
+            .push_words(ch, WorkSeq::new(1), &words, &mut out)
+            .unwrap();
+        assert!(!puller.is_native_ampere_mode());
+        assert_eq!(puller.subchannel_class(0), Ok(Some(MaxwellEngineClass::Nv01Timer)));
+
+        // Bind Ampere 3D (0xC797), Compute (0xC7C0), DMA (0xC7B5), and Channel GPFIFO (0xC56F).
+        words.clear();
+        out.clear();
+        push_inc(&mut words, 1, puller_method::SET_OBJECT, &[0xC797]);
+        push_inc(&mut words, 2, puller_method::SET_OBJECT, &[0xC7C0]);
+        push_inc(&mut words, 3, puller_method::SET_OBJECT, &[0xC7B5]);
+        push_inc(&mut words, 4, puller_method::SET_OBJECT, &[0xC56F]);
+        // Dispatch methods on Ampere 3D, Compute, Timer, and Channel GPFIFO.
+        push_inc(&mut words, 1, 0x0141, &[0x0000_0002]);
+        push_inc(&mut words, 2, 0x00B0, &[0x0000_0003]);
+        push_inc(&mut words, 0, 0x0040, &[0x0000_0000]);
+        // Trigger a 0xC7B5 DMA linear copy and verify turing_gob_swap == true.
+        push_inc(&mut words, 3, dma_reg::OFFSET_IN_HIGH, &[0]);
+        push_inc(&mut words, 3, dma_reg::OFFSET_IN_LOW, &[0x1000]);
+        push_inc(&mut words, 3, dma_reg::OFFSET_OUT_HIGH, &[0]);
+        push_inc(&mut words, 3, dma_reg::OFFSET_OUT_LOW, &[0x2000]);
+        push_inc(&mut words, 3, dma_reg::LINE_LENGTH_IN, &[64]);
+        push_inc(&mut words, 3, dma_reg::LAUNCH_DMA, &[0x1 | (1 << 7) | (1 << 8)]);
+        // Native semaphore trigger bit 24 = 1 => 4-byte release; bit 24 = 0 => 16-byte release.
+        push_inc(&mut words, 1, puller_method::SEMAPHORE_ADDRESS_HIGH, &[0]);
+        push_inc(&mut words, 1, puller_method::SEMAPHORE_ADDRESS_LOW, &[0x3000]);
+        push_inc(&mut words, 1, puller_method::SEMAPHORE_SEQUENCE, &[0x42]);
+        push_inc(
+            &mut words,
+            1,
+            puller_method::SEMAPHORE_TRIGGER,
+            &[0x2 | (1 << 24)],
+        );
+        push_inc(&mut words, 1, puller_method::SEMAPHORE_TRIGGER, &[0x2]);
+
+        puller
+            .push_words(ch, WorkSeq::new(2), &words, &mut out)
+            .unwrap();
+        puller.finish_submit().unwrap();
+        assert!(puller.is_native_ampere_mode());
+        assert_eq!(puller.subchannel_class(1), Ok(Some(MaxwellEngineClass::Ampere3d)));
+        assert_eq!(puller.subchannel_class(2), Ok(Some(MaxwellEngineClass::AmpereCompute)));
+        assert_eq!(puller.subchannel_class(3), Ok(Some(MaxwellEngineClass::AmpereDma)));
+        assert_eq!(
+            puller.subchannel_class(4),
+            Ok(Some(MaxwellEngineClass::AmpereChannelGpfifo))
+        );
+
+        let dma_copy = out
+            .iter()
+            .find_map(|op| match &op.kind {
+                MaxwellOpKind::DmaCopy(c) => Some(c),
+                _ => None,
+            })
+            .expect("0xC7B5 DMA copy must be emitted");
+        assert!(dma_copy.turing_gob_swap);
+
+        let releases: Vec<ByteLen> = out
+            .iter()
+            .filter_map(|op| match op.kind {
+                MaxwellOpKind::Semaphore(SemaphoreAction::Release { byte_len, .. }) => {
+                    Some(byte_len)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(releases, vec![ByteLen::new(4), ByteLen::new(16)]);
+
+        puller.reset();
+        assert!(!puller.is_native_ampere_mode());
     }
 }

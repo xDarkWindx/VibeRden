@@ -9,10 +9,13 @@
 
 use super::{MaxwellSpecError, bits_u32, u32_to_u8_masked};
 
-/// Maxwell / Tegra X1 GPU engine class identifiers (`cla26f.h`, `puller.h:30-40`).
+/// Maxwell / Tegra X1 and Switch 2 / Ampere GPU engine class identifiers
+/// (`cla26f.h`, `clc797.h`, `clc7c0.h`, `clc7b5.h`, `clc56f.h`, `puller.h:30-40`).
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MaxwellEngineClass {
+    /// NV01 host timer engine (`NV01_TIMER`).
+    Nv01Timer = 0x0004,
     /// 2D blitter engine (`FERMI_TWOD_A`).
     Fermi2d = 0x902D,
     /// Inline-to-memory upload engine (`KEPLER_INLINE_TO_MEMORY_B` / P2MF).
@@ -23,17 +26,54 @@ pub enum MaxwellEngineClass {
     Maxwell3d = 0xB197,
     /// Compute engine (`MAXWELL_COMPUTE_B`).
     MaxwellCompute = 0xB1C0,
+    /// Ampere host channel GPFIFO class (`AMPERE_CHANNEL_GPFIFO_A`).
+    AmpereChannelGpfifo = 0xC56F,
+    /// Ampere 3D graphics engine (`AMPERE_B` / `AMPERE_3D_B`).
+    Ampere3d = 0xC797,
+    /// Ampere copy / DMA engine (`AMPERE_DMA_COPY_B`).
+    AmpereDma = 0xC7B5,
+    /// Ampere compute engine (`AMPERE_COMPUTE_B`).
+    AmpereCompute = 0xC7C0,
+}
+
+/// Raw NVIDIA GPU engine class ID constants (`puller.h:30-40`, `clc797.h`, `clc7c0.h`, `clc7b5.h`, `clc56f.h`).
+pub mod engine_class {
+    /// `NV01_TIMER` (`0x0004`).
+    pub const NV01_TIMER: u32 = 0x0004;
+    /// `FERMI_TWOD_A` (`0x902D`).
+    pub const FERMI_TWOD_A: u32 = 0x902D;
+    /// `KEPLER_INLINE_TO_MEMORY_B` (`0xA140`).
+    pub const KEPLER_INLINE_TO_MEMORY_B: u32 = 0xA140;
+    /// `MAXWELL_DMA_COPY_A` (`0xB0B5`).
+    pub const MAXWELL_DMA_COPY_A: u32 = 0xB0B5;
+    /// `MAXWELL_B` (`0xB197`).
+    pub const MAXWELL_3D_B: u32 = 0xB197;
+    /// `MAXWELL_COMPUTE_B` (`0xB1C0`).
+    pub const MAXWELL_COMPUTE_B: u32 = 0xB1C0;
+    /// `AMPERE_CHANNEL_GPFIFO_A` (`0xC56F`).
+    pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xC56F;
+    /// `AMPERE_B` / `AMPERE_3D_B` (`0xC797`).
+    pub const AMPERE_3D_B: u32 = 0xC797;
+    /// `AMPERE_DMA_COPY_B` (`0xC7B5`).
+    pub const AMPERE_DMA_COPY_B: u32 = 0xC7B5;
+    /// `AMPERE_COMPUTE_B` (`0xC7C0`).
+    pub const AMPERE_COMPUTE_B: u32 = 0xC7C0;
 }
 
 impl MaxwellEngineClass {
     /// Decodes an exact 32-bit engine class identifier.
     pub const fn try_from_u32(raw: u32) -> Result<Self, MaxwellSpecError> {
         match raw {
+            0x0004 => Ok(Self::Nv01Timer),
             0x902D => Ok(Self::Fermi2d),
             0xA140 => Ok(Self::KeplerInlineToMemory),
             0xB0B5 => Ok(Self::MaxwellDma),
             0xB197 => Ok(Self::Maxwell3d),
             0xB1C0 => Ok(Self::MaxwellCompute),
+            0xC56F => Ok(Self::AmpereChannelGpfifo),
+            0xC797 => Ok(Self::Ampere3d),
+            0xC7B5 => Ok(Self::AmpereDma),
+            0xC7C0 => Ok(Self::AmpereCompute),
             _ => Err(MaxwellSpecError::UnknownEngineClass(raw)),
         }
     }
@@ -51,6 +91,118 @@ impl MaxwellEngineClass {
             Err(_) => Err(MaxwellSpecError::UnknownEngineClass(raw)),
         }
     }
+
+    /// Returns `true` for Switch 2 / Ampere native GPU classes (`0xC56F`, `0xC797`, `0xC7B5`, `0xC7C0`).
+    #[must_use]
+    pub const fn is_ampere(self) -> bool {
+        matches!(
+            self,
+            Self::AmpereChannelGpfifo | Self::Ampere3d | Self::AmpereDma | Self::AmpereCompute
+        )
+    }
+
+    /// Returns `true` for 3D graphics classes (`Maxwell3d` `0xB197` or `Ampere3d` `0xC797`).
+    #[must_use]
+    pub const fn is_3d(self) -> bool {
+        matches!(self, Self::Maxwell3d | Self::Ampere3d)
+    }
+
+    /// Returns `true` for compute classes (`MaxwellCompute` `0xB1C0` or `AmpereCompute` `0xC7C0`).
+    #[must_use]
+    pub const fn is_compute(self) -> bool {
+        matches!(self, Self::MaxwellCompute | Self::AmpereCompute)
+    }
+
+    /// Returns `true` for copy/DMA classes (`MaxwellDma` `0xB0B5` or `AmpereDma` `0xC7B5`).
+    #[must_use]
+    pub const fn is_dma(self) -> bool {
+        matches!(self, Self::MaxwellDma | Self::AmpereDma)
+    }
+}
+
+/// Turing / Ampere 3D (`0xC797`) register word offsets (`byte_offset / 4`).
+///
+/// Sources: `Vibeden/src/video_core/native_root_table.h`, `engines/maxwell_3d.h:2535-2573`,
+/// `shader_cache.cpp:239`, `clc597.h`, `clc797.h`.
+pub mod ampere_3d_reg {
+    /// Select active root table bank (`bits [2:0]`) and byte offset (`bits [15:8]`) (`0x0504 / 4`).
+    pub const SET_ROOT_TABLE_SELECTOR: u16 = 0x0141;
+    /// Load one 32-bit word into the selected root table and advance byte offset by 4 (`0x0508 / 4`).
+    pub const SET_ROOT_TABLE_DATA: u16 = 0x0142;
+    /// Mesh/task pipeline enable control (`0x114C / 4`, bit 0 = mesh enabled).
+    pub const SET_MESH_CONTROL: u16 = 0x0453;
+    /// Mesh shader register A (`0x1150 / 4`).
+    pub const SET_MESH_SHADER_A: u16 = 0x0454;
+    /// Mesh shader register B (`0x1154 / 4`).
+    pub const SET_MESH_SHADER_B: u16 = 0x0455;
+    /// Task / mesh-init shader register (`0x1158 / 4`).
+    pub const SET_MESH_INIT_SHADER: u16 = 0x0456;
+    /// Base word offset of `PIPELINES[0]` (`0x2000 / 4`), stride `0x10` words per stage (`0..6`).
+    pub const PIPELINES_BASE: u16 = 0x0800;
+    /// Word stride between consecutive `PIPELINES[stage]` blocks (`0x40 / 4`).
+    pub const PIPELINES_STRIDE: u16 = 0x0010;
+    /// Per-stage register count word offset within a `PIPELINES[stage]` block (`0x803 | (stage << 4)`).
+    pub const PIPELINE_REGISTER_COUNT_OFFSET: u16 = 0x0003;
+    /// Per-stage 64-bit program GPU VA upper bits (`bits [7:0]`, `0x805 | (stage << 4)`).
+    pub const PIPELINE_PROGRAM_ADDR_HIGH_OFFSET: u16 = 0x0005;
+    /// Per-stage 64-bit program GPU VA lower 32 bits (`0x806 | (stage << 4)`).
+    pub const PIPELINE_PROGRAM_ADDR_LOW_OFFSET: u16 = 0x0006;
+    /// Per-stage extra program word (`0x807 | (stage << 4)`).
+    pub const PIPELINE_PROGRAM_EXTRA_OFFSET: u16 = 0x0007;
+
+    /// Returns the word offset of `PIPELINES[stage]` + `word_offset` (`0x0800 | (stage << 4) | word_offset`).
+    #[must_use]
+    pub const fn pipeline_stage_reg(stage: u8, word_offset: u16) -> u16 {
+        PIPELINES_BASE
+            .wrapping_add((stage as u16).wrapping_mul(PIPELINES_STRIDE))
+            .wrapping_add(word_offset)
+    }
+}
+
+/// Ampere Compute (`0xC7C0`) register word offsets (`byte_offset / 4`) for Turing MME64 and QMD 3.0.
+///
+/// Sources: `Vibeden/src/video_core/engines/kepler_compute.cpp:205-350`, `native_qmd.h`, `clc7c0.h`.
+pub mod ampere_compute_reg {
+    /// MME64 instruction RAM pointer (`0x0114 / 4`).
+    pub const LOAD_MME_INSTRUCTION_RAM_POINTER: u16 = 0x0045;
+    /// MME64 instruction RAM data word (`0x0118 / 4`).
+    pub const LOAD_MME_INSTRUCTION_RAM: u16 = 0x0046;
+    /// MME64 start-address RAM pointer (`0x011C / 4`).
+    pub const LOAD_MME_START_ADDRESS_RAM_POINTER: u16 = 0x0047;
+    /// MME64 start-address RAM data word (`0x0120 / 4`).
+    pub const LOAD_MME_START_ADDRESS_RAM: u16 = 0x0048;
+    /// Inline QMD control register (`0x029C / 4`, bit 24 forces immediate launch).
+    pub const INLINE_QMD_CONTROL: u16 = 0x00A7;
+    /// `SEND_PCAS_A` / QMD 256-byte aligned base address (`0x02B4 / 4`, shifted left by 8).
+    pub const SEND_PCAS_A: u16 = 0x00AD;
+    /// `SEND_PCAS_B` (`0x02B8 / 4`, range/delta, non-dispatching).
+    pub const SEND_PCAS_B: u16 = 0x00AE;
+    /// `SEND_SIGNALING_PCAS_B` (`0x02BC / 4`, dispatches when bit 1 is set).
+    pub const SEND_SIGNALING_PCAS_B: u16 = 0x00AF;
+    /// `SEND_SIGNALING_PCAS2_B` (`0x02C0 / 4`, QMD 3.0 dependency/schedule action in bits `[3:0]`).
+    pub const SEND_SIGNALING_PCAS2_B: u16 = 0x00B0;
+    /// Inline QMD destination GPU VA high word (`0x0318 / 4`, combined `(hi<<32 | lo) << 8`).
+    pub const INLINE_QMD_ADDRESS_HIGH: u16 = 0x00C6;
+    /// Inline QMD destination GPU VA low word (`0x031C / 4`).
+    pub const INLINE_QMD_ADDRESS_LOW: u16 = 0x00C7;
+    /// First of 64 inline QMD 3.0 data words (`0x0320 / 4`, words `0..64` -> `0x00C8..=0x0107`).
+    pub const LOAD_INLINE_QMD_DATA_FIRST: u16 = 0x00C8;
+    /// Final inline QMD 3.0 data word (`0x041C / 4`); writing commits/launches the 256-byte QMD.
+    pub const LOAD_INLINE_QMD_DATA_LAST: u16 = 0x0107;
+    /// First MME64 macro trigger/argument method (`0x0E00`).
+    pub const MACRO_REGISTERS_START: u16 = 0x0E00;
+}
+
+/// Applies the Turing/Ampere intra-GOB sector bit swap (bit 5 <-> bit 6) within each 512-byte GOB.
+///
+/// Because bits 5 and 6 lie strictly inside the 9-bit intra-GOB offset (`0..512`), this involution
+/// is valid for both intra-GOB offsets and full block-linear surface byte offsets (`GOB = 64x8`).
+///
+/// Source: `Vibeden/src/video_core/textures/decoders.cpp:21-25` (`NativeGobOffset`).
+#[must_use]
+pub const fn turing_gob_offset(gob_byte_offset: usize) -> usize {
+    let diff = ((gob_byte_offset >> 5) ^ (gob_byte_offset >> 6)) & 1;
+    gob_byte_offset ^ (diff << 5) ^ (diff << 6)
 }
 
 /// Inline-to-Memory (`0xA140`) register word offsets (`kepler_memory.h:54-89`, `gk104_p2mf.xml`).
@@ -381,18 +533,39 @@ impl DmaRemapControl {
 mod tests {
     use super::{
         DmaBlockSize, DmaMemoryLayout, DmaRemapControl, DmaRemapSwizzle, DmaSemaphoreType,
-        DmaTransferType, LaunchDma, MaxwellEngineClass, dma_reg, i2m_reg,
+        DmaTransferType, LaunchDma, MaxwellEngineClass, ampere_3d_reg, ampere_compute_reg, dma_reg,
+        engine_class, i2m_reg, turing_gob_offset,
     };
     use crate::maxwell::MaxwellSpecError;
 
     #[test]
     fn engine_class_round_trip_and_unknown_rejected() {
         let known = [
-            (0x902D, MaxwellEngineClass::Fermi2d),
-            (0xA140, MaxwellEngineClass::KeplerInlineToMemory),
-            (0xB0B5, MaxwellEngineClass::MaxwellDma),
-            (0xB197, MaxwellEngineClass::Maxwell3d),
-            (0xB1C0, MaxwellEngineClass::MaxwellCompute),
+            (engine_class::NV01_TIMER, MaxwellEngineClass::Nv01Timer),
+            (engine_class::FERMI_TWOD_A, MaxwellEngineClass::Fermi2d),
+            (
+                engine_class::KEPLER_INLINE_TO_MEMORY_B,
+                MaxwellEngineClass::KeplerInlineToMemory,
+            ),
+            (
+                engine_class::MAXWELL_DMA_COPY_A,
+                MaxwellEngineClass::MaxwellDma,
+            ),
+            (engine_class::MAXWELL_3D_B, MaxwellEngineClass::Maxwell3d),
+            (
+                engine_class::MAXWELL_COMPUTE_B,
+                MaxwellEngineClass::MaxwellCompute,
+            ),
+            (
+                engine_class::AMPERE_CHANNEL_GPFIFO_A,
+                MaxwellEngineClass::AmpereChannelGpfifo,
+            ),
+            (engine_class::AMPERE_3D_B, MaxwellEngineClass::Ampere3d),
+            (engine_class::AMPERE_DMA_COPY_B, MaxwellEngineClass::AmpereDma),
+            (
+                engine_class::AMPERE_COMPUTE_B,
+                MaxwellEngineClass::AmpereCompute,
+            ),
         ];
         for (raw, expected) in known {
             assert_eq!(MaxwellEngineClass::try_from_u32(raw), Ok(expected));
@@ -411,7 +584,20 @@ mod tests {
             );
         }
 
-        for unknown in [0_u32, 0xB196, 0xB198, 0x0001_0000, 0xFFFF_FFFF] {
+        assert!(MaxwellEngineClass::Ampere3d.is_ampere());
+        assert!(MaxwellEngineClass::AmpereCompute.is_ampere());
+        assert!(MaxwellEngineClass::AmpereDma.is_ampere());
+        assert!(MaxwellEngineClass::AmpereChannelGpfifo.is_ampere());
+        assert!(!MaxwellEngineClass::Maxwell3d.is_ampere());
+        assert!(!MaxwellEngineClass::Nv01Timer.is_ampere());
+        assert!(MaxwellEngineClass::Maxwell3d.is_3d());
+        assert!(MaxwellEngineClass::Ampere3d.is_3d());
+        assert!(MaxwellEngineClass::MaxwellCompute.is_compute());
+        assert!(MaxwellEngineClass::AmpereCompute.is_compute());
+        assert!(MaxwellEngineClass::MaxwellDma.is_dma());
+        assert!(MaxwellEngineClass::AmpereDma.is_dma());
+
+        for unknown in [0_u32, 0xB196, 0xB198, 0xC796, 0x0001_0000, 0xFFFF_FFFF] {
             assert_eq!(
                 MaxwellEngineClass::try_from_u32(unknown),
                 Err(MaxwellSpecError::UnknownEngineClass(unknown))
@@ -421,6 +607,47 @@ mod tests {
                 Err(MaxwellSpecError::UnknownEngineClass(unknown))
             );
         }
+    }
+
+    #[test]
+    fn ampere_registers_and_turing_gob_offset_invariants() {
+        assert_eq!(ampere_3d_reg::SET_ROOT_TABLE_SELECTOR, 0x0141);
+        assert_eq!(ampere_3d_reg::SET_ROOT_TABLE_DATA, 0x0142);
+        assert_eq!(ampere_3d_reg::SET_MESH_CONTROL, 0x0453);
+        assert_eq!(
+            ampere_3d_reg::pipeline_stage_reg(1, ampere_3d_reg::PIPELINE_PROGRAM_ADDR_HIGH_OFFSET),
+            0x0815
+        );
+        assert_eq!(
+            ampere_3d_reg::pipeline_stage_reg(5, ampere_3d_reg::PIPELINE_PROGRAM_ADDR_LOW_OFFSET),
+            0x0856
+        );
+        assert_eq!(ampere_compute_reg::SEND_PCAS_B, 0x00AE);
+        assert_eq!(ampere_compute_reg::SEND_SIGNALING_PCAS_B, 0x00AF);
+        assert_eq!(ampere_compute_reg::SEND_SIGNALING_PCAS2_B, 0x00B0);
+        assert_eq!(ampere_compute_reg::INLINE_QMD_ADDRESS_HIGH, 0x00C6);
+        assert_eq!(ampere_compute_reg::LOAD_INLINE_QMD_DATA_FIRST, 0x00C8);
+        assert_eq!(ampere_compute_reg::LOAD_INLINE_QMD_DATA_LAST, 0x0107);
+
+        // Verify exact bit 5 <-> bit 6 swap across an entire 512-byte GOB + upper bits preserved.
+        for base in [0_usize, 512, 4096] {
+            for off in 0_usize..512 {
+                let addr = base + off;
+                let swapped = turing_gob_offset(addr);
+                // Involution.
+                assert_eq!(turing_gob_offset(swapped), addr);
+                // Bits outside 5 and 6 unchanged.
+                assert_eq!(swapped & !0x60, addr & !0x60);
+                // Bit 5 becomes original bit 6, and bit 6 becomes original bit 5.
+                assert_eq!((swapped >> 5) & 1, (addr >> 6) & 1);
+                assert_eq!((swapped >> 6) & 1, (addr >> 5) & 1);
+            }
+        }
+        assert_eq!(turing_gob_offset(0x00), 0x00);
+        assert_eq!(turing_gob_offset(0x20), 0x40);
+        assert_eq!(turing_gob_offset(0x40), 0x20);
+        assert_eq!(turing_gob_offset(0x60), 0x60);
+        assert_eq!(turing_gob_offset(0x2F), 0x4F);
     }
 
     #[test]

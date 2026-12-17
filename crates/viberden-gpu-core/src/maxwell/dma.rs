@@ -454,6 +454,8 @@ pub struct DmaCopyOp {
     ///
     /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
     pub flush_enable: bool,
+    /// `true` when emitted by Ampere DMA (`0xC7B5`), enabling the Turing/Ampere intra-GOB bit 5<->6 swap.
+    pub turing_gob_swap: bool,
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) constant-fill clear operation (`remap_enable` without `SRC_*`).
@@ -481,6 +483,8 @@ pub struct DmaClearOp {
     ///
     /// `exact` coherence already guarantees visibility; this field preserves the guest bit.
     pub flush_enable: bool,
+    /// `true` when emitted by Ampere DMA (`0xC7B5`), enabling the Turing/Ampere intra-GOB bit 5<->6 swap.
+    pub turing_gob_swap: bool,
 }
 
 /// Decoded Maxwell DMA (`0xB0B5`) 4-byte or 16-byte semaphore/query release.
@@ -550,17 +554,32 @@ pub struct MaxwellDmaState {
 
 impl MaxwellDmaState {
     /// Processes a single Maxwell DMA (`0xB0B5`) register write.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by unit tests and kept as Maxwell 0xB0B5 wrapper")
+    )]
     pub(crate) fn call_method(
         &mut self,
         method: u16,
         arg: u32,
     ) -> Result<DmaLaunchOutcome, MaxwellFrontError> {
+        self.call_method_with_class(MaxwellEngineClass::MaxwellDma, method, arg)
+    }
+
+    /// Processes a single Maxwell (`0xB0B5`) or Ampere (`0xC7B5`) DMA register write.
+    pub(crate) fn call_method_with_class(
+        &mut self,
+        class: MaxwellEngineClass,
+        method: u16,
+        arg: u32,
+    ) -> Result<DmaLaunchOutcome, MaxwellFrontError> {
+        let turing_gob_swap = class == MaxwellEngineClass::AmpereDma;
         match method {
             dma_reg::NOP => {}
             dma_reg::SEMAPHORE_ADDR_HIGH => self.semaphore_addr_high = arg,
             dma_reg::SEMAPHORE_ADDR_LOW => self.semaphore_addr_low = arg,
             dma_reg::SEMAPHORE_PAYLOAD => self.semaphore_payload = arg,
-            dma_reg::LAUNCH_DMA => return self.launch_dma(arg),
+            dma_reg::LAUNCH_DMA => return self.launch_dma(arg, turing_gob_swap),
             dma_reg::OFFSET_IN_HIGH => self.offset_in_high = arg,
             dma_reg::OFFSET_IN_LOW => self.offset_in_low = arg,
             dma_reg::OFFSET_OUT_HIGH => self.offset_out_high = arg,
@@ -585,16 +604,17 @@ impl MaxwellDmaState {
             dma_reg::SRC_LAYER => self.src_layer = arg,
             dma_reg::SRC_ORIGIN => self.src_origin = arg,
             _ => {
-                return Err(MaxwellFrontError::UnsupportedMethod {
-                    class: MaxwellEngineClass::MaxwellDma,
-                    method,
-                });
+                return Err(MaxwellFrontError::UnsupportedMethod { class, method });
             }
         }
         Ok(DmaLaunchOutcome::default())
     }
 
-    fn launch_dma(&self, raw: u32) -> Result<DmaLaunchOutcome, MaxwellFrontError> {
+    fn launch_dma(
+        &self,
+        raw: u32,
+        turing_gob_swap: bool,
+    ) -> Result<DmaLaunchOutcome, MaxwellFrontError> {
         let launch = LaunchDma::decode(raw)?;
         if launch.src_type_physical || launch.dst_type_physical {
             return Err(MaxwellFrontError::InvalidDmaConfig(
@@ -614,7 +634,7 @@ impl MaxwellDmaState {
         let transfer = if launch.transfer_type == DmaTransferType::None {
             None
         } else {
-            self.decode_transfer(launch)?
+            self.decode_transfer(launch, turing_gob_swap)?
         };
 
         let query = match launch.semaphore_type {
@@ -638,6 +658,7 @@ impl MaxwellDmaState {
     fn decode_transfer(
         &self,
         launch: LaunchDma,
+        turing_gob_swap: bool,
     ) -> Result<Option<DmaTransferOutcome>, MaxwellFrontError> {
         // Hardware MaxwellDMA treats zero-length transfers as a no-op while still running
         // any attached semaphore release in `launch_dma`.
@@ -657,9 +678,12 @@ impl MaxwellDmaState {
         if let Some(ctrl) = remap
             && is_constant_clear(ctrl)
         {
-            return self.decode_clear(launch, ctrl, dst_bpp).map(Some);
+            return self
+                .decode_clear(launch, ctrl, dst_bpp, turing_gob_swap)
+                .map(Some);
         }
-        self.decode_copy(launch, remap, src_bpp, dst_bpp).map(Some)
+        self.decode_copy(launch, remap, src_bpp, dst_bpp, turing_gob_swap)
+            .map(Some)
     }
 
     fn decode_clear(
@@ -667,6 +691,7 @@ impl MaxwellDmaState {
         launch: LaunchDma,
         remap: DmaRemapControl,
         dst_bpp: u64,
+        turing_gob_swap: bool,
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_clear_dst")?;
         let (dst_layout, byte_len, write_range) =
@@ -688,6 +713,7 @@ impl MaxwellDmaState {
                 remap,
                 multi_line: launch.multi_line_enable,
                 flush_enable: launch.flush_enable,
+                turing_gob_swap,
             },
             write_range,
         ))
@@ -699,6 +725,7 @@ impl MaxwellDmaState {
         remap: Option<DmaRemapControl>,
         src_bpp: u64,
         dst_bpp: u64,
+        turing_gob_swap: bool,
     ) -> Result<DmaTransferOutcome, MaxwellFrontError> {
         let src_va = combine_gpu_va_40(self.offset_in_high, self.offset_in_low, "dma_copy_src")?;
         let dst_va = combine_gpu_va_40(self.offset_out_high, self.offset_out_low, "dma_copy_dst")?;
@@ -745,6 +772,7 @@ impl MaxwellDmaState {
                 }),
                 multi_line: launch.multi_line_enable,
                 flush_enable: launch.flush_enable,
+                turing_gob_swap,
             },
             read_range,
             write_range,

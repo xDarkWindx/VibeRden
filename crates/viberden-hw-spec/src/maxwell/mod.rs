@@ -18,7 +18,8 @@ pub use descriptors::{
 };
 pub use engines::{
     DmaBlockSize, DmaMemoryLayout, DmaRemapControl, DmaRemapSwizzle, DmaSemaphoreType,
-    DmaTransferType, LaunchDma, MaxwellEngineClass, dma_reg, i2m_reg,
+    DmaTransferType, LaunchDma, MaxwellEngineClass, ampere_3d_reg, ampere_compute_reg, dma_reg,
+    engine_class, i2m_reg, turing_gob_offset,
 };
 pub use fifo::{
     FenceAction, FenceOp, GpfifoEntry, MethodHeader, SemaphoreReleaseSize, SemaphoreTriggerOp,

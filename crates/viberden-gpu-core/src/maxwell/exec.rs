@@ -14,8 +14,9 @@
 //!   operations.
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
-use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass};
+use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass, turing_gob_offset};
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
@@ -23,8 +24,8 @@ use super::{
     Fermi2dFilter, Fermi2dSurface, Fermi2dSurfaceLayout, I2mLayout, I2mUploadOp, KeplerComputeSink,
     MAX_GPU_VA_40_EXCLUSIVE, Maxwell2dBlitOp, Maxwell3dDrawSink, Maxwell3dEngine, Maxwell3dOp,
     Maxwell3dOpKind, MaxwellComputeEngine, MaxwellFrontError, MaxwellOp, MaxwellOpKind, MmeLimits,
-    Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
-    block_linear_footprint_bytes,
+    NativeQmdScheduler, Puller, PullerLimits, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,
+    TuringMmeSharedContext, block_linear_footprint_bytes,
     engine_2d::sample_coord_fixed_2x,
     engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec_3d::{
@@ -72,6 +73,17 @@ pub enum GpuExecError {
     },
     /// Invalid surface layout, pixel format, or transfer dimensions.
     InvalidSurface(&'static str),
+    /// Rejected Ampere QMD v3.0 descriptor during PCAS scheduling.
+    InvalidQmd {
+        /// GPU VA of the QMD descriptor.
+        va: GpuVAddr,
+        /// Raw PCAS signal argument word.
+        action: u32,
+        /// QMD word 4 (`dependent_qmd_count` / queue bit).
+        w4: u32,
+        /// QMD word 18 (version byte in bits `0..8`).
+        w18: u32,
+    },
     /// Execution resource ceiling exceeded.
     LimitExceeded {
         /// Static name of the exceeded limit.
@@ -101,6 +113,16 @@ impl fmt::Display for GpuExecError {
             ),
             Self::UnsupportedOp { op } => write!(f, "unsupported Maxwell GPU operation: {op}"),
             Self::InvalidSurface(msg) => write!(f, "invalid Maxwell surface configuration: {msg}"),
+            Self::InvalidQmd {
+                va,
+                action,
+                w4,
+                w18,
+            } => write!(
+                f,
+                "unsupported QMD version or queue: va=0x{:x} arg=0x{action:x} w4=0x{w4:08x} w18=0x{w18:08x}",
+                va.get()
+            ),
             Self::LimitExceeded {
                 field,
                 actual,
@@ -494,6 +516,34 @@ pub fn block_linear_byte_offset(
     usize::try_from(total).map_err(|_| GpuExecError::InvalidSurface("offset exceeds usize"))
 }
 
+/// Computes the Switch 2 / Turing / Ampere block-linear byte offset of `(x_byte, y, z)` inside
+/// `surface`, applying the intra-GOB sector bit swap (bit 5 <-> bit 6) via [`turing_gob_offset`].
+pub fn block_linear_byte_offset_turing(
+    surface: BlockLinearSurfaceDesc,
+    x_byte: u32,
+    y: u32,
+    z: u32,
+) -> Result<usize, GpuExecError> {
+    block_linear_byte_offset(surface, x_byte, y, z).map(turing_gob_offset)
+}
+
+/// Computes the block-linear byte offset of `(x_byte, y, z)` inside `surface`, optionally applying
+/// the Turing/Ampere intra-GOB bit 5 <-> bit 6 swap when `turing_gob_swap` is `true`.
+pub fn block_linear_byte_offset_with_gob_swap(
+    surface: BlockLinearSurfaceDesc,
+    x_byte: u32,
+    y: u32,
+    z: u32,
+    turing_gob_swap: bool,
+) -> Result<usize, GpuExecError> {
+    let offset = block_linear_byte_offset(surface, x_byte, y, z)?;
+    Ok(if turing_gob_swap {
+        turing_gob_offset(offset)
+    } else {
+        offset
+    })
+}
+
 /// Copies a linear subrectangle into a Tegra X1 block-linear surface (`Vibeden@e6822ae5`
 /// semantics, supporting 3D volume slice origins and reversed linear row order).
 pub fn swizzle_subrect(
@@ -501,7 +551,7 @@ pub fn swizzle_subrect(
     src_linear: &[u8],
     rect: BlockLinearSubrect,
 ) -> Result<(), GpuExecError> {
-    transfer_block_linear_subrect::<true>(dst_tiled, src_linear, rect)
+    transfer_block_linear_subrect::<true, false>(dst_tiled, src_linear, rect)
 }
 
 /// Copies a Tegra X1 block-linear subrectangle into a linear buffer (`Vibeden@e6822ae5`
@@ -511,7 +561,57 @@ pub fn unswizzle_subrect(
     src_tiled: &[u8],
     rect: BlockLinearSubrect,
 ) -> Result<(), GpuExecError> {
-    transfer_block_linear_subrect::<false>(dst_linear, src_tiled, rect)
+    transfer_block_linear_subrect::<false, false>(dst_linear, src_tiled, rect)
+}
+
+/// Copies a linear subrectangle into a Switch 2 / Turing / Ampere block-linear surface (applying
+/// the intra-GOB bit 5 <-> bit 6 swap).
+pub fn swizzle_subrect_turing(
+    dst_tiled: &mut [u8],
+    src_linear: &[u8],
+    rect: BlockLinearSubrect,
+) -> Result<(), GpuExecError> {
+    transfer_block_linear_subrect::<true, true>(dst_tiled, src_linear, rect)
+}
+
+/// Copies a Switch 2 / Turing / Ampere block-linear subrectangle into a linear buffer (applying
+/// the intra-GOB bit 5 <-> bit 6 swap).
+pub fn unswizzle_subrect_turing(
+    dst_linear: &mut [u8],
+    src_tiled: &[u8],
+    rect: BlockLinearSubrect,
+) -> Result<(), GpuExecError> {
+    transfer_block_linear_subrect::<false, true>(dst_linear, src_tiled, rect)
+}
+
+/// Copies a linear subrectangle into a block-linear surface, optionally applying the Turing/Ampere
+/// intra-GOB bit 5 <-> bit 6 swap when `turing_gob_swap` is `true`.
+pub fn swizzle_subrect_with_gob_swap(
+    dst_tiled: &mut [u8],
+    src_linear: &[u8],
+    rect: BlockLinearSubrect,
+    turing_gob_swap: bool,
+) -> Result<(), GpuExecError> {
+    if turing_gob_swap {
+        transfer_block_linear_subrect::<true, true>(dst_tiled, src_linear, rect)
+    } else {
+        transfer_block_linear_subrect::<true, false>(dst_tiled, src_linear, rect)
+    }
+}
+
+/// Copies a block-linear subrectangle into a linear buffer, optionally applying the Turing/Ampere
+/// intra-GOB bit 5 <-> bit 6 swap when `turing_gob_swap` is `true`.
+pub fn unswizzle_subrect_with_gob_swap(
+    dst_linear: &mut [u8],
+    src_tiled: &[u8],
+    rect: BlockLinearSubrect,
+    turing_gob_swap: bool,
+) -> Result<(), GpuExecError> {
+    if turing_gob_swap {
+        transfer_block_linear_subrect::<false, true>(dst_linear, src_tiled, rect)
+    } else {
+        transfer_block_linear_subrect::<false, false>(dst_linear, src_tiled, rect)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,7 +736,16 @@ fn copy_atom<const TO_TILED: bool>(
 }
 
 #[inline]
-fn copy_unaligned_atom<const TO_TILED: bool>(
+const fn maybe_turing_gob<const TURING_GOB_SWAP: bool>(offset: usize) -> usize {
+    if TURING_GOB_SWAP {
+        turing_gob_offset(offset)
+    } else {
+        offset
+    }
+}
+
+#[inline]
+fn copy_unaligned_atom<const TO_TILED: bool, const TURING_GOB_SWAP: bool>(
     dst: &mut [u8],
     src: &[u8],
     lin_pos: usize,
@@ -653,14 +762,16 @@ fn copy_unaligned_atom<const TO_TILED: bool>(
         .wrapping_add(x & 0x0F)
         .wrapping_add((x & 0x10) << 1)
         .wrapping_add((x & 0x20) << 3);
-    let tiled_off = base_zy
-        .checked_add(x_off)
-        .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+    let tiled_off = maybe_turing_gob::<TURING_GOB_SWAP>(
+        base_zy
+            .checked_add(x_off)
+            .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?,
+    );
     copy_atom::<TO_TILED>(dst, src, lin_pos, tiled_off, run)?;
     Ok(run)
 }
 
-fn copy_scanline<const TO_TILED: bool>(
+fn copy_scanline<const TO_TILED: bool, const TURING_GOB_SWAP: bool>(
     dst: &mut [u8],
     src: &[u8],
     origin_x_bytes: usize,
@@ -675,8 +786,9 @@ fn copy_scanline<const TO_TILED: bool>(
 
     // Unaligned head: step by 16-byte GOB atoms until 64-byte GOB-aligned or < 64 B left.
     while (x & 0x3F) != 0 && remaining >= 64 {
-        let run =
-            copy_unaligned_atom::<TO_TILED>(dst, src, lin_pos, x, remaining, base_zy, x_shift)?;
+        let run = copy_unaligned_atom::<TO_TILED, TURING_GOB_SWAP>(
+            dst, src, lin_pos, x, remaining, base_zy, x_shift,
+        )?;
         lin_pos = lin_pos.wrapping_add(run);
         x = x.wrapping_add(run);
         remaining = remaining.wrapping_sub(run);
@@ -691,18 +803,30 @@ fn copy_scanline<const TO_TILED: bool>(
             .checked_add(x_gob)
             .ok_or(GpuExecError::InvalidSurface("gob_base overflow"))?;
         while remaining >= 64 {
-            copy_atom::<TO_TILED>(dst, src, lin_pos, gob_base, 16)?;
-            let off1 = gob_base
-                .checked_add(32)
-                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            copy_atom::<TO_TILED>(
+                dst,
+                src,
+                lin_pos,
+                maybe_turing_gob::<TURING_GOB_SWAP>(gob_base),
+                16,
+            )?;
+            let off1 = maybe_turing_gob::<TURING_GOB_SWAP>(
+                gob_base
+                    .checked_add(32)
+                    .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?,
+            );
             copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(16), off1, 16)?;
-            let off2 = gob_base
-                .checked_add(256)
-                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            let off2 = maybe_turing_gob::<TURING_GOB_SWAP>(
+                gob_base
+                    .checked_add(256)
+                    .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?,
+            );
             copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(32), off2, 16)?;
-            let off3 = gob_base
-                .checked_add(288)
-                .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?;
+            let off3 = maybe_turing_gob::<TURING_GOB_SWAP>(
+                gob_base
+                    .checked_add(288)
+                    .ok_or(GpuExecError::InvalidSurface("tiled offset overflow"))?,
+            );
             copy_atom::<TO_TILED>(dst, src, lin_pos.wrapping_add(48), off3, 16)?;
 
             lin_pos = lin_pos.wrapping_add(64);
@@ -718,8 +842,9 @@ fn copy_scanline<const TO_TILED: bool>(
 
     // Tail: finish remaining < 64 bytes with the 16-byte atom loop.
     while remaining > 0 {
-        let run =
-            copy_unaligned_atom::<TO_TILED>(dst, src, lin_pos, x, remaining, base_zy, x_shift)?;
+        let run = copy_unaligned_atom::<TO_TILED, TURING_GOB_SWAP>(
+            dst, src, lin_pos, x, remaining, base_zy, x_shift,
+        )?;
         lin_pos = lin_pos.wrapping_add(run);
         x = x.wrapping_add(run);
         remaining = remaining.wrapping_sub(run);
@@ -728,7 +853,7 @@ fn copy_scanline<const TO_TILED: bool>(
     Ok(())
 }
 
-fn transfer_block_linear_subrect<const TO_TILED: bool>(
+fn transfer_block_linear_subrect<const TO_TILED: bool, const TURING_GOB_SWAP: bool>(
     dst: &mut [u8],
     src: &[u8],
     rect: BlockLinearSubrect,
@@ -809,7 +934,7 @@ fn transfer_block_linear_subrect<const TO_TILED: bool>(
                 let linear_row = src
                     .get(linear_row_off..linear_row_end)
                     .ok_or(GpuExecError::InvalidSurface("linear source out of bounds"))?;
-                copy_scanline::<true>(
+                copy_scanline::<true, TURING_GOB_SWAP>(
                     dst,
                     linear_row,
                     origin_x,
@@ -822,7 +947,7 @@ fn transfer_block_linear_subrect<const TO_TILED: bool>(
                 let linear_row = dst
                     .get_mut(linear_row_off..linear_row_end)
                     .ok_or(GpuExecError::InvalidSurface("linear dest out of bounds"))?;
-                copy_scanline::<false>(
+                copy_scanline::<false, TURING_GOB_SWAP>(
                     linear_row,
                     src,
                     origin_x,
@@ -954,22 +1079,48 @@ pub struct MaxwellChannelExecutor {
     fermi_2d: Fermi2dEngine,
     maxwell_3d: Maxwell3dEngine,
     maxwell_compute: MaxwellComputeEngine,
+    last_op_tag: &'static str,
 }
 
 impl MaxwellChannelExecutor {
     /// Creates a clean [`MaxwellChannelExecutor`] with validated resource ceilings.
     pub fn new(channel: ChannelHandle, limits: GpuExecLimits) -> Result<Self, GpuExecError> {
+        let turing_ctx = TuringMmeSharedContext::new_shared();
+        let qmd_sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
+        Self::with_shared_turing_context(channel, limits, turing_ctx, qmd_sched)
+    }
+
+    /// Creates a clean [`MaxwellChannelExecutor`] attached to a TSG-shared MME64 context and
+    /// QMD v3.0 scheduler so multiple channels in the same TSG share MME64 program RAM, start
+    /// addresses, and PCAS dependency states.
+    pub fn with_shared_turing_context(
+        channel: ChannelHandle,
+        limits: GpuExecLimits,
+        turing_ctx: Arc<Mutex<TuringMmeSharedContext>>,
+        qmd_sched: Arc<Mutex<NativeQmdScheduler>>,
+    ) -> Result<Self, GpuExecError> {
         limits.validate()?;
         let puller = Puller::new(limits.puller)?;
-        let maxwell_3d = Maxwell3dEngine::new(limits.mme)?;
+        let mut maxwell_3d = Maxwell3dEngine::new(limits.mme)?;
+        maxwell_3d.set_shared_turing_context(Arc::clone(&turing_ctx));
+        let mut maxwell_compute = MaxwellComputeEngine::new();
+        maxwell_compute.set_shared_turing_context(turing_ctx);
+        maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
         Ok(Self {
             channel,
             limits,
             puller,
             fermi_2d: Fermi2dEngine::new(),
             maxwell_3d,
-            maxwell_compute: MaxwellComputeEngine::new(),
+            maxwell_compute,
+            last_op_tag: "init",
         })
+    }
+
+    /// Returns the static site tag of the most recent GPU operation attempted on this channel.
+    #[must_use]
+    pub const fn last_op_tag(&self) -> &'static str {
+        self.last_op_tag
     }
 
     /// Creates a clean [`MaxwellChannelExecutor`] using [`GpuExecLimits::default()`].
@@ -977,13 +1128,31 @@ impl MaxwellChannelExecutor {
         Self::new(channel, GpuExecLimits::default())
     }
 
+    /// Returns a cloned handle to the TSG-shared MME64 program store context.
+    #[must_use]
+    pub fn shared_turing_context(&self) -> Arc<Mutex<TuringMmeSharedContext>> {
+        self.maxwell_3d.shared_turing_context()
+    }
+
+    /// Returns a cloned handle to the shared QMD v3.0 PCAS scheduler.
+    #[must_use]
+    pub fn shared_qmd_scheduler(&self) -> Arc<Mutex<NativeQmdScheduler>> {
+        self.maxwell_compute.shared_qmd_scheduler()
+    }
+
     /// Resets all channel front-end and engine register state while preserving `channel` and
     /// `limits`.
     pub fn reset(&mut self) -> Result<(), GpuExecError> {
+        let turing_ctx = TuringMmeSharedContext::new_shared();
+        let qmd_sched = Arc::new(Mutex::new(NativeQmdScheduler::default()));
         self.puller.reset();
         self.fermi_2d = Fermi2dEngine::new();
         self.maxwell_3d = Maxwell3dEngine::new(self.limits.mme)?;
+        self.maxwell_3d
+            .set_shared_turing_context(Arc::clone(&turing_ctx));
         self.maxwell_compute = MaxwellComputeEngine::new();
+        self.maxwell_compute.set_shared_turing_context(turing_ctx);
+        self.maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
         Ok(())
     }
 
@@ -1118,6 +1287,7 @@ impl MaxwellChannelExecutor {
                 .checked_mul(4)
                 .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
             let mut raw_bytes = vec![0u8; byte_len];
+            self.last_op_tag = "gpfifo_fetch";
             bus.read_gpu(entry.addr, &mut raw_bytes)?;
 
             let (word_chunks, _) = raw_bytes.as_chunks::<4>();
@@ -1173,11 +1343,13 @@ impl MaxwellChannelExecutor {
                     payload,
                     byte_len,
                 } => {
+                    self.last_op_tag = "puller_semaphore_release";
                     write_semaphore_release(bus, addr, payload, byte_len)?;
                     stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                     Ok(())
                 }
                 SemaphoreAction::Acquire { addr, payload, op } => {
+                    self.last_op_tag = "puller_semaphore_acquire";
                     if evaluate_semaphore_acquire(bus, addr, payload, op)? {
                         Ok(())
                     } else {
@@ -1189,24 +1361,28 @@ impl MaxwellChannelExecutor {
             },
 
             MaxwellOpKind::I2mUpload(upload) => {
+                self.last_op_tag = "puller_i2m_upload";
                 self.execute_i2m_upload(&upload, bus)?;
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaCopy(copy) => {
+                self.last_op_tag = "dma_copy";
                 self.execute_dma_copy(&copy, bus)?;
                 stats.dma_copies = stats.dma_copies.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaClear(clear) => {
+                self.last_op_tag = "dma_clear";
                 self.execute_dma_clear(&clear, bus)?;
                 stats.dma_clears = stats.dma_clears.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaQueryReport(report) => {
+                self.last_op_tag = "dma_query_report";
                 write_semaphore_release(bus, report.addr, report.payload, report.byte_len)?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                 Ok(())
@@ -1236,16 +1412,33 @@ impl MaxwellChannelExecutor {
                     }
                     Ok(())
                 }
-                MaxwellEngineClass::Maxwell3d => {
+                MaxwellEngineClass::Maxwell3d | MaxwellEngineClass::Ampere3d => {
+                    self.last_op_tag = "engine_3d_method";
                     ops_3d.clear();
-                    self.maxwell_3d
-                        .call_method(op.pos, op.channel, dispatch, ops_3d)?;
+                    self.maxwell_3d.call_method_with_bus(
+                        op.pos,
+                        op.channel,
+                        dispatch,
+                        Some(bus),
+                        ops_3d,
+                    )?;
                     for op_3d in ops_3d.drain(..) {
+                        self.last_op_tag = match &op_3d.kind {
+                            Maxwell3dOpKind::InlineUpload(_) => "3d_inline_upload",
+                            Maxwell3dOpKind::ConstBufferUpdate { .. } => "3d_cbuf_update",
+                            Maxwell3dOpKind::Syncpoint { .. } => "3d_syncpoint",
+                            Maxwell3dOpKind::SemaphoreReport { .. } => "3d_semaphore_report",
+                            Maxwell3dOpKind::Barrier { .. } => "3d_barrier",
+                            Maxwell3dOpKind::ClearSurface { .. } => "3d_clear",
+                            Maxwell3dOpKind::DrawArrays { .. } => "3d_draw_arrays",
+                            Maxwell3dOpKind::DrawIndexed { .. } => "3d_draw_indexed",
+                        };
                         self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats)?;
                     }
                     Ok(())
                 }
-                MaxwellEngineClass::MaxwellCompute => {
+                MaxwellEngineClass::MaxwellCompute | MaxwellEngineClass::AmpereCompute => {
+                    self.last_op_tag = "compute_method";
                     if let Some(upload) = self
                         .maxwell_compute
                         .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
@@ -1268,6 +1461,7 @@ impl MaxwellChannelExecutor {
                         self.maxwell_compute.call_method(dispatch)
                     }
                 }
+                MaxwellEngineClass::Nv01Timer | MaxwellEngineClass::AmpereChannelGpfifo => Ok(()),
                 _ => Err(GpuExecError::UnsupportedOp {
                     op: "unknown_engine_method",
                 }),
@@ -1310,8 +1504,12 @@ impl MaxwellChannelExecutor {
                 operation,
             } => match operation {
                 0 | 2 => {
-                    write_semaphore_release(bus, addr, payload, byte_len)?;
-                    stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
+                    // Tegra/Ampere 3D null-address semaphore reports act as pipeline flush
+                    // barriers without writing guest memory (`Vibeden` `query_cache.h:481`).
+                    if addr.get() != 0 {
+                        write_semaphore_release(bus, addr, payload, byte_len)?;
+                        stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
+                    }
                     Ok(())
                 }
                 1 => {
@@ -1409,87 +1607,117 @@ impl MaxwellChannelExecutor {
         upload: &I2mUploadOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        match upload.layout {
-            I2mLayout::Linear {
-                pitch,
-                line_length,
-                line_count,
-            } => {
-                let line_len = usize::try_from(line_length)
-                    .map_err(|_| GpuExecError::InvalidSurface("I2M line_length exceeds usize"))?;
-                for line in 0..line_count {
-                    let src_off = usize::try_from(line)
-                        .ok()
-                        .and_then(|l| l.checked_mul(line_len))
-                        .ok_or(GpuExecError::InvalidSurface("I2M source offset overflow"))?;
-                    let src_end = src_off
-                        .checked_add(line_len)
-                        .ok_or(GpuExecError::InvalidSurface("I2M source end overflow"))?;
-                    let row =
-                        upload
-                            .bytes
-                            .get(src_off..src_end)
-                            .ok_or(GpuExecError::InvalidSurface(
-                                "I2M payload shorter than layout",
-                            ))?;
-                    let dst_off = u64::from(line)
-                        .checked_mul(u64::from(pitch))
-                        .ok_or(GpuExecError::InvalidSurface("I2M pitch offset overflow"))?;
-                    let dst_va = upload.dst_va.get().checked_add(dst_off).ok_or(
-                        GpuExecError::UnmappedGpuVa {
-                            gpu_va: upload.dst_va,
-                            len: ByteLen::new(dst_off),
-                        },
-                    )?;
-                    bus.write_gpu(GpuVAddr::new(dst_va), row)?;
-                }
-                Ok(())
+        execute_i2m_upload_on_bus(
+            upload,
+            bus,
+            self.limits.max_surface_bytes,
+            self.puller.is_native_ampere_mode(),
+        )
+    }
+}
+
+pub(super) fn execute_i2m_upload_on_bus(
+    upload: &I2mUploadOp,
+    bus: &mut dyn GpuMemoryBus,
+    max_surface_bytes: usize,
+    turing_gob_swap: bool,
+) -> Result<(), GpuExecError> {
+    match upload.layout {
+        I2mLayout::Linear {
+            pitch,
+            line_length,
+            line_count,
+        } => {
+            let line_len = usize::try_from(line_length)
+                .map_err(|_| GpuExecError::InvalidSurface("I2M line_length exceeds usize"))?;
+            for line in 0..line_count {
+                let src_off = usize::try_from(line)
+                    .ok()
+                    .and_then(|l| l.checked_mul(line_len))
+                    .ok_or(GpuExecError::InvalidSurface("I2M source offset overflow"))?;
+                let src_end = src_off
+                    .checked_add(line_len)
+                    .ok_or(GpuExecError::InvalidSurface("I2M source end overflow"))?;
+                let row = upload
+                    .bytes
+                    .get(src_off..src_end)
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "I2M payload shorter than layout",
+                    ))?;
+                let dst_off = u64::from(line)
+                    .checked_mul(u64::from(pitch))
+                    .ok_or(GpuExecError::InvalidSurface("I2M pitch offset overflow"))?;
+                let dst_va = upload.dst_va.get().checked_add(dst_off).ok_or(
+                    GpuExecError::UnmappedGpuVa {
+                        gpu_va: upload.dst_va,
+                        len: ByteLen::new(dst_off),
+                    },
+                )?;
+                bus.write_gpu(GpuVAddr::new(dst_va), row)?;
             }
-            I2mLayout::BlockLinear {
-                block_size,
+            Ok(())
+        }
+        I2mLayout::BlockLinear {
+            block_size,
+            width,
+            height,
+            depth,
+            layer,
+            x,
+            y,
+            line_length,
+            line_count,
+        } => {
+            let footprint = block_linear_footprint_bytes(
                 width,
                 height,
                 depth,
-                layer,
-                x,
-                y,
-                line_length,
-                line_count,
-            } => {
-                let footprint = block_linear_footprint_bytes(
-                    width,
-                    height,
-                    depth,
-                    block_size.height_log2,
-                    block_size.depth_log2,
-                )?;
-                let surf_len = self.check_surface_cap(footprint.get())?;
-                let mut tiled = vec![0u8; surf_len];
-                bus.read_gpu(upload.dst_va, &mut tiled)?;
-                swizzle_subrect(
-                    &mut tiled,
-                    &upload.bytes,
-                    BlockLinearSubrect {
-                        surface: BlockLinearSurfaceDesc {
-                            width_bytes: width,
-                            height,
-                            depth,
-                            block_height_log2: block_size.height_log2,
-                            block_depth_log2: block_size.depth_log2,
-                        },
-                        origin_x_bytes: x,
-                        origin_y: y,
-                        origin_z: layer,
-                        extent_x_bytes: line_length,
-                        num_lines: line_count,
-                        pitch_linear: line_length,
-                        reverse_linear_rows: false,
-                    },
-                )?;
-                bus.write_gpu(upload.dst_va, &tiled)
+                block_size.height_log2,
+                block_size.depth_log2,
+            )?;
+            let surf_len = usize::try_from(footprint.get()).map_err(|_| {
+                GpuExecError::LimitExceeded {
+                    field: "max_surface_bytes",
+                    actual: usize::MAX,
+                    limit: max_surface_bytes,
+                }
+            })?;
+            if surf_len > max_surface_bytes {
+                return Err(GpuExecError::LimitExceeded {
+                    field: "max_surface_bytes",
+                    actual: surf_len,
+                    limit: max_surface_bytes,
+                });
             }
+            let mut tiled = vec![0u8; surf_len];
+            bus.read_gpu(upload.dst_va, &mut tiled)?;
+            swizzle_subrect_with_gob_swap(
+                &mut tiled,
+                &upload.bytes,
+                BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes: width,
+                        height,
+                        depth,
+                        block_height_log2: block_size.height_log2,
+                        block_depth_log2: block_size.depth_log2,
+                    },
+                    origin_x_bytes: x,
+                    origin_y: y,
+                    origin_z: layer,
+                    extent_x_bytes: line_length,
+                    num_lines: line_count,
+                    pitch_linear: line_length,
+                    reverse_linear_rows: false,
+                },
+                turing_gob_swap,
+            )?;
+            bus.write_gpu(upload.dst_va, &tiled)
         }
     }
+}
+
+impl MaxwellChannelExecutor {
 
     fn execute_dma_copy(
         &self,
@@ -1526,6 +1754,7 @@ impl MaxwellChannelExecutor {
         let src_lin_len = self.check_surface_cap(src_total)?;
         let dst_lin_len = self.check_surface_cap(dst_total)?;
 
+        let turing_gob_swap = copy.turing_gob_swap || self.puller.is_native_ampere_mode();
         let mut src_linear = vec![0u8; src_lin_len];
         self.read_dma_operand(
             bus,
@@ -1534,6 +1763,7 @@ impl MaxwellChannelExecutor {
             src_bpp,
             src_row_bytes,
             copy.line_count,
+            turing_gob_swap,
             &mut src_linear,
         )?;
 
@@ -1553,6 +1783,7 @@ impl MaxwellChannelExecutor {
                     dst_bpp,
                     dst_row_bytes,
                     copy.line_count,
+                    turing_gob_swap,
                     &mut out,
                 )?;
             }
@@ -1575,6 +1806,7 @@ impl MaxwellChannelExecutor {
             dst_bpp,
             dst_row_bytes,
             copy.line_count,
+            turing_gob_swap,
             &dst_linear,
         )
     }
@@ -1597,6 +1829,7 @@ impl MaxwellChannelExecutor {
             ))?;
         let dst_lin_len = self.check_surface_cap(dst_total)?;
 
+        let turing_gob_swap = clear.turing_gob_swap || self.puller.is_native_ampere_mode();
         let needs_dst_read = clear
             .remap
             .dst_components
@@ -1612,6 +1845,7 @@ impl MaxwellChannelExecutor {
                 dst_bpp,
                 dst_row_bytes,
                 clear.line_count,
+                turing_gob_swap,
                 &mut dst_linear,
             )?;
         }
@@ -1635,6 +1869,7 @@ impl MaxwellChannelExecutor {
             dst_bpp,
             dst_row_bytes,
             clear.line_count,
+            turing_gob_swap,
             &dst_linear,
         )
     }
@@ -1651,6 +1886,7 @@ impl MaxwellChannelExecutor {
         elem_bpp: u32,
         row_bytes: u32,
         line_count: u32,
+        turing_gob_swap: bool,
         dst_tight: &mut [u8],
     ) -> Result<(), GpuExecError> {
         match layout {
@@ -1699,7 +1935,7 @@ impl MaxwellChannelExecutor {
                 let surf_len = self.check_surface_cap(footprint.get())?;
                 let mut tiled = vec![0u8; surf_len];
                 bus.read_gpu(va, &mut tiled)?;
-                unswizzle_subrect(
+                unswizzle_subrect_with_gob_swap(
                     dst_tight,
                     &tiled,
                     BlockLinearSubrect {
@@ -1718,6 +1954,7 @@ impl MaxwellChannelExecutor {
                         pitch_linear: row_bytes,
                         reverse_linear_rows: false,
                     },
+                    turing_gob_swap,
                 )
             }
         }
@@ -1735,6 +1972,7 @@ impl MaxwellChannelExecutor {
         elem_bpp: u32,
         row_bytes: u32,
         line_count: u32,
+        turing_gob_swap: bool,
         src_tight: &[u8],
     ) -> Result<(), GpuExecError> {
         match layout {
@@ -1783,7 +2021,7 @@ impl MaxwellChannelExecutor {
                 let surf_len = self.check_surface_cap(footprint.get())?;
                 let mut tiled = vec![0u8; surf_len];
                 bus.read_gpu(va, &mut tiled)?;
-                swizzle_subrect(
+                swizzle_subrect_with_gob_swap(
                     &mut tiled,
                     src_tight,
                     BlockLinearSubrect {
@@ -1802,6 +2040,7 @@ impl MaxwellChannelExecutor {
                         pitch_linear: row_bytes,
                         reverse_linear_rows: false,
                     },
+                    turing_gob_swap,
                 )?;
                 bus.write_gpu(va, &tiled)
             }
@@ -7315,5 +7554,172 @@ mod tests {
             bus_ok.land_gpu_image_producer_ranges(1, &[(0x1000, &[0xAA_u8; 4])], true),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn turing_gob_swizzle_unswizzle_matches_oracle_and_ampere_dma_round_trip() {
+        use super::{
+            block_linear_byte_offset_turing, swizzle_subrect_turing, unswizzle_subrect_turing,
+        };
+
+        // 1. Verify fast Turing swizzle/unswizzle matches byte-by-byte oracle across unaligned head,
+        //    64B-aligned middle, unaligned tail, and multiple 3D slices!
+        let surface = BlockLinearSurfaceDesc {
+            width_bytes: 192,
+            height: 16,
+            depth: 2,
+            block_height_log2: 1,
+            block_depth_log2: 1,
+        };
+        let footprint = usize::try_from(
+            block_linear_footprint_bytes(
+                surface.width_bytes,
+                surface.height,
+                surface.depth,
+                surface.block_height_log2,
+                surface.block_depth_log2,
+            )
+            .unwrap()
+            .get(),
+        )
+        .unwrap();
+
+        let rect = BlockLinearSubrect {
+            surface,
+            origin_x_bytes: 20, // unaligned head (20..64) + aligned middle (64..128) + tail (128..156)
+            origin_y: 2,
+            origin_z: 0,
+            extent_x_bytes: 136,
+            num_lines: 12,
+            pitch_linear: 144,
+            reverse_linear_rows: false,
+        };
+
+        let mut src_linear = vec![0_u8; (rect.num_lines as usize) * (rect.pitch_linear as usize)];
+        for (i, b) in src_linear.iter_mut().enumerate() {
+            *b = u8::try_from((i.wrapping_mul(37).wrapping_add(13)) & 0xFF).unwrap();
+        }
+
+        let mut tiled_turing = vec![0xA5_u8; footprint];
+        swizzle_subrect_turing(&mut tiled_turing, &src_linear, rect).unwrap();
+
+        // Compare against Maxwell swizzle: must differ because bit 5 <-> bit 6 swapped!
+        let mut tiled_maxwell = vec![0xA5_u8; footprint];
+        swizzle_subrect(&mut tiled_maxwell, &src_linear, rect).unwrap();
+        assert_ne!(tiled_turing, tiled_maxwell);
+
+        // Byte-by-byte oracle check against `block_linear_byte_offset_turing`.
+        for line in 0..rect.num_lines {
+            let y = rect.origin_y + line;
+            for dx in 0..rect.extent_x_bytes {
+                let x = rect.origin_x_bytes + dx;
+                let expected = src_linear[(line as usize) * (rect.pitch_linear as usize) + (dx as usize)];
+                let off = block_linear_byte_offset_turing(surface, x, y, 0).unwrap();
+                assert_eq!(tiled_turing[off], expected, "mismatch at ({x}, {y})");
+            }
+        }
+
+        // Unswizzle round-trip must recover every byte identically!
+        let mut dst_linear = vec![0_u8; src_linear.len()];
+        unswizzle_subrect_turing(&mut dst_linear, &tiled_turing, rect).unwrap();
+        for line in 0..rect.num_lines as usize {
+            let row_start = line * (rect.pitch_linear as usize);
+            let row_end = row_start + (rect.extent_x_bytes as usize);
+            assert_eq!(dst_linear[row_start..row_end], src_linear[row_start..row_end]);
+        }
+
+        // 2. End-to-end 0xC7B5 Ampere DMA Pitch -> BlockLinear -> Pitch + NV01_TIMER + 0xC56F via MaxwellChannelExecutor.
+        let mut bus = MockGpuBus::new(1_000_000);
+        let pb_va = 0x0010_0000_u64;
+        let lin_src_va = 0x0020_0000_u64;
+        let tiled_va = 0x0030_0000_u64;
+        let lin_dst_va = 0x0040_0000_u64;
+        let w = 64_u32;
+        let h = 8_u32;
+        let bl_size = usize::try_from(block_linear_footprint_bytes(w, h, 1, 0, 0).unwrap().get()).unwrap();
+        let payload: Vec<u8> = (0..(w * h) as usize)
+            .map(|i| u8::try_from((i.wrapping_mul(17).wrapping_add(3)) & 0xFF).unwrap())
+            .collect();
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(lin_src_va, payload.len());
+        bus.write_gpu(GpuVAddr::new(lin_src_va), &payload).unwrap();
+        bus.map_region(tiled_va, bl_size);
+        bus.map_region(lin_dst_va, payload.len());
+
+        let mut words = Vec::new();
+        // Bind Ampere DMA (0xC7B5), NV01_TIMER (0x0004), and AMPERE_CHANNEL_GPFIFO_A (0xC56F).
+        push_one(&mut words, 0, 0x0000, 0xC7B5);
+        push_one(&mut words, 1, 0x0000, 0x0004);
+        push_one(&mut words, 2, 0x0000, 0xC56F);
+        // Harmless no-op writes on NV01_TIMER and 0xC56F.
+        push_one(&mut words, 1, 0x0040, 0);
+        push_one(&mut words, 2, 0x0040, 0);
+
+        // Pitch -> BlockLinear via 0xC7B5 (Turing GOB swap).
+        push_one(&mut words, 0, dma_reg::OFFSET_IN_HIGH, 0);
+        push_one(&mut words, 0, dma_reg::OFFSET_IN_LOW, u32::try_from(lin_src_va).unwrap());
+        push_one(&mut words, 0, dma_reg::OFFSET_OUT_HIGH, 0);
+        push_one(&mut words, 0, dma_reg::OFFSET_OUT_LOW, u32::try_from(tiled_va).unwrap());
+        push_one(&mut words, 0, dma_reg::PITCH_IN, w);
+        push_one(&mut words, 0, dma_reg::LINE_LENGTH_IN, w);
+        push_one(&mut words, 0, dma_reg::LINE_COUNT, h);
+        push_one(&mut words, 0, dma_reg::DST_BLOCK_SIZE, 0);
+        push_one(&mut words, 0, dma_reg::DST_WIDTH, w);
+        push_one(&mut words, 0, dma_reg::DST_HEIGHT, h);
+        push_one(&mut words, 0, dma_reg::DST_DEPTH, 1);
+        push_one(&mut words, 0, dma_reg::DST_LAYER, 0);
+        push_one(&mut words, 0, dma_reg::DST_ORIGIN, 0);
+        // Pipelined | src=Pitch (bit 7) | dst=BlockLinear (bit 8=0) | multi_line (bit 9)
+        push_one(&mut words, 0, dma_reg::LAUNCH_DMA, 1 | (1 << 7) | (1 << 9));
+
+        // BlockLinear -> Pitch via 0xC7B5 (Turing GOB swap).
+        push_one(&mut words, 0, dma_reg::OFFSET_IN_LOW, u32::try_from(tiled_va).unwrap());
+        push_one(&mut words, 0, dma_reg::OFFSET_OUT_LOW, u32::try_from(lin_dst_va).unwrap());
+        push_one(&mut words, 0, dma_reg::PITCH_OUT, w);
+        push_one(&mut words, 0, dma_reg::SRC_BLOCK_SIZE, 0);
+        push_one(&mut words, 0, dma_reg::SRC_WIDTH, w);
+        push_one(&mut words, 0, dma_reg::SRC_HEIGHT, h);
+        push_one(&mut words, 0, dma_reg::SRC_DEPTH, 1);
+        push_one(&mut words, 0, dma_reg::SRC_LAYER, 0);
+        push_one(&mut words, 0, dma_reg::SRC_ORIGIN, 0);
+        // Pipelined | src=BlockLinear (bit 7=0) | dst=Pitch (bit 8) | multi_line (bit 9)
+        push_one(&mut words, 0, dma_reg::LAUNCH_DMA, 1 | (1 << 8) | (1 << 9));
+        let pb_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        bus.write_gpu(GpuVAddr::new(pb_va), &pb_bytes).unwrap();
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let stats = exec
+            .submit_gpfifo(WorkSeq::new(1), &[make_gpfifo_entry(pb_va, words.len())], &mut bus)
+            .unwrap();
+        assert_eq!(stats.dma_copies, 2);
+        assert!(exec.puller().is_native_ampere_mode());
+
+        // Verify intermediate tiled memory uses Turing GOB layout (NOT Maxwell!).
+        let mut tiled_actual = vec![0_u8; bl_size];
+        bus.read_gpu(GpuVAddr::new(tiled_va), &mut tiled_actual).unwrap();
+        let mut expected_turing = vec![0_u8; bl_size];
+        let full_rect = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes: w,
+                height: h,
+                depth: 1,
+                block_height_log2: 0,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: w,
+            num_lines: h,
+            pitch_linear: w,
+            reverse_linear_rows: false,
+        };
+        swizzle_subrect_turing(&mut expected_turing, &payload, full_rect).unwrap();
+        assert_eq!(tiled_actual, expected_turing);
+
+        // Verify Pitch -> Turing BL -> Pitch recovered exact bytes!
+        let mut recovered = vec![0_u8; payload.len()];
+        bus.read_gpu(GpuVAddr::new(lin_dst_va), &mut recovered).unwrap();
+        assert_eq!(recovered, payload);
     }
 }

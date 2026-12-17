@@ -16,7 +16,7 @@ use super::{
     Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
     Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib,
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
-    NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, validate_indirect_draw_range,
+    NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, NativeRootTables, validate_indirect_draw_range,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -277,6 +277,21 @@ pub struct Maxwell3dDrawSnapshot {
     pub user_clip_op: u8,
     /// Decoded MSAA sample mode (`ANTI_ALIAS_SAMPLES_MODE`, `0x0574`).
     pub msaa_mode: Maxwell3dMsaaMode,
+    /// `true` for Switch 2 / Ampere 3D (`0xC797`) draws (`false` for Switch 1 Maxwell `0xB197`).
+    pub is_ampere_shader: bool,
+    /// Ampere 3D inline root tables mapped to constant buffer banks `24..=31` (`None` on Switch 1).
+    pub native_root_tables: Option<Box<NativeRootTables>>,
+}
+
+impl Maxwell3dDrawSnapshot {
+    /// Returns the 64-word (`256`-byte) inline root table for constant buffer `bank` (`24..=31`),
+    /// if this draw originated from Ampere 3D (`0xC797`) and `bank` is in `24..=31`.
+    #[must_use]
+    pub fn native_root_table(&self, bank: u32) -> Option<&[u32; NativeRootTables::WORDS_PER_TABLE]> {
+        self.native_root_tables
+            .as_deref()
+            .and_then(|tables| tables.data(bank))
+    }
 }
 
 /// Executes an inline `CONST_BUFFER_DATA` 32-bit LE write into `bus`, failing closed on null VA,
@@ -455,8 +470,17 @@ fn build_draw_snapshot_common(
                 op: "maxwell3d_msaa_mode_reserved",
             }
         })?;
-    let vertex_program = resolve_shader_program(state.program_region, state.shader_offsets[1])?;
-    let fragment_program = resolve_shader_program(state.program_region, state.shader_offsets[5])?;
+    let (vertex_program, fragment_program) = if state.is_ampere_shader {
+        (
+            resolve_ampere_shader_program(state.ampere_shader_addresses[1]),
+            resolve_ampere_shader_program(state.ampere_shader_addresses[5]),
+        )
+    } else {
+        (
+            resolve_shader_program(state.program_region, state.shader_offsets[1])?,
+            resolve_shader_program(state.program_region, state.shader_offsets[5])?,
+        )
+    };
     let rt0 = state.render_target_slots.first().copied().flatten();
     let viewport = Maxwell3dViewportSnapshot {
         scale: [
@@ -535,7 +559,24 @@ fn build_draw_snapshot_common(
         user_clip_enable: state.user_clip_enable,
         user_clip_op: state.user_clip_op,
         msaa_mode,
+        is_ampere_shader: state.is_ampere_shader,
+        native_root_tables: state.native_root_tables,
     })
+}
+
+const fn resolve_ampere_shader_program(va: Option<GpuVAddr>) -> Maxwell3dShaderProgramSnapshot {
+    match va {
+        Some(gpu_va) => Maxwell3dShaderProgramSnapshot {
+            enabled: true,
+            gpu_va,
+            offset: 0,
+        },
+        None => Maxwell3dShaderProgramSnapshot {
+            enabled: false,
+            gpu_va: GpuVAddr::ZERO,
+            offset: 0,
+        },
+    }
 }
 
 fn resolve_shader_program(
@@ -2238,5 +2279,151 @@ mod tests {
                 op: "maxwell3d_msaa_mode_reserved",
             }
         );
+    }
+
+    #[test]
+    fn ampere_3d_mme64_root_tables_and_64bit_shader_va_snapshot() {
+        // Encode a 2-instruction Turing MME64 macro that sets VERTEX_BUFFER_COUNT (0x035E) = load[0]
+        // and triggers DRAW_END (0x0585) = 0 in the delay slot.
+        let encode_mme64 = |end_next: bool, imm0: u16, out_m0: u8, out_e0: u8| -> [u32; 3] {
+            let mut bits = [0_u32; 3];
+            let mut put = |low: u32, count: u32, val: u32| {
+                let mask = (1_u64 << count) - 1;
+                let v = (u64::from(val) & mask) << (low % 32);
+                let idx = (low / 32) as usize;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                bits[idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                if idx < 2 {
+                    bits[idx + 1] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                }
+            };
+            put(0, 1, u32::from(end_next));
+            // ALU0/ALU1: NOP writing discard register 24, reading zero register 24.
+            for lane in 0..2_u32 {
+                put(15 + lane * 36, 5, 24);
+                put(20 + lane * 36, 5, 24);
+                put(25 + lane * 36, 5, 24);
+            }
+            put(30, 16, u32::from(imm0));
+            put(82, 3, u32::from(out_m0));
+            put(85, 4, u32::from(out_e0));
+            [bits[2], bits[1], bits[0]]
+        };
+
+        // i0 (end_next=true): out0 method = imm[0] (0x035E, inc=0), emit = load[0] (sel 3)
+        let i0 = encode_mme64(true, maxwell3d_reg::VERTEX_BUFFER_COUNT, 5, 3);
+        // i1 (delay slot): out0 method = imm[0] (0x0585, inc=0), emit = imm[1] (0, sel 6)
+        let i1 = encode_mme64(false, maxwell3d_reg::DRAW_END, 5, 6);
+
+        let mut bus = SparseBus::default();
+        let pb_va = 0x0010_0000_u64;
+        let rt_va = 0x0020_0000_u64;
+        let vs_va = 0x0002_1234_5600_u64; // >32-bit 40-bit Ampere shader VA
+        let fs_va = 0x0003_ABCD_EF00_u64;
+
+        let mut words = Vec::new();
+        // Bind Ampere 3D (0xC797) on subchannel 0.
+        push_one(&mut words, 0, 0x0000, 0xC797);
+        // Upload MME64 macro slot 0 at instruction PC 0.
+        push_one(&mut words, 0, LOAD_MME_INSTRUCTION_RAM_POINTER, 0);
+        for w in i0.into_iter().chain(i1) {
+            push_one(&mut words, 0, LOAD_MME_INSTRUCTION_RAM, w);
+        }
+        push_one(&mut words, 0, LOAD_MME_START_ADDRESS_RAM_POINTER, 0);
+        push_one(&mut words, 0, LOAD_MME_START_ADDRESS_RAM, 0);
+        // Upload NativeRootTables bank 24 + 3 = 27 at byte offset 8 (2 words) and bank 24 at offset 0.
+        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 3 | (8 << 8));
+        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0xDEAD_BEEF);
+        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0xCAFE_BABE);
+        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 0);
+        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0x1122_3344);
+        // Program RT0 + Ampere 64-bit VS (stage 1: 0x0815/0x0816) and FS (stage 5: 0x0855/0x0856).
+        push_one(&mut words, 0, maxwell3d_reg::RT_CONTROL, 1);
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE, 0);
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 1, u32::try_from(rt_va).unwrap());
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 2, 16);
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 3, 4);
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 5, 1 << 12); // linear
+        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 6, 1);
+        // Stage 1 (VS): high word includes upper hardware flag bits (0xAB00) that must be masked to 8-bit VA.
+        push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x10, 1);
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::PIPELINES_BASE + 0x15,
+            0xAB00 | u32::try_from(vs_va >> 32).unwrap(),
+        );
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::PIPELINES_BASE + 0x16,
+            u32::try_from(vs_va & 0xFFFF_FFFF).unwrap(),
+        );
+        // Stage 5 (FS):
+        push_one(&mut words, 0, maxwell3d_reg::PIPELINES_BASE + 0x50, 1);
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::PIPELINES_BASE + 0x55,
+            u32::try_from(fs_va >> 32).unwrap(),
+        );
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::PIPELINES_BASE + 0x56,
+            u32::try_from(fs_va & 0xFFFF_FFFF).unwrap(),
+        );
+        push_one(&mut words, 0, maxwell3d_reg::DRAW_BEGIN, 4); // Triangles
+        // Invoke Turing MME64 macro 0 (method 0x0E00) with vertex_count = 6!
+        push_one(&mut words, 0, maxwell3d_reg::MACRO_REGISTERS_START, 6);
+        bus.write_words(pb_va, &words);
+
+        let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
+        let mut sink = Recording3dSink::default();
+        let stats = exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(stats.draws_3d, 1);
+        assert!(exec.maxwell_3d().is_ampere_mode());
+        assert_eq!(exec.maxwell_3d().turing_mme().counters().macros_executed, 1);
+
+        let draw = &sink.draws[0];
+        assert!(draw.is_ampere_shader);
+        assert_eq!(draw.vertex_count, 6);
+        assert!(draw.vertex_program.enabled);
+        assert_eq!(draw.vertex_program.gpu_va, GpuVAddr::new(vs_va));
+        assert!(draw.fragment_program.enabled);
+        assert_eq!(draw.fragment_program.gpu_va, GpuVAddr::new(fs_va));
+        let rt_bank27 = draw.native_root_table(27).expect("bank 27 root table present");
+        assert_eq!(rt_bank27[2], 0xDEAD_BEEF);
+        assert_eq!(rt_bank27[3], 0xCAFE_BABE);
+        assert_eq!(draw.native_root_table(24).unwrap()[0], 0x1122_3344);
+        assert!(draw.native_root_table(23).is_none());
+        assert!(draw.native_root_table(32).is_none());
+        let tables = draw.native_root_tables.as_deref().unwrap();
+        assert_eq!(tables.generation(27), 2);
+        assert_eq!(tables.generation(24), 1);
+        assert_eq!(tables.read(27, 8), 0xDEAD_BEEF);
+        assert_eq!(tables.read(27, 9), 0); // misaligned returns 0
+
+        // Unaligned NativeRootTables load fails closed.
+        let mut bad = Vec::new();
+        push_one(&mut bad, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1 << 8);
+        push_one(&mut bad, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0x1234);
+        bus.write_words(pb_va, &bad);
+        assert!(exec
+            .submit_gpfifo_with_3d_sink(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb_va, bad.len())],
+                &mut bus,
+                &mut sink,
+            )
+            .is_err());
     }
 }

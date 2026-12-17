@@ -4,15 +4,33 @@
 //! `clc3c0qmd.h`, and `Vibeden/src/video_core/engines/kepler_compute.h:90, 161-223, 409-422`.
 //! Layer 1 (`#![forbid(unsafe_code)]`), zero `panic!`/`unwrap()`/`expect()` on guest data.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
-use viberden_hw_spec::maxwell::i2m_reg;
+use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
 use viberden_types::GpuVAddr;
 
 use super::{
-    EngineMethodDispatch, GpuExecError, GpuMemoryBus, I2mUploadOp, MAX_GPU_VA_40_EXCLUSIVE,
-    MaxwellI2mState, RegisterBank,
+    EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
+    MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod,
+    MmeRegisterFile, RegisterBank, TURING_MME_MACRO_COUNT, TuringMmeInterpreter,
+    TuringMmeSharedContext,
+    engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
+    exec::execute_i2m_upload_on_bus,
 };
+
+/// Number of 32-bit register words in Ampere Compute (`0xC7C0`, methods `0x0000..0x0E00`).
+pub const AMPERE_COMPUTE_REG_COUNT: usize = 0x0E00;
+
+/// Maximum buffered MME64 parameter words for a single Ampere Compute macro call.
+const MAX_COMPUTE_MACRO_PARAMS: usize = 4096;
+
+/// Word indices of the three QMD v3.0 semaphore release slots (`native_qmd.h:23`).
+pub const QMD3_RELEASE_WORDS: [usize; 3] = [24, 28, 52];
+
+/// Default maximum distinct QMD v3.0 addresses tracked by [`NativeQmdScheduler`] (`2^18`).
+pub const NATIVE_QMD_DEFAULT_MAX_STATES: usize = 1 << 18;
 
 /// Number of 32-bit register words in Kepler/Maxwell Compute (`0xB1C0`).
 pub const MAXWELL_COMPUTE_REG_COUNT: usize = 0x0CF8;
@@ -48,6 +66,22 @@ pub mod maxwell_compute_reg {
     pub const SEND_SIGNALING_PCAS_B_INVALIDATE: u32 = 0x1;
     /// `NVB1C0_SEND_SIGNALING_PCAS_B_SCHEDULE` flag (bit 1): schedule/dispatch QMD.
     pub const SEND_SIGNALING_PCAS_B_SCHEDULE: u32 = 0x2;
+    /// Ampere Compute `SEND_SIGNALING_PCAS2_B` (`0x02C0 / 4`).
+    pub const SEND_SIGNALING_PCAS2_B: u16 = super::ampere_compute_reg::SEND_SIGNALING_PCAS2_B;
+    /// Ampere Compute inline QMD control (`0x029C / 4`, bit 24 forces immediate launch).
+    pub const INLINE_QMD_CONTROL: u16 = super::ampere_compute_reg::INLINE_QMD_CONTROL;
+    /// Ampere Compute inline QMD destination address high (`0x0318 / 4`).
+    pub const INLINE_QMD_ADDRESS_HIGH: u16 = super::ampere_compute_reg::INLINE_QMD_ADDRESS_HIGH;
+    /// Ampere Compute inline QMD destination address low (`0x031C / 4`).
+    pub const INLINE_QMD_ADDRESS_LOW: u16 = super::ampere_compute_reg::INLINE_QMD_ADDRESS_LOW;
+    /// Ampere Compute first inline QMD word (`0x0320 / 4`, words `0..64` -> `0x00C8..=0x0107`).
+    pub const LOAD_INLINE_QMD_DATA_FIRST: u16 =
+        super::ampere_compute_reg::LOAD_INLINE_QMD_DATA_FIRST;
+    /// Ampere Compute final inline QMD word (`0x041C / 4`).
+    pub const LOAD_INLINE_QMD_DATA_LAST: u16 =
+        super::ampere_compute_reg::LOAD_INLINE_QMD_DATA_LAST;
+    /// First Ampere Compute MME64 macro trigger/argument method (`0x0E00`).
+    pub const MACRO_REGISTERS_START: u16 = super::ampere_compute_reg::MACRO_REGISTERS_START;
     /// `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A` (`0x02E4 / 4`).
     pub const LOCAL_MEMORY_NON_THROTTLED_HIGH: u16 = 0x00B9;
     /// `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_B` (`0x02E8 / 4`).
@@ -90,6 +124,17 @@ pub enum QmdVersion {
     V1_7,
     /// Volta/Turing QMD v2.2 (`qmd_major_version = 2`, `qmd_version = 2`).
     V2_2,
+    /// Ampere QMD v3.0 (`qmd_major_version = 3`, `qmd_version = 0`, `(qmd[18] & 0xFF) == 0x30`,
+    /// class `0xC7C0`).
+    V3_0,
+}
+
+impl QmdVersion {
+    /// Returns `true` for Switch 2 / Ampere QMD v3.0 descriptors.
+    #[must_use]
+    pub const fn is_ampere(self) -> bool {
+        matches!(self, Self::V3_0)
+    }
 }
 
 /// Texture sampler indexing mode in a compute QMD (`word 11`, bit 30).
@@ -247,6 +292,9 @@ pub struct KeplerComputeDispatchSnapshot {
     pub local_memory_window: u32,
     /// Bindless texture constant buffer slot (`BINDLESS_TEXTURE_CONST_BUFFER_SLOT`).
     pub bindless_cb_slot: u32,
+    /// `true` when dispatched as a Switch 2 / Ampere QMD v3.0 compute shader (`0xC7C0`);
+    /// `false` for Switch 1 Maxwell/Kepler (`0xB1C0`).
+    pub is_ampere_shader: bool,
 }
 
 /// Layer 1 execution sink for Kepler/Maxwell Compute (`0xB1C0`) dispatches.
@@ -329,6 +377,7 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
         (0, 6) => QmdVersion::V0_6,
         (1, 7) => QmdVersion::V1_7,
         (2, 2) => QmdVersion::V2_2,
+        (3, 0) => QmdVersion::V3_0,
         _ => {
             return Err(QmdDecodeError::UnsupportedVersion {
                 major: qmd_major_version,
@@ -367,6 +416,7 @@ pub fn decode_qmd(words: &[u32; QMD_WORDS]) -> Result<QmdDescriptor, QmdDecodeEr
     ) = match version {
         QmdVersion::V0_6 | QmdVersion::V1_7 => decode_qmd_v0_6_fields(words, cb_valid_mask),
         QmdVersion::V2_2 => decode_qmd_v2_2_fields(words, cb_valid_mask)?,
+        QmdVersion::V3_0 => decode_qmd_v3_0_fields(words, cb_valid_mask)?,
     };
 
     if cta_raster_dim[0] == 0 || cta_raster_dim[1] == 0 || cta_raster_dim[2] == 0 {
@@ -509,6 +559,357 @@ fn decode_qmd_v2_2_fields(
     ))
 }
 
+/// Decodes Ampere QMD v3.0 (`(qmd[18] & 0xFF) == 0x30`, `clc7c0qmd.h`,
+/// `Vibeden/src/video_core/engines/kepler_compute.cpp:621-646`).
+fn decode_qmd_v3_0_fields(
+    words: &[u32; QMD_WORDS],
+    cb_valid_mask: u32,
+) -> Result<QmdVersionedFields, QmdDecodeError> {
+    let prog_lo = word_at(words, 48);
+    let prog_hi = word_at(words, 49) & 0x1_FFFF;
+    let program =
+        QmdProgramLocation::Address(combine_va_40("qmd_v3_program_address", prog_hi, prog_lo)?);
+    let cta_raster_dim = [
+        word_at(words, 12),
+        word_at(words, 13) & 0xFFFF,
+        word_at(words, 14) & 0xFFFF,
+    ];
+
+    let mut cbs = [QmdConstBuffer::default(); NUM_COMPUTE_CONST_BUFFERS];
+    for (slot, cb) in cbs.iter_mut().enumerate() {
+        let base = 32_usize.saturating_add(slot.saturating_mul(2));
+        let w0 = word_at(words, base);
+        let w1 = word_at(words, base.saturating_add(1));
+        let valid = (cb_valid_mask.wrapping_shr(trunc_u8_usize(slot)) & 1) != 0;
+        let addr_hi_full = w1 & 0x1_FFFF;
+        let address = if valid {
+            combine_va_40("qmd_v3_const_buffer", addr_hi_full, w0)?
+        } else {
+            GpuVAddr::new(0)
+        };
+        let size = (w1.wrapping_shr(19) & 0x1FFF).wrapping_shl(4);
+        *cb = QmdConstBuffer {
+            address,
+            size,
+            valid,
+        };
+    }
+
+    let w20 = word_at(words, 20);
+    let w23 = word_at(words, 23);
+    let w30 = word_at(words, 30);
+    let w50 = word_at(words, 50);
+    let reg_count_v = trunc_u16(w20.wrapping_shr(8) & 0x1FF);
+    let register_count = if reg_count_v != 0 {
+        reg_count_v
+    } else {
+        u16::from(trunc_u8(w30.wrapping_shr(24)))
+    };
+    Ok((
+        program,
+        cta_raster_dim,
+        cbs,
+        w23 & 0xFF_FFFF,
+        0,
+        w50 & 0xFF_FFFF,
+        trunc_u8(w23.wrapping_shr(27) & 0x1F),
+        register_count,
+    ))
+}
+
+/// Diagnostic snapshot of one QMD v3.0 address tracked by [`NativeQmdScheduler`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NativeQmdDiagnosticState {
+    /// Remaining dependency count before the QMD executes.
+    pub dependencies: i32,
+    /// Deferred dependency delta received before the QMD was loaded (or after completion).
+    pub deferred: i32,
+    /// `true` once the QMD header has been loaded.
+    pub loaded: bool,
+    /// `true` once a schedule action (`2` or `3`) has arrived.
+    pub scheduled: bool,
+    /// `true` once the QMD executed and released its semaphores.
+    pub completed: bool,
+}
+
+/// Outcome returned by [`NativeQmdScheduler::signal`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NativeQmdSignalOutcome {
+    /// Number of non-empty compute shader dispatches executed during this signal (including chained QMDs).
+    pub dispatches_executed: u64,
+    /// Number of QMD semaphore releases written during this signal.
+    pub releases_executed: u64,
+    /// Number of dispatches skipped by the sink (`skip_failed` or unsupported).
+    pub dispatches_skipped: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct NativeQmdSlotState {
+    dependencies: i32,
+    deferred: i32,
+    loaded: bool,
+    scheduled: bool,
+    completed: bool,
+}
+
+/// Pure Layer 1 Ampere QMD v3.0 PCAS dependency scheduler and semaphore release engine.
+///
+/// Mirrors `Vibeden/src/video_core/native_qmd.h`: tracks per-QMD-address dependency counts,
+/// deferred decrements/increments (`action 7`/`12`), schedule/reload (`action 2`/`3`), all three
+/// semaphore release slots (`words 24, 28, 52`, both store and reduction-add), and dependent QMD
+/// chaining (`word 15`/`16`) with a bounded 256-entry chain cap and bounded address history.
+#[derive(Debug, Clone)]
+pub struct NativeQmdScheduler {
+    max_states: usize,
+    states: BTreeMap<u64, NativeQmdSlotState>,
+}
+
+impl Default for NativeQmdScheduler {
+    fn default() -> Self {
+        Self::new(NATIVE_QMD_DEFAULT_MAX_STATES)
+    }
+}
+
+impl NativeQmdScheduler {
+    /// Creates a new QMD v3.0 scheduler capped at `max_states` distinct QMD addresses.
+    #[must_use]
+    pub const fn new(max_states: usize) -> Self {
+        Self {
+            max_states,
+            states: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the number of distinct QMD addresses currently tracked.
+    #[must_use]
+    pub fn state_count(&self) -> usize {
+        self.states.len()
+    }
+
+    /// Inspects the current scheduling state of `address`.
+    #[must_use]
+    pub fn inspect(&self, address: u64) -> NativeQmdDiagnosticState {
+        let Some(&st) = self.states.get(&address) else {
+            return NativeQmdDiagnosticState::default();
+        };
+        NativeQmdDiagnosticState {
+            dependencies: st.dependencies,
+            deferred: st.deferred,
+            loaded: st.loaded,
+            scheduled: st.scheduled,
+            completed: st.completed,
+        }
+    }
+
+    /// Processes a PCAS signal (`0xAF` with bit 1 or `0xB0`) targeting `address` with `argument`,
+    /// threading shared mutable context `ctx` into the read, release, and dispatch callbacks.
+    pub fn signal<C, FRead, FRelease, FDispatch>(
+        &mut self,
+        ctx: &mut C,
+        address: u64,
+        argument: u32,
+        mut read_qmd: FRead,
+        mut release_sem: FRelease,
+        mut dispatch_qmd: FDispatch,
+    ) -> Result<NativeQmdSignalOutcome, &'static str>
+    where
+        FRead: FnMut(&mut C, u64, &mut [u32; QMD_WORDS]) -> bool,
+        FRelease: FnMut(&mut C, u64, u32, bool) -> bool,
+        FDispatch: FnMut(&mut C, u64, &[u32; QMD_WORDS]) -> bool,
+    {
+        #[derive(Clone, Copy)]
+        struct Pending {
+            address: u64,
+            action: u32,
+            count: u32,
+        }
+
+        const MAX_PENDING_CHAIN: usize = 256;
+        let mut pending = [Pending {
+            address: 0,
+            action: 0,
+            count: 0,
+        }; MAX_PENDING_CHAIN];
+        let mut pending_len = 1_usize;
+        pending[0] = Pending {
+            address,
+            action: argument & 15,
+            count: ((argument.wrapping_shr(14)) & 0x3FF).wrapping_add(1),
+        };
+
+        let mut outcome = NativeQmdSignalOutcome::default();
+        let mut idx = 0_usize;
+        while idx < pending_len {
+            let Some(&request) = pending.get(idx) else {
+                break;
+            };
+            idx = idx.saturating_add(1);
+
+            if !self.states.contains_key(&request.address) && self.states.len() >= self.max_states {
+                return Err("QMD history limit");
+            }
+            let state = self.states.entry(request.address).or_default();
+            let mut descriptor = [0_u32; QMD_WORDS];
+
+            match request.action {
+                2 | 3 => {
+                    if request.action == 3 || !state.loaded {
+                        if !read_qmd(ctx, request.address, &mut descriptor) {
+                            return Err("unmapped QMD");
+                        }
+                        if (descriptor[18] & 0xFF) != 0x30 || (descriptor[4] & 0x100) != 0 {
+                            return Err("unsupported QMD version or queue");
+                        }
+                        let dep_count = i32::try_from((descriptor[4].wrapping_shr(14)) & 0xFFFF)
+                            .unwrap_or(i32::MAX);
+                        state.dependencies = dep_count.wrapping_add(state.deferred);
+                        state.deferred = 0;
+                        state.loaded = true;
+                        state.completed = false;
+                    }
+                    state.scheduled = true;
+                }
+                7 | 12 => {
+                    let count_i32 = i32::try_from(request.count).unwrap_or(i32::MAX);
+                    let delta = if request.action == 7 {
+                        0_i32.wrapping_sub(count_i32)
+                    } else {
+                        count_i32
+                    };
+                    if !state.loaded || state.completed {
+                        state.deferred = state.deferred.wrapping_add(delta);
+                        continue;
+                    }
+                    state.dependencies = state.dependencies.wrapping_add(delta);
+                }
+                0 | 1 => continue,
+                _ => return Err("unsupported PCAS action"),
+            }
+
+            if !state.loaded || !state.scheduled || state.completed || state.dependencies > 0 {
+                continue;
+            }
+            if state.dependencies < 0 {
+                return Err("QMD dependency underflow");
+            }
+
+            // Re-fetch at execution because the guest SDK may patch release payloads while waiting.
+            if !read_qmd(ctx, request.address, &mut descriptor) {
+                return Err("unmapped QMD");
+            }
+            if (descriptor[18] & 0xFF) != 0x30 || (descriptor[4] & 0x100) != 0 {
+                return Err("unsupported QMD version or queue");
+            }
+
+            // Validate every enabled release slot before making any write visible.
+            for base in QMD3_RELEASE_WORDS {
+                let flags = word_at(&descriptor, base.wrapping_add(1));
+                if (flags & (1_u32 << 23)) == 0 {
+                    continue;
+                }
+                let is_add = (flags & (1_u32 << 26)) != 0;
+                if (flags & (0x3B_u32 << 24)) != 0
+                    || flags.wrapping_shr(30) != 1
+                    || (is_add && (flags & (7_u32 << 20)) != 0)
+                {
+                    return Err("unsupported QMD release format");
+                }
+            }
+
+            let non_empty_grid = descriptor[12] != 0
+                && (descriptor[13] & 0xFFFF) != 0
+                && (descriptor[14] & 0xFFFF) != 0;
+            if non_empty_grid {
+                if dispatch_qmd(ctx, request.address, &descriptor) {
+                    outcome.dispatches_executed = outcome.dispatches_executed.saturating_add(1);
+                } else {
+                    outcome.dispatches_skipped = outcome.dispatches_skipped.saturating_add(1);
+                }
+            }
+
+            state.completed = true;
+
+            for base in QMD3_RELEASE_WORDS {
+                let flags = word_at(&descriptor, base.wrapping_add(1));
+                if (flags & (1_u32 << 23)) == 0 {
+                    continue;
+                }
+                let dest = u64::from(flags & 0xFF)
+                    .wrapping_shl(32)
+                    .wrapping_add(u64::from(word_at(&descriptor, base)));
+                let payload = word_at(&descriptor, base.wrapping_add(2));
+                let is_add = (flags & (1_u32 << 26)) != 0;
+                if !release_sem(ctx, dest, payload, is_add) {
+                    return Err("unmapped QMD release");
+                }
+                outcome.releases_executed = outcome.releases_executed.saturating_add(1);
+            }
+
+            if (descriptor[16] & 1) != 0 {
+                let dep_action = (descriptor[16].wrapping_shr(1)) & 7;
+                let mapped_action = match dep_action {
+                    4 => 7_u32,
+                    3 => 3_u32,
+                    1 => 2_u32,
+                    _ => return Err("unsupported dependent QMD action"),
+                };
+                let Some(next_slot) = pending.get_mut(pending_len) else {
+                    return Err("QMD chain limit");
+                };
+                *next_slot = Pending {
+                    address: u64::from(descriptor[15]).wrapping_shl(8),
+                    action: mapped_action,
+                    count: 1,
+                };
+                pending_len = pending_len.saturating_add(1);
+            }
+            if (descriptor[16] & (1_u32 << 5)) != 0 {
+                return Err("second dependent QMD unsupported");
+            }
+        }
+
+        Ok(outcome)
+    }
+}
+
+/// Lightweight transactional register overlay for Ampere Compute (`0xC7C0`) MME64 macros.
+struct ComputeNativeRegOverlay<'a> {
+    base: &'a [u32],
+    overrides: BTreeMap<u16, u32>,
+}
+
+impl<'a> ComputeNativeRegOverlay<'a> {
+    fn new(base: &'a [u32]) -> Self {
+        Self {
+            base,
+            overrides: BTreeMap::new(),
+        }
+    }
+}
+
+impl MmeRegisterFile for ComputeNativeRegOverlay<'_> {
+    fn read_reg(&mut self, method: u16) -> u32 {
+        if let Some(&val) = self.overrides.get(&method) {
+            return val;
+        }
+        self.base.get(usize::from(method)).copied().unwrap_or(0)
+    }
+
+    fn write_provisional(&mut self, method: u16, arg: u32) {
+        if usize::from(method) < AMPERE_COMPUTE_REG_COUNT {
+            self.overrides.insert(method, arg);
+        }
+    }
+
+    fn commit(&mut self) {
+        self.overrides.clear();
+    }
+
+    fn rollback(&mut self) {
+        self.overrides.clear();
+    }
+}
+
 fn trunc_u8_usize(val: usize) -> u32 {
     u32::try_from(val).unwrap_or(0)
 }
@@ -525,24 +926,84 @@ pub const fn should_dispatch_compute(method: u16, argument: u32) -> bool {
         && (argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE) != 0
 }
 
-/// Pure Kepler/Maxwell Compute (`0xB1C0`) engine owning its `0x0CF8`-word [`RegisterBank`].
-#[derive(Debug, Clone, Default)]
+/// Pure Kepler/Maxwell Compute (`0xB1C0`) and Ampere Compute (`0xC7C0`) engine.
+#[derive(Debug, Clone)]
 pub struct MaxwellComputeEngine {
     regs: RegisterBank<MAXWELL_COMPUTE_REG_COUNT, MAXWELL_COMPUTE_DIRTY_WORDS>,
+    native_regs: Box<[u32]>,
     upload: MaxwellI2mState,
+    ampere_mode: bool,
+    turing_mme: TuringMmeInterpreter,
+    turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
+    pending_macro: Option<u16>,
+    macro_params: Vec<u32>,
+}
+
+impl Default for MaxwellComputeEngine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Alias matching NVIDIA's `GK104` / `KeplerCompute` class name (`0xB1C0`).
 pub type KeplerComputeEngine = MaxwellComputeEngine;
 
 impl MaxwellComputeEngine {
-    /// Creates a clean Kepler/Maxwell Compute register bank with all registers zeroed.
+    /// Creates a clean Kepler/Maxwell/Ampere Compute register bank with all registers zeroed.
     #[must_use]
     pub fn new() -> Self {
         Self {
             regs: RegisterBank::new(),
+            native_regs: vec![0_u32; AMPERE_COMPUTE_REG_COUNT].into_boxed_slice(),
             upload: MaxwellI2mState::default(),
+            ampere_mode: false,
+            turing_mme: TuringMmeInterpreter::default(),
+            turing_shared: TuringMmeSharedContext::new_shared(),
+            qmd_scheduler: Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            pending_macro: None,
+            macro_params: Vec::new(),
         }
+    }
+
+    /// Returns `true` when Ampere Compute (`0xC7C0`) mode is active (Turing MME64 + QMD v3.0).
+    #[must_use]
+    pub const fn is_ampere_mode(&self) -> bool {
+        self.ampere_mode
+    }
+
+    /// Explicitly enables or disables Ampere Compute (`0xC7C0`) mode.
+    pub fn set_ampere_mode(&mut self, enabled: bool) {
+        self.ampere_mode = enabled;
+    }
+
+    /// Attaches a TSG-shared MME64 program store context shared with Ampere 3D (`0xC797`).
+    pub fn set_shared_turing_context(&mut self, ctx: Arc<Mutex<TuringMmeSharedContext>>) {
+        self.turing_shared = ctx;
+    }
+
+    /// Returns a cloned handle to the TSG-shared MME64 program store context.
+    #[must_use]
+    pub fn shared_turing_context(&self) -> Arc<Mutex<TuringMmeSharedContext>> {
+        Arc::clone(&self.turing_shared)
+    }
+
+    /// Attaches a shared [`NativeQmdScheduler`] so PCAS dependency signals across channels in the
+    /// same address space/TSG share QMD v3.0 state.
+    pub fn set_shared_qmd_scheduler(&mut self, sched: Arc<Mutex<NativeQmdScheduler>>) {
+        self.qmd_scheduler = sched;
+    }
+
+    /// Returns a cloned handle to the QMD v3.0 scheduler.
+    #[must_use]
+    pub fn shared_qmd_scheduler(&self) -> Arc<Mutex<NativeQmdScheduler>> {
+        Arc::clone(&self.qmd_scheduler)
+    }
+
+    /// Returns a shared reference to the owned Turing MME64 interpreter.
+    #[must_use]
+    pub const fn turing_mme(&self) -> &TuringMmeInterpreter {
+        &self.turing_mme
     }
 
     /// Feeds the inline-to-memory block this class shares with the 3D and I2M classes.
@@ -558,17 +1019,67 @@ impl MaxwellComputeEngine {
             return Ok(None);
         }
         let _ = self.regs.write(dispatch.method, dispatch.argument)?;
+        if let Some(slot) = self.native_regs.get_mut(usize::from(dispatch.method)) {
+            *slot = dispatch.argument;
+        }
         let upload =
             self.upload
                 .call_method(dispatch.method, dispatch.argument, max_upload_bytes)?;
         Ok(Some(upload.map(|(op, _range)| op)))
     }
 
-    /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` without a compute sink.
+    /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` or `0xC7C0` without a
+    /// compute sink.
     ///
     /// Persists in-range setup register writes and fails closed on compute launches
-    /// (`SEND_PCAS_B` / scheduled `SEND_SIGNALING_PCAS_B`), inline I2M uploads, and OOB methods.
+    /// (`SEND_SIGNALING_PCAS_B` / `SEND_SIGNALING_PCAS2_B` / inline QMD), inline I2M uploads,
+    /// and OOB methods.
     pub fn call_method(&mut self, dispatch: EngineMethodDispatch) -> Result<(), GpuExecError> {
+        if dispatch.class == MaxwellEngineClass::AmpereCompute {
+            self.ampere_mode = true;
+            if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "ampere_compute_macro_requires_bus",
+                });
+            }
+            self.write_ampere_reg(dispatch.method, dispatch.argument)?;
+            match dispatch.method {
+                ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER
+                | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
+                | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
+                | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
+                    let mut ctx = self.turing_shared.lock().map_err(|_| {
+                        GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                    })?;
+                    ctx.write_compute_upload_method(dispatch.method, dispatch.argument)
+                        .map_err(MaxwellFrontError::from)?;
+                }
+                maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST => {
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell_compute_launch",
+                    });
+                }
+                maxwell_compute_reg::SEND_SIGNALING_PCAS_B
+                    if (dispatch.argument
+                        & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE)
+                        != 0 =>
+                {
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell_compute_launch",
+                    });
+                }
+                maxwell_compute_reg::SEND_SIGNALING_PCAS2_B
+                    if !matches!(dispatch.argument & 15, 0 | 1) =>
+                {
+                    return Err(GpuExecError::UnsupportedOp {
+                        op: "maxwell_compute_launch",
+                    });
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+        self.ampere_mode = false;
         self.write_checked_reg(dispatch)?;
         if should_dispatch_compute(dispatch.method, dispatch.argument) {
             return Err(GpuExecError::UnsupportedOp {
@@ -578,18 +1089,23 @@ impl MaxwellComputeEngine {
         Ok(())
     }
 
-    /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0`, decoding the 256-byte
-    /// QMD from `bus` and invoking `sink.dispatch` on `SEND_PCAS_B` or scheduled
-    /// `SEND_SIGNALING_PCAS_B`.
+    /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` or `0xC7C0`, decoding the
+    /// 256-byte QMD from `bus` (or inline QMD `0x107` / Turing MME64 `>= 0xE00` in Ampere mode)
+    /// and invoking `sink.dispatch`.
     ///
-    /// Returns `Ok(true)` when a compute dispatch was executed, `Ok(false)` for setup or
-    /// `INVALIDATE`-only writes.
+    /// Returns `Ok(true)` when at least one compute dispatch was executed, `Ok(false)` for setup,
+    /// `INVALIDATE`-only, or semaphore-only QMD writes.
     pub fn call_method_with_sink(
         &mut self,
         dispatch: EngineMethodDispatch,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
+        if dispatch.class == MaxwellEngineClass::AmpereCompute {
+            self.ampere_mode = true;
+            return self.call_ampere_method_with_sink(dispatch, bus, sink);
+        }
+        self.ampere_mode = false;
         self.write_checked_reg(dispatch)?;
         if should_dispatch_compute(dispatch.method, dispatch.argument) {
             let qmd_va = self.launch_desc_address()?;
@@ -604,6 +1120,324 @@ impl MaxwellComputeEngine {
             };
         }
         Ok(false)
+    }
+
+    fn call_ampere_method_with_sink(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
+        if dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+            return self.process_ampere_macro(dispatch, bus, sink);
+        }
+        if self.pending_macro.is_some() {
+            return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
+                "non-macro compute method arrived while macro call was pending",
+            )));
+        }
+        self.apply_ampere_non_macro_method(dispatch.method, dispatch.argument, bus, sink)
+    }
+
+    fn process_ampere_macro(
+        &mut self,
+        dispatch: EngineMethodDispatch,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
+        let macro_method = match self.pending_macro {
+            None => {
+                if (dispatch.method & 1) != 0 {
+                    return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
+                        "Ampere compute macro dispatch must start on even method",
+                    )));
+                }
+                self.pending_macro = Some(dispatch.method);
+                dispatch.method
+            }
+            Some(active) => {
+                if dispatch.method != active && dispatch.method != active.wrapping_add(1) {
+                    self.pending_macro = None;
+                    self.macro_params.clear();
+                    return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
+                        "unexpected Ampere compute macro argument method",
+                    )));
+                }
+                active
+            }
+        };
+
+        if self.macro_params.len() >= MAX_COMPUTE_MACRO_PARAMS {
+            self.pending_macro = None;
+            self.macro_params.clear();
+            return Err(GpuExecError::LimitExceeded {
+                field: "max_compute_macro_params",
+                actual: MAX_COMPUTE_MACRO_PARAMS.saturating_add(1),
+                limit: MAX_COMPUTE_MACRO_PARAMS,
+            });
+        }
+        self.macro_params.push(dispatch.argument);
+
+        if !dispatch.is_last_call {
+            return Ok(false);
+        }
+
+        self.pending_macro = None;
+        let params = std::mem::take(&mut self.macro_params);
+        let offset =
+            usize::from(macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START));
+        let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
+
+        let mut emitted: Vec<MmeEmittedMethod> = Vec::new();
+        {
+            let mut overlay = ComputeNativeRegOverlay::new(&self.native_regs);
+            let ctx = self.turing_shared.lock().map_err(|_| {
+                GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+            })?;
+            let _ = self
+                .turing_mme
+                .execute_macro(
+                    ctx.active_compute_store(),
+                    macro_index,
+                    &params,
+                    &mut overlay,
+                    Some(bus),
+                    &mut emitted,
+                )
+                .map_err(MaxwellFrontError::from)?;
+        }
+
+        let mut dispatched_any = false;
+        for item in emitted {
+            if item.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
+                return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
+                    "Ampere compute MME64 emitted reserved macro method",
+                )));
+            }
+            if self.apply_ampere_non_macro_method(item.method, item.arg, bus, sink)? {
+                dispatched_any = true;
+            }
+        }
+        Ok(dispatched_any)
+    }
+
+    fn apply_ampere_non_macro_method(
+        &mut self,
+        method: u16,
+        argument: u32,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
+        self.write_ampere_reg(method, argument)?;
+        if (i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA).contains(&method) {
+            if let Some((upload, _range)) =
+                self.upload
+                    .call_method(method, argument, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
+            {
+                execute_i2m_upload_on_bus(
+                    &upload,
+                    bus,
+                    GpuExecLimits::default().max_surface_bytes,
+                    true,
+                )?;
+            }
+            return Ok(false);
+        }
+        match method {
+            ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM_POINTER
+            | ampere_compute_reg::LOAD_MME_INSTRUCTION_RAM
+            | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM_POINTER
+            | ampere_compute_reg::LOAD_MME_START_ADDRESS_RAM => {
+                let mut ctx = self.turing_shared.lock().map_err(|_| {
+                    GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                })?;
+                ctx.write_compute_upload_method(method, argument)
+                    .map_err(MaxwellFrontError::from)?;
+                Ok(false)
+            }
+            maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST => {
+                self.execute_inline_qmd_launch(bus, sink)
+            }
+            maxwell_compute_reg::SEND_SIGNALING_PCAS_B => {
+                if (argument & maxwell_compute_reg::SEND_SIGNALING_PCAS_B_SCHEDULE) == 0 {
+                    return Ok(false);
+                }
+                self.execute_ampere_pcas_signal(argument, None, bus, sink)
+            }
+            maxwell_compute_reg::SEND_SIGNALING_PCAS2_B => {
+                if matches!(argument & 15, 0 | 1) {
+                    return Ok(false);
+                }
+                self.execute_ampere_pcas_signal(argument, None, bus, sink)
+            }
+            // Includes non-dispatching SEND_PCAS_B (0x00AE) and regular register writes.
+            _ => Ok(false),
+        }
+    }
+
+    fn execute_inline_qmd_launch(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
+        let hi = self.read_native_reg(maxwell_compute_reg::INLINE_QMD_ADDRESS_HIGH);
+        let lo = self.read_native_reg(maxwell_compute_reg::INLINE_QMD_ADDRESS_LOW);
+        let addr_unshifted = u64::from(hi).wrapping_shl(32).wrapping_add(u64::from(lo));
+        let address = addr_unshifted.wrapping_shl(8);
+        if addr_unshifted >= (MAX_GPU_VA_40_EXCLUSIVE >> 8)
+            || address
+                .checked_add(QMD_BYTE_SIZE as u64)
+                .is_none_or(|end| end > MAX_GPU_VA_40_EXCLUSIVE)
+        {
+            return Err(GpuExecError::InvalidSurface(
+                "inline QMD destination exceeds 40-bit GPU VA",
+            ));
+        }
+
+        let mut inline_words = [0_u32; QMD_WORDS];
+        let mut qmd_bytes = [0_u8; QMD_BYTE_SIZE];
+        let first = usize::from(maxwell_compute_reg::LOAD_INLINE_QMD_DATA_FIRST);
+        let (byte_chunks, _) = qmd_bytes.as_chunks_mut::<4>();
+        for (i, (word_slot, chunk)) in inline_words
+            .iter_mut()
+            .zip(byte_chunks.iter_mut())
+            .enumerate()
+        {
+            let word = self
+                .native_regs
+                .get(first.wrapping_add(i))
+                .copied()
+                .unwrap_or(0);
+            *word_slot = word;
+            *chunk = word.to_le_bytes();
+        }
+        bus.write_gpu(GpuVAddr::new(address), &qmd_bytes)?;
+
+        let control = self.read_native_reg(maxwell_compute_reg::INLINE_QMD_CONTROL);
+        // Word 4 of inline QMD sits at register 0x00C8 + 4 = 0x00CC (`kepler_compute.cpp:289`).
+        let qmd_w4 = inline_words[4];
+        if (control & (1_u32 << 24)) != 0 || (qmd_w4 & (1_u32 << 12)) == 0 {
+            let prev_ad = self.read_native_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS);
+            let [b0, b1, b2, b3, _, _, _, _] = address.wrapping_shr(8).to_le_bytes();
+            let temp_ad = u32::from_le_bytes([b0, b1, b2, b3]);
+            self.write_ampere_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS, temp_ad)?;
+            let res =
+                self.execute_ampere_pcas_signal(3, Some((address, &inline_words)), bus, sink);
+            let _ = self.write_ampere_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS, prev_ad);
+            return res;
+        }
+        Ok(false)
+    }
+
+    fn execute_ampere_pcas_signal(
+        &mut self,
+        argument: u32,
+        inline_qmd: Option<(u64, &[u32; QMD_WORDS])>,
+        bus: &mut dyn GpuMemoryBus,
+        sink: &mut dyn KeplerComputeSink,
+    ) -> Result<bool, GpuExecError> {
+        let qmd_va = self.launch_desc_address()?;
+        let mut sched = self.qmd_scheduler.lock().map_err(|_| {
+            GpuExecError::InvalidSurface("QMD v3.0 scheduler lock poisoned")
+        })?;
+
+        let mut ctx = (bus, sink, None::<GpuExecError>);
+        let mut bad_qmd: Option<(u64, u32, u32, u32)> = None;
+        let signal_res = sched.signal(
+            &mut ctx,
+            qmd_va.get(),
+            argument,
+            |(bus_ref, _, _), addr, dst_words| {
+                if let Some((inline_addr, inline_words)) = inline_qmd
+                    && inline_addr == addr
+                {
+                    *dst_words = *inline_words;
+                    if (dst_words[18] & 0xFF) != 0x30 || (dst_words[4] & 0x100) != 0 {
+                        bad_qmd = Some((addr, argument, dst_words[4], dst_words[18]));
+                    }
+                    return true;
+                }
+                let mut raw = [0_u8; QMD_BYTE_SIZE];
+                if bus_ref.read_gpu(GpuVAddr::new(addr), &mut raw).is_err() {
+                    return false;
+                }
+                let (chunks, _) = raw.as_chunks::<4>();
+                for (slot, &chunk) in dst_words.iter_mut().zip(chunks) {
+                    *slot = u32::from_le_bytes(chunk);
+                }
+                if (dst_words[18] & 0xFF) != 0x30 || (dst_words[4] & 0x100) != 0 {
+                    bad_qmd = Some((addr, argument, dst_words[4], dst_words[18]));
+                }
+                true
+            },
+            |(bus_ref, _, _), dest_addr, payload, is_add| {
+                let va = GpuVAddr::new(dest_addr);
+                if is_add {
+                    let mut cur_bytes = [0_u8; 4];
+                    if bus_ref.read_gpu(va, &mut cur_bytes).is_err() {
+                        return false;
+                    }
+                    let next = u32::from_le_bytes(cur_bytes).wrapping_add(payload);
+                    bus_ref.write_gpu(va, &next.to_le_bytes()).is_ok()
+                } else {
+                    bus_ref.write_gpu(va, &payload.to_le_bytes()).is_ok()
+                }
+            },
+            |(bus_ref, sink_ref, fatal_err), desc_addr, qmd_words| {
+                let built = self
+                    .build_dispatch_snapshot_from_words(GpuVAddr::new(desc_addr), qmd_words, true)
+                    .and_then(|snapshot| sink_ref.dispatch(&snapshot, *bus_ref));
+                match built {
+                    Ok(()) => true,
+                    Err(err) => {
+                        if !sink_ref.skip_failed(&err) && fatal_err.is_none() {
+                            *fatal_err = Some(err);
+                        }
+                        false
+                    }
+                }
+            },
+        );
+        drop(sched);
+
+        if let Some(err) = ctx.2 {
+            return Err(err);
+        }
+        let outcome = signal_res.map_err(|msg| {
+            if msg == "unsupported QMD version or queue"
+                && let Some((va, action, w4, w18)) = bad_qmd
+            {
+                GpuExecError::InvalidQmd {
+                    va: GpuVAddr::new(va),
+                    action,
+                    w4,
+                    w18,
+                }
+            } else {
+                GpuExecError::InvalidSurface(msg)
+            }
+        })?;
+        Ok(outcome.dispatches_executed > 0)
+    }
+
+    fn read_native_reg(&self, method: u16) -> u32 {
+        self.native_regs
+            .get(usize::from(method))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn write_ampere_reg(&mut self, method: u16, argument: u32) -> Result<(), GpuExecError> {
+        let Some(slot) = self.native_regs.get_mut(usize::from(method)) else {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell_compute_reg_oob",
+            });
+        };
+        *slot = argument;
+        if usize::from(method) < MAXWELL_COMPUTE_REG_COUNT {
+            let _ = self.regs.write(method, argument)?;
+        }
+        Ok(())
     }
 
     /// Reads a 32-bit register word, returning `None` if `method >= MAXWELL_COMPUTE_REG_COUNT`.
@@ -636,7 +1470,34 @@ impl MaxwellComputeEngine {
         let launch_desc_address = self.launch_desc_address()?;
         let qmd = decode_qmd_bytes(qmd_bytes)
             .map_err(|err| GpuExecError::InvalidSurface(err.reason()))?;
+        self.build_dispatch_snapshot_inner(
+            launch_desc_address,
+            qmd,
+            self.ampere_mode || qmd.version.is_ampere(),
+        )
+    }
 
+    fn build_dispatch_snapshot_from_words(
+        &self,
+        launch_desc_address: GpuVAddr,
+        qmd_words: &[u32; QMD_WORDS],
+        is_ampere_shader: bool,
+    ) -> Result<KeplerComputeDispatchSnapshot, GpuExecError> {
+        let qmd =
+            decode_qmd(qmd_words).map_err(|err| GpuExecError::InvalidSurface(err.reason()))?;
+        self.build_dispatch_snapshot_inner(
+            launch_desc_address,
+            qmd,
+            is_ampere_shader || qmd.version.is_ampere(),
+        )
+    }
+
+    fn build_dispatch_snapshot_inner(
+        &self,
+        launch_desc_address: GpuVAddr,
+        qmd: QmdDescriptor,
+        is_ampere_shader: bool,
+    ) -> Result<KeplerComputeDispatchSnapshot, GpuExecError> {
         let program_address = match qmd.program {
             QmdProgramLocation::Offset(offset) => {
                 let code_base = self.read_va_40(
@@ -692,6 +1553,7 @@ impl MaxwellComputeEngine {
             bindless_cb_slot: self
                 .regs
                 .read(maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT),
+            is_ampere_shader,
         })
     }
 
@@ -956,13 +1818,13 @@ mod tests {
         assert!(format!("{}", QmdDecodeError::InvalidByteLength(16)).contains("16"));
 
         let mut bad_ver = make_valid_v0_6_qmd();
-        bad_ver[18] = (32_u32 << 16) | 0x30;
+        bad_ver[18] = (32_u32 << 16) | 0x40;
         let err_ver = decode_qmd(&bad_ver).unwrap_err();
         assert_eq!(
             err_ver,
-            QmdDecodeError::UnsupportedVersion { major: 3, minor: 0 }
+            QmdDecodeError::UnsupportedVersion { major: 4, minor: 0 }
         );
-        assert!(format!("{err_ver}").contains("3.0"));
+        assert!(format!("{err_ver}").contains("4.0"));
 
         for (dim_idx, mutator) in [
             (
@@ -1249,5 +2111,298 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[derive(Default)]
+    struct CaptureComputeSink {
+        snaps: Vec<KeplerComputeDispatchSnapshot>,
+    }
+
+    impl KeplerComputeSink for CaptureComputeSink {
+        fn dispatch(
+            &mut self,
+            snapshot: &KeplerComputeDispatchSnapshot,
+            _bus: &mut dyn GpuMemoryBus,
+        ) -> Result<(), GpuExecError> {
+            self.snaps.push(*snapshot);
+            Ok(())
+        }
+    }
+
+    fn make_test_qmd3(prog_va: u64, grid: [u32; 3], deps: u32) -> [u32; QMD_WORDS] {
+        let mut w = [0_u32; QMD_WORDS];
+        w[4] = (deps & 0xFFFF) << 14;
+        w[12] = grid[0];
+        w[13] = grid[1];
+        w[14] = grid[2];
+        w[17] = 4096;
+        w[18] = (64_u32 << 16) | 0x30;
+        w[19] = 2 | (3_u32 << 16);
+        w[20] = 0b01 | (48_u32 << 8);
+        w[23] = 0x400 | (2_u32 << 27);
+        w[32] = 0x0040_0000;
+        w[33] = 0x0000_0001 | (16_u32 << 19);
+        w[48] = u32::try_from(prog_va & 0xFFFF_FFFF).unwrap();
+        w[49] = u32::try_from(prog_va >> 32).unwrap();
+        w[50] = 0x800;
+        w
+    }
+
+    fn disp_ampere_compute(method: u16, argument: u32) -> EngineMethodDispatch {
+        EngineMethodDispatch {
+            subchannel: 0,
+            class: MaxwellEngineClass::AmpereCompute,
+            method,
+            argument,
+            is_last_call: true,
+        }
+    }
+
+    #[test]
+    fn decode_qmd_v3_0_pcas_dependencies_and_three_release_slots() {
+        use super::QMD3_RELEASE_WORDS;
+
+        let set_release_slot =
+            |w: &mut [u32; QMD_WORDS], slot_idx: usize, va: u64, payload: u32, is_add: bool| {
+                let base = QMD3_RELEASE_WORDS[slot_idx];
+                w[base] = u32::try_from(va & 0xFFFF_FFFF).unwrap();
+                let hi = u32::try_from((va >> 32) & 0xFF).unwrap();
+                w[base + 1] = hi
+                    | (1_u32 << 23)
+                    | (1_u32 << 30)
+                    | if is_add { 1_u32 << 26 } else { 0 };
+                w[base + 2] = payload;
+            };
+
+        // 1. Direct QMD v3.0 decode verification.
+        let prog_va = 0x0002_0005_0000_u64;
+        let qmd3 = make_test_qmd3(prog_va, [10, 4, 2], 0);
+        let decoded = decode_qmd(&qmd3).unwrap();
+        assert_eq!(decoded.version, QmdVersion::V3_0);
+        assert!(decoded.version.is_ampere());
+        assert_eq!(decoded.qmd_major_version, 3);
+        assert_eq!(decoded.qmd_version, 0);
+        assert_eq!(
+            decoded.program,
+            QmdProgramLocation::Address(GpuVAddr::new(prog_va))
+        );
+        assert_eq!(decoded.cta_raster_dim, [10, 4, 2]);
+        assert_eq!(decoded.cta_thread_dim, [64, 2, 3]);
+        assert_eq!(decoded.shared_memory_size, 4096);
+        assert_eq!(decoded.shader_local_memory_low_size, 0x400);
+        assert_eq!(decoded.shader_local_memory_crs_size, 0x800);
+        assert_eq!(decoded.barrier_count, 2);
+        assert_eq!(decoded.register_count, 48);
+        assert!(decoded.constant_buffers[0].valid);
+        assert_eq!(
+            decoded.constant_buffers[0].address,
+            GpuVAddr::new(0x0001_0040_0000)
+        );
+        assert_eq!(decoded.constant_buffers[0].size, 256);
+
+        // 2. End-to-end PCAS dependency scheduling, 3 release slots (store + add), and dependent QMD chain.
+        let base_va = 0x0001_0000_u64;
+        let mut bus = MemBus::new(base_va, 0x2000);
+        let primary_qmd_va = base_va;
+        let chained_qmd_va = base_va + 0x200;
+        let sem0_va = base_va + 0x1000;
+        let sem1_va = base_va + 0x1004;
+        let sem2_va = base_va + 0x1008;
+        let sem_chain_va = base_va + 0x100C;
+
+        bus.write_bytes(sem2_va, &10_u32.to_le_bytes());
+
+        let mut primary_qmd = make_test_qmd3(prog_va, [3, 2, 1], 1);
+        set_release_slot(&mut primary_qmd, 0, sem0_va, 0xAA01, false);
+        set_release_slot(&mut primary_qmd, 1, sem1_va, 0xBB02, false);
+        set_release_slot(&mut primary_qmd, 2, sem2_va, 5, true);
+        primary_qmd[15] = u32::try_from(chained_qmd_va >> 8).unwrap();
+        primary_qmd[16] = 1 | (3 << 1);
+
+        let mut chained_qmd = make_test_qmd3(prog_va, [0, 0, 0], 0);
+        set_release_slot(&mut chained_qmd, 0, sem_chain_va, 0xCC03, false);
+
+        for (va, words) in [(primary_qmd_va, &primary_qmd), (chained_qmd_va, &chained_qmd)] {
+            let mut raw = [0_u8; QMD_BYTE_SIZE];
+            for (i, &w) in words.iter().enumerate() {
+                raw[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_bytes(va, &raw);
+        }
+
+        let mut engine = KeplerComputeEngine::new();
+        let mut sink = CaptureComputeSink::default();
+
+        assert!(
+            !engine
+                .call_method_with_sink(
+                    disp_ampere_compute(
+                        maxwell_compute_reg::LAUNCH_DESC_ADDRESS,
+                        u32::try_from(primary_qmd_va >> 8).unwrap(),
+                    ),
+                    &mut bus,
+                    &mut sink,
+                )
+                .unwrap()
+        );
+        assert!(
+            !engine
+                .call_method_with_sink(
+                    disp_ampere_compute(maxwell_compute_reg::SEND_PCAS_B, 0xFFFF),
+                    &mut bus,
+                    &mut sink,
+                )
+                .unwrap()
+        );
+        assert!(
+            !engine
+                .call_method_with_sink(
+                    disp_ampere_compute(maxwell_compute_reg::SEND_SIGNALING_PCAS2_B, 3),
+                    &mut bus,
+                    &mut sink,
+                )
+                .unwrap()
+        );
+        assert_eq!(sink.snaps.len(), 0);
+        assert!(
+            engine
+                .call_method_with_sink(
+                    disp_ampere_compute(maxwell_compute_reg::SEND_SIGNALING_PCAS2_B, 7),
+                    &mut bus,
+                    &mut sink,
+                )
+                .unwrap()
+        );
+        assert_eq!(sink.snaps.len(), 1);
+        assert!(sink.snaps[0].is_ampere_shader);
+        assert_eq!(sink.snaps[0].program_address, GpuVAddr::new(prog_va));
+        assert_eq!(sink.snaps[0].qmd.version, QmdVersion::V3_0);
+
+        let read_u32 = |bus: &mut MemBus, va: u64| -> u32 {
+            let mut b = [0_u8; 4];
+            bus.read_gpu(GpuVAddr::new(va), &mut b).unwrap();
+            u32::from_le_bytes(b)
+        };
+        assert_eq!(read_u32(&mut bus, sem0_va), 0xAA01);
+        assert_eq!(read_u32(&mut bus, sem1_va), 0xBB02);
+        assert_eq!(read_u32(&mut bus, sem2_va), 15);
+        assert_eq!(read_u32(&mut bus, sem_chain_va), 0xCC03);
+    }
+
+    #[test]
+    fn ampere_compute_inline_qmd_and_shared_tsg_mme64() {
+        use crate::maxwell::{
+            LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
+            LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER,
+            TuringMmeSharedContext,
+        };
+
+        let base_va = 0x0001_0000_u64;
+        let inline_qmd_va = base_va + 0x400;
+        let prog_va = 0x0002_0005_0100_u64;
+        let mut bus = MemBus::new(base_va, 0x1000);
+        let mut engine = KeplerComputeEngine::new();
+        let mut sink = CaptureComputeSink::default();
+
+        // 1. Inline QMD upload (0xC6, 0xC7, 0xC8..=0x107) auto-launches!
+        let inline_qmd = make_test_qmd3(prog_va, [5, 1, 1], 0);
+        engine
+            .call_method_with_sink(
+                disp_ampere_compute(maxwell_compute_reg::INLINE_QMD_ADDRESS_HIGH, 0),
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        engine
+            .call_method_with_sink(
+                disp_ampere_compute(
+                    maxwell_compute_reg::INLINE_QMD_ADDRESS_LOW,
+                    u32::try_from(inline_qmd_va >> 8).unwrap(),
+                ),
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        let mut inline_launched = false;
+        for (i, &word) in inline_qmd.iter().enumerate() {
+            let method = maxwell_compute_reg::LOAD_INLINE_QMD_DATA_FIRST
+                .wrapping_add(u16::try_from(i).unwrap());
+            let launched = engine
+                .call_method_with_sink(disp_ampere_compute(method, word), &mut bus, &mut sink)
+                .unwrap();
+            if i == QMD_WORDS - 1 {
+                inline_launched = launched;
+            } else {
+                assert!(!launched);
+            }
+        }
+        assert!(inline_launched);
+        assert_eq!(sink.snaps.len(), 1);
+        assert!(sink.snaps[0].is_ampere_shader);
+        assert_eq!(sink.snaps[0].launch_desc_address, GpuVAddr::new(inline_qmd_va));
+        assert_eq!(sink.snaps[0].qmd.cta_raster_dim, [5, 1, 1]);
+
+        // 2. Turing MME64 macro dispatch on 0xC7C0 sharing program RAM uploaded to shared TSG context!
+        let shared = TuringMmeSharedContext::new_shared();
+        engine.set_shared_turing_context(std::sync::Arc::clone(&shared));
+        let encode_mme64 = |end_next: bool, imm0: u16, out_m0: u8, out_e0: u8| -> [u32; 3] {
+            let mut bits = [0_u32; 3];
+            let mut put = |low: u32, count: u32, val: u32| {
+                let mask = (1_u64 << count) - 1;
+                let v = (u64::from(val) & mask) << (low % 32);
+                let idx = (low / 32) as usize;
+                let [b0, b1, b2, b3, b4, b5, b6, b7] = v.to_le_bytes();
+                bits[idx] |= u32::from_le_bytes([b0, b1, b2, b3]);
+                if idx < 2 {
+                    bits[idx + 1] |= u32::from_le_bytes([b4, b5, b6, b7]);
+                }
+            };
+            put(0, 1, u32::from(end_next));
+            for lane in 0..2_u32 {
+                put(15 + lane * 36, 5, 24);
+                put(20 + lane * 36, 5, 24);
+                put(25 + lane * 36, 5, 24);
+            }
+            put(30, 16, u32::from(imm0));
+            put(82, 3, u32::from(out_m0));
+            put(85, 4, u32::from(out_e0));
+            [bits[2], bits[1], bits[0]]
+        };
+        let i0 = encode_mme64(
+            true,
+            maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT,
+            5,
+            3,
+        );
+        let i1 = encode_mme64(false, 0, 0, 0);
+        {
+            let mut ctx = shared.lock().unwrap();
+            ctx.graphics_mut()
+                .write_upload_method(LOAD_MME_INSTRUCTION_RAM_POINTER, 0)
+                .unwrap();
+            for w in i0.into_iter().chain(i1) {
+                ctx.graphics_mut()
+                    .write_upload_method(LOAD_MME_INSTRUCTION_RAM, w)
+                    .unwrap();
+            }
+            ctx.graphics_mut()
+                .write_upload_method(LOAD_MME_START_ADDRESS_RAM_POINTER, 0)
+                .unwrap();
+            ctx.graphics_mut()
+                .write_upload_method(LOAD_MME_START_ADDRESS_RAM, 0)
+                .unwrap();
+        }
+        engine
+            .call_method_with_sink(
+                disp_ampere_compute(maxwell_compute_reg::MACRO_REGISTERS_START, 7),
+                &mut bus,
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(
+            engine.read_reg(maxwell_compute_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT),
+            Some(7)
+        );
+        assert_eq!(engine.turing_mme().counters().macros_executed, 1);
     }
 }

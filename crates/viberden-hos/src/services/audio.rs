@@ -1548,8 +1548,11 @@ impl AudioOut {
             count = count.saturating_add(1);
         }
         let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
-        // Clients read the first tag even when the count is `0`: unused entries must be null.
-        payload.resize((cap / 8).saturating_mul(8), 0);
+        // Clients may read the first tag even when `count == 0`: clear slot 0 without allocating
+        // for an arbitrarily large guest output descriptor.
+        if payload.is_empty() && cap >= 8 {
+            payload.resize(8, 0);
+        }
         if !payload.is_empty() {
             attach_out_buffer(&mut resp, slot, payload);
         }
@@ -2846,8 +2849,11 @@ impl AudioIn {
         }
         let count = u32::try_from(to_take).unwrap_or(0);
         let mut resp = IpcResponse::ok_raw(count.to_le_bytes().to_vec());
-        // Clients read the first tag even when the count is `0`: unused entries must be null.
-        payload.resize((cap / 8).saturating_mul(8), 0);
+        // Clients may read the first tag even when `count == 0`: clear slot 0 without allocating
+        // for an arbitrarily large guest output descriptor.
+        if payload.is_empty() && cap >= 8 {
+            payload.resize(8, 0);
+        }
         if !payload.is_empty() {
             attach_out_buffer(&mut resp, slot, payload);
         }
@@ -4198,6 +4204,76 @@ mod tests {
                 (BUF_B0_VA + 0x0200_0000, MAX_BUFFER_COPY_BYTES_PER_DESC),
             ]
         );
+    }
+
+    #[test]
+    fn get_released_buffers_clears_first_slot_only_when_empty_and_bounded() {
+        let mut env = Env::new();
+        env.router
+            .registry_mut()
+            .register("audin:u", {
+                let st = Arc::clone(&env.state);
+                move || Box::new(AudioInManager::with_state(Arc::clone(&st)))
+            })
+            .expect("register audin:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let out_mgr = env.open("audout:u");
+        let out_r = env.call_bufs(out_mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, out_r.move_handles[0]);
+        let in_mgr = env.open("audin:u");
+        let in_r = env.call_bufs(in_mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let audin = resolve_move_session(&env.kernel, in_r.move_handles[0]);
+
+        let sentinel = 0xDEAD_BEEF_CAFE_BABE_u64;
+        for session in [out, audin] {
+            // Sub-8-byte B[0] must not touch guest memory when empty.
+            env.mem.write_raw(BUF_B0_VA, &sentinel.to_le_bytes());
+            let b_tiny = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 4,
+                flags: 0,
+            }];
+            let r_tiny = env.call_bufs(session, 5, &[], &[], &[], &b_tiny, &[]);
+            assert_eq!(r_tiny.result, ResultCode::SUCCESS);
+            assert_eq!(Env::u32_of(&r_tiny), 0);
+            assert_eq!(
+                u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+                sentinel
+            );
+
+            // Exact 8-byte B[0] clears slot 0 when empty.
+            let b_one = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 8,
+                flags: 0,
+            }];
+            let r_one = env.call_bufs(session, 5, &[], &[], &[], &b_one, &[]);
+            assert_eq!(r_one.result, ResultCode::SUCCESS);
+            assert_eq!(Env::u32_of(&r_one), 0);
+            assert_eq!(
+                u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+                0
+            );
+
+            // Huge 32 GiB B[0] clears slot 0 without attempting a huge allocation.
+            env.mem.write_raw(BUF_B0_VA, &sentinel.to_le_bytes());
+            let b_huge = [BufferDescriptorABW {
+                address: BUF_B0_VA,
+                size: 0x8_0000_0000,
+                flags: 0,
+            }];
+            let r_huge = env.call_bufs(session, 5, &[], &[], &[], &b_huge, &[]);
+            assert_eq!(r_huge.result, ResultCode::SUCCESS);
+            assert_eq!(Env::u32_of(&r_huge), 0);
+            assert_eq!(
+                u64::from_le_bytes(env.mem.read_raw(BUF_B0_VA, 8).try_into().unwrap()),
+                0
+            );
+        }
     }
 
     #[test]

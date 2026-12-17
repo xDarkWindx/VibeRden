@@ -550,44 +550,499 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
+    /// Converts a 64-bit integer `(lo, hi)` (signed or unsigned) to `f32` in pure 32-bit IR
+    /// (zero `Int64` capability), honoring all 4 IEEE-754 rounding modes (`0=RN, 1=RM, 2=RP, 3=RZ`).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles signed/unsigned 64-bit integer to f32 conversion with exact RN/RM/RP/RZ rounding in pure 32-bit IR"
+    )]
+    fn convert_i64_to_f32(
+        &mut self,
+        lo: ValueId,
+        hi: ValueId,
+        signed: bool,
+        rounding: u32,
+    ) -> ValueId {
+        if rounding == 0 {
+            let scale_up = self.const_f32(0x4F80_0000); // 2^32
+            let hi_f = if signed {
+                self.emit(Some(IrType::F32), Inst::ConvertSToF(hi))
+            } else {
+                self.emit(Some(IrType::F32), Inst::ConvertUToF(hi))
+            };
+            let hi_scaled = self.emit(Some(IrType::F32), Inst::FMul(hi_f, scale_up));
+            let lo_f = self.emit(Some(IrType::F32), Inst::ConvertUToF(lo));
+            return self.emit(Some(IrType::F32), Inst::FAdd(hi_scaled, lo_f));
+        }
+
+        // Directed rounding (RM=1, RP=2, RZ=3): compute sign + 64-bit unsigned magnitude.
+        let zero = self.const_u32(0);
+        let one = self.const_u32(1);
+        let (is_neg, mag_lo, mag_hi) = if signed {
+            let neg = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Lt,
+                    signed: true,
+                    lhs: hi,
+                    rhs: zero,
+                },
+            );
+            let neg_lo = self.emit(Some(IrType::U32), Inst::ISub(zero, lo));
+            let lo_nz = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: false,
+                    lhs: lo,
+                    rhs: zero,
+                },
+            );
+            let borrow = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: lo_nz,
+                    if_true: one,
+                    if_false: zero,
+                    ty: IrType::U32,
+                },
+            );
+            let raw_neg_hi = self.emit(Some(IrType::U32), Inst::ISub(zero, hi));
+            let neg_hi = self.emit(Some(IrType::U32), Inst::ISub(raw_neg_hi, borrow));
+            let m_lo = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: neg,
+                    if_true: neg_lo,
+                    if_false: lo,
+                    ty: IrType::U32,
+                },
+            );
+            let m_hi = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: neg,
+                    if_true: neg_hi,
+                    if_false: hi,
+                    ty: IrType::U32,
+                },
+            );
+            (Some(neg), m_lo, m_hi)
+        } else {
+            (None, lo, hi)
+        };
+
+        let c9 = self.const_u32(9);
+        let c23 = self.const_u32(23);
+        let c32 = self.const_u32(32);
+        let c127 = self.const_u32(127);
+        let mant_mask = self.const_u32(0x007F_FFFF);
+
+        // Case A: mag_hi != 0 (exponent in 32..=63).
+        let hi_nz = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag_hi,
+                rhs: zero,
+            },
+        );
+        let raw_msb_hi = self.emit(Some(IrType::U32), Inst::FindUMsb(mag_hi));
+        let msb_hi = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: hi_nz,
+                if_true: raw_msb_hi,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        let exp_hi_path = self.emit(Some(IrType::U32), Inst::IAdd(msb_hi, c32));
+        let hi_ge23 = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ge,
+                signed: false,
+                lhs: msb_hi,
+                rhs: c23,
+            },
+        );
+        // Sub-case A1: msb_hi >= 23 (all 24 mantissa bits live in mag_hi).
+        let clamped_hi_msb = self.emit(Some(IrType::U32), Inst::UMax(msb_hi, c23));
+        let rshift_hi = self.emit(Some(IrType::U32), Inst::ISub(clamped_hi_msb, c23));
+        let mant_a1 = self.emit(Some(IrType::U32), Inst::ShrU(mag_hi, rshift_hi));
+        let recon_a1 = self.emit(Some(IrType::U32), Inst::Shl(mant_a1, rshift_hi));
+        let dropped_hi_a1 = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag_hi,
+                rhs: recon_a1,
+            },
+        );
+        let lo_nz_any = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag_lo,
+                rhs: zero,
+            },
+        );
+        let inexact_a1 = self.emit(Some(IrType::U1), Inst::LogicalOr(dropped_hi_a1, lo_nz_any));
+
+        // Sub-case A2: msb_hi < 23 (mantissa spans mag_hi and top bits of mag_lo).
+        let clamped_lo_msb = self.emit(Some(IrType::U32), Inst::UMin(msb_hi, c23));
+        let lshift_hi = self.emit(Some(IrType::U32), Inst::ISub(c23, clamped_lo_msb));
+        let rshift_lo = self.emit(Some(IrType::U32), Inst::IAdd(clamped_lo_msb, c9));
+        let top_a2 = self.emit(Some(IrType::U32), Inst::Shl(mag_hi, lshift_hi));
+        let bot_a2 = self.emit(Some(IrType::U32), Inst::ShrU(mag_lo, rshift_lo));
+        let mant_a2 = self.emit(Some(IrType::U32), Inst::BitOr(top_a2, bot_a2));
+        let recon_lo_a2 = self.emit(Some(IrType::U32), Inst::Shl(bot_a2, rshift_lo));
+        let inexact_a2 = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag_lo,
+                rhs: recon_lo_a2,
+            },
+        );
+
+        let mant_hi_path = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: hi_ge23,
+                if_true: mant_a1,
+                if_false: mant_a2,
+                ty: IrType::U32,
+            },
+        );
+        let inexact_hi_path = self.emit(
+            Some(IrType::U1),
+            Inst::Select {
+                cond: hi_ge23,
+                if_true: inexact_a1,
+                if_false: inexact_a2,
+                ty: IrType::U1,
+            },
+        );
+
+        // Case B: mag_hi == 0 (32-bit mag_lo).
+        let raw_msb_lo = self.emit(Some(IrType::U32), Inst::FindUMsb(mag_lo));
+        let msb_lo = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: lo_nz_any,
+                if_true: raw_msb_lo,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        let clamped_b = self.emit(Some(IrType::U32), Inst::UMax(msb_lo, c23));
+        let shift_b = self.emit(Some(IrType::U32), Inst::ISub(clamped_b, c23));
+        let mant_b = self.emit(Some(IrType::U32), Inst::ShrU(mag_lo, shift_b));
+        let recon_b = self.emit(Some(IrType::U32), Inst::Shl(mant_b, shift_b));
+        let inexact_b = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Ne,
+                signed: false,
+                lhs: mag_lo,
+                rhs: recon_b,
+            },
+        );
+        // When msb_lo < 23, shift left so implicit 1 lands at bit 23.
+        let lo_lt23 = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Lt,
+                signed: false,
+                lhs: msb_lo,
+                rhs: c23,
+            },
+        );
+        let min_b = self.emit(Some(IrType::U32), Inst::UMin(msb_lo, c23));
+        let lshift_b = self.emit(Some(IrType::U32), Inst::ISub(c23, min_b));
+        let mant_b_small = self.emit(Some(IrType::U32), Inst::Shl(mag_lo, lshift_b));
+        let mant_lo_path = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: lo_lt23,
+                if_true: mant_b_small,
+                if_false: mant_b,
+                ty: IrType::U32,
+            },
+        );
+
+        let exp_unbiased = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: hi_nz,
+                if_true: exp_hi_path,
+                if_false: msb_lo,
+                ty: IrType::U32,
+            },
+        );
+        let mant24 = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: hi_nz,
+                if_true: mant_hi_path,
+                if_false: mant_lo_path,
+                ty: IrType::U32,
+            },
+        );
+        let inexact = self.emit(
+            Some(IrType::U1),
+            Inst::Select {
+                cond: hi_nz,
+                if_true: inexact_hi_path,
+                if_false: inexact_b,
+                ty: IrType::U1,
+            },
+        );
+
+        let biased_exp = self.emit(Some(IrType::U32), Inst::IAdd(exp_unbiased, c127));
+        let exp_shifted = self.emit(Some(IrType::U32), Inst::Shl(biased_exp, c23));
+        let mant_frac = self.emit(Some(IrType::U32), Inst::BitAnd(mant24, mant_mask));
+        let mut bits = self.emit(Some(IrType::U32), Inst::BitOr(exp_shifted, mant_frac));
+
+        // Directed rounding away from zero: RM (1) when negative; RP (2) when positive.
+        let round_away = match (rounding & 3, is_neg) {
+            (1, Some(neg)) => Some(neg),
+            (2, Some(neg)) => Some(self.emit(Some(IrType::U1), Inst::LogicalNot(neg))),
+            (2, None) => Some(self.const_bool(true)),
+            _ => None,
+        };
+        if let Some(away) = round_away {
+            let do_inc = self.emit(Some(IrType::U1), Inst::LogicalAnd(inexact, away));
+            let inc = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: do_inc,
+                    if_true: one,
+                    if_false: zero,
+                    ty: IrType::U32,
+                },
+            );
+            bits = self.emit(Some(IrType::U32), Inst::IAdd(bits, inc));
+        }
+
+        let any_nz = self.emit(Some(IrType::U1), Inst::LogicalOr(hi_nz, lo_nz_any));
+        let mut out_bits = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: any_nz,
+                if_true: bits,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        if let Some(neg) = is_neg {
+            let sign_bit = self.const_u32(0x8000_0000);
+            let neg_bits = self.emit(Some(IrType::U32), Inst::BitOr(out_bits, sign_bit));
+            out_bits = self.emit(
+                Some(IrType::U32),
+                Inst::Select {
+                    cond: neg,
+                    if_true: neg_bits,
+                    if_false: out_bits,
+                    ty: IrType::U32,
+                },
+            );
+        }
+        self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(out_bits))
+    }
+
+    /// Software IEEE-754 binary32 -> binary64 `(lo, hi)` packing in pure 32-bit IR
+    /// (zero `shaderFloat64` capability).
+    fn pack_f32_as_f64(&mut self, flt: ValueId) -> (ValueId, ValueId) {
+        let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(flt));
+        let zero = self.const_u32(0);
+        let sign_mask = self.const_u32(0x8000_0000);
+        let exp_mask = self.const_u32(0xFF);
+        let mant_mask = self.const_u32(0x007F_FFFF);
+        let c3 = self.const_u32(3);
+        let c20 = self.const_u32(20);
+        let c23 = self.const_u32(23);
+        let c29 = self.const_u32(29);
+        let c896 = self.const_u32(896);
+        let inf_exp64 = self.const_u32(0x7FF);
+
+        let sign = self.emit(Some(IrType::U32), Inst::BitAnd(bits, sign_mask));
+        let exp_raw = self.emit(Some(IrType::U32), Inst::ShrU(bits, c23));
+        let exp32 = self.emit(Some(IrType::U32), Inst::BitAnd(exp_raw, exp_mask));
+        let mant23 = self.emit(Some(IrType::U32), Inst::BitAnd(bits, mant_mask));
+
+        let is_zero = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                signed: false,
+                lhs: exp32,
+                rhs: zero,
+            },
+        );
+        let is_inf = self.emit(
+            Some(IrType::U1),
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                signed: false,
+                lhs: exp32,
+                rhs: exp_mask,
+            },
+        );
+        let norm_exp64 = self.emit(Some(IrType::U32), Inst::IAdd(exp32, c896));
+        let exp_non_zero = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: is_inf,
+                if_true: inf_exp64,
+                if_false: norm_exp64,
+                ty: IrType::U32,
+            },
+        );
+        let exp64 = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: is_zero,
+                if_true: zero,
+                if_false: exp_non_zero,
+                ty: IrType::U32,
+            },
+        );
+        let exp64_shifted = self.emit(Some(IrType::U32), Inst::Shl(exp64, c20));
+        let mant_hi = self.emit(Some(IrType::U32), Inst::ShrU(mant23, c3));
+        let mant_hi_nz = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: is_zero,
+                if_true: zero,
+                if_false: mant_hi,
+                ty: IrType::U32,
+            },
+        );
+        let sign_exp = self.emit(Some(IrType::U32), Inst::BitOr(sign, exp64_shifted));
+        let hi64 = self.emit(Some(IrType::U32), Inst::BitOr(sign_exp, mant_hi_nz));
+
+        let raw_lo64 = self.emit(Some(IrType::U32), Inst::Shl(mant23, c29));
+        let lo64 = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: is_zero,
+                if_true: zero,
+                if_false: raw_lo64,
+                ty: IrType::U32,
+            },
+        );
+        (lo64, hi64)
+    }
+
     pub(super) fn lower_i2f(
         &mut self,
         insn: &AmpereInsn,
         uniform: bool,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
-        let dst = u8::try_from(insn.bits(16, if uniform { 6 } else { 8 })).unwrap_or(255);
+        let zero_reg = if uniform { UREG_URZ } else { REG_RZ };
+        let dst = u8::try_from(insn.bits(16, if uniform { 6 } else { 8 })).unwrap_or(zero_reg);
         let src = extract_source(insn, 1, uniform, false)?;
         let signed = insn.bits(74, 1) != 0;
         let dst_size = insn.bits(75, 2);
+        let rounding = insn.bits(78, 2);
         let src_size = insn.bits(84, 2);
-        if !matches!(dst_size, 1 | 2) || src_size > 2 {
+        if !matches!(dst_size, 1..=3) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,
-                detail: "Ampere I2F unsupported source/destination width",
+                detail: "Ampere I2F unsupported destination width",
             });
         }
-        let select = insn.bits(60, 2);
-        let mut val = self.eval_operand_u32(src, insn.offset)?;
-        if src_size < 2 {
-            let width = 8u32 << src_size;
-            let off_v = self.const_u32(select.saturating_mul(width));
-            let cnt_v = self.const_u32(width);
-            val = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: val,
-                    offset: off_v,
-                    count: cnt_v,
-                    signed,
-                },
-            );
+        if dst_size == 3
+            && dst != zero_reg
+            && (!dst.is_multiple_of(2) || dst.saturating_add(1) >= zero_reg)
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere I2F 64-bit destination must be an aligned register pair",
+            });
         }
-        let flt = if signed {
-            self.emit(Some(IrType::F32), Inst::ConvertSToF(val))
+
+        let flt = if src_size == 3 {
+            let (lo, hi) = match src.kind {
+                OperandKind::Reg(r) => {
+                    if r == REG_RZ {
+                        (self.const_u32(0), self.const_u32(0))
+                    } else {
+                        (self.read_u32(r), self.read_u32(r.saturating_add(1)))
+                    }
+                }
+                OperandKind::Ureg(u) => {
+                    if u == UREG_URZ {
+                        (self.const_u32(0), self.const_u32(0))
+                    } else {
+                        (self.read_ur(u), self.read_ur(u.saturating_add(1)))
+                    }
+                }
+                OperandKind::Cbuf { bank, byte_offset } => {
+                    let low_word = self.read_cbuf_u32(bank, byte_offset, insn.offset)?;
+                    let high_word =
+                        self.read_cbuf_u32(bank, byte_offset.saturating_add(4), insn.offset)?;
+                    (low_word, high_word)
+                }
+                OperandKind::Imm(imm) => {
+                    let hi_imm = if signed && (imm & 0x8000_0000) != 0 {
+                        u32::MAX
+                    } else {
+                        0
+                    };
+                    (self.const_u32(imm), self.const_u32(hi_imm))
+                }
+            };
+            self.convert_i64_to_f32(lo, hi, signed, rounding)
         } else {
-            self.emit(Some(IrType::F32), Inst::ConvertUToF(val))
+            let select = insn.bits(60, 2);
+            let mut val = self.eval_operand_u32(src, insn.offset)?;
+            if src_size < 2 {
+                let width = 8u32 << src_size;
+                let off_v = self.const_u32(select.saturating_mul(width));
+                let cnt_v = self.const_u32(width);
+                val = self.emit(
+                    Some(IrType::U32),
+                    Inst::BitFieldExtract {
+                        base: val,
+                        offset: off_v,
+                        count: cnt_v,
+                        signed,
+                    },
+                );
+            }
+            if src_size == 2 && rounding != 0 {
+                let hi_ext = if signed {
+                    let c31 = self.const_u32(31);
+                    self.emit(Some(IrType::U32), Inst::ShrS(val, c31))
+                } else {
+                    self.const_u32(0)
+                };
+                self.convert_i64_to_f32(val, hi_ext, signed, rounding)
+            } else if signed {
+                self.emit(Some(IrType::F32), Inst::ConvertSToF(val))
+            } else {
+                self.emit(Some(IrType::F32), Inst::ConvertUToF(val))
+            }
         };
+
+        if dst_size == 3 {
+            let (lo64, hi64) = self.pack_f32_as_f64(flt);
+            if dst != zero_reg {
+                self.write_dst(dst, lo64, uniform, guard);
+                self.write_dst(dst.saturating_add(1), hi64, uniform, guard);
+            }
+            return Ok(());
+        }
+
         let out_u32 = if dst_size == 1 {
             let zero = self.const_f32(0.0f32.to_bits());
             self.emit(Some(IrType::U32), Inst::PackHalf2x16(flt, zero))

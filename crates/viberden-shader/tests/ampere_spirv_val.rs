@@ -1179,6 +1179,195 @@ fn ampere_brx_and_brxu_jump_tables_validate_with_spirv_val() {
     assert_spirv_val_passes("ampere_brxu_uisetp_usel", &res_c.spirv);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere HMMA instruction fields"
+)]
+const fn enc_hmma(
+    dst: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+    deep: bool,
+    dst_f32: bool,
+    src_c_f32: bool,
+    pred: u8,
+) -> [u32; 4] {
+    let w2 = (c as u32)
+        | ((deep as u32) << 11)
+        | ((dst_f32 as u32) << 12)
+        | ((src_c_f32 as u32) << 14);
+    [w0(0x23C, pred, false, dst, a), b as u32, w2, 0]
+}
+
+const fn enc_hset2_imm(dst: u8, src_a: u8, imm_f16x2: u32, cmp: u32, bf: bool) -> [u32; 4] {
+    let w2 = ((bf as u32) << 7) | ((cmp & 0xF) << 12) | (7 << 23);
+    [pt_w0(0x433, dst, src_a), imm_f16x2, w2, 0]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere I2F instruction fields"
+)]
+const fn enc_i2f_reg(
+    op12: u32,
+    dst: u8,
+    src_reg: u8,
+    signed: bool,
+    dst_size: u32,
+    rounding: u32,
+    src_size: u32,
+    select: u32,
+) -> [u32; 4] {
+    let w1 = (src_reg as u32) | ((select & 3) << 28);
+    let w2 = ((signed as u32) << 10)
+        | ((dst_size & 3) << 11)
+        | ((rounding & 3) << 14)
+        | ((src_size & 3) << 20);
+    [pt_w0(op12, dst, 0), w1, w2, 0]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere I2F cbuf instruction fields"
+)]
+const fn enc_i2f_cbuf(
+    op12: u32,
+    dst: u8,
+    bank: u32,
+    byte_off: u32,
+    signed: bool,
+    dst_size: u32,
+    rounding: u32,
+    src_size: u32,
+) -> [u32; 4] {
+    let w1 = ((byte_off & 0xFFFF) << 6) | ((bank & 0x1F) << 22);
+    let w2 = ((signed as u32) << 10)
+        | ((dst_size & 3) << 11)
+        | ((rounding & 3) << 14)
+        | ((src_size & 3) << 20);
+    [pt_w0(op12, dst, 0), w1, w2, 0]
+}
+
+#[test]
+fn ampere_hmma_1688_16816_f16_f32_hset2_and_mufu_tanh_validate_with_spirv_val() {
+    let insns: &[[u32; 4]] = &[
+        // Global SSBO base in UR4:UR5
+        enc_uldc(4, 24, 0x00, 5),
+        // Seed A (R0..R3), B (R4..R5), F16 C (R8..R9), F32 C (R12..R15)
+        enc_mov32i(0, 0x3C00_3C00),
+        enc_mov32i(1, 0x3C00_3C00),
+        enc_mov32i(2, 0x3C00_3C00),
+        enc_mov32i(3, 0x3C00_3C00),
+        enc_mov32i(4, 0x3C00_3C00),
+        enc_mov32i(5, 0x3C00_3C00),
+        enc_mov32i(8, 0x0000_0000),
+        enc_mov32i(9, 0x0000_0000),
+        // HMMA.1688.F16 with C = RZ -> R8:R9
+        enc_hmma(8, 0, 4, 255, false, false, false, 7),
+        // HMMA.16816.F16 accumulating into R8:R9 (D aliases C)
+        enc_hmma(8, 0, 4, 8, true, false, false, 7),
+        // HMMA.16816.F32.F16 (F16 C in R8:R9 -> F32 D in R12..R15)
+        enc_hmma(12, 0, 4, 8, true, true, false, 7),
+        // HMMA.1688.F32.F32 (F32 C in R12..R15 -> F32 D in R12..R15)
+        enc_hmma(12, 0, 4, 12, false, true, true, 7),
+        // HSET2 imm (0x433) both mask mode and .BF mode
+        enc_hset2_imm(16, 8, 0x3C00_3C00, 4, false),
+        enc_hset2_imm(17, 9, 0x0000_0000, 6, true),
+        // MUFU.TANH (op = 9) on F32 and F16
+        [pt_w0(0x308, 18, 0), 12, 9 << 10, 0],
+        [pt_w0(0x308, 19, 0), 16, (1 << 9) | (9 << 10), 0],
+        // Store results via STG
+        enc_stg_uniform(255, 18, 4, 0, 4),
+        enc_stg_uniform(255, 19, 4, 4, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [128, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 0, &cfg).expect("HMMA/HSET2/TANH CS");
+    assert_spirv_val_passes("ampere_hmma_hset2_tanh", &res.spirv);
+
+    // Fail-closed: predicated HMMA rejected
+    let pred_hmma = pack_instructions(&[enc_hmma(8, 0, 4, 255, false, false, false, 0), enc_exit()]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&pred_hmma, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+
+    // Fail-closed: non-FP16 input type (BF16/TF32 bits 82..83 != 0) rejected
+    let bf16_hmma = pack_instructions(&[
+        [pt_w0(0x23C, 8, 0), 4, 255 | (1 << 18), 0],
+        enc_exit(),
+    ]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&bf16_hmma, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+
+    // Fail-closed: unaligned A register for HMMA.16816 (requires 4-alignment) rejected
+    let unaligned_hmma =
+        pack_instructions(&[enc_hmma(8, 2, 4, 255, true, false, false, 7), enc_exit()]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&unaligned_hmma, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
+#[test]
+fn ampere_i2f_all_source_and_destination_widths_validate_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns: &[[u32; 4]] = &[
+        // Seed 32-bit and 64-bit integer inputs
+        enc_mov32i(2, 0x0102_0304),
+        enc_mov32i(4, 0xFFFF_FFF0), // 64-bit lo
+        enc_mov32i(5, 0x0000_0001), // 64-bit hi
+        enc_umov_imm(2, 12345),
+        // S8/U8/S16/U16/S32/U32 -> F16, F32, F64
+        enc_i2f_reg(0x306, 6, 2, true, 1, 0, 0, 1),
+        enc_i2f_reg(0x306, 7, 2, false, 2, 0, 0, 2),
+        enc_i2f_reg(0x306, 8, 2, true, 1, 0, 1, 1),
+        enc_i2f_reg(0x306, 9, 2, false, 2, 0, 1, 0),
+        enc_i2f_reg(0x306, 10, 2, true, 2, 1, 2, 0),
+        enc_i2f_reg(0x306, 11, 2, false, 2, 2, 2, 0),
+        enc_i2f_reg(0x312, 12, 2, true, 3, 0, 2, 0),
+        // S64/U64 -> F16, F32 (all 4 rounding modes, incl. exact Probe #26 word 0x00309000), F64
+        [pt_w0(0x312, 14, 0), 4, 0x0030_9000, 0], // I2F.F32.U64.RP R14, R4:R5
+        enc_i2f_reg(0x312, 15, 4, false, 2, 0, 3, 0), // U64 -> F32 RN
+        enc_i2f_reg(0x312, 16, 4, true, 2, 1, 3, 0), // S64 -> F32 RM
+        enc_i2f_reg(0x312, 17, 4, true, 2, 2, 3, 0), // S64 -> F32 RP
+        enc_i2f_reg(0x312, 18, 4, true, 2, 3, 3, 0), // S64 -> F32 RZ
+        enc_i2f_reg(0x312, 19, 4, false, 1, 0, 3, 0), // U64 -> F16 RN
+        enc_i2f_reg(0x312, 20, 4, true, 3, 0, 3, 0), // S64 -> F64 pair R20:R21
+        enc_i2f_cbuf(0xB12, 22, 0, 0x10, false, 3, 2, 3), // cbuf U64 -> F64 RP
+        // Uniform UI2F (0x25A): U32 -> F32 and U32 -> F64
+        enc_i2f_reg(0x25A, 4, 2, false, 2, 0, 2, 0),
+        enc_i2f_reg(0x25A, 6, 2, false, 3, 0, 2, 0),
+        // Route outputs to RT0
+        [pt_w0(0x202, 0, 0), 14, 0xF << 8, 0],
+        [pt_w0(0x202, 1, 0), 17, 0xF << 8, 0],
+        [pt_w0(0x202, 2, 0), 20, 0xF << 8, 0],
+        [pt_w0(0x202, 3, 0), 23, 0xF << 8, 0],
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res =
+        translate_ampere_to_spirv(&stream, &TranslateConfig::default()).expect("I2F all widths");
+    assert_spirv_val_passes("ampere_i2f_all_widths", &res.spirv);
+
+    // Fail-closed: unaligned 64-bit F64 destination must be rejected
+    let bad = build_ampere_stream(
+        fs_hdr,
+        &[enc_i2f_reg(0x312, 3, 4, false, 3, 0, 3, 0), enc_exit()],
+    );
+    assert!(matches!(
+        translate_ampere_to_spirv(&bad, &TranslateConfig::default()),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
 #[test]
 fn ampere_bindless_txq_validates_with_spirv_val() {
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);

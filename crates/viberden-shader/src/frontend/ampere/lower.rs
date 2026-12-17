@@ -1283,6 +1283,7 @@ impl<'a> AmpereLowerCtx<'a> {
             0x388 => return self.lower_sts(insn, guard),
             0x83B => return self.lower_ldsm(insn, raw_guard),
             0x23A => return self.lower_movm(insn, raw_guard),
+            0x23C => return self.lower_hmma(insn, raw_guard),
             0xFAE => return self.lower_ldgsts(insn, guard),
             0x38C => return self.lower_atoms(insn, guard),
             0xF8C => {
@@ -1365,6 +1366,7 @@ impl<'a> AmpereLowerCtx<'a> {
                 0x030 => return self.lower_hadd2(insn, guard),
                 0x031 => return self.lower_hfma2(insn, guard),
                 0x032 => return self.lower_hmul2(insn, guard),
+                0x033 => return self.lower_hset2(insn, guard),
                 0x034 => return self.lower_hsetp2(insn, guard),
                 0x040 => return self.lower_hmnmx2(insn, guard),
                 // Integer & Uniform Integer ALU

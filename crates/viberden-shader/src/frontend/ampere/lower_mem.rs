@@ -1477,4 +1477,293 @@ impl AmpereLowerCtx<'_> {
         });
         Ok(())
     }
+
+    /// `HMMA` (`0x23C`): warp-wide Tensor Core matrix multiply-accumulate (`16x8x8` & `16x8x16`,
+    /// FP16 inputs A/B with FP16 or FP32 accumulator/destination), lowered to pure Vulkan 1.3
+    /// subgroup shuffles + FP32/FP16 arithmetic (no cooperative-matrix extension required).
+    ///
+    /// Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_half.cpp:315,ampere_isa_table.h:54}`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single warp-wide HMMA.1688/.16816 FP16/FP32 matrix multiply-accumulate lowering"
+    )]
+    pub(super) fn lower_hmma(
+        &mut self,
+        insn: &AmpereInsn,
+        raw_guard: AmpereGuard,
+    ) -> Result<(), ShaderError> {
+        if !raw_guard.is_always_true() {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere predicated HMMA not supported",
+            });
+        }
+        if insn.bits(82, 2) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere HMMA non-FP16 input type (BF16/TF32) not supported",
+            });
+        }
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let reg_a = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let reg_b = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
+        let reg_c = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
+        let deep = insn.bits(75, 1) != 0;
+        let dst_f32 = insn.bits(76, 1) != 0;
+        let src_c_f32 = insn.bits(78, 1) != 0;
+
+        let depth: usize = if deep { 16 } else { 8 };
+        let a_count: u8 = if deep { 4 } else { 2 };
+        let b_count: u8 = if deep { 2 } else { 1 };
+        let dst_count: u8 = if dst_f32 { 4 } else { 2 };
+        let c_count: u8 = if src_c_f32 { 4 } else { 2 };
+
+        if (dst != REG_RZ
+            && (!dst.is_multiple_of(2)
+                || usize::from(dst).saturating_add(usize::from(dst_count)) > usize::from(REG_RZ)))
+            || (!reg_a.is_multiple_of(a_count)
+                || usize::from(reg_a).saturating_add(usize::from(a_count)) > usize::from(REG_RZ))
+            || (!reg_b.is_multiple_of(b_count)
+                || usize::from(reg_b).saturating_add(usize::from(b_count)) > usize::from(REG_RZ))
+            || (reg_c != REG_RZ
+                && (!reg_c.is_multiple_of(2)
+                    || usize::from(reg_c).saturating_add(usize::from(c_count))
+                        > usize::from(REG_RZ)))
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere HMMA unaligned or out-of-range register operands",
+            });
+        }
+
+        // Snapshot all source registers before writing destination (D frequently aliases C).
+        let zero_f = self.const_f32(0.0f32.to_bits());
+        let mut acc = [zero_f; 4];
+        if reg_c != REG_RZ {
+            if src_c_f32 {
+                for (i, slot) in acc.iter_mut().enumerate() {
+                    let r = reg_c.saturating_add(u8::try_from(i).unwrap_or(0));
+                    *slot = self.read_f32(r);
+                }
+            } else {
+                let c0 = self.read_u32(reg_c);
+                let c1 = self.read_u32(reg_c.saturating_add(1));
+                acc[0] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: c0,
+                        high: false,
+                    },
+                );
+                acc[1] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: c0,
+                        high: true,
+                    },
+                );
+                acc[2] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: c1,
+                        high: false,
+                    },
+                );
+                acc[3] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: c1,
+                        high: true,
+                    },
+                );
+            }
+        }
+
+        let mut a_vals = [zero_f; 4];
+        for (i, slot) in a_vals.iter_mut().take(usize::from(a_count)).enumerate() {
+            let r = reg_a.saturating_add(u8::try_from(i).unwrap_or(0));
+            *slot = self.read_u32(r);
+        }
+        let mut b_vals = [zero_f; 2];
+        for (i, slot) in b_vals.iter_mut().take(usize::from(b_count)).enumerate() {
+            let r = reg_b.saturating_add(u8::try_from(i).unwrap_or(0));
+            *slot = self.read_u32(r);
+        }
+
+        // Precompute the 4 shared A/B source lane indices once per HMMA to keep IR compact.
+        let lane = self.emit(
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let mask_row = self.const_u32(0x1C);
+        let mask_col = self.const_u32(3);
+        let row_base = self.emit(Some(IrType::U32), Inst::BitAnd(lane, mask_row));
+        let col_part = self.emit(Some(IrType::U32), Inst::BitAnd(lane, mask_col));
+        let col_base = self.emit(Some(IrType::U32), Inst::Shl(col_part, mask_col));
+
+        let mut row_lanes = [row_base; 4];
+        let mut col0_lanes = [col_base; 4];
+        let mut col1_lanes = [col_base; 4];
+        for step in 0u32..4 {
+            let idx = usize::try_from(step).unwrap_or(0);
+            let a_l = if step == 0 {
+                row_base
+            } else {
+                let s = self.const_u32(step);
+                self.emit(Some(IrType::U32), Inst::IAdd(row_base, s))
+            };
+            let b_l0 = if step == 0 {
+                col_base
+            } else {
+                let s = self.const_u32(step);
+                self.emit(Some(IrType::U32), Inst::IAdd(col_base, s))
+            };
+            let s4 = self.const_u32(step.saturating_add(4));
+            let b_l1 = self.emit(Some(IrType::U32), Inst::IAdd(col_base, s4));
+            if let Some(slot) = row_lanes.get_mut(idx) {
+                *slot = a_l;
+            }
+            if let Some(slot) = col0_lanes.get_mut(idx) {
+                *slot = b_l0;
+            }
+            if let Some(slot) = col1_lanes.get_mut(idx) {
+                *slot = b_l1;
+            }
+        }
+
+        let f16_acc = !dst_f32 && !src_c_f32;
+        let pair_count = depth / 2;
+        for pair in 0..pair_count {
+            let step = pair & 3;
+            let a_lane = row_lanes.get(step).copied().unwrap_or(row_base);
+            let b_lane0 = col0_lanes.get(step).copied().unwrap_or(col_base);
+            let b_lane1 = col1_lanes.get(step).copied().unwrap_or(col_base);
+            let a_base_idx = if pair >= 4 { 2 } else { 0 };
+            let b_idx = pair / 4;
+
+            let a_src0 = a_vals.get(a_base_idx).copied().unwrap_or(zero_f);
+            let a_src1 = a_vals
+                .get(a_base_idx.saturating_add(1))
+                .copied()
+                .unwrap_or(zero_f);
+            let b_src = b_vals.get(b_idx).copied().unwrap_or(zero_f);
+
+            let a_row0 = self.emit(
+                Some(IrType::U32),
+                Inst::SubgroupShuffle {
+                    mode: ShuffleMode::Idx,
+                    value: a_src0,
+                    lane_or_delta: a_lane,
+                },
+            );
+            let a_row1 = self.emit(
+                Some(IrType::U32),
+                Inst::SubgroupShuffle {
+                    mode: ShuffleMode::Idx,
+                    value: a_src1,
+                    lane_or_delta: a_lane,
+                },
+            );
+            let b_col0 = self.emit(
+                Some(IrType::U32),
+                Inst::SubgroupShuffle {
+                    mode: ShuffleMode::Idx,
+                    value: b_src,
+                    lane_or_delta: b_lane0,
+                },
+            );
+            let b_col1 = self.emit(
+                Some(IrType::U32),
+                Inst::SubgroupShuffle {
+                    mode: ShuffleMode::Idx,
+                    value: b_src,
+                    lane_or_delta: b_lane1,
+                },
+            );
+
+            for high in [false, true] {
+                let b0 = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: b_col0,
+                        high,
+                    },
+                );
+                let b1 = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: b_col1,
+                        high,
+                    },
+                );
+                let a0 = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: a_row0,
+                        high,
+                    },
+                );
+                let a1 = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: a_row1,
+                        high,
+                    },
+                );
+                acc[0] = self.emit(Some(IrType::F32), Inst::FFma(a0, b0, acc[0]));
+                acc[1] = self.emit(Some(IrType::F32), Inst::FFma(a0, b1, acc[1]));
+                acc[2] = self.emit(Some(IrType::F32), Inst::FFma(a1, b0, acc[2]));
+                acc[3] = self.emit(Some(IrType::F32), Inst::FFma(a1, b1, acc[3]));
+            }
+
+            // For FP16 accumulation, round intermediate sums to FP16 after each 8-product step.
+            if f16_acc && step == 3 && pair.saturating_add(1) < pair_count {
+                let p0 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[0], acc[1]));
+                let p1 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[2], acc[3]));
+                acc[0] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: p0,
+                        high: false,
+                    },
+                );
+                acc[1] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: p0,
+                        high: true,
+                    },
+                );
+                acc[2] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: p1,
+                        high: false,
+                    },
+                );
+                acc[3] = self.emit(
+                    Some(IrType::F32),
+                    Inst::UnpackHalf2x16 {
+                        packed: p1,
+                        high: true,
+                    },
+                );
+            }
+        }
+
+        if dst != REG_RZ {
+            if dst_f32 {
+                for (i, &v) in acc.iter().enumerate() {
+                    let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(v));
+                    self.write_u32(dst.saturating_add(u8::try_from(i).unwrap_or(0)), bits, None);
+                }
+            } else {
+                let d0 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[0], acc[1]));
+                let d1 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[2], acc[3]));
+                self.write_u32(dst, d0, None);
+                self.write_u32(dst.saturating_add(1), d1, None);
+            }
+        }
+        Ok(())
+    }
 }

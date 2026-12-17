@@ -258,6 +258,25 @@ impl AmpereLowerCtx<'_> {
             }
             5 => self.emit(Some(IrType::F32), Inst::FInvSqrt(value_in)),
             8 => self.emit(Some(IrType::F32), Inst::FSqrt(value_in)),
+            9 => {
+                // MUFU.TANH: overflow-safe tanh(x) = sign(x) * (1 - exp(-2|x|)) / (1 + exp(-2|x|))
+                // using exp2(-2 * log2(e) * |x|) so large |x| and +/-Inf never produce Inf/Inf = NaN.
+                let ax = self.emit(Some(IrType::F32), Inst::FAbs(value_in));
+                let neg_two_log2e = self.const_f32((-2.0f32 * std::f32::consts::LOG2_E).to_bits());
+                let exp_arg = self.emit(Some(IrType::F32), Inst::FMul(ax, neg_two_log2e));
+                let e = self.emit(Some(IrType::F32), Inst::FExp2(exp_arg));
+                let one = self.const_f32(1.0f32.to_bits());
+                let neg_e = self.emit(Some(IrType::F32), Inst::FNeg(e));
+                let num = self.emit(Some(IrType::F32), Inst::FAdd(one, neg_e));
+                let den = self.emit(Some(IrType::F32), Inst::FAdd(one, e));
+                let mag = self.emit(Some(IrType::F32), Inst::FDiv(num, den));
+                let in_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(value_in));
+                let sign_mask = self.const_u32(0x8000_0000);
+                let sign = self.emit(Some(IrType::U32), Inst::BitAnd(in_bits, sign_mask));
+                let mag_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(mag));
+                let signed_bits = self.emit(Some(IrType::U32), Inst::BitOr(mag_bits, sign));
+                self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(signed_bits))
+            }
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: insn.offset,
@@ -624,6 +643,58 @@ impl AmpereLowerCtx<'_> {
             self.write_pred(dest_a, res_lo, guard);
             self.write_pred(dest_b, res_hi, guard);
         }
+        Ok(())
+    }
+
+    /// `HSET2` (`0x233`/`0x433`/`0x633`/`0x833`/`0xA33`/`0xC33`/`0xE33`): packed `FP16x2` comparison
+    /// writing per-lane mask (`0xFFFF`/`0x0000`) or `.BF` half float (`1.0_f16 = 0x3C00` / `0.0_f16`).
+    pub(super) fn lower_hset2(
+        &mut self,
+        insn: &AmpereInsn,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
+        let a = extract_half_source(insn, 0)?;
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b = extract_half_source(insn, b_which)?;
+        let set_op = insn.bits(69, 2);
+        let bf = insn.bits(71, 1) != 0;
+        let compare = insn.bits(76, 4);
+        let accum_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
+        let accum_neg = insn.bits(90, 1) != 0;
+
+        let (lo_a, hi_a) = self.eval_half_lanes(a, insn.offset)?;
+        let (lo_b, hi_b) = self.eval_half_lanes(b, insn.offset)?;
+        let accum = self.read_pred(accum_idx, accum_neg);
+        let cmp_lo = self.emit_fp_compare(lo_a, lo_b, compare);
+        let cmp_hi = self.emit_fp_compare(hi_a, hi_b, compare);
+        let res_lo = self.combine_predicates(cmp_lo, accum, set_op, insn.offset)?;
+        let res_hi = self.combine_predicates(cmp_hi, accum, set_op, insn.offset)?;
+
+        let true_lane = self.const_u32(if bf { 0x3C00 } else { 0xFFFF });
+        let zero = self.const_u32(0);
+        let lo_u16 = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: res_lo,
+                if_true: true_lane,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        let hi_u16 = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: res_hi,
+                if_true: true_lane,
+                if_false: zero,
+                ty: IrType::U32,
+            },
+        );
+        let c16 = self.const_u32(16);
+        let hi_shifted = self.emit(Some(IrType::U32), Inst::Shl(hi_u16, c16));
+        let packed = self.emit(Some(IrType::U32), Inst::BitOr(lo_u16, hi_shifted));
+        self.write_u32(dst, packed, guard);
         Ok(())
     }
 }

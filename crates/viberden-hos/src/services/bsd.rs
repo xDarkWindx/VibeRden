@@ -212,6 +212,11 @@ pub const BSD_CLIENT_COMMANDS: &[ServiceCmdMeta] = &[
         status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
+        cmd_id: 31,
+        name: "EventFd",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 36,
         name: "RegisterClientSwitch2",
         status: ServiceCmdStatus::Implemented,
@@ -277,6 +282,66 @@ pub struct OfflineSocket {
     pub opts: OfflineSockOpts,
 }
 
+// Duplicates share the event counter and file status flags (Vibeden bsd.cpp).
+#[derive(Debug, Clone)]
+enum Descriptor {
+    Socket(OfflineSocket),
+    Event(Arc<Mutex<EventFd>>),
+}
+
+#[derive(Debug)]
+struct EventFd {
+    counter: u64,
+    semaphore: bool,
+    nonblocking: bool,
+}
+
+impl EventFd {
+    const MAX: u64 = u64::MAX - 1;
+    fn ready(&self) -> u16 {
+        u16::from(self.counter != 0) | (u16::from(self.counter < Self::MAX) << 2)
+    }
+    fn io(&mut self, req: &IpcRequest<'_>) -> IpcResponse {
+        let mut resp = bsd_ret_errno(8, BsdErrno::Success);
+        if req.cmd_id == 24 {
+            let Some(bytes) = req
+                .buffers_a
+                .first()
+                .or_else(|| req.buffers_x.first())
+                .and_then(|v| v.first_chunk::<8>())
+            else {
+                return bsd_ret_errno(-1, BsdErrno::Inval);
+            };
+            let n = u64::from_le_bytes(*bytes);
+            if n == u64::MAX {
+                return bsd_ret_errno(-1, BsdErrno::Inval);
+            }
+            if n > Self::MAX - self.counter {
+                return self.blocked();
+            }
+            self.counter += n;
+        } else {
+            if req.buffer_b_lens.first().copied().unwrap_or(0) < 8 {
+                return bsd_ret_errno(-1, BsdErrno::Inval);
+            }
+            if self.counter == 0 {
+                return self.blocked();
+            }
+            let n = if self.semaphore { 1 } else { self.counter };
+            self.counter -= n;
+            resp.out_buffers_b.push((0, n.to_le_bytes().to_vec()));
+        }
+        resp
+    }
+    fn blocked(&self) -> IpcResponse {
+        if self.nonblocking {
+            bsd_ret_errno(-1, BsdErrno::Again)
+        } else {
+            IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+        }
+    }
+}
+
 /// Per-session offline BSD descriptor table shared across `bsd:u` / `bsd:s` sessions.
 #[derive(Debug, Clone)]
 pub struct BsdState {
@@ -286,7 +351,7 @@ pub struct BsdState {
     pub monitoring_started: bool,
     offline_rejections: u64,
     infinite_timeout_immediate_returns: u64,
-    slots: Vec<Option<OfflineSocket>>,
+    slots: Vec<Option<Descriptor>>,
 }
 
 impl Default for BsdState {
@@ -331,15 +396,24 @@ impl BsdState {
     #[must_use]
     pub fn get(&self, fd: i32) -> Option<&OfflineSocket> {
         let idx = usize::try_from(fd).ok()?;
-        self.slots.get(idx)?.as_ref()
+        let Descriptor::Socket(sock) = self.slots.get(idx)?.as_ref()? else {
+            return None;
+        };
+        Some(sock)
+    }
+    fn descriptor(&self, fd: i32) -> Option<&Descriptor> {
+        self.slots.get(usize::try_from(fd).ok()?)?.as_ref()
     }
 
     fn get_mut(&mut self, fd: i32) -> Option<&mut OfflineSocket> {
         let idx = usize::try_from(fd).ok()?;
-        self.slots.get_mut(idx)?.as_mut()
+        let Descriptor::Socket(sock) = self.slots.get_mut(idx)?.as_mut()? else {
+            return None;
+        };
+        Some(sock)
     }
 
-    fn alloc_slot(&mut self, sock: OfflineSocket) -> Result<i32, BsdErrno> {
+    fn alloc_slot(&mut self, sock: Descriptor) -> Result<i32, BsdErrno> {
         let Some((idx, slot)) = self.slots.iter_mut().enumerate().find(|(_, s)| s.is_none()) else {
             return Err(BsdErrno::Mfile);
         };
@@ -416,7 +490,7 @@ impl BsdService {
             shutdown_mask: 0,
             opts: OfflineSockOpts::default(),
         };
-        match guard.alloc_slot(sock) {
+        match guard.alloc_slot(Descriptor::Socket(sock)) {
             Ok(fd) => bsd_ret_errno(fd, BsdErrno::Success),
             Err(errno) => bsd_ret_errno(-1, errno),
         }
@@ -508,12 +582,21 @@ impl BsdService {
             {
                 dst.copy_from_slice(src);
             }
-            let revents: u16 = if fd < 0 || guard.get(fd).is_some() {
-                0
-            } else {
-                ready_count = ready_count.saturating_add(1);
-                BSD_POLLNVAL
+            let revents = match guard.descriptor(fd) {
+                Some(Descriptor::Event(event)) => {
+                    let Ok(event) = event.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    let requested = read_u32_le(in_buf, off + 4).unwrap_or(0);
+                    event.ready() & (requested as u16)
+                }
+                Some(Descriptor::Socket(_)) => 0,
+                None if fd < 0 => 0,
+                None => BSD_POLLNVAL,
             };
+            if revents != 0 {
+                ready_count = ready_count.saturating_add(1);
+            }
             if let Some(rev_dst) = out.get_mut(events_end..off.saturating_add(BSD_POLLFD_SIZE)) {
                 rev_dst.copy_from_slice(&revents.to_le_bytes());
             }
@@ -652,16 +735,25 @@ impl BsdService {
         let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        let Some(sock) = guard.get_mut(fd) else {
+        let mut event_guard;
+        let flags_ref = if let Some(Descriptor::Event(event)) = guard.descriptor(fd) {
+            let Ok(locked) = event.lock() else {
+                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            };
+            event_guard = locked;
+            &mut event_guard.nonblocking
+        } else if let Some(sock) = guard.get_mut(fd) {
+            &mut sock.non_blocking
+        } else {
             return bsd_ret_errno(-1, BsdErrno::Badf);
         };
         match cmd {
             BSD_F_GETFL => {
-                let flags = if sock.non_blocking { BSD_O_NONBLOCK } else { 0 };
+                let flags = if *flags_ref { BSD_O_NONBLOCK } else { 0 };
                 bsd_ret_errno(flags, BsdErrno::Success)
             }
             BSD_F_SETFL => {
-                sock.non_blocking = (arg & BSD_O_NONBLOCK) != 0;
+                *flags_ref = (arg & BSD_O_NONBLOCK) != 0;
                 bsd_ret_errno(0, BsdErrno::Success)
             }
             _ => bsd_ret_errno(-1, BsdErrno::OpNotSupp),
@@ -700,7 +792,7 @@ impl BsdService {
         let Ok(mut guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        let Some(cloned) = guard.get(fd).cloned() else {
+        let Some(cloned) = guard.descriptor(fd).cloned() else {
             return bsd_ret_errno(-1, BsdErrno::Badf);
         };
         match guard.alloc_slot(cloned) {
@@ -812,7 +904,46 @@ impl ServiceHandler for BsdService {
             20 => self.handle_fcntl(req),
             21 => self.handle_set_sock_opt(req),
             22 => self.handle_shutdown(req),
-            24 | 25 => self.handle_fd_offline_err(req, 4, BsdErrno::NotConn, None, false),
+            24 | 25 => {
+                let Ok(guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if let Some(Descriptor::Event(event)) =
+                    read_i32_le(req.raw_in, 0).and_then(|fd| guard.descriptor(fd))
+                {
+                    let Ok(mut event) = event.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    return event.io(req);
+                }
+                drop(guard);
+                self.handle_fd_offline_err(req, 4, BsdErrno::NotConn, None, false)
+            }
+            31 => {
+                // Flags precede the aligned initial value, not the POSIX argument order.
+                let (Some(flags), Some(bytes)) = (
+                    read_u32_le(req.raw_in, 0),
+                    req.raw_in.get(8..16).and_then(|v| v.first_chunk::<8>()),
+                ) else {
+                    return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+                };
+                let counter = u64::from_le_bytes(*bytes);
+                if counter == u64::MAX || flags & !5 != 0 {
+                    return bsd_ret_errno(-1, BsdErrno::Inval);
+                }
+                let Ok(mut guard) = self.state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let event = EventFd {
+                    counter,
+                    semaphore: flags & 1 != 0,
+                    nonblocking: flags & 4 != 0,
+                };
+                match guard.alloc_slot(Descriptor::Event(Arc::new(Mutex::new(event)))) {
+                    Ok(fd) => bsd_ret_errno(fd, BsdErrno::Success),
+                    Err(errno) => bsd_ret_errno(-1, errno),
+                }
+            }
             26 => {
                 let Some(fd) = read_i32_le(req.raw_in, 0) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
@@ -1205,6 +1336,44 @@ mod tests {
         let gso = call(&mut bsd_u, 17, &opt_in, &[], &[4]);
         assert_eq!(parse_ret_errno(&gso.raw_out), (0, BsdErrno::Success as u32));
         assert_eq!(gso.out_buffers_b[0], vec![1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn bsd_eventfd_shared_counter_and_poll() {
+        let mut svc = BsdService::new("bsd:s", false, Arc::new(Mutex::new(BsdState::new())));
+        let mut init = [0u8; 16];
+        init[0] = 5;
+        init[8] = 2;
+        let (fd, err) = parse_ret_errno(&call(&mut svc, 31, &init, &[], &[]).raw_out);
+        assert_eq!((fd, err), (0, 0));
+        let (dup, err) = parse_ret_errno(&call(&mut svc, 27, &fd.to_le_bytes(), &[], &[]).raw_out);
+        assert_eq!((dup, err), (1, 0));
+        for ready in [5, 5, 4] {
+            let resp = call(
+                &mut svc,
+                6,
+                &1u64.to_le_bytes(),
+                &[&[0, 0, 0, 0, 5, 0, 0, 0]],
+                &[8],
+            );
+            assert_eq!(resp.out_buffers_b[0][6], ready);
+            let read = call(&mut svc, 25, &dup.to_le_bytes(), &[], &[8]);
+            if ready == 5 {
+                assert_eq!(read.out_buffers_b[0], 1u64.to_le_bytes())
+            } else {
+                assert_eq!(parse_ret_errno(&read.raw_out), (-1, BsdErrno::Again as u32))
+            }
+        }
+        assert_eq!(
+            parse_ret_errno(
+                &call(&mut svc, 24, &fd.to_le_bytes(), &[&3u64.to_le_bytes()], &[]).raw_out
+            ),
+            (8, 0)
+        );
+        assert_eq!(
+            call(&mut svc, 25, &dup.to_le_bytes(), &[], &[8]).out_buffers_b[0],
+            1u64.to_le_bytes()
+        );
     }
 
     #[test]

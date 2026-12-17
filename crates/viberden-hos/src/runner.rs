@@ -3693,7 +3693,7 @@ mod tests {
         let _ = m.kernel_mut().dispatch_svc(
             h,
             SvcRequest::Break {
-                reason: 0x8000_0000,
+                reason: 0,
                 address: 0,
                 size: 0,
                 payload_u32: None,

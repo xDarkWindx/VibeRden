@@ -709,3 +709,27 @@ fn eos_retires_unused_acquires_but_preserves_the_client_read_fence() {
     assert_eq!(rig.output().unwrap()[0], 10);
     assert_eq!(rig.writes.last(), Some(&(10, 8)));
 }
+
+#[test]
+fn an_avcc_record_reaches_the_decoder_as_annex_b() {
+    let backend = FakeBackend::default();
+    let mut session = VideoSession::new();
+    session
+        .initialize(
+            VideoInit {
+                memory_size: TM,
+                codec: 0,
+            },
+            TM,
+        )
+        .unwrap();
+    let record = [1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 2, 0x67, 0xA, 1, 0, 1, 0x68];
+    assert_eq!(
+        session.configure(config(), &record, &backend),
+        Ok(Codec::H264)
+    );
+    assert_eq!(
+        backend.calls.lock().unwrap().opened,
+        [(Codec::H264, vec![0, 0, 0, 1, 0x67, 0xA, 0, 0, 0, 1, 0x68])]
+    );
+}

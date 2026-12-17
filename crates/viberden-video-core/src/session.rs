@@ -17,7 +17,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::backend::{BackendError, Picture, StreamDecoder, VideoBackend};
-use crate::codec::{Codec, CodecSelection, select_codec, to_annex_b};
+use crate::codec::{Codec, CodecSelection, avcc_to_annex_b, select_codec, to_annex_b};
 use crate::convert::{ConvertError, ConvertScratch, write_picture};
 use crate::input_queue::{InputQueue, PendingInput};
 use crate::layout::ImageLayout;
@@ -257,6 +257,9 @@ impl VideoSession {
                 "input capacity exceeds the work memory",
             ));
         }
+        // Decoders take parameter sets as Annex B; an `avcC` record is rewritten to it.
+        let annex_b = avcc_to_annex_b(extradata);
+        let extradata = annex_b.as_deref().unwrap_or(extradata);
         let decoder = match backend.open(codec, extradata) {
             Ok(decoder) => decoder,
             Err(first) if !extradata.is_empty() => backend
@@ -541,6 +544,7 @@ impl VideoSession {
     }
 
     /// Flush and Stop cancel stalled work even if the GPU fence is not signaled.
+    #[must_use]
     pub fn has_pending_work(&self) -> bool {
         self.started && (!self.inputs.is_empty() || !self.decoded.is_empty())
     }

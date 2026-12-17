@@ -79,6 +79,32 @@ pub fn is_h264_extradata(buffer: &[u8]) -> bool {
     }
 }
 
+/// Rewrites an `avcC` record (ISO/IEC 14496-15 `AVCDecoderConfigurationRecord`) as Annex B
+/// SPS and PPS units; `None` for anything else, or a record whose lengths run past its end.
+#[must_use]
+pub fn avcc_to_annex_b(record: &[u8]) -> Option<Vec<u8>> {
+    let [1, _, _, _, _, sps_count, rest @ ..] = record else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(record.len().saturating_add(16));
+    let mut rest = rest;
+    let mut take_units = |count: usize, rest: &mut &[u8]| -> Option<()> {
+        for _ in 0..count {
+            let (len, tail) = rest.split_first_chunk::<2>()?;
+            let len = usize::from(u16::from_be_bytes(*len));
+            let unit = tail.get(..len)?;
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(unit);
+            *rest = tail.get(len..)?;
+        }
+        Some(())
+    };
+    take_units(usize::from(sps_count & 0x1F), &mut rest)?;
+    let (&pps_count, mut after) = rest.split_first()?;
+    take_units(usize::from(pps_count), &mut after)?;
+    Some(out)
+}
+
 /// Returns H.264 input as Annex B: Annex B input as is, 4-byte length-prefixed units rewritten
 /// with start codes, and anything that does not parse as either unchanged.
 #[must_use]
@@ -155,6 +181,26 @@ mod tests {
         assert!(!is_h264_extradata(&[1, 0x42, 0, 0x1E, 0xFF, 0xC1, 0]));
         assert!(!is_h264_extradata(&[1, 0x42, 0, 0x1E, 0xFF, 0xE0, 0]));
         assert!(!is_h264_extradata(&[2, 0x42, 0, 0x1E, 0xFF, 0xE1, 0]));
+    }
+
+    #[test]
+    fn avcc_records_become_annex_b_parameter_sets() {
+        let record = [
+            1, 0x42, 0, 0x1E, 0xFF, 0xE2, 0, 2, 0x67, 0xA, 0, 1, 0x67, 1, 0, 3, 0x68, 0xB, 0xC,
+        ];
+        assert_eq!(
+            avcc_to_annex_b(&record).unwrap(),
+            [
+                0, 0, 0, 1, 0x67, 0xA, 0, 0, 0, 1, 0x67, 0, 0, 0, 1, 0x68, 0xB, 0xC
+            ]
+        );
+        assert_eq!(avcc_to_annex_b(&record[..record.len() - 1]), None);
+        assert_eq!(avcc_to_annex_b(&record[..12]), None);
+        assert_eq!(avcc_to_annex_b(&[0, 0, 0, 1, 0x67, 0x42]), None);
+        // Only the low five bits count SPS units.
+        let mut flagged = record;
+        flagged[5] = 0xE1;
+        assert_eq!(avcc_to_annex_b(&flagged).unwrap(), [0, 0, 0, 1, 0x67, 0xA]);
     }
 
     #[test]

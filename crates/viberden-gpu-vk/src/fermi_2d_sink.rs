@@ -64,6 +64,8 @@ pub struct VkFermi2dSinkConfig {
     pub validation: bool,
     /// Optional ASCII case-insensitive substring filter for Vulkan adapter selection (`--gpu`).
     pub device_name_filter: Option<String>,
+    /// Apply Turing/Ampere intra-GOB bit 5 <-> bit 6 swap on block-linear surfaces (Switch 2).
+    pub turing_gob_swap: bool,
 }
 
 /// Numeric class of a `vk::Format` for `vkCmdBlitImage` compatibility (`VUID-00229/00230/00231`).
@@ -1077,6 +1079,40 @@ impl VkFermi2dSink {
             })
     }
 
+    /// Returns a human-readable diagnostic reason when [`Self::can_execute_2d_blit`] returns
+    /// `false`, or `None` when `op` is eligible for GPU execution.
+    #[must_use]
+    pub fn explain_2d_blit_reject(&self, op: &Maxwell2dBlitOp) -> Option<String> {
+        let reason = match map_fermi2d_format_to_vk(op.src.format) {
+            Err(e) => format!("src_format=0x{:x} ({e})", op.src.format),
+            Ok((src_vk, _)) => match map_fermi2d_format_to_vk(op.dst.format) {
+                Err(e) => format!("dst_format=0x{:x} ({e})", op.dst.format),
+                Ok((dst_vk, _)) => match validate_fermi2d_format_class_pair(src_vk, dst_vk) {
+                    Err(e) => format!("class_pair({src_vk:?}->{dst_vk:?}): {e}"),
+                    Ok(()) => match compute_fermi2d_blit_regions(op) {
+                        Err(e) => format!("regions: {e}"),
+                        Ok(_) => return None,
+                    },
+                },
+            },
+        };
+        Some(format!(
+            "{reason} src={}x{} fmt=0x{:x} dst={}x{} fmt=0x{:x} origin={:?} filter={:?} du_dx={:#x} dv_dy={:#x} src0=({:#x},{:#x})",
+            op.src.width,
+            op.src.height,
+            op.src.format,
+            op.dst.width,
+            op.dst.height,
+            op.dst.format,
+            op.origin,
+            op.filter,
+            op.du_dx,
+            op.dv_dy,
+            op.src_x0,
+            op.src_y0,
+        ))
+    }
+
     /// Cleanly tears down the Vulkan worker thread and returns its [`ValidationReport`].
     pub fn finish(&mut self) -> Res<ValidationReport> {
         let Some(mut worker) = self.worker.take() else {
@@ -1141,8 +1177,18 @@ impl Fermi2dBlitSink for VkFermi2dSink {
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(());
         };
-        let src_pixels = read_fermi2d_surface_layer(&op.src, src_bpp, bus)?;
-        let dst_initial_pixels = read_fermi2d_surface_layer(&op.dst, dst_bpp, bus)?;
+        let src_pixels = read_fermi2d_surface_layer_with_gob_swap(
+            &op.src,
+            src_bpp,
+            self.config.turing_gob_swap,
+            bus,
+        )?;
+        let dst_initial_pixels = read_fermi2d_surface_layer_with_gob_swap(
+            &op.dst,
+            dst_bpp,
+            self.config.turing_gob_swap,
+            bus,
+        )?;
         let filter = match op.filter {
             Fermi2dFilter::Point => vk::Filter::NEAREST,
             Fermi2dFilter::Bilinear => vk::Filter::LINEAR,
@@ -1183,7 +1229,13 @@ impl Fermi2dBlitSink for VkFermi2dSink {
                 });
             }
         };
-        write_fermi2d_surface_layer(&op.dst, dst_bpp, &dst_out, bus)?;
+        write_fermi2d_surface_layer_with_gob_swap(
+            &op.dst,
+            dst_bpp,
+            &dst_out,
+            self.config.turing_gob_swap,
+            bus,
+        )?;
         self.blits_executed = self.blits_executed.saturating_add(1);
         Ok(())
     }
@@ -1605,7 +1657,7 @@ mod tests {
 
         let mut sink = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: true,
-            device_name_filter: None,
+            ..VkFermi2dSinkConfig::default()
         });
         sink.blit_2d(&op1, &mut bus).unwrap();
         assert_eq!(sink.blits_executed(), 1);
@@ -1667,7 +1719,7 @@ mod tests {
         // 4) Dropping a live VkFermi2dSink without finish() cleanly stops & joins its worker.
         let mut sink_drop = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: true,
-            device_name_filter: None,
+            ..VkFermi2dSinkConfig::default()
         });
         sink_drop.blit_2d(&op1, &mut bus).unwrap();
         let alive = std::sync::Arc::clone(&sink_drop.worker.as_ref().unwrap().alive);
@@ -1750,7 +1802,7 @@ mod tests {
         let mut sink_compute = FailClosedComputeSink;
         let mut sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: true,
-            device_name_filter: None,
+            ..VkFermi2dSinkConfig::default()
         });
         let mut seq = 1_u64;
         let mut submit_pb = |pb: &[u32], bus: &mut TestGpuBus, sink_2d: &mut VkFermi2dSink| {
@@ -1902,7 +1954,7 @@ mod tests {
             let mut sc = FailClosedComputeSink;
             let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
                 validation: true,
-                device_name_filter: None,
+                ..VkFermi2dSinkConfig::default()
             });
             exec_vk
                 .submit_gpfifo_with_all_sinks(
@@ -2026,7 +2078,7 @@ mod tests {
         let mut sc = FailClosedComputeSink;
         let mut s2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: true,
-            device_name_filter: None,
+            ..VkFermi2dSinkConfig::default()
         });
         let mut seq = 1_u64;
 

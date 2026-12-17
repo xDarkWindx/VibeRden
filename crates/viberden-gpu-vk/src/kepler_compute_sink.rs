@@ -41,11 +41,14 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
     ShaderDumpTarget, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc, TicDecodedData,
     build_sampler_from_tsc, check_surface_limit, compute_block_linear_mip_layout,
-    fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles, fetch_stage_ssbos, fnv1a64,
-    for_each_changed_byte_span, read_tic_texture_data_with_gob_swap_diag, record_ssbo_alias_reject,
-    reject_overlapping_writable_ssbos_diag, retarget_decoded_texture, span_to_gpu_range,
-    tic_format_info, trim_overcap_ssbo_cluster_tails,
+    fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles, fetch_stage_ssbos,
+    find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
+    format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
+    record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
+    trim_overcap_ssbo_cluster_tails,
 };
+#[cfg(test)]
+use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
 use crate::maxwell_3d_state::{
     Maxwell3dAddressMode, Maxwell3dMipCopyRegion, Maxwell3dSamplerConfig, tex_target_to_vk_types,
 };
@@ -109,6 +112,7 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) work_group_invocations: u32,
     pub(crate) shared_memory_size: u32,
     pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) storage_image_extended_formats: bool,
     pub(crate) min_subgroup_size: u32,
     pub(crate) subgroup_size: u32,
     pub(crate) subgroup_supported_operations: vk::SubgroupFeatureFlags,
@@ -124,6 +128,7 @@ impl Default for ComputeDeviceLimits {
             work_group_invocations: 128,
             shared_memory_size: 16_384,
             sampler_mirror_clamp_to_edge: false,
+            storage_image_extended_formats: false,
             min_subgroup_size: 32,
             subgroup_size: 32,
             subgroup_supported_operations: vk::SubgroupFeatureFlags::BASIC
@@ -140,6 +145,7 @@ impl ComputeDeviceLimits {
     fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
+        storage_image_extended_formats: bool,
         min_subgroup_size: u32,
         subgroup_size: u32,
         subgroup_supported_operations: vk::SubgroupFeatureFlags,
@@ -151,6 +157,7 @@ impl ComputeDeviceLimits {
             work_group_invocations: limits.max_compute_work_group_invocations,
             shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_mirror_clamp_to_edge,
+            storage_image_extended_formats,
             min_subgroup_size,
             subgroup_size,
             subgroup_supported_operations,
@@ -353,38 +360,107 @@ pub(crate) fn validate_storage_image_tic_view(
     Ok(())
 }
 
-pub(crate) fn validate_storage_image_format_compat(
+/// Maps an sRGB Vulkan format to its linear storage-compatible twin because Vulkan forbids
+/// `VK_IMAGE_USAGE_STORAGE_BIT` on sRGB formats while Tegra `SULD`/`SUST` accesses raw bytes.
+#[must_use]
+pub(crate) const fn storage_image_linear_vk_format(vk_format: vk::Format) -> vk::Format {
+    match vk_format {
+        vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+        vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+        other => other,
+    }
+}
+
+/// Returns bytes-per-texel for all standard Vulkan storage-image-compatible linear formats
+/// (1/2/4/8/16 BPP), or `None` for formats that cannot be bound as a `STORAGE_IMAGE`.
+#[must_use]
+pub(crate) const fn storage_image_format_bpp(vk_format: vk::Format) -> Option<u32> {
+    match vk_format {
+        vk::Format::R8_UNORM
+        | vk::Format::R8_SNORM
+        | vk::Format::R8_UINT
+        | vk::Format::R8_SINT => Some(1),
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT => Some(2),
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R32_SFLOAT
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::A2B10G10R10_UINT_PACK32 => Some(4),
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32G32_SFLOAT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT => Some(8),
+        vk::Format::R32G32B32A32_SFLOAT
+        | vk::Format::R32G32B32A32_UINT
+        | vk::Format::R32G32B32A32_SINT => Some(16),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_storage_image_format_compat_with_caps(
     shader_fmt: StorageImageFormat,
     vk_format: vk::Format,
+    extended_formats_supported: bool,
 ) -> Result<u32, GpuExecError> {
-    if shader_fmt.needs_extended_formats() {
+    let vk_format = storage_image_linear_vk_format(vk_format);
+    if shader_fmt.needs_extended_formats() && !extended_formats_supported {
         return Err(GpuExecError::UnsupportedOp {
             op: "kepler_compute_storage_image_extended_format",
         });
     }
     match (shader_fmt, vk_format) {
-        (
-            StorageImageFormat::Unknown,
-            vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SNORM | vk::Format::R32_SFLOAT,
-        )
-        | (StorageImageFormat::Rgba8, vk::Format::R8G8B8A8_UNORM)
+        (StorageImageFormat::Unknown, fmt) => {
+            storage_image_format_bpp(fmt).ok_or(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format",
+            })
+        }
+        (StorageImageFormat::R8ui, vk::Format::R8_UINT)
+        | (StorageImageFormat::R8i, vk::Format::R8_SINT) => Ok(1),
+        (StorageImageFormat::R16ui, vk::Format::R16_UINT)
+        | (StorageImageFormat::R16i, vk::Format::R16_SINT) => Ok(2),
+        (StorageImageFormat::Rgba8, vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM)
         | (StorageImageFormat::R32f, vk::Format::R32_SFLOAT)
         | (StorageImageFormat::R32ui, vk::Format::R32_UINT)
         | (StorageImageFormat::R32i, vk::Format::R32_SINT) => Ok(4),
-        (
-            StorageImageFormat::Unknown,
-            vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT,
-        )
-        | (StorageImageFormat::Rgba16f, vk::Format::R16G16B16A16_SFLOAT) => Ok(8),
-        (
-            StorageImageFormat::Unknown | StorageImageFormat::Rgba32f,
-            vk::Format::R32G32B32A32_SFLOAT,
-        )
+        (StorageImageFormat::Rgba16f, vk::Format::R16G16B16A16_SFLOAT)
+        | (StorageImageFormat::Rg32ui, vk::Format::R32G32_UINT) => Ok(8),
+        (StorageImageFormat::Rgba32f, vk::Format::R32G32B32A32_SFLOAT)
         | (StorageImageFormat::Rgba32ui, vk::Format::R32G32B32A32_UINT) => Ok(16),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "kepler_compute_storage_image_format",
         }),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn validate_storage_image_format_compat(
+    shader_fmt: StorageImageFormat,
+    vk_format: vk::Format,
+) -> Result<u32, GpuExecError> {
+    validate_storage_image_format_compat_with_caps(shader_fmt, vk_format, true)
 }
 
 pub(crate) struct ResolvedStorageImageSlice {
@@ -396,7 +472,7 @@ pub(crate) struct ResolvedStorageImageSlice {
     pub(crate) guest_va: GpuVAddr,
     pub(crate) layer_stride: u64,
     pub(crate) slice_footprint: u64,
-    pub(crate) total_range: GpuVAddrRange,
+    pub(crate) slice_ranges: Vec<GpuVAddrRange>,
     pub(crate) block_height_log2: u8,
     pub(crate) block_depth_log2: u8,
     pub(crate) slice_byte_len: usize,
@@ -454,7 +530,7 @@ pub(crate) fn resolve_storage_image_slice_layout(
         let footprint_usize = usize::try_from(footprint)
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
         check_surface_limit(footprint_usize)?;
-        let total_range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
+        let slice_range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint.max(1)))
             .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
         return Ok(ResolvedStorageImageSlice {
             target,
@@ -465,7 +541,7 @@ pub(crate) fn resolve_storage_image_slice_layout(
             guest_va: tic.address,
             layer_stride: footprint,
             slice_footprint: footprint,
-            total_range,
+            slice_ranges: vec![slice_range],
             block_height_log2: 0,
             block_depth_log2: 0,
             slice_byte_len,
@@ -510,21 +586,23 @@ pub(crate) fn resolve_storage_image_slice_layout(
         .ok_or(GpuExecError::InvalidSurface(
             "kepler_compute_storage_image_overflow",
         ))?;
-    let span_bytes = if array_layers <= 1 {
-        mip.footprint
-    } else {
-        u64::from(array_layers.saturating_sub(1))
-            .checked_mul(layer_stride)
-            .and_then(|s| s.checked_add(mip.footprint))
-            .ok_or(GpuExecError::InvalidSurface(
-                "kepler_compute_storage_image_overflow",
-            ))?
-    };
     let foot_usize = usize::try_from(mip.footprint)
         .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
     check_surface_limit(foot_usize)?;
-    let total_range = GpuVAddrRange::new(guest_va, ByteLen::new(span_bytes))
-        .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+    // Emit one exact range per array layer at mip `min_mip` so sibling mip levels in other layers
+    // of a cubemap / 2D-array allocation do not falsely overlap this storage image slice.
+    let mut slice_ranges = Vec::with_capacity(usize::try_from(array_layers).unwrap_or(1));
+    for layer in 0..array_layers {
+        let layer_off = u64::from(layer).checked_mul(layer_stride).ok_or(
+            GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"),
+        )?;
+        let layer_va = guest_va.checked_add(ByteLen::new(layer_off)).ok_or(
+            GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"),
+        )?;
+        let range = GpuVAddrRange::new(layer_va, ByteLen::new(mip.footprint.max(1)))
+            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
+        slice_ranges.push(range);
+    }
     Ok(ResolvedStorageImageSlice {
         target,
         width,
@@ -534,7 +612,7 @@ pub(crate) fn resolve_storage_image_slice_layout(
         guest_va,
         layer_stride,
         slice_footprint: mip.footprint,
-        total_range,
+        slice_ranges,
         block_height_log2: mip.height_log2,
         block_depth_log2: mip.depth_log2,
         slice_byte_len,
@@ -787,6 +865,71 @@ struct ComputeSampledTextureReq {
     sampler: Maxwell3dSamplerConfig,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ComputeRangeOrigin {
+    Ssbo {
+        idx: usize,
+    },
+    StorageImage {
+        binding: u32,
+        tic_va: u64,
+        res_min_mip: u8,
+        res_max_mip: u8,
+        max_mip: u8,
+        base_layer: u16,
+        layer: usize,
+        cbuf_slot: u32,
+        cbuf_off: u32,
+    },
+    SampledTex {
+        binding: u32,
+        tic_va: u64,
+        res_min_mip: u8,
+        res_max_mip: u8,
+        max_mip: u8,
+        base_layer: u16,
+        layer: usize,
+        cbuf_slot: u32,
+        cbuf_off: u32,
+    },
+}
+
+impl fmt::Display for ComputeRangeOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Ssbo { idx } => write!(f, "ssbo[{idx}]"),
+            Self::StorageImage {
+                binding,
+                tic_va,
+                res_min_mip,
+                res_max_mip,
+                max_mip,
+                base_layer,
+                layer,
+                cbuf_slot,
+                cbuf_off,
+            } => write!(
+                f,
+                "storage_img(b={binding} tic=0x{tic_va:x} res_mips={res_min_mip}..={res_max_mip} max_mip={max_mip} base_layer={base_layer} layer={layer} cb={cbuf_slot}:0x{cbuf_off:x})"
+            ),
+            Self::SampledTex {
+                binding,
+                tic_va,
+                res_min_mip,
+                res_max_mip,
+                max_mip,
+                base_layer,
+                layer,
+                cbuf_slot,
+                cbuf_off,
+            } => write!(
+                f,
+                "sampled_tex(b={binding} tic=0x{tic_va:x} res_mips={res_min_mip}..={res_max_mip} max_mip={max_mip} base_layer={base_layer} layer={layer} cb={cbuf_slot}:0x{cbuf_off:x})"
+            ),
+        }
+    }
+}
+
 type ComputeStorageImageFetchResult = (
     Vec<ComputeStorageImageReq>,
     Vec<StorageImageWriteback>,
@@ -800,15 +943,37 @@ fn fetch_compute_storage_images(
     snapshot: &KeplerComputeDispatchSnapshot,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
-    fetch_compute_storage_images_diag(bindings, cbufs, snapshot, bus, None)
+    fetch_compute_storage_images_diag(bindings, cbufs, snapshot, true, bus, None)
 }
 
+#[cfg(test)]
 fn fetch_compute_storage_images_diag(
     bindings: &[StorageImageBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
+    extended_formats_supported: bool,
+    bus: &mut dyn GpuMemoryBus,
+    last_err: Option<&mut Option<String>>,
+) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
+    fetch_compute_storage_images_inner(
+        bindings,
+        cbufs,
+        snapshot,
+        extended_formats_supported,
+        bus,
+        last_err,
+        None,
+    )
+}
+
+fn fetch_compute_storage_images_inner(
+    bindings: &[StorageImageBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    extended_formats_supported: bool,
     bus: &mut dyn GpuMemoryBus,
     mut last_err: Option<&mut Option<String>>,
+    mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
 ) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
@@ -851,12 +1016,33 @@ fn fetch_compute_storage_images_diag(
                 op: "kepler_compute_storage_image_format",
             });
         }
-        let decoded = read_tic_texture_data_with_gob_swap_diag(
-            &tic,
+        // Storage images only address the single bound mip level `res_min_mip_level`; clamp
+        // `res_max_mip_level` when decoding so unused higher mip levels are neither read nor
+        // faulted on while preserving `max_mip_level` for `layer_stride` and tile-height math.
+        let mut slice_tic = tic;
+        slice_tic.res_max_mip_level = slice_tic.res_min_mip_level.min(slice_tic.max_mip_level);
+        let decoded = match read_tic_texture_data_with_gob_swap_diag(
+            &slice_tic,
             snapshot.is_ampere_shader,
             bus,
             last_err.as_deref_mut(),
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                    && let Some(slot) = last_err.as_deref_mut()
+                {
+                    *slot = Some(format_tic_unmapped_diagnostic(
+                        "storage_image",
+                        img.binding,
+                        &tic,
+                        gpu_va,
+                        len,
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if let Err(err) = validate_storage_image_tic_view(img.dim, &tic, &decoded) {
             if let Some(slot) = last_err.as_deref_mut() {
                 *slot = Some(format_compute_tic_view_diagnostic(
@@ -867,15 +1053,23 @@ fn fetch_compute_storage_images_diag(
             }
             return Err(err);
         }
-        let bpp = match validate_storage_image_format_compat(img.format, decoded.vk_format) {
+        let storage_vk_format = storage_image_linear_vk_format(decoded.vk_format);
+        let bpp = match validate_storage_image_format_compat_with_caps(
+            img.format,
+            storage_vk_format,
+            extended_formats_supported,
+        ) {
             Ok(b) => b,
             Err(err) => {
                 if let Some(slot) = last_err.as_deref_mut() {
                     *slot = Some(format!(
-                        "kepler_compute_storage_image_format: shader_fmt={:?} vk_format={:?} tic_raw=0x{:02x}",
+                        "{err:?}: shader_fmt={:?} vk_format={:?} (linear={:?}) tic_format=0x{:02x} binding={} extended_formats_supported={}",
                         img.format,
                         decoded.vk_format,
-                        tic.format.raw()
+                        storage_vk_format,
+                        tic.format.raw(),
+                        img.binding,
+                        extended_formats_supported,
                     ));
                 }
                 return Err(err);
@@ -889,7 +1083,22 @@ fn fetch_compute_storage_images_diag(
                 "kepler_compute_storage_image_overflow",
             ))?
             .to_vec();
-        ranges.push((layout.total_range, img.writable));
+        for (layer_idx, &slice_range) in layout.slice_ranges.iter().enumerate() {
+            ranges.push((slice_range, img.writable));
+            if let Some(orig) = origins.as_deref_mut() {
+                orig.push(ComputeRangeOrigin::StorageImage {
+                    binding: img.binding,
+                    tic_va: tic.address.get(),
+                    res_min_mip: tic.res_min_mip_level,
+                    res_max_mip: tic.res_max_mip_level,
+                    max_mip: tic.max_mip_level,
+                    base_layer: tic.base_layer,
+                    layer: layer_idx,
+                    cbuf_slot: cb_slot,
+                    cbuf_off: img.handle.cbuf_byte_offset,
+                });
+            }
+        }
         if img.writable {
             writebacks.push(StorageImageWriteback {
                 binding: img.binding,
@@ -909,7 +1118,7 @@ fn fetch_compute_storage_images_diag(
         reqs.push(ComputeStorageImageReq {
             binding: img.binding,
             target: layout.target,
-            vk_format: decoded.vk_format,
+            vk_format: storage_vk_format,
             width: layout.width,
             height: layout.height,
             depth: layout.depth,
@@ -986,7 +1195,34 @@ fn fetch_compute_textures_2d(
     fetch_compute_textures_2d_with_counter(bindings, cbufs, snapshot, limits, bus, None, None)
 }
 
+#[cfg(test)]
 fn fetch_compute_textures_2d_with_counter(
+    bindings: &[Texture2dBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    limits: &ComputeDeviceLimits,
+    bus: &mut dyn GpuMemoryBus,
+    null_tex_counter: Option<&mut u64>,
+    last_err: Option<&mut Option<String>>,
+) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
+    fetch_compute_textures_2d_inner(
+        bindings,
+        cbufs,
+        snapshot,
+        limits,
+        bus,
+        null_tex_counter,
+        last_err,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, and per-layer alias ranges"
+)]
+fn fetch_compute_textures_2d_inner(
     bindings: &[Texture2dBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
@@ -994,6 +1230,7 @@ fn fetch_compute_textures_2d_with_counter(
     bus: &mut dyn GpuMemoryBus,
     mut null_tex_counter: Option<&mut u64>,
     mut last_err: Option<&mut Option<String>>,
+    mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
@@ -1092,12 +1329,28 @@ fn fetch_compute_textures_2d_with_counter(
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
         }
-        let decoded = read_tic_texture_data_with_gob_swap_diag(
+        let decoded = match read_tic_texture_data_with_gob_swap_diag(
             &tic,
             snapshot.is_ampere_shader,
             bus,
             last_err.as_deref_mut(),
-        )?;
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                    && let Some(slot) = last_err.as_deref_mut()
+                {
+                    *slot = Some(format_tic_unmapped_diagnostic(
+                        "sampled_texture",
+                        tex.binding,
+                        &tic,
+                        gpu_va,
+                        len,
+                    ));
+                }
+                return Err(err);
+            }
+        };
         if let Err(err) = validate_compute_tic_view(&tic, &decoded) {
             if let Some(slot) = last_err.as_deref_mut() {
                 *slot = Some(format_compute_tic_view_diagnostic(
@@ -1116,10 +1369,43 @@ fn fetch_compute_textures_2d_with_counter(
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
             continue;
         };
-        let footprint = decoded.guest_footprint.max(1);
-        let range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
-            .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow"))?;
-        ranges.push((range, false));
+        if decoded.guest_ranges.is_empty() {
+            let footprint = decoded.guest_footprint.max(1);
+            let range = GpuVAddrRange::new(tic.address, ByteLen::new(footprint)).map_err(|_| {
+                GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+            })?;
+            ranges.push((range, false));
+            if let Some(orig) = origins.as_deref_mut() {
+                orig.push(ComputeRangeOrigin::SampledTex {
+                    binding: tex.binding,
+                    tic_va: tic.address.get(),
+                    res_min_mip: tic.res_min_mip_level,
+                    res_max_mip: tic.res_max_mip_level,
+                    max_mip: tic.max_mip_level,
+                    base_layer: tic.base_layer,
+                    layer: 0,
+                    cbuf_slot: cb_slot,
+                    cbuf_off: tex.cbuf_byte_offset,
+                });
+            }
+        } else {
+            for (layer_idx, &range) in decoded.guest_ranges.iter().enumerate() {
+                ranges.push((range, false));
+                if let Some(orig) = origins.as_deref_mut() {
+                    orig.push(ComputeRangeOrigin::SampledTex {
+                        binding: tex.binding,
+                        tic_va: tic.address.get(),
+                        res_min_mip: tic.res_min_mip_level,
+                        res_max_mip: tic.res_max_mip_level,
+                        max_mip: tic.max_mip_level,
+                        base_layer: tic.base_layer,
+                        layer: layer_idx,
+                        cbuf_slot: cb_slot,
+                        cbuf_off: tex.cbuf_byte_offset,
+                    });
+                }
+            }
+        }
         reqs.push(ComputeSampledTextureReq {
             binding: tex.binding,
             target: decoded.target,
@@ -3094,6 +3380,7 @@ impl VkKeplerComputeSink {
                                 ComputeDeviceLimits::from_vk_limits(
                                     &props.limits,
                                     lim.sampler_mirror_clamp_to_edge,
+                                    lim.storage_image_extended_formats,
                                     lim.min_subgroup_size,
                                     lim.subgroup_size,
                                     lim.subgroup_supported_operations,
@@ -3276,15 +3563,19 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             coalesce_overlapping_compute_ssbos_diag(ssbo_acc, bus, Some(&mut self.last_vk_error)),
             &mut self.ssbo_alias_rejects,
         )?;
+        let mut storage_img_origins = Vec::new();
         let (storage_images, image_writebacks, storage_img_ranges) =
-            fetch_compute_storage_images_diag(
+            fetch_compute_storage_images_inner(
                 &tr.resources.storage_images,
                 &cbufs,
                 snapshot,
+                self.compute_limits.storage_image_extended_formats,
                 bus,
                 Some(&mut self.last_vk_error),
+                Some(&mut storage_img_origins),
             )?;
-        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d_with_counter(
+        let mut sampled_tex_origins = Vec::new();
+        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d_inner(
             &tr.resources.textures_2d,
             &cbufs,
             snapshot,
@@ -3292,6 +3583,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             bus,
             Some(&mut self.null_texture_bindings),
             Some(&mut self.last_vk_error),
+            Some(&mut sampled_tex_origins),
         )?;
         let (uint_tex_mask, sint_tex_mask) = compute_sampled_tex_type_masks(&sampled_textures);
         let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
@@ -3318,24 +3610,44 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             non_ssbo_ranges.extend_from_slice(&sampled_tex_ranges);
             trim_greedy_compute_ssbos_against_non_ssbos(&mut fetched_ssbos, &non_ssbo_ranges);
         }
-        let mut all_ranges = Vec::with_capacity(
-            fetched_ssbos
-                .ranges
-                .len()
-                .saturating_add(storage_img_ranges.len())
-                .saturating_add(sampled_tex_ranges.len()),
-        );
-        all_ranges.extend_from_slice(&fetched_ssbos.ranges);
+        let total_ranges = fetched_ssbos
+            .ranges
+            .len()
+            .saturating_add(storage_img_ranges.len())
+            .saturating_add(sampled_tex_ranges.len());
+        let mut all_ranges = Vec::with_capacity(total_ranges);
+        let mut all_origins = Vec::with_capacity(total_ranges);
+        for (idx, &entry) in fetched_ssbos.ranges.iter().enumerate() {
+            all_ranges.push(entry);
+            all_origins.push(ComputeRangeOrigin::Ssbo { idx });
+        }
         all_ranges.extend_from_slice(&storage_img_ranges);
+        all_origins.extend_from_slice(&storage_img_origins);
         all_ranges.extend_from_slice(&sampled_tex_ranges);
-        record_ssbo_alias_reject(
-            reject_overlapping_writable_ssbos_diag(
-                &all_ranges,
-                bus,
-                Some(&mut self.last_vk_error),
-            ),
-            &mut self.ssbo_alias_rejects,
-        )?;
+        all_origins.extend_from_slice(&sampled_tex_origins);
+        if let Some((i, j)) = find_overlapping_writable_alias_pair(&all_ranges, bus)? {
+            if let (Some(&(range_i, writable_i)), Some(&(range_j, writable_j))) =
+                (all_ranges.get(i), all_ranges.get(j))
+            {
+                let orig_i = all_origins
+                    .get(i)
+                    .map_or_else(|| String::from("unknown"), ToString::to_string);
+                let orig_j = all_origins
+                    .get(j)
+                    .map_or_else(|| String::from("unknown"), ToString::to_string);
+                self.last_vk_error = Some(format!(
+                    "maxwell3d_ssbo_overlapping_writable_alias: range_a=0x{:x}+0x{:x} (writable={writable_i}, {orig_i}) aliases range_b=0x{:x}+0x{:x} (writable={writable_j}, {orig_j})",
+                    range_i.gpu_va().get(),
+                    range_i.len().get(),
+                    range_j.gpu_va().get(),
+                    range_j.len().get(),
+                ));
+            }
+            self.ssbo_alias_rejects = self.ssbo_alias_rejects.saturating_add(1);
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias",
+            });
+        }
 
         let ubos: Vec<(u32, Vec<u8>)> = tr
             .resources
@@ -4104,6 +4416,7 @@ mod tests {
         let lim = ComputeDeviceLimits::from_vk_limits(
             &vk_lim,
             true,
+            true,
             32,
             64,
             vk::SubgroupFeatureFlags::BASIC,
@@ -4544,6 +4857,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive storage image format compatibility matrix across all 36 Vulkan formats and extended caps"
+    )]
     fn w24a_compute_b2_tic_view_and_storage_image_format_compat() {
         let tic_w = make_pitch_rgba8_tic(0x3_0000, 2, 2, 32);
         let base_tic = TicDescriptor::decode(tic_w).unwrap();
@@ -4560,6 +4877,7 @@ mod tests {
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
             mip_regions: Vec::new(),
             guest_footprint: 16,
+            guest_ranges: Vec::new(),
             pixels: Arc::from(vec![0u8; 16]),
             content_id: 0,
         };
@@ -4616,27 +4934,96 @@ mod tests {
             }
         );
 
-        // Extended storage image formats fail closed.
-        for ext_fmt in [
-            StorageImageFormat::R8ui,
-            StorageImageFormat::R8i,
-            StorageImageFormat::R16ui,
-            StorageImageFormat::R16i,
-            StorageImageFormat::Rg32ui,
+        // Extended storage image formats fail closed when the device lacks
+        // `shaderStorageImageExtendedFormats`, and succeed for matching formats when supported.
+        for (ext_fmt, matching_vk, expected_bpp) in [
+            (StorageImageFormat::R8ui, vk::Format::R8_UINT, 1u32),
+            (StorageImageFormat::R8i, vk::Format::R8_SINT, 1),
+            (StorageImageFormat::R16ui, vk::Format::R16_UINT, 2),
+            (StorageImageFormat::R16i, vk::Format::R16_SINT, 2),
+            (StorageImageFormat::Rg32ui, vk::Format::R32G32_UINT, 8),
         ] {
             assert_eq!(
-                validate_storage_image_format_compat(ext_fmt, vk::Format::R32_UINT),
+                validate_storage_image_format_compat_with_caps(ext_fmt, matching_vk, false),
                 Err(GpuExecError::UnsupportedOp {
                     op: "kepler_compute_storage_image_extended_format"
                 })
             );
+            assert_eq!(
+                validate_storage_image_format_compat_with_caps(ext_fmt, matching_vk, true),
+                Ok(expected_bpp)
+            );
+            assert_eq!(
+                validate_storage_image_format_compat_with_caps(ext_fmt, vk::Format::R32_UINT, true),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_storage_image_format"
+                })
+            );
         }
 
-        // Unknown rejects integer VkFormats; explicit formats reject mismatched VkFormats.
+        // Unknown accepts all 36 standard storage-compatible linear formats + sRGB linear twins;
+        // explicit formats reject mismatched VkFormats; non-storage formats reject under Unknown.
+        for (vk_fmt, expected_bpp) in [
+            (vk::Format::R8_UNORM, 1u32),
+            (vk::Format::R8_SNORM, 1),
+            (vk::Format::R8_UINT, 1),
+            (vk::Format::R8_SINT, 1),
+            (vk::Format::R8G8_UNORM, 2),
+            (vk::Format::R8G8_SNORM, 2),
+            (vk::Format::R8G8_UINT, 2),
+            (vk::Format::R8G8_SINT, 2),
+            (vk::Format::R16_SFLOAT, 2),
+            (vk::Format::R16_UNORM, 2),
+            (vk::Format::R16_SNORM, 2),
+            (vk::Format::R16_UINT, 2),
+            (vk::Format::R16_SINT, 2),
+            (vk::Format::R8G8B8A8_UNORM, 4),
+            (vk::Format::R8G8B8A8_SRGB, 4),
+            (vk::Format::R8G8B8A8_SNORM, 4),
+            (vk::Format::R8G8B8A8_UINT, 4),
+            (vk::Format::R8G8B8A8_SINT, 4),
+            (vk::Format::B8G8R8A8_UNORM, 4),
+            (vk::Format::B8G8R8A8_SRGB, 4),
+            (vk::Format::R16G16_SFLOAT, 4),
+            (vk::Format::R16G16_UNORM, 4),
+            (vk::Format::R16G16_SNORM, 4),
+            (vk::Format::R16G16_UINT, 4),
+            (vk::Format::R16G16_SINT, 4),
+            (vk::Format::R32_SFLOAT, 4),
+            (vk::Format::R32_UINT, 4),
+            (vk::Format::R32_SINT, 4),
+            (vk::Format::B10G11R11_UFLOAT_PACK32, 4),
+            (vk::Format::A2B10G10R10_UNORM_PACK32, 4),
+            (vk::Format::A2B10G10R10_UINT_PACK32, 4),
+            (vk::Format::R16G16B16A16_SFLOAT, 8),
+            (vk::Format::R16G16B16A16_UNORM, 8),
+            (vk::Format::R16G16B16A16_SNORM, 8),
+            (vk::Format::R16G16B16A16_UINT, 8),
+            (vk::Format::R16G16B16A16_SINT, 8),
+            (vk::Format::R32G32_SFLOAT, 8),
+            (vk::Format::R32G32_UINT, 8),
+            (vk::Format::R32G32_SINT, 8),
+            (vk::Format::R32G32B32A32_SFLOAT, 16),
+            (vk::Format::R32G32B32A32_UINT, 16),
+            (vk::Format::R32G32B32A32_SINT, 16),
+        ] {
+            assert_eq!(
+                validate_storage_image_format_compat(StorageImageFormat::Unknown, vk_fmt),
+                Ok(expected_bpp),
+                "Unknown + {vk_fmt:?}"
+            );
+        }
+        assert_eq!(
+            validate_storage_image_format_compat(
+                StorageImageFormat::Rgba8,
+                vk::Format::R8G8B8A8_SRGB
+            ),
+            Ok(4)
+        );
         for (shader_fmt, vk_fmt) in [
-            (StorageImageFormat::Unknown, vk::Format::R32_UINT),
-            (StorageImageFormat::Unknown, vk::Format::R32_SINT),
-            (StorageImageFormat::Unknown, vk::Format::R32G32B32A32_UINT),
+            (StorageImageFormat::Unknown, vk::Format::D32_SFLOAT),
+            (StorageImageFormat::Unknown, vk::Format::BC1_RGBA_UNORM_BLOCK),
+            (StorageImageFormat::Unknown, vk::Format::B5G6R5_UNORM_PACK16),
             (StorageImageFormat::Rgba8, vk::Format::R32_SFLOAT),
             (StorageImageFormat::R32f, vk::Format::R8G8B8A8_UNORM),
             (StorageImageFormat::Rgba16f, vk::Format::R32G32B32A32_SFLOAT),
@@ -5740,7 +6127,8 @@ mod tests {
         .unwrap();
         assert!(diag.is_none());
         assert_eq!(reqs.len(), 4);
-        assert_eq!(ranges.len(), 4);
+        // Slot 0 (1 layer) + slot 1 (2 array layers, 1 exact range per layer) + slot 2 (3D) + slot 3 (2D).
+        assert_eq!(ranges.len(), 5);
         // Slot 0: mip 1..=2 of 4x4 => view 2x2 with 2 mips.
         assert_eq!((reqs[0].width, reqs[0].height, reqs[0].mip_levels), (2, 2, 2));
         // Slot 1: mip 1 of 4x4x2 array => view 2x2, 2 array layers.
@@ -5770,9 +6158,15 @@ mod tests {
             readable: true,
             writable: true,
         };
-        let (img_reqs, img_wbs, _) =
-            fetch_compute_storage_images_diag(&[img_mip1], &cbufs, &snap, &mut bus, Some(&mut diag))
-                .unwrap();
+        let (img_reqs, img_wbs, _) = fetch_compute_storage_images_diag(
+            &[img_mip1],
+            &cbufs,
+            &snap,
+            true,
+            &mut bus,
+            Some(&mut diag),
+        )
+        .unwrap();
         assert_eq!((img_reqs[0].width, img_reqs[0].height), (2, 2));
         assert_eq!(img_reqs[0].pixels.len(), 16);
         assert!(img_wbs[0].guest_va.get() > tex_va, "mip 1 VA must be past mip 0");
@@ -5783,7 +6177,8 @@ mod tests {
         assert_eq!(bus.read_bytes(tex_va, 8), [0xAAu8; 8]);
         // Re-fetching slot 0 storage image reads back the exact written mip 1 pixels!
         let (re_reqs, _, _) =
-            fetch_compute_storage_images_diag(&[img_mip1], &cbufs, &snap, &mut bus, None).unwrap();
+            fetch_compute_storage_images_diag(&[img_mip1], &cbufs, &snap, true, &mut bus, None)
+                .unwrap();
         assert_eq!(re_reqs[0].pixels, new_mip1_px);
 
         // DEPTH TIC bound as a storage image (slot 3) fails closed with diagnostic detail in `diag`.
@@ -5798,9 +6193,15 @@ mod tests {
             readable: true,
             writable: false,
         };
-        let err =
-            fetch_compute_storage_images_diag(&[bad_depth_img], &cbufs, &snap, &mut bus, Some(&mut diag))
-                .unwrap_err();
+        let err = fetch_compute_storage_images_diag(
+            &[bad_depth_img],
+            &cbufs,
+            &snap,
+            true,
+            &mut bus,
+            Some(&mut diag),
+        )
+        .unwrap_err();
         assert_eq!(
             err,
             GpuExecError::UnsupportedOp {
@@ -5913,5 +6314,504 @@ mod tests {
         assert!(err_txt.contains("stage=cs"), "err_txt={err_txt}");
         assert!(err_txt.contains("isa=Ampere"), "err_txt={err_txt}");
         let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end compute storage image format fetch, sRGB-to-UNORM mapping, diagnostics, and live VL image creation"
+    )]
+    fn probe26_compute_storage_image_formats_srgb_and_live_vl_views() {
+        let mut bus = SparseBus::default();
+        let header_va = 0x2_0000u64;
+        let tex_va = 0x10_0000u64;
+        bus.map_zero(tex_va, 0x4000);
+
+        let write_pitch_tic = |bus: &mut SparseBus,
+                               slot: u32,
+                               fmt_raw: u32,
+                               comp: u32,
+                               srgb: bool,
+                               w: u32,
+                               h: u32,
+                               pitch: u32| {
+            let mut words = [0u32; 8];
+            words[0] = (fmt_raw & 0x7F)
+                | (comp << 7)
+                | (comp << 10)
+                | (comp << 13)
+                | (comp << 16)
+                | (2 << 19)
+                | (3 << 22)
+                | (4 << 25)
+                | (5 << 28);
+            words[1] = u32::try_from(tex_va & 0xFFFF_FFFF).unwrap();
+            words[2] = 2 << 21; // Pitch (2)
+            words[3] = (pitch >> 5) & 0xFFFF;
+            words[4] = (w - 1) | (u32::from(srgb) << 22) | (1 << 23); // srgb = w4[22], Texture2D (1)
+            words[5] = (h - 1) | (1 << 31); // normalized_coords = true
+            let mut raw = [0u8; 32];
+            for (i, word) in words.iter().enumerate() {
+                raw[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            bus.write_bytes(header_va + u64::from(slot) * 32, &raw);
+        };
+
+        // 0: B10G11R11 Float (0x21, comp=7)
+        write_pitch_tic(&mut bus, 0, 0x21, 7, false, 2, 2, 32);
+        // 1: A2B10G10R10 Unorm (0x09, comp=2)
+        write_pitch_tic(&mut bus, 1, 0x09, 2, false, 2, 2, 32);
+        // 2: R16 Float (0x1B, comp=7)
+        write_pitch_tic(&mut bus, 2, 0x1B, 7, false, 2, 2, 32);
+        // 3: G8R8 Unorm (0x18, comp=2)
+        write_pitch_tic(&mut bus, 3, 0x18, 2, false, 2, 2, 32);
+        // 4: R8 Unorm (0x1D, comp=2)
+        write_pitch_tic(&mut bus, 4, 0x1D, 2, false, 2, 2, 32);
+        // 5: A8B8G8R8 sRGB (0x08, comp=2, srgb=true) -> must map to linear R8G8B8A8_UNORM!
+        write_pitch_tic(&mut bus, 5, 0x08, 2, true, 2, 2, 32);
+        // 6: R16 Uint (0x1B, comp=4) -> extended format R16ui
+        write_pitch_tic(&mut bus, 6, 0x1B, 4, false, 2, 2, 32);
+
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 8,
+            },
+            tex_sampler_pool: ComputeDescriptorPool::default(),
+            local_memory_base: GpuVAddr::ZERO,
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        };
+        let mut cb_bytes = Vec::new();
+        for slot in 0u32..7 {
+            cb_bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+        let cbufs = vec![(ShaderStage::Compute, 0u32, cb_bytes)];
+
+        let expected: [(u32, StorageImageFormat, vk::Format, usize); 7] = [
+            (
+                0,
+                StorageImageFormat::Unknown,
+                vk::Format::B10G11R11_UFLOAT_PACK32,
+                16,
+            ),
+            (
+                1,
+                StorageImageFormat::Unknown,
+                vk::Format::A2B10G10R10_UNORM_PACK32,
+                16,
+            ),
+            (2, StorageImageFormat::Unknown, vk::Format::R16_SFLOAT, 8),
+            (3, StorageImageFormat::Unknown, vk::Format::R8G8_UNORM, 8),
+            (4, StorageImageFormat::Unknown, vk::Format::R8_UNORM, 4),
+            (
+                5,
+                StorageImageFormat::Unknown,
+                vk::Format::R8G8B8A8_UNORM,
+                16,
+            ),
+            (6, StorageImageFormat::R16ui, vk::Format::R16_UINT, 8),
+        ];
+        let mut bindings = Vec::new();
+        for &(slot, fmt, _, _) in &expected {
+            bindings.push(StorageImageBinding {
+                binding: 224 + slot,
+                handle: viberden_shader::ir::StorageImageHandle {
+                    cbuf_binding: None,
+                    cbuf_byte_offset: slot * 4,
+                },
+                dim: StorageImageDim::Dim2D,
+                format: fmt,
+                readable: true,
+                writable: true,
+            });
+        }
+        let mut diag = None;
+        let (reqs, wbs, _) = fetch_compute_storage_images_diag(
+            &bindings,
+            &cbufs,
+            &snap,
+            true,
+            &mut bus,
+            Some(&mut diag),
+        )
+        .unwrap();
+        assert!(diag.is_none());
+        assert_eq!(reqs.len(), expected.len());
+        assert_eq!(wbs.len(), expected.len());
+        for (req, &(_, _, exp_vk, exp_len)) in reqs.iter().zip(&expected) {
+            assert_eq!(req.vk_format, exp_vk);
+            assert_eq!(req.pixels.len(), exp_len);
+        }
+
+        // Extended format rejected with rich diagnostic when device lacks extended formats.
+        let err = fetch_compute_storage_images_diag(
+            &[bindings[6]],
+            &cbufs,
+            &snap,
+            false,
+            &mut bus,
+            Some(&mut diag),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_extended_format"
+            }
+        );
+        let msg = diag.expect("diagnostic must record rejected storage image format");
+        assert!(msg.contains("shader_fmt=R16ui"), "msg={msg}");
+        assert!(msg.contains("tic_format=0x1b"), "msg={msg}");
+        assert!(msg.contains("binding=230"), "msg={msg}");
+
+        // Live Vulkan 1.3 Validation Layer verification: create STORAGE_IMAGE + ImageView for
+        // every fetched format (including B10G11R11, A2B10G10R10, R16F, R8G8, R8, sRGB->UNORM, R16UI).
+        let ctx = VkHeadlessContext::new(&VkHeadlessConfig {
+            require_validation: true,
+            extra_instance_extensions: Vec::new(),
+            extra_device_extensions: Vec::new(),
+            device_name_filter: None,
+        })
+        .unwrap();
+        assert!(ctx.shader_storage_image_extended_formats_enabled());
+        let id_swiz = [vk::ComponentSwizzle::IDENTITY; 4];
+        for req in &reqs {
+            let ti = create_transient_image(
+                &ctx,
+                &TransientImageDesc {
+                    target: req.target,
+                    vk_format: req.vk_format,
+                    aspect: vk::ImageAspectFlags::COLOR,
+                    width: req.width,
+                    height: req.height,
+                    depth: req.depth,
+                    array_layers: req.array_layers,
+                    mip_levels: 1,
+                    usage: STORAGE_IMG_USAGE,
+                    swizzle: id_swiz,
+                    sampler_cfg: None,
+                    mip_regions: &[],
+                    pixels: &req.pixels,
+                    binding: req.binding,
+                    writable: req.writable,
+                },
+            )
+            .unwrap();
+            ti.destroy(&ctx);
+        }
+        let report = ctx.finish().unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.messages);
+        assert_eq!(report.warning_count, 0, "{:?}", report.messages);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies 2D and 6-face cubemap mipmap-chain disjoint sub-ranges and same-mip fail-closed alias rejection"
+    )]
+    fn probe28_compute_mipmap_chain_and_cubemap_disjoint_subranges() {
+        let mut bus = SparseBus::default();
+        let header_va = 0x1_0000u64;
+        let sampler_va = 0x2_0000u64;
+        let tex_va = 0x4_0000u64;
+        // Allocate a generous block-linear buffer for a 6-face cubemap with 4 mip levels (32x32 RGBA8).
+        bus.map_zero(tex_va, 0x8_0000);
+        bus.map_zero(header_va, 0x1000);
+        bus.map_zero(sampler_va, 0x1000);
+
+        let write_tic = |bus: &mut SparseBus, slot: u32, words: [u32; 8]| {
+            let mut raw = [0u8; 32];
+            for (i, w) in words.iter().enumerate() {
+                raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            bus.write_bytes(header_va + u64::from(slot) * 32, &raw);
+        };
+        // Helper to build a BlockLinear RGBA8 TIC with explicit (res_min_mip, res_max_mip, max_mip, base_layer).
+        let make_mip_tic = |w: u32,
+                            h: u32,
+                            d: u32,
+                            tex_type: u32,
+                            max_mip: u32,
+                            res_min_mip: u32,
+                            res_max_mip: u32,
+                            base_layer: u32|
+         -> [u32; 8] {
+            let mut words = [0u32; 8];
+            words[0] = 0x08
+                | (2 << 7)
+                | (2 << 10)
+                | (2 << 13)
+                | (2 << 16)
+                | (2 << 19)
+                | (3 << 22)
+                | (4 << 25)
+                | (5 << 28);
+            words[1] = u32::try_from(tex_va & 0xFFFF_FFFF).unwrap();
+            words[2] = ((tex_va >> 32) as u32 & 0xFFFF)
+                | (((base_layer >> 3) & 0x1F) << 16)
+                | (3 << 21) // BlockLinear
+                | (((base_layer >> 8) & 0x7) << 29);
+            words[3] = (max_mip & 0xF) << 28;
+            words[4] = (w - 1) | ((base_layer & 0x7) << 16) | ((tex_type & 0xF) << 23);
+            words[5] = (h - 1) | ((d - 1) << 16) | (1 << 31);
+            words[7] = (res_min_mip & 0xF) | ((res_max_mip & 0xF) << 4);
+            words
+        };
+
+        // 1) 2D texture mipmap generation: 32x32 RGBA8 (max_mip=3):
+        //    - slot 0: sampled mip 1 (res_min=1, res_max=1)
+        //    - slot 1: writable storage image mip 2 (res_min=2, res_max=2)
+        //    - slot 2: sampled mip 2 (res_min=2, res_max=2) -> overlaps slot 1!
+        //    - slot 3: sampled mip 1..=2 (res_min=1, res_max=2) -> overlaps slot 1!
+        write_tic(&mut bus, 0, make_mip_tic(32, 32, 1, 1, 3, 1, 1, 0));
+        write_tic(&mut bus, 1, make_mip_tic(32, 32, 1, 1, 3, 2, 2, 0));
+        write_tic(&mut bus, 2, make_mip_tic(32, 32, 1, 1, 3, 2, 2, 0));
+        write_tic(&mut bus, 3, make_mip_tic(32, 32, 1, 1, 3, 1, 2, 0));
+
+        // 2) Cubemap (tex_type=3, 6 faces) mipmap generation: 32x32 RGBA8 (max_mip=3):
+        //    - slot 4: sampled cubemap mip 1 (all 6 faces, res_min=1, res_max=1)
+        //    - slot 5: writable Array2D storage image mip 2 (all 6 faces, tex_type=5, d=6, res_min=2, res_max=2)
+        //    - slot 6: writable single-face Dim2D storage image mip 2 face 4 (tex_type=1, d=1, res_min=2, res_max=2, base_layer=4)
+        //    - slot 7: sampled cubemap mip 2 (all 6 faces, res_min=2, res_max=2) -> overlaps slot 5 & slot 6!
+        write_tic(&mut bus, 4, make_mip_tic(32, 32, 1, 3, 3, 1, 1, 0));
+        write_tic(&mut bus, 5, make_mip_tic(32, 32, 6, 5, 3, 2, 2, 0));
+        write_tic(&mut bus, 6, make_mip_tic(32, 32, 1, 1, 3, 2, 2, 4));
+        write_tic(&mut bus, 7, make_mip_tic(32, 32, 1, 3, 3, 2, 2, 0));
+
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 16,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(sampler_va),
+                limit: 16,
+            },
+            local_memory_base: GpuVAddr::ZERO,
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        };
+        let limits = ComputeDeviceLimits::default();
+        let mut cb_bytes = Vec::new();
+        for slot in 0u32..8 {
+            cb_bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+        let cbufs = vec![(ShaderStage::Compute, 0u32, cb_bytes)];
+
+        let fetch_tex = |slot: u32, target: TexTarget, bus: &mut SparseBus| {
+            let b = Texture2dBinding {
+                binding: 96 + slot,
+                cbuf_binding: None,
+                cbuf_byte_offset: slot * 4,
+                target,
+            };
+            fetch_compute_textures_2d(&[b], &cbufs, &snap, &limits, bus)
+                .unwrap()
+                .1
+        };
+        let fetch_img = |slot: u32, dim: StorageImageDim, bus: &mut SparseBus| {
+            let b = StorageImageBinding {
+                binding: 224 + slot,
+                handle: viberden_shader::ir::StorageImageHandle {
+                    cbuf_binding: None,
+                    cbuf_byte_offset: slot * 4,
+                },
+                dim,
+                format: StorageImageFormat::Rgba8,
+                readable: false,
+                writable: true,
+            };
+            fetch_compute_storage_images(&[b], &cbufs, &snap, bus)
+                .unwrap()
+                .2
+        };
+
+        // 2D mip 1 (sampled) vs 2D mip 2 (writable storage image): MUST be disjoint and pass!
+        let tex_2d_mip1 = fetch_tex(0, TexTarget::Color2D, &mut bus);
+        let img_2d_mip2 = fetch_img(1, StorageImageDim::Dim2D, &mut bus);
+        assert_eq!(tex_2d_mip1.len(), 1);
+        assert_eq!(img_2d_mip2.len(), 1);
+        // Sampled mip 1 range must NOT start at mip 0 (`tex_va`)!
+        assert!(tex_2d_mip1[0].0.gpu_va().get() > tex_va);
+        let mut ok_2d = img_2d_mip2.clone();
+        ok_2d.extend_from_slice(&tex_2d_mip1);
+        assert!(reject_overlapping_writable_ssbos(&ok_2d, &bus).is_ok());
+
+        // 2D mip 2 (sampled) vs 2D mip 2 (writable storage image): MUST fail closed!
+        let tex_2d_mip2 = fetch_tex(2, TexTarget::Color2D, &mut bus);
+        let mut bad_2d_same = img_2d_mip2.clone();
+        bad_2d_same.extend_from_slice(&tex_2d_mip2);
+        assert_eq!(
+            reject_overlapping_writable_ssbos(&bad_2d_same, &bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            }
+        );
+
+        // 2D mip 1..=2 (sampled) vs 2D mip 2 (writable storage image): MUST fail closed!
+        let tex_2d_span = fetch_tex(3, TexTarget::Color2D, &mut bus);
+        let mut bad_2d_span = img_2d_mip2;
+        bad_2d_span.extend_from_slice(&tex_2d_span);
+        assert_eq!(
+            reject_overlapping_writable_ssbos(&bad_2d_span, &bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            }
+        );
+
+        // Cubemap 6-face mip 1 (sampled) vs 6-face Array2D mip 2 (writable): MUST pass!
+        let tex_cube_mip1 = fetch_tex(4, TexTarget::ColorCube, &mut bus);
+        let img_cube_mip2 = fetch_img(5, StorageImageDim::Array2D, &mut bus);
+        assert_eq!(tex_cube_mip1.len(), 6);
+        assert_eq!(img_cube_mip2.len(), 6);
+        let mut ok_cube_all = img_cube_mip2.clone();
+        ok_cube_all.extend_from_slice(&tex_cube_mip1);
+        assert!(reject_overlapping_writable_ssbos(&ok_cube_all, &bus).is_ok());
+
+        // Cubemap 6-face mip 1 (sampled) vs single-face mip 2 face 4 (writable): MUST pass!
+        let img_face4_mip2 = fetch_img(6, StorageImageDim::Dim2D, &mut bus);
+        assert_eq!(img_face4_mip2.len(), 1);
+        let mut ok_cube_face4 = img_face4_mip2.clone();
+        ok_cube_face4.extend_from_slice(&tex_cube_mip1);
+        assert!(reject_overlapping_writable_ssbos(&ok_cube_face4, &bus).is_ok());
+
+        // Cubemap 6-face mip 2 (sampled) vs 6-face Array2D mip 2 OR face 4 mip 2 (writable): MUST fail closed!
+        let tex_cube_mip2 = fetch_tex(7, TexTarget::ColorCube, &mut bus);
+        let mut bad_cube_all = img_cube_mip2;
+        bad_cube_all.extend_from_slice(&tex_cube_mip2);
+        assert_eq!(
+            reject_overlapping_writable_ssbos(&bad_cube_all, &bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            }
+        );
+        let mut bad_cube_face4 = img_face4_mip2;
+        bad_cube_face4.extend_from_slice(&tex_cube_mip2);
+        assert_eq!(
+            reject_overlapping_writable_ssbos(&bad_cube_face4, &bus).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            }
+        );
+    }
+
+    #[test]
+    fn probe28_compute_tic_unmapped_gpu_va_records_diagnostic() {
+        let mut bus = SparseBus::default();
+        let header_va = 0x1_0000u64;
+        let sampler_va = 0x2_0000u64;
+        let unmapped_tex_va = 0x9_0000u64;
+        bus.map_zero(header_va, 0x1000);
+        bus.map_zero(sampler_va, 0x1000);
+        // Intentionally do NOT map `unmapped_tex_va`.
+
+        let mut words = [0u32; 8];
+        words[0] = 0x08
+            | (2 << 7)
+            | (2 << 10)
+            | (2 << 13)
+            | (2 << 16)
+            | (2 << 19)
+            | (3 << 22)
+            | (4 << 25)
+            | (5 << 28);
+        words[1] = u32::try_from(unmapped_tex_va & 0xFFFF_FFFF).unwrap();
+        words[2] = ((unmapped_tex_va >> 32) as u32 & 0xFFFF) | (3 << 21); // BlockLinear
+        words[3] = (4 << 3) | (3 << 28); // block_height_log2=4, max_mip=3
+        words[4] = (64 - 1) | (2 << 16) | (1 << 23); // width=64, base_layer=2, Texture2D
+        words[5] = (32 - 1) | (1 << 31); // height=32, normalized=true
+        words[7] = 1 | (2 << 4); // res_min_mip=1, res_max_mip=2
+        let mut raw = [0u8; 32];
+        for (i, w) in words.iter().enumerate() {
+            raw[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        bus.write_bytes(header_va, &raw);
+
+        let snap = KeplerComputeDispatchSnapshot {
+            launch_desc_address: GpuVAddr::new(0x1000),
+            program_address: GpuVAddr::new(0x2000),
+            qmd: sample_qmd([1, 1, 1], [1, 1, 1], 0),
+            tex_header_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(header_va),
+                limit: 8,
+            },
+            tex_sampler_pool: ComputeDescriptorPool {
+                address: GpuVAddr::new(sampler_va),
+                limit: 8,
+            },
+            local_memory_base: GpuVAddr::ZERO,
+            local_memory_window: 0,
+            bindless_cb_slot: 0,
+            is_ampere_shader: false,
+        };
+        let limits = ComputeDeviceLimits::default();
+        let cbufs = vec![(ShaderStage::Compute, 0u32, 0u32.to_le_bytes().to_vec())];
+
+        // 1) Sampled texture UnmappedGpuVa diagnostic.
+        let mut diag = None;
+        let tex_b = Texture2dBinding {
+            binding: 96,
+            cbuf_binding: None,
+            cbuf_byte_offset: 0,
+            target: TexTarget::Color2D,
+        };
+        let err = fetch_compute_textures_2d_with_counter(
+            &[tex_b],
+            &cbufs,
+            &snap,
+            &limits,
+            &mut bus,
+            None,
+            Some(&mut diag),
+        )
+        .unwrap_err();
+        assert!(matches!(err, GpuExecError::UnmappedGpuVa { .. }));
+        let msg = diag.expect("sampled texture UnmappedGpuVa must populate diagnostic");
+        assert!(msg.contains("sampled_texture binding=96"), "msg={msg}");
+        assert!(msg.contains("tic_va=0x90000"), "msg={msg}");
+        assert!(msg.contains("dims=64x32x1"), "msg={msg}");
+        assert!(msg.contains("res_mips=1..=2"), "msg={msg}");
+        assert!(msg.contains("base_layer=2"), "msg={msg}");
+        assert!(msg.contains("block_log2=[0, 4, 0]"), "msg={msg}");
+        assert!(msg.contains("header=BlockLinear"), "msg={msg}");
+
+        // 2) Storage image UnmappedGpuVa diagnostic.
+        let mut img_diag = None;
+        let img_b = StorageImageBinding {
+            binding: 224,
+            handle: viberden_shader::ir::StorageImageHandle {
+                cbuf_binding: None,
+                cbuf_byte_offset: 0,
+            },
+            dim: StorageImageDim::Dim2D,
+            format: StorageImageFormat::Rgba8,
+            readable: true,
+            writable: true,
+        };
+        let err = fetch_compute_storage_images_diag(
+            &[img_b],
+            &cbufs,
+            &snap,
+            true,
+            &mut bus,
+            Some(&mut img_diag),
+        )
+        .unwrap_err();
+        assert!(matches!(err, GpuExecError::UnmappedGpuVa { .. }));
+        let msg = img_diag.expect("storage image UnmappedGpuVa must populate diagnostic");
+        assert!(msg.contains("storage_image binding=224"), "msg={msg}");
+        assert!(msg.contains("tic_va=0x90000"), "msg={msg}");
+        assert!(msg.contains("dims=64x32x1"), "msg={msg}");
+        assert!(msg.contains("res_mips=1..=2"), "msg={msg}");
+        assert!(msg.contains("base_layer=2"), "msg={msg}");
     }
 }

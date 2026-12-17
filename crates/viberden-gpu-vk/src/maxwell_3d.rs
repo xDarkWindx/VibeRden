@@ -35,7 +35,9 @@ use crate::cmd_ops::{
     wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
-use crate::kepler_compute_sink::validate_storage_image_format_compat;
+use crate::kepler_compute_sink::{
+    storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
+};
 use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
 };
@@ -545,6 +547,8 @@ pub struct Maxwell3dDeviceLimits {
     pub storage_image_read_without_format: bool,
     /// Whether Vulkan 1.0 `shaderStorageImageWriteWithoutFormat` is enabled.
     pub storage_image_write_without_format: bool,
+    /// Whether Vulkan 1.0 `shaderStorageImageExtendedFormats` is enabled.
+    pub storage_image_extended_formats: bool,
     /// Whether Vulkan 1.0 `shaderClipDistance` is enabled.
     pub shader_clip_distance: bool,
     /// Whether Vulkan 1.0 `geometryShader` is enabled.
@@ -710,6 +714,7 @@ impl Maxwell3dDeviceLimits {
             shader_viewport_index_layer: false,
             storage_image_read_without_format: false,
             storage_image_write_without_format: false,
+            storage_image_extended_formats: false,
             shader_clip_distance: false,
             geometry_shader: false,
             tessellation_shader: false,
@@ -855,6 +860,8 @@ impl Maxwell3dDeviceLimits {
             context.shader_storage_image_read_without_format_enabled();
         out.storage_image_write_without_format =
             context.shader_storage_image_write_without_format_enabled();
+        out.storage_image_extended_formats =
+            context.shader_storage_image_extended_formats_enabled();
         out.shader_clip_distance = context.shader_clip_distance_enabled();
         out.geometry_shader = context.geometry_shader_enabled();
         out.tessellation_shader = context.tessellation_shader_enabled();
@@ -2323,9 +2330,12 @@ pub(crate) struct SsboBindingSpec {
 pub struct Maxwell3dStorageImageInput<'a> {
     pub stage: ShaderStage,
     pub descriptor_binding: u32,
+    pub target: viberden_shader::TexTarget,
     pub vk_format: vk::Format,
     pub width: u32,
     pub height: u32,
+    pub depth: u32,
+    pub array_layers: u32,
     pub writable: bool,
     pub pixels: &'a [u8],
 }
@@ -2547,6 +2557,8 @@ struct TransientGraphicsStorageImage {
     writable: bool,
     width: u32,
     height: u32,
+    depth: u32,
+    array_layers: u32,
     byte_len: usize,
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -3449,16 +3461,10 @@ fn merge_storage_image_bindings(
     let mut out = Vec::new();
     for &(stage, list) in stage_lists {
         for (idx, img) in list.iter().enumerate() {
-            if img.dim != viberden_shader::ir::StorageImageDim::Dim2D {
+            if img.dim == viberden_shader::ir::StorageImageDim::Buffer1D {
                 return Err(E::Shader(ShaderError::UnsupportedFeature {
                     offset: 0,
-                    detail: "graphics storage image dimension other than 2D is unsupported",
-                }));
-            }
-            if img.format.needs_extended_formats() {
-                return Err(E::Shader(ShaderError::UnsupportedFeature {
-                    offset: 0,
-                    detail: "graphics storage image extended format is unsupported",
+                    detail: "graphics storage image Buffer1D dimension is unsupported",
                 }));
             }
             let slot = u32::try_from(idx)
@@ -4678,6 +4684,71 @@ fn record_draw_invocation(
     Ok(())
 }
 
+fn create_graphics_storage_image_and_mem(
+    ctx: &VkHeadlessContext,
+    input: &Maxwell3dStorageImageInput<'_>,
+    vk_format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory, vk::ImageViewType)> {
+    let (image_type, view_type, flags) = tex_target_to_vk_types(input.target);
+    let (h, dev) = dev_handles(ctx)?;
+    let img_info = vk::ImageCreateInfo::default()
+        .flags(flags)
+        .image_type(image_type)
+        .format(vk_format)
+        .extent(vk::Extent3D {
+            width: input.width,
+            height: input.height,
+            depth: input.depth,
+        })
+        .mip_levels(1)
+        .array_layers(input.array_layers)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(Lay::UNDEFINED);
+    // SAFETY: `dev` is live and `img_info` uses validated dimensions/format.
+    let image =
+        unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
+    // SAFETY: `image` belongs to `dev`.
+    let reqs = unsafe { dev.get_image_memory_requirements(image) };
+    let mem_idx = match crate::resources::find_memory_type(
+        &h.memory_properties,
+        reqs.memory_type_bits,
+        Mpf::DEVICE_LOCAL,
+        true,
+    ) {
+        Ok(i) => i,
+        Err(e) => {
+            // SAFETY: Memory selection failed; `image` is unreferenced.
+            unsafe { dev.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(reqs.size)
+        .memory_type_index(mem_idx);
+    // SAFETY: `mem_idx` is valid for `reqs` on `dev`.
+    let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
+        Ok(m) => m,
+        Err(e) => {
+            // SAFETY: Allocation failed; `image` is unreferenced.
+            unsafe { dev.destroy_image(image, None) };
+            return Err(vk_err("vkAllocateMemory", e));
+        }
+    };
+    // SAFETY: `image` and `memory` belong to `dev` with matching requirements.
+    if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
+        // SAFETY: Bind failed; destroy `image` before freeing `memory`.
+        unsafe { dev.destroy_image(image, None) };
+        // SAFETY: `image` was just destroyed.
+        unsafe { dev.free_memory(memory, None) };
+        return Err(vk_err("vkBindImageMemory", e));
+    }
+    Ok((image, memory, view_type))
+}
+
 fn prepare_graphics_storage_images(
     ctx: &VkHeadlessContext,
     dev: &ash::Device,
@@ -4696,32 +4767,43 @@ fn prepare_graphics_storage_images(
             return Err(E::RecorderStateViolation("duplicate_storage_image_binding"));
         }
     }
+    let ext_fmts = ctx.shader_storage_image_extended_formats_enabled();
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
         let input = inputs
             .iter()
             .find(|i| i.stage == spec.stage && i.descriptor_binding == spec.descriptor_binding)
             .ok_or(E::RecorderStateViolation("missing_storage_image_binding"))?;
-        if input.width == 0 || input.height == 0 {
+        if input.width == 0 || input.height == 0 || input.depth == 0 || input.array_layers == 0 {
             return Err(E::RecorderStateViolation("storage_image_zero_extent"));
         }
-        let bpp = validate_storage_image_format_compat(spec.format, input.vk_format)
+        let linear_fmt = storage_image_linear_vk_format(input.vk_format);
+        let bpp = validate_storage_image_format_compat_with_caps(spec.format, linear_fmt, ext_fmts)
             .map_err(|_| E::UnsupportedPacket("unsupported_graphics_storage_image_format"))?;
         let expected_bytes = usize::try_from(input.width)
             .ok()
             .and_then(|w| w.checked_mul(usize::try_from(input.height).ok()?))
+            .and_then(|px| px.checked_mul(usize::try_from(input.depth).ok()?))
+            .and_then(|px| px.checked_mul(usize::try_from(input.array_layers).ok()?))
             .and_then(|px| px.checked_mul(usize::try_from(bpp).ok()?))
             .ok_or(E::RecorderStateViolation("storage_image_size_overflow"))?;
         if input.pixels.len() != expected_bytes {
             return Err(E::RecorderStateViolation("storage_image_size_mismatch"));
         }
-        let (image, memory) =
-            create_2d_image_and_mem(ctx, input.width, input.height, input.vk_format, IMG_USAGE)?;
+        let (image, memory, view_type) =
+            create_graphics_storage_image_and_mem(ctx, input, linear_fmt, IMG_USAGE)?;
+        let view_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: input.array_layers,
+        };
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
-            .view_type(vk::ImageViewType::TYPE_2D)
-            .format(input.vk_format)
-            .subresource_range(COLOR_RANGE);
+            .view_type(view_type)
+            .format(linear_fmt)
+            .subresource_range(view_range);
         // SAFETY: `image` is bound to valid device memory on `dev`.
         let view = match unsafe { dev.create_image_view(&view_info, None) } {
             Ok(v) => v,
@@ -4759,6 +4841,8 @@ fn prepare_graphics_storage_images(
                 writable: spec.writable && input.writable,
                 width: input.width,
                 height: input.height,
+                depth: input.depth,
+                array_layers: input.array_layers,
                 byte_len: expected_bytes,
                 image,
                 memory,
@@ -4780,17 +4864,50 @@ fn record_storage_images_upload(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
     storage_images: &[TransientGraphicsStorageImage],
-) -> Res<()> {
+) {
     // SHADER_READ (0x20) | SHADER_WRITE (0x40) = 0x60
     const SHADER_RW: Acc = Acc::from_raw(0x0000_0060);
     for si in storage_images {
-        cmd_image_barrier(dev, cb, si.image, Lay::UNDEFINED, Lay::TRANSFER_DST_OPTIMAL)?;
+        let layers = si.array_layers.max(1);
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: layers,
+        };
+        let to_dst = [vk::ImageMemoryBarrier::default()
+            .src_access_mask(Acc::empty())
+            .dst_access_mask(Acc::TRANSFER_WRITE)
+            .old_layout(Lay::UNDEFINED)
+            .new_layout(Lay::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(si.image)
+            .subresource_range(range)];
+        // SAFETY: `cb` is outside a render pass; transitions storage image layers to `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TOP_OF_PIPE,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_dst,
+            );
+        }
         let copy = [vk::BufferImageCopy::default()
-            .image_subresource(COLOR_LAYERS)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: layers,
+            })
             .image_extent(vk::Extent3D {
                 width: si.width,
                 height: si.height,
-                depth: 1,
+                depth: si.depth.max(1),
             })];
         // SAFETY: `si.image` is in `TRANSFER_DST_OPTIMAL` and `si.staging` holds `si.byte_len`.
         unsafe {
@@ -4810,7 +4927,7 @@ fn record_storage_images_upload(
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(si.image)
-            .subresource_range(COLOR_RANGE)];
+            .subresource_range(range)];
         // SAFETY: `cb` is outside a render pass; transitions storage image to `GENERAL`.
         unsafe {
             dev.cmd_pipeline_barrier(
@@ -4824,7 +4941,6 @@ fn record_storage_images_upload(
             );
         }
     }
-    Ok(())
 }
 
 fn record_storage_images_readback(
@@ -4836,6 +4952,14 @@ fn record_storage_images_readback(
         if !si.writable {
             continue;
         }
+        let layers = si.array_layers.max(1);
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: layers,
+        };
         let to_src = [vk::ImageMemoryBarrier::default()
             .src_access_mask(Acc::SHADER_WRITE)
             .dst_access_mask(Acc::TRANSFER_READ)
@@ -4844,7 +4968,7 @@ fn record_storage_images_readback(
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(si.image)
-            .subresource_range(COLOR_RANGE)];
+            .subresource_range(range)];
         // SAFETY: `cb` is outside a render pass; makes graphics shader image writes visible to transfer.
         unsafe {
             dev.cmd_pipeline_barrier(
@@ -4858,11 +4982,16 @@ fn record_storage_images_readback(
             );
         }
         let copy = [vk::BufferImageCopy::default()
-            .image_subresource(COLOR_LAYERS)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: layers,
+            })
             .image_extent(vk::Extent3D {
                 width: si.width,
                 height: si.height,
-                depth: 1,
+                depth: si.depth.max(1),
             })];
         // SAFETY: `si.image` is in `TRANSFER_SRC_OPTIMAL` and `si.staging` covers `si.byte_len`.
         unsafe {
@@ -5484,6 +5613,15 @@ fn validate_storage_image_feature_gates(
     {
         return Err(E::MissingBaselineFeature(
             "Vulkan 1.0 shaderStorageImageWriteWithoutFormat required for formatless storage image write",
+        ));
+    }
+    if bindings
+        .iter()
+        .any(|s| s.format.needs_extended_formats())
+        && !limits.storage_image_extended_formats
+    {
+        return Err(E::MissingBaselineFeature(
+            "Vulkan 1.0 shaderStorageImageExtendedFormats required for extended storage image format",
         ));
     }
     Ok(())
@@ -8736,7 +8874,7 @@ impl Maxwell3dVkSession {
                 );
             }
             cmd_depth_barrier_to_attachment(dev, cb, depth_image, depth_old_layout);
-            record_storage_images_upload(dev, cb, &transient.storage_images)?;
+            record_storage_images_upload(dev, cb, &transient.storage_images);
             let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
             let depth_att = vk::RenderingAttachmentInfo::default()
                 .image_view(depth_view)
@@ -9751,7 +9889,7 @@ impl Maxwell3dVkSession {
         if depth_layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
             cmd_depth_barrier_to_attachment(dev, cb, d.image, depth_layout);
         }
-        record_storage_images_upload(dev, cb, &transient.storage_images)?;
+        record_storage_images_upload(dev, cb, &transient.storage_images);
         let (depth_load_op, depth_store_op) = depth_attachment_ops(depth_initialized);
         let depth_att = vk::RenderingAttachmentInfo::default()
             .image_view(d.view)
@@ -12229,7 +12367,7 @@ impl Maxwell3dVkSession {
                     render_w = fw.max(1);
                     render_h = fh.max(1);
                 }
-                record_storage_images_upload(dev, cb, &transient.storage_images)?;
+                record_storage_images_upload(dev, cb, &transient.storage_images);
                 let area = vk::Rect2D::default().extent(vk::Extent2D {
                     width: render_w,
                     height: render_h,
@@ -14102,6 +14240,7 @@ mod tests {
             shader_viewport_index_layer: true,
             storage_image_read_without_format: true,
             storage_image_write_without_format: true,
+            storage_image_extended_formats: true,
             shader_clip_distance: true,
             geometry_shader: true,
             tessellation_shader: true,
@@ -21339,14 +21478,17 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].descriptor_binding, fs_b.binding);
 
-        // Unsupported dim, extended format, and binding mismatch all fail closed.
+        // Unsupported Buffer1D dim, extended format without feature gate, and binding mismatch all fail closed.
         let mut bad_dim = fs_b;
-        bad_dim.dim = StorageImageDim::Dim3D;
+        bad_dim.dim = StorageImageDim::Buffer1D;
         assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_dim])]).is_err());
 
-        let mut bad_ext = fs_b;
-        bad_ext.format = StorageImageFormat::R8ui;
-        assert!(merge_storage_image_bindings(&[(ShaderStage::Fragment, &[bad_ext])]).is_err());
+        let mut ext_fmt = fs_b;
+        ext_fmt.format = StorageImageFormat::R8ui;
+        let ext_specs = merge_storage_image_bindings(&[(ShaderStage::Fragment, &[ext_fmt])]).unwrap();
+        let mut lim_no_ext = test_device_limits();
+        lim_no_ext.storage_image_extended_formats = false;
+        assert!(validate_storage_image_feature_gates(&ext_specs, &lim_no_ext).is_err());
 
         let mut bad_bind = fs_b;
         bad_bind.binding = 999;
@@ -21369,6 +21511,7 @@ mod tests {
             vertex_pipeline_stores_and_atomics: false,
             storage_image_read_without_format: false,
             storage_image_write_without_format: false,
+            storage_image_extended_formats: false,
             ..test_device_limits()
         };
         assert!(validate_storage_image_feature_gates(&fs_ro_specs, &lim_all_off).is_ok());
@@ -21492,9 +21635,12 @@ mod tests {
         let si_input = Maxwell3dStorageImageInput {
             stage: ShaderStage::Fragment,
             descriptor_binding: binding,
+            target: viberden_shader::TexTarget::Color2D,
             vk_format: vk::Format::R32_UINT,
             width: 2,
             height: 2,
+            depth: 1,
+            array_layers: 1,
             writable: true,
             pixels: &initial_img,
         };

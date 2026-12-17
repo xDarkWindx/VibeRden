@@ -450,7 +450,8 @@ impl LogicalDeviceFeatureFlags {
     const TESSELLATION_SHADER: u32 = 0x80_0000;
     const DUAL_SRC_BLEND: u32 = 0x100_0000;
     const SHADER_DEMOTE_TO_HELPER_INVOCATION: u32 = 0x200_0000;
-    const ALL: Self = Self(0x3FF_FFFF);
+    const SHADER_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 0x400_0000;
+    const ALL: Self = Self(0x7FF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -567,6 +568,12 @@ fn select_enabled_10_features(
     {
         enabled_bits |= LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT;
         en10 = en10.shader_storage_image_write_without_format(true);
+    }
+    if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_EXTENDED_FORMATS)
+        && supported_10.shader_storage_image_extended_formats == vk::TRUE
+    {
+        enabled_bits |= LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_EXTENDED_FORMATS;
+        en10 = en10.shader_storage_image_extended_formats(true);
     }
     if allow_features.contains(LogicalDeviceFeatureFlags::SHADER_CLIP_DISTANCE)
         && supported_10.shader_clip_distance == vk::TRUE
@@ -1429,6 +1436,13 @@ impl VkHeadlessContext {
     pub const fn shader_storage_image_write_without_format_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT)
+    }
+
+    /// Returns whether Vulkan 1.0 `shaderStorageImageExtendedFormats` was enabled.
+    #[must_use]
+    pub const fn shader_storage_image_extended_formats_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_STORAGE_IMAGE_EXTENDED_FORMATS)
     }
 
     /// Returns whether Vulkan 1.0 `shaderClipDistance` was enabled.
@@ -2328,6 +2342,7 @@ mod tests {
         let sup = vk::PhysicalDeviceFeatures::default()
             .shader_storage_image_read_without_format(true)
             .shader_storage_image_write_without_format(true)
+            .shader_storage_image_extended_formats(true)
             .shader_clip_distance(true)
             .geometry_shader(true)
             .tessellation_shader(true)
@@ -2335,6 +2350,7 @@ mod tests {
         for bit in [
             F::SHADER_STORAGE_IMAGE_READ_WITHOUT_FORMAT,
             F::SHADER_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
+            F::SHADER_STORAGE_IMAGE_EXTENDED_FORMATS,
             F::SHADER_CLIP_DISTANCE,
             F::GEOMETRY_SHADER,
             F::TESSELLATION_SHADER,
@@ -2351,6 +2367,7 @@ mod tests {
         assert!(ctx_on.shader_viewport_index_layer_enabled());
         assert!(ctx_on.shader_storage_image_read_without_format_enabled());
         assert!(ctx_on.shader_storage_image_write_without_format_enabled());
+        assert!(ctx_on.shader_storage_image_extended_formats_enabled());
         assert!(ctx_on.shader_clip_distance_enabled());
         assert!(ctx_on.geometry_shader_enabled());
         assert!(ctx_on.tessellation_shader_enabled());
@@ -2361,6 +2378,7 @@ mod tests {
         assert!(!ctx_off.shader_viewport_index_layer_enabled());
         assert!(!ctx_off.shader_storage_image_read_without_format_enabled());
         assert!(!ctx_off.shader_storage_image_write_without_format_enabled());
+        assert!(!ctx_off.shader_storage_image_extended_formats_enabled());
         assert!(!ctx_off.shader_clip_distance_enabled());
         assert!(!ctx_off.geometry_shader_enabled());
         assert!(!ctx_off.tessellation_shader_enabled());

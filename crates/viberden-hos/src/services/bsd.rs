@@ -316,10 +316,10 @@ impl EventFd {
             if n == u64::MAX {
                 return bsd_ret_errno(-1, BsdErrno::Inval);
             }
-            if n > Self::MAX - self.counter {
+            let Some(sum) = self.counter.checked_add(n).filter(|&sum| sum <= Self::MAX) else {
                 return self.blocked();
-            }
-            self.counter += n;
+            };
+            self.counter = sum;
         } else {
             if req.buffer_b_lens.first().copied().unwrap_or(0) < 8 {
                 return bsd_ret_errno(-1, BsdErrno::Inval);
@@ -328,7 +328,7 @@ impl EventFd {
                 return self.blocked();
             }
             let n = if self.semaphore { 1 } else { self.counter };
-            self.counter -= n;
+            self.counter = self.counter.saturating_sub(n);
             resp.out_buffers_b.push((0, n.to_le_bytes().to_vec()));
         }
         resp
@@ -587,8 +587,8 @@ impl BsdService {
                     let Ok(event) = event.lock() else {
                         return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                     };
-                    let requested = read_u32_le(in_buf, off + 4).unwrap_or(0);
-                    event.ready() & (requested as u16)
+                    let requested = read_u32_le(in_buf, off.saturating_add(4)).unwrap_or(0);
+                    event.ready() & u16::try_from(requested & 0xFFFF).unwrap_or(0)
                 }
                 Some(Descriptor::Socket(_)) => 0,
                 None if fd < 0 => 0,

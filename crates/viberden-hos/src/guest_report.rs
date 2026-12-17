@@ -460,7 +460,7 @@ fn read_printable_cstr(mem: &mut dyn GuestMemoryAccess, addr: u64) -> Option<Str
     if len < 4 {
         return None;
     }
-    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    let s = std::str::from_utf8(buf.get(..len)?).ok()?;
     Some(
         s.replace('\n', "\\n")
             .replace('\r', "\\r")
@@ -519,7 +519,11 @@ fn sample_register_strings(
             if let Some(s) = read_printable_cstr(mem, ptr)
                 && seen.insert(ptr)
             {
-                out.push((100 + usize::try_from(step).unwrap_or(0), ptr, s));
+                out.push((
+                    usize::try_from(step).unwrap_or(0).saturating_add(100),
+                    ptr,
+                    s,
+                ));
                 stack_hits = stack_hits.saturating_add(1);
                 continue;
             }
@@ -535,7 +539,11 @@ fn sample_register_strings(
                         if let Some(s) = read_printable_cstr(mem, inner)
                             && seen.insert(inner)
                         {
-                            out.push((200 + usize::try_from(step).unwrap_or(0), inner, s));
+                            out.push((
+                                usize::try_from(step).unwrap_or(0).saturating_add(200),
+                                inner,
+                                s,
+                            ));
                             stack_hits = stack_hits.saturating_add(1);
                             break;
                         }

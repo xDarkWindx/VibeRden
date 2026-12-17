@@ -309,9 +309,8 @@ impl ServiceHandler for VideoCodec {
         })
     }
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
-        if let Err(rc) = self.finish(ctx) {
-            eprintln!("video finalize failed {rc:?}");
-        }
+        // Best effort, like every other service's close: the session dies with the handle.
+        let _ = self.finish(ctx);
     }
 }
 #[derive(Debug)]

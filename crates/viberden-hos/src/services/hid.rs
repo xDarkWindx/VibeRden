@@ -3437,10 +3437,12 @@ impl HidServer {
                 }
             }
             214 => {
-                if req.raw_in.len() < 16 {
+                let (Some(&[f0, f1]), true) =
+                    (req.raw_in.first_chunk::<2>(), req.raw_in.len() >= 16)
+                else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
-                }
-                let flags = u16::from_le_bytes([req.raw_in[0], req.raw_in[1]]);
+                };
+                let flags = u16::from_le_bytes([f0, f1]);
                 if flags != 0 && flags != 2 {
                     return IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED);
                 }
@@ -3527,7 +3529,10 @@ impl HidServer {
                 else {
                     return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
                 };
-                reg.jcms_button_configurations[side] = config;
+                let Some(slot) = reg.jcms_button_configurations.get_mut(side) else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                *slot = config;
                 IpcResponse::ok()
             }
             3138 => {
@@ -3554,22 +3559,14 @@ impl HidServer {
                 IpcResponse::ok()
             }
             3139 => {
-                let (
-                    Some(&mode),
-                    Some(p0),
-                    Some(p1),
-                    Some(p2),
-                    Some(aruid),
-                    Some(size),
-                ) = (
+                let (Some(&mode), Some(p0), Some(p1), Some(p2), Some(aruid), Some(size)) = (
                     req.raw_in.first(),
                     read_u32_le(req.raw_in, 4),
                     read_u32_le(req.raw_in, 8),
                     read_u32_le(req.raw_in, 12),
                     read_u64_le(req.raw_in, 16),
                     read_u64_le(req.raw_in, 24),
-                )
-                else {
+                ) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 self.register_native_input_memory(ctx, req, mode, p0, p1, p2, aruid, size)
@@ -7643,8 +7640,14 @@ mod tests {
         assert_eq!(r220.raw_out.first().copied(), Some(0));
 
         // cmd 3111, 3131, 3133
-        assert_eq!(env.cmd(3111, &0u64.to_le_bytes()).result, ResultCode::SUCCESS);
-        assert_eq!(env.cmd(3131, &pid.to_le_bytes()).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.cmd(3111, &0u64.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.cmd(3131, &pid.to_le_bytes()).result,
+            ResultCode::SUCCESS
+        );
         let r3133 = env.cmd(3133, &pid.to_le_bytes());
         assert_eq!(r3133.result, ResultCode::SUCCESS);
         assert_eq!(&r3133.raw_out[0..8], &0u64.to_le_bytes());
@@ -7657,10 +7660,16 @@ mod tests {
             assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::SUCCESS);
 
             raw[0..4].copy_from_slice(&0x0008u32.to_le_bytes());
-            assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::from_raw(0x0028_5ACA));
+            assert_eq!(
+                env.cmd(cmd_id, &raw).result,
+                ResultCode::from_raw(0x0028_5ACA)
+            );
 
             raw[0..4].copy_from_slice(&0x0200u32.to_le_bytes());
-            assert_eq!(env.cmd(cmd_id, &raw).result, ResultCode::from_raw(0x0028_5CCA));
+            assert_eq!(
+                env.cmd(cmd_id, &raw).result,
+                ResultCode::from_raw(0x0028_5CCA)
+            );
         }
 
         // cmd 3132, 3135, 3140, 3141, 3142

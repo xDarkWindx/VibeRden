@@ -1,4 +1,4 @@
-﻿//! Horizon OS Switch 2 (`NX2`) TIPC `am::IGraphicsSupervisor` and sub-interfaces (`#![forbid(unsafe_code)]`).
+//! Horizon OS Switch 2 (`NX2`) TIPC `am::IGraphicsSupervisor` and sub-interfaces (`#![forbid(unsafe_code)]`).
 //!
 //! Implements the Switch 2 graphics supervisor protocol (`ISelfController::GetGraphicsSupervisor`):
 //! - [`GraphicsSupervisor`] (`am::IGraphicsSupervisor`): bootstrap (`4`, `11`, `101`, `126`),
@@ -1264,7 +1264,10 @@ impl GraphicsSupervisor {
         if req.copy_handles.len() != 1 || req.raw_in.len() != 48 {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
         }
-        if !matches!(req.copy_handles.first(), Some(ResolvedHandle::CurrentProcess)) {
+        if !matches!(
+            req.copy_handles.first(),
+            Some(ResolvedHandle::CurrentProcess)
+        ) {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
         }
         if self.phase != BootstrapPhase::Created {
@@ -1296,7 +1299,10 @@ impl GraphicsSupervisor {
         if req.copy_handles.len() != 1 || !req.raw_in.is_empty() {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
         }
-        if !matches!(req.copy_handles.first(), Some(ResolvedHandle::CurrentProcess)) {
+        if !matches!(
+            req.copy_handles.first(),
+            Some(ResolvedHandle::CurrentProcess)
+        ) {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_HANDLE);
         }
         if self.phase != BootstrapPhase::Initialized {
@@ -2066,7 +2072,7 @@ impl GraphicsSupervisor {
             if self.video_decoder_initialized {
                 let mut pref = [0; 16];
                 for (i, w) in pref.iter_mut().enumerate() {
-                    *w = read_u32_le(req.raw_in, i * 4).unwrap_or_default();
+                    *w = read_u32_le(req.raw_in, i.saturating_mul(4)).unwrap_or_default();
                 }
                 if let Some(layout) = ImageLayout::from_preference(
                     &pref,
@@ -2122,9 +2128,9 @@ impl GraphicsSupervisor {
                 {
                     let pool_id = self.next_native_image_id;
                     let img_size = if is_chat {
-                        let width = u64::from((pref[2] & 0xfff0) + 16);
-                        let height = u64::from(((pref[2] >> 16) & 0xff80) + 128);
-                        (width * height * 4).max(4096)
+                        let width = u64::from((pref[2] & 0xfff0).saturating_add(16));
+                        let height = u64::from(((pref[2] >> 16) & 0xff80).saturating_add(128));
+                        width.saturating_mul(height).saturating_mul(4).max(4096)
                     } else if let Some(layout) = ImageLayout::from_preference(&pref, count) {
                         u64::from(layout.image_bytes)
                     } else {
@@ -2430,10 +2436,7 @@ impl ServiceHandler for GraphicsSupervisor {
             }
             1111 => {
                 if req.raw_in.len() != 4
-                    || !matches!(
-                        read_u32_le(req.raw_in, 0),
-                        Some(0 | 0x11E | 0x13C | 0x178)
-                    )
+                    || !matches!(read_u32_le(req.raw_in, 0), Some(0 | 0x11E | 0x13C | 0x178))
                 {
                     IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION)
                 } else if self.phase == BootstrapPhase::Ready {
@@ -2928,7 +2931,9 @@ impl Vi2Session {
                         .lock()
                         .ok()
                         .and_then(|nv| nv.syncpoints().read_allocated(sp_id))
-                        .is_some_and(|cur| is_syncpoint_wait_satisfied(cur, u64::from(sp_val), false)),
+                        .is_some_and(|cur| {
+                            is_syncpoint_wait_satisfied(cur, u64::from(sp_val), false)
+                        }),
                 };
                 if !complete {
                     continue;
@@ -2997,13 +3002,21 @@ impl Vi2Session {
         IpcResponse::ok()
     }
 
-    fn handle_close_display(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_close_display(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         if req.raw_in.len() != 8 {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
         }
         let name = read_u64_le(req.raw_in, 0).unwrap_or(0);
         if let Some(player) = player_display_index(name) {
-            let refs = self.player_display_references.get(player).copied().unwrap_or(0);
+            let refs = self
+                .player_display_references
+                .get(player)
+                .copied()
+                .unwrap_or(0);
             if refs == 0 {
                 return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
             }
@@ -3190,7 +3203,11 @@ impl Vi2Session {
             let Ok(reg) = self.images.lock() else {
                 return ResultCode::KERNEL_INVALID_STATE;
             };
-            let Some(img) = reg.images.iter().find(|i| i.id == image_id && i.window_pool) else {
+            let Some(img) = reg
+                .images
+                .iter()
+                .find(|i| i.id == image_id && i.window_pool)
+            else {
                 return ResultCode::KERNEL_NOT_FOUND;
             };
             let backing = reg
@@ -3389,7 +3406,9 @@ impl ServiceHandler for Vi2Session {
                         *slot = Some(h);
                         tipc_result_with_move_handle(ResultCode::SUCCESS, Some(h))
                     }
-                    Err(_) => tipc_result_with_move_handle(ResultCode::KERNEL_OUT_OF_RESOURCE, None),
+                    Err(_) => {
+                        tipc_result_with_move_handle(ResultCode::KERNEL_OUT_OF_RESOURCE, None)
+                    }
                 }
             }
             32 => {
@@ -3538,10 +3557,9 @@ impl ServiceHandler for Vi2Session {
                 let matched = token != 0
                     && name == DEFAULT_DISPLAY_NAME_U64
                     && display_name == name
-                    && self
-                        .client_states
-                        .iter()
-                        .any(|s| s.token == token && s.display.is_some() && s.display == self.default_display);
+                    && self.client_states.iter().any(|s| {
+                        s.token == token && s.display.is_some() && s.display == self.default_display
+                    });
                 if !matched {
                     IpcResponse::err(ResultCode::KERNEL_NOT_FOUND)
                 } else if self.default_endpoint.is_some() {
@@ -3694,12 +3712,20 @@ impl ServiceHandler for Vi2Session {
                 }
                 let token = read_u64_le(req.raw_in, 0).unwrap_or(0);
                 let name = read_u64_le(req.raw_in, 8).unwrap_or(0);
-                let Some(st) = self.client_states.iter_mut().find(|s| token != 0 && s.token == token)
+                let Some(st) = self
+                    .client_states
+                    .iter_mut()
+                    .find(|s| token != 0 && s.token == token)
                 else {
                     return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
                 };
                 if let Some(player) = player_display_index(name) {
-                    if self.player_display_references.get(player).copied().unwrap_or(0) == 0
+                    if self
+                        .player_display_references
+                        .get(player)
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
                         || st.display.is_some()
                     {
                         return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -3761,7 +3787,11 @@ impl ServiceHandler for Vi2Session {
                 if !is_known_vi2_display_name(name) {
                     return IpcResponse::err(VI_ERR_NOT_FOUND);
                 }
-                if self.request_group_monitors.get(idx).is_some_and(Option::is_some) {
+                if self
+                    .request_group_monitors
+                    .get(idx)
+                    .is_some_and(Option::is_some)
+                {
                     return IpcResponse::err(VI_ERR_INVALID_STATE);
                 }
                 if let Some(m) = self.request_group_monitors.get_mut(idx) {
@@ -3815,7 +3845,9 @@ impl ServiceHandler for Vi2Session {
                 let value = read_u64_le(req.raw_in, 8).unwrap_or(0);
                 let mask = read_u64_le(req.raw_in, 16).unwrap_or(0);
                 let bit63 = 1u64 << 63;
-                if name == DEFAULT_DISPLAY_NAME_U64 && mask == bit63 && (value == 0 || value == bit63)
+                if name == DEFAULT_DISPLAY_NAME_U64
+                    && mask == bit63
+                    && (value == 0 || value == bit63)
                 {
                     IpcResponse::ok()
                 } else {
@@ -3946,8 +3978,8 @@ impl ServiceHandler for GpuSession {
                 } else {
                     ResultCode::KERNEL_INVALID_COMBINATION
                 };
-                let max_idx = u32::try_from(MAX_GPU_NOTIFICATION_EVENTS.saturating_sub(1))
-                    .unwrap_or(63);
+                let max_idx =
+                    u32::try_from(MAX_GPU_NOTIFICATION_EVENTS.saturating_sub(1)).unwrap_or(63);
                 let mut raw = Vec::with_capacity(8);
                 push_u32(&mut raw, 0);
                 push_u32(&mut raw, max_idx);
@@ -4207,7 +4239,11 @@ impl GpuWorker {
         }
     }
 
-    fn handle_create_gpu_memory(&mut self, ctx: &IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_create_gpu_memory(
+        &mut self,
+        ctx: &IpcContext<'_>,
+        req: &IpcRequest<'_>,
+    ) -> IpcResponse {
         let mut out_id = 0u32;
         let mut rc = ResultCode::KERNEL_INVALID_COMBINATION;
         if req.raw_in.len() == 24 {
@@ -4348,8 +4384,14 @@ impl GpuWorker {
                         if let (Ok(as_fd), Ok(reg)) = (i32::try_from(as_id), self.registry.lock())
                             && let Ok(mut nv) = reg.nvdrv_state.lock()
                         {
-                            if nv.as_map_native_4k(as_fd, mem_id, begin, mem_offset, size, kind.backend)
-                                == NvResult::Success
+                            if nv.as_map_native_4k(
+                                as_fd,
+                                mem_id,
+                                begin,
+                                mem_offset,
+                                size,
+                                kind.backend,
+                            ) == NvResult::Success
                             {
                                 self.mappings.push(GpuWorkerMapping {
                                     as_id,
@@ -4442,7 +4484,8 @@ impl GpuWorker {
                 rc = ResultCode::KERNEL_NOT_FOUND;
                 if let Some(i) = pos
                     && let Some(mapping) = self.mappings.get(i).copied()
-                    && let (Ok(as_fd), Ok(reg)) = (i32::try_from(mapping.as_id), self.registry.lock())
+                    && let (Ok(as_fd), Ok(reg)) =
+                        (i32::try_from(mapping.as_id), self.registry.lock())
                     && let Ok(mut nv) = reg.nvdrv_state.lock()
                 {
                     if nv.as_unmap_native_4k(as_fd, mapping.address, mapping.size)
@@ -4728,7 +4771,9 @@ impl ServiceHandler for EventSupervisor {
                         self.events.push(ev);
                         tipc_result_with_move_handle(ResultCode::SUCCESS, Some(ev))
                     }
-                    Err(_) => tipc_result_with_move_handle(ResultCode::KERNEL_OUT_OF_RESOURCE, None),
+                    Err(_) => {
+                        tipc_result_with_move_handle(ResultCode::KERNEL_OUT_OF_RESOURCE, None)
+                    }
                 }
             }
             103 => {
@@ -4914,12 +4959,12 @@ impl ServiceHandler for VideoContext {
     }
 }
 
-mod video;
 #[cfg(test)]
 mod tests_video;
+mod video;
 use viberden_video_core::layout::ImageLayout;
-pub(crate) use video::{PendingVideo, VideoWait};
 use video::VideoCodec;
+pub(crate) use video::{PendingVideo, VideoWait};
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};

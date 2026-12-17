@@ -253,6 +253,13 @@ A lista canônica e sempre atualizada de subcomandos e flags é impressa por `vi
 `--dump-failed-shaders <dir>`, `--control-pipe <path>`, `--gamepad off|auto|0..3`,
 `--gamepad-layout nintendo|xbox` e `--frame-tcp <ip:port>`.
 
+**Decodificação de vídeo (`viberden-video-dec`):** o crate liga um `FFmpeg` estático (libavcodec com
+libdav1d) apontado por `VIBERDEN_FFMPEG_DIR` (pastas `include/` e `lib/` com `avcodec`, `swresample` e
+`avutil`; hoje a build 9.0.2 `Takoroka/ffmpeg-av1` `9.0.2-av1-1` do cache do Vibeden em
+`.cache/cpm/ffmpeg/9.0.2-av1-1-windows-amd64`). Sem a variável o crate compila sem backend e todo
+`Decoder::open` falha com `BackendUnavailable`. Essa build tem H.264, VP8, VP9 e AV1, mas não HEVC nem
+MPEG-4 Part 2 (`CodecUnavailable`).
+
 **Diretórios de usuário e configuração unificados (GUI ↔ CLI):** resolvidos por `viberden-session::paths::UserDataDirs`
 na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) → `%APPDATA%\VibeRden`
 (Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). `viberden-cli run` lê

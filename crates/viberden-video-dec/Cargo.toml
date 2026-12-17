@@ -1,0 +1,19 @@
+[package]
+name = "viberden-video-dec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FFI island over libavcodec (with libdav1d) for guest video decoding"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"
+
+[lints]
+workspace = true
+
+[package.metadata.viberden]
+layer = "unsafe-island"

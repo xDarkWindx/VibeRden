@@ -2866,6 +2866,13 @@ name = "viberden-types"
 version = "0.1.0"
 
 [[package]]
+name = "viberden-video-dec"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

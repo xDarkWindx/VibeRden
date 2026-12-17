@@ -70,8 +70,8 @@ H.264 1000-loop with two images; release after EOS with no new packets; last fra
 with real dimensions; full input queue resubmission; Stop during async decode; late frames of
 the previous generation; 1440p60 AV1 with per-stage timing (decode, convert, swizzle, publish).
 
-## Open decision
+## Decoder backend (decided)
 
-Decoder backend (see the session reply): FFmpeg (libavcodec + libdav1d) as a pinned prebuilt
-LGPL/GPL build behind `viberden-video-dec`, versus per-codec crates. Coverage of all six codecs
-points to FFmpeg.
+FFmpeg 9.0.2 static (libavcodec + libdav1d) behind `viberden-video-dec`, selected with
+`VIBERDEN_FFMPEG_DIR` (`docs/tools.md` §8). The pinned build lacks HEVC and MPEG-4 Part 2; a
+rebuild with them is needed before Switch 1 NVDEC titles that use those codecs.

@@ -98,7 +98,7 @@ tradução ou política pode depender de Vulkan, janela, OS ou FFI.**
 │   viberden-cpu-dynarmic   ponte FFI C para dynarmic A64 (sem panic em FFI) │
 │   viberden-gpu-vk         Vulkan direto (ash), caches físicos, swapchain   │
 │   viberden-audio-host     (quando entrar) saída de áudio do host           │
-│   viberden-video-dec      (quando entrar) FFI de decodificação (NVDEC)     │
+│   viberden-video-dec      FFI libavcodec/libdav1d (NVDEC, vídeo nativo)    │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 

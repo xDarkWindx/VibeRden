@@ -550,6 +550,43 @@ fn ampere_fragment_bindless_ur_tex_half_alu_bssy_bsync_bra_kill_validates_with_s
 }
 
 #[test]
+fn ampere_fragment_scalar_gpr_bindless_tex_reads_handle_after_b_group() {
+    // FE fs_846d8b433d35323d @0xc7d0: scalar `TEX.B` cube with A=R34, B=R32. The coordinates are
+    // R34, R35, R32 and the handle is the register after the B group (R33, loaded by LDC).
+    let fs_hdr = MaxwellHeader::synthetic_fragment(
+        &[(0, [PixelImap::Perspective; 4])],
+        0x0000_000F,
+        true,
+    );
+    let insns: &[[u32; 4]] = &[
+        enc_ipa(34, 32),
+        enc_ipa(35, 33),
+        enc_ipa(32, 34),
+        // LDC R33, c[9][0x340] (the game's word with Ra = RZ so the offset is static).
+        [0xFF21_7B82, 0x0240_D000, 0x0000_0800, 0x000E_2400],
+        // TEX.B.SCR (scalar, register handle, cube, mask=xyz) R44 / R33 from R34, R32: game word.
+        [0x222C_7361, 0x7800_0020, 0x049E_0721, 0x001F_4A00],
+        enc_mov32i(0, 0),
+        enc_mov32i(1, 0),
+        enc_mov32i(2, 0),
+        enc_mov32i(3, 0),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res = translate_ampere_to_spirv(&stream, &TranslateConfig::default())
+        .expect("scalar GPR-bindless TEX must resolve its handle register");
+    assert!(
+        res.resources
+            .textures_2d
+            .iter()
+            .any(|t| t.cbuf_binding == Some(9) && t.cbuf_byte_offset == 0x340),
+        "textures={:?}",
+        res.resources.textures_2d
+    );
+    assert_spirv_val_passes("ampere_fragment_scalar_gpr_bindless_tex", &res.spirv);
+}
+
+#[test]
 fn ampere_compute_ldg_stg_atomg_lds_sts_ldl_stl_surface_and_loop_validates_with_spirv_val() {
     let insns: &[[u32; 4]] = &[
         // 0: S2R R0 = TID.X (33), S2UR UR6 = CTAID.X (37), R2UR UR7 = R0

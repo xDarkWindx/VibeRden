@@ -211,15 +211,39 @@ impl AmpereLowerCtx<'_> {
                 offset_reg = src_b.saturating_add(1);
             }
         } else if bindless_gpr {
-            for (k, slot) in regs.iter_mut().take(count).enumerate() {
-                let k_u8 = u8::try_from(k).unwrap_or(0);
-                *slot = if k < coord_count {
-                    src_a.saturating_add(k_u8)
+            // The operands follow the bound form's layout (scalar: A pair + B group; vector:
+            // coordinates from A, extras at B) and the handle register follows the last operand
+            // placed in the B group. FE fs_846d8b433d35323d @0xc7d0 (scalar cube): coords
+            // R34,R35,R32 and handle R33 = LDC c[9][...]; @0xc7e0 (vector): coords R28..R30,
+            // handle R36 = B.
+            let b_operands = if scalar {
+                for (k, slot) in regs.iter_mut().take(count).enumerate() {
+                    let k_u8 = u8::try_from(k).unwrap_or(0);
+                    *slot = if count <= 2 {
+                        if k == 0 { src_a } else { src_b }
+                    } else if k < 2 {
+                        src_a.saturating_add(k_u8)
+                    } else {
+                        src_b.saturating_add(k_u8.saturating_sub(2))
+                    };
+                }
+                if count <= 2 {
+                    count.saturating_sub(1)
                 } else {
-                    src_b
-                };
-            }
-            gpr_handle = src_b.saturating_add(u8::from(count > coord_count));
+                    count.saturating_sub(2)
+                }
+            } else {
+                for (k, slot) in regs.iter_mut().take(count).enumerate() {
+                    let k_u8 = u8::try_from(k).unwrap_or(0);
+                    *slot = if k < coord_count {
+                        src_a.saturating_add(k_u8)
+                    } else {
+                        src_b
+                    };
+                }
+                count.saturating_sub(coord_count)
+            };
+            gpr_handle = src_b.saturating_add(u8::try_from(b_operands).unwrap_or(u8::MAX));
         } else if scalar {
             for (k, slot) in regs.iter_mut().take(count).enumerate() {
                 let k_u8 = u8::try_from(k).unwrap_or(0);

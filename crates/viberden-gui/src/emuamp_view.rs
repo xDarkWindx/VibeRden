@@ -101,6 +101,13 @@ pub(crate) enum EmuAmpCommand {
     GameMenu(usize, GameMenuAction),
 }
 
+/// Output of one `EmuAmp` frame: discrete commands plus optional native swapchain rect.
+#[derive(Debug, Default)]
+pub(crate) struct EmuAmpViewOutput {
+    pub(crate) commands: Vec<EmuAmpCommand>,
+    pub(crate) native_video_rect: Option<Rect>,
+}
+
 /// Renders the full `EmuAmp` Winamp-deck interface.
 #[expect(
     clippy::too_many_arguments,
@@ -126,8 +133,9 @@ pub(crate) fn show_emuamp_view(
     live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
     show_console_log: &mut bool,
     status_banner: Option<&str>,
-) -> Vec<EmuAmpCommand> {
+) -> EmuAmpViewOutput {
     let mut actions = Vec::new();
+    let mut native_video_rect = None;
     let surface = ui_res
         .style
         .surface
@@ -200,7 +208,7 @@ pub(crate) fn show_emuamp_view(
                 .inner_margin(Margin::same(2)),
         )
         .show(ctx, |ui| {
-            render_screen_panel(
+            native_video_rect = render_screen_panel(
                 ui,
                 pkg,
                 ui_res,
@@ -221,7 +229,10 @@ pub(crate) fn show_emuamp_view(
             );
         });
 
-    actions
+    EmuAmpViewOutput {
+        commands: actions,
+        native_video_rect,
+    }
 }
 
 #[expect(
@@ -551,11 +562,9 @@ fn render_screen_panel(
     show_console_log: &mut bool,
     status_banner: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
-) {
+) -> Option<Rect> {
     let rect = ui.available_rect_before_wrap();
-    let Some(node) = ui_res.find_node("screen") else {
-        return;
-    };
+    let node = ui_res.find_node("screen")?;
     let inner = paint_panel_shell(ui, rect, pkg, node, assets, None);
     let palette = EmuAmpLibColors::from_resolved(lib_res);
 
@@ -568,7 +577,7 @@ fn render_screen_panel(
         child_ui.add_space(4.0);
     }
     if runner.is_running() || runner.is_stopping() {
-        render_emuamp_running_screen(
+        return render_emuamp_running_screen(
             &mut child_ui,
             runner,
             telemetry,
@@ -579,7 +588,6 @@ fn render_screen_panel(
             palette.focus,
             actions,
         );
-        return;
     }
 
     let total_w = child_ui.available_width();
@@ -634,6 +642,7 @@ fn render_screen_panel(
             actions,
         );
     });
+    None
 }
 
 struct EmuAmpLibColors {
@@ -992,7 +1001,7 @@ fn format_meta_line(meta: &viberden_theme::LibraryMetadata) -> String {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "running screen shows slim telemetry bar plus live framebuffer video or console log"
+    reason = "running screen shows slim telemetry bar plus native/TCP video viewport or console log"
 )]
 fn render_emuamp_running_screen(
     ui: &mut egui::Ui,
@@ -1004,7 +1013,7 @@ fn render_emuamp_running_screen(
     text_col: Color32,
     accent: Color32,
     actions: &mut Vec<EmuAmpCommand>,
-) {
+) -> Option<Rect> {
     ui.horizontal(|ui| {
         let info = if runner.is_stopping() {
             format!("PARANDO: {}...", runner.active_title())
@@ -1053,6 +1062,21 @@ fn render_emuamp_running_screen(
         );
     }
     ui.separator();
+    if runner.is_running() && !*show_console_log && runner.is_using_native_swapchain() {
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(avail.max(Vec2::splat(1.0)), Sense::click());
+        if resp.clicked() {
+            ui.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        }
+        // Dark backing prevents bright flashes during resize transitions while Vulkan owns the surface.
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_rgb(0x08, 0x09, 0x0C));
+        return Some(rect);
+    }
     if runner.is_running()
         && !*show_console_log
         && let Some((tex, size)) = live_texture
@@ -1077,6 +1101,7 @@ fn render_emuamp_running_screen(
                 }
             });
     }
+    None
 }
 
 #[expect(

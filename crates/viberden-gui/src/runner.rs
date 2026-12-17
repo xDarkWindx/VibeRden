@@ -22,7 +22,9 @@ use viberden_types::Platform;
 
 const MAX_LOG_LINES: usize = 500;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
+const VRTM_MAGIC: &[u8; 4] = b"VRTM";
 const VRFR_HEADER_SIZE: usize = 36;
+const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 const VRIN_MAGIC: &[u8; 4] = b"VRIN";
 const VRIN_PACKET_SIZE: usize = 28;
 const MAX_VIDEO_WIDTH: usize = 3840;
@@ -234,11 +236,13 @@ impl RollingPerfWindow {
     }
 }
 
-/// Real-time telemetry snapshot populated from incoming `VRFR` frame headers.
+/// Real-time telemetry snapshot populated from incoming `VRFR` / `VRTM` stream headers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveTelemetry {
     /// Monotonic presented frame number (`0` before first frame).
     pub(crate) frame_num: u64,
+    /// Cumulative CPU step count reported by `viberden-cli`.
+    pub(crate) steps: u64,
     /// Last presented frame width.
     pub(crate) width: u32,
     /// Last presented frame height.
@@ -274,6 +278,7 @@ struct PendingLaunch {
     dlc_path: Option<PathBuf>,
     settings: GuiSettings,
     runtime: RuntimeSettings,
+    present_hwnd: Option<u64>,
     egui_ctx: egui::Context,
 }
 
@@ -364,8 +369,9 @@ pub(crate) struct CliRunner {
     active_log_file: Option<PathBuf>,
     /// Set right before a hard kill so the exit watcher does not report it as a crash.
     killed_by_gui: Arc<AtomicBool>,
-    /// Signals the active `VRFR` TCP receiver thread to exit cleanly.
+    /// Signals the active `VRFR` / `VRTM` TCP receiver thread to exit cleanly.
     receiver_stop: Arc<AtomicBool>,
+    using_native_swapchain: bool,
     egui_ctx: Option<egui::Context>,
 }
 
@@ -492,6 +498,7 @@ impl Default for CliRunner {
             active_log_file: None,
             killed_by_gui: Arc::new(AtomicBool::new(false)),
             receiver_stop: Arc::new(AtomicBool::new(false)),
+            using_native_swapchain: false,
             egui_ctx: None,
         }
     }
@@ -508,6 +515,12 @@ impl CliRunner {
     #[must_use]
     pub(crate) const fn is_stopping(&self) -> bool {
         matches!(self.status, RunStatus::Stopping { .. })
+    }
+
+    /// Returns true when the active session presents directly into the GUI child `HWND` swapchain.
+    #[must_use]
+    pub(crate) const fn is_using_native_swapchain(&self) -> bool {
+        self.using_native_swapchain
     }
 
     /// Returns elapsed active seconds (0 when idle).
@@ -585,6 +598,7 @@ impl CliRunner {
                 self.push_error_line(&err);
             }
             self.status = RunStatus::Idle;
+            self.using_native_swapchain = false;
             if let Some(pending) = self.pending_launch.take() {
                 self.launch_immediate(pending);
                 return;
@@ -626,6 +640,7 @@ impl CliRunner {
             self.receiver_stop.store(true, Ordering::Release);
             self.input_mailbox.close();
             self.active_control_pipe = None;
+            self.using_native_swapchain = false;
             self.rx = None;
             self.started_at = None;
         }
@@ -636,11 +651,12 @@ impl CliRunner {
         self.push_line(format!("[ERRO] {msg}"));
     }
 
-    /// Launches `viberden-cli run ...` with loopback `VRFR` video streaming and Wave 16/17/27 flags.
+    /// Launches `viberden-cli run ...` with native `--present-hwnd` + `--input-tcp` when
+    /// `present_hwnd` is `Some` (non-zero), or loopback `--frame-tcp` fallback otherwise.
     /// If a previous session is still running or stopping, queues the launch until the async stop finishes.
     #[expect(
         clippy::too_many_arguments,
-        reason = "launch takes target path, optional auto-associated update/DLC paths, GUI/runtime settings, and egui context"
+        reason = "launch takes target path, optional update/DLC paths, GUI/runtime settings, optional child HWND, and egui context"
     )]
     pub(crate) fn launch(
         &mut self,
@@ -650,6 +666,7 @@ impl CliRunner {
         dlc_path: Option<&Path>,
         settings: &GuiSettings,
         runtime: &RuntimeSettings,
+        present_hwnd: Option<u64>,
         egui_ctx: &egui::Context,
     ) {
         let req = PendingLaunch {
@@ -659,6 +676,7 @@ impl CliRunner {
             dlc_path: dlc_path.map(Path::to_path_buf),
             settings: settings.clone(),
             runtime: runtime.clone(),
+            present_hwnd,
             egui_ctx: egui_ctx.clone(),
         };
         if self.is_stopping() {
@@ -746,8 +764,11 @@ impl CliRunner {
         let killed_by_gui = Arc::clone(&self.killed_by_gui);
         let cancel_spawn = Arc::clone(&self.receiver_stop);
         let exit_log = log_file.clone();
+        let active_hwnd = req.present_hwnd.filter(|&h| h != 0);
+        self.using_native_swapchain = active_hwnd.is_some();
         let extras = CliLaunchExtras {
             frame_tcp,
+            present_hwnd: active_hwnd,
             default_sd_dir: default_sd,
             max_steps: None,
             log_file,
@@ -803,6 +824,7 @@ impl CliRunner {
         const GRACEFUL_QUIT_POLL_MS: u64 = 25;
 
         self.pending_launch = None;
+        self.using_native_swapchain = false;
         self.receiver_stop.store(true, Ordering::Release);
         self.input_mailbox.close();
         self.last_input = ControllerInputState::default();
@@ -888,6 +910,7 @@ impl CliRunner {
         &mut self,
         settings: &GuiSettings,
         runtime: &RuntimeSettings,
+        present_hwnd: Option<u64>,
         egui_ctx: &egui::Context,
     ) {
         if let Some((title, path, update_path, dlc_path)) = self.last_target.clone() {
@@ -898,6 +921,7 @@ impl CliRunner {
                 dlc_path.as_deref(),
                 settings,
                 runtime,
+                present_hwnd,
                 egui_ctx,
             );
         }
@@ -1160,6 +1184,34 @@ fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "updates all live telemetry fields under a single mutex acquisition"
+)]
+fn update_live_telemetry(
+    telemetry: &Arc<Mutex<LiveTelemetry>>,
+    frame_num: u64,
+    steps: u64,
+    width: u32,
+    height: u32,
+    fps: f32,
+    frametime_ms: f32,
+    draws_3d: u32,
+    clears_3d: u32,
+) {
+    if let Ok(mut t) = telemetry.lock() {
+        t.frame_num = frame_num;
+        t.steps = steps;
+        t.width = width;
+        t.height = height;
+        t.fps = fps;
+        t.frametime_ms = frametime_ms;
+        t.draws_3d = draws_3d;
+        t.clears_3d = clears_3d;
+        t.perf_window.push(fps, frametime_ms);
+    }
+}
+
 fn receive_vrfr_stream<R: Read>(
     stream: &mut R,
     latest_frame: &Arc<Mutex<Option<egui::ColorImage>>>,
@@ -1172,12 +1224,43 @@ fn receive_vrfr_stream<R: Read>(
     let mut rgba_buf: Vec<u8> = Vec::new();
     let mut local_recycle: Option<Vec<egui::Color32>> = None;
     let mut last_frame_at: Option<Instant> = None;
+    let mut last_telemetry_repaint: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         if !read_exact_resilient(stream, &mut hdr_buf, stop) {
             break;
         }
-        let Some((width, height, frame_num, _steps, draws_3d, clears_3d)) =
+        // Zero-pixel `VRTM` telemetry header: 0 payload bytes, 0 heap allocations, 0 ColorImage uploads.
+        if let Some((width, height, frame_num, steps, draws_3d, clears_3d)) =
+            decode_vrtm_header(&hdr_buf)
+        {
+            let now = Instant::now();
+            let (fps, frametime_ms) = last_frame_at.map_or((0.0, 0.0), |prev| {
+                compute_frame_timing(now.saturating_duration_since(prev).as_secs_f32())
+            });
+            last_frame_at = Some(now);
+            update_live_telemetry(
+                telemetry,
+                frame_num,
+                steps,
+                width,
+                height,
+                fps,
+                frametime_ms,
+                draws_3d,
+                clears_3d,
+            );
+            let should_repaint = last_telemetry_repaint.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= TELEMETRY_REPAINT_INTERVAL
+            });
+            if should_repaint {
+                last_telemetry_repaint = Some(now);
+                egui_ctx.request_repaint();
+            }
+            continue;
+        }
+
+        let Some((width, height, frame_num, steps, draws_3d, clears_3d)) =
             decode_vrfr_header(&hdr_buf)
         else {
             break;
@@ -1211,16 +1294,17 @@ fn receive_vrfr_stream<R: Read>(
             local_recycle = Some(old.pixels);
         }
 
-        if let Ok(mut t) = telemetry.lock() {
-            t.frame_num = frame_num;
-            t.width = u32::try_from(width).unwrap_or(0);
-            t.height = u32::try_from(height).unwrap_or(0);
-            t.fps = fps;
-            t.frametime_ms = frametime_ms;
-            t.draws_3d = draws_3d;
-            t.clears_3d = clears_3d;
-            t.perf_window.push(fps, frametime_ms);
-        }
+        update_live_telemetry(
+            telemetry,
+            frame_num,
+            steps,
+            u32::try_from(width).unwrap_or(0),
+            u32::try_from(height).unwrap_or(0),
+            fps,
+            frametime_ms,
+            draws_3d,
+            clears_3d,
+        );
         egui_ctx.request_repaint();
     }
 }
@@ -1281,6 +1365,19 @@ fn compute_frame_timing(elapsed_secs: f32) -> (f32, f32) {
     let fps = (1.0 / clamped_secs).min(999.9);
     let frametime_ms = clamped_secs * 1000.0;
     (fps, frametime_ms)
+}
+
+fn decode_vrtm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u64, u64, u32, u32)> {
+    if bytes.get(0..4) != Some(VRTM_MAGIC.as_slice()) {
+        return None;
+    }
+    let width = read_le_u32(bytes, 4)?;
+    let height = read_le_u32(bytes, 8)?;
+    let frame_num = read_le_u64(bytes, 12)?;
+    let steps = read_le_u64(bytes, 20)?;
+    let draws_3d = read_le_u32(bytes, 28)?;
+    let clears_3d = read_le_u32(bytes, 32)?;
+    Some((width, height, frame_num, steps, draws_3d, clears_3d))
 }
 
 fn decode_vrfr_header(
@@ -1358,6 +1455,8 @@ fn ensure_default_sd_dir(settings: &GuiSettings, user_dirs: &UserDataDirs) -> Op
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CliLaunchExtras {
     pub(crate) frame_tcp: Option<SocketAddr>,
+    /// Native Win32 child `HWND` value for zero-copy Vulkan swapchain presentation.
+    pub(crate) present_hwnd: Option<u64>,
     pub(crate) default_sd_dir: Option<PathBuf>,
     pub(crate) max_steps: Option<u64>,
     pub(crate) log_file: Option<PathBuf>,
@@ -1595,17 +1694,24 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
-    append_runtime_cli_args(
-        &mut args,
-        runtime,
-        supports_mods,
-        extras.frame_tcp.is_some(),
-    );
+    let native_hwnd = extras.present_hwnd.filter(|&h| h != 0);
+    let has_live_present = native_hwnd.is_some() || extras.frame_tcp.is_some();
+    append_runtime_cli_args(&mut args, runtime, supports_mods, has_live_present);
     if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
     }
-    if let Some(addr) = extras.frame_tcp {
+    if let Some(hwnd) = native_hwnd {
+        args.push(OsString::from("--present-hwnd"));
+        args.push(OsString::from(hwnd.to_string()));
+        if let Some(addr) = extras.frame_tcp {
+            args.push(OsString::from("--input-tcp"));
+            args.push(OsString::from(addr.to_string()));
+            // GUI owns native XInput + remappable keyboard and streams authoritative VRIN over TCP.
+            args.push(OsString::from("--gamepad"));
+            args.push(OsString::from("off"));
+        }
+    } else if let Some(addr) = extras.frame_tcp {
         args.push(OsString::from("--frame-tcp"));
         args.push(OsString::from(addr.to_string()));
         // GUI owns native XInput + remappable keyboard and streams authoritative VRIN over TCP.
@@ -2655,6 +2761,7 @@ mod tests {
             None,
             &gui_settings,
             &RuntimeSettings::default(),
+            None,
             &egui::Context::default(),
         );
         if cfg!(windows) {
@@ -3289,5 +3396,120 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("simulated log write error"))
         );
+    }
+
+    #[test]
+    fn build_cli_run_args_native_swapchain_emits_present_hwnd_and_input_tcp_without_frame_tcp() {
+        let dir = make_test_dir("native-swapchain-args");
+        let nro = dir.join("demo.nro");
+        fs::write(&nro, b"NRO0").unwrap();
+        let settings = GuiSettings::default();
+        let runtime = RuntimeSettings::default();
+        let addr: SocketAddr = "127.0.0.1:45678".parse().unwrap();
+
+        let has_pair = |args: &[OsString], flag: &str, val: &str| {
+            args.windows(2).any(|w| w[0] == flag && w[1] == val)
+        };
+
+        // Native swapchain active: emits `--present-hwnd 4660` + `--input-tcp` + `--gamepad off`, omits `--frame-tcp`.
+        let native_extras = CliLaunchExtras {
+            frame_tcp: Some(addr),
+            present_hwnd: Some(0x1234),
+            ..CliLaunchExtras::default()
+        };
+        let native_args = build_cli_run_args(&nro, &settings, &runtime, &native_extras);
+        assert!(has_pair(&native_args, "--present-hwnd", "4660"));
+        assert!(has_pair(&native_args, "--input-tcp", "127.0.0.1:45678"));
+        assert!(has_pair(&native_args, "--gamepad", "off"));
+        assert!(has_pair(&native_args, "--present-filter", "bilinear"));
+        assert!(!native_args.contains(&OsString::from("--frame-tcp")));
+
+        // Fallback (`present_hwnd: None` or `Some(0)`): emits `--frame-tcp` and omits `--present-hwnd` / `--input-tcp`.
+        for fallback_hwnd in [None, Some(0)] {
+            let fallback_extras = CliLaunchExtras {
+                frame_tcp: Some(addr),
+                present_hwnd: fallback_hwnd,
+                ..CliLaunchExtras::default()
+            };
+            let fallback_args = build_cli_run_args(&nro, &settings, &runtime, &fallback_extras);
+            assert!(has_pair(&fallback_args, "--frame-tcp", "127.0.0.1:45678"));
+            assert!(has_pair(&fallback_args, "--gamepad", "off"));
+            assert!(!fallback_args.contains(&OsString::from("--present-hwnd")));
+            assert!(!fallback_args.contains(&OsString::from("--input-tcp")));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receive_vrfr_stream_handles_zero_pixel_vrtm_telemetry_without_allocating_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let latest_frame = Arc::new(Mutex::new(None));
+        let recycle_pixels = Arc::new(Mutex::new(None));
+        let telemetry = Arc::new(Mutex::new(LiveTelemetry::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let egui_ctx = egui::Context::default();
+
+        let lf_bg = Arc::clone(&latest_frame);
+        let rp_bg = Arc::clone(&recycle_pixels);
+        let tel_bg = Arc::clone(&telemetry);
+        let stop_bg = Arc::clone(&stop);
+        let ctx_bg = egui_ctx.clone();
+        let receiver = thread::spawn(move || {
+            let (mut srv, _) = listener.accept().unwrap();
+            srv.set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            receive_vrfr_stream(&mut srv, &lf_bg, &rp_bg, &tel_bg, &stop_bg, &ctx_bg);
+        });
+
+        let make_vrtm =
+            |w: u32, h: u32, frame_idx: u64, steps: u64, draws: u32, clears: u32| -> [u8; 36] {
+                let mut hdr = [0u8; VRFR_HEADER_SIZE];
+                copy_bytes(&mut hdr, 0, VRTM_MAGIC);
+                copy_bytes(&mut hdr, 4, &w.to_le_bytes());
+                copy_bytes(&mut hdr, 8, &h.to_le_bytes());
+                copy_bytes(&mut hdr, 12, &frame_idx.to_le_bytes());
+                copy_bytes(&mut hdr, 20, &steps.to_le_bytes());
+                copy_bytes(&mut hdr, 28, &draws.to_le_bytes());
+                copy_bytes(&mut hdr, 32, &clears.to_le_bytes());
+                hdr
+            };
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(&make_vrtm(1280, 720, 1, 250_000, 12, 2))
+            .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        client
+            .write_all(&make_vrtm(1920, 1080, 2, 500_000, 34, 5))
+            .unwrap();
+
+        let mut observed = false;
+        for _ in 0..100 {
+            let snap = telemetry.lock().unwrap().clone();
+            if snap.frame_num == 2 {
+                assert_eq!(snap.width, 1920);
+                assert_eq!(snap.height, 1080);
+                assert_eq!(snap.steps, 500_000);
+                assert_eq!(snap.draws_3d, 34);
+                assert_eq!(snap.clears_3d, 5);
+                assert!(snap.fps > 0.0, "second VRTM packet must populate live FPS");
+                assert!(snap.frametime_ms > 0.0);
+                assert_eq!(snap.perf_window.summary().sample_count, 1);
+                observed = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(observed, "VRTM telemetry packets must update LiveTelemetry");
+        assert!(
+            latest_frame.lock().unwrap().is_none(),
+            "VRTM must never allocate or publish a ColorImage frame"
+        );
+
+        stop.store(true, Ordering::Release);
+        receiver.join().unwrap();
+        drop(client);
     }
 }

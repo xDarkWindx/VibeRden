@@ -34,6 +34,7 @@ use crate::settings_ui::{
     show_settings_window, sync_linked_layers, ui_palette_choices,
 };
 use crate::standard_view::{StandardCommand, show_standard_view};
+use crate::win32_viewport::{Win32ChildViewport, egui_rect_to_physical};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThemeResolveKey {
@@ -177,6 +178,8 @@ pub(crate) struct VibeRdenApp {
     /// Runtime settings the running title was launched with (per-game overlay applied), reused
     /// by restart so it keeps the same configuration.
     active_runtime: Option<RuntimeSettings>,
+    /// Focusless Win32 child `HWND` hosting `viberden-cli`'s direct Vulkan swapchain surface.
+    native_viewport: Option<Win32ChildViewport>,
 }
 
 impl std::fmt::Debug for VibeRdenApp {
@@ -262,6 +265,31 @@ impl VibeRdenApp {
             diagnostics,
             game_props: GamePropsWindow::default(),
             active_runtime: None,
+            native_viewport: None,
+        }
+    }
+
+    fn ensure_native_viewport(&mut self) -> Option<u64> {
+        if self.native_viewport.is_none() {
+            self.native_viewport = Win32ChildViewport::try_create_for_current_thread();
+        }
+        self.native_viewport
+            .as_ref()
+            .map(Win32ChildViewport::hwnd_u64)
+            .filter(|&h| h != 0)
+    }
+
+    fn sync_native_viewport(&mut self, ctx: &egui::Context, video_rect: Option<egui::Rect>) {
+        let popup_open = ctx.memory(egui::Memory::any_popup_open);
+        let phys_rect = video_rect.and_then(|r| egui_rect_to_physical(r, ctx.pixels_per_point()));
+        let visible = self.runner.is_running()
+            && self.runner.is_using_native_swapchain()
+            && !self.show_console_log
+            && !self.settings_open
+            && !popup_open
+            && phys_rect.is_some();
+        if let Some(ref mut vp) = self.native_viewport {
+            vp.sync(phys_rect.unwrap_or_default(), visible);
         }
     }
 
@@ -322,6 +350,8 @@ impl VibeRdenApp {
         self.live_texture = None;
         self.last_uploaded_image = None;
         self.show_console_log = false;
+        self.game_props = GamePropsWindow::default();
+        let present_hwnd = self.ensure_native_viewport();
         self.runner.launch(
             &game.title,
             &game.path,
@@ -329,6 +359,7 @@ impl VibeRdenApp {
             game.dlc_path.as_deref(),
             &self.settings,
             &runtime,
+            present_hwnd,
             ctx,
         );
         self.active_runtime = Some(runtime);
@@ -436,7 +467,9 @@ impl VibeRdenApp {
             self.live_texture = None;
             self.last_uploaded_image = None;
             self.show_console_log = false;
+            self.game_props = GamePropsWindow::default();
             self.active_runtime = None;
+            let present_hwnd = self.ensure_native_viewport();
             self.runner.launch(
                 &title,
                 &path,
@@ -444,6 +477,7 @@ impl VibeRdenApp {
                 None,
                 &self.settings,
                 &self.runtime_settings,
+                present_hwnd,
                 ctx,
             );
         }
@@ -531,7 +565,9 @@ impl VibeRdenApp {
     fn poll_live_input_and_video(&mut self, ctx: &egui::Context) -> String {
         self.runner.poll();
         let mut consumed_frame = false;
-        if let Some(image) = self.runner.take_latest_frame() {
+        if !self.runner.is_using_native_swapchain()
+            && let Some(image) = self.runner.take_latest_frame()
+        {
             consumed_frame = true;
             let size = image.size;
             let arc_image = Arc::new(image);
@@ -606,7 +642,9 @@ impl VibeRdenApp {
                         .active_runtime
                         .clone()
                         .unwrap_or_else(|| self.runtime_settings.clone());
-                    self.runner.restart(&self.settings, &runtime, ctx);
+                    let present_hwnd = self.ensure_native_viewport();
+                    self.runner
+                        .restart(&self.settings, &runtime, present_hwnd, ctx);
                 }
                 EmuAmpCommand::StopGame => {
                     self.live_texture = None;
@@ -643,7 +681,9 @@ impl VibeRdenApp {
                         .active_runtime
                         .clone()
                         .unwrap_or_else(|| self.runtime_settings.clone());
-                    self.runner.restart(&self.settings, &runtime, ctx);
+                    let present_hwnd = self.ensure_native_viewport();
+                    self.runner
+                        .restart(&self.settings, &runtime, present_hwnd, ctx);
                 }
                 StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 StandardCommand::GameMenu(idx, action) => {
@@ -656,6 +696,7 @@ impl VibeRdenApp {
 
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _ = self.ensure_native_viewport();
         let input_label = self.poll_live_input_and_video(ctx);
         let telemetry = self.runner.telemetry();
 
@@ -674,8 +715,8 @@ impl eframe::App for VibeRdenApp {
         }
 
         let use_emuamp = self.settings.ui_theme == "emuamp" && self.catalog.get("emuamp").is_some();
-        if use_emuamp {
-            let commands = if let (Some(emu_pkg), Some(layers)) =
+        let video_rect = if use_emuamp {
+            let out = if let (Some(emu_pkg), Some(layers)) =
                 (self.catalog.get("emuamp"), self.layer_cache.current())
             {
                 show_emuamp_view(
@@ -700,11 +741,12 @@ impl eframe::App for VibeRdenApp {
                     self.status_banner.as_deref(),
                 )
             } else {
-                Vec::new()
+                crate::emuamp_view::EmuAmpViewOutput::default()
             };
-            self.handle_emuamp_commands(ctx, commands);
+            self.handle_emuamp_commands(ctx, out.commands);
+            out.native_video_rect
         } else {
-            let commands = if let Some(layers) = self.layer_cache.current() {
+            let out = if let Some(layers) = self.layer_cache.current() {
                 show_standard_view(
                     ctx,
                     &mut self.settings,
@@ -725,12 +767,14 @@ impl eframe::App for VibeRdenApp {
                     self.status_banner.as_deref(),
                 )
             } else {
-                Vec::new()
+                crate::standard_view::StandardViewOutput::default()
             };
-            self.handle_standard_commands(ctx, commands);
-            // Float overlay ONLY while a game is actively running; when idle it docks in Details.
+            self.handle_standard_commands(ctx, out.commands);
+            // Float overlay ONLY while a game runs in legacy TCP video mode; native swapchain
+            // docks the overlay beside the child HWND to avoid Win32 airspace overlap.
             if self.settings.show_overlay
                 && self.runner.is_running()
+                && !self.runner.is_using_native_swapchain()
                 && let Some(layers) = self.layer_cache.current()
             {
                 let log_badge = self.settings.active_log_badge();
@@ -744,7 +788,8 @@ impl eframe::App for VibeRdenApp {
                     log_badge.as_deref(),
                 );
             }
-        }
+            out.native_video_rect
+        };
 
         let was_settings_open = self.settings_open;
         let cfg_act = show_settings_window(
@@ -783,6 +828,7 @@ impl eframe::App for VibeRdenApp {
         if props.rescan_library {
             self.rescan_library();
         }
+        self.sync_native_viewport(ctx, video_rect);
     }
 }
 

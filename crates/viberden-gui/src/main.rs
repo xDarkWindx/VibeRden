@@ -14,6 +14,7 @@ mod overlay_view;
 mod runner;
 mod settings_ui;
 mod standard_view;
+mod win32_viewport;
 
 use std::io::{self, Write as _};
 use std::process::ExitCode;

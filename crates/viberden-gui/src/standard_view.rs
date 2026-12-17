@@ -32,6 +32,13 @@ pub(crate) enum StandardCommand {
     SaveSettings,
 }
 
+/// Output of one standard-view frame: discrete commands plus optional native swapchain rect.
+#[derive(Debug, Default)]
+pub(crate) struct StandardViewOutput {
+    pub(crate) commands: Vec<StandardCommand>,
+    pub(crate) native_video_rect: Option<egui::Rect>,
+}
+
 struct StdPalette {
     surface: Color32,
     surface_alt: Color32,
@@ -102,8 +109,9 @@ pub(crate) fn show_standard_view(
     live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
     show_console_log: &mut bool,
     status_banner: Option<&str>,
-) -> Vec<StandardCommand> {
+) -> StandardViewOutput {
     let mut actions = Vec::new();
+    let mut native_video_rect = None;
     let pal = StdPalette::from_resolved(ui_resolved, lib_resolved);
 
     render_top_bar(ctx, settings, catalog, search, &pal, &mut actions);
@@ -160,8 +168,11 @@ pub(crate) fn show_standard_view(
                 ui.add_space(6.0);
             }
             if runner.is_running() || runner.is_stopping() {
-                render_runner_panel(
+                native_video_rect = render_runner_panel(
                     ui,
+                    settings,
+                    ov_resolved,
+                    assets,
                     runner,
                     telemetry,
                     input_label,
@@ -173,8 +184,11 @@ pub(crate) fn show_standard_view(
                 return;
             }
             if !runner.log_lines.is_empty() {
-                render_runner_panel(
+                let _ = render_runner_panel(
                     ui,
+                    settings,
+                    ov_resolved,
+                    assets,
                     runner,
                     telemetry,
                     input_label,
@@ -237,7 +251,10 @@ pub(crate) fn show_standard_view(
             }
         });
 
-    actions
+    StandardViewOutput {
+        commands: actions,
+        native_video_rect,
+    }
 }
 
 fn render_top_bar(
@@ -419,10 +436,13 @@ fn render_overlay_pickers(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "runner panel renders telemetry header, live input bar, video surface, and console log"
+    reason = "runner panel renders telemetry header, live input bar, native/TCP video surface, docked overlay, and console log"
 )]
 fn render_runner_panel(
     ui: &mut egui::Ui,
+    settings: &GuiSettings,
+    ov_resolved: &ResolvedOverlay,
+    assets: &ThemeAssetCache,
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
     input_label: &str,
@@ -430,7 +450,8 @@ fn render_runner_panel(
     show_console_log: &mut bool,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
-) {
+) -> Option<egui::Rect> {
+    let mut native_video_rect = None;
     egui::Frame::NONE
         .fill(pal.surface_alt)
         .stroke(Stroke::new(1.0_f32, pal.border))
@@ -483,7 +504,16 @@ fn render_runner_panel(
                 ui.label(RichText::new(hint).size(11.0).color(pal.muted));
             }
             ui.separator();
-            if runner.is_running()
+            if runner.is_running() && !*show_console_log && runner.is_using_native_swapchain() {
+                native_video_rect = Some(render_native_viewport_pane(
+                    ui,
+                    settings,
+                    ov_resolved,
+                    assets,
+                    runner,
+                    telemetry,
+                ));
+            } else if runner.is_running()
                 && !*show_console_log
                 && let Some((tex, size)) = live_texture
             {
@@ -516,6 +546,61 @@ fn render_runner_panel(
                     });
             }
         });
+    native_video_rect
+}
+
+fn render_native_viewport_pane(
+    ui: &mut egui::Ui,
+    settings: &GuiSettings,
+    ov_resolved: &ResolvedOverlay,
+    assets: &ThemeAssetCache,
+    runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+) -> egui::Rect {
+    let pane_h = ui.available_height().max(1.0);
+    if settings.show_overlay {
+        let log_badge = settings.active_log_badge();
+        let mut video_rect = egui::Rect::ZERO;
+        ui.horizontal_top(|ui| {
+            // Dock the themed overlay beside the child HWND instead of floating an egui::Area
+            // on top of it, preventing Win32 airspace overlap.
+            ui.vertical(|ui| {
+                paint_overlay_panel(
+                    ui,
+                    ov_resolved,
+                    assets,
+                    runner.elapsed_secs(),
+                    true,
+                    telemetry,
+                    log_badge.as_deref(),
+                    false,
+                );
+            });
+            ui.add_space(6.0);
+            video_rect = allocate_native_video_canvas(ui, pane_h);
+        });
+        video_rect
+    } else {
+        allocate_native_video_canvas(ui, pane_h)
+    }
+}
+
+fn allocate_native_video_canvas(ui: &mut egui::Ui, pane_height: f32) -> egui::Rect {
+    let avail = ui.available_size();
+    let size = Vec2::new(avail.x.max(1.0), avail.y.max(pane_height).max(1.0));
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        // Clicking the game viewport releases any top-bar TextEdit focus so keyboard play resumes.
+        ui.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+    }
+    // Dark backing prevents bright flashes during resize transitions while Vulkan owns the surface.
+    ui.painter()
+        .rect_filled(rect, 0.0, Color32::from_rgb(0x08, 0x09, 0x0C));
+    rect
 }
 
 #[expect(

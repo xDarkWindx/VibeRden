@@ -1444,12 +1444,7 @@ fn is_block_effectively_terminated(
     bid: BlockId,
     demote_to_helper_invocation: bool,
 ) -> bool {
-    let Some(blk) = program.blocks.iter().find(|b| b.id == bid) else {
-        return false;
-    };
-    blk.insts.last().is_some_and(|n| {
-        n.inst.is_terminator() && !(demote_to_helper_invocation && matches!(n.inst, Inst::Discard))
-    })
+    program.is_block_terminated_for_discard(bid, demote_to_helper_invocation)
 }
 
 pub fn lower_maxwell(

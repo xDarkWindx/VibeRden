@@ -587,6 +587,34 @@ fn ampere_fragment_scalar_gpr_bindless_tex_reads_handle_after_b_group() {
 }
 
 #[test]
+fn ampere_fragment_predicated_demote_kill_branches_to_merge() {
+    // FE fs_e605cb426dbd4953: a predicated KILL lowered as demote must still leave its then-block
+    // with a branch, because OpDemoteToHelperInvocation is not a block terminator.
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let insns: &[[u32; 4]] = &[
+        enc_ipa(0, 32),
+        enc_ipa(1, 33),
+        enc_fsetp_reg(0, 0, 1, 1),
+        enc_kill(0, false),
+        enc_mov32i(2, 0),
+        enc_mov32i(3, 0),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let mut device_caps = TranslateConfig::default().device_caps;
+    device_caps.supports_demote_to_helper_invocation = true;
+    let cfg = TranslateConfig {
+        demote_to_helper_invocation: true,
+        device_caps,
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_to_spirv(&stream, &cfg).expect("demoted KILL must translate");
+    assert!(res.resources.uses_discard);
+    assert_spirv_val_passes("ampere_fragment_predicated_demote_kill", &res.spirv);
+}
+
+#[test]
 fn ampere_compute_ldg_stg_atomg_lds_sts_ldl_stl_surface_and_loop_validates_with_spirv_val() {
     let insns: &[[u32; 4]] = &[
         // 0: S2R R0 = TID.X (33), S2UR UR6 = CTAID.X (37), R2UR UR7 = R0

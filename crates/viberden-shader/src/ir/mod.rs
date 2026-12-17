@@ -1069,6 +1069,19 @@ impl IrProgram {
             .and_then(|b| b.insts.last())
             .is_some_and(|n| n.inst.is_terminator())
     }
+
+    /// Like [`Self::is_block_terminated`], but a trailing `Discard` only ends the block when it
+    /// lowers to `OpKill`: with `demote_to_helper_invocation` it is `OpDemoteToHelperInvocation`,
+    /// which keeps executing, so the block still needs its own branch or return.
+    #[must_use]
+    pub fn is_block_terminated_for_discard(&self, block_id: BlockId, demote_discard: bool) -> bool {
+        self.find_block_idx(block_id)
+            .and_then(|idx| self.blocks.get(idx))
+            .and_then(|b| b.insts.last())
+            .is_some_and(|n| {
+                n.inst.is_terminator() && !(demote_discard && matches!(n.inst, Inst::Discard))
+            })
+    }
 }
 
 fn set_dense_slot<T: Copy>(table: &mut Vec<Option<T>>, id: u32, val: T) {

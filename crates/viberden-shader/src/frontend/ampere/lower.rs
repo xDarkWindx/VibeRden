@@ -122,7 +122,11 @@ pub fn lower_ampere(
         }
     }
 
-    if !terminated && !ctx.program.is_block_terminated(ctx.cur_block) {
+    if !terminated
+        && !ctx
+            .program
+            .is_block_terminated_for_discard(ctx.cur_block, config.demote_to_helper_invocation)
+    {
         ctx.emit_fragment_outputs();
         ctx.emit(None, Inst::Return);
     }
@@ -822,7 +826,11 @@ impl<'a> AmpereLowerCtx<'a> {
             );
             self.cur_block = then_blk;
             body(self);
-            if !self.program.is_block_terminated(self.cur_block) {
+            // A demoted KILL leaves the then-block running, so it still branches to the merge.
+            if !self.program.is_block_terminated_for_discard(
+                self.cur_block,
+                self.config.demote_to_helper_invocation,
+            ) {
                 self.emit(None, Inst::Branch(merge_blk));
             }
             self.program.push_block(merge_blk);

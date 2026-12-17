@@ -1095,7 +1095,13 @@ const CAMERA_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-const VIDEO_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[
+const VIDEO_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
+    cmd_id: 1,
+    name: "CreateDecoder",
+    status: ServiceCmdStatus::Implemented,
+}];
+
+const VIDEO_CODEC_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 101,
         name: "Configure",
@@ -4786,16 +4792,16 @@ impl ServiceHandler for CameraContext {
     }
 }
 
+/// Native video decoder/encoder context opened by `IGraphicsSupervisor` (`902`/`905`/`906`/`1002`).
+///
+/// Its only command creates the codec session that carries the stream commands, as on HOS
+/// (Vibeden `INativeVideoContext::CreateDecoder`, TIPC header `0x11`/`0`).
 #[derive(Debug)]
-struct VideoContext {
-    registered_images: Vec<u32>,
-}
+struct VideoContext;
 
 impl VideoContext {
     const fn new() -> Self {
-        Self {
-            registered_images: Vec::new(),
-        }
+        Self
     }
 }
 
@@ -4810,6 +4816,57 @@ impl ServiceHandler for VideoContext {
 
     fn command_table(&self) -> &'static [ServiceCmdMeta] {
         VIDEO_CONTEXT_COMMANDS
+    }
+
+    fn supports_tipc(&self) -> bool {
+        true
+    }
+
+    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        match req.cmd_id {
+            1 => {
+                if !req.raw_in.is_empty() || !req.copy_handles.is_empty() {
+                    tipc_result_with_interface(ResultCode::KERNEL_INVALID_COMBINATION, None)
+                } else {
+                    tipc_result_with_interface(
+                        ResultCode::SUCCESS,
+                        Some(Box::new(VideoCodec::new())),
+                    )
+                }
+            }
+            _ => {
+                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
+                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
+            }
+        }
+    }
+}
+
+/// Codec session created by [`VideoContext`] `CreateDecoder` (Vibeden `INativeVideoCodec`).
+#[derive(Debug)]
+struct VideoCodec {
+    registered_images: Vec<u32>,
+}
+
+impl VideoCodec {
+    const fn new() -> Self {
+        Self {
+            registered_images: Vec::new(),
+        }
+    }
+}
+
+impl ServiceHandler for VideoCodec {
+    fn service_name(&self) -> &'static str {
+        "appletOE"
+    }
+
+    fn interface_name(&self) -> &'static str {
+        "am::IVideoCodec"
+    }
+
+    fn command_table(&self) -> &'static [ServiceCmdMeta] {
+        VIDEO_CODEC_COMMANDS
     }
 
     fn supports_tipc(&self) -> bool {
@@ -5335,14 +5392,47 @@ mod tests {
         );
         let mut in906 = [0u8; 12];
         in906[4..12].copy_from_slice(&0x1_0000_0001u64.to_le_bytes());
+        let r906 = send_tipc(
+            &mut router,
+            &mut kernel,
+            caller,
+            gsv_sess,
+            &mut mem,
+            &build_tipc_req(906, &[], &[], &[], &in906),
+        );
+        assert_eq!(r906.result, ResultCode::SUCCESS);
+        // The context's CreateDecoder (1) hands out the codec session; raw words are refused.
+        let video_ctx = resolve_move_session(&kernel, r906.move_handles[0]);
+        let bad_create = send_tipc(
+            &mut router,
+            &mut kernel,
+            caller,
+            video_ctx,
+            &mut mem,
+            &build_tipc_req(1, &[], &[], &[], &0u32.to_le_bytes()),
+        );
+        assert_eq!(bad_create.result, ResultCode::KERNEL_INVALID_COMBINATION);
+        let create = send_tipc(
+            &mut router,
+            &mut kernel,
+            caller,
+            video_ctx,
+            &mut mem,
+            &build_tipc_req(1, &[], &[], &[], &[]),
+        );
+        assert_eq!(create.result, ResultCode::SUCCESS);
+        assert_eq!(create.move_handles.len(), 1);
+        let codec = resolve_move_session(&kernel, create.move_handles[0]);
+        let mut reg = [0u8; 16];
+        reg[0..4].copy_from_slice(&7u32.to_le_bytes());
         assert_eq!(
             send_tipc(
                 &mut router,
                 &mut kernel,
                 caller,
-                gsv_sess,
+                codec,
                 &mut mem,
-                &build_tipc_req(906, &[], &[], &[], &in906),
+                &build_tipc_req(311, &[], &[], &[], &reg),
             )
             .result,
             ResultCode::SUCCESS

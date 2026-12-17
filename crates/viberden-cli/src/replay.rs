@@ -667,6 +667,7 @@ fn replay_maxwell_doc(
         pipeline_cache_path: None,
         residency_mode: policies.gpu_residency_mode(),
         window_present: None,
+        turing_gob_swap: false,
     });
     let sess = MaxwellTraceReplaySession::new(ReplayLimits::default())
         .map_err(|e| err_ctx("maxwell replay session", e))?;

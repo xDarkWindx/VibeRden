@@ -19,7 +19,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use viberden_gpu_core::maxwell::{
-    BlockLinearSubrect, BlockLinearSurfaceDesc, block_linear_footprint_bytes, unswizzle_subrect,
+    BlockLinearSubrect, BlockLinearSurfaceDesc, block_linear_footprint_bytes,
+    unswizzle_subrect_with_gob_swap,
 };
 use viberden_hos::{HidInputSample, HidKeyboardSample, PresentedFrameInfo};
 
@@ -258,12 +259,15 @@ pub(crate) fn normalize_linear_to_rgba8(
     Some((out_w, out_h, out))
 }
 
-/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) into
+/// Unswizzles a Tegra block-linear Switch display framebuffer (`block_height_log2 = 4`) into
 /// reusable `linear` and `rgba` scratch buffers with crop and `FlipH`/`FlipV` applied.
+///
+/// Set `turing_gob_swap` to `true` on Switch 2 (`T239` / Turing+ GOB bit-5/6 layout).
 #[must_use]
-pub(crate) fn decode_presented_rgba8_into(
+pub(crate) fn decode_presented_rgba8_with_gob_swap_into(
     info: PresentedFrameInfo,
     tiled_bytes: &[u8],
+    turing_gob_swap: bool,
     linear: &mut Vec<u8>,
     rgba: &mut Vec<u8>,
 ) -> Option<(u32, u32)> {
@@ -294,7 +298,13 @@ pub(crate) fn decode_presented_rgba8_into(
         pitch_linear: width_bytes,
         reverse_linear_rows: false,
     };
-    unswizzle_subrect(linear, tiled_bytes.get(..tiled_size)?, rect).ok()?;
+    unswizzle_subrect_with_gob_swap(
+        linear,
+        tiled_bytes.get(..tiled_size)?,
+        rect,
+        turing_gob_swap,
+    )
+    .ok()?;
     normalize_linear_to_rgba8_into(
         linear,
         info.width,
@@ -304,6 +314,19 @@ pub(crate) fn decode_presented_rgba8_into(
         info.crop,
         rgba,
     )
+}
+
+/// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) into
+/// reusable `linear` and `rgba` scratch buffers with crop and `FlipH`/`FlipV` applied.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn decode_presented_rgba8_into(
+    info: PresentedFrameInfo,
+    tiled_bytes: &[u8],
+    linear: &mut Vec<u8>,
+    rgba: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    decode_presented_rgba8_with_gob_swap_into(info, tiled_bytes, false, linear, rgba)
 }
 
 /// Unswizzles a Tegra X1 block-linear Switch display framebuffer (`block_height_log2 = 4`) into
@@ -1399,6 +1422,83 @@ mod tests {
         assert_eq!(scratch.linear.as_ptr(), lin_ptr);
         assert_eq!(scratch.rgba.as_ptr(), rgba_ptr);
         assert_eq!(&scratch.rgba[0..4], &[3, 2, 1, 0x80]);
+    }
+
+    #[test]
+    fn decode_presented_rgba8_with_gob_swap_decodes_turing_block_linear_frames() {
+        // 16x4 RGBA8 spans a full 64-byte GOB width and multiple rows so bits 5 and 6 of the
+        // intra-GOB offset (sector/row parity) differ between Switch 1 Maxwell and Switch 2 Turing.
+        let width = 16_u32;
+        let height = 4_u32;
+        let mut linear = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let r = u8::try_from(x * 13 + 5).unwrap();
+                let g = u8::try_from(y * 50 + 11).unwrap();
+                let b = u8::try_from((x ^ y) * 11 + 3).unwrap();
+                linear.extend_from_slice(&[r, g, b, 0xFF]);
+            }
+        }
+        let info = PresentedFrameInfo {
+            frame_number: 1,
+            width,
+            height,
+            stride: width,
+            format: PIXEL_FORMAT_RGBA8888,
+            external_format: 0,
+            transform: 0,
+            crop: [0, 0, 0, 0],
+            buffer_handle: 1,
+            offset: 0,
+        };
+        let tiled_size = presented_frame_tiled_size(info).unwrap();
+        let mut turing_tiled = vec![0_u8; tiled_size];
+        let rect = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes: width * 4,
+                height,
+                depth: 1,
+                block_height_log2: SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: width * 4,
+            num_lines: height,
+            pitch_linear: width * 4,
+            reverse_linear_rows: false,
+        };
+        viberden_gpu_core::maxwell::swizzle_subrect_turing(&mut turing_tiled, &linear, rect)
+            .unwrap();
+
+        let mut scratch = FrameDecodeScratch::default();
+        assert_eq!(
+            decode_presented_rgba8_with_gob_swap_into(
+                info,
+                &turing_tiled,
+                true,
+                &mut scratch.linear,
+                &mut scratch.rgba,
+            ),
+            Some((width, height))
+        );
+        assert_eq!(scratch.rgba, linear);
+
+        // Without Turing GOB swap, the same Turing-tiled buffer must decode differently.
+        let mut sw1_linear = Vec::new();
+        let mut sw1_rgba = Vec::new();
+        assert_eq!(
+            decode_presented_rgba8_with_gob_swap_into(
+                info,
+                &turing_tiled,
+                false,
+                &mut sw1_linear,
+                &mut sw1_rgba,
+            ),
+            Some((width, height))
+        );
+        assert_ne!(sw1_rgba, linear);
     }
 
     #[test]

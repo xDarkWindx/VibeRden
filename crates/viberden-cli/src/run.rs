@@ -23,9 +23,10 @@ use viberden_cpu_oracle::DEFAULT_NOT_COMPARED;
 #[cfg(any(test, feature = "dynarmic"))]
 use viberden_cpu_oracle::{ComparePolicy, DivergenceReport, StateMismatch};
 use viberden_gpu_core::maxwell::{
-    Fermi2dBlitSink, GpuExecError, GpuMemoryBus, KeplerComputeDispatchSnapshot, KeplerComputeSink,
-    Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink, Maxwell3dDrawSnapshot,
-    MaxwellChannelExecutor, SubmitStats,
+    Fermi2dBlitSink, GpuExecError, GpuExecLimits, GpuMemoryBus, KeplerComputeDispatchSnapshot,
+    KeplerComputeSink, Maxwell2dBlitOp, Maxwell3dClearSnapshot, Maxwell3dDrawSink,
+    Maxwell3dDrawSnapshot, MaxwellChannelExecutor, NativeQmdScheduler, SubmitStats,
+    TuringMmeSharedContext,
 };
 use viberden_gpu_core::replay::LiveTraceRecorder;
 use viberden_gpu_core::{
@@ -1037,7 +1038,9 @@ const fn map_gpu_exec_error(err: GpuExecError) -> NvResult {
         GpuExecError::UnsupportedOp { .. } => NvResult::NotImplemented,
         GpuExecError::UnmappedGpuVa { .. } => NvResult::InvalidAddress,
         GpuExecError::LimitExceeded { .. } => NvResult::InsufficientMemory,
-        GpuExecError::Front(_) | GpuExecError::InvalidSurface(_) => NvResult::BadValue,
+        GpuExecError::Front(_)
+        | GpuExecError::InvalidSurface(_)
+        | GpuExecError::InvalidQmd { .. } => NvResult::BadValue,
     }
 }
 
@@ -1110,6 +1113,19 @@ impl CliGpuMemoryBus<'_> {
 
 impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        if dst.len() == 4
+            && let Some(shim) = self.as_space.syncpoint_shim_va()
+            && gpu_va.get() >= shim
+            && (gpu_va.get().wrapping_sub(shim) & 3) == 0
+        {
+            let id = gpu_va.get().wrapping_sub(shim) >> 2;
+            if let Ok(id_u32) = u32::try_from(id)
+                && let Some(slot) = self.syncpoints.slot(id_u32)
+            {
+                dst.copy_from_slice(&slot.min_val.to_le_bytes());
+                return Ok(());
+            }
+        }
         self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
         let total_len = ByteLen::new(u64::try_from(dst.len()).unwrap_or(u64::MAX));
         let Some(primary) = self.guards.first_mut() else {
@@ -1165,6 +1181,18 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     }
 
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        if src.len() == 4
+            && let Some(shim) = self.as_space.syncpoint_shim_va()
+            && gpu_va.get() >= shim
+            && (gpu_va.get().wrapping_sub(shim) & 3) == 0
+        {
+            let id = gpu_va.get().wrapping_sub(shim) >> 2;
+            if let Ok(id_u32) = u32::try_from(id)
+                && self.syncpoints.slot(id_u32).is_some()
+            {
+                return self.increment_syncpoint(id_u32);
+            }
+        }
         self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;
         let total_len = ByteLen::new(u64::try_from(src.len()).unwrap_or(u64::MAX));
         if self.guards.is_empty() {
@@ -2059,9 +2087,16 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
     }
 }
 
+type SharedTsgContexts = (
+    Arc<Mutex<TuringMmeSharedContext>>,
+    Arc<Mutex<NativeQmdScheduler>>,
+);
+
 struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
-    executors: BTreeMap<i32, MaxwellChannelExecutor>,
+    executors: BTreeMap<i32, Box<MaxwellChannelExecutor>>,
+    channel_tsgs: BTreeMap<i32, u32>,
+    tsg_shared: BTreeMap<u32, SharedTsgContexts>,
     sink_3d: VkMaxwell3dSink,
     sink_compute: VkKeplerComputeSink,
     sink_2d: VkFermi2dSink,
@@ -2232,6 +2267,7 @@ impl CliMaxwellGpuBackend {
         live_control: Option<Arc<LiveControlMetrics>>,
         trace_recorder: Option<SharedLiveTraceRecorder>,
         window_present: Option<VkMaxwell3dWindowPresentConfig>,
+        turing_gob_swap: bool,
     ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
@@ -2251,6 +2287,7 @@ impl CliMaxwellGpuBackend {
             resolution_scale,
             pipeline_cache_path: verified_cache_path,
             window_present,
+            turing_gob_swap,
         });
         let present_handle = sink_3d.present_handle();
         // When `--present-hwnd` is configured, `VkMaxwell3dSink::new` eagerly initializes its
@@ -2305,6 +2342,8 @@ impl CliMaxwellGpuBackend {
         Ok(Self {
             hosts,
             executors: BTreeMap::new(),
+            channel_tsgs: BTreeMap::new(),
+            tsg_shared: BTreeMap::new(),
             sink_3d,
             sink_compute,
             sink_2d,
@@ -2330,6 +2369,7 @@ impl CliMaxwellGpuBackend {
             None,
             None,
             None,
+            false,
         )
     }
 
@@ -2354,7 +2394,37 @@ impl Drop for CliMaxwellGpuBackend {
     }
 }
 
-impl CliMaxwellGpuBackend {}
+impl CliMaxwellGpuBackend {
+    #[inline(never)]
+    fn create_channel_executor(
+        &mut self,
+        channel_fd: i32,
+        channel_handle: ChannelHandle,
+    ) -> Result<Box<MaxwellChannelExecutor>, NvResult> {
+        let (turing_ctx, qmd_sched) = if let Some(&tsg_id) = self.channel_tsgs.get(&channel_fd) {
+            let (ctx, sched) = self.tsg_shared.entry(tsg_id).or_insert_with(|| {
+                (
+                    TuringMmeSharedContext::new_shared(),
+                    Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                )
+            });
+            (Arc::clone(ctx), Arc::clone(sched))
+        } else {
+            (
+                TuringMmeSharedContext::new_shared(),
+                Arc::new(Mutex::new(NativeQmdScheduler::default())),
+            )
+        };
+        MaxwellChannelExecutor::with_shared_turing_context(
+            channel_handle,
+            GpuExecLimits::default(),
+            turing_ctx,
+            qmd_sched,
+        )
+        .map(Box::new)
+        .map_err(|_| NvResult::InvalidState)
+    }
+}
 
 impl NvGpuChannelBackend for CliMaxwellGpuBackend {
     fn submit_gpfifo(
@@ -2375,7 +2445,7 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
                 return NvResult::BadValue;
             };
-            let Ok(executor) = MaxwellChannelExecutor::with_defaults(channel_handle) else {
+            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
                 return NvResult::InvalidState;
             };
             let _ = self.executors.insert(channel_fd, executor);
@@ -2452,11 +2522,15 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                 NvResult::Success
             }
             Err(err) => {
-                let label = format_gpu_exec_error_label(
-                    &err,
-                    self.sink_3d.last_vk_error(),
-                    self.sink_compute.last_vk_error(),
-                    self.sink_2d.last_vk_error(),
+                let site = executor.last_op_tag();
+                let label = format!(
+                    "{} [site={site}]",
+                    format_gpu_exec_error_label(
+                        &err,
+                        self.sink_3d.last_vk_error(),
+                        self.sink_compute.last_vk_error(),
+                        self.sink_2d.last_vk_error(),
+                    )
                 );
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_err(label);
@@ -2482,6 +2556,33 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
 
     fn on_channel_close(&mut self, channel_fd: i32) {
         let _ = self.executors.remove(&channel_fd);
+        let _ = self.channel_tsgs.remove(&channel_fd);
+    }
+
+    fn on_channel_tsg_bound(&mut self, channel_fd: i32, tsg_id: Option<u32>, _subcontext_id: u32) {
+        match tsg_id {
+            Some(id) => {
+                let _ = self.channel_tsgs.insert(channel_fd, id);
+                if let Some(existing_exec) = self.executors.get(&channel_fd) {
+                    let _ = self.tsg_shared.entry(id).or_insert_with(|| {
+                        (
+                            existing_exec.shared_turing_context(),
+                            existing_exec.shared_qmd_scheduler(),
+                        )
+                    });
+                } else {
+                    let _ = self.tsg_shared.entry(id).or_insert_with(|| {
+                        (
+                            TuringMmeSharedContext::new_shared(),
+                            Arc::new(Mutex::new(NativeQmdScheduler::default())),
+                        )
+                    });
+                }
+            }
+            None => {
+                let _ = self.channel_tsgs.remove(&channel_fd);
+            }
+        }
     }
 }
 
@@ -2503,6 +2604,7 @@ fn attach_maxwell_gpu_backend_with_options(
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
     window_present: Option<VkMaxwell3dWindowPresentConfig>,
+    turing_gob_swap: bool,
 ) -> Result<
     (
         Arc<Mutex<CliGpuExecDiagnostics>>,
@@ -2521,6 +2623,7 @@ fn attach_maxwell_gpu_backend_with_options(
         live_control,
         trace_recorder,
         window_present,
+        turing_gob_swap,
     )?;
     let diag = backend.diagnostics();
     let present_handle = backend.present_handle();
@@ -2558,6 +2661,7 @@ fn attach_maxwell_gpu_backend(
         None,
         None,
         None,
+        false,
     )
     .map(|(diag, _)| diag)
 }
@@ -4877,12 +4981,13 @@ impl FrameStreamSink for crate::frame_stream::FrameStreamWriter {
 }
 
 enum PresentFramePayload {
-    /// Raw Tegra X1 block-linear surface bytes read from guest RAM; unswizzle + normalize run
+    /// Raw Tegra block-linear surface bytes read from guest RAM; unswizzle + normalize run
     /// strictly on the background presenter thread.
     Tiled {
         info: viberden_hos::PresentedFrameInfo,
         tiled: Vec<u8>,
         tiled_size: usize,
+        turing_gob_swap: bool,
     },
     /// Already-normalized RGBA8888 pixel buffer.
     #[cfg(test)]
@@ -5002,11 +5107,13 @@ fn decode_present_frame(
             info,
             tiled,
             tiled_size,
+            turing_gob_swap,
         } => {
             let decoded = tiled.get(..tiled_size).and_then(|slice| {
-                crate::frame_stream::decode_presented_rgba8_into(
+                crate::frame_stream::decode_presented_rgba8_with_gob_swap_into(
                     info,
                     slice,
+                    turing_gob_swap,
                     &mut decode_scratch.linear,
                     &mut decode_scratch.rgba,
                 )
@@ -5908,11 +6015,16 @@ impl LiveInputHub {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "posts raw tiled framebuffer snapshot, GOB layout flag, and telemetry to async presenter mailbox"
+    )]
     fn submit_tiled_present_frame(
         &self,
         info: viberden_hos::PresentedFrameInfo,
         tiled: Vec<u8>,
         tiled_size: usize,
+        turing_gob_swap: bool,
         steps: u64,
         draws_3d: u64,
         clears_3d: u64,
@@ -5925,6 +6037,7 @@ impl LiveInputHub {
                 info,
                 tiled,
                 tiled_size,
+                turing_gob_swap,
             },
             frame_index: info.frame_number,
             steps,
@@ -6150,6 +6263,8 @@ where
     let initial_ctx_a32 = booted
         .initial_context_a32
         .ok_or_else(|| String::from("internal error: missing A32 initial context"))?;
+    let platform_facts = booted.kernel.platform();
+    let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -6162,6 +6277,7 @@ where
         opts.live_control(),
         opts.trace_recorder.clone(),
         opts.window_present.take(),
+        turing_gob_swap,
     )?;
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
@@ -6170,8 +6286,8 @@ where
         host,
         &gpu_diag,
         &opts,
+        turing_gob_swap,
     );
-    let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
     let (report, watch) = {
@@ -6343,6 +6459,8 @@ where
         &mut publisher,
         resources,
     )?;
+    let platform_facts = booted.kernel.platform();
+    let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -6355,6 +6473,7 @@ where
         opts.live_control(),
         opts.trace_recorder.clone(),
         opts.window_present.take(),
+        turing_gob_swap,
     )?;
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
@@ -6363,8 +6482,8 @@ where
         host,
         &gpu_diag,
         &opts,
+        turing_gob_swap,
     );
-    let platform_facts = booted.kernel.platform();
     let core = make_core(platform_facts)?;
     let write_log_error = Rc::new(RefCell::new(None));
     let (report, watch) = {
@@ -7644,6 +7763,8 @@ where
         &mut publisher,
         resources,
     )?;
+    let platform_facts = booted.kernel.platform();
+    let turing_gob_swap = platform_facts.platform == Platform::Switch2;
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
@@ -7656,6 +7777,7 @@ where
         opts.live_control(),
         opts.trace_recorder.clone(),
         opts.window_present.take(),
+        turing_gob_swap,
     )?;
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
     install_vi_present_hook(
@@ -7664,8 +7786,8 @@ where
         host_a,
         &gpu_diag,
         &opts,
+        turing_gob_swap,
     );
-    let platform_facts = booted.kernel.platform();
     let (ref_core, cand_core) = make_cores(platform_facts)?;
     let cpu_a = HostCpuMemoryAdapter::new(host_a.as_ref(), 0, 0, platform_facts.cntfrq_hz)
         .map_err(|err| format!("failed to open ref CpuEnv: {err}"))?;
@@ -9978,6 +10100,7 @@ fn present_frame_direct_swapchain(
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
     info: viberden_hos::PresentedFrameInfo,
     scratch_mutex: &Mutex<DirectPresentScratch>,
+    turing_gob_swap: bool,
 ) -> DirectPresentOutcome {
     let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
     let supported_direct_transform = (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
@@ -10016,9 +10139,10 @@ fn present_frame_direct_swapchain(
             linear,
             rgba,
         } = &mut *scratch;
-        let (out_w, out_h) = crate::frame_stream::decode_presented_rgba8_into(
+        let (out_w, out_h) = crate::frame_stream::decode_presented_rgba8_with_gob_swap_into(
             info,
             tiled.get(..tiled_size)?,
+            turing_gob_swap,
             linear,
             rgba,
         )?;
@@ -10114,6 +10238,7 @@ fn install_vi_present_hook(
     host: &Arc<CliHostMemory>,
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
+    turing_gob_swap: bool,
 ) {
     if opts.session_log.is_none()
         && opts.control.is_none()
@@ -10166,6 +10291,7 @@ fn install_vi_present_hook(
                     &nvdrv_cb,
                     info,
                     &direct_scratch,
+                    turing_gob_swap,
                 );
                 undecodable = outcome.undecodable;
                 swapchain_error = outcome.present_error;
@@ -10212,6 +10338,7 @@ fn install_vi_present_hook(
                                 info,
                                 tiled_buf,
                                 tiled_size,
+                                turing_gob_swap,
                                 steps,
                                 total_draws,
                                 total_clears,
@@ -18963,6 +19090,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers session log and control-pipe VI present hook transitions end-to-end"
+    )]
     fn session_log_vi_present_hook() {
         let tmp = RunTempDir::new("session_log_vi_present");
         let log_path = tmp.0.join("vi.log");
@@ -19033,7 +19164,7 @@ mod tests {
             trace_recorder: None,
             window_present: None,
         };
-        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log);
+        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log, false);
         let binder_id = {
             let mut g = vi.lock().unwrap();
             let d = g.open_display("Default").unwrap();
@@ -19113,7 +19244,14 @@ mod tests {
             &opts_ctrl.live_control().unwrap(),
             &live
         ));
-        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_ctrl);
+        super::install_vi_present_hook(
+            &vi,
+            &nvdrv_arc,
+            &host_arc,
+            &gpu_diag_arc,
+            &opts_ctrl,
+            false,
+        );
         queue_one_frame(&vi);
         assert_eq!(live.frames_presented.load(Ordering::Relaxed), 3);
         teardown_host_memory(&host_arc).unwrap();
@@ -19637,6 +19775,7 @@ mod tests {
             Some(std::sync::Arc::clone(&live)),
             None,
             None,
+            false,
         )
         .unwrap();
         let as_view = viberden_hos::services::nvdrv::OwnedNvGpuAsView::unbound();
@@ -20610,6 +20749,7 @@ mod tests {
                 trace_recorder: None,
                 window_present: None,
             },
+            false,
         );
 
         let binder_id = {
@@ -22499,6 +22639,7 @@ mod tests {
             None,
             Some(std::sync::Arc::clone(&recorder)),
             None,
+            false,
         )
         .unwrap();
         super::install_vi_present_hook(
@@ -22520,6 +22661,7 @@ mod tests {
                 trace_recorder: Some(std::sync::Arc::clone(&recorder)),
                 window_present: None,
             },
+            false,
         );
 
         let binder_id = {
@@ -22726,6 +22868,7 @@ mod tests {
                 None,
                 Some(std::sync::Arc::clone(&recorder)),
                 None,
+                false,
             )?;
             let base_va = 0x2000_0000_u64;
             super::map_fresh_region(
@@ -24531,6 +24674,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
             )?;
 
             let base_va = booted.plan.stack_base_va.get();
@@ -25099,6 +25243,7 @@ mod tests {
                 None,
                 None,
                 None,
+                false,
             )?;
 
             let base_va = booted.plan.stack_base_va.get();
@@ -25546,6 +25691,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    false,
                 )?;
                 let base_va = booted.plan.stack_base_va.get();
                 let gpu_mem_guest_va = base_va + 0x1000;
@@ -27690,6 +27836,104 @@ mod tests {
             super::resolve_presented_phys_ranges(host.as_ref(), &booted.nvdrv_state, missing_info)
                 .is_none()
         );
+        teardown_host_memory(&host).unwrap();
+    }
+
+    #[test]
+    fn cli_maxwell_gpu_backend_shares_turing_mme64_and_qmd_contexts_per_tsg() {
+        use viberden_hos::services::nvdrv::{NvGpuChannelBackend, NvResult};
+
+        let host = std::sync::Arc::new(create_host_memory(super::DEFAULT_CLI_DRAM_BYTES).unwrap());
+        let policies = PolicySet::resolve(&[], None).effective;
+        let mut backend = super::CliMaxwellGpuBackend::new_with_options(
+            vec![std::sync::Arc::clone(&host)],
+            policies,
+            false,
+            None,
+            viberden_session::ResolutionScale::Native,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // Bind channels 10 and 11 to TSG 7, and channel 12 to TSG 8 before first submit.
+        backend.on_channel_tsg_bound(10, Some(7), 0);
+        backend.on_channel_tsg_bound(11, Some(7), 1);
+        backend.on_channel_tsg_bound(12, Some(8), 0);
+
+        let as_view = viberden_hos::services::nvdrv::OwnedNvGpuAsView::unbound();
+        let mut syncpoints = viberden_hos::services::nvdrv::SyncpointTable::new();
+        for ch in [10, 11, 12] {
+            assert_eq!(
+                backend.submit_gpfifo(ch, &[], &as_view, &mut syncpoints, 0),
+                NvResult::Success
+            );
+        }
+
+        let exec_10 = backend.executors.get(&10).expect("channel 10 executor");
+        let exec_11 = backend.executors.get(&11).expect("channel 11 executor");
+        let exec_12 = backend.executors.get(&12).expect("channel 12 executor");
+
+        assert!(std::sync::Arc::ptr_eq(
+            &exec_10.shared_turing_context(),
+            &exec_11.shared_turing_context()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &exec_10.shared_qmd_scheduler(),
+            &exec_11.shared_qmd_scheduler()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &exec_10.shared_turing_context(),
+            &exec_12.shared_turing_context()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &exec_10.shared_qmd_scheduler(),
+            &exec_12.shared_qmd_scheduler()
+        ));
+
+        // Unbinding + closing channel 11 clears its TSG binding; re-creating it yields a fresh
+        // unshared executor without disturbing channel 10's TSG 7 contexts.
+        backend.on_channel_tsg_bound(11, None, 0);
+        backend.on_channel_close(11);
+        assert!(!backend.executors.contains_key(&11));
+        assert!(!backend.channel_tsgs.contains_key(&11));
+        assert_eq!(
+            backend.submit_gpfifo(11, &[], &as_view, &mut syncpoints, 0),
+            NvResult::Success
+        );
+        let exec_10_after = backend.executors.get(&10).expect("channel 10 executor");
+        let exec_11_after = backend.executors.get(&11).expect("channel 11 executor");
+        assert!(!std::sync::Arc::ptr_eq(
+            &exec_10_after.shared_turing_context(),
+            &exec_11_after.shared_turing_context()
+        ));
+        assert!(!std::sync::Arc::ptr_eq(
+            &exec_10_after.shared_qmd_scheduler(),
+            &exec_11_after.shared_qmd_scheduler()
+        ));
+
+        // Channel 13 newly bound to TSG 7 joins channel 10's existing shared contexts.
+        backend.on_channel_tsg_bound(13, Some(7), 2);
+        assert_eq!(
+            backend.submit_gpfifo(13, &[], &as_view, &mut syncpoints, 0),
+            NvResult::Success
+        );
+        let exec_10_final = backend.executors.get(&10).expect("channel 10 executor");
+        let exec_13_final = backend.executors.get(&13).expect("channel 13 executor");
+        assert!(std::sync::Arc::ptr_eq(
+            &exec_10_final.shared_turing_context(),
+            &exec_13_final.shared_turing_context()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &exec_10_final.shared_qmd_scheduler(),
+            &exec_13_final.shared_qmd_scheduler()
+        ));
+
+        drop(backend);
         teardown_host_memory(&host).unwrap();
     }
 }

@@ -32,7 +32,10 @@ use crate::services::nvdrv::PendingGpuSubmit;
 use crate::services::romfs::VirtualStorage;
 use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
-use crate::services::{NvDrvState, ServiceSet, ViState};
+use crate::services::{
+    NvDrvState, ServiceSet, ViState,
+    graphics_supervisor::{PendingVideo, ready_native_waits},
+};
 use crate::svc::KernelState;
 
 pub mod domain;
@@ -632,6 +635,7 @@ pub struct IpcContext<'a> {
     current_service_name: &'static str,
     gap_recorded_this_call: bool,
     pending_time_commit: Option<PendingTimeClockCommit>,
+    pub(crate) pending_video: Option<PendingVideo>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
     pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
@@ -1130,6 +1134,7 @@ pub struct PreparedIpcWriteback {
     pub converted_domain: Option<(KernelObjectHandle, HandlerId, DomainId)>,
     /// Deferred `time` shared-memory physical write + [`SessionClock`] commit executed in Step 3.
     pub pending_time_commit: Option<PendingTimeClockCommit>,
+    pub(crate) pending_video: Option<PendingVideo>,
     /// Deferred `/dev/nvhost-gpu` `SubmitGpfifo` executed in Step 3 outside `KernelLock` and
     /// `Mutex<NvDrvState>`.
     pub pending_gpu_submit: Option<PendingGpuSubmit>,
@@ -1156,6 +1161,7 @@ impl PreparedIpcWriteback {
             created_domain_objects: Vec::new(),
             converted_domain: None,
             pending_time_commit: None,
+            pending_video: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_storage_read: None,
@@ -1840,6 +1846,12 @@ impl IpcRouter {
             return writeback.svc_result;
         };
 
+        if let Some(video) = &writeback.pending_video {
+            match video.execute(kernel, hle_mem, writeback.max_reply_bytes) {
+                Ok(reply) => tls_out = reply,
+                Err(code) => return code,
+            }
+        }
         let mut patched_out_b: Option<Vec<u8>> = None;
         let mut patched_out_c: Option<Vec<u8>> = None;
         if let Some(submit) = &writeback.pending_gpu_submit {
@@ -1986,6 +1998,19 @@ impl IpcRouter {
             return ResultCode::KERNEL_INVALID_ADDRESS;
         }
 
+        // Publish only after guest writes, including the image behind a video fence.
+        if let Some(state) = &self.nvdrv_state {
+            let Ok(mut nv) = state.lock() else {
+                return ResultCode::KERNEL_INVALID_STATE;
+            };
+            let ready = ready_native_waits(&mut nv);
+            drop(nv);
+            for ev in ready {
+                if let Err(rc) = kernel.signal_event_object(ev) {
+                    return rc;
+                }
+            }
+        }
         if writeback.pending_stop_request.is_some() {
             self.pending_stop_request = writeback.pending_stop_request;
         }
@@ -2628,6 +2653,7 @@ impl IpcRouter {
                 created_guest_handles: materialized.created_guest_handles,
                 created_domain_objects: materialized.created_domain_objects,
                 converted_domain: None,
+                pending_video: invoked.pending_video.filter(|_| is_success),
                 pending_time_commit: if is_success {
                     invoked.pending_time_commit
                 } else {
@@ -2731,6 +2757,7 @@ impl IpcRouter {
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_video: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
                 pending_guest_writes: Vec::new(),
@@ -2754,6 +2781,7 @@ impl IpcRouter {
                 response,
                 gap_recorded: ctx.gap_recorded_this_call,
                 pending_time_commit: ctx.pending_time_commit,
+                pending_video: ctx.pending_video,
                 pending_gpu_submit: ctx.pending_gpu_submit,
                 pending_tmem_reads: ctx.pending_tmem_reads,
                 pending_guest_writes: ctx.pending_guest_writes,
@@ -2866,6 +2894,7 @@ impl IpcRouter {
                         current_service_name: service_name,
                         gap_recorded_this_call: false,
                         pending_time_commit: None,
+                        pending_video: None,
                         pending_gpu_submit: None,
                         pending_tmem_reads: Vec::new(),
                         pending_guest_writes: Vec::new(),
@@ -2908,6 +2937,7 @@ impl IpcRouter {
                 current_service_name: sub_service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_video: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
                 pending_guest_writes: Vec::new(),
@@ -2983,6 +3013,7 @@ impl IpcRouter {
                 current_service_name: sub_service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_video: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
                 pending_guest_writes: Vec::new(),
@@ -3078,6 +3109,7 @@ impl IpcRouter {
                 current_service_name: service_name,
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_video: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
                 pending_guest_writes: Vec::new(),
@@ -3348,6 +3380,7 @@ fn build_cmif_raw_writeback(
             created_domain_objects,
             converted_domain: None,
             pending_time_commit: None,
+            pending_video: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_storage_read: None,
@@ -3378,6 +3411,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             created_domain_objects: Vec::new(),
             converted_domain: None,
             pending_time_commit: None,
+            pending_video: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_storage_read: None,
@@ -3430,6 +3464,7 @@ struct HandlerInvokeOutput {
     response: IpcResponse,
     gap_recorded: bool,
     pending_time_commit: Option<PendingTimeClockCommit>,
+    pub(crate) pending_video: Option<PendingVideo>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
     pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
@@ -5665,6 +5700,7 @@ mod tests {
                 current_service_name: "sm:",
                 gap_recorded_this_call: false,
                 pending_time_commit: None,
+                pending_video: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
                 pending_guest_writes: Vec::new(),

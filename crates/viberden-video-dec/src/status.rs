@@ -7,7 +7,7 @@ use crate::PixelLayout;
     all(not(viberden_ffmpeg), test),
     expect(dead_code, reason = "checked by the FFmpeg bridge")
 )]
-pub(crate) const ABI_VERSION: i32 = 1;
+pub(crate) const ABI_VERSION: i32 = 2;
 
 /// What a bridge call returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bridge_codes_classify_by_abi_v1() {
+    fn bridge_codes_classify_by_abi_v2() {
         let cases = [
             (0, Status::Ok),
             (1, Status::NeedInput),

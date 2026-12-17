@@ -3616,6 +3616,10 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
 
     let vi_state = service_set.vi_state();
     let nvdrv_state = service_set.nvdrv_state();
+    nvdrv_state
+        .lock()
+        .map_err(|_| String::from("video backend: poisoned nvdrv state"))?
+        .set_video_backend(Arc::new(viberden_video_dec::NativeBackend));
     Ok(BootServicesInit {
         ipc,
         hid_shmem_paddr: hid_paddr,
@@ -10985,6 +10989,11 @@ fn open_run_session_log(
     }
     let host_sys = viberden_host_mem::probe_host_system_info();
     writer.write_config_line(&format_host_system_log_line(&host_sys))?;
+    writer.write_config_line(&format!(
+        "[Video] native_decoder={} version={} execution=synchronous",
+        viberden_video_dec::BACKEND,
+        viberden_video_dec::backend_version().as_deref().unwrap_or("unavailable")
+    ))?;
     let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
     writer.write_config_line(&format_host_gpu_log_line(gpu_res))?;
     let exe_display = std::env::current_exe()

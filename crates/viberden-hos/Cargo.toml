@@ -10,6 +10,7 @@ repository.workspace = true
 test-fixtures = []
 
 [dependencies]
+viberden-video-core = { path = "../viberden-video-core" }
 ruzstd-zbic = { path = "../../third_party/ruzstd-zbic", default-features = false, features = ["std"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 viberden-hw-spec = { path = "../viberden-hw-spec" }

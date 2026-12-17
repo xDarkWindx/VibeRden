@@ -11,6 +11,7 @@ default = ["dynarmic"]
 dynarmic = ["dep:viberden-cpu-dynarmic"]
 
 [dependencies]
+viberden-video-dec = { path = "../viberden-video-dec" }
 viberden-build-info = { path = "../viberden-build-info" }
 viberden-control = { path = "../viberden-control" }
 viberden-cpu-dynarmic = { path = "../viberden-cpu-dynarmic", optional = true }

@@ -145,6 +145,8 @@ pub struct Frame<'a> {
     pub layout: PixelLayout,
     /// Presentation timestamp given to [`Decoder::send`] with the packet that produced it.
     pub pts: i64,
+    /// Full-range luma and chroma.
+    pub full_range: bool,
     /// Plane bytes, `strides[i] * rows(i)` long each; unused planes are empty.
     pub planes: [&'a [u8]; 3],
     /// Bytes per row of each plane.
@@ -327,3 +329,6 @@ mod tests {
         }
     }
 }
+
+mod backend;
+pub use backend::NativeBackend;

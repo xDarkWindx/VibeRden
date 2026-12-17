@@ -3,6 +3,15 @@
 Handoff file for the video work. Delete it (`git rm`) once the contract lives in
 `docs/architecture.md` and the first codec runs end to end.
 
+## Synchronous reference on the bring-up branch
+
+The CLI injects the decoder at boot. Check the effective backend in the log under
+`[Video]`. TIPC submit, output and release run in IPC step 3 outside the kernel lock.
+The synthetic tests cover TIPC through guest NV12 writes and syncpoint wake, and the
+decoder tests cover AV1 independently. A commercial movie has yet to validate this.
+The worker, progress on a late client release without further codec calls, and Switch 1
+NVDEC remain open. The worker lifecycle below is the target for that next step.
+
 ## Why a design first
 
 The Vibeden history shows the same lifecycle bugs fixed one codec and one game at a time. All of

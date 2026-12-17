@@ -189,3 +189,36 @@ fn the_pinned_build_has_the_console_codecs() {
         "{version}"
     );
 }
+
+#[test]
+fn native_stream_restarts_with_the_same_five_packed_pictures() {
+    use viberden_video_core::{backend::VideoBackend, codec::Codec as GuestCodec};
+    let backend = viberden_video_dec::NativeBackend;
+    let opened = backend.open(GuestCodec::Av1, &[]);
+    if BACKEND == "none" {
+        assert!(opened.is_err());
+        return;
+    }
+    let mut decoder = opened.unwrap();
+    let mut rounds = Vec::new();
+    for _ in 0..2 {
+        let mut out = Vec::new();
+        for (pts, packet) in ivf_frames(AV1_FIVE) {
+            decoder
+                .decode(packet, pts.try_into().unwrap(), &mut out)
+                .unwrap();
+        }
+        decoder.drain(&mut out).unwrap();
+        assert_eq!(out.len(), 5);
+        assert!(
+            out.iter()
+                .all(viberden_video_core::backend::Picture::is_consistent)
+        );
+        assert_eq!(
+            out.iter().map(|p| p.submission_id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        rounds.push(out);
+    }
+    assert_eq!(rounds[0], rounds[1]);
+}

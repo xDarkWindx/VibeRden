@@ -1,4 +1,4 @@
-//! Bindings to the C bridge ABI v1 (`bridge/video_dec_bridge.h`) and the owning wrapper.
+//! Bindings to the C bridge ABI v2 (`bridge/video_dec_bridge.h`) and the owning wrapper.
 
 use std::ffi::{CStr, CString, c_char};
 use std::ptr::{self, NonNull};
@@ -21,6 +21,7 @@ struct VrFrame {
     format: i32,
     av_format: i32,
     pts: i64,
+    full_range: i32,
 }
 
 unsafe extern "C" {
@@ -57,7 +58,7 @@ fn backend_error(code: i32) -> DecoderError {
     DecoderError::Backend { code, message }
 }
 
-/// A status a call cannot return under ABI v1.
+/// A status a call cannot return under ABI v2.
 const fn protocol_error() -> DecoderError {
     DecoderError::MalformedFrame
 }
@@ -137,8 +138,9 @@ impl RawDecoder {
             format: 0,
             av_format: 0,
             pts: 0,
+            full_range: 0,
         };
-        // SAFETY: `self.dec` is live and `raw` is a valid out-struct of the ABI v1 layout.
+        // SAFETY: `self.dec` is live and `raw` is a valid out-struct of the ABI v2 layout.
         let code = unsafe { vr_dec_receive(self.dec.as_ptr(), &raw mut raw) };
         match classify(code) {
             Status::Ok => {}
@@ -183,6 +185,7 @@ impl RawDecoder {
             height,
             layout,
             pts: raw.pts,
+            full_range: raw.full_range != 0,
             planes,
             strides,
         }))

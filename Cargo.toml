@@ -20,6 +20,7 @@ members = [
     "crates/viberden-shader",
     "crates/viberden-theme",
     "crates/viberden-types",
+    "crates/viberden-video-core",
     "crates/viberden-video-dec",
     "xtask",
 ]

@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define VR_DEC_ABI_VERSION 1
+#define VR_DEC_ABI_VERSION 2
 
 // Non-negative results of vr_dec_send / vr_dec_receive; negative values are AVERROR codes.
 #define VR_DEC_FRAME 0
@@ -34,6 +34,7 @@ struct vr_frame {
     int32_t format;
     int32_t av_format;
     int64_t pts;
+    int32_t full_range;
 };
 
 int32_t vr_dec_abi_version(void);

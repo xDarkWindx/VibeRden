@@ -1484,6 +1484,8 @@ pub trait NvGpuChannelBackend: Send {
 
 /// Per-emulator-session shared `nvdrv` driver state (`Arc<Mutex<NvDrvState>>`).
 pub struct NvDrvState {
+    pub(crate) native_waits: Vec<(KernelObjectHandle, u32, u64, bool)>,
+    pub(crate) video_backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
     next_fd: i32,
     next_tsg_id: u32,
     next_as_group: u64,
@@ -1531,10 +1533,20 @@ impl Default for NvDrvState {
 }
 
 impl NvDrvState {
+    /// Installs the native decoder factory for this session.
+    pub fn set_video_backend(
+        &mut self,
+        backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
+    ) {
+        self.video_backend = backend;
+    }
+
     /// Creates a deterministic fresh [`NvDrvState`] with zero open file descriptors.
     #[must_use]
     pub fn new() -> Self {
         Self {
+            native_waits: Vec::new(),
+            video_backend: Arc::new(viberden_video_core::backend::NoBackend),
             next_fd: 1,
             next_tsg_id: 1,
             next_as_group: 1,

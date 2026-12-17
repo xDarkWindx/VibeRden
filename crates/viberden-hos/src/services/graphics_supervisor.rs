@@ -1103,6 +1103,51 @@ const VIDEO_CONTEXT_COMMANDS: &[ServiceCmdMeta] = &[ServiceCmdMeta {
 
 const VIDEO_CODEC_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
+        cmd_id: 3,
+        name: "GetSubmissionEvent",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 6,
+        name: "Start",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 8,
+        name: "Flush",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 109,
+        name: "Submit",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 115,
+        name: "Finalize",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 207,
+        name: "Stop",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 212,
+        name: "UnregisterImage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 213,
+        name: "GetOutputProperties",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
+        cmd_id: 314,
+        name: "ReleaseImage",
+        status: ServiceCmdStatus::Implemented,
+    },
+    ServiceCmdMeta {
         cmd_id: 101,
         name: "Configure",
         status: ServiceCmdStatus::Implemented,
@@ -1951,7 +1996,14 @@ impl GraphicsSupervisor {
                 if !self.video_decoder_initialized {
                     return tipc_result_with_interface(ResultCode::KERNEL_INVALID_STATE, None);
                 }
-                tipc_result_with_interface(ResultCode::SUCCESS, Some(Box::new(VideoContext::new())))
+                tipc_result_with_interface(
+                    ResultCode::SUCCESS,
+                    Some(Box::new(VideoContext {
+                        images: self.images.clone(),
+                        nv: self.nvdrv_state.clone(),
+                        encoder: req.cmd_id == 1002,
+                    })),
+                )
             }
             905 => {
                 if req.raw_in.len() != 4 || read_u32_le(req.raw_in, 0).unwrap_or(u32::MAX) > 1 {
@@ -1963,7 +2015,14 @@ impl GraphicsSupervisor {
                 if !self.video_decoder_initialized {
                     return tipc_result_with_interface(ResultCode::KERNEL_INVALID_STATE, None);
                 }
-                tipc_result_with_interface(ResultCode::SUCCESS, Some(Box::new(VideoContext::new())))
+                tipc_result_with_interface(
+                    ResultCode::SUCCESS,
+                    Some(Box::new(VideoContext {
+                        images: self.images.clone(),
+                        nv: self.nvdrv_state.clone(),
+                        encoder: req.cmd_id == 1002,
+                    })),
+                )
             }
             906 => {
                 if req.raw_in.len() != 12 {
@@ -1986,7 +2045,14 @@ impl GraphicsSupervisor {
                 if library_version == 0 {
                     return tipc_result_with_interface(ResultCode::KERNEL_INVALID_ARGUMENT, None);
                 }
-                tipc_result_with_interface(ResultCode::SUCCESS, Some(Box::new(VideoContext::new())))
+                tipc_result_with_interface(
+                    ResultCode::SUCCESS,
+                    Some(Box::new(VideoContext {
+                        images: self.images.clone(),
+                        nv: self.nvdrv_state.clone(),
+                        encoder: req.cmd_id == 1002,
+                    })),
+                )
             }
             _ => tipc_result_with_interface(ResultCode::KERNEL_INVALID_COMBINATION, None),
         }
@@ -1998,20 +2064,19 @@ impl GraphicsSupervisor {
         let mut rc = ResultCode::KERNEL_INVALID_COMBINATION;
         if req.raw_in.len() == 68 {
             if self.video_decoder_initialized {
-                let dims = read_u32_le(req.raw_in, 8).unwrap_or(0);
-                let count = read_u32_le(req.raw_in, 64).unwrap_or(0);
-                let width = u64::from((dims & 0xFFF0).saturating_add(0x10));
-                let height = u64::from(((dims >> 16) & 0xFF80).saturating_add(0x80));
-                if count == 0 {
-                    rc = GSV_ERR_INVALID_SIZE;
-                } else {
-                    let per_img = width.saturating_mul(height).saturating_mul(4).max(0x1000);
-                    let stride = per_img.saturating_add(0x1FFF) & !0x1FFF;
-                    size = u64::from(count.saturating_sub(1))
-                        .saturating_mul(stride)
-                        .saturating_add(per_img);
-                    alignment = 0x1000;
+                let mut pref = [0; 16];
+                for (i, w) in pref.iter_mut().enumerate() {
+                    *w = read_u32_le(req.raw_in, i * 4).unwrap_or_default();
+                }
+                if let Some(layout) = ImageLayout::from_preference(
+                    &pref,
+                    read_u32_le(req.raw_in, 64).unwrap_or_default(),
+                ) {
+                    size = layout.pool_bytes;
+                    alignment = 4096;
                     rc = ResultCode::SUCCESS;
+                } else {
+                    rc = GSV_ERR_INVALID_SIZE;
                 }
             } else {
                 rc = ResultCode::KERNEL_INVALID_STATE;
@@ -2056,9 +2121,15 @@ impl GraphicsSupervisor {
                     && reg.images.len().saturating_add(count as usize) <= MAX_NATIVE_IMAGES
                 {
                     let pool_id = self.next_native_image_id;
-                    let width = u64::from((pref[2] & 0xFFF0).saturating_add(0x10));
-                    let height = u64::from(((pref[2] >> 16) & 0xFF80).saturating_add(0x80));
-                    let img_size = width.saturating_mul(height).saturating_mul(4).max(0x1000);
+                    let img_size = if is_chat {
+                        let width = u64::from((pref[2] & 0xfff0) + 16);
+                        let height = u64::from(((pref[2] >> 16) & 0xff80) + 128);
+                        (width * height * 4).max(4096)
+                    } else if let Some(layout) = ImageLayout::from_preference(&pref, count) {
+                        u64::from(layout.image_bytes)
+                    } else {
+                        return tipc_err_with_raw(GSV_ERR_INVALID_SIZE, vec![0; 4]);
+                    };
                     for i in 0..count {
                         let id = pool_id.wrapping_add(i);
                         reg.images.push(NativeImageEntry {
@@ -2334,7 +2405,11 @@ impl ServiceHandler for GraphicsSupervisor {
                 } else {
                     tipc_result_with_interface(
                         ResultCode::SUCCESS,
-                        Some(Box::new(VideoContext::new())),
+                        Some(Box::new(VideoContext {
+                            images: self.images.clone(),
+                            nv: self.nvdrv_state.clone(),
+                            encoder: req.cmd_id == 1002,
+                        })),
                     )
                 }
             }
@@ -2443,20 +2518,30 @@ impl ServiceHandler for GraphicsSupervisor {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct SyncpointWaitEntry {
-    id: u32,
-    threshold: u64,
-    wide: bool,
+pub(crate) fn ready_native_waits(nv: &mut NvDrvState) -> Vec<KernelObjectHandle> {
+    let mut ready = Vec::new();
+    let mut waits = std::mem::take(&mut nv.native_waits);
+    waits.retain(|&(ev, id, value, wide)| {
+        if nv
+            .syncpoints()
+            .read_allocated(id)
+            .is_none_or(|current| is_syncpoint_wait_satisfied(current, value, wide))
+        {
+            ready.push(ev);
+            false
+        } else {
+            true
+        }
+    });
+    nv.native_waits = waits;
+    ready
 }
-
 /// Switch 2 TIPC `am::ISyncpointSupervisor` backed by `NvDrvState::syncpoints`.
 #[derive(Debug)]
 pub struct SyncpointSupervisor {
     nvdrv_state: Arc<Mutex<NvDrvState>>,
     event_count: u32,
     events: [Option<KernelObjectHandle>; MAX_SUPERVISOR_EVENTS],
-    waits: [Option<SyncpointWaitEntry>; MAX_SUPERVISOR_EVENTS],
 }
 
 impl SyncpointSupervisor {
@@ -2465,34 +2550,15 @@ impl SyncpointSupervisor {
             nvdrv_state,
             event_count: 0,
             events: [None; MAX_SUPERVISOR_EVENTS],
-            waits: [None; MAX_SUPERVISOR_EVENTS],
         }
     }
 
-    fn poll_waits(&mut self, ctx: &mut IpcContext<'_>) {
-        let Ok(nv) = self.nvdrv_state.lock() else {
-            return;
-        };
-        let count = usize::try_from(self.event_count)
-            .unwrap_or(0)
-            .min(MAX_SUPERVISOR_EVENTS);
-        for slot in 0..count {
-            let Some(wait) = self.waits.get(slot).copied().flatten() else {
-                continue;
-            };
-            let current = nv.syncpoints().read_allocated(wait.id);
-            if current.is_none_or(|v| is_syncpoint_wait_satisfied(v, wait.threshold, wait.wide)) {
-                if let Some(ev) = self.events.get(slot).copied().flatten() {
-                    let _ = ctx.signal_event(ev);
-                }
-                if let Some(w) = self.waits.get_mut(slot) {
-                    *w = None;
-                }
-            }
+    fn cancel(&self, event: KernelObjectHandle) {
+        if let Ok(mut nv) = self.nvdrv_state.lock() {
+            nv.native_waits.retain(|w| w.0 != event);
         }
     }
 }
-
 impl ServiceHandler for SyncpointSupervisor {
     fn service_name(&self) -> &'static str {
         "appletOE"
@@ -2515,7 +2581,13 @@ impl ServiceHandler for SyncpointSupervisor {
         reason = "dispatches the cohesive Switch 2 ISyncpointSupervisor TIPC command surface"
     )]
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        self.poll_waits(ctx);
+        if let Ok(mut nv) = self.nvdrv_state.lock() {
+            let ready = ready_native_waits(&mut nv);
+            drop(nv);
+            for ev in ready {
+                let _ = ctx.signal_event(ev);
+            }
+        }
         match req.cmd_id {
             1 => {
                 let rc = if req.raw_in.is_empty() {
@@ -2536,8 +2608,8 @@ impl ServiceHandler for SyncpointSupervisor {
                 }
                 let start = usize::try_from(count).unwrap_or(MAX_SUPERVISOR_EVENTS);
                 for slot in start..MAX_SUPERVISOR_EVENTS {
-                    if let Some(w) = self.waits.get_mut(slot) {
-                        *w = None;
+                    if let Some(ev) = self.events.get(slot).copied().flatten() {
+                        self.cancel(ev);
                     }
                     if let Some(ev) = self.events.get(slot).copied().flatten() {
                         let _ = ctx.clear_event(ev);
@@ -2651,19 +2723,19 @@ impl ServiceHandler for SyncpointSupervisor {
                         Err(_) => return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE),
                     }
                 };
-                let _ = ctx.clear_event(ev);
-                if is_syncpoint_wait_satisfied(cur, threshold, wide) {
-                    if let Some(w) = self.waits.get_mut(idx) {
-                        *w = None;
-                    }
-                    let _ = ctx.signal_event(ev);
-                } else if let Some(w) = self.waits.get_mut(idx) {
-                    *w = Some(SyncpointWaitEntry {
-                        id,
-                        threshold,
-                        wide,
-                    });
+                self.cancel(ev);
+                if let Err(rc) = ctx.clear_event(ev) {
+                    return IpcResponse::err(rc);
                 }
+                if is_syncpoint_wait_satisfied(cur, threshold, wide) {
+                    return IpcResponse::err(
+                        ctx.signal_event(ev).err().unwrap_or(ResultCode::SUCCESS),
+                    );
+                }
+                let Ok(mut nv) = self.nvdrv_state.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                nv.native_waits.push((ev, id, threshold, wide));
                 IpcResponse::ok()
             }
             202 => {
@@ -2675,8 +2747,8 @@ impl ServiceHandler for SyncpointSupervisor {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_ARGUMENT);
                 }
                 if let Ok(idx) = usize::try_from(slot) {
-                    if let Some(w) = self.waits.get_mut(idx) {
-                        *w = None;
+                    if let Some(ev) = self.events.get(idx).copied().flatten() {
+                        self.cancel(ev);
                     }
                     if let Some(ev) = self.events.get(idx).copied().flatten() {
                         let _ = ctx.signal_event(ev);
@@ -2692,6 +2764,9 @@ impl ServiceHandler for SyncpointSupervisor {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        for ev in self.events.iter().flatten() {
+            self.cancel(*ev);
+        }
         for slot in &mut self.events {
             if let Some(ev) = slot.take() {
                 let _ = ctx.release_service_ref(ev);
@@ -4797,14 +4872,11 @@ impl ServiceHandler for CameraContext {
 /// Its only command creates the codec session that carries the stream commands, as on HOS
 /// (Vibeden `INativeVideoContext::CreateDecoder`, TIPC header `0x11`/`0`).
 #[derive(Debug)]
-struct VideoContext;
-
-impl VideoContext {
-    const fn new() -> Self {
-        Self
-    }
+struct VideoContext {
+    images: Arc<Mutex<NativeImageRegistry>>,
+    nv: Arc<Mutex<NvDrvState>>,
+    encoder: bool,
 }
-
 impl ServiceHandler for VideoContext {
     fn service_name(&self) -> &'static str {
         "appletOE"
@@ -4830,7 +4902,7 @@ impl ServiceHandler for VideoContext {
                 } else {
                     tipc_result_with_interface(
                         ResultCode::SUCCESS,
-                        Some(Box::new(VideoCodec::new())),
+                        Some(Box::new(VideoCodec::new(self))),
                     )
                 }
             }
@@ -4842,102 +4914,12 @@ impl ServiceHandler for VideoContext {
     }
 }
 
-/// Codec session created by [`VideoContext`] `CreateDecoder` (Vibeden `INativeVideoCodec`).
-#[derive(Debug)]
-struct VideoCodec {
-    registered_images: Vec<u32>,
-}
-
-impl VideoCodec {
-    const fn new() -> Self {
-        Self {
-            registered_images: Vec::new(),
-        }
-    }
-}
-
-impl ServiceHandler for VideoCodec {
-    fn service_name(&self) -> &'static str {
-        "appletOE"
-    }
-
-    fn interface_name(&self) -> &'static str {
-        "am::IVideoCodec"
-    }
-
-    fn command_table(&self) -> &'static [ServiceCmdMeta] {
-        VIDEO_CODEC_COMMANDS
-    }
-
-    fn supports_tipc(&self) -> bool {
-        true
-    }
-
-    fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
-        match req.cmd_id {
-            101 => {
-                if req.raw_in.len() != 32 {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
-                }
-                let width = read_u32_le(req.raw_in, 0).unwrap_or(0);
-                let height = read_u32_le(req.raw_in, 4).unwrap_or(0);
-                let fps = read_u32_le(req.raw_in, 8).unwrap_or(0);
-                let cap = read_u32_le(req.raw_in, 12).unwrap_or(0);
-                let tail_zero =
-                    (4usize..8).all(|i| read_u32_le(req.raw_in, i.saturating_mul(4)) == Some(0));
-                if width == 0
-                    || width > 65535
-                    || height == 0
-                    || height > 65535
-                    || fps == 0
-                    || fps > 60
-                    || cap == 0
-                    || !tail_zero
-                {
-                    IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION)
-                } else {
-                    IpcResponse::ok()
-                }
-            }
-            200 => {
-                if req.copy_handles.len() != 1 || req.raw_in.len() != 20 {
-                    IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION)
-                } else {
-                    IpcResponse::ok()
-                }
-            }
-            201 => {
-                if req.copy_handles.len() != 1 || req.raw_in.len() != 24 {
-                    IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION)
-                } else {
-                    IpcResponse::ok()
-                }
-            }
-            311 => {
-                if req.raw_in.len() != 16 {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
-                }
-                let id = read_u32_le(req.raw_in, 0).unwrap_or(0);
-                let z1 = read_u32_le(req.raw_in, 4).unwrap_or(1);
-                let z2 = read_u32_le(req.raw_in, 8).unwrap_or(1);
-                let z3 = read_u32_le(req.raw_in, 12).unwrap_or(1);
-                if id == 0 || z1 != 0 || z2 != 0 || z3 != 0 {
-                    IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION)
-                } else {
-                    if !self.registered_images.contains(&id) {
-                        self.registered_images.push(id);
-                    }
-                    IpcResponse::ok()
-                }
-            }
-            _ => {
-                ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
-                IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
-            }
-        }
-    }
-}
-
+mod video;
+#[cfg(test)]
+mod tests_video;
+use viberden_video_core::layout::ImageLayout;
+pub(crate) use video::PendingVideo;
+use video::VideoCodec;
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4959,14 +4941,14 @@ mod tests {
     };
     use crate::svc::{KernelState, SvcPayload, SvcRequest};
 
-    struct DecodedTipcResp {
+    pub(super) struct DecodedTipcResp {
         cmd_id: u32,
-        result: ResultCode,
-        raw_out: Vec<u8>,
+        pub(super) result: ResultCode,
+        pub(super) raw_out: Vec<u8>,
         move_handles: Vec<u32>,
     }
 
-    fn build_tipc_req(
+    pub(super) fn build_tipc_req(
         cmd_id: u32,
         copy_handles: &[u32],
         buffers_a: &[BufferDescriptorABW],
@@ -5018,7 +5000,7 @@ mod tests {
         buf
     }
 
-    fn send_tipc(
+    pub(super) fn send_tipc(
         router: &mut IpcRouter,
         kernel: &mut KernelState,
         caller: KernelObjectHandle,
@@ -5435,7 +5417,7 @@ mod tests {
                 &build_tipc_req(311, &[], &[], &[], &reg),
             )
             .result,
-            ResultCode::SUCCESS
+            ResultCode::KERNEL_INVALID_STATE
         );
         in906[4..12].copy_from_slice(&0u64.to_le_bytes());
         assert_eq!(

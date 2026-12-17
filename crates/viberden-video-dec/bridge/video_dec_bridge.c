@@ -108,6 +108,7 @@ int32_t vr_dec_receive(struct vr_dec* dec, struct vr_frame* out) {
     out->width = f->width;
     out->height = f->height;
     out->pts = f->pts;
+    out->full_range = f->color_range == AVCOL_RANGE_JPEG || f->format == AV_PIX_FMT_YUVJ420P;
     out->av_format = f->format;
     switch (f->format) {
     case AV_PIX_FMT_YUV420P:

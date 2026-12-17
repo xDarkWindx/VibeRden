@@ -1,0 +1,441 @@
+//! Writes a decoded [`Picture`] into one image of a pool, in the pool's storage format.
+//!
+//! NV12 pools get the planes copied at the pool pitch. RGBA pools get BT.709 RGB (table and
+//! rounding from Vibeden `native_video_layout.h`, `NativeVideoYuv709Table`) swizzled block
+//! linear with the Ampere intra-GOB swap, as the Switch 2 GPU samples them.
+
+use viberden_gpu_core::maxwell::exec::{
+    BlockLinearSubrect, BlockLinearSurfaceDesc, swizzle_subrect_turing,
+};
+
+use crate::backend::{Picture, PicturePlanes};
+type RowPair<'a> = (&'a [u8], &'a [u8], bool);
+use crate::layout::{ImageFormat, ImageLayout, RGBA_BLOCK_HEIGHT_LOG2};
+
+/// Why a picture could not be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertError {
+    /// The picture is larger than the pool's images.
+    TooLarge,
+    /// The picture's planes do not match its dimensions.
+    Inconsistent,
+    /// The block-linear swizzle rejected the surface.
+    Swizzle,
+}
+
+/// BT.709 YUV to RGB with per-component terms tabulated.
+#[derive(Debug)]
+pub struct Yuv709Table {
+    luma: [f32; 256],
+    r_cr: [f32; 256],
+    g_cb: [f32; 256],
+    g_cr: [f32; 256],
+    b_cb: [f32; 256],
+}
+
+impl Yuv709Table {
+    /// Builds the table for full or limited range input.
+    #[must_use]
+    #[expect(clippy::cast_precision_loss, reason = "0..=255 is exact in f32")]
+    pub fn new(full_range: bool) -> Self {
+        let chroma_scale = if full_range { 1.0 } else { 255.0 / 224.0 };
+        let mut t = Self {
+            luma: [0.0; 256],
+            r_cr: [0.0; 256],
+            g_cb: [0.0; 256],
+            g_cr: [0.0; 256],
+            b_cb: [0.0; 256],
+        };
+        for i in 0..256_usize {
+            let f = i as f32;
+            let chroma = (f - 128.0) * chroma_scale;
+            if let (Some(l), Some(rcr), Some(gcb), Some(gcr), Some(bcb)) = (
+                t.luma.get_mut(i),
+                t.r_cr.get_mut(i),
+                t.g_cb.get_mut(i),
+                t.g_cr.get_mut(i),
+                t.b_cb.get_mut(i),
+            ) {
+                *l = if full_range {
+                    f
+                } else {
+                    (f - 16.0) * (255.0 / 219.0)
+                };
+                *rcr = 1.5748 * chroma;
+                *gcb = 0.187_324 * chroma;
+                *gcr = 0.468_124 * chroma;
+                *bcb = 1.8556 * chroma;
+            }
+        }
+        t
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..255 first"
+    )]
+    fn channel(value: f32) -> u8 {
+        if value.is_nan() || value <= 0.0 {
+            0
+        } else if value >= 255.0 {
+            255
+        } else {
+            (f64::from(value) + 0.5) as u8
+        }
+    }
+
+    /// Converts one pixel to RGBA.
+    #[must_use]
+    pub fn convert(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
+        let at = |table: &[f32; 256], i: u8| table.get(usize::from(i)).copied().unwrap_or(0.0);
+        let l = at(&self.luma, y);
+        [
+            Self::channel(l + at(&self.r_cr, v)),
+            Self::channel(l - at(&self.g_cb, u) - at(&self.g_cr, v)),
+            Self::channel(l + at(&self.b_cb, u)),
+            255,
+        ]
+    }
+}
+
+/// Reusable scratch for [`write_picture`] (kept between frames: no large per-frame zeroing of
+/// the RGBA staging buffer).
+#[derive(Debug, Default)]
+pub struct ConvertScratch {
+    rgba: Vec<u8>,
+    shape: (u32, u32),
+}
+
+/// Renders `picture` into a fresh image-sized buffer in `layout`'s format; bytes outside the
+/// picture are zero.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "indices bounded by validated 4:2:0 dimensions and plane lengths on 64-bit hosts"
+)]
+pub fn write_picture(
+    picture: &Picture,
+    layout: &ImageLayout,
+    scratch: &mut ConvertScratch,
+) -> Result<Vec<u8>, ConvertError> {
+    if picture.width > layout.width || picture.height > layout.height {
+        return Err(ConvertError::TooLarge);
+    }
+    if !picture.is_consistent() {
+        return Err(ConvertError::Inconsistent);
+    }
+    let image_len = usize::try_from(layout.image_bytes).map_err(|_| ConvertError::TooLarge)?;
+    let mut image = vec![0_u8; image_len];
+    let pitch = layout.row_bytes as usize;
+    let (w, h) = (picture.width as usize, picture.height as usize);
+    let (cw, ch) = (
+        picture.chroma_width() as usize,
+        picture.chroma_height() as usize,
+    );
+    match layout.format {
+        ImageFormat::Nv12 { chroma_offset, .. } => {
+            let (y_plane, chroma) = match &picture.planes {
+                PicturePlanes::Yuv420 { y, .. } | PicturePlanes::Nv12 { y, .. } => {
+                    (y, &picture.planes)
+                }
+            };
+            for (row, src) in y_plane.chunks_exact(w.max(1)).take(h).enumerate() {
+                let at = row.saturating_mul(pitch);
+                if let Some(dst) = image.get_mut(at..at.saturating_add(w)) {
+                    dst.copy_from_slice(src);
+                }
+            }
+            let base = chroma_offset as usize;
+            for row in 0..ch {
+                let at = base.saturating_add(row.saturating_mul(pitch));
+                let Some(dst) = image.get_mut(at..at.saturating_add(cw * 2)) else {
+                    continue;
+                };
+                match chroma {
+                    PicturePlanes::Nv12 { uv, .. } => {
+                        if let Some(src) = uv.get(row * cw * 2..(row + 1) * cw * 2) {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                    PicturePlanes::Yuv420 { u, v, .. } => {
+                        let (Some(us), Some(vs)) = (
+                            u.get(row * cw..(row + 1) * cw),
+                            v.get(row * cw..(row + 1) * cw),
+                        ) else {
+                            continue;
+                        };
+                        for ((pair, &cb), &cr) in
+                            dst.as_chunks_mut::<2>().0.iter_mut().zip(us).zip(vs)
+                        {
+                            pair.copy_from_slice(&[cb, cr]);
+                        }
+                    }
+                }
+            }
+        }
+        ImageFormat::Rgba8BlockLinear => {
+            let rows = layout.image_bytes / layout.row_bytes.max(1);
+            let staging_len = pitch.saturating_mul(rows as usize);
+            if scratch.rgba.len() != staging_len {
+                scratch.rgba = vec![0; staging_len];
+                scratch.shape = (0, 0);
+            }
+            if scratch.shape != (picture.width, picture.height) {
+                scratch.rgba.fill(0);
+                scratch.shape = (picture.width, picture.height);
+            }
+            let table = Yuv709Table::new(picture.full_range);
+
+            let (luma, chroma_rows): (&[u8], Vec<RowPair<'_>>) = match &picture.planes {
+                PicturePlanes::Yuv420 { y, u, v } => (
+                    y,
+                    u.chunks_exact(cw.max(1))
+                        .zip(v.chunks_exact(cw.max(1)))
+                        .map(|(u, v)| (u, v, false))
+                        .collect(),
+                ),
+                PicturePlanes::Nv12 { y, uv } => (
+                    y,
+                    uv.chunks_exact((cw * 2).max(1))
+                        .map(|row| (row, row, true))
+                        .collect(),
+                ),
+            };
+            for ((out_row, y_row), row) in scratch
+                .rgba
+                .chunks_exact_mut(pitch.max(1))
+                .zip(luma.chunks_exact(w.max(1)))
+                .zip(0..h)
+            {
+                let Some(&(cb_row, red_row, interleaved)) = chroma_rows.get(row / 2) else {
+                    continue;
+                };
+                for (x, (px, &yv)) in out_row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(y_row)
+                    .enumerate()
+                {
+                    let c = x / 2;
+                    let (cb, cr) = if interleaved {
+                        (cb_row.get(c * 2), red_row.get(c * 2 + 1))
+                    } else {
+                        (cb_row.get(c), red_row.get(c))
+                    };
+                    px.copy_from_slice(&table.convert(
+                        yv,
+                        cb.copied().unwrap_or(128),
+                        cr.copied().unwrap_or(128),
+                    ));
+                }
+            }
+            let rect = BlockLinearSubrect {
+                surface: BlockLinearSurfaceDesc {
+                    width_bytes: layout.row_bytes,
+                    height: rows,
+                    depth: 1,
+                    block_height_log2: RGBA_BLOCK_HEIGHT_LOG2,
+                    block_depth_log2: 0,
+                },
+                origin_x_bytes: 0,
+                origin_y: 0,
+                origin_z: 0,
+                extent_x_bytes: layout.row_bytes,
+                num_lines: rows,
+                pitch_linear: layout.row_bytes,
+                reverse_linear_rows: false,
+            };
+            swizzle_subrect_turing(&mut image, &scratch.rgba, rect)
+                .map_err(|_| ConvertError::Swizzle)?;
+        }
+    }
+    Ok(image)
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "small fixture dimensions and counters"
+)]
+mod tests {
+    use viberden_gpu_core::maxwell::exec::unswizzle_subrect_turing;
+
+    use super::*;
+
+    fn layout(kind: u32, width: u32, height: u32) -> ImageLayout {
+        let mut pref = [0_u32; 16];
+        pref[1] = kind;
+        pref[2] = (width - 1) | ((height - 1) << 16);
+        ImageLayout::from_preference(&pref, 1).unwrap()
+    }
+
+    fn yuv(
+        width: u32,
+        height: u32,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+        full_range: bool,
+    ) -> Picture {
+        Picture {
+            width,
+            height,
+            full_range,
+            submission_id: 0,
+            planes: PicturePlanes::Yuv420 { y, u, v },
+        }
+    }
+
+    #[test]
+    fn bt709_table_matches_the_reference_points() {
+        let limited = Yuv709Table::new(false);
+        assert_eq!(limited.convert(16, 128, 128), [0, 0, 0, 255]);
+        assert_eq!(limited.convert(235, 128, 128), [255, 255, 255, 255]);
+        assert_eq!(limited.convert(126, 128, 128), [128, 128, 128, 255]);
+        // Pure red in limited BT.709: Y 63, Cb 102, Cr 240.
+        assert_eq!(limited.convert(63, 102, 240), [255, 1, 0, 255]);
+        let full = Yuv709Table::new(true);
+        assert_eq!(full.convert(128, 128, 128), [128, 128, 128, 255]);
+        assert_eq!(full.convert(0, 0, 0), [0, 84, 0, 255]);
+        assert_eq!(full.convert(255, 255, 255), [255, 172, 255, 255]);
+        assert_eq!(full.convert(100, 128, 200), [213, 66, 100, 255]);
+    }
+
+    #[test]
+    fn nv12_pools_get_planes_at_their_pitch() {
+        let target = layout(1, 4, 4);
+        let picture = yuv(4, 2, (1..=8).collect(), vec![20, 21], vec![30, 31], false);
+        let image = write_picture(&picture, &target, &mut ConvertScratch::default()).unwrap();
+        assert_eq!(image.len(), target.image_bytes as usize);
+        assert_eq!(&image[..5], &[1, 2, 3, 4, 0]);
+        assert_eq!(&image[256..261], &[5, 6, 7, 8, 0]);
+        assert_eq!(&image[512..516], &[0; 4]);
+        let ImageFormat::Nv12 { chroma_offset, .. } = target.format else {
+            panic!()
+        };
+        let c = chroma_offset as usize;
+        assert_eq!(&image[c..c + 5], &[20, 30, 21, 31, 0]);
+        let nv12 = Picture {
+            planes: PicturePlanes::Nv12 {
+                y: vec![9; 8],
+                uv: vec![40, 50, 41, 51],
+            },
+            ..picture
+        };
+        let image = write_picture(&nv12, &target, &mut ConvertScratch::default()).unwrap();
+        assert_eq!(&image[256..260], &[9; 4]);
+        assert_eq!(&image[c..c + 5], &[40, 50, 41, 51, 0]);
+    }
+
+    fn unswizzle(target: &ImageLayout, image: &[u8]) -> Vec<u8> {
+        let rows = target.image_bytes / target.row_bytes;
+        let mut linear = vec![0_u8; image.len()];
+        let rect = BlockLinearSubrect {
+            surface: BlockLinearSurfaceDesc {
+                width_bytes: target.row_bytes,
+                height: rows,
+                depth: 1,
+                block_height_log2: 4,
+                block_depth_log2: 0,
+            },
+            origin_x_bytes: 0,
+            origin_y: 0,
+            origin_z: 0,
+            extent_x_bytes: target.row_bytes,
+            num_lines: rows,
+            pitch_linear: target.row_bytes,
+            reverse_linear_rows: false,
+        };
+        unswizzle_subrect_turing(&mut linear, image, rect).unwrap();
+        linear
+    }
+
+    fn px(linear: &[u8], x: usize, y: usize) -> [u8; 4] {
+        linear[y * 128 + x * 4..y * 128 + x * 4 + 4]
+            .try_into()
+            .unwrap()
+    }
+
+    #[test]
+    fn rgba_pools_are_converted_and_swizzled_with_the_ampere_gob_layout() {
+        // 32-pixel rows (128 bytes); a 30x8 picture leaves two columns unused.
+        let target = layout(5, 32, 8);
+        let mut y = vec![16_u8; 30 * 8];
+        let mut u = vec![128_u8; 15 * 4];
+        let mut v = vec![128_u8; 15 * 4];
+        y[3 * 30 + 5] = 235;
+        // Pixel (16, 2) is red: its chroma block is (8, 1).
+        y[2 * 30 + 16] = 63;
+        u[15 + 8] = 102;
+        v[15 + 8] = 240;
+        let picture = yuv(30, 8, y, u, v, false);
+        let mut scratch = ConvertScratch::default();
+        let linear = unswizzle(
+            &target,
+            &write_picture(&picture, &target, &mut scratch).unwrap(),
+        );
+        assert_eq!(px(&linear, 0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(&linear, 5, 3), [255, 255, 255, 255]);
+        assert_eq!(px(&linear, 16, 2), [255, 1, 0, 255]);
+        assert_eq!(px(&linear, 30, 0), [0; 4]);
+        assert_eq!(px(&linear, 0, 8), [0; 4]);
+        // NV12 pictures convert the same way.
+        let nv12 = Picture {
+            planes: PicturePlanes::Nv12 {
+                y: vec![63; 30 * 8],
+                uv: [102, 240].repeat(15 * 4),
+            },
+            ..picture.clone()
+        };
+        let linear = unswizzle(
+            &target,
+            &write_picture(&nv12, &target, &mut scratch).unwrap(),
+        );
+        assert_eq!(px(&linear, 29, 7), [255, 1, 0, 255]);
+        // A smaller picture later clears what the larger one left in the staging buffer.
+        let small = yuv(2, 2, vec![235; 4], vec![128], vec![128], false);
+        let linear = unswizzle(
+            &target,
+            &write_picture(&small, &target, &mut scratch).unwrap(),
+        );
+        assert_eq!(px(&linear, 1, 1), [255, 255, 255, 255]);
+        assert_eq!(px(&linear, 5, 3), [0; 4]);
+    }
+
+    #[test]
+    fn oversized_or_inconsistent_pictures_are_refused() {
+        let target = layout(1, 4, 4);
+        let big = yuv(6, 2, vec![0; 12], vec![0; 3], vec![0; 3], false);
+        assert_eq!(
+            write_picture(&big, &target, &mut ConvertScratch::default()),
+            Err(ConvertError::TooLarge)
+        );
+        let tall = yuv(4, 6, vec![0; 24], vec![0; 6], vec![0; 6], false);
+        assert_eq!(
+            write_picture(&tall, &target, &mut ConvertScratch::default()),
+            Err(ConvertError::TooLarge)
+        );
+        let short = yuv(4, 2, vec![0; 7], vec![0; 2], vec![0; 2], false);
+        assert_eq!(
+            write_picture(&short, &target, &mut ConvertScratch::default()),
+            Err(ConvertError::Inconsistent)
+        );
+        let short_nv12 = Picture {
+            planes: PicturePlanes::Nv12 {
+                y: vec![0; 8],
+                uv: vec![0; 3],
+            },
+            ..short
+        };
+        assert_eq!(
+            write_picture(&short_nv12, &target, &mut ConvertScratch::default()),
+            Err(ConvertError::Inconsistent)
+        );
+        let short_v = yuv(4, 2, vec![0; 8], vec![0; 2], vec![0; 1], false);
+        assert_eq!(
+            write_picture(&short_v, &target, &mut ConvertScratch::default()),
+            Err(ConvertError::Inconsistent)
+        );
+    }
+}

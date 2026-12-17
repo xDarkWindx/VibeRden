@@ -8,6 +8,7 @@ repository.workspace = true
 description = "FFI island over libavcodec (with libdav1d) for guest video decoding"
 
 [dependencies]
+viberden-video-core = { path = '../viberden-video-core' }
 
 [build-dependencies]
 cc = "1"

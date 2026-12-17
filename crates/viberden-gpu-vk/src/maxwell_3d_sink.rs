@@ -54,8 +54,9 @@ use crate::fermi_2d_sink::{
     write_fermi2d_surface_layer,
 };
 use crate::kepler_compute_sink::{
-    StorageImageWriteback, compute_tic_guest_footprint, validate_compute_tic_view,
-    validate_storage_image_format_compat, write_storage_image_readback_to_bus_with_gob_swap,
+    StorageImageWriteback, resolve_storage_image_slice_layout,
+    validate_storage_image_format_compat, validate_storage_image_tic_view,
+    write_storage_image_readback_to_bus_with_gob_swap,
 };
 use crate::maxwell_3d::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor,
@@ -1058,7 +1059,11 @@ pub(crate) fn fetch_ampere_sass_instructions(
     Ok(out)
 }
 
-/// Fetches an 80-byte SPH header followed by 128-bit Ampere `SM_86`/`SM_87` SASS instructions.
+/// Ampere graphics SPH header size in guest GPU memory (`128` bytes = `0x80`: 80-byte SPH + 48-byte extension).
+const AMPERE_SPH_HEADER_BYTES_U64: u64 = 128;
+
+/// Fetches a 128-byte Ampere SPH header (keeping its 80-byte `MaxwellHeader` prefix) followed by
+/// 128-bit Ampere `SM_86`/`SM_87` SASS instructions starting at `gpu_va + 0x80`.
 pub fn fetch_ampere_shader_bytecode(
     gpu_va: GpuVAddr,
     expected_stage: ShaderStage,
@@ -1067,7 +1072,7 @@ pub fn fetch_ampere_shader_bytecode(
     if gpu_va.get() == 0 {
         return Err(GpuExecError::UnmappedGpuVa {
             gpu_va,
-            len: ByteLen::new(SPH_HEADER_BYTES_U64),
+            len: ByteLen::new(AMPERE_SPH_HEADER_BYTES_U64),
         });
     }
     let mut header_bytes = [0u8; MAXWELL_HEADER_BYTES];
@@ -1079,14 +1084,13 @@ pub fn fetch_ampere_shader_bytecode(
             "maxwell3d_shader_stage_mismatch",
         ));
     }
-    let code_va =
-        gpu_va
-            .get()
-            .checked_add(SPH_HEADER_BYTES_U64)
-            .ok_or(GpuExecError::UnmappedGpuVa {
-                gpu_va,
-                len: ByteLen::new(u64::try_from(AMPERE_INSN_BYTES).unwrap_or(16)),
-            })?;
+    let code_va = gpu_va
+        .get()
+        .checked_add(AMPERE_SPH_HEADER_BYTES_U64)
+        .ok_or(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(u64::try_from(AMPERE_INSN_BYTES).unwrap_or(16)),
+        })?;
     let code = fetch_ampere_sass_instructions(GpuVAddr::new(code_va), bus)?;
     let mut out = Vec::with_capacity(MAXWELL_HEADER_BYTES.saturating_add(code.len()));
     out.extend_from_slice(&header_bytes);
@@ -1328,23 +1332,23 @@ fn align_layer_size(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BlockLinearMipLayout {
-    offset: u64,
-    width: u32,
-    height: u32,
-    depth: u32,
-    row_bytes: u32,
-    blocks_y: u32,
-    height_log2: u8,
-    depth_log2: u8,
-    footprint: u64,
+pub(crate) struct BlockLinearMipLayout {
+    pub(crate) offset: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_bytes: u32,
+    pub(crate) blocks_y: u32,
+    pub(crate) height_log2: u8,
+    pub(crate) depth_log2: u8,
+    pub(crate) footprint: u64,
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "computes pure Tegra X1 block-linear mipmap chain offsets and aligned layer stride"
 )]
-fn compute_block_linear_mip_layout(
+pub(crate) fn compute_block_linear_mip_layout(
     width: u32,
     height: u32,
     depth: u32,
@@ -1751,13 +1755,42 @@ fn decode_astc_2d_mip_chain(
     Ok((decoded_bytes, decoded_regions))
 }
 
-/// Returns [`MaxwellFormatInfo`] for `format`, including Switch 2 TIC format `42` (`0x2A`, `X8Z24`).
+/// Returns [`MaxwellFormatInfo`] for `format`, including Tegra/Switch 2 TIC formats not yet in
+/// `viberden-hw-spec`'s base table (`0x05` `R32B24G8`, `0x07` `X8B8G8R8`, `0x0D` `G8R24`,
+/// `0x0E` `G24R8`, `0x2A` `X8Z24`).
 pub(crate) const fn tic_format_info(format: TextureFormat) -> Option<MaxwellFormatInfo> {
     if let Some(info) = format.format_info() {
         return Some(info);
     }
-    if format.raw() == 0x2A {
-        return Some(MaxwellFormatInfo {
+    match format.raw() {
+        0x05 => Some(MaxwellFormatInfo {
+            block_w: 1,
+            block_h: 1,
+            bytes_per_block: 8,
+            aspect: MaxwellFormatAspect::DepthStencil,
+            is_srgb: false,
+            is_compressed: false,
+            channel_count: 2,
+        }),
+        0x07 => Some(MaxwellFormatInfo {
+            block_w: 1,
+            block_h: 1,
+            bytes_per_block: 4,
+            aspect: MaxwellFormatAspect::Color,
+            is_srgb: false,
+            is_compressed: false,
+            channel_count: 4,
+        }),
+        0x0D | 0x0E => Some(MaxwellFormatInfo {
+            block_w: 1,
+            block_h: 1,
+            bytes_per_block: 4,
+            aspect: MaxwellFormatAspect::DepthStencil,
+            is_srgb: false,
+            is_compressed: false,
+            channel_count: 2,
+        }),
+        0x2A => Some(MaxwellFormatInfo {
             block_w: 1,
             block_h: 1,
             bytes_per_block: 4,
@@ -1765,9 +1798,28 @@ pub(crate) const fn tic_format_info(format: TextureFormat) -> Option<MaxwellForm
             is_srgb: false,
             is_compressed: false,
             channel_count: 1,
-        });
+        }),
+        _ => None,
     }
-    None
+}
+
+/// Formats full raw TIC descriptor metadata for `last_vk_error` diagnostics on format rejection.
+pub(crate) fn format_tic_diagnostic(tic: &TicDescriptor) -> String {
+    format!(
+        "maxwell3d_tic_format: raw=0x{:02x} components={:?} srgb={} header={:?} type={:?} dims={}x{}x{} mips={}..={} base_layer={} normalized={}",
+        tic.format.raw(),
+        tic.component_types,
+        tic.srgb,
+        tic.header_version,
+        tic.texture_type,
+        tic.width,
+        tic.height,
+        tic.depth,
+        tic.res_min_mip_level,
+        tic.max_mip_level,
+        tic.base_layer,
+        tic.normalized_coords,
+    )
 }
 
 #[cfg(test)]
@@ -1783,7 +1835,28 @@ pub(crate) fn read_tic_texture_data_with_gob_swap(
     turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<TicDecodedData, GpuExecError> {
-    read_tic_texture_data_with_reader(tic, turing_gob_swap, &mut |va, dst| bus.read_gpu(va, dst))
+    read_tic_texture_data_with_gob_swap_diag(tic, turing_gob_swap, bus, None)
+}
+
+pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
+    tic: &TicDescriptor,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+    last_err: Option<&mut Option<String>>,
+) -> Result<TicDecodedData, GpuExecError> {
+    let res = read_tic_texture_data_with_reader(tic, turing_gob_swap, &mut |va, dst| {
+        bus.read_gpu(va, dst)
+    });
+    if matches!(
+        res,
+        Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_tic_format"
+        })
+    ) && let Some(slot) = last_err
+    {
+        *slot = Some(format_tic_diagnostic(tic));
+    }
+    res
 }
 
 fn read_tic_texture_data_with_reader(
@@ -1904,9 +1977,11 @@ fn read_tic_texture_data_with_reader(
         }
     };
     let mut raw_pixels = raw_pixels;
+    let mut raw_regions = raw_regions;
     match tic.format.raw() {
-        0x29 => convert_d24_texels_to_f32(&mut raw_pixels, 8),
-        0x2A | 0x2B => convert_d24_texels_to_f32(&mut raw_pixels, 0),
+        0x0E | 0x29 => convert_d24_texels_to_f32(&mut raw_pixels, 8),
+        0x0D | 0x2A | 0x2B => convert_d24_texels_to_f32(&mut raw_pixels, 0),
+        0x05 | 0x30 => compact_z32_x24s8_texels_to_f32(&mut raw_pixels, &mut raw_regions),
         _ => {}
     }
     let (pixels, mip_regions) = if is_astc {
@@ -2597,7 +2672,7 @@ fn make_null_decoded_texture_2d(
 
 /// Views `decoded` as the texture kind the shader declares. A plain texture is also an array of one
 /// and an array is also its first element; any other pair has no common view.
-fn retarget_decoded_texture(
+pub(crate) fn retarget_decoded_texture(
     mut decoded: TicDecodedData,
     target: TexTarget,
 ) -> Option<TicDecodedData> {
@@ -2661,8 +2736,8 @@ struct ResidentTexLookupCtx<'a> {
 fn tic_host_swizzle(tic: &TicDescriptor) -> Result<[vk::ComponentSwizzle; 4], GpuExecError> {
     let swizzle = tic.swizzle.map(map_tic_swizzle);
     let (depth, stencil) = match tic.format.raw() {
-        0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
-        0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),
+        0x0E | 0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
+        0x05 | 0x0D | 0x2A | 0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),
         _ => return Ok(swizzle),
     };
     if swizzle.contains(&stencil) && !swizzle.contains(&depth) {
@@ -2685,6 +2760,30 @@ fn convert_d24_texels_to_f32(pixels: &mut [u8], depth_shift: u32) {
         #[expect(clippy::cast_precision_loss, reason = "24-bit values are exact in f32")]
         let value = depth as f32 / 16_777_215.0;
         *texel = value.to_le_bytes();
+    }
+}
+
+/// Compacts 8-byte `Z32_X24S8` / `R32B24G8` texels to 4-byte `D32_SFLOAT` by keeping the first
+/// 4 bytes of each 8-byte texel and halving each mip region's `buffer_offset`.
+fn compact_z32_x24s8_texels_to_f32(pixels: &mut Vec<u8>, regions: &mut [Maxwell3dMipCopyRegion]) {
+    let mut dst = 0usize;
+    let mut src = 0usize;
+    while src.saturating_add(8) <= pixels.len() {
+        let src_end = src.saturating_add(4);
+        let dst_end = dst.saturating_add(4);
+        if let Some(bytes) = pixels
+            .get(src..src_end)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            && let Some(out) = pixels.get_mut(dst..dst_end)
+        {
+            out.copy_from_slice(&bytes);
+        }
+        src = src.saturating_add(8);
+        dst = dst.saturating_add(4);
+    }
+    pixels.truncate(dst);
+    for reg in regions {
+        reg.buffer_offset /= 2;
     }
 }
 
@@ -2899,10 +2998,49 @@ fn tic_dirty_overlap_phys_ranges(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "shared TIC/TSC descriptor resolver supporting both Exact and Resident RT-as-texture paths"
 )]
 fn fetch_maxwell_textures_2d_inner(
+    stage: ShaderStage,
+    bindings: &[Texture2dBinding],
+    stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
+    native_root_tables: Option<&NativeRootTables>,
+    tex_cb_index: u32,
+    via_header_index: bool,
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+    cache: Option<&mut TextureDecodeCache>,
+    null_tex_counter: Option<&AtomicU64>,
+    scratch: Option<&mut DrawScratchBuffers>,
+    resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
+    fetch_maxwell_textures_2d_inner_diag(
+        stage,
+        bindings,
+        stage_cbufs,
+        native_root_tables,
+        tex_cb_index,
+        via_header_index,
+        header_pool,
+        sampler_pool,
+        turing_gob_swap,
+        bus,
+        cache,
+        null_tex_counter,
+        scratch,
+        resident_ctx,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared TIC/TSC descriptor resolver supporting both Exact and Resident RT-as-texture paths"
+)]
+fn fetch_maxwell_textures_2d_inner_diag(
     stage: ShaderStage,
     bindings: &[Texture2dBinding],
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
@@ -2917,6 +3055,7 @@ fn fetch_maxwell_textures_2d_inner(
     null_tex_counter: Option<&AtomicU64>,
     mut scratch: Option<&mut DrawScratchBuffers>,
     mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+    mut last_vk_error: Option<&mut Option<String>>,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     if bindings.is_empty() {
         return Ok(Vec::new());
@@ -3042,7 +3181,7 @@ fn fetch_maxwell_textures_2d_inner(
             false
         };
 
-        let decoded = if let Some(c) = cache.as_deref_mut() {
+        let decoded_res = if let Some(c) = cache.as_deref_mut() {
             if let Some(sc) = scratch.as_deref_mut() {
                 c.get_or_decode_with_fast_path(
                     &tic,
@@ -3050,7 +3189,7 @@ fn fetch_maxwell_textures_2d_inner(
                     bus,
                     sc,
                     overlaps_dirty_resident,
-                )?
+                )
             } else {
                 let mut local_scratch = DrawScratchBuffers::default();
                 c.get_or_decode_with_fast_path(
@@ -3059,10 +3198,25 @@ fn fetch_maxwell_textures_2d_inner(
                     bus,
                     &mut local_scratch,
                     overlaps_dirty_resident,
-                )?
+                )
             }
         } else {
-            read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)?
+            read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)
+        };
+        let decoded = match decoded_res {
+            Ok(d) => d,
+            Err(err) => {
+                if matches!(
+                    err,
+                    GpuExecError::UnsupportedOp {
+                        op: "maxwell3d_tic_format"
+                    }
+                ) && let Some(slot) = last_vk_error.as_deref_mut()
+                {
+                    *slot = Some(format_tic_diagnostic(&tic));
+                }
+                return Err(err);
+            }
         };
         let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
             // The guest bound another kind of texture: the shader reads zero, as `Vibeden` does.
@@ -4807,6 +4961,10 @@ impl WorkerState {
                     &ResidentDrawRequest {
                         rts,
                         zeta,
+                        fallback_render_extent: (
+                            req.target.width.max(1),
+                            req.target.height.max(1),
+                        ),
                         resident_textures,
                         normal_textures: &textures,
                         desc: &desc,
@@ -6581,6 +6739,7 @@ impl VkMaxwell3dSink {
             bus,
             &mut self.ssbo_probed_bytes,
             &mut self.ssbo_alias_rejects,
+            Some(&mut self.last_vk_error),
         )
     }
 
@@ -7401,6 +7560,9 @@ pub(crate) struct StageSsboAcc {
     pub(crate) slices: Vec<(ShaderStage, u32, Vec<u8>)>,
     pub(crate) writebacks: Vec<SsboWritebackEntry>,
     pub(crate) ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    /// Minimum required guest end VA (`aligned_base + min_aligned`) per slice for safe greedy-tail
+    /// trimming on large contiguous NVN buffer heaps.
+    pub(crate) min_ends: Vec<u64>,
     pub(crate) any_cap_hit: bool,
     pub(crate) probed_bytes: u64,
 }
@@ -7488,6 +7650,7 @@ fn fetch_stage_ssbos_with_root_tables(
             .checked_add(sub_offset)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
+        let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let (bytes, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
         acc.any_cap_hit |= cap_hit;
         let phys_len = u64::try_from(bytes.len())
@@ -7499,6 +7662,8 @@ fn fetch_stage_ssbos_with_root_tables(
         )
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         acc.ranges.push((phys_range, ssbo.writable));
+        acc.min_ends
+            .push(aligned_base.saturating_add(min_aligned.min(phys_len)));
         if ssbo.writable {
             let sub_usize = usize::try_from(sub_offset)
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
@@ -7522,13 +7687,33 @@ fn fetch_stage_ssbos_with_root_tables(
 /// rejects any physically overlapping pair where at least one binding is writable (`RW+RW` or
 /// `RW+RO`, whether same GPU VA or distinct GPU VAs aliasing the same physical backing) fail-closed
 /// before the draw so independent per-binding snapshots can never tear atomic/writeback state.
+#[cfg(test)]
 pub(crate) fn reject_overlapping_writable_ssbos(
+    ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
+    bus: &dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    reject_overlapping_writable_ssbos_diag(ranges, bus, None)
+}
+
+pub(crate) fn reject_overlapping_writable_ssbos_diag(
     mut ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     bus: &dyn GpuMemoryBus,
+    mut last_err: Option<&mut Option<String>>,
 ) -> Result<(), GpuExecError> {
     while let Some((&(range_i, writable_i), rest)) = ranges.split_first() {
         for &(range_j, writable_j) in rest {
             if (writable_i || writable_j) && gpu_ranges_alias(range_i, range_j, bus)? {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format!(
+                        "maxwell3d_ssbo_overlapping_writable_alias: range_a=0x{:x}+0x{:x} (writable={}) aliases range_b=0x{:x}+0x{:x} (writable={})",
+                        range_i.gpu_va().get(),
+                        range_i.len().get(),
+                        writable_i,
+                        range_j.gpu_va().get(),
+                        range_j.len().get(),
+                        writable_j,
+                    ));
+                }
                 return Err(GpuExecError::UnsupportedOp {
                     op: "maxwell3d_ssbo_overlapping_writable_alias",
                 });
@@ -7537,6 +7722,58 @@ pub(crate) fn reject_overlapping_writable_ssbos(
         ranges = rest;
     }
     Ok(())
+}
+
+/// Trims greedy 16 MiB SSBO probe tails inside an over-cap (`> MAX_SSBO_BIND_RANGE`) cluster at
+/// the next sorted member's start VA whenever that boundary lies at or past the member's minimum
+/// required range (`min_ends[idx]`). Preserves every genuine overlap and never truncates below
+/// shader-declared `min_byte_range`.
+pub(crate) fn trim_overcap_ssbo_cluster_tails(
+    acc: &mut StageSsboAcc,
+    members_idx: &[usize],
+) -> bool {
+    let mut trimmed = false;
+    for (pos, &idx) in members_idx.iter().enumerate() {
+        let Some(&(range, _)) = acc.ranges.get(idx) else {
+            continue;
+        };
+        let start = range.gpu_va().get();
+        let end = start.saturating_add(range.len().get());
+        let min_end = acc.min_ends.get(idx).copied().unwrap_or(end).min(end);
+        let mut cut: Option<u64> = None;
+        for &other_idx in members_idx.get(pos.saturating_add(1)..).unwrap_or(&[]) {
+            if let Some(&(other_range, _)) = acc.ranges.get(other_idx) {
+                let other_start = other_range.gpu_va().get();
+                if other_start >= min_end && other_start < end {
+                    cut = Some(cut.map_or(other_start, |c| c.min(other_start)));
+                }
+            }
+        }
+        let Some(cut_va) = cut else { continue };
+        let new_end = cut_va & !3;
+        if new_end < min_end || new_end >= end {
+            continue;
+        }
+        let new_len = new_end.saturating_sub(start);
+        if let Ok(new_len_usize) = usize::try_from(new_len)
+            && let Ok(new_range) =
+                viberden_gpu_core::GpuVAddrRange::new(range.gpu_va(), ByteLen::new(new_len))
+        {
+            if let Some(entry) = acc.ranges.get_mut(idx) {
+                entry.0 = new_range;
+            }
+            if let Some((_, binding, bytes)) = acc.slices.get_mut(idx) {
+                bytes.truncate(new_len_usize);
+                let b = *binding;
+                if let Some(wb) = acc.writebacks.iter_mut().find(|w| w.binding == b) {
+                    wb.upload_logical
+                        .truncate(new_len_usize.saturating_sub(wb.sub_offset));
+                }
+            }
+            trimmed = true;
+        }
+    }
+    trimmed
 }
 
 /// Streams contiguous changed byte spans `[start..end)` between `before` and `after` without
@@ -7601,12 +7838,20 @@ pub(crate) fn record_ssbo_alias_reject<T>(
     res
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SsboRangeOwner {
+    Slice(usize),
+    SharedGroup(usize),
+}
+
 #[derive(Debug, PartialEq)]
 struct FetchedDrawSsbos {
     slices: Vec<(ShaderStage, u32, Vec<u8>)>,
     shared_groups: Vec<OwnedSharedSsboGroup>,
     writebacks: Vec<SsboWritebackEntry>,
     ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
+    range_min_ends: Vec<u64>,
+    range_owners: Vec<SsboRangeOwner>,
     any_cap_hit: bool,
     #[cfg(test)]
     probed_bytes: u64,
@@ -7622,14 +7867,7 @@ fn validate_coalesced_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))
 }
 
-/// Coalesces intra-class VA-overlapping SSBO intervals (where at least one member is writable)
-/// into shared-backing groups backed by a single `vk::Buffer` (`#286(a)`). Distinct GPU VAs that
-/// alias the same physical page are NOT merged here and remain rejected fail-closed by
-/// `reject_overlapping_writable_ssbos`.
-fn coalesce_overlapping_va_ssbos(
-    acc: StageSsboAcc,
-    bus: &mut dyn GpuMemoryBus,
-) -> Result<FetchedDrawSsbos, GpuExecError> {
+fn build_ssbo_clusters(acc: &StageSsboAcc) -> Vec<(u64, u64, bool, Vec<usize>)> {
     let n = acc.slices.len();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by_key(|&i| acc.ranges.get(i).map_or(0, |(r, _)| r.gpu_va().get()));
@@ -7650,6 +7888,31 @@ fn coalesce_overlapping_va_ssbos(
             clusters.push((start, end, writable, vec![idx]));
         }
     }
+    clusters
+}
+
+/// Coalesces intra-class VA-overlapping SSBO intervals (where at least one member is writable)
+/// into shared-backing groups backed by a single `vk::Buffer` (`#286(a)`). Distinct GPU VAs that
+/// alias the same physical page are NOT merged here and remain rejected fail-closed by
+/// `reject_overlapping_writable_ssbos`.
+fn coalesce_overlapping_va_ssbos(
+    mut acc: StageSsboAcc,
+    bus: &mut dyn GpuMemoryBus,
+    mut last_err: Option<&mut Option<String>>,
+) -> Result<FetchedDrawSsbos, GpuExecError> {
+    let mut clusters = build_ssbo_clusters(&acc);
+    let mut trimmed_any = false;
+    for (start, end, any_writable, members_idx) in &clusters {
+        if members_idx.len() >= 2
+            && *any_writable
+            && end.saturating_sub(*start) > MAX_SSBO_BIND_RANGE
+        {
+            trimmed_any |= trim_overcap_ssbo_cluster_tails(&mut acc, members_idx);
+        }
+    }
+    if trimmed_any {
+        clusters = build_ssbo_clusters(&acc);
+    }
     let mut wb_by_binding: BTreeMap<u32, SsboWritebackEntry> = acc
         .writebacks
         .into_iter()
@@ -7661,20 +7924,37 @@ fn coalesce_overlapping_va_ssbos(
     let mut shared_groups = Vec::new();
     let mut out_writebacks = Vec::new();
     let mut out_ranges = Vec::new();
+    let mut out_min_ends = Vec::new();
+    let mut out_owners = Vec::new();
 
     for (start, end, any_writable, members_idx) in clusters {
         if members_idx.len() >= 2 && any_writable {
             let span_len = end.saturating_sub(start);
-            let span_usize = validate_coalesced_ssbo_span(span_len)?;
+            let span_usize = match validate_coalesced_ssbo_span(span_len) {
+                Ok(v) => v,
+                Err(err) => {
+                    if let Some(slot) = last_err.as_deref_mut() {
+                        *slot = Some(format!(
+                            "maxwell3d_ssbo_overlapping_writable_alias: coalesced SSBO cluster 0x{start:x}..0x{end:x} span=0x{span_len:x} exceeds MAX_SSBO_BIND_RANGE=0x{MAX_SSBO_BIND_RANGE:x} (members={})",
+                            members_idx.len()
+                        ));
+                    }
+                    return Err(err);
+                }
+            };
             let mut group_bytes = vec![0u8; span_usize];
             bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
             let mut group_members = Vec::with_capacity(members_idx.len());
             let mut readback_binding = None;
             let mut min_logical_va: Option<u64> = None;
+            let mut group_min_end = start;
             for idx in members_idx {
                 let Some(&(range, writable)) = acc.ranges.get(idx) else {
                     continue;
                 };
+                let member_end = range.gpu_va().get().saturating_add(range.len().get());
+                let member_min_end = acc.min_ends.get(idx).copied().unwrap_or(member_end);
+                group_min_end = group_min_end.max(member_min_end);
                 if let Some((stage, binding, _)) = slices_opt.get_mut(idx).and_then(Option::take) {
                     let offset = range.gpu_va().get().saturating_sub(start);
                     group_members.push((stage, binding, offset, range.len().get()));
@@ -7699,7 +7979,10 @@ fn coalesce_overlapping_va_ssbos(
             let group_range =
                 viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(start), ByteLen::new(span_len))
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+            let group_idx = shared_groups.len();
             out_ranges.push((group_range, true));
+            out_min_ends.push(group_min_end.min(end));
+            out_owners.push(SsboRangeOwner::SharedGroup(group_idx));
             out_writebacks.push(SsboWritebackEntry {
                 binding: rb_binding,
                 guest_va: GpuVAddr::new(wb_va),
@@ -7715,8 +7998,13 @@ fn coalesce_overlapping_va_ssbos(
         } else {
             for idx in members_idx {
                 if let Some(&(range, writable)) = acc.ranges.get(idx) {
-                    out_ranges.push((range, writable));
+                    let end_va = range.gpu_va().get().saturating_add(range.len().get());
+                    let min_end = acc.min_ends.get(idx).copied().unwrap_or(end_va).min(end_va);
                     if let Some(slice) = slices_opt.get_mut(idx).and_then(Option::take) {
+                        let slice_idx = out_slices.len();
+                        out_ranges.push((range, writable));
+                        out_min_ends.push(min_end);
+                        out_owners.push(SsboRangeOwner::Slice(slice_idx));
                         if writable && let Some(wb) = wb_by_binding.remove(&slice.1) {
                             out_writebacks.push(wb);
                         }
@@ -7731,10 +8019,85 @@ fn coalesce_overlapping_va_ssbos(
         shared_groups,
         writebacks: out_writebacks,
         ranges: out_ranges,
+        range_min_ends: out_min_ends,
+        range_owners: out_owners,
         any_cap_hit: acc.any_cap_hit,
         #[cfg(test)]
         probed_bytes: acc.probed_bytes,
     })
+}
+
+/// Trims greedy SSBO probe tails that extend past the start of a non-SSBO resource (texture,
+/// storage image, RT, or ZETA) whenever that resource starts at or past the SSBO's required
+/// `min_end`. Genuine overlaps (`other_start < min_end`) are untouched and fail closed.
+fn trim_greedy_draw_ssbos_against_non_ssbos(
+    ssbos: &mut FetchedDrawSsbos,
+    non_ssbo_ranges: &[viberden_gpu_core::GpuVAddrRange],
+) {
+    if non_ssbo_ranges.is_empty() {
+        return;
+    }
+    for (slot_idx, (range, _writable)) in ssbos.ranges.iter_mut().enumerate() {
+        let start = range.gpu_va().get();
+        let end = start.saturating_add(range.len().get());
+        let min_end = ssbos
+            .range_min_ends
+            .get(slot_idx)
+            .copied()
+            .unwrap_or(end)
+            .min(end);
+        let mut cut: Option<u64> = None;
+        for other in non_ssbo_ranges {
+            let other_start = other.gpu_va().get();
+            if other_start >= min_end && other_start < end {
+                cut = Some(cut.map_or(other_start, |c| c.min(other_start)));
+            }
+        }
+        let Some(cut_va) = cut else { continue };
+        let new_end = cut_va & !3;
+        if new_end < min_end || new_end >= end {
+            continue;
+        }
+        let new_len = new_end.saturating_sub(start);
+        let Ok(new_len_usize) = usize::try_from(new_len) else {
+            continue;
+        };
+        let Ok(new_range) =
+            viberden_gpu_core::GpuVAddrRange::new(range.gpu_va(), ByteLen::new(new_len))
+        else {
+            continue;
+        };
+        *range = new_range;
+        match ssbos.range_owners.get(slot_idx).copied() {
+            Some(SsboRangeOwner::Slice(s_idx)) => {
+                if let Some((_, binding, bytes)) = ssbos.slices.get_mut(s_idx) {
+                    bytes.truncate(new_len_usize);
+                    let b = *binding;
+                    if let Some(wb) = ssbos.writebacks.iter_mut().find(|w| w.binding == b) {
+                        wb.upload_logical
+                            .truncate(new_len_usize.saturating_sub(wb.sub_offset));
+                    }
+                }
+            }
+            Some(SsboRangeOwner::SharedGroup(g_idx)) => {
+                if let Some(group) = ssbos.shared_groups.get_mut(g_idx) {
+                    group.bytes.truncate(new_len_usize);
+                    for &mut (_, _, offset, ref mut member_len) in &mut group.members {
+                        let max_member = new_len.saturating_sub(offset);
+                        if *member_len > max_member {
+                            *member_len = max_member;
+                        }
+                    }
+                    let rb = group.readback_binding;
+                    if let Some(wb) = ssbos.writebacks.iter_mut().find(|w| w.binding == rb) {
+                        wb.upload_logical
+                            .truncate(new_len_usize.saturating_sub(wb.sub_offset));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 #[expect(
@@ -7750,6 +8113,7 @@ fn fetch_all_draw_ssbos_recorded(
     bus: &mut dyn GpuMemoryBus,
     probed_bytes: &mut u64,
     alias_rejects: &mut u64,
+    mut last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut acc = StageSsboAcc::default();
     let fetch_res = fetch_stage_ssbos_with_root_tables(
@@ -7776,10 +8140,12 @@ fn fetch_all_draw_ssbos_recorded(
     // binding fails or the draw is subsequently rejected for overlapping writable SSBO aliases.
     *probed_bytes = probed_bytes.saturating_add(acc.probed_bytes);
     fetch_res?;
-    let coalesced =
-        record_ssbo_alias_reject(coalesce_overlapping_va_ssbos(acc, bus), alias_rejects)?;
+    let coalesced = record_ssbo_alias_reject(
+        coalesce_overlapping_va_ssbos(acc, bus, last_err.as_deref_mut()),
+        alias_rejects,
+    )?;
     record_ssbo_alias_reject(
-        reject_overlapping_writable_ssbos(&coalesced.ranges, bus),
+        reject_overlapping_writable_ssbos_diag(&coalesced.ranges, bus, last_err),
         alias_rejects,
     )?;
     Ok(coalesced)
@@ -7812,6 +8178,7 @@ fn fetch_all_draw_ssbos(
         bus,
         &mut probed,
         &mut rejects,
+        None,
     )?;
     Ok((
         res.slices,
@@ -8499,6 +8866,36 @@ fn empty_ampere_fragment_shader() -> Vec<u8> {
     shader
 }
 
+/// Appends the jump tables an Ampere shader reads from its constant buffers (or inline root tables).
+fn attach_ampere_stage_jump_tables(
+    bytecode: &mut Vec<u8>,
+    stage_cbufs: &[Option<viberden_gpu_core::Maxwell3dConstBufferBinding>],
+    root_tables: Option<&viberden_gpu_core::NativeRootTables>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    viberden_shader::attach_ampere_jump_tables(
+        bytecode,
+        MAXWELL_HEADER_BYTES,
+        |bank, offset| {
+            if NativeRootTables::is_bank(bank) {
+                return read_native_root_table_word(
+                    root_tables,
+                    bank,
+                    offset,
+                    "maxwell3d_jump_table_oob",
+                );
+            }
+            let cb = usize::try_from(bank)
+                .ok()
+                .and_then(|bank| stage_cbufs.get(bank).copied().flatten())
+                .ok_or(GpuExecError::InvalidSurface(
+                    "maxwell3d_missing_jump_table_cbuf",
+                ))?;
+            read_cbuf_word(&cb, offset, "maxwell3d_jump_table_oob", bus)
+        },
+    )
+}
+
 /// Appends the jump tables a shader reads from its constant buffers.
 fn attach_stage_jump_tables(
     bytecode: &mut Vec<u8>,
@@ -8603,38 +9000,41 @@ fn fetch_stage_graphics_storage_images(
             });
         }
         let decoded = read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)?;
-        validate_compute_tic_view(&tic, &decoded)?;
+        validate_storage_image_tic_view(img.dim, &tic, &decoded)?;
         let bpp = validate_storage_image_format_compat(img.format, decoded.vk_format)?;
-        let row_bytes = decoded
-            .width
-            .checked_mul(bpp)
+        let layout = resolve_storage_image_slice_layout(img.dim, &tic, &decoded, bpp)?;
+        let slice_pixels = decoded
+            .pixels
+            .get(..layout.slice_byte_len)
             .ok_or(GpuExecError::InvalidSurface(
                 "maxwell3d_storage_image_overflow",
-            ))?;
-        let footprint = compute_tic_guest_footprint(&tic, row_bytes, decoded.height)?;
-        let footprint_usize = usize::try_from(footprint)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
-        check_surface_limit(footprint_usize)?;
-        let range = viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(footprint))
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
-        acc.ranges.push((range, img.writable));
+            ))?
+            .to_vec();
+        acc.ranges.push((layout.total_range, img.writable));
         if img.writable {
             acc.writebacks.push(StorageImageWriteback {
                 binding: img.binding,
                 tic,
-                width: decoded.width,
-                height: decoded.height,
+                guest_va: layout.guest_va,
+                layer_stride: layout.layer_stride,
+                slice_footprint: layout.slice_footprint,
+                width: layout.width,
+                height: layout.height,
+                depth: layout.depth,
+                array_layers: layout.array_layers,
                 bpp,
+                block_height_log2: layout.block_height_log2,
+                block_depth_log2: layout.block_depth_log2,
             });
         }
         acc.images.push(WorkerStorageImage {
             stage,
             binding: img.binding,
             vk_format: decoded.vk_format,
-            width: decoded.width,
-            height: decoded.height,
+            width: layout.width,
+            height: layout.height,
             writable: img.writable,
-            pixels: decoded.pixels.to_vec(),
+            pixels: slice_pixels,
         });
     }
     Ok(())
@@ -8684,6 +9084,7 @@ fn fetch_all_draw_storage_images_with_gob_swap(
     Ok((acc.images, acc.writebacks, acc.ranges))
 }
 
+#[cfg(test)]
 fn check_cross_class_storage_image_aliases(
     storage_img_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     ssbo_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
@@ -8702,6 +9103,7 @@ fn check_cross_class_storage_image_aliases(
         active_zeta,
         bus,
         alias_rejects,
+        None,
     )
 }
 
@@ -8718,12 +9120,13 @@ fn check_cross_class_storage_image_aliases_with_extra_tex(
     active_zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     bus: &dyn GpuMemoryBus,
     alias_rejects: &mut u64,
+    mut last_err: Option<&mut Option<String>>,
 ) -> Result<(), GpuExecError> {
     if storage_img_ranges.is_empty() {
         return Ok(());
     }
     record_ssbo_alias_reject(
-        reject_overlapping_writable_ssbos(storage_img_ranges, bus),
+        reject_overlapping_writable_ssbos_diag(storage_img_ranges, bus, last_err.as_deref_mut()),
         alias_rejects,
     )?;
     let mut other_ranges = ssbo_ranges.to_vec();
@@ -8744,6 +9147,17 @@ fn check_cross_class_storage_image_aliases_with_extra_tex(
     for &(img_r, img_w) in storage_img_ranges {
         for &(other_r, other_w) in &other_ranges {
             if (img_w || other_w) && gpu_ranges_alias(img_r, other_r, bus)? {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format!(
+                        "maxwell3d_ssbo_overlapping_writable_alias: storage_image=0x{:x}+0x{:x} (writable={}) aliases other=0x{:x}+0x{:x} (writable={})",
+                        img_r.gpu_va().get(),
+                        img_r.len().get(),
+                        img_w,
+                        other_r.gpu_va().get(),
+                        other_r.len().get(),
+                        other_w,
+                    ));
+                }
                 return record_ssbo_alias_reject(
                     Err(GpuExecError::UnsupportedOp {
                         op: "maxwell3d_ssbo_overlapping_writable_alias",
@@ -8938,7 +9352,7 @@ fn fetch_all_draw_cbufs(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fetches VS and FS 2D textures using shared cache and scratch buffer"
+    reason = "fetches VS and FS 2D textures using shared cache, scratch buffer, and error diagnostic"
 )]
 fn fetch_all_draw_textures_2d(
     vs_tex: &[viberden_shader::Texture2dBinding],
@@ -8950,9 +9364,10 @@ fn fetch_all_draw_textures_2d(
     cache: &mut TextureDecodeCache,
     null_tex_counter: &AtomicU64,
     scratch: &mut DrawScratchBuffers,
+    mut last_vk_error: Option<&mut Option<String>>,
 ) -> Result<Vec<DecodedTexture2d>, GpuExecError> {
     let root_tables = cmd.native_root_tables.as_deref();
-    let mut textures_2d = fetch_maxwell_textures_2d_inner(
+    let mut textures_2d = fetch_maxwell_textures_2d_inner_diag(
         ShaderStage::Vertex,
         vs_tex,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
@@ -8967,8 +9382,9 @@ fn fetch_all_draw_textures_2d(
         Some(null_tex_counter),
         Some(scratch),
         None,
+        last_vk_error.as_deref_mut(),
     )?;
-    let mut fs_textures = fetch_maxwell_textures_2d_inner(
+    let mut fs_textures = fetch_maxwell_textures_2d_inner_diag(
         ShaderStage::Fragment,
         fs_tex,
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
@@ -8983,6 +9399,7 @@ fn fetch_all_draw_textures_2d(
         Some(null_tex_counter),
         Some(scratch),
         None,
+        last_vk_error,
     )?;
     textures_2d.append(&mut fs_textures);
     Ok(textures_2d)
@@ -9208,10 +9625,17 @@ fn validate_draw_preconditions(
         formats.push(format);
     }
     if !has_color {
-        let zeta = cmd.zeta.ok_or(GpuExecError::InvalidSurface(
-            "maxwell3d_draw_without_targets",
-        ))?;
-        target_dims = Some((zeta.width, zeta.height));
+        let dims = if let Some(zeta) = cmd.zeta {
+            Some((zeta.width, zeta.height))
+        } else {
+            resolve_targetless_draw_dims(cmd)
+        };
+        let Some((w, h)) = dims else {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_draw_without_targets",
+            ));
+        };
+        target_dims = Some((w, h));
         // The pipeline keeps one color target, masked out by the blend state.
         formats.push(map_maxwell_rt_format(DEPTH_ONLY_COLOR_FORMAT)?);
     }
@@ -9250,6 +9674,43 @@ fn validate_draw_preconditions(
         rasterizer_state,
         stencil_state,
     })
+}
+
+/// Derives offscreen render dimensions for a legal targetless 3D draw (no color RTs and no ZETA,
+/// e.g. rasterizer discard or SSBO/storage-image-only VS/FS draws on Tegra/Switch hardware).
+/// Returns `None` only when rasterization is enabled and all clip/viewport/scissor rects are empty.
+fn resolve_targetless_draw_dims(cmd: &Maxwell3dDrawSnapshot) -> Option<(u32, u32)> {
+    const MAX_TARGETLESS_DIM: u32 = 4096;
+    if cmd.surface_clip.width > 0 && cmd.surface_clip.height > 0 {
+        let w = u32::from(cmd.surface_clip.x)
+            .saturating_add(u32::from(cmd.surface_clip.width))
+            .clamp(1, MAX_TARGETLESS_DIM);
+        let h = u32::from(cmd.surface_clip.y)
+            .saturating_add(u32::from(cmd.surface_clip.height))
+            .clamp(1, MAX_TARGETLESS_DIM);
+        return Some((w, h));
+    }
+    if cmd.viewport.clip.width > 0 && cmd.viewport.clip.height > 0 {
+        let w = u32::from(cmd.viewport.clip.x)
+            .saturating_add(u32::from(cmd.viewport.clip.width))
+            .clamp(1, MAX_TARGETLESS_DIM);
+        let h = u32::from(cmd.viewport.clip.y)
+            .saturating_add(u32::from(cmd.viewport.clip.height))
+            .clamp(1, MAX_TARGETLESS_DIM);
+        return Some((w, h));
+    }
+    if cmd.scissor.enabled
+        && cmd.scissor.max_x > cmd.scissor.min_x
+        && cmd.scissor.max_y > cmd.scissor.min_y
+    {
+        let w = u32::from(cmd.scissor.max_x).clamp(1, MAX_TARGETLESS_DIM);
+        let h = u32::from(cmd.scissor.max_y).clamp(1, MAX_TARGETLESS_DIM);
+        return Some((w, h));
+    }
+    if !cmd.rasterize_enable {
+        return Some((1, 1));
+    }
+    None
 }
 
 fn map_draw_blend_states(
@@ -9943,7 +10404,7 @@ impl VkMaxwell3dSink {
         invert_point_coord_y: bool,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
-        fetched_ssbos: FetchedDrawSsbos,
+        mut fetched_ssbos: FetchedDrawSsbos,
         (storage_images, storage_img_writebacks, storage_img_ranges): (
             Vec<WorkerStorageImage>,
             Vec<StorageImageWriteback>,
@@ -10019,7 +10480,7 @@ impl VkMaxwell3dSink {
             feedback_copies: &self.resident_rt_feedback_copies,
         };
         let root_tables = cmd.native_root_tables.as_deref();
-        let mut normal_textures = fetch_maxwell_textures_2d_inner(
+        let mut normal_textures = fetch_maxwell_textures_2d_inner_diag(
             ShaderStage::Vertex,
             &vs_tr.resources.textures_2d,
             &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
@@ -10034,8 +10495,9 @@ impl VkMaxwell3dSink {
             Some(&self.null_texture_bindings),
             Some(&mut self.scratch_buffers),
             Some(&mut res_tex_ctx),
+            Some(&mut self.last_vk_error),
         )?;
-        let mut fs_normal_textures = fetch_maxwell_textures_2d_inner(
+        let mut fs_normal_textures = fetch_maxwell_textures_2d_inner_diag(
             ShaderStage::Fragment,
             &fs_tr.resources.textures_2d,
             &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
@@ -10050,10 +10512,23 @@ impl VkMaxwell3dSink {
             Some(&self.null_texture_bindings),
             Some(&mut self.scratch_buffers),
             Some(&mut res_tex_ctx),
+            Some(&mut self.last_vk_error),
         )?;
         normal_textures.append(&mut fs_normal_textures);
         let resident_tex_with_norm = res_tex_ctx.out_bindings;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
+
+        if !fetched_ssbos.ranges.is_empty() {
+            let mut non_ssbo_ranges = Vec::new();
+            non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
+            non_ssbo_ranges.extend(normal_textures.iter().filter_map(|t| t.guest_range));
+            non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
+            non_ssbo_ranges.extend(ctx.rts.iter().map(|rt| rt.range));
+            if let Some((_, _, z)) = zeta_key_info {
+                non_ssbo_ranges.push(z.range);
+            }
+            trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, &non_ssbo_ranges);
+        }
 
         check_cross_class_storage_image_aliases_with_extra_tex(
             &storage_img_ranges,
@@ -10064,6 +10539,7 @@ impl VkMaxwell3dSink {
             zeta_key_info.as_ref().map(|(_, _, z)| *z),
             bus,
             &mut self.ssbo_alias_rejects,
+            Some(&mut self.last_vk_error),
         )?;
 
         let kind = resolve_worker_draw_kind(cmd, bus)?;
@@ -10079,21 +10555,56 @@ impl VkMaxwell3dSink {
             lower_left_frag_coord_height_bits,
         )?;
         let (mut vs_unnorm, mut fs_unnorm) = compute_unnormalized_tex_masks(&normal_textures);
+        let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
+            compute_integer_tex_masks(&normal_textures);
         for (binding, normalized_coords) in &resident_tex_with_norm {
-            if !*normalized_coords && binding.slot < 32 {
+            if binding.slot < 128 {
                 let bit = 1u128 << binding.slot;
-                match binding.stage {
-                    ShaderStage::Vertex => vs_unnorm |= bit,
-                    ShaderStage::Fragment => fs_unnorm |= bit,
-                    _ => {}
+                if !*normalized_coords {
+                    match binding.stage {
+                        ShaderStage::Vertex => vs_unnorm |= bit,
+                        ShaderStage::Fragment => fs_unnorm |= bit,
+                        _ => {}
+                    }
+                }
+                let vk_fmt = match &binding.source {
+                    ResidentTexSource::Direct { vk_format, .. }
+                    | ResidentTexSource::FeedbackCopy { vk_format, .. } => *vk_format,
+                };
+                if is_uint_vk_format(vk_fmt) {
+                    match binding.stage {
+                        ShaderStage::Vertex => vs_unsigned_tex |= bit,
+                        ShaderStage::Fragment => fs_unsigned_tex |= bit,
+                        _ => {}
+                    }
+                } else if is_sint_vk_format(vk_fmt) {
+                    match binding.stage {
+                        ShaderStage::Vertex => vs_signed_tex |= bit,
+                        ShaderStage::Fragment => fs_signed_tex |= bit,
+                        _ => {}
+                    }
                 }
             }
         }
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
+        rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
+        rasterizer_state.vs_sint_tex_mask = vs_signed_tex;
+        rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
+        rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
 
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut verify_pre_rt_pixels: Vec<Vec<u8>> = Vec::new();
+        if is_verify && rt_keys.is_empty() {
+            let dummy_len = usize::try_from(ctx.pixel_width)
+                .ok()
+                .and_then(|w| w.checked_mul(usize::try_from(ctx.height).ok()?))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(GpuExecError::InvalidSurface(
+                    "maxwell3d_draw_without_targets",
+                ))?;
+            verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
+        }
         let mut resident_rts = Vec::with_capacity(rt_keys.len());
 
         for (key, footprint, rt, fmt) in &rt_keys {
@@ -10638,11 +11149,6 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         )?;
         let depth_state = map_draw_depth_state(cmd.depth_state)?;
         let blend_states = if ctx.rts.is_empty() {
-            if self.config.residency_mode == GpuResidencyMode::Exact {
-                return Err(GpuExecError::UnsupportedOp {
-                    op: "maxwell3d_draw_depth_only_exact",
-                });
-            }
             vec![BlendState {
                 color_write_mask: 0,
                 ..BlendState::default()
@@ -10652,9 +11158,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         };
 
         let (vs_bytecode, fs_bytecode) = if cmd.is_ampere_shader {
-            let vs =
+            let mut vs =
                 fetch_ampere_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
-            let fs = if cmd.fragment_program.enabled {
+            attach_ampere_stage_jump_tables(
+                &mut vs,
+                &cmd.const_buffers[0],
+                cmd.native_root_tables.as_deref(),
+                bus,
+            )?;
+            let mut fs = if cmd.fragment_program.enabled {
                 fetch_ampere_shader_bytecode(
                     cmd.fragment_program.gpu_va,
                     ShaderStage::Fragment,
@@ -10663,6 +11175,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             } else {
                 empty_ampere_fragment_shader()
             };
+            attach_ampere_stage_jump_tables(
+                &mut fs,
+                &cmd.const_buffers[4],
+                cmd.native_root_tables.as_deref(),
+                bus,
+            )?;
             (vs, fs)
         } else {
             let mut vs = fetch_maxwell_shader_bytecode(
@@ -10713,7 +11231,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
         let cbufs = fetch_all_draw_cbufs(&vs_tr, &fs_tr, cmd, bus, &self.zero_cbuf_bindings)?;
-        let fetched_ssbos = self.fetch_draw_ssbos_recorded(
+        let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
             &cbufs,
@@ -10770,6 +11288,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut self.texture_cache,
             &self.null_texture_bindings,
             &mut self.scratch_buffers,
+            Some(&mut self.last_vk_error),
         )?;
         let (mut zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(
@@ -10782,14 +11301,26 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 bus,
                 &mut self.scratch_buffers,
             )?;
-        check_cross_class_storage_image_aliases(
+        if !fetched_ssbos.ranges.is_empty() {
+            let mut non_ssbo_ranges = Vec::new();
+            non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
+            non_ssbo_ranges.extend(textures_2d.iter().filter_map(|t| t.guest_range));
+            non_ssbo_ranges.extend(ctx.rts.iter().map(|rt| rt.range));
+            if let Some((z, _, _, _)) = zeta_state.as_ref() {
+                non_ssbo_ranges.push(z.range);
+            }
+            trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, &non_ssbo_ranges);
+        }
+        check_cross_class_storage_image_aliases_with_extra_tex(
             &storage_img_ranges,
             &fetched_ssbos.ranges,
             &textures_2d,
+            &[],
             &ctx.rts,
             zeta_state.as_ref().map(|(z, _, _, _)| *z),
             bus,
             &mut self.ssbo_alias_rejects,
+            Some(&mut self.last_vk_error),
         )?;
         let (ssbos, shared_ssbo_groups, ssbo_writebacks) = (
             fetched_ssbos.slices,
@@ -10799,14 +11330,25 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
 
         let kind = resolve_worker_draw_kind(cmd, bus)?;
         let vertex_buffers = fetch_draw_vertex_buffers(&vertex_layout, cmd, &kind, bus)?;
-        let (mut full_rt_pixels, initial_rt_pixels, mut swizzled_rt_pixels) = read_all_rt_pixels(
-            &ctx.rts,
-            ctx.pixel_width,
-            ctx.height,
-            self.config.turing_gob_swap,
-            bus,
-            &mut self.scratch_buffers,
-        )?;
+        let (mut full_rt_pixels, mut initial_rt_pixels, mut swizzled_rt_pixels) =
+            read_all_rt_pixels(
+                &ctx.rts,
+                ctx.pixel_width,
+                ctx.height,
+                self.config.turing_gob_swap,
+                bus,
+                &mut self.scratch_buffers,
+            )?;
+        if initial_rt_pixels.is_empty() {
+            let dummy_len = usize::try_from(ctx.pixel_width)
+                .ok()
+                .and_then(|w| w.checked_mul(usize::try_from(ctx.height).ok()?))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(GpuExecError::InvalidSurface(
+                    "maxwell3d_draw_without_targets",
+                ))?;
+            initial_rt_pixels.push(vec![0u8; dummy_len]);
+        }
         let target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
@@ -10824,8 +11366,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             lower_left_frag_coord_height_bits,
         )?;
         let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d);
+        let (vs_unsigned_tex, vs_signed_tex, fs_unsigned_tex, fs_signed_tex) =
+            compute_integer_tex_masks(&textures_2d);
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
+        rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
+        rasterizer_state.vs_sint_tex_mask = vs_signed_tex;
+        rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
+        rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
         let readback_rt_bufs = (0..target.formats.len())
             .map(|_| self.scratch_buffers.take_rt_linear_uninit())
             .collect();
@@ -11193,7 +11741,34 @@ pub(crate) const fn is_sint_vk_format(fmt: vk::Format) -> bool {
     )
 }
 
-// NOTE: UINT/SINT sampled texture type masks for Maxwell 3D are pending.
+fn compute_integer_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128, u128, u128) {
+    let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
+        (0u128, 0u128, 0u128, 0u128);
+    for tex in textures {
+        if tex.slot < 128 {
+            let bit = 1u128 << tex.slot;
+            if is_uint_vk_format(tex.vk_format) {
+                match tex.stage {
+                    ShaderStage::Vertex => vs_unsigned_tex |= bit,
+                    ShaderStage::Fragment => fs_unsigned_tex |= bit,
+                    _ => {}
+                }
+            } else if is_sint_vk_format(tex.vk_format) {
+                match tex.stage {
+                    ShaderStage::Vertex => vs_signed_tex |= bit,
+                    ShaderStage::Fragment => fs_signed_tex |= bit,
+                    _ => {}
+                }
+            }
+        }
+    }
+    (
+        vs_unsigned_tex,
+        vs_signed_tex,
+        fs_unsigned_tex,
+        fs_signed_tex,
+    )
+}
 
 fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128) {
     let mut vs_mask = 0u128;
@@ -11221,7 +11796,7 @@ pub struct ShaderDumpTarget {
 }
 
 /// FNV-1a 64 of the guest bytecode: stable file names across runs.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         hash ^= u64::from(b);
@@ -13661,6 +14236,10 @@ mod tests {
         d = base_draw.clone();
         d.rt0 = None;
         d.render_targets = vec![None];
+        d.viewport.clip.width = 0;
+        d.viewport.clip.height = 0;
+        d.surface_clip.width = 0;
+        d.surface_clip.height = 0;
         assert_eq!(
             sink.draw(&d, &mut bus),
             Err(GpuExecError::InvalidSurface(
@@ -13669,6 +14248,10 @@ mod tests {
         );
         d = base_draw.clone();
         d.render_targets.clear();
+        d.viewport.clip.width = 0;
+        d.viewport.clip.height = 0;
+        d.surface_clip.width = 0;
+        d.surface_clip.height = 0;
         assert_eq!(
             sink.draw(&d, &mut bus),
             Err(GpuExecError::InvalidSurface(
@@ -23651,10 +24234,11 @@ mod tests {
                 (mk_range(0x1_0000, 16), true),
                 (mk_range(0x1_0010, 16), true),
             ],
+            min_ends: Vec::new(),
             any_cap_hit: false,
             probed_bytes: 32,
         };
-        let adj = super::coalesce_overlapping_va_ssbos(adj_acc, &mut bus).unwrap();
+        let adj = super::coalesce_overlapping_va_ssbos(adj_acc, &mut bus, None).unwrap();
         assert_eq!(adj.shared_groups.len(), 0);
         assert_eq!(adj.writebacks.len(), 2);
 
@@ -23675,10 +24259,11 @@ mod tests {
                 (mk_range(0x1_0000, 32), false),
                 (mk_range(0x1_0010, 32), true),
             ],
+            min_ends: Vec::new(),
             any_cap_hit: false,
             probed_bytes: 64,
         };
-        let merged = super::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus).unwrap();
+        let merged = super::coalesce_overlapping_va_ssbos(ro_rw_acc, &mut bus, None).unwrap();
         assert_eq!(merged.shared_groups.len(), 1);
         assert_eq!(merged.shared_groups[0].readback_binding, 11);
         assert_eq!(merged.writebacks.len(), 1);
@@ -23712,10 +24297,12 @@ mod tests {
                 (mk_range(0x1_0000, 32), true),
                 (mk_range(0x1_0010, 32), true),
             ],
+            min_ends: Vec::new(),
             any_cap_hit: false,
             probed_bytes: 64,
         };
-        let merged_rw = super::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus).unwrap();
+        let merged_rw =
+            super::coalesce_overlapping_va_ssbos(dual_writable_acc, &mut bus, None).unwrap();
         assert_eq!(merged_rw.shared_groups.len(), 1);
         assert_eq!(merged_rw.shared_groups[0].readback_binding, 10);
         assert_eq!(merged_rw.writebacks.len(), 1);
@@ -29730,6 +30317,7 @@ mod tests {
 
         let vs_hdr = MaxwellHeader::synthetic_vertex(&[(0, 0xF)], 0xF, &[]);
         let mut vs_stream = vs_hdr.to_vec();
+        vs_stream.resize(128, 0);
         vs_stream.extend_from_slice(&pack_instructions(&[
             enc_ald(0, 0x80, 4),
             enc_ast(0, 0x70, 4),
@@ -29738,6 +30326,7 @@ mod tests {
 
         let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
         let mut fs_stream = fs_hdr.to_vec();
+        fs_stream.resize(128, 0);
         fs_stream.extend_from_slice(&pack_instructions(&[
             enc_ldc_b32(0, 24, 0x00),
             enc_ldc_b32(1, 24, 0x04),
@@ -29902,5 +30491,310 @@ mod tests {
         let report = sink.finish().unwrap();
         assert_eq!(report.error_count, 0, "{:?}", report.messages);
         assert_eq!(report.warning_count, 0, "{:?}", report.messages);
+    }
+
+    #[test]
+    fn probe25_targetless_3d_draw_exact_and_resident_with_ssbo_writeback() {
+        use viberden_policy::GpuResidencyMode;
+        use viberden_shader::frontend::ampere::pack_instructions;
+
+        const fn pt_w0(op12: u32, dst: u8, src0: u8) -> u32 {
+            (op12 & 0xFFF) | (7 << 12) | ((dst as u32) << 16) | ((src0 as u32) << 24)
+        }
+        const fn enc_uldc64(udst: u8, bank: u8, byte_off: u16) -> [u32; 4] {
+            let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+            let w2 = 5u32 << 9; // width = B64
+            [pt_w0(0xAB9, udst & 0x3F, 63), w1, w2, 0]
+        }
+        const fn enc_ampere_mov32i(dst: u8, imm: u32) -> [u32; 4] {
+            [pt_w0(0x802, dst, 0), imm, 0xF << 8, 0]
+        }
+        const fn enc_stg_uniform_b32(idx_reg: u8, data_reg: u8, base_ur: u8, off24: i32) -> [u32; 4] {
+            let off = off24.cast_unsigned() & 0xFF_FFFF;
+            let w1 = (data_reg as u32) | (off << 8);
+            let w2 = (base_ur as u32 & 0x3F) | (1 << 8) | (4 << 9) | (1 << 27);
+            [pt_w0(0x986, 0, idx_reg), w1, w2, 0]
+        }
+        const fn enc_ampere_exit() -> [u32; 4] {
+            [pt_w0(0x94D, 0, 0), 0, 7 << 23, 0]
+        }
+
+        // Ampere VS that writes 0xDEAD_BEEF to SSBO at c[0][0x00] and exits, paired with EXIT FS.
+        let vs_hdr = MaxwellHeader::synthetic_vertex(&[], 0xF, &[]);
+        let mut vs_code = vs_hdr.to_vec();
+        vs_code.resize(128, 0);
+        vs_code.extend_from_slice(&pack_instructions(&[
+            enc_uldc64(0, 0, 0x00),
+            enc_ampere_mov32i(4, 0xDEAD_BEEF),
+            enc_stg_uniform_b32(255, 4, 0, 0),
+            enc_ampere_exit(),
+        ]));
+        let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let mut fs_code = fs_hdr.to_vec();
+        fs_code.resize(128, 0);
+        fs_code.extend_from_slice(&pack_instructions(&[enc_ampere_exit()]));
+
+        for mode in [GpuResidencyMode::Exact, GpuResidencyMode::Resident] {
+            let mut bus = ResidentTestBus::new(0xF_0000_0000);
+            let vs_va = 0x10_0000u64;
+            let fs_va = 0x11_0000u64;
+            let cb0_va = 0x12_0000u64;
+            let ssbo_va = 0x13_0000u64;
+            let vbuf_va = 0x14_0000u64;
+            bus.inner.write_bytes(vs_va, &vs_code);
+            bus.inner.write_bytes(fs_va, &fs_code);
+            bus.inner.map_zero(cb0_va, 64);
+            bus.inner.write_bytes(cb0_va, &ssbo_va.to_le_bytes());
+            bus.inner.map_zero(ssbo_va, 64);
+            bus.inner.map_zero(vbuf_va, 64);
+
+            let dummy_rt = Maxwell3dRenderTarget {
+                slot: 0,
+                address: GpuVAddr::new(0x20_0000),
+                width: 16,
+                height: 4,
+                depth: 1,
+                format: 0xD5,
+                layout: Maxwell3dSurfaceLayout::Linear,
+                range: GpuVAddrRange::new(GpuVAddr::new(0x20_0000), ByteLen::new(64)).unwrap(),
+            };
+            let mut cmd = sample_draw_snapshot(dummy_rt);
+            // Targetless draw: NO color RTs AND NO ZETA!
+            cmd.rt0 = None;
+            cmd.render_targets.clear();
+            cmd.zeta = None;
+            cmd.rasterize_enable = false; // also exercises rasterizer discard with 0 targets
+            cmd.viewport.clip.width = 0;
+            cmd.viewport.clip.height = 0;
+            cmd.surface_clip.width = 0;
+            cmd.surface_clip.height = 0;
+            cmd.vertex_program = Maxwell3dShaderProgramSnapshot {
+                enabled: true,
+                offset: 0,
+                gpu_va: GpuVAddr::new(vs_va),
+            };
+            cmd.fragment_program = Maxwell3dShaderProgramSnapshot {
+                enabled: true,
+                offset: 0,
+                gpu_va: GpuVAddr::new(fs_va),
+            };
+            cmd.const_buffers[0][0] = Some(Maxwell3dConstBufferBinding {
+                address: GpuVAddr::new(cb0_va),
+                size: 64,
+            });
+            cmd.vertex_streams = Vec::new();
+            cmd.vertex_attribs = Vec::new();
+            cmd.vertex_count = 3;
+            cmd.is_ampere_shader = true;
+
+            let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig {
+                residency_mode: mode,
+                validation: true,
+                ..VkMaxwell3dSinkConfig::default()
+            });
+            sink.draw(&cmd, &mut bus).unwrap();
+            assert_eq!(
+                bus.inner.read_bytes(ssbo_va, 4),
+                0xDEAD_BEEFu32.to_le_bytes(),
+                "mode={mode:?} targetless draw must execute VS SSBO writeback"
+            );
+
+            // Also verify targetless draw WITH rasterization enabled + valid viewport clip!
+            bus.inner.write_bytes(ssbo_va, &0u32.to_le_bytes());
+            cmd.rasterize_enable = true;
+            cmd.viewport.clip.width = 8;
+            cmd.viewport.clip.height = 8;
+            sink.draw(&cmd, &mut bus).unwrap();
+            assert_eq!(
+                bus.inner.read_bytes(ssbo_va, 4),
+                0xDEAD_BEEFu32.to_le_bytes(),
+                "mode={mode:?} targetless rasterized draw must succeed"
+            );
+
+            let report = sink.finish().unwrap();
+            assert_eq!(report.error_count, 0, "{mode:?}: {:?}", report.messages);
+            assert_eq!(report.warning_count, 0, "{mode:?}: {:?}", report.messages);
+        }
+    }
+
+    #[test]
+    fn probe25_tic_formats_z32_x24s8_x8b8g8r8_uint_and_diag_logging() {
+        use viberden_hw_spec::maxwell::TicDescriptor;
+        let mut bus = SparseBus::default();
+        let tex_va = 0x40_0000u64;
+        bus.map_zero(tex_va, 0x2000);
+
+        // Write 2x2 Z32_X24S8 (0x30) pitch texels: f32 depth [0.25, 0.5, 0.75, 1.0] + stencil bytes.
+        let depths = [0.25f32, 0.5, 0.75, 1.0];
+        let mut row0 = Vec::new();
+        for &d in &depths[0..2] {
+            row0.extend_from_slice(&d.to_le_bytes());
+            row0.extend_from_slice(&[0xAB, 0, 0, 0]);
+        }
+        let mut row1 = Vec::new();
+        for &d in &depths[2..4] {
+            row1.extend_from_slice(&d.to_le_bytes());
+            row1.extend_from_slice(&[0xCD, 0, 0, 0]);
+        }
+        bus.write_bytes(tex_va, &row0);
+        bus.write_bytes(tex_va + 32, &row1);
+
+        let make_pitch_tic = |fmt_raw: u32, comp0: u32, comp1: u32, comp2: u32, comp3: u32| {
+            let mut w = [0u32; 8];
+            w[0] = (fmt_raw & 0x7F)
+                | (comp0 << 7)
+                | (comp1 << 10)
+                | (comp2 << 13)
+                | (comp3 << 16)
+                | (2 << 19)
+                | (3 << 22)
+                | (4 << 25)
+                | (5 << 28);
+            w[1] = u32::try_from(tex_va & 0xFFFF_FFFF).unwrap();
+            w[2] = ((tex_va >> 32) as u32 & 0xFFFF) | (2 << 21); // Pitch (2)
+            w[3] = 1; // pitch = 1 * 32 = 32 bytes
+            w[4] = 1 | (1 << 23); // width - 1 = 1 (2 px), Texture2D (1)
+            w[5] = 1 | (1 << 31); // height - 1 = 1 (2 px), normalized_coords = true
+            TicDescriptor::decode(w).unwrap()
+        };
+
+        // Z32_X24S8 (0x30) and R32B24G8 (0x05): compact 8 B/texel -> 4 B/texel D32_SFLOAT.
+        for raw in [0x30u32, 0x05u32] {
+            let tic = make_pitch_tic(raw, 7, 4, 2, 2); // Float, Uint, Unorm, Unorm
+            let dec = super::read_tic_texture_data_with_gob_swap_diag(&tic, false, &mut bus, None)
+                .unwrap();
+            assert_eq!(dec.vk_format, vk::Format::D32_SFLOAT);
+            assert_eq!(dec.aspect, vk::ImageAspectFlags::DEPTH);
+            assert_eq!(dec.pixels.len(), 16);
+            for (i, &expected) in depths.iter().enumerate() {
+                let got = f32::from_le_bytes(dec.pixels[i * 4..(i + 1) * 4].try_into().unwrap());
+                assert_eq!(got.to_bits(), expected.to_bits());
+            }
+        }
+
+        // X8B8G8R8 (0x07) UNORM + A8B8G8R8 (0x08) UINT.
+        let tic_x8 = make_pitch_tic(0x07, 2, 2, 2, 2);
+        let dec_x8 =
+            super::read_tic_texture_data_with_gob_swap_diag(&tic_x8, false, &mut bus, None)
+                .unwrap();
+        assert_eq!(dec_x8.vk_format, vk::Format::R8G8B8A8_UNORM);
+        let tic_uint = make_pitch_tic(0x08, 4, 4, 4, 4); // UINT
+        let dec_uint =
+            super::read_tic_texture_data_with_gob_swap_diag(&tic_uint, false, &mut bus, None)
+                .unwrap();
+        assert_eq!(dec_uint.vk_format, vk::Format::R8G8B8A8_UINT);
+
+        // Unknown TIC format (0x3F) fails closed AND records full diagnostic into `last_vk_error`.
+        let tic_unknown = make_pitch_tic(0x3F, 2, 2, 2, 2);
+        let mut diag: Option<String> = None;
+        let Err(err) = super::read_tic_texture_data_with_gob_swap_diag(
+            &tic_unknown,
+            false,
+            &mut bus,
+            Some(&mut diag),
+        ) else {
+            panic!("unknown TIC format 0x3F must fail closed");
+        };
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_format"
+            }
+        );
+        let msg = diag.expect("unknown TIC format must populate diagnostic");
+        assert!(msg.contains("raw=0x3f"), "unexpected diag: {msg}");
+        assert!(msg.contains("components="), "unexpected diag: {msg}");
+    }
+
+    #[test]
+    fn probe25_3d_greedy_ssbo_tail_trim_overcap_and_cross_class() {
+        let mut bus = SparseBus::default();
+        let mk_range = |va: u64, len: u64| {
+            viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(va), ByteLen::new(len)).unwrap()
+        };
+        let va0 = 0x2000_0000u64;
+        let va1 = va0 + 10 * 1024 * 1024;
+        let acc = super::StageSsboAcc {
+            slices: vec![
+                (ShaderStage::Fragment, 40, vec![0u8; 16 * 1024 * 1024]),
+                (ShaderStage::Fragment, 41, vec![0u8; 16 * 1024 * 1024]),
+            ],
+            writebacks: vec![
+                super::SsboWritebackEntry {
+                    binding: 40,
+                    guest_va: GpuVAddr::new(va0),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16 * 1024 * 1024],
+                },
+                super::SsboWritebackEntry {
+                    binding: 41,
+                    guest_va: GpuVAddr::new(va1),
+                    sub_offset: 0,
+                    upload_logical: vec![0u8; 16 * 1024 * 1024],
+                },
+            ],
+            ranges: vec![
+                (mk_range(va0, 16 * 1024 * 1024), true),
+                (mk_range(va1, 16 * 1024 * 1024), true),
+            ],
+            min_ends: vec![va0 + 128, va1 + 128],
+            any_cap_hit: true,
+            probed_bytes: 32 * 1024 * 1024,
+        };
+        let mut diag = None;
+        let mut fetched =
+            super::coalesce_overlapping_va_ssbos(acc, &mut bus, Some(&mut diag)).unwrap();
+        assert!(diag.is_none());
+        assert_eq!(fetched.shared_groups.len(), 0);
+        assert_eq!(fetched.slices.len(), 2);
+        assert_eq!(fetched.ranges[0].0.len().get(), 10 * 1024 * 1024);
+
+        // Trim greedy SSBO 1 tail before an adjacent storage image at va1 + 0x400 (>= min_end).
+        let img_r = mk_range(va1 + 0x400, 0x200);
+        super::trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched, &[img_r]);
+        assert_eq!(fetched.ranges[1].0.len().get(), 0x400);
+        let mut rejects = 0u64;
+        assert!(
+            super::check_cross_class_storage_image_aliases_with_extra_tex(
+                &[(img_r, true)],
+                &fetched.ranges,
+                &[],
+                &[],
+                &[],
+                None,
+                &bus,
+                &mut rejects,
+                Some(&mut diag),
+            )
+            .is_ok()
+        );
+        assert_eq!(rejects, 0);
+
+        // Genuine overlap inside min_end (va1 + 32 < va1 + 128) is NOT trimmed and fails closed.
+        let bad_img_r = mk_range(va1 + 32, 0x200);
+        super::trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched, &[bad_img_r]);
+        let err = super::check_cross_class_storage_image_aliases_with_extra_tex(
+            &[(bad_img_r, false)],
+            &fetched.ranges,
+            &[],
+            &[],
+            &[],
+            None,
+            &bus,
+            &mut rejects,
+            Some(&mut diag),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            GpuExecError::UnsupportedOp {
+                op: "maxwell3d_ssbo_overlapping_writable_alias"
+            }
+        );
+        assert_eq!(rejects, 1);
+        assert!(
+            diag.as_deref()
+                .is_some_and(|m| m.contains("storage_image="))
+        );
     }
 }

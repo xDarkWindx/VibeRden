@@ -235,6 +235,14 @@ pub struct RasterizerState {
     pub gs_unnormalized_tex_mask: u128,
     /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has `normalized_coords == false`.
     pub fs_unnormalized_tex_mask: u128,
+    /// Bitmask of Vertex texture ranks (`0..128`) whose TIC has an unsigned integer format.
+    pub vs_uint_tex_mask: u128,
+    /// Bitmask of Vertex texture ranks (`0..128`) whose TIC has a signed integer format.
+    pub vs_sint_tex_mask: u128,
+    /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has an unsigned integer format.
+    pub fs_uint_tex_mask: u128,
+    /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has a signed integer format.
+    pub fs_sint_tex_mask: u128,
     /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#292 [B3]`).
     pub user_clip_enable: u8,
     /// Tessellation patch control points (`PATCH_VERTICES`, `1..=32` when tessellation is active).
@@ -2141,6 +2149,10 @@ mod tests {
                 tes_unnormalized_tex_mask: 0,
                 gs_unnormalized_tex_mask: 0,
                 fs_unnormalized_tex_mask: 0,
+                vs_uint_tex_mask: 0,
+                vs_sint_tex_mask: 0,
+                fs_uint_tex_mask: 0,
+                fs_sint_tex_mask: 0,
                 user_clip_enable: 0,
                 patch_control_points: 0,
                 shader_isa: ShaderIsa::Maxwell,

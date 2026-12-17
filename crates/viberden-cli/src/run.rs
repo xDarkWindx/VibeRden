@@ -1748,6 +1748,8 @@ struct CliGpuExecDiagnostics {
     /// Distinct `exec_errors` details in first-seen order (the first one is usually the cause).
     exec_error_order: Vec<String>,
     exec_errors_overflow: u64,
+    /// First-seen reason why a Fermi 2D blit fell back to the Layer 1 CPU path.
+    first_2d_cpu_fallback: Option<String>,
 }
 
 /// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
@@ -1889,9 +1891,11 @@ fn format_gpu_exec_error_label(
         }
         GpuExecError::UnsupportedOp {
             op:
-                tag @ ("maxwell3d_tic_format" | "maxwell3d_ssbo_overlapping_writable_alias"),
+                tag @ ("maxwell3d_tic_format"
+                | "maxwell3d_ssbo_overlapping_writable_alias"
+                | "maxwell3d_storage_image_dim"),
         } => {
-            if let Some(detail) = vk_3d_error {
+            if let Some(detail) = vk_3d_error.or(vk_compute_error) {
                 format!("{tag}: {detail}")
             } else {
                 err.to_string()
@@ -1900,6 +1904,7 @@ fn format_gpu_exec_error_label(
         GpuExecError::UnsupportedOp {
             op:
                 tag @ ("kepler_compute_unsupported_tic_view"
+                | "kepler_compute_storage_image_format"
                 | "kepler_compute_storage_image_extended_format"),
         } => {
             if let Some(detail) = vk_compute_error {
@@ -1919,6 +1924,13 @@ fn format_gpu_exec_error_label(
         } => {
             if let Some(detail) = vk_2d_error {
                 format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::UnmappedGpuVa { .. } => {
+            if let Some(detail) = vk_3d_error.or(vk_compute_error).or(vk_2d_error) {
+                format!("{err} [{detail}]")
             } else {
                 err.to_string()
             }
@@ -2004,8 +2016,13 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
         let sink_ref = self.sink.try_borrow().ok();
         let vk_err = sink_ref.as_deref().and_then(|s| s.last_vk_error());
-        self.skipped
-            .record(format_gpu_exec_error_label(err, vk_err, None, None))
+        let label = format_gpu_exec_error_label(err, vk_err, None, None);
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=3d]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
     }
 }
 
@@ -2031,12 +2048,49 @@ struct UnifiedFermi2dSink<'a> {
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
 }
 
+impl UnifiedFermi2dSink<'_> {
+    fn land_dirty_for_2d_blit(
+        &self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if let Some(handle) = self.land_handle
+            && handle.dirty_surface_count() > 0
+        {
+            let mut ranges = Vec::new();
+            let resolved = fermi2d_surface_phys_ranges(&op.src, bus, &mut ranges)
+                && fermi2d_surface_phys_ranges(&op.dst, bus, &mut ranges)
+                && !ranges.is_empty();
+            if resolved {
+                let _ = handle.land_overlapping_phys_ranges(&ranges, bus)?;
+            } else {
+                let _ = handle.land_all_dirty_surfaces(bus)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
     fn can_execute_2d_blit(&self, op: &Maxwell2dBlitOp) -> bool {
         self.sink_3d
             .try_borrow()
             .is_ok_and(|s| s.can_execute_resident_2d_blit(op))
             || self.sink_2d.can_execute_2d_blit(op)
+    }
+
+    fn prepare_cpu_fallback_2d_blit(
+        &mut self,
+        op: &Maxwell2dBlitOp,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if let Ok(mut diag) = self.skipped.diag.lock()
+            && diag.first_2d_cpu_fallback.is_none()
+            && let Some(reason) = self.sink_2d.explain_2d_blit_reject(op)
+        {
+            diag.first_2d_cpu_fallback = Some(reason);
+        }
+        self.land_dirty_for_2d_blit(op, bus)
     }
 
     fn blit_2d(
@@ -2052,29 +2106,23 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
         if handled {
             return Ok(());
         }
-        if let Some(handle) = self.land_handle
-            && handle.dirty_surface_count() > 0
-        {
-            let mut ranges = Vec::new();
-            let resolved = fermi2d_surface_phys_ranges(&op.src, bus, &mut ranges)
-                && fermi2d_surface_phys_ranges(&op.dst, bus, &mut ranges)
-                && !ranges.is_empty();
-            if resolved {
-                let _ = handle.land_overlapping_phys_ranges(&ranges, bus)?;
-            } else {
-                let _ = handle.land_all_dirty_surfaces(bus)?;
-            }
-        }
+        self.land_dirty_for_2d_blit(op, bus)?;
         self.sink_2d.blit_2d(op, bus)
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        self.skipped.record(format_gpu_exec_error_label(
+        let label = format_gpu_exec_error_label(
             err,
             None,
             None,
             self.sink_2d.last_vk_error(),
-        ))
+        );
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=2d]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
     }
 }
 
@@ -2099,12 +2147,18 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
-        self.skipped.record(format_gpu_exec_error_label(
+        let label = format_gpu_exec_error_label(
             err,
             None,
             self.inner.last_vk_error(),
             None,
-        ))
+        );
+        let label = if matches!(err, GpuExecError::UnmappedGpuVa { .. }) {
+            format!("{label} [sink=compute]")
+        } else {
+            label
+        };
+        self.skipped.record(label)
     }
 }
 
@@ -2357,6 +2411,7 @@ impl CliMaxwellGpuBackend {
         let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: vk_validation,
             device_name_filter: gpu_adapter,
+            turing_gob_swap,
         });
         let diag = Arc::new(Mutex::new(CliGpuExecDiagnostics::new(
             sink_3d.validation_enabled(),
@@ -10583,6 +10638,9 @@ fn write_unclean_crash_diagnostics(
         diag.vic_submits,
         diag.vic_errors
     ))?;
+    if let Some(reason) = &diag.first_2d_cpu_fallback {
+        writer.write_config_line(&format!("[Crash] first_2d_cpu_fallback: {reason}"))?;
+    }
     let ipc_line = format_ipc_diag_summary_line(&report.ipc_diag);
     writer.write_config_line(&format!("[Crash] {}", ipc_line.trim_end()))?;
     if let Some((sw_stats, sw_dropped)) = summary.swapchain_present {

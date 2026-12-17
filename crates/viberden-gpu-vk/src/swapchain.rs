@@ -107,6 +107,160 @@ pub(crate) struct SwapchainSurfaceParams {
     pub(crate) present_mode_selection: PresentModeSelection,
 }
 
+/// Purely negotiated parameters for a live window WSI swapchain rendered directly by
+/// [`crate::PresentPassExecutor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowSwapchainParams {
+    pub(crate) surface: SwapchainSurfaceParams,
+    pub(crate) image_usage: vk::ImageUsageFlags,
+    pub(crate) supports_transfer_src: bool,
+    pub(crate) supports_transfer_dst: bool,
+}
+
+/// Canonical display name for a negotiated WSI swapchain [`vk::Format`].
+#[must_use]
+pub(crate) const fn vk_format_name(format: vk::Format) -> &'static str {
+    match format {
+        vk::Format::R8G8B8A8_UNORM => "R8G8B8A8_UNORM",
+        vk::Format::B8G8R8A8_UNORM => "B8G8R8A8_UNORM",
+        _ => "UNKNOWN",
+    }
+}
+
+fn select_srgb_surface_format(
+    formats: &[vk::SurfaceFormatKHR],
+    logical_format: PixelFormat,
+) -> Res<vk::SurfaceFormatKHR> {
+    let find_srgb = |vk_fmt: vk::Format| {
+        formats
+            .iter()
+            .find(|f| f.format == vk_fmt && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
+            .copied()
+    };
+    find_srgb(vk::Format::R8G8B8A8_UNORM)
+        .or_else(|| find_srgb(vk::Format::B8G8R8A8_UNORM))
+        .ok_or(E::UnsupportedSwapchainFormat(logical_format))
+}
+
+fn select_min_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
+    let mut min_image_count = caps.min_image_count.max(2);
+    if caps.max_image_count > 0 {
+        min_image_count = min_image_count
+            .min(caps.max_image_count)
+            .max(caps.min_image_count);
+    }
+    min_image_count
+}
+
+fn select_pre_transform(caps: &vk::SurfaceCapabilitiesKHR) -> Res<vk::SurfaceTransformFlagsKHR> {
+    if caps.current_transform.as_raw().is_power_of_two()
+        && caps.supported_transforms.contains(caps.current_transform)
+    {
+        Ok(caps.current_transform)
+    } else if caps
+        .supported_transforms
+        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    {
+        Ok(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    } else {
+        Err(E::MissingBaselineFeature("swapchain_pre_transform"))
+    }
+}
+
+fn select_composite_alpha(caps: &vk::SurfaceCapabilitiesKHR) -> Res<vk::CompositeAlphaFlagsKHR> {
+    [
+        vk::CompositeAlphaFlagsKHR::OPAQUE,
+        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
+        vk::CompositeAlphaFlagsKHR::INHERIT,
+    ]
+    .into_iter()
+    .find(|&flag| caps.supported_composite_alpha.contains(flag))
+    .ok_or(E::MissingBaselineFeature("swapchain_composite_alpha"))
+}
+
+/// Validates live window swapchain parameters for direct [`crate::PresentPassExecutor`] rendering.
+///
+/// Prefers `(R8G8B8A8_UNORM, SRGB_NONLINEAR)` with fallback to `(B8G8R8A8_UNORM, SRGB_NONLINEAR)`,
+/// requires `COLOR_ATTACHMENT`, requests `TRANSFER_DST` and `TRANSFER_SRC` whenever exposed by the
+/// surface, clamps live extent against `min..=max`, and returns `Ok(None)` cleanly on `0x0` extent
+/// (minimized/hidden window).
+pub(crate) fn select_window_swapchain_params(
+    caps: &vk::SurfaceCapabilitiesKHR,
+    formats: &[vk::SurfaceFormatKHR],
+    present_modes: &[vk::PresentModeKHR],
+    queried_extent: (u32, u32),
+    max_image_dimension_2d: u32,
+    vsync: VSyncMode,
+) -> Res<Option<WindowSwapchainParams>> {
+    let (live_w, live_h) =
+        if caps.current_extent.width != u32::MAX && caps.current_extent.height != u32::MAX {
+            (caps.current_extent.width, caps.current_extent.height)
+        } else {
+            queried_extent
+        };
+    if live_w == 0 || live_h == 0 {
+        return Ok(None);
+    }
+    let max_w = caps.max_image_extent.width.min(max_image_dimension_2d);
+    let max_h = caps.max_image_extent.height.min(max_image_dimension_2d);
+    if max_w == 0 || max_h == 0 {
+        return Ok(None);
+    }
+    let min_w = caps.min_image_extent.width;
+    let min_h = caps.min_image_extent.height;
+    if min_w > max_w || min_h > max_h {
+        return Err(E::InvalidSwapchainExtent {
+            width: live_w,
+            height: live_h,
+        });
+    }
+    let width = live_w.clamp(min_w, max_w);
+    let height = live_h.clamp(min_h, max_h);
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    if !caps
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+    {
+        return Err(E::MissingBaselineFeature("swapchain_color_attachment"));
+    }
+    let supports_transfer_dst = caps
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::TRANSFER_DST);
+    let supports_transfer_src = caps
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let mut image_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    if supports_transfer_dst {
+        image_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+    }
+    if supports_transfer_src {
+        image_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    let surf_fmt = select_srgb_surface_format(formats, PixelFormat::Rgba8Unorm)?;
+    let min_image_count = select_min_image_count(caps);
+    let pre_transform = select_pre_transform(caps)?;
+    let composite_alpha = select_composite_alpha(caps)?;
+    let present_mode_selection = negotiate_present_mode(vsync, present_modes)?;
+    Ok(Some(WindowSwapchainParams {
+        surface: SwapchainSurfaceParams {
+            format: surf_fmt.format,
+            color_space: surf_fmt.color_space,
+            min_image_count,
+            extent: vk::Extent2D { width, height },
+            pre_transform,
+            composite_alpha,
+            present_mode: present_mode_selection.vk_mode,
+            present_mode_selection,
+        },
+        image_usage,
+        supports_transfer_src,
+        supports_transfer_dst,
+    }))
+}
+
 /// Validates requested swapchain parameters against queried Vulkan surface capabilities/modes (`I6`).
 ///
 /// Separates logical guest `PixelFormat::Rgba8Unorm` from the negotiated WSI pair: prefers
@@ -155,14 +309,7 @@ pub(crate) fn select_swapchain_surface_params_with_vsync(
     if format != PixelFormat::Rgba8Unorm {
         return Err(E::UnsupportedSwapchainFormat(format));
     }
-    let find_srgb = |vk_fmt: vk::Format| {
-        formats
-            .iter()
-            .find(|f| f.format == vk_fmt && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR)
-    };
-    let surf_fmt = find_srgb(vk::Format::R8G8B8A8_UNORM)
-        .or_else(|| find_srgb(vk::Format::B8G8R8A8_UNORM))
-        .ok_or(E::UnsupportedSwapchainFormat(format))?;
+    let surf_fmt = select_srgb_surface_format(formats, format)?;
     if !caps
         .supported_usage_flags
         .contains(vk::ImageUsageFlags::TRANSFER_DST)
@@ -178,31 +325,9 @@ pub(crate) fn select_swapchain_surface_params_with_vsync(
     if !extent_ok {
         return Err(E::InvalidSwapchainExtent { width, height });
     }
-    let mut min_image_count = caps.min_image_count.max(2);
-    if caps.max_image_count > 0 {
-        min_image_count = min_image_count.min(caps.max_image_count);
-    }
-    let pre_transform = if caps.current_transform.as_raw().is_power_of_two()
-        && caps.supported_transforms.contains(caps.current_transform)
-    {
-        caps.current_transform
-    } else if caps
-        .supported_transforms
-        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
-    {
-        vk::SurfaceTransformFlagsKHR::IDENTITY
-    } else {
-        return Err(E::MissingBaselineFeature("swapchain_pre_transform"));
-    };
-    let composite_alpha = [
-        vk::CompositeAlphaFlagsKHR::OPAQUE,
-        vk::CompositeAlphaFlagsKHR::PRE_MULTIPLIED,
-        vk::CompositeAlphaFlagsKHR::POST_MULTIPLIED,
-        vk::CompositeAlphaFlagsKHR::INHERIT,
-    ]
-    .into_iter()
-    .find(|&flag| caps.supported_composite_alpha.contains(flag))
-    .ok_or(E::MissingBaselineFeature("swapchain_composite_alpha"))?;
+    let min_image_count = select_min_image_count(caps);
+    let pre_transform = select_pre_transform(caps)?;
+    let composite_alpha = select_composite_alpha(caps)?;
     let present_mode_selection = negotiate_present_mode(vsync, present_modes)?;
     Ok(SwapchainSurfaceParams {
         format: surf_fmt.format,
@@ -255,6 +380,7 @@ pub(crate) struct HeadlessSwapchain {
     pub(crate) loader: ash::khr::swapchain::Device,
     pub(crate) swapchain: vk::SwapchainKHR,
     pub(crate) images: Vec<vk::Image>,
+    pub(crate) image_views: Vec<vk::ImageView>,
     pub(crate) render_finished: Vec<vk::Semaphore>,
     pub(crate) present_fences: Vec<vk::Fence>,
     pub(crate) present_fence_pending: Vec<bool>,
@@ -267,10 +393,21 @@ pub(crate) struct HeadlessSwapchain {
     pub(crate) height: u32,
     pub(crate) format: PixelFormat,
     pub(crate) vk_format: vk::Format,
+    pub(crate) image_usage: vk::ImageUsageFlags,
     pub(crate) present_mode_selection: PresentModeSelection,
 }
 
 impl HeadlessSwapchain {
+    #[must_use]
+    pub(crate) const fn supports_transfer_src(&self) -> bool {
+        self.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC)
+    }
+
+    #[must_use]
+    pub(crate) const fn supports_transfer_dst(&self) -> bool {
+        self.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST)
+    }
+
     /// Returns the negotiated `VkPresentModeKHR` selection (requested, actual, fallback flag).
     #[cfg(test)]
     #[must_use]
@@ -278,6 +415,11 @@ impl HeadlessSwapchain {
         self.present_mode_selection
     }
     fn destroy_handles(self, dev: &ash::Device) {
+        for view in self.image_views {
+            // SAFETY: Caller proved all rendering referencing `view` completed (or device idle/lost);
+            // views must be destroyed strictly before `vkDestroySwapchainKHR`.
+            unsafe { dev.destroy_image_view(view, None) };
+        }
         if self.acquire_fence != vk::Fence::null() {
             // SAFETY: Caller proved all presentations/acquires completed (or device idle/lost).
             unsafe { dev.destroy_fence(self.acquire_fence, None) };
@@ -450,7 +592,7 @@ pub(crate) fn reap_retired_swapchains(
 /// Performs a bounded named `vkWaitForFences` on the oldest retired `PresentFences` swapchain
 /// whose submission fence has already retired (`completed_fence > retired_after_fence`), reaping
 /// it if signaled so rapid resizes under async compositors (DWM) do not spuriously hit the cap.
-fn try_wait_reap_oldest_present_fences(
+pub(crate) fn try_wait_reap_oldest_present_fences(
     dev: &ash::Device,
     retired: &mut VecDeque<RetiredSwapchain>,
     completed_fence: GpuFenceSeq,
@@ -629,11 +771,86 @@ pub(crate) fn retire_old_swapchain(
     });
 }
 
-fn create_headless_swapchain(
+pub(crate) fn query_window_surface_params(
+    h: &crate::context::VkContextHandles,
+    queried_extent: (u32, u32),
+    max_image_dimension_2d: u32,
+    vsync: VSyncMode,
+) -> Res<Option<WindowSwapchainParams>> {
+    let _dpi = h.enter_surface_dpi_scope();
+    // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
+    let caps = unsafe {
+        h.surface_loader
+            .get_physical_device_surface_capabilities(h.physical_device, h.surface)
+    }
+    .map_err(|e| vk_err("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", e))?;
+    // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
+    let fmts = unsafe {
+        h.surface_loader
+            .get_physical_device_surface_formats(h.physical_device, h.surface)
+    }
+    .map_err(|e| vk_err("vkGetPhysicalDeviceSurfaceFormatsKHR", e))?;
+    // SAFETY: `h.surface_loader`, `h.physical_device`, and `h.surface` belong to live `h.instance`.
+    let modes = unsafe {
+        h.surface_loader
+            .get_physical_device_surface_present_modes(h.physical_device, h.surface)
+    }
+    .map_err(|e| vk_err("vkGetPhysicalDeviceSurfacePresentModesKHR", e))?;
+    select_window_swapchain_params(
+        &caps,
+        &fmts,
+        &modes,
+        queried_extent,
+        max_image_dimension_2d,
+        vsync,
+    )
+}
+
+fn create_swapchain_image_views(
+    dev: &ash::Device,
+    images: &[vk::Image],
+    format: vk::Format,
+) -> Res<Vec<vk::ImageView>> {
+    let subresource_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let mut views = Vec::with_capacity(images.len());
+    for &image in images {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(subresource_range);
+        // SAFETY: `image` is a live swapchain image on `dev` with matching `format`.
+        match unsafe { dev.create_image_view(&info, None) } {
+            Ok(view) => views.push(view),
+            Err(e) => {
+                for created in views {
+                    // SAFETY: Rollback of freshly created unused swapchain image view on error.
+                    unsafe { dev.destroy_image_view(created, None) };
+                }
+                return Err(vk_err("vkCreateImageView", e));
+            }
+        }
+    }
+    Ok(views)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal swapchain constructor shared by headless transfer and direct window color-attachment paths"
+)]
+fn create_swapchain_with_usage(
     h: &crate::context::VkContextHandles,
     dev: &ash::Device,
     p: SwapchainSurfaceParams,
     format: PixelFormat,
+    image_usage: vk::ImageUsageFlags,
+    create_views: bool,
     old_handle: vk::SwapchainKHR,
     maint1: bool,
 ) -> Res<HeadlessSwapchain> {
@@ -645,7 +862,7 @@ fn create_headless_swapchain(
         .image_color_space(p.color_space)
         .image_extent(p.extent)
         .image_array_layers(1)
-        .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+        .image_usage(image_usage)
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(p.pre_transform)
         .composite_alpha(p.composite_alpha)
@@ -671,10 +888,26 @@ fn create_headless_swapchain(
             return Err(vk_err("vkGetSwapchainImagesKHR", e));
         }
     };
+    let image_views = if create_views {
+        match create_swapchain_image_views(dev, &images, p.format) {
+            Ok(views) => views,
+            Err(e) => {
+                // SAFETY: Cleanup of newly created swapchain on `dev` after view creation failure.
+                unsafe { loader.destroy_swapchain(swapchain, None) };
+                return Err(e);
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let (render_finished, acquire_fence, present_fences) =
         match alloc_swapchain_sync(dev, images.len(), maint1) {
             Ok(sync) => sync,
             Err(e) => {
+                for view in image_views {
+                    // SAFETY: Cleanup of newly created unused swapchain image view after sync failure.
+                    unsafe { dev.destroy_image_view(view, None) };
+                }
                 // SAFETY: Cleanup of newly created swapchain on `dev` after sync allocation failure.
                 unsafe { loader.destroy_swapchain(swapchain, None) };
                 return Err(e);
@@ -685,6 +918,7 @@ fn create_headless_swapchain(
         loader,
         swapchain,
         images,
+        image_views,
         render_finished,
         present_fences,
         present_fence_pending,
@@ -697,8 +931,49 @@ fn create_headless_swapchain(
         height: p.extent.height,
         format,
         vk_format: p.format,
+        image_usage,
         present_mode_selection: p.present_mode_selection,
     })
+}
+
+pub(crate) fn create_window_swapchain(
+    h: &crate::context::VkContextHandles,
+    dev: &ash::Device,
+    params: WindowSwapchainParams,
+    old_handle: vk::SwapchainKHR,
+    maint1: bool,
+) -> Res<HeadlessSwapchain> {
+    let _dpi = h.enter_surface_dpi_scope();
+    create_swapchain_with_usage(
+        h,
+        dev,
+        params.surface,
+        PixelFormat::Rgba8Unorm,
+        params.image_usage,
+        true,
+        old_handle,
+        maint1,
+    )
+}
+
+fn create_headless_swapchain(
+    h: &crate::context::VkContextHandles,
+    dev: &ash::Device,
+    p: SwapchainSurfaceParams,
+    format: PixelFormat,
+    old_handle: vk::SwapchainKHR,
+    maint1: bool,
+) -> Res<HeadlessSwapchain> {
+    create_swapchain_with_usage(
+        h,
+        dev,
+        p,
+        format,
+        vk::ImageUsageFlags::TRANSFER_DST,
+        false,
+        old_handle,
+        maint1,
+    )
 }
 
 fn validate_swapchain_request_prelim(
@@ -1870,5 +2145,179 @@ mod tests {
             sc.destroy_after_device_idle(dev);
         }
         assert_eq!(ctx.finish().unwrap().error_count, 0);
+    }
+
+    #[test]
+    fn pure_select_window_swapchain_params_covers_format_usage_zero_extent_and_vsync() {
+        use viberden_session::VSyncMode;
+
+        let mut caps = base_caps();
+        caps.supported_usage_flags = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+            .bitor(vk::ImageUsageFlags::TRANSFER_SRC);
+        caps.current_extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let rgba_and_bgra = [
+            vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+            vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        ];
+        let fifo_only = [vk::PresentModeKHR::FIFO];
+
+        // Prefers RGBA8_UNORM + includes TRANSFER_SRC when supported + logs Mailbox -> FIFO fallback.
+        let sel = super::select_window_swapchain_params(
+            &caps,
+            &rgba_and_bgra,
+            &fifo_only,
+            (800, 600),
+            8192,
+            VSyncMode::Mailbox,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel.surface.format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(super::vk_format_name(sel.surface.format), "R8G8B8A8_UNORM");
+        assert_eq!(
+            sel.surface.extent,
+            vk::Extent2D {
+                width: 1280,
+                height: 720
+            }
+        );
+        assert!(sel.supports_transfer_src);
+        assert!(sel.supports_transfer_dst);
+        assert!(
+            sel.image_usage
+                .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+        );
+        assert!(sel.image_usage.contains(vk::ImageUsageFlags::TRANSFER_DST));
+        assert!(sel.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC));
+        assert_eq!(
+            sel.surface.present_mode_selection.requested,
+            VSyncMode::Mailbox
+        );
+        assert_eq!(sel.surface.present_mode_selection.actual, VSyncMode::Fifo);
+        assert!(sel.surface.present_mode_selection.fell_back);
+
+        // Falls back to BGRA8_UNORM and omits TRANSFER_SRC when surface lacks it.
+        let mut no_tsrc = caps;
+        no_tsrc.supported_usage_flags =
+            vk::ImageUsageFlags::COLOR_ATTACHMENT.bitor(vk::ImageUsageFlags::TRANSFER_DST);
+        let bgra_only = [vk::SurfaceFormatKHR {
+            format: vk::Format::B8G8R8A8_UNORM,
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let sel_bgra = super::select_window_swapchain_params(
+            &no_tsrc,
+            &bgra_only,
+            &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE],
+            (800, 600),
+            8192,
+            VSyncMode::Immediate,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sel_bgra.surface.format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(
+            super::vk_format_name(sel_bgra.surface.format),
+            "B8G8R8A8_UNORM"
+        );
+        assert!(!sel_bgra.supports_transfer_src);
+        assert!(sel_bgra.supports_transfer_dst);
+        assert!(
+            !sel_bgra
+                .image_usage
+                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        );
+        assert_eq!(
+            sel_bgra.surface.present_mode_selection.actual,
+            VSyncMode::Immediate
+        );
+        assert!(!sel_bgra.surface.present_mode_selection.fell_back);
+
+        // COLOR_ATTACHMENT is mandatory.
+        let mut no_color = caps;
+        no_color.supported_usage_flags = vk::ImageUsageFlags::TRANSFER_DST;
+        assert_eq!(
+            super::select_window_swapchain_params(
+                &no_color,
+                &rgba_and_bgra,
+                &fifo_only,
+                (640, 480),
+                8192,
+                VSyncMode::Fifo,
+            ),
+            Err(VkBackendError::MissingBaselineFeature(
+                "swapchain_color_attachment"
+            ))
+        );
+
+        // Zero extent (minimized window via current_extent or queried_extent) returns Ok(None).
+        let mut zero_cur = caps;
+        zero_cur.current_extent = vk::Extent2D {
+            width: 0,
+            height: 720,
+        };
+        assert_eq!(
+            super::select_window_swapchain_params(
+                &zero_cur,
+                &rgba_and_bgra,
+                &fifo_only,
+                (640, 480),
+                8192,
+                VSyncMode::Fifo,
+            ),
+            Ok(None)
+        );
+        let mut special_cur = caps;
+        special_cur.current_extent = vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
+        };
+        assert_eq!(
+            super::select_window_swapchain_params(
+                &special_cur,
+                &rgba_and_bgra,
+                &fifo_only,
+                (640, 0),
+                8192,
+                VSyncMode::Fifo,
+            ),
+            Ok(None)
+        );
+
+        // Special u32::MAX current_extent clamps queried HWND extent to min..=min(max, max_dim).
+        special_cur.min_image_extent = vk::Extent2D {
+            width: 64,
+            height: 64,
+        };
+        special_cur.max_image_extent = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let clamped = super::select_window_swapchain_params(
+            &special_cur,
+            &rgba_and_bgra,
+            &fifo_only,
+            (4096, 32),
+            1024,
+            VSyncMode::Fifo,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            clamped.surface.extent,
+            vk::Extent2D {
+                width: 1024,
+                height: 64,
+            }
+        );
     }
 }

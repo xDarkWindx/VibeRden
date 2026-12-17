@@ -238,17 +238,17 @@ pub const fn intermediate_step_extent(
 }
 
 #[derive(Debug)]
-struct ScratchImage {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
-    width: u32,
-    height: u32,
-    format: vk::Format,
+pub(crate) struct ScratchImage {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: vk::Format,
 }
 
 impl ScratchImage {
-    fn create(
+    pub(crate) fn create(
         ctx: &VkHeadlessContext,
         width: u32,
         height: u32,
@@ -286,7 +286,7 @@ impl ScratchImage {
         })
     }
 
-    fn destroy(self, dev: &ash::Device) {
+    pub(crate) fn destroy(self, dev: &ash::Device) {
         // SAFETY: Caller ensures GPU work referencing `self.view` has completed.
         unsafe { dev.destroy_image_view(self.view, None) };
         // SAFETY: `self.view` is destroyed and no GPU work references `self.image`.
@@ -319,7 +319,7 @@ fn create_sampler(dev: &ash::Device, filter: vk::Filter) -> Res<vk::Sampler> {
     clippy::too_many_arguments,
     reason = "internal single-image Vulkan layout transition barrier helper"
 )]
-fn transition_image(
+pub(crate) fn transition_image(
     dev: &ash::Device,
     cmd: vk::CommandBuffer,
     image: vk::Image,

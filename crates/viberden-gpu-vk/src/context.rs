@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use ash::vk;
 
 use crate::cmd_ops::{WaitOutcome, classify_wait_result};
+#[cfg(not(windows))]
+use crate::context_probe::EXT_WIN32_SURFACE;
+#[cfg(windows)]
+use crate::context_probe::select_external_win32_surface_kind;
 use crate::context_probe::{
     EXT_GET_SURFACE_CAPS2, EXT_SURFACE_MAINTENANCE1, EXT_SWAPCHAIN_MAINTENANCE1, InstanceAvail,
     ValidationSinkInner, append_unique_ext, build_device_facts, check_instance_api_version,
@@ -22,7 +26,9 @@ use crate::context_probe::{
     swapchain_maintenance1_feature_ready, to_cstrings, verify_instance_reqs, vk_err,
 };
 #[cfg(windows)]
-use crate::win32_headless::{ThreadDpiScope, Win32HiddenWindow};
+use crate::win32_headless::{
+    ThreadDpiScope, Win32HiddenWindow, create_vk_surface_for_external_hwnd, validate_external_hwnd,
+};
 use crate::{
     DeviceFacts, DevicePolicy, DeviceType, QuirkLogEntry, VkBackendError as E, VkExtensionRequests,
     VulkanApiVersion,
@@ -65,6 +71,8 @@ pub(crate) struct VkContextHandles {
     pub(crate) surface: vk::SurfaceKHR,
     #[cfg(windows)]
     win32_window: Option<Win32HiddenWindow>,
+    #[cfg(windows)]
+    use_win32_dpi_scope: bool,
     pub(crate) physical_device: vk::PhysicalDevice,
     pub(crate) queue_family_index: u32,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -95,9 +103,8 @@ impl VkContextHandles {
         {
             SurfaceDpiScope {
                 _inner: self
-                    .win32_window
-                    .as_ref()
-                    .map(|_| ThreadDpiScope::enter_per_monitor_v2()),
+                    .use_win32_dpi_scope
+                    .then(ThreadDpiScope::enter_per_monitor_v2),
             }
         }
         #[cfg(not(windows))]
@@ -204,6 +211,31 @@ impl Drop for InitGuard {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SurfaceTarget {
+    Headless,
+    #[cfg(windows)]
+    ExternalWin32Hwnd(isize),
+}
+
+fn create_surface(
+    h: &mut VkContextHandles,
+    surface_kind: HeadlessSurfaceKind,
+    target: SurfaceTarget,
+) -> Res<()> {
+    match target {
+        #[cfg(windows)]
+        SurfaceTarget::ExternalWin32Hwnd(hwnd) => {
+            // Do not populate `h.win32_window` so `destroy_after_idle` destroys `VkSurfaceKHR`
+            // cleanly and never calls `DestroyWindow` on the externally owned HWND.
+            h.use_win32_dpi_scope = true;
+            h.surface = create_vk_surface_for_external_hwnd(&h.entry, &h.instance, hwnd)?;
+            Ok(())
+        }
+        SurfaceTarget::Headless => create_headless_surface(h, surface_kind),
+    }
+}
+
 fn create_headless_surface(h: &mut VkContextHandles, surface_kind: HeadlessSurfaceKind) -> Res<()> {
     match surface_kind {
         HeadlessSurfaceKind::ExtHeadlessSurface => {
@@ -223,6 +255,7 @@ fn create_headless_surface(h: &mut VkContextHandles, surface_kind: HeadlessSurfa
                 let _dpi = ThreadDpiScope::enter_per_monitor_v2();
                 // Store `win32_window` before surface creation so `InitGuard` destroys the HWND
                 // cleanly if `vkCreateWin32SurfaceKHR` fails.
+                h.use_win32_dpi_scope = true;
                 let win = Win32HiddenWindow::create()?;
                 let win_ref = h.win32_window.insert(win);
                 h.surface = win_ref.create_vk_surface(&h.entry, &h.instance)?;
@@ -241,6 +274,7 @@ fn create_instance_and_surface(
     reqs: &VkExtensionRequests,
     val: bool,
     surface_kind: HeadlessSurfaceKind,
+    target: SurfaceTarget,
     sink: &Arc<Mutex<ValidationSinkInner>>,
 ) -> Res<InitGuard> {
     let l_cs = to_cstrings(&reqs.layers)?;
@@ -275,6 +309,8 @@ fn create_instance_and_surface(
         surface: vk::SurfaceKHR::null(),
         #[cfg(windows)]
         win32_window: None,
+        #[cfg(windows)]
+        use_win32_dpi_scope: false,
         physical_device: vk::PhysicalDevice::null(),
         queue_family_index: 0,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
@@ -293,7 +329,7 @@ fn create_instance_and_surface(
             .map_err(|e| vk_err("vkCreateDebugUtilsMessengerEXT", e))?;
         h.debug_utils = Some((loader, msgr));
     }
-    create_headless_surface(h, surface_kind)?;
+    create_surface(h, surface_kind, target)?;
     Ok(guard)
 }
 
@@ -990,6 +1026,27 @@ impl VkHeadlessContext {
         Self::new_internal(config, true, LogicalDeviceFeatureFlags::ALL, true)
     }
 
+    /// Initializes a Vulkan 1.3 WSI context bound to an externally owned Win32 `HWND` over
+    /// `VK_KHR_win32_surface` (never `VK_EXT_headless_surface` and never destroying the `HWND`).
+    pub(crate) fn new_for_external_win32_hwnd(config: &VkHeadlessConfig, hwnd: isize) -> Res<Self> {
+        #[cfg(windows)]
+        {
+            validate_external_hwnd(hwnd)?;
+            Self::new_internal_with_target(
+                config,
+                true,
+                LogicalDeviceFeatureFlags::ALL,
+                true,
+                SurfaceTarget::ExternalWin32Hwnd(hwnd),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (config, hwnd);
+            Err(E::MissingBaselineFeature(EXT_WIN32_SURFACE))
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn new_with_maintenance1(
         config: &VkHeadlessConfig,
@@ -1074,6 +1131,22 @@ impl VkHeadlessContext {
         allow_features: LogicalDeviceFeatureFlags,
         allow_d24_unorm_s8: bool,
     ) -> Res<Self> {
+        Self::new_internal_with_target(
+            config,
+            allow_maintenance1,
+            allow_features,
+            allow_d24_unorm_s8,
+            SurfaceTarget::Headless,
+        )
+    }
+
+    fn new_internal_with_target(
+        config: &VkHeadlessConfig,
+        allow_maintenance1: bool,
+        allow_features: LogicalDeviceFeatureFlags,
+        allow_d24_unorm_s8: bool,
+        target: SurfaceTarget,
+    ) -> Res<Self> {
         let entry = load_vulkan_entry()?;
         // SAFETY: `entry` is a valid loaded Vulkan entry point table.
         let ver = unsafe { entry.try_enumerate_instance_version() }
@@ -1126,7 +1199,11 @@ impl VkHeadlessContext {
                 .map(|e| cstr_str(e.extension_name_as_c_str()))
                 .collect())
         })?;
-        let surface_kind = select_headless_surface_kind(&exts, cfg!(windows))?;
+        let surface_kind = match target {
+            SurfaceTarget::Headless => select_headless_surface_kind(&exts, cfg!(windows))?,
+            #[cfg(windows)]
+            SurfaceTarget::ExternalWin32Hwnd(_) => select_external_win32_surface_kind(&exts)?,
+        };
         append_unique_ext(&mut reqs.instance_extensions, surface_kind.as_str());
         let inst_avail = verify_instance_reqs(
             &layers,
@@ -1146,6 +1223,7 @@ impl VkHeadlessContext {
             &reqs,
             config.require_validation,
             surface_kind,
+            target,
             &validation_sink,
         )?;
         let candidates = {

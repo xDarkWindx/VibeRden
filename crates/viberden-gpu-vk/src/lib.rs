@@ -26,6 +26,7 @@ pub mod shaders;
 pub(crate) mod swapchain;
 #[cfg(windows)]
 pub(crate) mod win32_headless;
+pub mod window_presenter;
 
 use std::{error::Error, fmt};
 
@@ -92,6 +93,9 @@ pub use shaders::{
     PresentShaderKind, QUAD_FRAG_SPV, QUAD_VERT_SPV, SPIRV_MAGIC, validate_spirv_words,
 };
 pub use swapchain::PresentModeSelection;
+pub use window_presenter::{
+    PresentedScreenshot, SwapchainPresentConfig, SwapchainPresentStats, VkSwapchainPresenter,
+};
 
 /// Typed error returned by pure Vulkan contracts (`0.6c`) and the Vulkan backend (`0.6d`).
 #[derive(Debug, Clone, PartialEq, Eq)]

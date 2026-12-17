@@ -43,6 +43,15 @@ const SWP_NOSENDCHANGING: u32 = 0x0400;
 const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DpiAwarenessContext = -4;
 const INITIAL_WINDOW_DIM: u32 = 64;
+const GWLP_HINSTANCE: i32 = -6;
+
+#[repr(C)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
 
 #[repr(C)]
 struct WndClassExW {
@@ -95,6 +104,12 @@ unsafe extern "system" {
     ) -> i32;
     fn DestroyWindow(h_wnd: Hwnd) -> i32;
     fn DefWindowProcW(h_wnd: Hwnd, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn IsWindow(h_wnd: Hwnd) -> i32;
+    #[cfg(target_pointer_width = "64")]
+    fn GetWindowLongPtrW(h_wnd: Hwnd, n_index: i32) -> isize;
+    #[cfg(not(target_pointer_width = "64"))]
+    fn GetWindowLongW(h_wnd: Hwnd, n_index: i32) -> i32;
+    fn GetClientRect(h_wnd: Hwnd, lp_rect: *mut Rect) -> i32;
 }
 
 fn wide_nul(ascii: &str) -> Vec<u16> {
@@ -330,10 +345,89 @@ impl Win32HiddenWindow {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) const fn hwnd(&self) -> Hwnd {
+        self.hwnd
+    }
+
     pub(crate) fn destroy(self) {
         if self.hwnd != 0 {
             // SAFETY: Caller already destroyed `VkSurfaceKHR` on the owning thread (`!Send`).
             let _ = unsafe { DestroyWindow(self.hwnd) };
         }
     }
+}
+
+fn query_window_hinstance(hwnd: Hwnd) -> isize {
+    #[cfg(target_pointer_width = "64")]
+    {
+        // SAFETY: `hwnd` already passed `IsWindow`; `GWLP_HINSTANCE` reads its module handle.
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) }
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    {
+        // SAFETY: `hwnd` already passed `IsWindow`; `GWLP_HINSTANCE` reads its module handle.
+        let raw = unsafe { GetWindowLongW(hwnd, GWLP_HINSTANCE) };
+        isize::try_from(raw).unwrap_or(0)
+    }
+}
+
+/// Validates that an externally owned Win32 `HWND` is non-null and currently live (`IsWindow`).
+pub(crate) fn validate_external_hwnd(hwnd: Hwnd) -> Res<()> {
+    if hwnd == 0 {
+        return Err(vk_err("IsWindow", vk::Result::ERROR_SURFACE_LOST_KHR));
+    }
+    // SAFETY: `IsWindow` safely validates any non-zero `HWND` value without undefined behavior.
+    let valid = unsafe { IsWindow(hwnd) };
+    if valid == 0 {
+        return Err(vk_err("IsWindow", vk::Result::ERROR_SURFACE_LOST_KHR));
+    }
+    Ok(())
+}
+
+/// Creates a `VK_KHR_win32_surface` bound to an externally owned Win32 `HWND` without taking
+/// ownership of the window (caller destroys `VkSurfaceKHR` without calling `DestroyWindow`).
+pub(crate) fn create_vk_surface_for_external_hwnd(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    hwnd: Hwnd,
+) -> Res<vk::SurfaceKHR> {
+    validate_external_hwnd(hwnd)?;
+    let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+    let raw_hinst = query_window_hinstance(hwnd);
+    let hinstance = if raw_hinst != 0 {
+        raw_hinst
+    } else {
+        current_hinstance()?
+    };
+    let loader = ash::khr::win32_surface::Instance::new(entry, instance);
+    let info = vk::Win32SurfaceCreateInfoKHR::default()
+        .hinstance(hinstance)
+        .hwnd(hwnd);
+    // SAFETY: `VK_KHR_surface` and `VK_KHR_win32_surface` are enabled on `instance`, and `hwnd`
+    // passed `IsWindow` above; caller destroys `VkSurfaceKHR` before the external window closes.
+    unsafe { loader.create_win32_surface(&info, None) }
+        .map_err(|e| vk_err("vkCreateWin32SurfaceKHR", e))
+}
+
+/// Queries the live client-area pixel dimensions of an externally owned Win32 `HWND` under
+/// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`. Returns `(0, 0)` when minimized/hidden and
+/// `ERROR_SURFACE_LOST_KHR` if the window handle is invalid or destroyed.
+pub(crate) fn query_hwnd_client_extent(hwnd: Hwnd) -> Res<(u32, u32)> {
+    let _dpi = ThreadDpiScope::enter_per_monitor_v2();
+    validate_external_hwnd(hwnd)?;
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` passed `IsWindow` above and `rect` points to initialized stack memory.
+    let ok = unsafe { GetClientRect(hwnd, &raw mut rect) };
+    if ok == 0 {
+        return Err(vk_err("GetClientRect", vk::Result::ERROR_SURFACE_LOST_KHR));
+    }
+    let width = u32::try_from(rect.right.saturating_sub(rect.left).max(0)).unwrap_or(0);
+    let height = u32::try_from(rect.bottom.saturating_sub(rect.top).max(0)).unwrap_or(0);
+    Ok((width, height))
 }

@@ -270,6 +270,17 @@ pub(crate) fn select_headless_surface_kind(
     }
 }
 
+/// Selects `VK_KHR_win32_surface` explicitly for an externally owned Win32 `HWND` (never
+/// `VK_EXT_headless_surface`), failing closed when `VK_KHR_win32_surface` is absent.
+#[cfg(any(windows, test))]
+pub(crate) fn select_external_win32_surface_kind(exts: &[String]) -> Res<HeadlessSurfaceKind> {
+    if has_name(exts, EXT_WIN32_SURFACE) {
+        Ok(HeadlessSurfaceKind::Win32HiddenWindow)
+    } else {
+        Err(E::MissingBaselineFeature(EXT_WIN32_SURFACE))
+    }
+}
+
 /// Validates and narrows `(width, height)` to Win32 `i32` pixel coordinates (`1..=max_dim`).
 #[cfg(any(windows, test))]
 pub(crate) fn validate_win32_window_extent(
@@ -536,9 +547,9 @@ mod tests {
         MAX_VALIDATION_MESSAGE_BYTES, ValidationReport, ValidationSinkInner, VkHeadlessConfig,
         build_device_facts, check_instance_api_version, check_validation_report, cstr_str,
         debug_messenger_info, debug_utils_callback, is_graphics_queue_family,
-        merge_layer_extensions, physical_device_rank, select_headless_surface_kind,
-        select_physical_device, to_cstrings, truncate_utf8, validate_win32_window_extent,
-        verify_device_exts, verify_instance_reqs, vk_err,
+        merge_layer_extensions, physical_device_rank, select_external_win32_surface_kind,
+        select_headless_surface_kind, select_physical_device, to_cstrings, truncate_utf8,
+        validate_win32_window_extent, verify_device_exts, verify_instance_reqs, vk_err,
     };
     use crate::{
         DeviceFacts, DeviceFeatureBits, DeviceType, DriverId, VALIDATION_LAYER_NAME,
@@ -684,6 +695,18 @@ mod tests {
                 Ok(HeadlessSurfaceKind::ExtHeadlessSurface)
             );
         }
+        // External Win32 HWND selection requires VK_KHR_win32_surface and never selects headless.
+        assert_eq!(
+            select_external_win32_surface_kind(&[surf.clone(), head.clone(), win32.clone()]),
+            Ok(HeadlessSurfaceKind::Win32HiddenWindow)
+        );
+        assert_eq!(
+            select_external_win32_surface_kind(&[surf.clone(), head.clone()]),
+            Err(VkBackendError::MissingBaselineFeature(
+                "VK_KHR_win32_surface"
+            ))
+        );
+
         // Falls back to Win32 hidden window only when allow_win32_fallback is enabled.
         assert_eq!(
             select_headless_surface_kind(&[surf.clone(), win32.clone()], true),

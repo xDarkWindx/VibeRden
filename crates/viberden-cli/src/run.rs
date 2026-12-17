@@ -1743,6 +1743,10 @@ struct CliGpuExecDiagnostics {
     ssbo_probed_bytes: u64,
     ssbo_alias_rejects: u64,
     null_texture_bindings: u64,
+    /// Bindless texture heap draws, populated slots fetched, and populated TICs left null.
+    bindless_heap_draws: u64,
+    bindless_heap_textures: u64,
+    bindless_heap_null_slots: u64,
     zero_cbuf_bindings: u64,
     oob_vertex_index_draws: u64,
     volatile_promotions: u64,
@@ -1825,6 +1829,11 @@ impl CliGpuExecDiagnostics {
         self.null_texture_bindings = sink_3d
             .null_texture_bindings()
             .saturating_add(sink_compute.null_texture_bindings());
+        (
+            self.bindless_heap_draws,
+            self.bindless_heap_textures,
+            self.bindless_heap_null_slots,
+        ) = sink_3d.bindless_heap_stats();
         self.zero_cbuf_bindings = sink_3d
             .zero_cbuf_bindings()
             .saturating_add(sink_compute.zero_cbuf_bindings());
@@ -10701,6 +10710,12 @@ fn write_unclean_crash_diagnostics(
         diag.vic_submits,
         diag.vic_errors
     ))?;
+    if diag.bindless_heap_draws != 0 {
+        writer.write_config_line(&format!(
+            "[Crash] bindless_heap draws={} textures={} null_slots={}",
+            diag.bindless_heap_draws, diag.bindless_heap_textures, diag.bindless_heap_null_slots
+        ))?;
+    }
     if let Some(reason) = &diag.first_2d_cpu_fallback {
         writer.write_config_line(&format!("[Crash] first_2d_cpu_fallback: {reason}"))?;
     }

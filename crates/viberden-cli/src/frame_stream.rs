@@ -50,6 +50,8 @@ pub(crate) const PIXEL_FORMAT_RGBA8888: u32 = 1;
 pub(crate) const PIXEL_FORMAT_RGBX8888: u32 = 2;
 /// Android/HOS pixel format: `BGRA_8888` (`5`).
 pub(crate) const PIXEL_FORMAT_BGRA8888: u32 = 5;
+/// Android/HOS pixel format: `RGBA_1010102` (`43`, Switch 2 HDR / 10-bit swapchain).
+pub(crate) const PIXEL_FORMAT_RGBA1010102: u32 = 43;
 
 /// Android `BufferTransformFlags`: horizontal flip (`0x01`).
 pub(crate) const TRANSFORM_FLIP_H: u32 = 0x01;
@@ -112,7 +114,10 @@ const fn effective_pixel_format(info: PresentedFrameInfo) -> Option<u32> {
         info.format
     };
     match raw {
-        PIXEL_FORMAT_RGBA8888 | PIXEL_FORMAT_RGBX8888 | PIXEL_FORMAT_BGRA8888 => Some(raw),
+        PIXEL_FORMAT_RGBA8888
+        | PIXEL_FORMAT_RGBX8888
+        | PIXEL_FORMAT_BGRA8888
+        | PIXEL_FORMAT_RGBA1010102 => Some(raw),
         _ => None,
     }
 }
@@ -189,7 +194,10 @@ pub(crate) fn normalize_linear_to_rgba8_into(
     }
     if !matches!(
         pixel_format,
-        PIXEL_FORMAT_RGBA8888 | PIXEL_FORMAT_RGBX8888 | PIXEL_FORMAT_BGRA8888
+        PIXEL_FORMAT_RGBA8888
+            | PIXEL_FORMAT_RGBX8888
+            | PIXEL_FORMAT_BGRA8888
+            | PIXEL_FORMAT_RGBA1010102
     ) {
         return None;
     }
@@ -228,6 +236,21 @@ pub(crate) fn normalize_linear_to_rgba8_into(
         match pixel_format {
             PIXEL_FORMAT_RGBX8888 => pixels.iter_mut().for_each(|px| px[3] = 0xFF),
             PIXEL_FORMAT_BGRA8888 => pixels.iter_mut().for_each(|px| px.swap(0, 2)),
+            PIXEL_FORMAT_RGBA1010102 => {
+                for px in pixels {
+                    let word = u32::from_le_bytes(*px);
+                    let r = (((word & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let g = ((((word >> 10) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let b = ((((word >> 20) & 0x3FF) * 255 + 511) / 1023) as u8;
+                    let a = match (word >> 30) & 0x3 {
+                        0 => 0,
+                        1 => 85,
+                        2 => 170,
+                        _ => 255,
+                    };
+                    *px = [r, g, b, a];
+                }
+            }
             _ => {}
         }
     }

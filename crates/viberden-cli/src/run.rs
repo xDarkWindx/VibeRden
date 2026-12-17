@@ -1889,6 +1889,27 @@ fn format_gpu_exec_error_label(
         }
         GpuExecError::UnsupportedOp {
             op:
+                tag @ ("maxwell3d_tic_format" | "maxwell3d_ssbo_overlapping_writable_alias"),
+        } => {
+            if let Some(detail) = vk_3d_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::UnsupportedOp {
+            op:
+                tag @ ("kepler_compute_unsupported_tic_view"
+                | "kepler_compute_storage_image_extended_format"),
+        } => {
+            if let Some(detail) = vk_compute_error {
+                format!("{tag}: {detail}")
+            } else {
+                err.to_string()
+            }
+        }
+        GpuExecError::UnsupportedOp {
+            op:
                 tag @ ("fermi2d_vk_init"
                 | "fermi2d_vk_blit"
                 | "fermi2d_worker_spawn"
@@ -2313,7 +2334,7 @@ impl CliMaxwellGpuBackend {
                 ));
             }
         }
-        sink_3d.set_shader_dump(shader_dump);
+        sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_rdc_capture(
             live_control
                 .as_ref()
@@ -2327,11 +2348,12 @@ impl CliMaxwellGpuBackend {
                     .attach_land_handle(handle.clone(), Arc::downgrade(host));
             }
         }
-        let sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+        let mut sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
             validation: vk_validation,
             device_name_filter: gpu_adapter.clone(),
         });
+        sink_compute.set_shader_dump(shader_dump);
         let sink_2d = VkFermi2dSink::new(VkFermi2dSinkConfig {
             validation: vk_validation,
             device_name_filter: gpu_adapter,

@@ -117,6 +117,9 @@ pub struct IpcDiagStats {
     pub storage_stream_write_bytes: u64,
     /// Mid-stream `hle_mem.write_bytes` faults during Step 3 `PendingStorageRead` execution.
     pub streaming_partial_write_faults: u64,
+    /// Native video waits dropped because resuming them failed (image gone, guest memory
+    /// unmapped); the IPC call that happened to run them is not affected.
+    pub video_resume_failures: u64,
 }
 
 /// Generational arena marker domain for refcounted IPC [`ServiceHandler`] instances.
@@ -2016,9 +2019,11 @@ impl IpcRouter {
                 Ok(false) => {
                     self.video_waits.swap_remove(i);
                 }
-                Err(rc) => {
+                Err(_) => {
+                    // The failure belongs to the decoder, not to the call being written back.
                     self.video_waits.swap_remove(i);
-                    return rc;
+                    self.ipc_diag.video_resume_failures =
+                        self.ipc_diag.video_resume_failures.saturating_add(1);
                 }
             }
         }

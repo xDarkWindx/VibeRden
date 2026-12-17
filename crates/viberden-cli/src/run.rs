@@ -4381,7 +4381,7 @@ fn format_service_diag_summary_line(diag: &ServiceDiagnostics) -> String {
 
 fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
     format!(
-        "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={}\n",
+        "ipc_diag: copy_limit_rejects={} b_trunc={} c_trunc={} max_b={} max_storage_read={} max_storage_write={} stream_reads={} stream_read_bytes={} stream_writes={} stream_write_bytes={} partial_write_faults={} video_resume_failures={}\n",
         diag.buffer_copy_limit_rejections,
         diag.out_buffer_b_truncations,
         diag.out_buffer_c_truncations,
@@ -4392,7 +4392,8 @@ fn format_ipc_diag_summary_line(diag: &viberden_hos::IpcDiagStats) -> String {
         diag.storage_stream_read_bytes,
         diag.storage_stream_writes,
         diag.storage_stream_write_bytes,
-        diag.streaming_partial_write_faults
+        diag.streaming_partial_write_faults,
+        diag.video_resume_failures
     )
 }
 
@@ -27462,10 +27463,11 @@ mod tests {
             storage_stream_writes: 7,
             storage_stream_write_bytes: 524_288,
             streaming_partial_write_faults: 4,
+            video_resume_failures: 5,
         };
         assert_eq!(
             super::format_ipc_diag_summary_line(&diag),
-            "ipc_diag: copy_limit_rejects=1 b_trunc=2 c_trunc=3 max_b=4096 max_storage_read=65536 max_storage_write=32768 stream_reads=11 stream_read_bytes=1048576 stream_writes=7 stream_write_bytes=524288 partial_write_faults=4\n"
+            "ipc_diag: copy_limit_rejects=1 b_trunc=2 c_trunc=3 max_b=4096 max_storage_read=65536 max_storage_write=32768 stream_reads=11 stream_read_bytes=1048576 stream_writes=7 stream_write_bytes=524288 partial_write_faults=4 video_resume_failures=5\n"
         );
     }
 

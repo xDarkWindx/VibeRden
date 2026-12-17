@@ -137,13 +137,15 @@ fn static_word_index(program: &IrProgram, val: ValueId) -> Option<u32> {
 }
 
 /// Walks all IR blocks under `budget` and populates `program.resources` deterministically.
+type TexKeyMap = BTreeMap<(Option<u32>, u32), (Option<TexTarget>, bool)>;
+
 pub fn collect_resources(
     program: &mut IrProgram,
     budget: &mut IrPassBudget,
 ) -> Result<(), ShaderError> {
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dynamic_cbuf_mask: u32 = 0;
-    let mut tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>> = BTreeMap::new();
+    let mut tex_keys: TexKeyMap = BTreeMap::new();
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
     let mut storage_image_map: BTreeMap<
@@ -321,7 +323,7 @@ fn finalize_collected_resources(
     program: &mut IrProgram,
     cbuf_max: BTreeMap<u32, u32>,
     dynamic_cbuf_mask: u32,
-    tex_keys: BTreeMap<(Option<u32>, u32), Option<TexTarget>>,
+    tex_keys: TexKeyMap,
     ssbo_map: BTreeMap<(u32, u32), (bool, u32)>,
     storage_image_map: BTreeMap<
         StorageImageHandle,
@@ -347,7 +349,9 @@ fn finalize_collected_resources(
     program.resources.cbufs = cbufs;
     program.resources.dynamic_cbuf_mask = dynamic_cbuf_mask;
     let mut textures_2d = Vec::with_capacity(tex_keys.len());
-    for (idx, ((cbuf_binding, cbuf_byte_offset), target)) in tex_keys.into_iter().enumerate() {
+    for (idx, ((cbuf_binding, cbuf_byte_offset), (target, query_only))) in
+        tex_keys.into_iter().enumerate()
+    {
         let slot = u32::try_from(idx).unwrap_or(u32::MAX);
         let binding =
             resolve_descriptor_binding(program.stage, BindingClass::CombinedImageSampler, slot)?;
@@ -356,6 +360,7 @@ fn finalize_collected_resources(
             cbuf_binding,
             cbuf_byte_offset,
             target: target.unwrap_or(TexTarget::Color2D),
+            query_only,
         });
     }
     program.resources.textures_2d = textures_2d;
@@ -451,11 +456,8 @@ fn finalize_collected_resources(
     Ok(())
 }
 
-fn record_tex_inst(
-    inst: &Inst,
-    tex_keys: &mut BTreeMap<(Option<u32>, u32), Option<TexTarget>>,
-) -> Result<(), ShaderError> {
-    let (key, target) = match *inst {
+fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderError> {
+    let (key, target, is_query) = match *inst {
         Inst::SampleTex2d {
             cbuf_binding,
             cbuf_byte_offset,
@@ -470,7 +472,7 @@ fn record_tex_inst(
             cbuf_binding,
             cbuf_byte_offset,
             ..
-        } => ((cbuf_binding, cbuf_byte_offset), Some(TexTarget::Color2D)),
+        } => ((cbuf_binding, cbuf_byte_offset), Some(TexTarget::Color2D), false),
         Inst::QueryTex2dSize {
             cbuf_binding,
             cbuf_byte_offset,
@@ -479,7 +481,7 @@ fn record_tex_inst(
         | Inst::QueryTex2dLevels {
             cbuf_binding,
             cbuf_byte_offset,
-        } => ((cbuf_binding, cbuf_byte_offset), None),
+        } => ((cbuf_binding, cbuf_byte_offset), None, true),
         Inst::SampleTex {
             cbuf_binding,
             cbuf_byte_offset,
@@ -515,17 +517,19 @@ fn record_tex_inst(
             cbuf_byte_offset,
             target,
             ..
-        } => ((cbuf_binding, cbuf_byte_offset), Some(target)),
+        } => ((cbuf_binding, cbuf_byte_offset), Some(target), false),
         _ => return Ok(()),
     };
     match tex_keys.entry(key) {
         std::collections::btree_map::Entry::Vacant(v) => {
-            v.insert(target);
+            v.insert((target, is_query));
         }
         std::collections::btree_map::Entry::Occupied(mut o) => {
+            let (prev_target, prev_query_only) = o.get_mut();
+            *prev_query_only &= is_query;
             if let Some(new_t) = target {
-                match *o.get() {
-                    None => *o.get_mut() = Some(new_t),
+                match *prev_target {
+                    None => *prev_target = Some(new_t),
                     Some(old_t) if old_t != new_t => {
                         return Err(ShaderError::UnsupportedFeature {
                             offset: 0,
@@ -1118,6 +1122,7 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
                 target: TexTarget::Color2D,
+                query_only: false,
             }
         );
         assert_eq!(
@@ -1127,12 +1132,122 @@ mod tests {
                 cbuf_binding: None,
                 cbuf_byte_offset: 76,
                 target: TexTarget::Color2D,
+                query_only: false,
             }
         );
         assert_eq!(
             prog.resources.sys_vals,
             vec![SysVal::SubgroupLocalInvocationId]
         );
+    }
+
+    #[test]
+    fn collect_resources_marks_txq_only_bindings_query_only_even_when_written_by_sust() {
+        let mut prog = IrProgram::new(ShaderStage::Compute);
+        let blk = prog.new_block();
+        let zero_u = prog.emit(blk, Some(IrType::U32), Inst::ConstU32(0));
+        let zero_f = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(0));
+
+        // Handle 0:0xe8 used ONLY by QueryTex2dSize + QueryTex2dLevels AND written by ImageWrite (SUST).
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dSize {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0xe8,
+                lod: zero_u,
+                component: 0,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dLevels {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0xe8,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::ImageWrite {
+                handle: StorageImageHandle {
+                    cbuf_binding: Some(0),
+                    cbuf_byte_offset: 0xe8,
+                },
+                dim: StorageImageDim::Dim2D,
+                format: StorageImageFormat::Rgba16f,
+                coords: [zero_u, zero_u, zero_u],
+                data: [zero_u, zero_u, zero_u, zero_u],
+            },
+        );
+
+        // Handle 0:0x98 used by BOTH QueryTex2dSize AND SampleTex -> MUST NOT be query_only.
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dSize {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0x98,
+                lod: zero_u,
+                component: 1,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::SampleTex {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0x98,
+                target: TexTarget::Color2D,
+                coords: [Some(zero_f), Some(zero_f), None, None],
+                lod: crate::ir::TexLodMode::Implicit,
+                dref: None,
+                offset: [None, None, None],
+            },
+        );
+
+        // Handle 0:0x40 used by FetchTex then QueryTex2dLevels (reverse order) -> MUST NOT be query_only.
+        let _ = prog.emit(
+            blk,
+            Some(IrType::Vec4F32),
+            Inst::FetchTex {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0x40,
+                target: TexTarget::Color2D,
+                coords: [Some(zero_u), Some(zero_u), None, None],
+                lod: zero_u,
+                sample_index: None,
+                offset: [None, None, None],
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            Some(IrType::U32),
+            Inst::QueryTex2dLevels {
+                cbuf_binding: Some(0),
+                cbuf_byte_offset: 0x40,
+            },
+        );
+
+        let _ = prog.emit(blk, None, Inst::Return);
+
+        let mut budget = IrPassBudget::new(64);
+        collect_resources(&mut prog, &mut budget).unwrap();
+        assert_eq!(prog.resources.textures_2d.len(), 3);
+        assert_eq!(prog.resources.storage_images.len(), 1);
+
+        let by_off = |off: u32| {
+            prog.resources
+                .textures_2d
+                .iter()
+                .find(|t| t.cbuf_binding == Some(0) && t.cbuf_byte_offset == off)
+                .copied()
+                .unwrap()
+        };
+        assert!(!by_off(0x40).query_only);
+        assert!(!by_off(0x98).query_only);
+        assert!(by_off(0xe8).query_only);
     }
 
     #[test]

@@ -858,6 +858,8 @@ pub struct Texture2dBinding {
     pub cbuf_byte_offset: u32,
     /// Texture dimensionality/array/MS target derived from shader instructions.
     pub target: TexTarget,
+    /// True when this binding is only used by metadata queries (TXQ: `QueryTex2dSize` / `QueryTex2dLevels`) and never reads texel memory.
+    pub query_only: bool,
 }
 
 /// Reserved metadata for Ampere/Switch 2 bindless, storage, and BDA pointer tracking (§8.3).

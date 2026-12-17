@@ -1559,6 +1559,7 @@ fn spirv_val_validates_stage2_sysvals_ipa_and_textures_2d() {
         cbuf_binding: None,
         cbuf_byte_offset,
         target: viberden_shader::TexTarget::Color2D,
+        query_only: false,
     };
     assert_eq!(
         fs_res.resources.textures_2d,

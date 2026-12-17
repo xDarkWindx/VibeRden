@@ -2724,9 +2724,10 @@ fn collect_out_buffers_b(
     let mut out = Vec::with_capacity(outputs.len());
     for (idx, mut data) in outputs {
         if let Some(desc) = descriptors.get(idx) {
-            let cap = usize::try_from(desc.size)
-                .unwrap_or(MAX_BUFFER_COPY_BYTES_PER_DESC)
-                .min(MAX_BUFFER_COPY_BYTES_PER_DESC);
+            // Each service enforces its own output bound before allocating (e.g., `fsp-srv`
+            // permits single reads up to `MAX_STORAGE_READ_BYTES` = 128 MiB). Cap only to the
+            // guest descriptor's declared size so large reads are never silently truncated.
+            let cap = usize::try_from(desc.size).unwrap_or(usize::MAX);
             data.truncate(cap);
             if !data.is_empty() {
                 out.push((GuestVAddr::new(desc.address), data));
@@ -6163,5 +6164,50 @@ mod tests {
             ),
             ResultCode::KERNEL_OUT_OF_MEMORY
         );
+    }
+
+    #[test]
+    fn collect_out_buffers_b_preserves_large_handler_output_beyond_generic_copy_cap() {
+        let large_len = MAX_BUFFER_COPY_BYTES_PER_DESC + 64;
+        let large_addr = 0x2000_0000_u64;
+        let mut payload = vec![0x11_u8; large_len];
+        payload[MAX_BUFFER_COPY_BYTES_PER_DESC..].fill(0xA5);
+
+        let descs = [
+            BufferDescriptorABW {
+                address: large_addr,
+                size: u64::try_from(large_len).unwrap(),
+                flags: 0,
+            },
+            BufferDescriptorABW {
+                address: 0x3000_0000,
+                size: 4,
+                flags: 0,
+            },
+            BufferDescriptorABW {
+                address: 0x3000_1000,
+                size: 0,
+                flags: 0,
+            },
+        ];
+
+        let collected = collect_out_buffers_b(
+            &descs,
+            vec![
+                (0, payload),
+                (1, vec![1, 2, 3, 4, 5, 6]),
+                (2, vec![9, 9]),
+                (99, vec![7, 7]),
+            ],
+        );
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].0, GuestVAddr::new(large_addr));
+        assert_eq!(collected[0].1.len(), large_len);
+        assert_eq!(collected[0].1[MAX_BUFFER_COPY_BYTES_PER_DESC - 1], 0x11);
+        assert_eq!(collected[0].1[MAX_BUFFER_COPY_BYTES_PER_DESC], 0xA5);
+        assert_eq!(collected[0].1[large_len - 1], 0xA5);
+        // Output longer than guest descriptor size is still bounded to desc.size.
+        assert_eq!(collected[1].0, GuestVAddr::new(0x3000_0000));
+        assert_eq!(collected[1].1, vec![1, 2, 3, 4]);
     }
 }

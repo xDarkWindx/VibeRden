@@ -3557,6 +3557,146 @@ mod tests {
     }
 
     #[test]
+    fn i_storage_read_via_ipc_router_delivers_payload_past_generic_copy_cap() {
+        use crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC;
+
+        struct SentinelStorage(usize);
+        impl super::VirtualStorage for SentinelStorage {
+            fn size(&self) -> u64 {
+                u64::try_from(self.0).unwrap()
+            }
+            fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), ResultCode> {
+                let start = usize::try_from(offset).map_err(|_| ResultCode::FS_OUT_OF_RANGE)?;
+                let end = start
+                    .checked_add(dst.len())
+                    .ok_or(ResultCode::FS_OUT_OF_RANGE)?;
+                if end > self.0 {
+                    return Err(ResultCode::FS_OUT_OF_RANGE);
+                }
+                dst.fill(0x22);
+                if start <= MAX_BUFFER_COPY_BYTES_PER_DESC && end > MAX_BUFFER_COPY_BYTES_PER_DESC {
+                    let tail_off = MAX_BUFFER_COPY_BYTES_PER_DESC - start;
+                    dst[tail_off..].fill(0xC7);
+                }
+                Ok(())
+            }
+        }
+
+        struct WindowMem {
+            tls_va: u64,
+            tls: [u8; crate::ipc::IPC_BUFFER_SIZE],
+            out_va: u64,
+            out: Vec<u8>,
+        }
+        impl viberden_memory_model::GuestMemoryAccess for WindowMem {
+            fn read_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                dst: &mut [u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                let start =
+                    usize::try_from(va.get().wrapping_sub(self.tls_va)).unwrap_or(usize::MAX);
+                dst.copy_from_slice(&self.tls[start..start + dst.len()]);
+                Ok(())
+            }
+            fn write_bytes(
+                &mut self,
+                va: viberden_types::GuestVAddr,
+                _writer: viberden_types::WriterId,
+                src: &[u8],
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                if va.get() == self.tls_va {
+                    self.tls[..src.len()].copy_from_slice(src);
+                } else {
+                    let start =
+                        usize::try_from(va.get().wrapping_sub(self.out_va)).unwrap_or(usize::MAX);
+                    self.out[start..start + src.len()].copy_from_slice(src);
+                }
+                Ok(())
+            }
+            fn zero_range(
+                &mut self,
+                _va: viberden_types::GuestVAddr,
+                _len: viberden_types::ByteLen,
+                _writer: viberden_types::WriterId,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+            fn kernel_zero_range(
+                &mut self,
+                _va: viberden_types::GuestVAddr,
+                _len: viberden_types::ByteLen,
+                _writer: viberden_types::WriterId,
+                _kind: viberden_memory_model::KernelZeroKind,
+            ) -> Result<(), viberden_memory_model::GuestAccessError> {
+                Ok(())
+            }
+        }
+
+        let read_len = MAX_BUFFER_COPY_BYTES_PER_DESC + 64;
+        let storage: Arc<dyn super::VirtualStorage> = Arc::new(SentinelStorage(read_len));
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let mut mem = MockGuestMem::new();
+
+        router
+            .registry_mut()
+            .register("fsp-big", move || {
+                Box::new(FileSystemProxy::new().with_romfs_storage(Arc::clone(&storage)))
+            })
+            .unwrap();
+        let (_, proxy_sess) = open_direct_session(&mut kernel, &mut router, "fsp-big");
+        let open_req = build_cmif_req(false, &[], &[], &[], &[], &[], 200, &[]);
+        let open_resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            proxy_sess,
+            &mut mem,
+            &open_req,
+        );
+        assert_eq!(open_resp.result, ResultCode::SUCCESS);
+        let storage_sess = resolve_move_session(&kernel, open_resp.move_handles[0]);
+
+        // Contiguous window memory so the 16 MiB+ writeback completes in milliseconds in debug builds.
+        let tls_va = 0x1000_0000_u64;
+        let out_va = 0x2400_0000_u64;
+        let out_b = BufferDescriptorABW {
+            address: out_va,
+            size: u64::try_from(read_len).unwrap(),
+            flags: 0,
+        };
+        let mut raw = [0u8; 16];
+        raw[8..16].copy_from_slice(&i64::try_from(read_len).unwrap().to_le_bytes());
+        let read_req = build_cmif_req(false, &[], &[], &[], &[out_b], &[], 0, &raw);
+        let mut win_mem = WindowMem {
+            tls_va,
+            tls: read_req,
+            out_va,
+            out: vec![0u8; read_len],
+        };
+        let svc_rc = router.execute_sync_request(
+            &mut kernel,
+            caller,
+            viberden_types::GuestVAddr::new(tls_va),
+            storage_sess,
+            &mut win_mem,
+        );
+        assert_eq!(svc_rc, ResultCode::SUCCESS);
+        let decoded = crate::services::test_harness::decode_cmif_resp(&win_mem.tls);
+        assert_eq!(decoded.result, ResultCode::SUCCESS);
+        assert_eq!(
+            &win_mem.out[MAX_BUFFER_COPY_BYTES_PER_DESC - 4..MAX_BUFFER_COPY_BYTES_PER_DESC],
+            &[0x22; 4]
+        );
+        assert_eq!(
+            &win_mem.out[MAX_BUFFER_COPY_BYTES_PER_DESC..MAX_BUFFER_COPY_BYTES_PER_DESC + 8],
+            &[0xC7; 8]
+        );
+        assert_eq!(&win_mem.out[read_len - 4..read_len], &[0xC7; 4]);
+    }
+
+    #[test]
     fn format_save_data_subpath_formats_explicit_and_fallback_ids() {
         let mut attr = [0_u8; 0x40];
         attr[0..8].copy_from_slice(&0x0100_ABCD_EF12_3456_u64.to_le_bytes());

@@ -49,3 +49,19 @@ one cbuf word: `c[9][(R33 << 3) + 0x340]` (dynamic cbuf offset, @0xc7d0/0xc7e0) 
 3. gpu-vk: heap object (layout, pool, set, null views), pipeline layout with set 1.
 4. Sink: heap sync (pool snapshot + per-slot decode) and recorder writes; eviction hook.
 5. Probe FE title screen; compare against Vibeden screenshot (title at ~25 s).
+
+## State (handoff)
+
+- Done: steps 1 (shader, commits `5b7e941`, `f2f22d9`). FE `fs_846d8b433d35323d` translates and passes
+  spirv-val with the heap on. gpu-vk still sets `supports_bindless_texture_heap: false`
+  (`maxwell_3d.rs` `to_shader_device_caps`).
+- gpu-vk findings for steps 2-4:
+  - Draws are batched in one command buffer (`acquire_batched_command_buffer`, `flush_pending_batch`
+    submits and waits). Rule: if a heap slot changes and the pending batch bound the heap, flush first.
+  - Per-draw textures: sink `fetch_maxwell_textures_2d_inner_diag` (TIC/TSC read, null checks,
+    `try_resolve_resident_tex_binding` for RT-as-texture, `TextureDecodeCache::get_or_decode_with_fast_path`)
+    → recorder `upload_texture_with_content_id` → `bound_textures[(stage, slot)]`. Eviction of
+    textures/samplers spares anything in `bound_textures`; heap slots must be protected the same way.
+  - Refactor the per-TIC part of that resolver into a function reused by the heap sync (slot = TIC index).
+  - Fast path: skip the sync when pools, `gmmu_mapping_generation` and `global_write_epoch` are unchanged.
+    RT-as-texture slots also need re-resolving when a resident surface is recreated.

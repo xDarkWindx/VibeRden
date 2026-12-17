@@ -4,16 +4,16 @@ Captures: `python -I tools/windows/run_games.py --cli <abs viberden-cli.exe> --k
 RenderDoc: run the CLI with `ENABLE_VULKAN_RENDERDOC_CAPTURE=1 --control-pipe \\.\pipe\<name>`, then
 `tools/renderdoc/rdc.py capture|actions|draw|history|script`.
 
-## Broforce (`010060A00B53C000`, update v131072) — in progress
-- Menu draws flat magenta/green/white rectangles; no GPU error counters (`null_texture_bindings=0`).
-- RenderDoc (frame target 3083, 1920x1080): draw eid 92 (~48 quads) outputs constant `(1,0,1,1)` and
-  writes depth, so the background draw 106 fails the depth test behind it.
-- Its guest fragment shader (`fs_6caeadf73defd3c8`, 144 bytes) is `MOV32I R0=1.0; MOV R1=RZ; R2=R3=1.0; EXIT`:
-  the translation is right; the game itself chose Unity's magenta error shader (hypothesis: a shader the
-  player rejected as unsupported, or a missing shader asset, since a real Switch shows the proper menu).
-- Ruled out: TIC swizzle mapping, blend/colour-mask decode, the logo atlas (2048² RGBA reads correctly).
-- Next: find why Unity picks the error shader (device caps reported by nvdrv
-  `GET_CHARACTERISTICS` `nvdrv.rs:4611`, file reads that fail, shader asset loading).
+## Broforce (`010060A00B53C000`) — resolved
+- Root cause: `fsp-srv` allows single `IStorage::Read`/`IFile::Read` transfers up to `MAX_STORAGE_READ_BYTES` (128 MiB),
+  but `IpcRouter`'s `collect_out_buffers_b` (`crates/viberden-hos/src/ipc/mod.rs`) silently truncated every `B` output
+  buffer at `MAX_BUFFER_COPY_BYTES_PER_DESC` (16 MiB) while returning `SUCCESS`. Broforce's 40–120 MiB Unity
+  AssetBundles were silently truncated at 16 MiB (`Failed to decompress data for the AssetBundle 'Memory'`), causing
+  missing textures/shaders (`Hidden/InternalErrorShader` magenta panels) and `NullReferenceException`s in `MainMenu`.
+- Fix: `collect_out_buffers_b` now caps only to the guest descriptor's declared `desc.size`; `resolve_draw_depth_bias`
+  (`crates/viberden-gpu-vk/src/maxwell_3d_sink.rs`) also treats zero-factor polygon offset (`constant == 0 && slope == 0`,
+  incl. `-0.0`) as `DepthBiasMode::Disabled` so AMD emulated-D24 GPUs don't reject no-op Unity draws.
+- Verified visually on AMD RX 9070 XT: clean `BROFORCE` title screen, `START`/`OPTIONS` menu, `gpu_device_errors=0`.
 
 ## Enter the Gungeon — not started
 Sprites scattered or tiled.

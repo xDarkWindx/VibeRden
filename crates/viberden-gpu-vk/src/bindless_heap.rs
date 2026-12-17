@@ -1,0 +1,423 @@
+//! Global bindless texture heap (descriptor set 1, Vibeden `SyncBindlessTextureHeap`).
+//!
+//! Shaders that read a texture handle not traceable to one constant buffer word index this set
+//! with the raw `tic | tsc << 20` handle: binding 0 holds one sampler per TSC index and bindings
+//! `1..=7` one sampled image per TIC index, one binding per view type
+//! (`viberden_shader::TexTarget::heap_binding`). Every slot starts as a 1x1 zero texture (what
+//! the hardware reads from a texture of another kind), so only populated slots are ever written.
+//!
+//! Ownership: the 3D recorder owns the heap on its thread. A slot is rewritten only between
+//! submissions of work that bound the heap (the caller flushes first), so update-after-bind only
+//! serves to lift the descriptor count limits.
+
+use ash::vk;
+use viberden_shader::{
+    BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_TARGETS,
+    BINDLESS_HEAP_TEXTURE_COUNT, TexTarget,
+};
+
+use crate::VkBackendError as E;
+use crate::context_probe::vk_err;
+
+type Res<T> = Result<T, E>;
+
+/// `bound_textures` key stage of heap slots (`(HEAP_BIND_STAGE, tic_index)`); no shader stage
+/// uses it, so heap textures share the residency and eviction protection of bound textures.
+pub(crate) const HEAP_BIND_STAGE: u8 = u8::MAX;
+
+const IMAGE_BINDINGS: usize = BINDLESS_HEAP_TARGETS.len();
+
+/// One populated image slot: the heap binding of its view type, its view and layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HeapImageSlot {
+    pub(crate) tic: u32,
+    pub(crate) binding: u32,
+    pub(crate) view: vk::ImageView,
+    pub(crate) layout: vk::ImageLayout,
+}
+
+/// Descriptor writes that bring the heap to a new content.
+#[derive(Debug, Default)]
+pub(crate) struct HeapDiff {
+    images: Vec<HeapImageSlot>,
+    samplers: Vec<(u32, vk::Sampler)>,
+}
+
+impl HeapDiff {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.samplers.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.images.len().saturating_add(self.samplers.len())
+    }
+}
+
+/// Creates the heap set layout. Every pipeline that reads the heap creates its own copy: identically
+/// defined layouts are compatible, so the one heap set binds to all of them.
+pub(crate) fn create_heap_set_layout(dev: &ash::Device) -> Res<vk::DescriptorSetLayout> {
+    let mut bindings = Vec::with_capacity(IMAGE_BINDINGS.saturating_add(1));
+    bindings.push(
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(BINDLESS_HEAP_SAMPLER_BINDING)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .descriptor_count(BINDLESS_HEAP_SAMPLER_COUNT)
+            .stage_flags(vk::ShaderStageFlags::ALL),
+    );
+    for target in BINDLESS_HEAP_TARGETS {
+        let binding = target.heap_binding().ok_or(E::RecorderStateViolation(
+            "bindless_heap_target_without_binding",
+        ))?;
+        bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(BINDLESS_HEAP_TEXTURE_COUNT)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+        );
+    }
+    let flags = vec![
+        vk::DescriptorBindingFlags::PARTIALLY_BOUND
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+        bindings.len()
+    ];
+    let mut flags_info =
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    let info = vk::DescriptorSetLayoutCreateInfo::default()
+        .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+        .bindings(&bindings)
+        .push_next(&mut flags_info);
+    // SAFETY: `dev` is live; `bindings`, `flags` and `flags_info` outlive the call.
+    unsafe { dev.create_descriptor_set_layout(&info, None) }
+        .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
+}
+
+/// The heap set and the content currently written to it.
+pub(crate) struct BindlessHeap {
+    layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    pub(crate) set: vk::DescriptorSet,
+    /// Zero 1x1 view per image binding (`binding - 1`).
+    null_views: [vk::ImageView; IMAGE_BINDINGS],
+    null_sampler: vk::Sampler,
+    /// Populated image slots, sorted by TIC index.
+    images: Vec<HeapImageSlot>,
+    /// Populated sampler slots, sorted by TSC index.
+    samplers: Vec<(u32, vk::Sampler)>,
+    /// True while a recorded, not yet submitted command buffer bound the set.
+    pub(crate) used_in_pending: bool,
+}
+
+impl BindlessHeap {
+    /// Creates the set and writes every slot with the zero view / `null_sampler`.
+    pub(crate) fn create(
+        dev: &ash::Device,
+        null_views: [vk::ImageView; IMAGE_BINDINGS],
+        null_sampler: vk::Sampler,
+    ) -> Res<Self> {
+        let layout = create_heap_set_layout(dev)?;
+        let image_count =
+            BINDLESS_HEAP_TEXTURE_COUNT.saturating_mul(u32::try_from(IMAGE_BINDINGS).unwrap_or(0));
+        let sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLER)
+                .descriptor_count(BINDLESS_HEAP_SAMPLER_COUNT),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(image_count),
+        ];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(1)
+            .pool_sizes(&sizes);
+        // SAFETY: `dev` is live and `sizes` outlives the call.
+        let pool = match unsafe { dev.create_descriptor_pool(&pool_info, None) } {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: `layout` is unreferenced.
+                unsafe { dev.destroy_descriptor_set_layout(layout, None) };
+                return Err(vk_err("vkCreateDescriptorPool", e));
+            }
+        };
+        let layouts = [layout];
+        let alloc = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: `pool` and `layout` belong to `dev`.
+        let set = match unsafe { dev.allocate_descriptor_sets(&alloc) } {
+            Ok(sets) => sets.first().copied(),
+            Err(e) => {
+                // SAFETY: `pool` and `layout` are unreferenced.
+                unsafe { dev.destroy_descriptor_pool(pool, None) };
+                // SAFETY: the only set of `layout` failed to allocate.
+                unsafe { dev.destroy_descriptor_set_layout(layout, None) };
+                return Err(vk_err("vkAllocateDescriptorSets", e));
+            }
+        };
+        let heap = Self {
+            layout,
+            pool,
+            set: set.unwrap_or(vk::DescriptorSet::null()),
+            null_views,
+            null_sampler,
+            images: Vec::new(),
+            samplers: Vec::new(),
+            used_in_pending: false,
+        };
+        if heap.set == vk::DescriptorSet::null() {
+            heap.destroy(dev);
+            return Err(vk_err(
+                "vkAllocateDescriptorSets",
+                vk::Result::ERROR_INITIALIZATION_FAILED,
+            ));
+        }
+        heap.write_all_null(dev);
+        Ok(heap)
+    }
+
+    fn write_all_null(&self, dev: &ash::Device) {
+        let samplers = vec![
+            vk::DescriptorImageInfo::default().sampler(self.null_sampler);
+            BINDLESS_HEAP_SAMPLER_COUNT as usize
+        ];
+        let image_infos: Vec<Vec<vk::DescriptorImageInfo>> = self
+            .null_views
+            .iter()
+            .map(|&view| {
+                vec![
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                    BINDLESS_HEAP_TEXTURE_COUNT as usize
+                ]
+            })
+            .collect();
+        let mut writes = Vec::with_capacity(IMAGE_BINDINGS.saturating_add(1));
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding(BINDLESS_HEAP_SAMPLER_BINDING)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&samplers),
+        );
+        for (binding, infos) in (1u32..).zip(&image_infos) {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(infos),
+            );
+        }
+        // SAFETY: the set is idle (never bound yet); every view and sampler is live.
+        unsafe { dev.update_descriptor_sets(&writes, &[]) };
+    }
+
+    fn null_view(&self, binding: u32) -> vk::ImageView {
+        binding
+            .checked_sub(1)
+            .and_then(|i| self.null_views.get(i as usize))
+            .copied()
+            .unwrap_or(vk::ImageView::null())
+    }
+
+    /// Descriptor writes turning the current content into `images` / `samplers` (both sorted by
+    /// index, unique). A slot that empties or changes binding gets the zero view first.
+    pub(crate) fn diff(
+        &self,
+        images: &[HeapImageSlot],
+        samplers: &[(u32, vk::Sampler)],
+    ) -> HeapDiff {
+        let mut out = HeapDiff::default();
+        let (mut cur, mut new) = (self.images.iter().peekable(), images.iter().peekable());
+        loop {
+            match (cur.peek().copied(), new.peek().copied()) {
+                (Some(c), n) if n.is_none_or(|n| c.tic < n.tic) => {
+                    out.images.push(self.cleared(c));
+                    cur.next();
+                }
+                (c, Some(n)) if c.is_none_or(|c| n.tic < c.tic) => {
+                    out.images.push(*n);
+                    new.next();
+                }
+                (Some(c), Some(n)) => {
+                    if c != n {
+                        if c.binding != n.binding {
+                            out.images.push(self.cleared(c));
+                        }
+                        out.images.push(*n);
+                    }
+                    cur.next();
+                    new.next();
+                }
+                (None, None) | (_, _) => break,
+            }
+        }
+        let (mut cur, mut new) = (self.samplers.iter().peekable(), samplers.iter().peekable());
+        loop {
+            match (cur.peek().copied(), new.peek().copied()) {
+                (Some(&(ci, _)), n) if n.is_none_or(|&(ni, _)| ci < ni) => {
+                    out.samplers.push((ci, self.null_sampler));
+                    cur.next();
+                }
+                (c, Some(&(ni, ns))) if c.is_none_or(|&(ci, _)| ni < ci) => {
+                    out.samplers.push((ni, ns));
+                    new.next();
+                }
+                (Some(&(_, cs)), Some(&(ni, ns))) => {
+                    if cs != ns {
+                        out.samplers.push((ni, ns));
+                    }
+                    cur.next();
+                    new.next();
+                }
+                (None, None) | (_, _) => break,
+            }
+        }
+        out
+    }
+
+    fn cleared(&self, slot: &HeapImageSlot) -> HeapImageSlot {
+        HeapImageSlot {
+            view: self.null_view(slot.binding),
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            ..*slot
+        }
+    }
+
+    /// Writes `diff` and records `images` / `samplers` as the new content. The caller guarantees
+    /// no pending command buffer bound the set (`used_in_pending == false`).
+    pub(crate) fn apply(
+        &mut self,
+        dev: &ash::Device,
+        diff: &HeapDiff,
+        images: &[HeapImageSlot],
+        samplers: &[(u32, vk::Sampler)],
+    ) {
+        if !diff.is_empty() {
+            let infos: Vec<vk::DescriptorImageInfo> = diff
+                .images
+                .iter()
+                .map(|s| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(s.view)
+                        .image_layout(s.layout)
+                })
+                .chain(
+                    diff.samplers
+                        .iter()
+                        .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s)),
+                )
+                .collect();
+            let mut writes = Vec::with_capacity(infos.len());
+            for (slot, info) in diff.images.iter().zip(&infos) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(slot.binding)
+                        .dst_array_element(slot.tic)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            for (&(index, _), info) in diff
+                .samplers
+                .iter()
+                .zip(infos.iter().skip(diff.images.len()))
+            {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(BINDLESS_HEAP_SAMPLER_BINDING)
+                        .dst_array_element(index)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            // SAFETY: no pending command buffer bound the set (caller flushed); every view and
+            // sampler in `diff` is live.
+            unsafe { dev.update_descriptor_sets(&writes, &[]) };
+        }
+        self.images.clear();
+        self.images.extend_from_slice(images);
+        self.samplers.clear();
+        self.samplers.extend_from_slice(samplers);
+    }
+
+    /// Destroys the set's pool and layout; the null views/sampler belong to the caller.
+    pub(crate) fn destroy(&self, dev: &ash::Device) {
+        // SAFETY: the caller waited for the device; nothing references the pool or layout.
+        unsafe { dev.destroy_descriptor_pool(self.pool, None) };
+        // SAFETY: the pool (and its set) is destroyed; no pipeline references this copy.
+        unsafe { dev.destroy_descriptor_set_layout(self.layout, None) };
+    }
+}
+
+/// Heap binding of a sampled view type, or `None` for a type the heap does not hold.
+pub(crate) fn heap_binding_for_view_type(view_type: vk::ImageViewType) -> Option<u32> {
+    let target = match view_type {
+        vk::ImageViewType::TYPE_1D => TexTarget::Color1D,
+        vk::ImageViewType::TYPE_2D => TexTarget::Color2D,
+        vk::ImageViewType::TYPE_3D => TexTarget::Color3D,
+        vk::ImageViewType::CUBE => TexTarget::ColorCube,
+        vk::ImageViewType::TYPE_1D_ARRAY => TexTarget::ColorArray1D,
+        vk::ImageViewType::TYPE_2D_ARRAY => TexTarget::ColorArray2D,
+        vk::ImageViewType::CUBE_ARRAY => TexTarget::ColorArrayCube,
+        _ => return None,
+    };
+    target.heap_binding()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    fn heap_with(images: Vec<HeapImageSlot>, samplers: Vec<(u32, vk::Sampler)>) -> BindlessHeap {
+        BindlessHeap {
+            layout: vk::DescriptorSetLayout::null(),
+            pool: vk::DescriptorPool::null(),
+            set: vk::DescriptorSet::null(),
+            null_views: std::array::from_fn(|i| {
+                vk::ImageView::from_raw(1000_u64.wrapping_add(i as u64))
+            }),
+            null_sampler: vk::Sampler::from_raw(999),
+            images,
+            samplers,
+            used_in_pending: false,
+        }
+    }
+
+    fn slot(tic: u32, binding: u32, view: u64) -> HeapImageSlot {
+        HeapImageSlot {
+            tic,
+            binding,
+            view: vk::ImageView::from_raw(view),
+            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }
+    }
+
+    #[test]
+    fn diff_writes_only_changed_slots_and_clears_dropped_or_rebound_ones() {
+        let s = |raw| vk::Sampler::from_raw(raw);
+        let heap = heap_with(
+            vec![slot(1, 2, 11), slot(4, 2, 14), slot(7, 4, 17)],
+            vec![(0, s(50)), (3, s(53))],
+        );
+        // Unchanged: tic 1. Dropped: tic 4. Rebound 2D -> 2D array: tic 7. New: tic 9.
+        let images = [slot(1, 2, 11), slot(7, 6, 27), slot(9, 2, 19)];
+        let samplers = [(0, s(50)), (2, s(52))];
+        let diff = heap.diff(&images, &samplers);
+        assert_eq!(
+            diff.images,
+            vec![
+                slot(4, 2, 1001),
+                slot(7, 4, 1003),
+                slot(7, 6, 27),
+                slot(9, 2, 19)
+            ]
+        );
+        assert_eq!(diff.samplers, vec![(2, s(52)), (3, s(999))]);
+        assert!(heap.diff(&heap.images, &heap.samplers).is_empty());
+    }
+}

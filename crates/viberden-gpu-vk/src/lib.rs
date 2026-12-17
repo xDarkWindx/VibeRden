@@ -4,6 +4,7 @@
 //! driver; controlled `unsafe` `ash` FFI islands live alongside them inside this crate.
 
 pub mod astc;
+pub(crate) mod bindless_heap;
 pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;

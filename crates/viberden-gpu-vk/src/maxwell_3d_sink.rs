@@ -59,16 +59,17 @@ use crate::kepler_compute_sink::{
     write_storage_image_readback_to_bus_with_gob_swap,
 };
 use crate::maxwell_3d::{
-    DirtySurfaceReadback, DrawKind, FusedDrawRequest, MAX_COLOR_ATTACHMENTS, Maxwell3dClearColor,
-    Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig,
-    Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
-    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    PipelineCacheIdentity, ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq,
-    ResidentClearResult, ResidentClearZetaReq, ResidentDrawOutput, ResidentDrawRequest,
-    ResidentRtAttachmentReq, ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot,
-    ResidentTexBinding, ResidentTexSource, ResidentZetaAttachmentReq, is_astc_2d_tic_format,
-    is_bc_vk_format, load_pipeline_cache_from_disk, map_rt_format_to_vk, map_tic_format_to_vk,
+    DirtySurfaceReadback, DrawKind, FusedDrawRequest, HeapDrawInput, MAX_COLOR_ATTACHMENTS,
+    Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
+    Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
+    Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
+    Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
+    Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
+    ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult,
+    ResidentClearZetaReq, ResidentDrawOutput, ResidentDrawRequest, ResidentRtAttachmentReq,
+    ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
+    ResidentZetaAttachmentReq, is_astc_2d_tic_format, is_bc_vk_format,
+    load_pipeline_cache_from_disk, map_rt_format_to_vk, map_tic_format_to_vk,
     map_zeta_format_to_host_depth, save_pipeline_cache_to_disk, stream_max_attr_end,
     tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
 };
@@ -3200,7 +3201,6 @@ fn fetch_maxwell_textures_2d_inner(
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "shared TIC/TSC descriptor resolver supporting both Exact and Resident RT-as-texture paths"
 )]
 fn fetch_maxwell_textures_2d_inner_diag(
@@ -3284,161 +3284,283 @@ fn fetch_maxwell_textures_2d_inner_diag(
             }
         };
 
-        if header_pool.address.get() == 0 || header_id > header_pool.limit {
-            if let Some(c) = null_tex_counter {
-                c.fetch_add(1, Ordering::Relaxed);
-            }
-            out.push(make_null_decoded_texture_2d(
-                stage, slot, tex.target, sampler,
-            ));
-            continue;
+        if let Some(decoded) = resolve_tic_texture(
+            stage,
+            slot,
+            tex.target,
+            tex.query_only,
+            tex.binding,
+            header_pool,
+            header_id,
+            sampler,
+            turing_gob_swap,
+            bus,
+            cache.as_deref_mut(),
+            null_tex_counter,
+            scratch.as_deref_mut(),
+            resident_ctx.as_deref_mut(),
+            last_vk_error.as_deref_mut(),
+        )? {
+            out.push(decoded);
         }
-        let header_words = read_descriptor_words(header_pool, header_id, bus)?;
-        if TicDescriptor::is_null_header(&header_words) {
-            if let Some(c) = null_tex_counter {
-                c.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(out)
+}
+
+/// Content of the bindless texture heap for one draw (Vibeden `SyncBindlessTextureHeap`): every
+/// populated TIC of the bound pool, by index, and every TSC. Slots left out read zero.
+#[derive(Debug, Default)]
+pub(crate) struct BindlessHeapFetch {
+    /// Decoded textures; `slot` is the TIC index.
+    pub(crate) textures: Vec<DecodedTexture2d>,
+    /// Resident render targets sampled through the heap; `slot` is the TIC index.
+    pub(crate) resident: Vec<ResidentTexBinding>,
+    /// Samplers by TSC index (the TIC index when samplers are linked).
+    pub(crate) samplers: Vec<(u32, Maxwell3dSamplerConfig)>,
+    /// Populated TICs left null (unsupported format, integer view, decode error, uncacheable).
+    pub(crate) skipped: u64,
+}
+
+/// Upload views of the heap's decoded textures, keyed by TIC index.
+fn heap_texture_uploads(
+    heap: Option<&BindlessHeapFetch>,
+) -> Vec<(u32, Maxwell3dTextureUpload<'_>, u64)> {
+    heap.map_or_else(Vec::new, |h| {
+        h.textures
+            .iter()
+            .map(|tex| {
+                (
+                    tex.slot,
+                    Maxwell3dTextureUpload {
+                        vk_format: tex.vk_format,
+                        is_bc: tex.is_bc,
+                        aspect: tex.aspect,
+                        target: tex.target,
+                        width: tex.width,
+                        height: tex.height,
+                        depth: tex.depth,
+                        array_layers: tex.array_layers,
+                        mip_levels: tex.mip_levels,
+                        swizzle: tex.swizzle,
+                        mip_regions: tex.mip_regions.clone(),
+                        data: &tex.pixels,
+                        sampler: tex.sampler,
+                    },
+                    tex.content_id,
+                )
+            })
+            .collect()
+    })
+}
+
+/// Reads `count` 32-byte descriptors of `pool`, zero-filling unmapped pages (the hardware reads
+/// an unmapped descriptor as zero, which is a null header/sampler).
+fn read_descriptor_pool(
+    pool: Maxwell3dDescriptorPool,
+    count: u32,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<[u32; 8]>, GpuExecError> {
+    let len = usize::try_from(u64::from(count).saturating_mul(DESCRIPTOR_BYTES))
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_descriptor_oob"))?;
+    let mut raw = vec![0u8; len];
+    bus.read_gpu_zero_unmapped(pool.address, &mut raw)?;
+    Ok(raw
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|d| {
+            let mut words = [0u32; 8];
+            for (dst, chunk) in words.iter_mut().zip(d.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(*chunk);
             }
-            out.push(make_null_decoded_texture_2d(
-                stage, slot, tex.target, sampler,
-            ));
-            continue;
-        }
-        let tic = TicDescriptor::decode(header_words)
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
-        if (!tex.query_only && tic.address.get() == 0)
-            || tic.width == 0
-            || tic.height == 0
-            || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
-        {
-            if let Some(c) = null_tex_counter {
-                c.fetch_add(1, Ordering::Relaxed);
+            words
+        })
+        .collect())
+}
+
+/// Whether a TIC can be viewed through the heap (Vibeden `IsBindlessHeapCandidate`): a sampled,
+/// single-sample texture with an address and non-zero extent. Buffers and MSAA are not in the heap.
+fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
+    if tic.address.get() == 0
+        || tic.width == 0
+        || tic.height == 0
+        || tic.msaa_mode != MsaaMode::Msaa1x1
+        || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
+    {
+        return None;
+    }
+    let target = map_tic_texture_type(tic.texture_type).ok()?;
+    target.heap_binding().map(|_| target)
+}
+
+/// Builds the bindless heap content from the draw's TIC/TSC pools. Per-slot failures leave the
+/// slot null and count it: the hardware only faults on a slot the shader actually reads.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors fetch_maxwell_textures_2d_inner_diag inputs for the heap"
+)]
+fn fetch_bindless_heap(
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    via_header_index: bool,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+    mut cache: Option<&mut TextureDecodeCache>,
+    mut scratch: Option<&mut DrawScratchBuffers>,
+    mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+) -> Result<BindlessHeapFetch, GpuExecError> {
+    let mut out = BindlessHeapFetch::default();
+    let resident_base = resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
+    if header_pool.address.get() != 0 {
+        let count = header_pool
+            .limit
+            .saturating_add(1)
+            .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
+        let headers = read_descriptor_pool(header_pool, count, bus)?;
+        for (index, words) in (0u32..).zip(headers) {
+            if TicDescriptor::is_null_header(&words) {
+                continue;
             }
-            out.push(make_null_decoded_texture_2d(
-                stage, slot, tex.target, sampler,
-            ));
-            continue;
-        }
-        if tex.query_only {
-            let decoded = decode_tic_metadata_only(&tic)?;
-            let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
-                if let Some(c) = null_tex_counter {
-                    c.fetch_add(1, Ordering::Relaxed);
-                }
-                out.push(make_null_decoded_texture_2d(
-                    stage, slot, tex.target, sampler,
-                ));
+            let Some(target) = TicDescriptor::decode(words)
+                .ok()
+                .as_ref()
+                .and_then(heap_tic_target)
+            else {
+                out.skipped = out.skipped.saturating_add(1);
                 continue;
             };
-            out.push(DecodedTexture2d {
-                stage,
-                slot,
-                width: decoded.width,
-                height: decoded.height,
-                depth: decoded.depth,
-                array_layers: decoded.array_layers,
-                mip_levels: decoded.mip_levels,
-                target: decoded.target,
-                format: PixelFormat::Rgba8Unorm,
-                vk_format: decoded.vk_format,
-                is_bc: false,
-                aspect: decoded.aspect,
-                swizzle: decoded.swizzle,
-                mip_regions: Vec::new(),
-                normalized_coords: tic.normalized_coords,
-                guest_range: None,
-                guest_ranges: Vec::new(),
-                content_id: 0,
-                pixels: Arc::from([]),
-                sampler,
-            });
-            continue;
+            let resolved = resolve_tic_texture(
+                ShaderStage::Fragment,
+                index,
+                target,
+                false,
+                index,
+                header_pool,
+                index,
+                Maxwell3dSamplerConfig::default(),
+                turing_gob_swap,
+                bus,
+                cache.as_deref_mut(),
+                None,
+                scratch.as_deref_mut(),
+                resident_ctx.as_deref_mut(),
+                None,
+            );
+            match resolved {
+                Ok(Some(tex))
+                    if tex.content_id != 0
+                        && !is_uint_vk_format(tex.vk_format)
+                        && !is_sint_vk_format(tex.vk_format) =>
+                {
+                    out.textures.push(tex);
+                }
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
+            }
         }
-        if let Some(res_ctx) = resident_ctx.as_deref_mut()
-            && try_resolve_resident_tex_binding(
-                &tic, stage, slot, tex.target, sampler, res_ctx, bus,
-            )?
-        {
-            continue;
-        }
-
-        // `[B1]`: if fallback is taken for a TIC overlapping any dirty resident surface,
-        // land those dirty physical ranges first and bypass the `TextureDecodeCache` epoch
-        // fast-path so `bus.read_gpu` sees fresh pixels on both CLI and standalone buses.
-        let overlaps_dirty_resident = if let Some(overlap_phys) =
-            tic_dirty_overlap_phys_ranges(&tic, resident_ctx.as_deref(), bus)
-        {
-            if !overlap_phys.is_empty()
-                && let Some(res_ctx) = resident_ctx.as_deref()
+    }
+    if let Some(res_ctx) = resident_ctx {
+        out.resident = res_ctx
+            .out_bindings
+            .split_off(resident_base)
+            .into_iter()
+            .map(|(binding, _)| binding)
+            .collect();
+    }
+    let sampler_limit = if via_header_index {
+        header_pool.limit
+    } else {
+        sampler_pool.limit
+    };
+    if sampler_pool.address.get() != 0 {
+        let count = sampler_limit
+            .saturating_add(1)
+            .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
+        let samplers = read_descriptor_pool(sampler_pool, count, bus)?;
+        for (index, words) in (0u32..).zip(samplers) {
+            if words == [0u32; 8] {
+                continue;
+            }
+            if let Some(cfg) = TscDescriptor::decode(words)
+                .ok()
+                .and_then(|tsc| build_sampler_from_tsc(&tsc).ok())
             {
-                let _ = res_ctx
-                    .land_handle
-                    .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+                out.samplers.push((index, cfg));
             }
-            true
-        } else {
-            false
-        };
+        }
+    }
+    Ok(out)
+}
 
-        let decoded_res = if let Some(c) = cache.as_deref_mut() {
-            if let Some(sc) = scratch.as_deref_mut() {
-                c.get_or_decode_with_fast_path(&tic, header_words, bus, sc, overlaps_dirty_resident)
-            } else {
-                let mut local_scratch = DrawScratchBuffers::default();
-                c.get_or_decode_with_fast_path(
-                    &tic,
-                    header_words,
-                    bus,
-                    &mut local_scratch,
-                    overlaps_dirty_resident,
-                )
-            }
-        } else {
-            read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)
-        };
-        let decoded = match decoded_res {
-            Ok(d) => d,
-            Err(err) => {
-                if matches!(
-                    err,
-                    GpuExecError::UnsupportedOp {
-                        op: "maxwell3d_tic_format"
-                    }
-                ) && let Some(slot) = last_vk_error.as_deref_mut()
-                {
-                    *slot = Some(format_tic_diagnostic(&tic));
-                }
-                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
-                    && let Some(slot) = last_vk_error.as_deref_mut()
-                {
-                    *slot = Some(format_tic_unmapped_diagnostic(
-                        "graphics_sampled_texture",
-                        tex.binding,
-                        &tic,
-                        gpu_va,
-                        len,
-                    ));
-                }
-                return Err(err);
-            }
-        };
-        let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
-            // The guest bound another kind of texture: the shader reads zero, as `Vibeden` does.
+/// Resolves one texture header/sampler pair to a decoded texture, or `None` when it was bound as
+/// a resident render target (`resident_ctx.out_bindings`). Shared by constant-buffer handles and
+/// the bindless texture heap.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "shared TIC resolver supporting both Exact and Resident RT-as-texture paths"
+)]
+fn resolve_tic_texture(
+    stage: ShaderStage,
+    slot: u32,
+    target: TexTarget,
+    query_only: bool,
+    diag_binding: u32,
+    header_pool: Maxwell3dDescriptorPool,
+    header_id: u32,
+    sampler: Maxwell3dSamplerConfig,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+    cache: Option<&mut TextureDecodeCache>,
+    null_tex_counter: Option<&AtomicU64>,
+    scratch: Option<&mut DrawScratchBuffers>,
+    resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+    last_vk_error: Option<&mut Option<String>>,
+) -> Result<Option<DecodedTexture2d>, GpuExecError> {
+    let mut resident_ctx = resident_ctx;
+    let mut last_vk_error = last_vk_error;
+    if header_pool.address.get() == 0 || header_id > header_pool.limit {
+        if let Some(c) = null_tex_counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(Some(make_null_decoded_texture_2d(
+            stage, slot, target, sampler,
+        )));
+    }
+    let header_words = read_descriptor_words(header_pool, header_id, bus)?;
+    if TicDescriptor::is_null_header(&header_words) {
+        if let Some(c) = null_tex_counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(Some(make_null_decoded_texture_2d(
+            stage, slot, target, sampler,
+        )));
+    }
+    let tic = TicDescriptor::decode(header_words)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
+    if (!query_only && tic.address.get() == 0)
+        || tic.width == 0
+        || tic.height == 0
+        || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
+    {
+        if let Some(c) = null_tex_counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(Some(make_null_decoded_texture_2d(
+            stage, slot, target, sampler,
+        )));
+    }
+    if query_only {
+        let decoded = decode_tic_metadata_only(&tic)?;
+        let Some(decoded) = retarget_decoded_texture(decoded, target) else {
             if let Some(c) = null_tex_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
-            out.push(make_null_decoded_texture_2d(
-                stage, slot, tex.target, sampler,
-            ));
-            continue;
+            return Ok(Some(make_null_decoded_texture_2d(
+                stage, slot, target, sampler,
+            )));
         };
-        let guest_range = decoded.guest_ranges.first().copied().or_else(|| {
-            viberden_gpu_core::GpuVAddrRange::new(
-                tic.address,
-                ByteLen::new(decoded.guest_footprint),
-            )
-            .ok()
-        });
-        out.push(DecodedTexture2d {
+        return Ok(Some(DecodedTexture2d {
             stage,
             slot,
             width: decoded.width,
@@ -3449,19 +3571,119 @@ fn fetch_maxwell_textures_2d_inner_diag(
             target: decoded.target,
             format: PixelFormat::Rgba8Unorm,
             vk_format: decoded.vk_format,
-            is_bc: decoded.is_bc,
+            is_bc: false,
             aspect: decoded.aspect,
             swizzle: decoded.swizzle,
-            mip_regions: decoded.mip_regions,
+            mip_regions: Vec::new(),
             normalized_coords: tic.normalized_coords,
-            guest_range,
-            guest_ranges: decoded.guest_ranges,
-            content_id: decoded.content_id,
-            pixels: decoded.pixels,
+            guest_range: None,
+            guest_ranges: Vec::new(),
+            content_id: 0,
+            pixels: Arc::from([]),
             sampler,
-        });
+        }));
     }
-    Ok(out)
+    if let Some(res_ctx) = resident_ctx.as_deref_mut()
+        && try_resolve_resident_tex_binding(&tic, stage, slot, target, sampler, res_ctx, bus)?
+    {
+        return Ok(None);
+    }
+
+    // `[B1]`: if fallback is taken for a TIC overlapping any dirty resident surface,
+    // land those dirty physical ranges first and bypass the `TextureDecodeCache` epoch
+    // fast-path so `bus.read_gpu` sees fresh pixels on both CLI and standalone buses.
+    let overlaps_dirty_resident = if let Some(overlap_phys) =
+        tic_dirty_overlap_phys_ranges(&tic, resident_ctx.as_deref(), bus)
+    {
+        if !overlap_phys.is_empty()
+            && let Some(res_ctx) = resident_ctx.as_deref()
+        {
+            let _ = res_ctx
+                .land_handle
+                .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+        }
+        true
+    } else {
+        false
+    };
+
+    let decoded_res = if let Some(c) = cache {
+        if let Some(sc) = scratch {
+            c.get_or_decode_with_fast_path(&tic, header_words, bus, sc, overlaps_dirty_resident)
+        } else {
+            let mut local_scratch = DrawScratchBuffers::default();
+            c.get_or_decode_with_fast_path(
+                &tic,
+                header_words,
+                bus,
+                &mut local_scratch,
+                overlaps_dirty_resident,
+            )
+        }
+    } else {
+        read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)
+    };
+    let decoded = match decoded_res {
+        Ok(d) => d,
+        Err(err) => {
+            if matches!(
+                err,
+                GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_tic_format"
+                }
+            ) && let Some(slot) = last_vk_error.as_deref_mut()
+            {
+                *slot = Some(format_tic_diagnostic(&tic));
+            }
+            if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                && let Some(slot) = last_vk_error
+            {
+                *slot = Some(format_tic_unmapped_diagnostic(
+                    "graphics_sampled_texture",
+                    diag_binding,
+                    &tic,
+                    gpu_va,
+                    len,
+                ));
+            }
+            return Err(err);
+        }
+    };
+    let Some(decoded) = retarget_decoded_texture(decoded, target) else {
+        // The guest bound another kind of texture: the shader reads zero, as `Vibeden` does.
+        if let Some(c) = null_tex_counter {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+        return Ok(Some(make_null_decoded_texture_2d(
+            stage, slot, target, sampler,
+        )));
+    };
+    let guest_range = decoded.guest_ranges.first().copied().or_else(|| {
+        viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(decoded.guest_footprint))
+            .ok()
+    });
+    Ok(Some(DecodedTexture2d {
+        stage,
+        slot,
+        width: decoded.width,
+        height: decoded.height,
+        depth: decoded.depth,
+        array_layers: decoded.array_layers,
+        mip_levels: decoded.mip_levels,
+        target: decoded.target,
+        format: PixelFormat::Rgba8Unorm,
+        vk_format: decoded.vk_format,
+        is_bc: decoded.is_bc,
+        aspect: decoded.aspect,
+        swizzle: decoded.swizzle,
+        mip_regions: decoded.mip_regions,
+        normalized_coords: tic.normalized_coords,
+        guest_range,
+        guest_ranges: decoded.guest_ranges,
+        content_id: decoded.content_id,
+        pixels: decoded.pixels,
+        sampler,
+    }))
 }
 
 fn rt_pixel_width_and_format(
@@ -4421,6 +4643,8 @@ fn worker_draw_kind_to_draw_kind(req: &WorkerDrawReq) -> DrawKind<'_> {
 
 struct WorkerDrawReq {
     target: ActiveSessionKey,
+    /// Bindless heap content when a stage reads the heap.
+    heap: Option<BindlessHeapFetch>,
     initial_rt_pixels: Vec<Vec<u8>>,
     initial_depth_d32: Option<Vec<u8>>,
     initial_stencil_u8: Option<Vec<u8>>,
@@ -4504,6 +4728,8 @@ struct WorkerResidentBlit2dReq {
 
 struct WorkerResidentDrawReq {
     target: ActiveSessionKey,
+    /// Bindless heap content when a stage reads the heap.
+    heap: Option<BindlessHeapFetch>,
     rts: Vec<ResidentRtAttachmentReq>,
     zeta: Option<ResidentZetaAttachmentReq>,
     resident_textures: Vec<ResidentTexBinding>,
@@ -4964,7 +5190,17 @@ impl WorkerState {
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
+        let heap_resident = req
+            .heap
+            .as_mut()
+            .map_or_else(Vec::new, |h| std::mem::take(&mut h.resident));
         let kind = worker_draw_kind_to_draw_kind(req);
+        let heap_textures = heap_texture_uploads(req.heap.as_ref());
+        let heap = req.heap.as_ref().map(|h| HeapDrawInput {
+            textures: &heap_textures,
+            resident_bindings: heap_resident,
+            samplers: &h.samplers,
+        });
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
         let out = crate::maxwell_3d::with_pretranslated_draw_stages(
@@ -4978,6 +5214,7 @@ impl WorkerState {
                     depth_u24_high_byte_zeroed: true,
                     initial_stencil: req.initial_stencil_u8.as_deref(),
                     textures: &textures,
+                    heap,
                     desc: &desc,
                     tessellation: tess,
                     extra_blend_states: extra_blends,
@@ -5168,6 +5405,16 @@ impl WorkerState {
         let zeta = req.zeta.take();
         let zeta_depth_fmt = zeta.as_ref().map(|z| z.depth_format);
         let resident_textures = std::mem::take(&mut req.resident_textures);
+        let heap_resident = req
+            .heap
+            .as_mut()
+            .map_or_else(Vec::new, |h| std::mem::take(&mut h.resident));
+        let heap_textures = heap_texture_uploads(req.heap.as_ref());
+        let heap = req.heap.as_ref().map(|h| HeapDrawInput {
+            textures: &heap_textures,
+            resident_bindings: heap_resident,
+            samplers: &h.samplers,
+        });
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
         let out = crate::maxwell_3d::with_pretranslated_draw_stages(
@@ -5181,6 +5428,7 @@ impl WorkerState {
                         fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                         resident_textures,
                         normal_textures: &textures,
+                        heap,
                         desc: &desc,
                         tessellation: None,
                         extra_blend_states: extra_blends,
@@ -5638,6 +5886,11 @@ pub struct VkMaxwell3dSink {
     shader_translation_cache: HashMap<ShaderCacheKey, CachedShaderTranslation>,
     shader_translation_fifo: VecDeque<ShaderCacheKey>,
     null_texture_bindings: Arc<AtomicU64>,
+    /// Populated TICs the bindless heap left null (unsupported, integer, undecodable).
+    bindless_heap_null_slots: Arc<AtomicU64>,
+    /// Draws that read the bindless heap and the populated slots they fetched.
+    bindless_heap_draws: Arc<AtomicU64>,
+    bindless_heap_textures: Arc<AtomicU64>,
     zero_cbuf_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
@@ -6301,6 +6554,9 @@ impl VkMaxwell3dSink {
             shader_translation_cache: HashMap::new(),
             shader_translation_fifo: VecDeque::new(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
+            bindless_heap_null_slots: Arc::new(AtomicU64::new(0)),
+            bindless_heap_draws: Arc::new(AtomicU64::new(0)),
+            bindless_heap_textures: Arc::new(AtomicU64::new(0)),
             zero_cbuf_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
@@ -6875,6 +7131,16 @@ impl VkMaxwell3dSink {
         self.null_texture_bindings.load(Ordering::Relaxed)
     }
 
+    /// Cumulative bindless heap `(draws, populated slots fetched, populated TICs left null)`.
+    #[must_use]
+    pub fn bindless_heap_stats(&self) -> (u64, u64, u64) {
+        (
+            self.bindless_heap_draws.load(Ordering::Relaxed),
+            self.bindless_heap_textures.load(Ordering::Relaxed),
+            self.bindless_heap_null_slots.load(Ordering::Relaxed),
+        )
+    }
+
     /// Cumulative zero-filled fallback constant buffer bindings in 3D draws.
     #[must_use]
     pub fn zero_cbuf_bindings(&self) -> u64 {
@@ -7396,6 +7662,8 @@ impl VkMaxwell3dSink {
         };
         let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
         let demote = self.demote_supported.load(Ordering::Acquire);
+        // Heap samplers are indexed by the TIC index when the sampler pool is linked.
+        let linked_tsc = ctx.via_header_index;
         let dual_src = dual_source_blend && self.dual_src_blend_supported.load(Ordering::Acquire);
         let vs_tr = self.translate_stage_with_device_caps_sync(
             vs_bytecode,
@@ -7410,6 +7678,7 @@ impl VkMaxwell3dSink {
                 c.y_negate = y_negate;
                 c.user_clip_enable = cmd.user_clip_enable;
                 c.vertex_input_types = vertex_input_types;
+                c.linked_tsc = linked_tsc;
                 c
             },
         )?;
@@ -7427,6 +7696,7 @@ impl VkMaxwell3dSink {
                 c.user_clip_enable = cmd.user_clip_enable;
                 c.dual_source_blend = dual_src;
                 c.demote_to_helper_invocation = demote;
+                c.linked_tsc = linked_tsc;
                 c
             },
         )?;
@@ -10868,6 +11138,32 @@ impl VkMaxwell3dSink {
             Some(&mut self.last_vk_error),
         )?;
         normal_textures.append(&mut fs_normal_textures);
+        let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
+            | fs_tr.resources.bindless_heap_bindings)
+            != 0
+        {
+            let fetch = fetch_bindless_heap(
+                cmd.tic_pool,
+                cmd.tsc_pool,
+                ctx.via_header_index,
+                self.config.turing_gob_swap,
+                bus,
+                Some(&mut self.texture_cache),
+                Some(&mut self.scratch_buffers),
+                Some(&mut res_tex_ctx),
+            )?;
+            self.bindless_heap_null_slots
+                .fetch_add(fetch.skipped, Ordering::Relaxed);
+            self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+            self.bindless_heap_textures.fetch_add(
+                u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
+                    .unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            Some(fetch)
+        } else {
+            None
+        };
         let resident_tex_with_norm = res_tex_ctx.out_bindings;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
 
@@ -11097,6 +11393,7 @@ impl VkMaxwell3dSink {
                 let mut verify_textures = normal_textures.clone();
                 verify_textures.append(&mut extra_tex);
                 Some(Box::new(WorkerDrawReq {
+                    heap: None,
                     target: target.clone(),
                     initial_rt_pixels: verify_pre_rt_pixels,
                     initial_depth_d32: verify_pre_depth,
@@ -11145,6 +11442,7 @@ impl VkMaxwell3dSink {
             resident_tex_with_norm.into_iter().map(|(b, _)| b).collect();
 
         let req = Box::new(WorkerResidentDrawReq {
+            heap: heap_fetch,
             target,
             rts: resident_rts,
             zeta: resident_zeta,
@@ -11652,6 +11950,32 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut self.scratch_buffers,
             Some(&mut self.last_vk_error),
         )?;
+        let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
+            | fs_tr.resources.bindless_heap_bindings)
+            != 0
+        {
+            let fetch = fetch_bindless_heap(
+                cmd.tic_pool,
+                cmd.tsc_pool,
+                ctx.via_header_index,
+                self.config.turing_gob_swap,
+                bus,
+                Some(&mut self.texture_cache),
+                Some(&mut self.scratch_buffers),
+                None,
+            )?;
+            self.bindless_heap_null_slots
+                .fetch_add(fetch.skipped, Ordering::Relaxed);
+            self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+            self.bindless_heap_textures.fetch_add(
+                u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
+                    .unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            Some(fetch)
+        } else {
+            None
+        };
         let (mut zeta_state, initial_depth_d32, initial_stencil_u8, depth_format) =
             fetch_initial_zeta_for_draw(
                 cmd,
@@ -11756,6 +12080,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             None
         };
         let req = Box::new(WorkerDrawReq {
+            heap: heap_fetch,
             target,
             initial_rt_pixels,
             initial_depth_d32,

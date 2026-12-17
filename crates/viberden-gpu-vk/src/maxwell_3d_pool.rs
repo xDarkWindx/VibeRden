@@ -735,6 +735,7 @@ mod tests {
             pipeline: vk::Pipeline::null(),
             pipeline_layout: vk::PipelineLayout::null(),
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
+            heap_set_layout: vk::DescriptorSetLayout::null(),
             cbuf_bindings: Vec::new(),
             ssbo_bindings: Vec::new(),
             tex2d_bindings: Vec::new(),

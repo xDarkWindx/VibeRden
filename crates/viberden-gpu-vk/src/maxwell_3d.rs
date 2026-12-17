@@ -30,6 +30,7 @@ use viberden_shader::{
 };
 use viberden_types::{ContentEpoch, GpuFenceSeq, PageIndex};
 
+use crate::bindless_heap::{BindlessHeap, HEAP_BIND_STAGE, HeapImageSlot};
 use crate::cmd_ops::{
     WaitOutcome, classify_wait_result, cmd_image_barrier, normalize_present_readback_rgba8,
     wait_timeline_semaphore_raw,
@@ -563,6 +564,8 @@ pub struct Maxwell3dDeviceLimits {
     pub max_fragment_dual_src_attachments: u32,
     /// Whether Vulkan 1.3 `shaderDemoteToHelperInvocation` is enabled.
     pub shader_demote_to_helper_invocation: bool,
+    /// Whether the bindless texture heap descriptor-indexing features are enabled.
+    pub bindless_texture_heap: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -722,6 +725,7 @@ impl Maxwell3dDeviceLimits {
             dual_src_blend: false,
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
             shader_demote_to_helper_invocation: false,
+            bindless_texture_heap: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -772,7 +776,7 @@ impl Maxwell3dDeviceLimits {
             supports_multi_viewport: self.multi_viewport,
             supports_demote_to_helper_invocation: self.shader_demote_to_helper_invocation,
             supports_dual_src_blend: self.dual_src_blend,
-            supports_bindless_texture_heap: false,
+            supports_bindless_texture_heap: self.bindless_texture_heap,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }
@@ -870,6 +874,7 @@ impl Maxwell3dDeviceLimits {
         out.dual_src_blend = context.dual_src_blend_enabled();
         out.shader_demote_to_helper_invocation =
             context.shader_demote_to_helper_invocation_enabled();
+        out.bindless_texture_heap = context.bindless_texture_heap_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,
@@ -2356,6 +2361,8 @@ pub struct Maxwell3dVkPipeline {
     pub(crate) pipeline: vk::Pipeline,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) descriptor_set_layout: vk::DescriptorSetLayout,
+    /// Set 1 layout when a stage reads the bindless texture heap, else null.
+    pub(crate) heap_set_layout: vk::DescriptorSetLayout,
     pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
     pub(crate) ssbo_bindings: Vec<SsboBindingSpec>,
     pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
@@ -2385,6 +2392,15 @@ impl Maxwell3dVkPipeline {
             // SAFETY: `self.pipeline_layout` is destroyed and `self.descriptor_set_layout` belongs to `dev`.
             unsafe { dev.destroy_descriptor_set_layout(self.descriptor_set_layout, None) };
         }
+        if self.heap_set_layout != vk::DescriptorSetLayout::null() {
+            // SAFETY: `self.pipeline_layout` is destroyed and `self.heap_set_layout` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_set_layout(self.heap_set_layout, None) };
+        }
+    }
+
+    /// Whether a stage of this pipeline reads the bindless texture heap (set 1).
+    pub(crate) fn uses_bindless_heap(&self) -> bool {
+        self.heap_set_layout != vk::DescriptorSetLayout::null()
     }
 }
 
@@ -3579,6 +3595,39 @@ fn create_set0_descriptor_layout(
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
 }
 
+/// Set 0 layout (resource bindings) and, when a stage reads the bindless heap, the set 1 heap
+/// layout. Set 1 needs a set 0 entry in the pipeline layout, so set 0 is then created even empty.
+fn create_graphics_set_layouts(
+    dev: &ash::Device,
+    merged: &MergedStageBindings,
+    uses_heap: bool,
+) -> Res<(vk::DescriptorSetLayout, vk::DescriptorSetLayout)> {
+    let mut set0 = create_set0_descriptor_layout(
+        dev,
+        &merged.cbuf,
+        &merged.ssbo,
+        &merged.tex2d,
+        &merged.storage_img,
+    )?;
+    if !uses_heap {
+        return Ok((set0, vk::DescriptorSetLayout::null()));
+    }
+    if set0 == vk::DescriptorSetLayout::null() {
+        let info = vk::DescriptorSetLayoutCreateInfo::default();
+        // SAFETY: `dev` is live; an empty layout has no external references.
+        set0 = unsafe { dev.create_descriptor_set_layout(&info, None) }
+            .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
+    }
+    match crate::bindless_heap::create_heap_set_layout(dev) {
+        Ok(heap) => Ok((set0, heap)),
+        Err(e) => {
+            // SAFETY: `set0` was just created and is unreferenced.
+            unsafe { dev.destroy_descriptor_set_layout(set0, None) };
+            Err(e)
+        }
+    }
+}
+
 struct StageSpirvSet<'a> {
     vs: &'a [u32],
     tcs: Option<&'a [u32]>,
@@ -4053,27 +4102,29 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         &fs_res.resources,
         inputs.device_limits,
     )?;
-    let desc_set_layout = create_set0_descriptor_layout(
-        dev,
-        &merged.cbuf,
-        &merged.ssbo,
-        &merged.tex2d,
-        &merged.storage_img,
-    )?;
-
-    let set_layouts = if desc_set_layout == vk::DescriptorSetLayout::null() {
-        Vec::new()
-    } else {
-        vec![desc_set_layout]
-    };
+    let uses_heap = [
+        Some(&pre.vs.resources),
+        pre.ctrl.as_ref().map(|r| &r.resources),
+        pre.eval.as_ref().map(|r| &r.resources),
+        pre.gs.as_ref().map(|r| &r.resources),
+        Some(&fs_res.resources),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|r| r.bindless_heap_bindings != 0);
+    let (desc_set_layout, heap_set_layout) = create_graphics_set_layouts(dev, &merged, uses_heap)?;
+    let set_layouts: Vec<vk::DescriptorSetLayout> = [desc_set_layout, heap_set_layout]
+        .into_iter()
+        .filter(|l| *l != vk::DescriptorSetLayout::null())
+        .collect();
     let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
     // SAFETY: `dev` is live and `set_layouts` contains only valid layouts created on `dev`.
     let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
         Ok(pl) => pl,
         Err(e) => {
-            if desc_set_layout != vk::DescriptorSetLayout::null() {
-                // SAFETY: Pipeline layout creation failed; `desc_set_layout` is unreferenced.
-                unsafe { dev.destroy_descriptor_set_layout(desc_set_layout, None) };
+            for layout in set_layouts {
+                // SAFETY: Pipeline layout creation failed; `layout` is unreferenced.
+                unsafe { dev.destroy_descriptor_set_layout(layout, None) };
             }
             return Err(vk_err("vkCreatePipelineLayout", e));
         }
@@ -4094,6 +4145,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pipeline,
         pipeline_layout,
         descriptor_set_layout: desc_set_layout,
+        heap_set_layout,
         cbuf_bindings: merged.cbuf,
         ssbo_bindings: merged.ssbo,
         tex2d_bindings: merged.tex2d,
@@ -5414,6 +5466,31 @@ fn allocate_and_write_set0_descriptor_set(
     Ok(desc_set)
 }
 
+/// Binds the bindless heap at set 1 when `pipe` reads it.
+fn bind_bindless_heap(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    pipe: &Maxwell3dVkPipeline,
+    heap: Option<&BindlessHeap>,
+) {
+    if let Some(heap) = heap
+        && pipe.uses_bindless_heap()
+    {
+        // SAFETY: `cb` is recording; `heap.set` was allocated from a layout identically defined
+        // to `pipe`'s set 1 layout, and the heap was synced before this draw was recorded.
+        unsafe {
+            dev.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe.pipeline_layout,
+                viberden_shader::BINDLESS_HEAP_SET,
+                &[heap.set],
+                &[],
+            );
+        }
+    }
+}
+
 fn upload_transient_vertex_buffers(
     ctx: &VkHeadlessContext,
     layout: &Maxwell3dVertexLayout,
@@ -5801,6 +5878,8 @@ pub(crate) struct FusedDrawRequest<'a> {
     pub(crate) depth_u24_high_byte_zeroed: bool,
     pub initial_stencil: Option<&'a [u8]>,
     pub textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    /// Bindless heap content when a stage reads the heap.
+    pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub desc: &'a Maxwell3dDrawDesc<'a>,
     pub tessellation: Option<Maxwell3dTessellationStages<'a>>,
     pub extra_blend_states: &'a [BlendState],
@@ -5967,6 +6046,38 @@ pub(crate) struct ResidentZetaAttachmentReq {
     pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
 }
 
+/// Bindless heap content of one draw, built by the sink from the TIC/TSC pools.
+pub(crate) struct HeapDrawInput<'a> {
+    /// Decoded heap textures by TIC index.
+    pub(crate) textures: &'a [(u32, Maxwell3dTextureUpload<'a>, u64)],
+    /// Resident render targets sampled through the heap (`slot` is the TIC index).
+    pub(crate) resident_bindings: Vec<ResidentTexBinding>,
+    /// Samplers by TSC index.
+    pub(crate) samplers: &'a [(u32, Maxwell3dSamplerConfig)],
+}
+
+impl HeapDrawInput<'_> {
+    /// `(tic, heap binding)` of every populated slot, sorted by TIC index.
+    fn bindings(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = self
+            .textures
+            .iter()
+            .filter_map(|(tic, upload, _)| upload.target.heap_binding().map(|b| (*tic, b)))
+            .chain(self.resident_bindings.iter().filter_map(|r| {
+                crate::bindless_heap::heap_binding_for_view_type(r.view_type).map(|b| (r.slot, b))
+            }))
+            .collect();
+        out.sort_unstable_by_key(|&(tic, _)| tic);
+        out.dedup_by_key(|&mut (tic, _)| tic);
+        out
+    }
+
+    /// Populated TIC indices, sorted.
+    fn tics(&self) -> Vec<u32> {
+        self.bindings().into_iter().map(|(tic, _)| tic).collect()
+    }
+}
+
 /// Draw request for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) rts: Vec<ResidentRtAttachmentReq>,
@@ -5975,6 +6086,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) fallback_render_extent: (u32, u32),
     pub(crate) resident_textures: Vec<ResidentTexBinding>,
     pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    /// Bindless heap content when a stage reads the heap.
+    pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
     pub(crate) tessellation: Option<Maxwell3dTessellationStages<'a>>,
     pub(crate) extra_blend_states: &'a [BlendState],
@@ -6182,6 +6295,16 @@ pub struct Maxwell3dVkSession {
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     bound_textures: BTreeMap<(u8, u32), BoundTextureSlot>,
+    /// Bindless texture heap (set 1), created on the first draw whose pipeline reads it.
+    bindless_heap: Option<BindlessHeap>,
+    /// Zero 1x1 textures behind the heap's empty slots (one per heap target) and its sampler.
+    heap_null_textures: Vec<ResidentTextureImage>,
+    heap_null_sampler: vk::Sampler,
+    /// Samplers the heap holds or is about to hold; sampler-cache eviction spares them.
+    heap_sampler_pins: HashSet<vk::Sampler>,
+    /// Heap descriptor writes and the batch flushes they forced (diagnostic counters).
+    bindless_heap_writes: u64,
+    bindless_heap_flushes: u64,
     resident_textures: HashMap<ResidentTextureKey, ResidentTextureEntry>,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
@@ -6424,6 +6547,12 @@ impl Maxwell3dVkSession {
             vk_pipeline_cache,
             device_limits,
             bound_textures: BTreeMap::new(),
+            bindless_heap: None,
+            heap_null_textures: Vec::new(),
+            heap_null_sampler: vk::Sampler::null(),
+            heap_sampler_pins: HashSet::new(),
+            bindless_heap_writes: 0,
+            bindless_heap_flushes: 0,
             resident_textures: HashMap::new(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
@@ -7035,7 +7164,10 @@ impl Maxwell3dVkSession {
             && let Some(evict_key) = self
                 .sampler_cache
                 .iter()
-                .filter(|(_, e)| self.bound_textures.values().all(|b| b.sampler != e.sampler))
+                .filter(|(_, e)| {
+                    !self.heap_sampler_pins.contains(&e.sampler)
+                        && self.bound_textures.values().all(|b| b.sampler != e.sampler)
+                })
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
         {
@@ -7074,17 +7206,22 @@ impl Maxwell3dVkSession {
         incoming_bytes: usize,
         retired: &mut Vec<ResidentTextureImage>,
     ) {
-        while (self.resident_textures.len() >= MAX_RESIDENT_TEXTURE_ENTRIES
-            || self.resident_texture_bytes.saturating_add(incoming_bytes)
-                > MAX_RESIDENT_TEXTURE_BYTES)
+        let over_budget = |this: &Self| {
+            this.resident_textures.len() >= MAX_RESIDENT_TEXTURE_ENTRIES
+                || this.resident_texture_bytes.saturating_add(incoming_bytes)
+                    > MAX_RESIDENT_TEXTURE_BYTES
+        };
+        if !over_budget(self) {
+            return;
+        }
+        // Bound images (draw slots and bindless heap slots) are never evicted; one set lookup per
+        // candidate keeps this linear when the heap pins many textures.
+        let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
+        while over_budget(self)
             && let Some(evict_key) = self
                 .resident_textures
                 .iter()
-                .filter(|(_, e)| {
-                    self.bound_textures
-                        .values()
-                        .all(|b| b.image != e.image.image)
-                })
+                .filter(|(_, e)| !bound.contains(&e.image.image))
                 .min_by_key(|(_, e)| e.last_used)
                 .map(|(k, _)| *k)
         {
@@ -7250,6 +7387,164 @@ impl Maxwell3dVkSession {
             }
         }
         Ok(())
+    }
+
+    /// Creates the bindless heap on first use: one zero 1x1 texture per heap target (what the
+    /// hardware reads from an empty or mismatched slot) and a default sampler fill every slot.
+    fn ensure_bindless_heap(&mut self) -> Res<()> {
+        if self.bindless_heap.is_some() {
+            return Ok(());
+        }
+        if !self.device_limits.bindless_texture_heap {
+            return Err(E::UnsupportedDeviceFeature("bindless_texture_heap"));
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let mut null_views = [vk::ImageView::null(); viberden_shader::BINDLESS_HEAP_TARGETS.len()];
+        for (view_slot, target) in null_views
+            .iter_mut()
+            .zip(viberden_shader::BINDLESS_HEAP_TARGETS)
+        {
+            let array_layers = match target {
+                viberden_shader::TexTarget::ColorCube
+                | viberden_shader::TexTarget::ColorArrayCube => 6,
+                _ => 1,
+            };
+            let data = vec![0u8; 4 * array_layers as usize];
+            let upload = Maxwell3dTextureUpload {
+                vk_format: vk::Format::R8G8B8A8_UNORM,
+                is_bc: false,
+                aspect: vk::ImageAspectFlags::COLOR,
+                target,
+                width: 1,
+                height: 1,
+                depth: 1,
+                array_layers,
+                mip_levels: 1,
+                swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+                mip_regions: vec![Maxwell3dMipCopyRegion {
+                    mip_level: 0,
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                }],
+                data: &data,
+                sampler: Maxwell3dSamplerConfig::default(),
+            };
+            let (_, view_type, _) = tex_target_to_vk_types(target);
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let mut tex = ResidentTextureImage::create_general(ctx, &upload)?;
+            let view = tex.get_or_create_view(
+                dev,
+                ResidentImageViewKey {
+                    view_type,
+                    vk_format: upload.vk_format,
+                    aspect: upload.aspect,
+                    mip_levels: 1,
+                    array_layers,
+                    swizzle: upload.swizzle,
+                },
+            );
+            let image = tex.image;
+            // Owned from here on, so an error below still frees it at shutdown.
+            self.heap_null_textures.push(tex);
+            *view_slot = view?;
+            let len = u64::try_from(data.len())
+                .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
+            let staging = VkBufferEntry::create(ctx, len, BufUse::TRANSFER_SRC, host_flags, false)?;
+            let res = staging.write_host(ctx, &data).and_then(|()| {
+                self.record_and_submit_tex_upload(
+                    image,
+                    Some(&staging),
+                    upload.aspect,
+                    1,
+                    array_layers,
+                    &upload.mip_regions,
+                )
+            });
+            if let Some(ctx) = self.context.as_ref() {
+                staging.destroy(ctx);
+            }
+            res?;
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        if self.heap_null_sampler == vk::Sampler::null() {
+            let info = Maxwell3dSamplerConfig::default().to_vk_create_info(
+                self.device_limits.sampler_anisotropy(),
+                self.device_limits.max_sampler_anisotropy,
+                self.device_limits.max_sampler_lod_bias,
+            );
+            // SAFETY: `dev` is live and `info` is a valid default sampler.
+            self.heap_null_sampler = unsafe { dev.create_sampler(&info, None) }
+                .map_err(|e| vk_err("vkCreateSampler", e))?;
+        }
+        self.bindless_heap = Some(BindlessHeap::create(
+            dev,
+            null_views,
+            self.heap_null_sampler,
+        )?);
+        Ok(())
+    }
+
+    /// Binds this draw's heap textures into `bound_textures` under `(HEAP_BIND_STAGE, tic)` and
+    /// drops heap slots the draw no longer has, so they stop pinning their images.
+    fn retain_heap_bound_textures(&mut self, input: &HeapDrawInput<'_>) {
+        let keep = input.tics();
+        self.bound_textures.retain(|&(stage, tic), _| {
+            stage != HEAP_BIND_STAGE || keep.binary_search(&tic).is_ok()
+        });
+    }
+
+    /// Brings the heap to `input` (or keeps its content when `None`) and returns the set to bind
+    /// at set 1. A changed slot first flushes the pending batch if recorded work bound the heap,
+    /// because descriptor contents are read at submission.
+    fn sync_bindless_heap(&mut self, input: Option<&HeapDrawInput<'_>>) -> Res<vk::DescriptorSet> {
+        self.ensure_bindless_heap()?;
+        if let Some(input) = input {
+            let mut images = Vec::with_capacity(
+                input
+                    .textures
+                    .len()
+                    .saturating_add(input.resident_bindings.len()),
+            );
+            for &(tic, binding) in &input.bindings() {
+                if let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, tic)) {
+                    images.push(HeapImageSlot {
+                        tic,
+                        binding,
+                        view: b.view,
+                        layout: b.layout,
+                    });
+                }
+            }
+            let mut samplers = Vec::with_capacity(input.samplers.len());
+            for &(tsc, cfg) in input.samplers {
+                let sampler = self.get_or_create_sampler(cfg)?;
+                self.heap_sampler_pins.insert(sampler);
+                samplers.push((tsc, sampler));
+            }
+            let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
+            let diff = heap.diff(&images, &samplers);
+            if !diff.is_empty() && heap.used_in_pending {
+                self.flush_pending_batch()?;
+                self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
+            }
+            self.bindless_heap_writes = self
+                .bindless_heap_writes
+                .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+            heap.apply(dev, &diff, &images, &samplers);
+            self.heap_sampler_pins = samplers.iter().map(|&(_, s)| s).collect();
+        }
+        let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+        heap.used_in_pending = true;
+        Ok(heap.set)
     }
 
     fn record_and_submit_tex_upload(
@@ -7561,6 +7856,9 @@ impl Maxwell3dVkSession {
             return Ok(());
         };
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
+        if let Some(heap) = self.bindless_heap.as_mut() {
+            heap.used_in_pending = false;
+        }
         let submit_res = self.submit_and_wait(cb);
         if submit_res.is_ok() {
             self.pending_coherence_commits.clear();
@@ -8804,6 +9102,10 @@ impl Maxwell3dVkSession {
             emulated_d24,
             desc.rasterizer_state.depth_clamp_enable,
         );
+        if pipe.uses_bindless_heap() {
+            // The legacy path carries no heap content: the shader reads the heap as it stands.
+            self.sync_bindless_heap(None)?;
+        }
         let mut transient = DrawTransient::empty();
         let draw_res = self.execute_draw_with_transient(
             desc,
@@ -8950,6 +9252,7 @@ impl Maxwell3dVkSession {
                     );
                 }
             }
+            bind_bindless_heap(dev, cb, pipe, self.bindless_heap.as_ref());
             for &(binding, buf, offset, size_bytes) in &transient.vbs {
                 // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
                 unsafe {
@@ -9086,11 +9389,12 @@ impl Maxwell3dVkSession {
             transient.destroy(ctx);
         }
         if res.is_err() || had_transient_textures {
-            self.bound_textures.retain(|_, b| {
-                self.resident_textures
-                    .values()
-                    .any(|r| r.image.image == b.image)
-            });
+            let live: HashSet<vk::Image> = self
+                .resident_textures
+                .values()
+                .map(|r| r.image.image)
+                .collect();
+            self.bound_textures.retain(|_, b| live.contains(&b.image));
         }
         res
     }
@@ -9172,7 +9476,8 @@ impl Maxwell3dVkSession {
         depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
     ) -> Res<FusedDrawOutput> {
-        let tex_uploads = self.prepare_fused_texture_uploads(req.textures, transient)?;
+        let tex_uploads =
+            self.prepare_fused_texture_uploads(req.textures, req.heap.as_ref(), transient)?;
         let depth_initialized = ds_upload.depth_uploaded;
         let stencil_initialized = ds_upload.stencil_uploaded;
         if !zero_draw {
@@ -9226,6 +9531,11 @@ impl Maxwell3dVkSession {
             emulated_d24,
             req.desc.rasterizer_state.depth_clamp_enable,
         );
+        if let Some(p) = pipe.as_deref()
+            && p.uses_bindless_heap()
+        {
+            self.sync_bindless_heap(req.heap.as_ref())?;
+        }
         let desc_set =
             self.prepare_fused_descriptors(req, pipe.as_deref(), prepared_ib, transient)?;
 
@@ -9426,13 +9736,32 @@ impl Maxwell3dVkSession {
     fn prepare_fused_texture_uploads(
         &mut self,
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
+        heap: Option<&HeapDrawInput<'_>>,
         transient: &mut DrawTransient,
     ) -> Res<Vec<FusedTexUpload>> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut uploads = Vec::new();
-        for &(stage, slot, ref upload, content_id) in textures {
+        if let Some(heap) = heap {
+            self.retain_heap_bound_textures(heap);
+        }
+        // Heap textures validate like a fragment slot and bind under `(HEAP_BIND_STAGE, tic)`.
+        let heap_textures = heap.map_or(&[][..], |h| h.textures);
+        let items = textures
+            .iter()
+            .map(|(stage, slot, upload, content_id)| {
+                (*stage, *slot, (stage.as_u8(), *slot), upload, *content_id)
+            })
+            .chain(heap_textures.iter().map(|(tic, upload, content_id)| {
+                (
+                    ShaderStage::Fragment,
+                    0,
+                    (HEAP_BIND_STAGE, *tic),
+                    upload,
+                    *content_id,
+                )
+            }));
+        for (stage, slot, map_key, upload, content_id) in items {
             Self::validate_texture_upload(stage, slot, upload, &self.device_limits)?;
-            let map_key = (stage.as_u8(), slot);
             let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
             let (_, view_type, _) = tex_target_to_vk_types(upload.target);
             let view_key = ResidentImageViewKey {
@@ -9984,6 +10313,7 @@ impl Maxwell3dVkSession {
                 );
             }
         }
+        bind_bindless_heap(dev, cb, pipe, self.bindless_heap.as_ref());
         for &(binding, buf, offset, size_bytes) in &transient.vbs {
             // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
             unsafe {
@@ -11719,12 +12049,13 @@ impl Maxwell3dVkSession {
             }
         }
         if res.is_err() || had_transient_textures || had_feedback {
-            self.bound_textures.retain(|_, b| {
-                self.resident_textures
-                    .values()
-                    .any(|r| r.image.image == b.image)
-                    || self.resident_surfaces.values().any(|s| s.image == b.image)
-            });
+            let live: HashSet<vk::Image> = self
+                .resident_textures
+                .values()
+                .map(|r| r.image.image)
+                .chain(self.resident_surfaces.values().map(|s| s.image))
+                .collect();
+            self.bound_textures.retain(|_, b| live.contains(&b.image));
         }
         res
     }
@@ -11746,7 +12077,8 @@ impl Maxwell3dVkSession {
         transient: &mut DrawTransient,
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let tex_uploads = self.prepare_fused_texture_uploads(req.normal_textures, transient)?;
+        let tex_uploads =
+            self.prepare_fused_texture_uploads(req.normal_textures, req.heap.as_ref(), transient)?;
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
         let mut protected_keys = Vec::with_capacity(
@@ -11852,9 +12184,17 @@ impl Maxwell3dVkSession {
         let mut direct_tex_transitions: Vec<(ResidentSurfaceKey, vk::ImageAspectFlags)> =
             Vec::new();
 
-        for rtex in &req.resident_textures {
+        let heap_resident = req
+            .heap
+            .as_ref()
+            .map_or(&[][..], |h| &h.resident_bindings[..]);
+        let resident_items = req
+            .resident_textures
+            .iter()
+            .map(|r| ((r.stage.as_u8(), r.slot), r))
+            .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
+        for (map_key, rtex) in resident_items {
             let sampler = self.get_or_create_sampler(rtex.sampler)?;
-            let map_key = (rtex.stage.as_u8(), rtex.slot);
             match &rtex.source {
                 ResidentTexSource::Direct {
                     surface_key,
@@ -12054,6 +12394,11 @@ impl Maxwell3dVkSession {
             (Some(p), eff_vp)
         };
 
+        if let Some(ref p) = pipe
+            && p.uses_bindless_heap()
+        {
+            self.sync_bindless_heap(req.heap.as_ref())?;
+        }
         let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
@@ -12460,6 +12805,7 @@ impl Maxwell3dVkSession {
                         );
                     }
                 }
+                bind_bindless_heap(dev, cb, p, self.bindless_heap.as_ref());
                 for &(binding, buf, offset, size_bytes) in &transient.vbs {
                     // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
                     unsafe {
@@ -13187,6 +13533,18 @@ impl Maxwell3dVkSession {
             unsafe { dev.destroy_pipeline_cache(cache, None) };
         }
         self.bound_textures.clear();
+        if let Some(heap) = self.bindless_heap.take() {
+            heap.destroy(dev);
+        }
+        for tex in std::mem::take(&mut self.heap_null_textures) {
+            tex.destroy(dev);
+        }
+        if self.heap_null_sampler != vk::Sampler::null() {
+            // SAFETY: Device is idle and the heap that referenced the sampler is destroyed.
+            unsafe { dev.destroy_sampler(self.heap_null_sampler, None) };
+            self.heap_null_sampler = vk::Sampler::null();
+        }
+        self.heap_sampler_pins.clear();
         for (_, entry) in std::mem::take(&mut self.resident_textures) {
             entry.image.destroy(dev);
         }
@@ -14292,6 +14650,7 @@ mod tests {
             dual_src_blend: true,
             max_fragment_dual_src_attachments: 1,
             shader_demote_to_helper_invocation: true,
+            bindless_texture_heap: false,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],
@@ -24425,6 +24784,7 @@ mod tests {
                 depth_u24_high_byte_zeroed: false,
                 initial_stencil: Some(&init_stencil),
                 textures: &[],
+                heap: None,
                 desc: &desc,
                 tessellation: None,
                 extra_blend_states: &[],
@@ -24528,6 +24888,7 @@ mod tests {
             depth_u24_high_byte_zeroed: false,
             initial_stencil: None,
             textures: &[(ShaderStage::Fragment, 0, tex_upload.clone(), 42)],
+            heap: None,
             desc: &desc,
             tessellation: None,
             extra_blend_states: &[],
@@ -24559,6 +24920,7 @@ mod tests {
                 depth_u24_high_byte_zeroed: false,
                 initial_stencil: None,
                 textures: &[(ShaderStage::Fragment, 0, tex_upload, 42)],
+                heap: None,
                 desc: &desc,
                 tessellation: None,
                 extra_blend_states: &[],
@@ -24745,6 +25107,7 @@ mod tests {
                     (ShaderStage::Fragment, 0, tex_upload.clone(), 0xD2D2_0001),
                     (ShaderStage::Fragment, 1, tex_upload, 0xD2D2_0001),
                 ],
+                heap: None,
                 desc: &desc,
                 tessellation: None,
                 extra_blend_states: &[],
@@ -24854,6 +25217,7 @@ mod tests {
                 depth_u24_high_byte_zeroed: false,
                 initial_stencil: None,
                 textures: &[(ShaderStage::Fragment, 0, tex_upload, 0)],
+                heap: None,
                 desc: &desc,
                 tessellation: None,
                 extra_blend_states: &[],

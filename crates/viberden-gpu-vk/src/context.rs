@@ -451,7 +451,8 @@ impl LogicalDeviceFeatureFlags {
     const DUAL_SRC_BLEND: u32 = 0x100_0000;
     const SHADER_DEMOTE_TO_HELPER_INVOCATION: u32 = 0x200_0000;
     const SHADER_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 0x400_0000;
-    const ALL: Self = Self(0x7FF_FFFF);
+    const BINDLESS_TEXTURE_HEAP: u32 = 0x800_0000;
+    const ALL: Self = Self(0xFFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -652,6 +653,27 @@ struct ProbedOptionalFeatures {
     sampler_mirror_clamp_to_edge: bool,
     shader_viewport_index_layer: bool,
     shader_demote_to_helper_invocation: bool,
+    bindless_texture_heap: bool,
+}
+
+/// Whether the device can hold the bindless texture heap: non-uniform sampled image indexing,
+/// update-after-bind and partially bound sampled image/sampler bindings, with update-after-bind
+/// limits covering every heap descriptor in one stage (`viberden_shader::BINDLESS_HEAP_*`).
+fn bindless_texture_heap_supported(
+    vk12: &vk::PhysicalDeviceVulkan12Features<'_>,
+    props12: &vk::PhysicalDeviceVulkan12Properties<'_>,
+) -> bool {
+    let images = viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT
+        .saturating_mul(u32::try_from(viberden_shader::BINDLESS_HEAP_TARGETS.len()).unwrap_or(0));
+    let samplers = viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT;
+    vk12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+        && vk12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+        && vk12.descriptor_binding_partially_bound == vk::TRUE
+        && props12.max_per_stage_descriptor_update_after_bind_sampled_images >= images
+        && props12.max_descriptor_set_update_after_bind_sampled_images >= images
+        && props12.max_per_stage_descriptor_update_after_bind_samplers >= samplers
+        && props12.max_descriptor_set_update_after_bind_samplers >= samplers
+        && props12.max_per_stage_update_after_bind_resources >= images.saturating_add(samplers)
 }
 
 fn probe_optional_ssbo_atomic_features(
@@ -707,6 +729,13 @@ fn probe_optional_ssbo_atomic_features(
     );
     let shader_demote_ok = vk13.shader_demote_to_helper_invocation == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION);
+    let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
+    let mut device_props = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; `props12` stays alive across the call.
+    unsafe { instance.get_physical_device_properties2(pdev, &mut device_props) };
+    let bindless_heap_ok = allow_features
+        .contains(LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP)
+        && bindless_texture_heap_supported(&vk12, &props12);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -714,6 +743,7 @@ fn probe_optional_ssbo_atomic_features(
         sampler_mirror_clamp_to_edge: mirror_clamp_ok,
         shader_viewport_index_layer: viewport_index_layer_ok,
         shader_demote_to_helper_invocation: shader_demote_ok,
+        bindless_texture_heap: bindless_heap_ok,
     })
 }
 
@@ -774,12 +804,18 @@ fn init_logical_device(
     if opt.shader_demote_to_helper_invocation {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION;
     }
+    if opt.bindless_texture_heap {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP;
+    }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
         .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)
         .shader_output_viewport_index(opt.shader_viewport_index_layer)
-        .shader_output_layer(opt.shader_viewport_index_layer);
+        .shader_output_layer(opt.shader_viewport_index_layer)
+        .shader_sampled_image_array_non_uniform_indexing(opt.bindless_texture_heap)
+        .descriptor_binding_sampled_image_update_after_bind(opt.bindless_texture_heap)
+        .descriptor_binding_partially_bound(opt.bindless_texture_heap);
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true)
@@ -1471,6 +1507,14 @@ impl VkHeadlessContext {
     pub const fn multi_viewport_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::MULTI_VIEWPORT)
+    }
+
+    /// Returns whether the bindless texture heap features (Vulkan 1.2 non-uniform sampled image
+    /// indexing, update-after-bind, partially bound) were enabled.
+    #[must_use]
+    pub const fn bindless_texture_heap_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP)
     }
 
     /// Returns whether Vulkan 1.0 `dualSrcBlend` was enabled.

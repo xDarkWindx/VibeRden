@@ -146,6 +146,7 @@ pub fn collect_resources(
     let mut cbuf_max: BTreeMap<u32, u32> = BTreeMap::new();
     let mut dynamic_cbuf_mask: u32 = 0;
     let mut tex_keys: TexKeyMap = BTreeMap::new();
+    let mut heap_bindings = 0u8;
     // (cbuf_binding, cbuf_byte_offset) -> (writable, min_byte_range)
     let mut ssbo_map: BTreeMap<(u32, u32), (bool, u32)> = BTreeMap::new();
     let mut storage_image_map: BTreeMap<
@@ -190,7 +191,7 @@ pub fn collect_resources(
                 | Inst::GatherTexPtp { .. }
                 | Inst::QueryTexLod { .. }
                 | Inst::SampleTexGrad { .. } => {
-                    record_tex_inst(&node.inst, &mut tex_keys)?;
+                    record_tex_or_heap_inst(&node.inst, &mut tex_keys, &mut heap_bindings)?;
                 }
                 Inst::LoadAttr { attr } | Inst::LoadAttrVertex { attr, .. } => {
                     inputs.insert(attr);
@@ -277,6 +278,7 @@ pub fn collect_resources(
         }
     }
 
+    program.resources.bindless_heap_bindings = heap_bindings;
     finalize_collected_resources(
         program,
         cbuf_max,
@@ -456,6 +458,85 @@ fn finalize_collected_resources(
     Ok(())
 }
 
+fn record_tex_or_heap_inst(
+    inst: &Inst,
+    tex_keys: &mut TexKeyMap,
+    heap_bindings: &mut u8,
+) -> Result<(), ShaderError> {
+    match heap_tex_binding(inst)? {
+        Some(binding) => {
+            *heap_bindings |= 1u8 << binding;
+            Ok(())
+        }
+        None => record_tex_inst(inst, tex_keys),
+    }
+}
+
+/// Heap binding of a texture instruction that reads through the bindless heap, or `None` when it
+/// uses a constant buffer handle. Size/level queries carry no target and use the 2D array.
+fn heap_tex_binding(inst: &Inst) -> Result<Option<u32>, ShaderError> {
+    let target = match *inst {
+        Inst::SampleTex2d {
+            heap_handle: Some(_),
+            ..
+        }
+        | Inst::FetchTex2d {
+            heap_handle: Some(_),
+            ..
+        }
+        | Inst::SampleTex2dGrad {
+            heap_handle: Some(_),
+            ..
+        }
+        | Inst::QueryTex2dSize {
+            heap_handle: Some(_),
+            ..
+        }
+        | Inst::QueryTex2dLevels {
+            heap_handle: Some(_),
+            ..
+        } => TexTarget::Color2D,
+        Inst::SampleTex {
+            heap_handle: Some(_),
+            target,
+            ..
+        }
+        | Inst::FetchTex {
+            heap_handle: Some(_),
+            target,
+            ..
+        }
+        | Inst::GatherTex {
+            heap_handle: Some(_),
+            target,
+            ..
+        }
+        | Inst::GatherTexPtp {
+            heap_handle: Some(_),
+            target,
+            ..
+        }
+        | Inst::QueryTexLod {
+            heap_handle: Some(_),
+            target,
+            ..
+        }
+        | Inst::SampleTexGrad {
+            heap_handle: Some(_),
+            target,
+            ..
+        } => target,
+        _ => return Ok(None),
+    };
+    target
+        .heap_binding()
+        .map(Some)
+        .ok_or(ShaderError::UnsupportedFeature {
+            offset: 0,
+            detail: "multisampled texture through the bindless texture heap",
+        })
+}
+
 fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderError> {
     let (key, target, is_query) = match *inst {
         Inst::SampleTex2d {
@@ -481,6 +562,7 @@ fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderEr
         | Inst::QueryTex2dLevels {
             cbuf_binding,
             cbuf_byte_offset,
+            heap_handle: _,
         } => ((cbuf_binding, cbuf_byte_offset), None, true),
         Inst::SampleTex {
             cbuf_binding,
@@ -1087,6 +1169,7 @@ mod tests {
                 Inst::SampleTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
+                    heap_handle: None,
                     coord_u: u,
                     coord_v: v,
                 },
@@ -1099,6 +1182,7 @@ mod tests {
                 Inst::FetchTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset: i.saturating_mul(4),
+                    heap_handle: None,
                     coord_x: ix,
                     coord_y: ix,
                     lod: ix,
@@ -1155,6 +1239,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0xe8,
+                heap_handle: None,
                 lod: zero_u,
                 component: 0,
             },
@@ -1165,6 +1250,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0xe8,
+                heap_handle: None,
             },
         );
         let _ = prog.emit(
@@ -1189,6 +1275,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x98,
+                heap_handle: None,
                 lod: zero_u,
                 component: 1,
             },
@@ -1199,6 +1286,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x98,
+                heap_handle: None,
                 target: TexTarget::Color2D,
                 coords: [Some(zero_f), Some(zero_f), None, None],
                 lod: crate::ir::TexLodMode::Implicit,
@@ -1214,6 +1302,7 @@ mod tests {
             Inst::FetchTex {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x40,
+                heap_handle: None,
                 target: TexTarget::Color2D,
                 coords: [Some(zero_u), Some(zero_u), None, None],
                 lod: zero_u,
@@ -1227,6 +1316,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x40,
+                heap_handle: None,
             },
         );
 
@@ -1716,6 +1806,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
                 target: crate::ir::TexTarget::Color2D,
                 coords: [Some(zero), Some(zero), None, None],
                 lod: crate::ir::TexLodMode::Implicit,
@@ -1729,6 +1820,7 @@ mod tests {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
                 target: crate::ir::TexTarget::Color3D,
                 coords: [Some(zero), Some(zero), Some(zero), None],
                 lod: crate::ir::TexLodMode::Implicit,

@@ -342,6 +342,10 @@ pub struct DeviceCaps {
     pub supports_demote_to_helper_invocation: bool,
     /// `VkPhysicalDeviceFeatures::dualSrcBlend` (gates dual-source blend `Index` decorations).
     pub supports_dual_src_blend: bool,
+    /// The host binds the global bindless texture heap (`DescriptorSet 1`): non-uniform sampled
+    /// image/sampler array indexing with update-after-bind and partially bound bindings. Gates
+    /// texture handles that are not one constant buffer word.
+    pub supports_bindless_texture_heap: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -371,6 +375,7 @@ impl Default for DeviceCaps {
             supports_tessellation_shader: false,
             supports_demote_to_helper_invocation: false,
             supports_dual_src_blend: false,
+            supports_bindless_texture_heap: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -451,6 +456,9 @@ impl DeviceCaps {
         }
         if self.supports_dual_src_blend {
             bits = bits.wrapping_add(1 << 27);
+        }
+        if self.supports_bindless_texture_heap {
+            bits = bits.wrapping_add(1 << 28);
         }
         bits
     }
@@ -877,6 +885,9 @@ pub struct TranslateConfig {
     pub y_negate: bool,
     /// Guest shader ISA (`ShaderIsa::Maxwell` default; `ShaderIsa::Ampere` for 128-bit SM86/SM87).
     pub isa: ShaderIsa,
+    /// Samplers share the texture header index (`linked_tsc`): a heap access takes its sampler from
+    /// the TIC index instead of `handle >> 20`. Default `false`.
+    pub linked_tsc: bool,
 }
 
 impl Default for TranslateConfig {
@@ -909,6 +920,7 @@ impl Default for TranslateConfig {
             sampled_buffer_tex_mask: 0,
             y_negate: false,
             isa: ShaderIsa::Maxwell,
+            linked_tsc: false,
         }
     }
 }
@@ -1163,6 +1175,10 @@ impl ShaderCacheKey {
             ] {
                 hasher.write_u64(w);
             }
+        }
+        if config.linked_tsc {
+            const LINKED_TSC_TAG: u64 = 0x5644_4C54_5343_0001;
+            hasher.write_u64(LINKED_TSC_TAG);
         }
         if config.isa != ShaderIsa::Maxwell {
             const ISA_TAG: u64 = 0x5644_4953_4131_0001;
@@ -1492,6 +1508,7 @@ mod tests {
             supports_tessellation_shader: true,
             supports_demote_to_helper_invocation: true,
             supports_dual_src_blend: true,
+            supports_bindless_texture_heap: false,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };

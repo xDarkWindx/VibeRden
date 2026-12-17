@@ -931,6 +931,31 @@ impl<'a> AmpereLowerCtx<'a> {
         Ok(f)
     }
 
+    /// Resolves a texture handle: `(bank, byte_offset, None)` when it is one constant buffer word,
+    /// or `(0, 0, Some(handle))` when it is not and the host binds the bindless texture heap, which
+    /// reads the raw `tic | tsc << 20` handle at run time as the hardware does.
+    pub(super) fn resolve_tex_handle(
+        &mut self,
+        val: ValueId,
+        tracked: Option<CbufOrigin>,
+        insn_offset: u32,
+    ) -> Result<(u32, u32, Option<ValueId>), ShaderError> {
+        if tracked.is_none()
+            && self.config.device_caps.supports_bindless_texture_heap
+            && trace_unique_cbuf_origin(
+                &self.program,
+                val,
+                &mut self.bindless_budget,
+                &mut self.bindless_memo,
+            )?
+            .is_none()
+        {
+            return Ok((0, 0, Some(val)));
+        }
+        let (bank, off) = self.resolve_cbuf_handle(val, tracked, insn_offset)?;
+        Ok((bank, off, None))
+    }
+
     /// Resolves a register or uniform register SSA value to a unique `(cbuf_bank, byte_offset)`.
     pub(super) fn resolve_cbuf_handle(
         &mut self,

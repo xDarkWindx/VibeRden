@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::{
     GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap, ShaderCacheKey,
-    ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
+    ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TexTarget, TranslateConfig,
     attach_ampere_jump_tables, cbuf_descriptor_binding, discover_ampere_jump_tables,
     translate_ampere_compute_to_spirv, translate_ampere_to_spirv, translate_to_spirv,
     validate_spirv_structure,
@@ -619,6 +619,52 @@ fn ampere_fragment_vector_gpr_bindless_tex_reads_handle_before_lod() {
         res.resources.textures_2d
     );
     assert_spirv_val_passes("ampere_fragment_vector_gpr_bindless_tex", &res.spirv);
+}
+
+fn heap_config() -> TranslateConfig {
+    let mut device_caps = TranslateConfig::default().device_caps;
+    device_caps.supports_bindless_texture_heap = true;
+    TranslateConfig {
+        device_caps,
+        ..TranslateConfig::default()
+    }
+}
+
+#[test]
+fn ampere_fragment_dynamic_cbuf_handle_reads_through_bindless_heap() {
+    // FE fs_846d8b433d35323d @0xc7e0 with its real handle load `LDC R36, c[9][R39 + 0x300]`: the
+    // offset is a register, so the handle is not one cbuf word and is read through the heap.
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let insns: &[[u32; 4]] = &[
+        enc_ipa(28, 32),
+        enc_ipa(29, 33),
+        enc_ipa(30, 34),
+        enc_ipa(39, 35),
+        // LDC R36, c[9][R39 + 0x300]
+        [0x2724_7B82, 0x0240_C000, 0x0000_0800, 0x000E_2400],
+        enc_mov32i(37, 0),
+        // TEX.B (vector, register handle, explicit LOD) R28 / R36 from R28: game words.
+        [0x1C1C_7361, 0x6800_0024, 0x059E_071E, 0x0021_4200],
+        enc_mov32i(0, 0),
+        enc_mov32i(1, 0),
+        enc_mov32i(2, 0),
+        enc_mov32i(3, 0),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res = translate_ampere_to_spirv(&stream, &heap_config())
+        .expect("a dynamic cbuf handle must read through the bindless heap");
+    assert_eq!(res.resources.textures_2d, []);
+    assert_eq!(
+        res.resources.bindless_heap_bindings,
+        1 << TexTarget::ColorCube.heap_binding().unwrap()
+    );
+    assert_spirv_val_passes("ampere_fragment_dynamic_cbuf_handle_heap", &res.spirv);
+    assert!(
+        translate_ampere_to_spirv(&stream, &TranslateConfig::default()).is_err(),
+        "without the heap the untraceable handle must still fail closed"
+    );
 }
 
 #[test]

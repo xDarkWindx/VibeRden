@@ -19,12 +19,12 @@ use crate::backend::spirv::ops::{
     BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER, BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX,
     BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
     DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
-    DEC_OFFSET, DEC_PATCH, EXEC_MODE_DEPTH_REPLACING, EXEC_MODE_EARLY_FRAGMENT_TESTS,
-    EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY, EXEC_MODE_INPUT_POINTS,
-    EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS, EXEC_MODE_ISOLINES,
-    EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT, EXEC_MODE_OUTPUT_LINE_STRIP,
-    EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP, EXEC_MODE_OUTPUT_VERTICES,
-    EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
+    DEC_NON_UNIFORM, DEC_OFFSET, DEC_PATCH, EXEC_MODE_DEPTH_REPLACING,
+    EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY,
+    EXEC_MODE_INPUT_POINTS, EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS,
+    EXEC_MODE_ISOLINES, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
+    EXEC_MODE_OUTPUT_LINE_STRIP, EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
+    EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
     EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
     EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
     OP_COMPOSITE_CONSTRUCT, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE,
@@ -36,6 +36,7 @@ use crate::backend::spirv::ops::{
     OP_VECTOR_EXTRACT_DYNAMIC, STORAGE_FUNCTION, STORAGE_INPUT, STORAGE_OUTPUT, STORAGE_UNIFORM,
     STORAGE_UNIFORM_CONSTANT, encode_literal_string, push_op,
 };
+use crate::backend::spirv::ops::{OP_BITWISE_AND, OP_SAMPLED_IMAGE, OP_SHIFT_RIGHT_LOGICAL};
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeInterner, SpvTypeKey, emit_type_op};
 use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
@@ -47,6 +48,10 @@ use crate::header::PixelImap;
 use crate::ir::{
     AttrId, BlockId, Inst, IrProgram, IrType, LocalId, StorageImageDim, StorageImageFormat,
     StorageImageHandle, TexTarget, ValueId,
+};
+use crate::ir::{
+    BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_SET,
+    BINDLESS_HEAP_TARGETS, BINDLESS_HEAP_TEXTURE_COUNT,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,6 +98,10 @@ pub(super) enum VarKey {
     InputPatchVertices,
 }
 
+/// Pointer token [`SpirvBuilder::lookup_tex_var`] returns for a bindless heap texture; never a
+/// valid SPIR-V id (ids stay below the bound, far from `u32::MAX`).
+pub(super) const HEAP_TEX_PTR: u32 = u32::MAX;
+
 pub(super) struct SpirvBuilder<'a> {
     pub(super) stage: ShaderStage,
     pub(super) ir_program: &'a IrProgram,
@@ -127,6 +136,13 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
     pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), (u32, TexTarget, u32)>,
+    /// Bindless heap image arrays by heap binding, and the heap sampler array.
+    pub(super) heap_image_vars: BTreeMap<u32, u32>,
+    pub(super) heap_sampler_var: Option<u32>,
+    /// `(handle id, target)` of the texture instruction being emitted when it reads through the
+    /// bindless heap. Set by `emit_tex_inst` around one instruction; [`Self::lookup_tex_var`] then
+    /// returns [`HEAP_TEX_PTR`] and [`Self::load_tex`] builds the value from the heap.
+    pub(super) tex_heap: Option<(u32, TexTarget)>,
     pub(super) ssbo_u32_types: Option<(u32, u32)>,
     pub(super) ssbo_f32_types: Option<(u32, u32)>,
     pub(super) ssbo_vars: BTreeMap<(u32, u32), (u32, u32)>,
@@ -177,6 +193,9 @@ impl<'a> SpirvBuilder<'a> {
             interface_order: Vec::new(),
             cbuf_vars: BTreeMap::new(),
             tex2d_vars: BTreeMap::new(),
+            heap_image_vars: BTreeMap::new(),
+            heap_sampler_var: None,
+            tex_heap: None,
             ssbo_u32_types: None,
             ssbo_f32_types: None,
             ssbo_vars: BTreeMap::new(),
@@ -1310,6 +1329,10 @@ impl<'a> SpirvBuilder<'a> {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
     ) -> Result<(u32, TexTarget, u32), ShaderError> {
+        if let Some((_, target)) = self.tex_heap {
+            // Heap textures have no per-rank metadata (float, normalized, not a buffer).
+            return Ok((HEAP_TEX_PTR, target, u32::MAX));
+        }
         self.tex2d_vars
             .get(&(cbuf_binding, cbuf_byte_offset))
             .copied()
@@ -1317,6 +1340,188 @@ impl<'a> SpirvBuilder<'a> {
                 word_offset: 0,
                 reason: "undeclared texture binding (run collect_resources first)",
             })
+    }
+
+    /// Declares the bindless texture heap arrays the program reads (`DescriptorSet 1`).
+    pub(super) fn declare_bindless_heap(&mut self, bindings: u8) -> Result<(), ShaderError> {
+        if bindings == 0 {
+            return Ok(());
+        }
+        if !self.device_caps.supports_bindless_texture_heap {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "bindless texture heap requires DeviceCaps::supports_bindless_texture_heap",
+            });
+        }
+        self.capabilities
+            .enable(SpvCapabilities::SHADER_NON_UNIFORM);
+        self.capabilities
+            .enable(SpvCapabilities::SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+        let sampler_ty = self.intern_type(SpvTypeKey::Sampler);
+        let sampler_len = self.const_u32(BINDLESS_HEAP_SAMPLER_COUNT);
+        let sampler_arr = self.intern_type(SpvTypeKey::Array {
+            elem: sampler_ty,
+            len_const: sampler_len,
+        });
+        let sampler_var = self.declare_heap_var(sampler_arr, BINDLESS_HEAP_SAMPLER_BINDING);
+        self.heap_sampler_var = Some(sampler_var);
+        for target in BINDLESS_HEAP_TARGETS {
+            let Some(binding) = target.heap_binding() else {
+                continue;
+            };
+            if bindings & (1u8 << binding) == 0 {
+                continue;
+            }
+            if target == TexTarget::ColorArrayCube && !self.device_caps.supports_image_cube_array {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "CubeArray texture requires VkPhysicalDeviceFeatures::imageCubeArray",
+                });
+            }
+            if matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D) {
+                self.capabilities.enable(SpvCapabilities::SAMPLED_1D);
+            }
+            if target == TexTarget::ColorArrayCube {
+                self.capabilities
+                    .enable(SpvCapabilities::SAMPLED_CUBE_ARRAY);
+            }
+            let img_ty = self.ty_image_for_rank(target, u32::MAX);
+            let len = self.const_u32(BINDLESS_HEAP_TEXTURE_COUNT);
+            let arr = self.intern_type(SpvTypeKey::Array {
+                elem: img_ty,
+                len_const: len,
+            });
+            let var = self.declare_heap_var(arr, binding);
+            self.heap_image_vars.insert(binding, var);
+        }
+        Ok(())
+    }
+
+    fn declare_heap_var(&mut self, array_ty: u32, binding: u32) -> u32 {
+        let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: array_ty,
+        });
+        let var_id = self.alloc_id();
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_DESCRIPTOR_SET, BINDLESS_HEAP_SET],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_BINDING, binding],
+        );
+        push_op(
+            &mut self.types_consts_vars,
+            OP_VARIABLE,
+            &[ptr_ty, var_id, STORAGE_UNIFORM_CONSTANT],
+        );
+        var_id
+    }
+
+    fn decorate_non_uniform(&mut self, id: u32) {
+        push_op(&mut self.annotations, OP_DECORATE, &[id, DEC_NON_UNIFORM]);
+    }
+
+    fn emit_u32_op(&mut self, op: u16, a: u32, b: u32) -> u32 {
+        let id = self.alloc_id();
+        push_op(&mut self.body, op, &[self.ty_u32, id, a, b]);
+        id
+    }
+
+    fn emit_umin(&mut self, a: u32, b: u32) -> u32 {
+        let id = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_EXT_INST,
+            &[self.ty_u32, id, self.glsl_ext_id, GLSL_UMIN, a, b],
+        );
+        id
+    }
+
+    /// Loads a texture value from a pointer returned by [`Self::lookup_tex_var`]: a plain load,
+    /// or for [`HEAP_TEX_PTR`] the heap element of the current handle (`tic = handle & 0xFFFFF`,
+    /// `tsc = handle >> 20`, or the TIC index when samplers are linked), as the hardware indexes
+    /// its texture and sampler pools. `ty` selects a sampled image or an image.
+    pub(super) fn load_tex(&mut self, ty: u32, id: u32, ptr: u32) -> Result<(), ShaderError> {
+        if ptr != HEAP_TEX_PTR {
+            push_op(&mut self.body, OP_LOAD, &[ty, id, ptr]);
+            return Ok(());
+        }
+        let (handle, target) = self.tex_heap.ok_or(ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "heap texture load outside a heap texture instruction",
+        })?;
+        let missing = || ShaderError::InvalidSpirv {
+            word_offset: 0,
+            reason: "undeclared bindless heap binding (run collect_resources first)",
+        };
+        let binding = target.heap_binding().ok_or_else(missing)?;
+        let image_var = self
+            .heap_image_vars
+            .get(&binding)
+            .copied()
+            .ok_or_else(missing)?;
+        let tic_mask = self.const_u32(0x000F_FFFF);
+        let tic_raw = self.emit_u32_op(OP_BITWISE_AND, handle, tic_mask);
+        let tic_last = self.const_u32(BINDLESS_HEAP_TEXTURE_COUNT - 1);
+        let tic = self.emit_umin(tic_raw, tic_last);
+        self.decorate_non_uniform(tic);
+        let img_ty = self.ty_image_for_rank(target, u32::MAX);
+        let img_ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: img_ty,
+        });
+        let img_ptr = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[img_ptr_ty, img_ptr, image_var, tic],
+        );
+        self.decorate_non_uniform(img_ptr);
+        let si_ty = self.ty_sampled_image_for_rank(target, u32::MAX);
+        if ty != si_ty {
+            push_op(&mut self.body, OP_LOAD, &[img_ty, id, img_ptr]);
+            self.decorate_non_uniform(id);
+            return Ok(());
+        }
+        let image = self.alloc_id();
+        push_op(&mut self.body, OP_LOAD, &[img_ty, image, img_ptr]);
+        self.decorate_non_uniform(image);
+        let sampler_var = self.heap_sampler_var.ok_or_else(missing)?;
+        let sampler_last = self.const_u32(BINDLESS_HEAP_SAMPLER_COUNT - 1);
+        let sampler_raw = if self.config.linked_tsc {
+            tic_raw
+        } else {
+            let shift = self.const_u32(20);
+            self.emit_u32_op(OP_SHIFT_RIGHT_LOGICAL, handle, shift)
+        };
+        let sampler_index = self.emit_umin(sampler_raw, sampler_last);
+        self.decorate_non_uniform(sampler_index);
+        let sampler_ty = self.intern_type(SpvTypeKey::Sampler);
+        let sampler_ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+            storage: STORAGE_UNIFORM_CONSTANT,
+            pointee: sampler_ty,
+        });
+        let sampler_ptr = self.alloc_id();
+        push_op(
+            &mut self.body,
+            OP_ACCESS_CHAIN,
+            &[sampler_ptr_ty, sampler_ptr, sampler_var, sampler_index],
+        );
+        self.decorate_non_uniform(sampler_ptr);
+        let sampler = self.alloc_id();
+        push_op(&mut self.body, OP_LOAD, &[sampler_ty, sampler, sampler_ptr]);
+        self.decorate_non_uniform(sampler);
+        push_op(
+            &mut self.body,
+            OP_SAMPLED_IMAGE,
+            &[si_ty, id, image, sampler],
+        );
+        self.decorate_non_uniform(id);
+        Ok(())
     }
 
     pub(super) fn is_tex_unnormalized(&self, rank: u32) -> bool {
@@ -1730,7 +1935,7 @@ fn emit_block_inst(
             })?;
             let res = b.alloc_id();
             let ty_id = b.type_id(ty);
-            push_op(&mut b.body, OP_LOAD, &[ty_id, res, var_id]);
+            b.load_tex(ty_id, res, var_id)?;
             Ok(Some(res))
         }
         &Inst::StoreLocal { local, value } => {
@@ -2049,6 +2254,13 @@ fn assemble_spirv_module(
             &encode_literal_string("SPV_EXT_demote_to_helper_invocation"),
         );
     }
+    if b.capabilities.contains(SpvCapabilities::SHADER_NON_UNIFORM) {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_EXT_descriptor_indexing"),
+        );
+    }
 
     let mut ext_ops = vec![b.glsl_ext_id];
     ext_ops.extend_from_slice(&encode_literal_string("GLSL.std.450"));
@@ -2139,6 +2351,7 @@ fn declare_program_resources(
             cbuf.max_byte_offset,
         );
     }
+    b.declare_bindless_heap(program.resources.bindless_heap_bindings)?;
     for (rank, tex) in program.resources.textures_2d.iter().enumerate() {
         b.declare_tex2d(
             tex.binding,
@@ -2949,6 +3162,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                heap_handle: None,
                 coord_u: f1,
                 coord_v: f2,
             },
@@ -2959,6 +3173,7 @@ mod tests {
             Inst::FetchTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                heap_handle: None,
                 coord_x: u1,
                 coord_y: u2,
                 lod: u1,
@@ -3224,6 +3439,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
                 coord_u: f0,
                 coord_v: f0,
             },
@@ -3302,6 +3518,7 @@ mod tests {
             Inst::SampleTex2d {
                 cbuf_binding: None,
                 cbuf_byte_offset: 32,
+                heap_handle: None,
                 coord_u: f0,
                 coord_v: f0,
             },
@@ -3673,6 +3890,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
                 lod,
                 component: 3,
             },
@@ -4238,6 +4456,7 @@ mod tests {
             Inst::QueryTex2dSize {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
                 lod: loaded,
                 component: 0,
             },
@@ -4248,6 +4467,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: None,
                 cbuf_byte_offset: 0,
+                heap_handle: None,
             },
         );
         let qsum = prog.emit(blk, Some(IrType::U32), Inst::IAdd(qsize, qlevels));

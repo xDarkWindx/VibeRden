@@ -24,6 +24,7 @@ const OP_TYPE_INT: u16 = 21;
 const OP_TYPE_FLOAT: u16 = 22;
 const OP_TYPE_VECTOR: u16 = 23;
 const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLER: u16 = 26;
 const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
 const OP_TYPE_ARRAY: u16 = 28;
 const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
@@ -43,6 +44,7 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
 const OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD: u16 = 89;
@@ -108,6 +110,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_TYPE_FLOAT
         | OP_TYPE_VECTOR
         | OP_TYPE_IMAGE
+        | OP_TYPE_SAMPLER
         | OP_TYPE_SAMPLED_IMAGE
         | OP_TYPE_ARRAY
         | OP_TYPE_RUNTIME_ARRAY
@@ -127,6 +130,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_IMAGE_TEXEL_POINTER
         | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
+        | OP_SAMPLED_IMAGE
         | OP_IMAGE_SAMPLE_IMPLICIT_LOD
         | OP_IMAGE_SAMPLE_EXPLICIT_LOD
         | OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD
@@ -364,6 +368,7 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                     | OP_ACCESS_CHAIN
                     | OP_IMAGE_TEXEL_POINTER
                     | OP_COMPOSITE_CONSTRUCT
+                    | OP_SAMPLED_IMAGE
                     | OP_IMAGE_SAMPLE_IMPLICIT_LOD
                     | OP_IMAGE_READ
                     | OP_IMAGE_WRITE

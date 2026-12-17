@@ -13,10 +13,12 @@ use crate::backend::spirv::ops::{
     CAP_GROUP_NON_UNIFORM_SHUFFLE_RELATIVE, CAP_GROUP_NON_UNIFORM_VOTE, CAP_IMAGE_1D,
     CAP_IMAGE_BUFFER, CAP_IMAGE_GATHER_EXTENDED, CAP_IMAGE_QUERY, CAP_MULTI_VIEWPORT,
     CAP_SAMPLE_RATE_SHADING, CAP_SAMPLED_1D, CAP_SAMPLED_BUFFER, CAP_SAMPLED_CUBE_ARRAY,
-    CAP_SHADER, CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT, CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
+    CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING, CAP_SHADER, CAP_SHADER_NON_UNIFORM,
+    CAP_SHADER_VIEWPORT_INDEX_LAYER_EXT, CAP_STORAGE_IMAGE_EXTENDED_FORMATS,
     CAP_STORAGE_IMAGE_READ_WITHOUT_FORMAT, CAP_STORAGE_IMAGE_WRITE_WITHOUT_FORMAT,
     CAP_TESSELLATION, OP_CAPABILITY, OP_TYPE_ARRAY, OP_TYPE_IMAGE, OP_TYPE_INT, OP_TYPE_POINTER,
-    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_STRUCT, OP_TYPE_VECTOR, push_op,
+    OP_TYPE_RUNTIME_ARRAY, OP_TYPE_SAMPLED_IMAGE, OP_TYPE_SAMPLER, OP_TYPE_STRUCT, OP_TYPE_VECTOR,
+    push_op,
 };
 
 /// Dense bitset of SPIR-V capabilities emitted in fixed deterministic bit order.
@@ -48,8 +50,10 @@ impl SpvCapabilities {
     pub(super) const SAMPLE_RATE_SHADING: u64 = 1 << 21;
     pub(super) const SAMPLED_BUFFER: u64 = 1 << 22;
     pub(super) const DEMOTE_TO_HELPER_INVOCATION: u64 = 1 << 23;
+    pub(super) const SHADER_NON_UNIFORM: u64 = 1 << 24;
+    pub(super) const SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING: u64 = 1 << 25;
 
-    const ORDERED_CAPS: [(u64, u32); 24] = [
+    const ORDERED_CAPS: [(u64, u32); 26] = [
         (Self::SHADER, CAP_SHADER),
         (Self::GROUP_NON_UNIFORM, CAP_GROUP_NON_UNIFORM),
         (Self::IMAGE_QUERY, CAP_IMAGE_QUERY),
@@ -94,6 +98,11 @@ impl SpvCapabilities {
         (
             Self::DEMOTE_TO_HELPER_INVOCATION,
             CAP_DEMOTE_TO_HELPER_INVOCATION,
+        ),
+        (Self::SHADER_NON_UNIFORM, CAP_SHADER_NON_UNIFORM),
+        (
+            Self::SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
+            CAP_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING,
         ),
     ];
 
@@ -154,6 +163,7 @@ pub(super) enum SpvTypeKey {
     SampledImage {
         image_ty: u32,
     },
+    Sampler,
     Array {
         elem: u32,
         len_const: u32,
@@ -214,6 +224,9 @@ pub(super) fn emit_type_op(key: SpvTypeKey, id: u32, out: &mut Vec<u32>) {
         }
         SpvTypeKey::SampledImage { image_ty } => {
             push_op(out, OP_TYPE_SAMPLED_IMAGE, &[id, image_ty]);
+        }
+        SpvTypeKey::Sampler => {
+            push_op(out, OP_TYPE_SAMPLER, &[id]);
         }
         SpvTypeKey::Array { elem, len_const } => {
             push_op(out, OP_TYPE_ARRAY, &[id, elem, len_const]);

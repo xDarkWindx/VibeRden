@@ -203,22 +203,18 @@ impl AmpereLowerCtx<'_> {
         let mut gpr_handle = REG_RZ;
         let mut offset_reg = src_b;
 
-        if texel_offset {
-            regs[0] = src_a;
-            regs[1] = src_a.saturating_add(1);
-            if lod_mode_code == 3 {
-                regs[2] = src_b;
-                offset_reg = src_b.saturating_add(1);
-            }
-        } else if bindless_gpr {
-            // The operand list is the coordinates (array index first), the handle, then the LOD or
-            // bias and the depth reference. Scalar packs up to four of them as halves of A and B
-            // (1+1, 2+1, 2+2); otherwise the coordinates are consecutive from A and the rest from
-            // B (Vibeden `LowerBindlessSampleGeneral`). FE fs_846d8b433d35323d @0xc7d0 (scalar
-            // cube): x,y = R34,R35, z = R32, handle R33; @0xc7e0 (vector, LOD): coordinates
-            // R28..R30, handle R36 = B, LOD R37.
-            let total = count.saturating_add(1);
-            let mut list = [REG_RZ; 9];
+        if bindless_gpr && !texel_offset {
+            // The operand list is the coordinates (array index first), the handle, the LOD or
+            // bias, the texel offset and the depth reference. Scalar packs up to four of them as
+            // halves of A and B (1+1, 2+1, 2+2); otherwise the coordinates are consecutive from A
+            // and the rest from B (Vibeden `LowerBindlessSampleGeneral`). FE fs_846d8b433d35323d
+            // @0xc7d0 (scalar cube): x,y = R34,R35, z = R32, handle R33; @0xc7e0 (vector, LOD):
+            // coordinates R28..R30, handle R36 = B, LOD R37; @0x9b20 (scalar 2D, offset):
+            // x,y = R28,R29, handle R30 = B, offset R31.
+            let total = count
+                .saturating_add(1)
+                .saturating_add(usize::from(texel_offset));
+            let mut list = [REG_RZ; 10];
             for (k, slot) in list.iter_mut().take(total).enumerate() {
                 let k_u8 = u8::try_from(k).unwrap_or(u8::MAX);
                 *slot = if scalar && total <= 4 {
@@ -235,10 +231,33 @@ impl AmpereLowerCtx<'_> {
                     src_b.saturating_add(k_u8.saturating_sub(coord_u8))
                 };
             }
-            gpr_handle = list.get(coord_count).copied().unwrap_or(REG_RZ);
-            for (k, slot) in regs.iter_mut().take(count).enumerate() {
-                let from = if k < coord_count { k } else { k.saturating_add(1) };
-                *slot = list.get(from).copied().unwrap_or(REG_RZ);
+            let at = |i: usize| list.get(i).copied().unwrap_or(REG_RZ);
+            gpr_handle = at(coord_count);
+            let mut pos = coord_count.saturating_add(1);
+            for (k, slot) in regs.iter_mut().take(coord_count).enumerate() {
+                *slot = at(k);
+            }
+            let mut next_reg = coord_count;
+            if has_lod_reg {
+                if let Some(slot) = regs.get_mut(next_reg) {
+                    *slot = at(pos);
+                }
+                next_reg = next_reg.saturating_add(1);
+                pos = pos.saturating_add(1);
+            }
+            if texel_offset {
+                offset_reg = at(pos);
+                pos = pos.saturating_add(1);
+            }
+            if depth_compare && let Some(slot) = regs.get_mut(next_reg) {
+                *slot = at(pos);
+            }
+        } else if texel_offset {
+            regs[0] = src_a;
+            regs[1] = src_a.saturating_add(1);
+            if lod_mode_code == 3 {
+                regs[2] = src_b;
+                offset_reg = src_b.saturating_add(1);
             }
         } else if scalar {
             for (k, slot) in regs.iter_mut().take(count).enumerate() {
@@ -262,16 +281,19 @@ impl AmpereLowerCtx<'_> {
             }
         }
 
+        let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless_ur {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
             let orig = self.ureg_origins.get(&ur).copied();
             let val = self.read_ur(ur);
-            let (bank, off) = self.resolve_cbuf_handle(val, orig, insn.offset)?;
+            let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
+            heap_handle = heap;
             (Some(bank), off)
         } else if bindless_gpr {
             let orig = self.reg_origins.get(&gpr_handle).copied();
             let val = self.read_u32(gpr_handle);
-            let (bank, off) = self.resolve_cbuf_handle(val, orig, insn.offset)?;
+            let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
+            heap_handle = heap;
             (Some(bank), off)
         } else {
             let off = insn.bits(40, 14).saturating_mul(4);
@@ -391,6 +413,7 @@ impl AmpereLowerCtx<'_> {
             Inst::SampleTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle,
                 target,
                 coords,
                 lod,
@@ -422,11 +445,13 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere TLD empty channel mask",
             });
         }
+        let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
             let orig = self.ureg_origins.get(&ur).copied();
             let val = self.read_ur(ur);
-            let (bank, off) = self.resolve_cbuf_handle(val, orig, insn.offset)?;
+            let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
+            heap_handle = heap;
             (Some(bank), off)
         } else {
             let off = insn.bits(40, 14).saturating_mul(4);
@@ -504,6 +529,7 @@ impl AmpereLowerCtx<'_> {
             Inst::FetchTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle,
                 target,
                 coords,
                 lod,
@@ -536,11 +562,13 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere TLD4 unsupported mask or offset mode",
             });
         }
+        let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
             let orig = self.ureg_origins.get(&ur).copied();
             let val = self.read_ur(ur);
-            let (bank, off) = self.resolve_cbuf_handle(val, orig, insn.offset)?;
+            let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
+            heap_handle = heap;
             (Some(bank), off)
         } else {
             let off = insn.bits(40, 14).saturating_mul(4);
@@ -636,6 +664,7 @@ impl AmpereLowerCtx<'_> {
             Inst::GatherTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle,
                 target,
                 coords,
                 component,
@@ -701,6 +730,7 @@ impl AmpereLowerCtx<'_> {
             Inst::SampleTexGrad {
                 cbuf_binding: Some(bank),
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 ddx,
@@ -722,10 +752,12 @@ impl AmpereLowerCtx<'_> {
         let dest_b = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
         let src_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
 
+        let mut heap_handle = None;
         let (bank, cbuf_byte_offset, lod_reg) = if bindless {
             let handle = self.read_u32(src_reg);
             let origin = self.reg_origins.get(&src_reg).copied();
-            let (b, off) = self.resolve_cbuf_handle(handle, origin, insn.offset)?;
+            let (b, off, heap) = self.resolve_tex_handle(handle, origin, insn.offset)?;
+            heap_handle = heap;
             (b, off, src_reg.saturating_add(1))
         } else {
             let off = insn.bits(40, 14).saturating_mul(4);
@@ -752,6 +784,7 @@ impl AmpereLowerCtx<'_> {
                     Inst::QueryTex2dLevels {
                         cbuf_binding: Some(bank),
                         cbuf_byte_offset,
+                        heap_handle,
                     },
                 )
             } else {
@@ -760,6 +793,7 @@ impl AmpereLowerCtx<'_> {
                     Inst::QueryTex2dSize {
                         cbuf_binding: Some(bank),
                         cbuf_byte_offset,
+                        heap_handle,
                         lod,
                         component: elem,
                     },
@@ -833,6 +867,7 @@ impl AmpereLowerCtx<'_> {
             Inst::QueryTexLod {
                 cbuf_binding: Some(bank),
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
             },

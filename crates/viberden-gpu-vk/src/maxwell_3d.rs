@@ -772,6 +772,7 @@ impl Maxwell3dDeviceLimits {
             supports_multi_viewport: self.multi_viewport,
             supports_demote_to_helper_invocation: self.shader_demote_to_helper_invocation,
             supports_dual_src_blend: self.dual_src_blend,
+            supports_bindless_texture_heap: false,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }

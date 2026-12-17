@@ -352,6 +352,9 @@ pub enum Inst {
     SampleTex2d {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         coord_u: ValueId,
         coord_v: ValueId,
     },
@@ -359,6 +362,9 @@ pub enum Inst {
     FetchTex2d {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         coord_x: ValueId,
         coord_y: ValueId,
         lod: ValueId,
@@ -367,6 +373,9 @@ pub enum Inst {
     SampleTex2dGrad {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         coord_u: ValueId,
         coord_v: ValueId,
         ddx_x: ValueId,
@@ -378,6 +387,9 @@ pub enum Inst {
     QueryTex2dSize {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         lod: ValueId,
         component: u8,
     },
@@ -385,12 +397,18 @@ pub enum Inst {
     QueryTex2dLevels {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
     },
     /// General texture sample (`TEXS` extended modes, `TEX`/`TEX_b` with LOD/bias/dref/aoffi/targets).
     /// Result is `IrType::F32` when `dref.is_some()`, otherwise `IrType::Vec4F32`.
     SampleTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         lod: TexLodMode,
@@ -401,6 +419,9 @@ pub enum Inst {
     FetchTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         lod: ValueId,
@@ -411,6 +432,9 @@ pub enum Inst {
     GatherTex {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         component: u8,
@@ -421,6 +445,9 @@ pub enum Inst {
     GatherTexPtp {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         component: u8,
@@ -431,6 +458,9 @@ pub enum Inst {
     QueryTexLod {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
     },
@@ -438,6 +468,9 @@ pub enum Inst {
     SampleTexGrad {
         cbuf_binding: Option<u32>,
         cbuf_byte_offset: u32,
+        /// Raw bindless handle (`tic | tsc << 20`) read through the global texture heap when the
+        /// handle is not one constant buffer word; `cbuf_binding`/`cbuf_byte_offset` are unused then.
+        heap_handle: Option<ValueId>,
         target: TexTarget,
         coords: [Option<ValueId>; 4],
         ddx: [Option<ValueId>; 3],
@@ -734,6 +767,25 @@ pub struct CbufBinding {
     pub max_byte_offset: u32,
 }
 
+/// Descriptor set of the bindless texture heap (Vibeden `Info::BINDLESS_HEAP_SET`).
+pub const BINDLESS_HEAP_SET: u32 = 1;
+/// Heap binding holding the sampler array (one per TSC index).
+pub const BINDLESS_HEAP_SAMPLER_BINDING: u32 = 0;
+/// Sampled images per heap binding (TIC indices `0..32768`, Vibeden `BINDLESS_TEXTURE_COUNT`).
+pub const BINDLESS_HEAP_TEXTURE_COUNT: u32 = 32768;
+/// Samplers in the heap (TSC indices `0..4096`, Vibeden `BINDLESS_SAMPLER_COUNT`).
+pub const BINDLESS_HEAP_SAMPLER_COUNT: u32 = 4096;
+/// Every target the heap holds, in binding order (`heap_binding` `1..=7`).
+pub const BINDLESS_HEAP_TARGETS: [TexTarget; 7] = [
+    TexTarget::Color1D,
+    TexTarget::Color2D,
+    TexTarget::Color3D,
+    TexTarget::ColorCube,
+    TexTarget::ColorArray1D,
+    TexTarget::ColorArray2D,
+    TexTarget::ColorArrayCube,
+];
+
 /// Texture dimensionality / target type for Maxwell texture operations and SPIR-V `OpTypeImage`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum TexTarget {
@@ -750,6 +802,23 @@ pub enum TexTarget {
 }
 
 impl TexTarget {
+    /// Binding of this target's sampled-image array in the bindless texture heap
+    /// (`DescriptorSet 1`; binding `0` holds the samplers), or `None` for targets the heap does
+    /// not hold (multisampled).
+    #[must_use]
+    pub const fn heap_binding(self) -> Option<u32> {
+        match self {
+            Self::Color1D => Some(1),
+            Self::Color2D => Some(2),
+            Self::Color3D => Some(3),
+            Self::ColorCube => Some(4),
+            Self::ColorArray1D => Some(5),
+            Self::ColorArray2D => Some(6),
+            Self::ColorArrayCube => Some(7),
+            Self::Color2DMs | Self::ColorArray2DMs => None,
+        }
+    }
+
     /// SPIR-V `Dim` operand (`0=1D, 1=2D, 2=3D, 3=Cube`).
     #[must_use]
     pub const fn spirv_dim(self) -> u32 {
@@ -878,6 +947,9 @@ pub const DYNAMIC_CBUF_MAX_BYTE_OFFSET: u32 = 0x3FF0;
 /// Summary of all shader I/O and descriptor resources used by an [`IrProgram`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ResourceInfo {
+    /// Heap bindings (`TexTarget::heap_binding`, bit `binding`) read through the bindless texture
+    /// heap; `0` when the shader does not use the heap.
+    pub bindless_heap_bindings: u8,
     pub cbufs: Vec<CbufBinding>,
     /// Bitmask of guest constant buffer banks (`0..18`) accessed via dynamic register offsets (`LDC`).
     pub dynamic_cbuf_mask: u32,

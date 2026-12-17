@@ -492,6 +492,7 @@ impl LowerCtx<'_> {
                 Inst::SampleTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset: desc.cbuf_byte_offset,
+                    heap_handle: None,
                     coord_u,
                     coord_v,
                 },
@@ -524,6 +525,7 @@ impl LowerCtx<'_> {
             Inst::SampleTex {
                 cbuf_binding: None,
                 cbuf_byte_offset: desc.cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 lod,
@@ -829,6 +831,7 @@ impl LowerCtx<'_> {
                 Inst::FetchTex2d {
                     cbuf_binding: None,
                     cbuf_byte_offset,
+                    heap_handle: None,
                     coord_x,
                     coord_y,
                     lod,
@@ -845,6 +848,7 @@ impl LowerCtx<'_> {
             Inst::FetchTex {
                 cbuf_binding: None,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 lod,
@@ -1017,6 +1021,7 @@ impl LowerCtx<'_> {
             let grad = Inst::SampleTex2dGrad {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 coord_u: self.read_f32(base_reg),
                 coord_v: self.read_f32(base_reg.saturating_add(1)),
                 ddx_x: self.read_f32(deriv_reg),
@@ -1042,6 +1047,7 @@ impl LowerCtx<'_> {
             Inst::SampleTexGrad {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 ddx,
@@ -1132,6 +1138,7 @@ impl LowerCtx<'_> {
             Inst::QueryTexLod {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
             },
@@ -1212,6 +1219,7 @@ impl LowerCtx<'_> {
                     Inst::QueryTex2dSize {
                         cbuf_binding,
                         cbuf_byte_offset,
+                        heap_handle: None,
                         lod,
                         component: comp,
                     },
@@ -1221,6 +1229,7 @@ impl LowerCtx<'_> {
                     Inst::QueryTex2dLevels {
                         cbuf_binding,
                         cbuf_byte_offset,
+                        heap_handle: None,
                     },
                 ),
             };
@@ -1288,6 +1297,7 @@ impl LowerCtx<'_> {
                 Inst::SampleTex2d {
                     cbuf_binding,
                     cbuf_byte_offset,
+                    heap_handle: None,
                     coord_u,
                     coord_v,
                 },
@@ -1330,6 +1340,7 @@ impl LowerCtx<'_> {
             Inst::SampleTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 lod,
@@ -1420,6 +1431,7 @@ impl LowerCtx<'_> {
                 Inst::FetchTex2d {
                     cbuf_binding,
                     cbuf_byte_offset,
+                    heap_handle: None,
                     coord_x,
                     coord_y,
                     lod,
@@ -1446,6 +1458,7 @@ impl LowerCtx<'_> {
             Inst::FetchTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 lod,
@@ -1541,6 +1554,7 @@ impl LowerCtx<'_> {
             let inst = Inst::GatherTexPtp {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 component,
@@ -1575,6 +1589,7 @@ impl LowerCtx<'_> {
             Inst::GatherTex {
                 cbuf_binding,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target,
                 coords,
                 component,
@@ -1654,6 +1669,7 @@ impl LowerCtx<'_> {
             Inst::GatherTex {
                 cbuf_binding: None,
                 cbuf_byte_offset,
+                heap_handle: None,
                 target: TexTarget::Color2D,
                 coords,
                 component,
@@ -2114,6 +2130,7 @@ mod tests {
                     Inst::QueryTex2dLevels {
                         cbuf_binding: None,
                         cbuf_byte_offset: 28,
+                        heap_handle: _,
                     }
                 ))
                 .count(),
@@ -2277,6 +2294,7 @@ mod tests {
                 Inst::QueryTex2dSize {
                     cbuf_binding: Some(0),
                     cbuf_byte_offset,
+                    heap_handle: _,
                     lod,
                     component: 0,
                 } => Some((cbuf_byte_offset, lod)),
@@ -2290,6 +2308,7 @@ mod tests {
             Inst::QueryTex2dLevels {
                 cbuf_binding: Some(0),
                 cbuf_byte_offset: 0x38,
+                heap_handle: _,
             }
         )));
         // TXQ_b untraceable handle fails closed.

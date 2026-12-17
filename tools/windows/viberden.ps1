@@ -340,6 +340,7 @@ function Get-GitState {
         Branch = ($branchRes.Text).Trim()
         Sha    = ($shaRes.Text).Trim()
         Dirty  = $dirty
+        DirtyLines = @($porcelainRes.Lines | Where-Object { $_.Trim() })
     }
 }
 
@@ -523,6 +524,13 @@ function Invoke-Update {
     Write-Section ("Update ({0})" -f $Branch)
     $git = Get-GitState -RepoRoot $RepoRoot
     if ($git.Dirty) {
+        # Name what blocks the update instead of a bare "dirty" verdict.
+        $shown = @($git.DirtyLines | Select-Object -First 20)
+        Write-Warn ("Local changes ({0}):" -f $git.DirtyLines.Count)
+        foreach ($line in $shown) { Write-Host ("  {0}" -f $line) -ForegroundColor Yellow }
+        if ($git.DirtyLines.Count -gt $shown.Count) {
+            Write-Host ("  ... and {0} more (git status)" -f ($git.DirtyLines.Count - $shown.Count)) -ForegroundColor Yellow
+        }
         throw 'Working tree is dirty. Commit, stash, or discard local changes before update.'
     }
     $fetch = Invoke-Captured -Exe 'git' -CmdArgs @('fetch', 'origin', $Branch) -WorkingDir $RepoRoot

@@ -72,6 +72,40 @@ impl LiveControlMetrics {
     }
 }
 
+/// Captured RGBA8 frame returned to the control server for on-demand `screenshot` RPCs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CapturedScreenshot {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba8: Vec<u8>,
+}
+
+type ScreenshotCallback = Arc<dyn Fn() -> Result<CapturedScreenshot, ControlError> + Send + Sync>;
+
+/// Callback hook allowing the control server to request an on-demand RGBA8 screenshot from the
+/// active presenter thread without holding `ControlSessionState`.
+#[derive(Clone)]
+pub(crate) struct ScreenshotResponder(ScreenshotCallback);
+
+impl ScreenshotResponder {
+    pub(crate) fn new<F>(callback: F) -> Self
+    where
+        F: Fn() -> Result<CapturedScreenshot, ControlError> + Send + Sync + 'static,
+    {
+        Self(Arc::new(callback))
+    }
+
+    pub(crate) fn capture(&self) -> Result<CapturedScreenshot, ControlError> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for ScreenshotResponder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScreenshotResponder(<attached>)")
+    }
+}
+
 /// Live session snapshot and mutable queues shared between the control server thread and runner.
 #[derive(Debug)]
 pub(crate) struct ControlSessionState {
@@ -79,6 +113,7 @@ pub(crate) struct ControlSessionState {
     pub(crate) effective_policies: String,
     pub(crate) tail_lines: Vec<String>,
     pub(crate) live_log: Option<Arc<Mutex<crate::session_log::SessionLogWriter>>>,
+    pub(crate) screenshot_responder: Option<ScreenshotResponder>,
     pub(crate) gaps_json: String,
     pub(crate) allow_read_mem: bool,
     pub(crate) pending_inputs: VecDeque<InputCommand>,
@@ -100,6 +135,7 @@ impl ControlSessionState {
             effective_policies,
             tail_lines: Vec::new(),
             live_log: None,
+            screenshot_responder: None,
             gaps_json: String::from("{\"overflow\":0,\"entries\":[]}"),
             allow_read_mem,
             pending_inputs: VecDeque::new(),
@@ -237,6 +273,41 @@ fn dispatch_log_tail(
     }
 }
 
+fn dispatch_screenshot(
+    id: Option<u64>,
+    guard: std::sync::MutexGuard<'_, ControlSessionState>,
+) -> WireResponse {
+    let responder = guard.screenshot_responder.clone();
+    // Drop `ControlSessionState` lock before waiting on the presenter thread (acyclic lock order).
+    drop(guard);
+    let Some(responder) = responder else {
+        return WireResponse::from_control_error(
+            id,
+            &ControlError::NotImplemented(
+                "screenshot requires an active presenter (--present-hwnd or --frame-tcp)",
+            ),
+        );
+    };
+    let shot = match responder.capture() {
+        Ok(shot) => shot,
+        Err(err) => return WireResponse::from_control_error(id, &err),
+    };
+    match crate::screenshot_png::encode_rgba8_to_png_base64(shot.width, shot.height, &shot.rgba8) {
+        Ok(png_base64) => WireResponse::Ok {
+            id,
+            result_json: format!(
+                "{{\"width\":{},\"height\":{},\"png_base64\":\"{png_base64}\"}}",
+                shot.width, shot.height
+            ),
+        },
+        Err(message) => WireResponse::Err {
+            id,
+            code: "internal_error",
+            message,
+        },
+    }
+}
+
 fn dispatch_capture_rdc(id: Option<u64>, live: &LiveControlMetrics) -> WireResponse {
     if !live.rdc_attached.load(Ordering::Acquire) {
         return WireResponse::from_control_error(
@@ -291,8 +362,7 @@ pub(crate) fn dispatch_wire_request(
                 result_json: schema_json(),
             };
         }
-        WireCommand::Screenshot
-        | WireCommand::DumpShader(_)
+        WireCommand::DumpShader(_)
         | WireCommand::RejectShaders { .. }
         | WireCommand::Pause
         | WireCommand::Resume
@@ -403,6 +473,7 @@ pub(crate) fn dispatch_wire_request(
             }
         }
         WireCommand::CaptureRdc => dispatch_capture_rdc(id, &guard.live),
+        WireCommand::Screenshot => dispatch_screenshot(id, guard),
         WireCommand::Quit => {
             guard.quit_requested.store(true, Ordering::Release);
             WireResponse::Ok {
@@ -411,7 +482,6 @@ pub(crate) fn dispatch_wire_request(
             }
         }
         WireCommand::Schema
-        | WireCommand::Screenshot
         | WireCommand::DumpShader(_)
         | WireCommand::RejectShaders { .. }
         | WireCommand::Pause
@@ -1753,6 +1823,88 @@ mod tests {
             client_thread.join().unwrap();
             conn.disconnect().unwrap();
             assert_eq!(listener.raw_handle_addr(), initial_handle);
+        }
+    }
+
+    #[test]
+    fn screenshot_rpc_returns_not_implemented_when_detached_and_png_base64_when_attached() {
+        use super::{ControlError, WireCommand, WireRequest, WireResponse, dispatch_wire_request};
+
+        let quit = Arc::new(AtomicBool::new(false));
+        let state = Mutex::new(ControlSessionState::new(
+            String::from("shot-test"),
+            false,
+            quit,
+            Arc::new(LiveControlMetrics::default()),
+        ));
+
+        let detached = dispatch_wire_request(
+            WireRequest {
+                id: Some(7),
+                command: WireCommand::Screenshot,
+            },
+            &state,
+        );
+        match detached {
+            WireResponse::Err { id, code, message } => {
+                assert_eq!(id, Some(7));
+                assert_eq!(code, "not_implemented");
+                assert!(message.contains("--present-hwnd"), "msg={message}");
+            }
+            WireResponse::Ok { .. } => panic!("expected NotImplemented when detached"),
+        }
+
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255];
+        let expected_b64 = crate::screenshot_png::encode_rgba8_to_png_base64(2, 1, &rgba).unwrap();
+        let responder_rgba = rgba.clone();
+        state.lock().unwrap().screenshot_responder =
+            Some(super::ScreenshotResponder::new(move || {
+                Ok(super::CapturedScreenshot {
+                    width: 2,
+                    height: 1,
+                    rgba8: responder_rgba.clone(),
+                })
+            }));
+
+        let attached = dispatch_wire_request(
+            WireRequest {
+                id: Some(8),
+                command: WireCommand::Screenshot,
+            },
+            &state,
+        );
+        match attached {
+            WireResponse::Ok { id, result_json } => {
+                assert_eq!(id, Some(8));
+                let expected_json =
+                    format!("{{\"width\":2,\"height\":1,\"png_base64\":\"{expected_b64}\"}}");
+                assert_eq!(result_json, expected_json);
+            }
+            WireResponse::Err { code, message, .. } => {
+                panic!("expected Ok screenshot response, got {code}: {message}");
+            }
+        }
+
+        // Propagates presenter errors cleanly without panicking.
+        state.lock().unwrap().screenshot_responder = Some(super::ScreenshotResponder::new(|| {
+            Err(ControlError::InvalidRequest(String::from(
+                "presenter timed out",
+            )))
+        }));
+        let failed = dispatch_wire_request(
+            WireRequest {
+                id: Some(9),
+                command: WireCommand::Screenshot,
+            },
+            &state,
+        );
+        match failed {
+            WireResponse::Err { id, code, message } => {
+                assert_eq!(id, Some(9));
+                assert_eq!(code, "invalid_request");
+                assert!(message.contains("timed out"), "msg={message}");
+            }
+            WireResponse::Ok { .. } => panic!("expected Err when responder fails"),
         }
     }
 }

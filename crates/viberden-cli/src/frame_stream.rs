@@ -1,9 +1,12 @@
-//! Loopback-only TCP frame & live input transport (`--frame-tcp`) compatible with `front-gui`.
+//! Loopback-only TCP frame, telemetry, & live input transport (`--frame-tcp` / `--input-tcp`)
+//! compatible with `front-gui`.
 //!
 //! Wire framing (little-endian):
 //! - Outbound `VRFR` (36-byte header + `width * height * 4` RGBA bytes):
 //!   `magic[4] = b"VRFR"`, `width: u32`, `height: u32`, `frame_index: u64`, `steps: u64`,
 //!   `draws_3d: u32`, `clears_3d: u32`.
+//! - Outbound `VRTM` (36-byte header, 0 payload bytes):
+//!   same 36-byte layout with `magic[4] = b"VRTM"` for zero-pixel telemetry under `--present-hwnd`.
 //! - Inbound `VRIN` (28 bytes):
 //!   `magic[4] = b"VRIN"`, `buttons: u64`, `left_x: i32`, `left_y: i32`, `right_x: i32`, `right_y: i32`.
 //! - Inbound `VRKB` (44 bytes):
@@ -20,8 +23,10 @@ use viberden_gpu_core::maxwell::{
 };
 use viberden_hos::{HidInputSample, HidKeyboardSample, PresentedFrameInfo};
 
-/// Byte size of an outbound `VRFR` frame header (`36` bytes).
+/// Byte size of an outbound `VRFR` frame header or zero-pixel `VRTM` telemetry packet (`36` bytes).
 pub(crate) const VRFR_HEADER_SIZE: usize = 36;
+/// Wire magic for zero-pixel `VRTM` telemetry packets sent over `--input-tcp`.
+pub(crate) const VRTM_MAGIC: [u8; 4] = *b"VRTM";
 /// Byte size of an inbound `VRIN` controller packet (`28` bytes).
 pub(crate) const VRIN_PACKET_SIZE: usize = 28;
 /// Byte size of an inbound `VRKB` keyboard packet (`44` bytes).
@@ -54,7 +59,7 @@ const TRANSFORM_SUPPORTED_MASK: u32 = TRANSFORM_FLIP_H | TRANSFORM_FLIP_V;
 const MAX_INBOUND_RING_BYTES: usize = 4096;
 const MAX_INBOUND_BYTES_PER_POLL: usize = MAX_INBOUND_RING_BYTES;
 
-/// Outbound `VRFR` frame metadata header.
+/// Outbound `VRFR` / `VRTM` frame metadata header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameStreamHeader {
     pub(crate) width: u32,
@@ -63,6 +68,14 @@ pub(crate) struct FrameStreamHeader {
     pub(crate) steps: u64,
     pub(crate) draws_3d: u32,
     pub(crate) clears_3d: u32,
+}
+
+impl FrameStreamHeader {
+    /// Encodes a 36-byte zero-pixel `VRTM` telemetry packet in little-endian wire format.
+    #[must_use]
+    pub(crate) fn encode_vrtm(self) -> [u8; VRFR_HEADER_SIZE] {
+        encode_header_with_magic(VRTM_MAGIC, self)
+    }
 }
 
 /// Decoded inbound control/input packet from `front-gui`.
@@ -307,24 +320,29 @@ pub(crate) fn decode_presented_rgba8(
     Some((out_w, out_h, rgba))
 }
 
-/// Validates that `raw` parses as a loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`).
-pub(crate) fn parse_loopback_frame_addr(raw: &str) -> Result<SocketAddr, String> {
-    let addr: SocketAddr = raw.parse().map_err(|_| {
-        format!("invalid `--frame-tcp` address `{raw}` (expected loopback ip:port)")
-    })?;
+/// Validates that `raw` parses as a loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`)
+/// for the named CLI flag.
+pub(crate) fn parse_loopback_addr(raw: &str, flag: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = raw
+        .parse()
+        .map_err(|_| format!("invalid `{flag}` address `{raw}` (expected loopback ip:port)"))?;
     if !addr.ip().is_loopback() {
         return Err(format!(
-            "`--frame-tcp` must use a loopback address (127.0.0.1 or ::1), got `{raw}`"
+            "`{flag}` must use a loopback address (127.0.0.1 or ::1), got `{raw}`"
         ));
     }
     Ok(addr)
 }
 
-/// Encodes a 36-byte `VRFR` header in little-endian wire format.
+/// Validates that `raw` parses as a loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`).
+pub(crate) fn parse_loopback_frame_addr(raw: &str) -> Result<SocketAddr, String> {
+    parse_loopback_addr(raw, "--frame-tcp")
+}
+
 #[must_use]
-pub(crate) fn encode_vrfr_header(hdr: FrameStreamHeader) -> [u8; VRFR_HEADER_SIZE] {
+fn encode_header_with_magic(magic: [u8; 4], hdr: FrameStreamHeader) -> [u8; VRFR_HEADER_SIZE] {
     let mut out = [0_u8; VRFR_HEADER_SIZE];
-    out[0..4].copy_from_slice(b"VRFR");
+    out[0..4].copy_from_slice(&magic);
     out[4..8].copy_from_slice(&hdr.width.to_le_bytes());
     out[8..12].copy_from_slice(&hdr.height.to_le_bytes());
     out[12..20].copy_from_slice(&hdr.frame_index.to_le_bytes());
@@ -332,6 +350,12 @@ pub(crate) fn encode_vrfr_header(hdr: FrameStreamHeader) -> [u8; VRFR_HEADER_SIZ
     out[28..32].copy_from_slice(&hdr.draws_3d.to_le_bytes());
     out[32..36].copy_from_slice(&hdr.clears_3d.to_le_bytes());
     out
+}
+
+/// Encodes a 36-byte `VRFR` header in little-endian wire format.
+#[must_use]
+pub(crate) fn encode_vrfr_header(hdr: FrameStreamHeader) -> [u8; VRFR_HEADER_SIZE] {
+    encode_header_with_magic(*b"VRFR", hdr)
 }
 
 /// Decodes a 28-byte `VRIN` packet into [`HidInputSample`].
@@ -653,6 +677,23 @@ impl FrameStreamWriter {
         self.record_send_result(res)
     }
 
+    /// Sends a 36-byte zero-pixel `VRTM` telemetry header using non-blocking writes bounded by
+    /// [`FRAME_WRITE_BUDGET`]. Returns `true` when the packet was accepted by the socket.
+    pub(crate) fn send_telemetry(&mut self, header: FrameStreamHeader) -> bool {
+        if self.disconnect.is_disconnected() {
+            return false;
+        }
+        let header_bytes = header.encode_vrtm();
+        let res = write_frame_nonblocking(
+            &mut self.stream,
+            &mut self.tx_tail,
+            &header_bytes,
+            &[],
+            FRAME_WRITE_BUDGET,
+        );
+        matches!(self.record_send_result(res), Ok(FrameSendOutcome::Sent))
+    }
+
     /// Returns `true` if either half of the TCP stream has been marked disconnected.
     #[must_use]
     pub(crate) fn is_disconnected(&self) -> bool {
@@ -687,18 +728,23 @@ pub(crate) struct FrameStreamClient {
 impl FrameStreamClient {
     /// Connects to a loopback `front-gui` frame server with a short bounded timeout.
     pub(crate) fn connect(addr: SocketAddr) -> Result<Self, String> {
+        Self::connect_for_flag(addr, "--frame-tcp")
+    }
+
+    /// Connects to a loopback `front-gui` server for the named CLI transport flag.
+    pub(crate) fn connect_for_flag(addr: SocketAddr, flag: &str) -> Result<Self, String> {
         if !addr.ip().is_loopback() {
-            return Err(format!("refusing non-loopback frame-tcp address `{addr}`"));
+            return Err(format!("refusing non-loopback `{flag}` address `{addr}`"));
         }
         let rx_stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| format!("failed to connect `--frame-tcp` to {addr}: {e}"))?;
+            .map_err(|e| format!("failed to connect `{flag}` to {addr}: {e}"))?;
         let _ = rx_stream.set_nodelay(true);
         rx_stream
             .set_nonblocking(true)
-            .map_err(|e| format!("failed to configure non-blocking `--frame-tcp`: {e}"))?;
+            .map_err(|e| format!("failed to configure non-blocking `{flag}`: {e}"))?;
         let tx_stream = rx_stream
             .try_clone()
-            .map_err(|e| format!("failed to clone `--frame-tcp` socket: {e}"))?;
+            .map_err(|e| format!("failed to clone `{flag}` socket: {e}"))?;
         let disconnect = Arc::new(StreamDisconnectState::default());
         Ok(Self {
             reader: FrameStreamInputReader {
@@ -1879,5 +1925,51 @@ mod tests {
 
         let _ = close_tx.send(());
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn vrtm_zero_pixel_telemetry_encode_and_tcp_wire_roundtrip() {
+        let hdr = FrameStreamHeader {
+            width: 1920,
+            height: 1080,
+            frame_index: 77,
+            steps: 123_456_789,
+            draws_3d: 42,
+            clears_3d: 5,
+        };
+        let encoded = hdr.encode_vrtm();
+        assert_eq!(encoded.len(), VRFR_HEADER_SIZE);
+        assert_eq!(&encoded[0..4], &VRTM_MAGIC);
+        assert_eq!(u32::from_le_bytes(encoded[4..8].try_into().unwrap()), 1920);
+        assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 1080);
+        assert_eq!(u64::from_le_bytes(encoded[12..20].try_into().unwrap()), 77);
+        assert_eq!(
+            u64::from_le_bytes(encoded[20..28].try_into().unwrap()),
+            123_456_789
+        );
+        assert_eq!(u32::from_le_bytes(encoded[28..32].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(encoded[32..36].try_into().unwrap()), 5);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).unwrap();
+            buf
+        });
+
+        let client = FrameStreamClient::connect_for_flag(addr, "--input-tcp").unwrap();
+        let (reader, mut writer) = client.split();
+        assert!(writer.send_telemetry(hdr));
+        assert_eq!(writer.frames_sent(), 1);
+        assert_eq!(writer.send_errors(), 0);
+        drop(writer);
+        drop(reader);
+
+        let received = srv.join().unwrap();
+        // Strictly 36 bytes on the wire: zero pixel bytes follow `VRTM`.
+        assert_eq!(received.len(), VRFR_HEADER_SIZE);
+        assert_eq!(received.as_slice(), &encoded);
     }
 }

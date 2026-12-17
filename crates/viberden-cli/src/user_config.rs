@@ -352,9 +352,9 @@ fn apply_runtime_settings_to_run(
     if !args.log.explicit.controller {
         args.log.controller = rt.controller;
     }
-    // Presentation-stream options are only wired when `--frame-tcp` is active; omit them in
-    // headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
-    if args.log.frame_tcp.is_some() {
+    // Presentation-stream options are only wired when `--frame-tcp` or `--present-hwnd` is active;
+    // omit them in headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
+    if args.log.frame_tcp.is_some() || args.log.present_hwnd.is_some() {
         let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
         if !args.log.explicit.present_filter && !policy_has_key(env_raw, "present_filter") {
             args.log.display.present_filter = rt.display.present_filter;
@@ -368,6 +368,9 @@ fn apply_runtime_settings_to_run(
         if !args.log.explicit.aspect_ratio {
             args.log.display.aspect_ratio = rt.display.aspect_ratio;
         }
+        if args.log.present_hwnd.is_some() && !args.log.explicit.vsync {
+            args.log.display.vsync = rt.display.vsync;
+        }
     }
     let mut ignored_unwired = Vec::new();
     if rt.nand_dir.is_some() {
@@ -376,7 +379,7 @@ fn apply_runtime_settings_to_run(
     if rt.display.resolution_scale != viberden_session::ResolutionScale::Native {
         ignored_unwired.push("resolution_scale");
     }
-    if rt.display.vsync != viberden_session::VSyncMode::Fifo {
+    if args.log.present_hwnd.is_none() && rt.display.vsync != viberden_session::VSyncMode::Fifo {
         ignored_unwired.push("vsync");
     }
     if rt.display.speed_limiter.limit_percent != 100 {

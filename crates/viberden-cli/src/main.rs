@@ -14,6 +14,7 @@ mod mods;
 mod nup_romfs;
 mod replay;
 mod run;
+mod screenshot_png;
 mod session_log;
 mod shader_cmd;
 mod user_config;

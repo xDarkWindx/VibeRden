@@ -15,7 +15,7 @@ use viberden_session::{
 use viberden_shader::ShaderStage;
 use viberden_types::Platform;
 
-use crate::frame_stream::parse_loopback_frame_addr;
+use crate::frame_stream::{parse_loopback_addr, parse_loopback_frame_addr};
 use crate::gamepad::{GamepadLayout, GamepadSelection};
 
 pub(crate) const DEFAULT_SYNTHETIC_FRAMES: u32 = 3;
@@ -120,6 +120,7 @@ pub(crate) struct RunCliExplicit {
     pub(crate) present_filter: bool,
     pub(crate) present_aa: bool,
     pub(crate) fsr_sharpness: bool,
+    pub(crate) vsync: bool,
     pub(crate) aspect_ratio: bool,
     pub(crate) docked_mode: bool,
     pub(crate) language: bool,
@@ -149,6 +150,8 @@ pub(crate) struct RunLogArgs {
     pub(crate) gamepad: Option<GamepadSelection>,
     pub(crate) gamepad_layout: GamepadLayout,
     pub(crate) frame_tcp: Option<SocketAddr>,
+    pub(crate) present_hwnd: Option<u64>,
+    pub(crate) input_tcp: Option<SocketAddr>,
     pub(crate) record_trace: Option<RecordArgs>,
     pub(crate) save_dir: Option<PathBuf>,
     pub(crate) shared_font_dir: Option<PathBuf>,
@@ -172,12 +175,18 @@ pub(crate) struct RunLogArgs {
 
 impl RunLogArgs {
     /// Resolves effective `--gamepad` mode: explicit value if provided, else `Auto` when
-    /// `--frame-tcp` is active, else `Off` for deterministic headless runs.
+    /// interactive presentation or input transport (`--frame-tcp`, `--present-hwnd`, `--input-tcp`)
+    /// is active, else `Off` for deterministic headless runs.
     #[must_use]
     pub(crate) const fn effective_gamepad(&self) -> GamepadSelection {
         match self.gamepad {
             Some(sel) => sel,
-            None if self.frame_tcp.is_some() => GamepadSelection::Auto,
+            None if self.frame_tcp.is_some()
+                || self.present_hwnd.is_some()
+                || self.input_tcp.is_some() =>
+            {
+                GamepadSelection::Auto
+            }
             None => GamepadSelection::Off,
         }
     }
@@ -244,6 +253,7 @@ pub(crate) const fn usage() -> &'static str {
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
      [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
      [--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube] [--frame-tcp <ip:port>] \\\n    \
+     [--present-hwnd <hwnd>] [--input-tcp <ip:port>] \\\n    \
      [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
      [--record-trace <path.vrtrace>] [--record-from <frame>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
@@ -384,6 +394,23 @@ fn parse_gamepad_layout(raw: &str) -> Result<GamepadLayout, String> {
     }
 }
 
+fn parse_present_hwnd(raw: &str) -> Result<u64, String> {
+    let val: u64 = raw.parse().map_err(|_| {
+        format!("invalid `--present-hwnd`: `{raw}` (expected non-zero decimal handle)")
+    })?;
+    if val == 0 {
+        return Err(String::from(
+            "invalid `--present-hwnd`: `0` (expected non-zero Win32 HWND)",
+        ));
+    }
+    if isize::try_from(val).is_err() {
+        return Err(format!(
+            "invalid `--present-hwnd`: `{raw}` (exceeds signed pointer handle range)"
+        ));
+    }
+    Ok(val)
+}
+
 fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
     if let [only] = rest
         && matches!(only.as_str(), "-h" | "--help")
@@ -474,23 +501,9 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--disable-mod" => log.disabled_mods.push(parse_mod_folder_name(&mut it)?),
-            "--gamepad" => set_once(
-                &mut log.gamepad,
-                parse_gamepad_selection(next_arg(&mut it, arg)?)?,
-                arg,
-            )?,
-            "--gamepad-layout" => {
-                set_once(
-                    &mut gamepad_layout,
-                    parse_gamepad_layout(next_arg(&mut it, arg)?)?,
-                    arg,
-                )?;
+            "--gamepad" | "--gamepad-layout" | "--frame-tcp" | "--present-hwnd" | "--input-tcp" => {
+                parse_run_io_transport_flag(arg, &mut it, &mut log, &mut gamepad_layout)?;
             }
-            "--frame-tcp" => set_once(
-                &mut log.frame_tcp,
-                parse_loopback_frame_addr(next_arg(&mut it, arg)?)?,
-                arg,
-            )?,
             "--record-trace" => set_once(
                 &mut record_trace_path,
                 parse_path(next_arg(&mut it, arg)?, arg)?,
@@ -506,6 +519,7 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         }
     }
 
+    validate_run_transport_flags(&log)?;
     if record_from.is_some() && record_trace_path.is_none() {
         return Err(String::from("`--record-from` requires `--record-trace`"));
     }
@@ -537,6 +551,56 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
         json,
         log,
     })))
+}
+
+fn parse_run_io_transport_flag(
+    flag: &str,
+    it: &mut slice::Iter<'_, String>,
+    log: &mut RunLogArgs,
+    gamepad_layout: &mut Option<GamepadLayout>,
+) -> Result<(), String> {
+    match flag {
+        "--gamepad" => set_once(
+            &mut log.gamepad,
+            parse_gamepad_selection(next_arg(it, flag)?)?,
+            flag,
+        ),
+        "--gamepad-layout" => set_once(
+            gamepad_layout,
+            parse_gamepad_layout(next_arg(it, flag)?)?,
+            flag,
+        ),
+        "--frame-tcp" => set_once(
+            &mut log.frame_tcp,
+            parse_loopback_frame_addr(next_arg(it, flag)?)?,
+            flag,
+        ),
+        "--present-hwnd" => set_once(
+            &mut log.present_hwnd,
+            parse_present_hwnd(next_arg(it, flag)?)?,
+            flag,
+        ),
+        "--input-tcp" => set_once(
+            &mut log.input_tcp,
+            parse_loopback_addr(next_arg(it, flag)?, "--input-tcp")?,
+            flag,
+        ),
+        _ => Err(format!("unknown flag `{flag}`")),
+    }
+}
+
+fn validate_run_transport_flags(log: &RunLogArgs) -> Result<(), String> {
+    if log.frame_tcp.is_some() && log.input_tcp.is_some() {
+        return Err(String::from(
+            "cannot combine `--frame-tcp` and `--input-tcp`",
+        ));
+    }
+    if log.present_hwnd.is_some() && log.frame_tcp.is_some() {
+        return Err(String::from(
+            "cannot combine `--present-hwnd` and `--frame-tcp` (use `--input-tcp` with `--present-hwnd`)",
+        ));
+    }
+    Ok(())
 }
 
 fn parse_run_log_path_flag(
@@ -708,6 +772,7 @@ fn finalize_display_locale(
     }
     if let Some(v) = scratch.vsync {
         log.display.vsync = v;
+        log.explicit.vsync = true;
     }
     if let Some(ar) = scratch.aspect_ratio {
         log.display.aspect_ratio = ar;
@@ -2365,5 +2430,108 @@ mod tests {
                 "--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube"
             )
         );
+    }
+
+    #[test]
+    fn run_parses_present_hwnd_and_input_tcp_and_enforces_mutual_exclusion() {
+        use crate::gamepad::GamepadSelection;
+
+        let CliCommand::Run(sw_run) = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--present-hwnd",
+            "65536",
+            "--input-tcp",
+            "127.0.0.1:19888",
+        ]))
+        .unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(sw_run.log.present_hwnd, Some(65_536));
+        assert_eq!(
+            sw_run.log.input_tcp,
+            Some("127.0.0.1:19888".parse().unwrap())
+        );
+        assert_eq!(sw_run.log.frame_tcp, None);
+        assert_eq!(sw_run.log.effective_gamepad(), GamepadSelection::Auto);
+
+        let CliCommand::Run(standalone_sw) =
+            parse_args(&args(&["run", "app.nro", "--present-hwnd", "123456"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(standalone_sw.log.present_hwnd, Some(123_456));
+        assert_eq!(standalone_sw.log.input_tcp, None);
+        assert_eq!(
+            standalone_sw.log.effective_gamepad(),
+            GamepadSelection::Auto
+        );
+
+        let zero_err = parse_args(&args(&["run", "app.nro", "--present-hwnd", "0"])).unwrap_err();
+        assert!(zero_err.contains("non-zero"), "err={zero_err}");
+
+        let overflow_err = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--present-hwnd",
+            &u64::MAX.to_string(),
+        ]))
+        .unwrap_err();
+        assert!(
+            overflow_err.contains("--present-hwnd"),
+            "err={overflow_err}"
+        );
+
+        let dual_tcp_err = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--frame-tcp",
+            "127.0.0.1:19876",
+            "--input-tcp",
+            "127.0.0.1:19877",
+        ]))
+        .unwrap_err();
+        assert!(
+            dual_tcp_err.contains("cannot combine `--frame-tcp` and `--input-tcp`"),
+            "err={dual_tcp_err}"
+        );
+
+        let hwnd_frame_err = parse_args(&args(&[
+            "run",
+            "app.nro",
+            "--present-hwnd",
+            "65536",
+            "--frame-tcp",
+            "127.0.0.1:19876",
+        ]))
+        .unwrap_err();
+        assert!(
+            hwnd_frame_err.contains("cannot combine `--present-hwnd` and `--frame-tcp`"),
+            "err={hwnd_frame_err}"
+        );
+
+        assert_bad_cases(&[
+            &["run", "app.nro", "--present-hwnd", "not-a-num"],
+            &[
+                "run",
+                "app.nro",
+                "--present-hwnd",
+                "1",
+                "--present-hwnd",
+                "2",
+            ],
+            &["run", "app.nro", "--input-tcp", "10.0.0.1:19876"],
+            &["run", "app.nro", "--input-tcp", "bad-addr"],
+            &[
+                "run",
+                "app.nro",
+                "--input-tcp",
+                "127.0.0.1:1",
+                "--input-tcp",
+                "127.0.0.1:2",
+            ],
+        ]);
+        assert!(usage().contains("--present-hwnd <hwnd>"));
+        assert!(usage().contains("--input-tcp <ip:port>"));
     }
 }

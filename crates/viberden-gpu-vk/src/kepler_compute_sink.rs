@@ -1916,7 +1916,16 @@ struct WorkerDispatchReq {
     sampled_textures: Vec<ComputeSampledTextureReq>,
 }
 
-type WorkerDispatchReply = Result<(Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>), E>;
+type WorkerDispatchOk = (Vec<(u32, Vec<u8>)>, Vec<(u32, Vec<u8>)>);
+
+/// A failed worker dispatch. `rejected_spirv` is the module handed back when pipeline creation
+/// failed, so the owning sink can dump exactly what the driver rejected.
+struct WorkerDispatchFailure {
+    err: E,
+    rejected_spirv: Option<Vec<u32>>,
+}
+
+type WorkerDispatchReply = Result<WorkerDispatchOk, WorkerDispatchFailure>;
 
 enum ComputeWorkerMsg {
     Dispatch {
@@ -2638,7 +2647,7 @@ impl ComputeWorker {
             .map_err(|e| vk_err("vkWaitSemaphores", e))
     }
 
-    fn execute_dispatch(&mut self, req: &WorkerDispatchReq) -> WorkerDispatchReply {
+    fn dispatch_bindings(req: &WorkerDispatchReq) -> Vec<(u32, vk::DescriptorType)> {
         let mut bindings: Vec<(u32, vk::DescriptorType)> = Vec::new();
         for (b, _) in &req.ubos {
             bindings.push((*b, vk::DescriptorType::UNIFORM_BUFFER));
@@ -2658,8 +2667,18 @@ impl ComputeWorker {
             bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
         }
         bindings.sort_by_key(|&(b, _)| b);
-        let (set_layout, pipeline_layout, pipeline) =
-            self.get_or_create_pipeline(&req.spirv, &bindings)?;
+        bindings
+    }
+
+    fn execute_dispatch(
+        &mut self,
+        req: &WorkerDispatchReq,
+        (set_layout, pipeline_layout, pipeline): (
+            vk::DescriptorSetLayout,
+            vk::PipelineLayout,
+            vk::Pipeline,
+        ),
+    ) -> Result<WorkerDispatchOk, E> {
 
         let mut state = TransientDispatchState {
             pool: vk::DescriptorPool::null(),
@@ -3011,8 +3030,22 @@ impl ComputeWorker {
     fn run(mut self, rx: &mpsc::Receiver<ComputeWorkerMsg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
-                ComputeWorkerMsg::Dispatch { req, reply } => {
-                    let _ = reply.send(self.execute_dispatch(&req));
+                ComputeWorkerMsg::Dispatch { mut req, reply } => {
+                    let bindings = Self::dispatch_bindings(&req);
+                    let res = match self.get_or_create_pipeline(&req.spirv, &bindings) {
+                        Ok(p) => {
+                            self.execute_dispatch(&req, p)
+                                .map_err(|err| WorkerDispatchFailure {
+                                    err,
+                                    rejected_spirv: None,
+                                })
+                        }
+                        Err(err) => Err(WorkerDispatchFailure {
+                            err,
+                            rejected_spirv: Some(std::mem::take(&mut req.spirv)),
+                        }),
+                    };
+                    let _ = reply.send(res);
                 }
                 ComputeWorkerMsg::Finish { reply } => {
                     if let Ok((_, dev)) = dev_handles(&self.ctx) {
@@ -3222,6 +3255,44 @@ impl VkKeplerComputeSink {
             )
         })?;
         Ok(())
+    }
+
+    /// Writes the guest code (`.bin`), the SPIR-V the driver rejected (`.spv`), and the error
+    /// (`.err.txt`) when `vkCreateComputePipelines` fails, so the module can be inspected offline.
+    fn dump_rejected_compute_pipeline(
+        &self,
+        code: &[u8],
+        spirv: &[u32],
+        err_msg: &str,
+    ) -> Result<(), String> {
+        let Some(dir) = self.shader_dump.as_ref().map(|t| &t.dir) else {
+            return Ok(());
+        };
+        let stem = format!("cs_{:016x}", fnv1a64(code));
+        std::fs::create_dir_all(dir).map_err(|err| {
+            format!(
+                "failed to create failed-shader dump dir `{}`: {err}",
+                dir.display()
+            )
+        })?;
+        let bin_path = dir.join(format!("{stem}.bin"));
+        std::fs::write(&bin_path, code)
+            .map_err(|err| format!("failed to write `{}`: {err}", bin_path.display()))?;
+        let spv_path = dir.join(format!("{stem}.spv"));
+        let spv: Vec<u8> = spirv.iter().flat_map(|w| w.to_le_bytes()).collect();
+        std::fs::write(&spv_path, spv)
+            .map_err(|err| format!("failed to write `{}`: {err}", spv_path.display()))?;
+        let err_path = dir.join(format!("{stem}.err.txt"));
+        std::fs::write(
+            &err_path,
+            format!(
+                "stage=cs
+tag=vkCreateComputePipelines
+error={err_msg}
+"
+            ),
+        )
+        .map_err(|err| format!("failed to write `{}`: {err}", err_path.display()))
     }
 
     fn dump_translated_compute_shader(
@@ -3773,8 +3844,17 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         }
         let (ssbo_readbacks, image_readbacks) = match reply_rx.recv() {
             Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                self.last_vk_error = Some(e.to_string());
+            Ok(Err(failure)) => {
+                let err_msg = failure.err.to_string();
+                let dumped = failure.rejected_spirv.as_deref().map_or(Ok(()), |spirv| {
+                    self.dump_rejected_compute_pipeline(&code, spirv, &err_msg)
+                });
+                if let Err(io_err) = dumped {
+                    self.failed_shader_dump_errors =
+                        self.failed_shader_dump_errors.saturating_add(1);
+                    self.last_failed_shader_dump_error = Some(io_err);
+                }
+                self.last_vk_error = Some(err_msg);
                 return Err(GpuExecError::InvalidSurface("vk_compute_dispatch_failed"));
             }
             Err(_) => {
@@ -6407,6 +6487,66 @@ mod tests {
         let err_txt = std::fs::read_to_string(dump_dir.join(format!("{stem}.err.txt"))).unwrap();
         assert!(err_txt.contains("stage=cs"), "err_txt={err_txt}");
         assert!(err_txt.contains("isa=Ampere"), "err_txt={err_txt}");
+        let _ = std::fs::remove_dir_all(&dump_dir);
+    }
+
+    #[test]
+    fn compute_pipeline_create_failure_returns_and_dumps_rejected_spirv() {
+        // A module that reaches pipeline creation but is rejected there must come back from the
+        // worker with its SPIR-V, and the sink dumps `.bin` + `.spv` + `.err.txt` for it.
+        let dump_dir = std::env::temp_dir().join(format!(
+            "viberden_cs_pipeline_reject_dump_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dump_dir);
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
+            validation: false,
+            ..VkKeplerComputeSinkConfig::default()
+        });
+        sink.set_failed_shader_dump_dir(Some(dump_dir.clone()));
+        let bad_spirv = vec![0xDEAD_BEEFu32, 1, 2, 3, 4]; // invalid magic -> pipeline creation fails
+        let req = Box::new(WorkerDispatchReq {
+            spirv: bad_spirv.clone(),
+            grid: [1, 1, 1],
+            ubos: Vec::new(),
+            ssbos: Vec::new(),
+            shared_ssbos: Vec::new(),
+            storage_images: Vec::new(),
+            sampled_textures: Vec::new(),
+        });
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sink.ensure_worker()
+            .unwrap()
+            .send(ComputeWorkerMsg::Dispatch {
+                req,
+                reply: reply_tx,
+            })
+            .unwrap();
+        let Err(failure) = reply_rx.recv().unwrap() else {
+            panic!("invalid SPIR-V must fail pipeline creation");
+        };
+        assert_eq!(
+            failure.rejected_spirv.as_deref(),
+            Some(bad_spirv.as_slice())
+        );
+
+        let code = [0x11u8; 16];
+        sink.dump_rejected_compute_pipeline(&code, &bad_spirv, &failure.err.to_string())
+            .unwrap();
+        let stem = format!("cs_{:016x}", fnv1a64(&code));
+        assert_eq!(
+            std::fs::read(dump_dir.join(format!("{stem}.bin"))).unwrap(),
+            code
+        );
+        let spv = std::fs::read(dump_dir.join(format!("{stem}.spv"))).unwrap();
+        assert_eq!(spv.len(), 20);
+        assert_eq!(&spv[..4], &0xDEAD_BEEFu32.to_le_bytes());
+        let err_txt = std::fs::read_to_string(dump_dir.join(format!("{stem}.err.txt"))).unwrap();
+        assert!(
+            err_txt.contains("tag=vkCreateComputePipelines"),
+            "err_txt={err_txt}"
+        );
+        assert!(err_txt.contains("invalid magic"), "err_txt={err_txt}");
         let _ = std::fs::remove_dir_all(&dump_dir);
     }
 

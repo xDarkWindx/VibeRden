@@ -7664,7 +7664,13 @@ fn fetch_stage_cbufs_with_counter(
         if read_usize > 0
             && let Some(dst) = data.get_mut(..read_usize)
         {
-            bus.read_gpu(bound.address, dst)?;
+            // The bound size may run past the guest's mapping; those bytes read as zero.
+            let zeroed = bus.read_gpu_zero_unmapped(bound.address, dst)?;
+            if zeroed > 0
+                && let Some(c) = zero_cbuf_counter
+            {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
         }
         out.push((stage, cbuf.binding, data));
     }
@@ -20506,6 +20512,45 @@ mod tests {
             .unwrap();
             assert_eq!(dyn_cbufs[0].2.len(), usize::try_from(oversized).unwrap());
         }
+    }
+
+    #[test]
+    fn dynamic_cbuf_bound_past_its_mapping_reads_zero_for_unmapped_pages() {
+        // FE binds 64 KiB dynamic cbufs whose backing ends earlier: the GPU reads zero there.
+        let mut bus = SparseBus::default();
+        let cb_va = 0x4000u64;
+        bus.map_zero(cb_va, 0x1000);
+        bus.write_words(cb_va, &[0x1234_5678]);
+        bus.write_words(cb_va + 0xFFC, &[0xDEAD_BEEF]);
+        let binding = [CbufBinding {
+            binding: 2,
+            descriptor_binding: 514,
+            max_byte_offset: 0x10,
+        }];
+        let mut cbufs = [None; 18];
+        cbufs[2] = Some(Maxwell3dConstBufferBinding {
+            address: GpuVAddr::new(cb_va),
+            size: 0x10000,
+        });
+        let counter = std::sync::atomic::AtomicU64::new(0);
+        let mut out = Vec::new();
+        super::fetch_stage_cbufs_with_counter(
+            ShaderStage::Fragment,
+            &binding,
+            1u32 << 2,
+            &cbufs,
+            None,
+            &mut bus,
+            &mut out,
+            Some(&counter),
+        )
+        .unwrap();
+        let data = &out[0].2;
+        assert_eq!(data.len(), 0x10000);
+        assert_eq!(&data[0..4], &0x1234_5678u32.to_le_bytes());
+        assert_eq!(&data[0xFFC..0x1000], &0xDEAD_BEEFu32.to_le_bytes());
+        assert!(data[0x1000..].iter().all(|&b| b == 0));
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

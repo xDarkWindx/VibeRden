@@ -750,7 +750,13 @@ fn fetch_compute_cbufs_with_counter(
         if read_len > 0
             && let Some(dst) = data.get_mut(..read_len)
         {
-            bus.read_gpu(cb.address, dst)?;
+            // The bound size may run past the guest's mapping; those bytes read as zero.
+            let zeroed = bus.read_gpu_zero_unmapped(cb.address, dst)?;
+            if zeroed > 0
+                && let Some(c) = zero_cbuf_counter.as_deref_mut()
+            {
+                *c = c.saturating_add(1);
+            }
         }
         out.push((ShaderStage::Compute, slot, data));
     }

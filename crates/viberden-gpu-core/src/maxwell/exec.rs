@@ -184,6 +184,43 @@ pub trait GpuMemoryBus {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError>;
     /// Writes `src` bytes starting at `gpu_va`.
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError>;
+
+    /// Reads like [`Self::read_gpu`], but GPU pages that are not mapped read as zero instead of
+    /// failing, as the GPU memory manager does for unmapped VA (Vibeden `ReadBlockImpl`).
+    ///
+    /// Used where the guest binds a window larger than the memory it backs (a constant buffer
+    /// bound at its full size) and only the mapped part is ever addressed. Returns how many bytes
+    /// were zero-filled; any error other than an unmapped page still fails.
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        const GPU_PAGE: u64 = 0x1000;
+        match self.read_gpu(gpu_va, dst) {
+            Err(GpuExecError::UnmappedGpuVa { .. }) => {}
+            other => return other.map(|()| 0),
+        }
+        let mut zeroed = 0u64;
+        let mut va = gpu_va.get();
+        let mut rest = dst;
+        while !rest.is_empty() {
+            let to_page_end = GPU_PAGE.wrapping_sub(va % GPU_PAGE);
+            let chunk = usize::try_from(to_page_end).unwrap_or(usize::MAX).min(rest.len());
+            let (head, tail) = rest.split_at_mut(chunk);
+            match self.read_gpu(GpuVAddr::new(va), head) {
+                Ok(()) => {}
+                Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                    head.fill(0);
+                    zeroed = zeroed.saturating_add(head.len() as u64);
+                }
+                Err(err) => return Err(err),
+            }
+            va = va.wrapping_add(head.len() as u64);
+            rest = tail;
+        }
+        Ok(zeroed)
+    }
     /// Increments Host1x syncpoint `id` by 1.
     fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError>;
     /// Returns the deterministic GPU timestamp in nanoseconds.

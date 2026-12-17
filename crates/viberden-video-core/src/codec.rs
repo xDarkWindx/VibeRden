@@ -210,6 +210,10 @@ mod tests {
             [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]
         );
         assert_eq!(to_annex_b(&[0, 0, 1, 0x65]), [0, 0, 1, 0x65]);
+        // A 3-byte start code is kept even where it would also parse as a 256-byte length.
+        let mut three = vec![0, 0, 1, 0];
+        three.extend_from_slice(&[7; 256]);
+        assert_eq!(to_annex_b(&three), three);
         // A unit longer than the data, a zero length, or a short tail leaves the input alone.
         assert_eq!(to_annex_b(&[0, 0, 0, 9, 0x65]), [0, 0, 0, 9, 0x65]);
         assert_eq!(to_annex_b(&[0, 0, 0, 0, 0x65]), [0, 0, 0, 0, 0x65]);

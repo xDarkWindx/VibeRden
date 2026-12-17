@@ -338,7 +338,8 @@ impl VideoSession {
 
     /// `Start` (cmd `6`): also resumes after Flush, and succeeds when already running.
     pub fn start(&mut self) -> Result<(), VideoError> {
-        if self.decoder.is_none() || self.config.is_none() || self.images.is_empty() {
+        // `config` and `decoder` are set together by `configure`.
+        if self.config.is_none() || self.images.is_empty() {
             return Err(VideoError::InvalidState);
         }
         self.started = true;
@@ -357,7 +358,7 @@ impl VideoSession {
         effects: &mut Effects,
     ) -> Result<u64, VideoError> {
         let config = self.config.ok_or(VideoError::InvalidState)?;
-        if !self.started || self.decoder.is_none() {
+        if !self.started {
             return Err(VideoError::InvalidState);
         }
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -467,7 +468,8 @@ impl VideoSession {
     /// `Flush` (cmd `8`): drops queued input and decoded pictures; outputs the client has not
     /// fetched give their images back to the decoder.
     pub fn flush(&mut self) -> Result<(), VideoError> {
-        if !self.started || self.config.is_none() {
+        // Running implies configured.
+        if !self.started {
             return Err(VideoError::InvalidState);
         }
         for record in std::mem::take(&mut self.outputs) {
@@ -501,7 +503,7 @@ impl VideoSession {
     /// `Stop` (cmd `207`): ends decoding and reaches every fence handed out; the client then
     /// owns every image.
     pub fn stop(&mut self) -> Result<Effects, VideoError> {
-        if self.config.is_none() || self.decoder.is_none() {
+        if self.config.is_none() {
             return Err(VideoError::InvalidState);
         }
         self.drop_stream();
@@ -516,7 +518,7 @@ impl VideoSession {
         let mut effects = Effects::default();
         if self.syncpoint.is_some() {
             let missing = self.next_completion.wrapping_sub(self.syncpoint_value);
-            if missing < 0x8000_0000 {
+            if reached(self.next_completion, self.syncpoint_value) {
                 effects.syncpoint_increments = missing;
                 self.syncpoint_value = self.next_completion;
                 self.counters.fences_completed_on_stop = self
@@ -576,9 +578,10 @@ impl VideoSession {
                 .iter()
                 .enumerate()
                 .filter(|(_, i)| i.with_decoder)
-                // Earliest completion first; images whose fence is already reached (released
-                // after an end of stream) come first and are filled without an increment.
-                .min_by_key(|(_, i)| i.completion.wrapping_sub(base) ^ 0x8000_0000)
+                // Earliest completion first. An image released after an end of stream has a fence equal
+                // to the current value (distance 0) and is filled first, without an increment; images
+                // never wait strictly behind the syncpoint, so the plain distance orders them.
+                .min_by_key(|(_, i)| i.completion.wrapping_sub(base))
                 .map(|(pos, _)| pos)
             else {
                 return Ok(());
@@ -736,5 +739,20 @@ impl ConfigureFailure {
             error: VideoError::NotImplemented,
             reason,
         }
+    }
+}
+
+#[cfg(test)]
+mod reached_tests {
+    use super::reached;
+
+    #[test]
+    fn reached_is_wrapping_half_range_order() {
+        assert!(reached(5, 5));
+        assert!(reached(6, 5));
+        assert!(!reached(5, 6));
+        assert!(reached(2, u32::MAX));
+        assert!(reached(0x7FFF_FFFF, 0));
+        assert!(!reached(0x8000_0000, 0));
     }
 }

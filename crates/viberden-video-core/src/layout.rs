@@ -63,7 +63,8 @@ impl ImageLayout {
         let (w, h, count64) = (u64::from(width), u64::from(height), u64::from(count));
         match kind {
             1 => {
-                if width < 2 || height < 2 || (width | height) & 1 != 0 {
+                // Dimensions are at least 1, so even ones are at least 2.
+                if width & 1 != 0 || height & 1 != 0 {
                     return None;
                 }
                 let pitch = align_up(w, 256);
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(rows.image_bytes, 512 * 20 + 512 * 12);
         assert!(ImageLayout::from_preference(&pref(1, 7, 10), 1).is_none());
         assert!(ImageLayout::from_preference(&pref(1, 8, 9), 1).is_none());
+        assert!(ImageLayout::from_preference(&pref(1, 7, 9), 1).is_none());
     }
 
     #[test]

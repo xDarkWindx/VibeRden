@@ -73,16 +73,11 @@ impl Yuv709Table {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "clamped to 0..255 first"
+        reason = "float to int `as` saturates to 0..=255 and maps NaN to 0, which is the clamp"
     )]
     fn channel(value: f32) -> u8 {
-        if value.is_nan() || value <= 0.0 {
-            0
-        } else if value >= 255.0 {
-            255
-        } else {
-            (f64::from(value) + 0.5) as u8
-        }
+        // Round half up, as Vibeden's `lround` with clamping; the f64 sum is exact for f32.
+        (f64::from(value) + 0.5) as u8
     }
 
     /// Converts one pixel to RGBA.
@@ -401,6 +396,67 @@ mod tests {
         );
         assert_eq!(px(&linear, 1, 1), [255, 255, 255, 255]);
         assert_eq!(px(&linear, 5, 3), [0; 4]);
+    }
+
+    #[test]
+    fn every_chroma_row_and_column_lands_in_place() {
+        // 6x6: three chroma rows of three samples each.
+        let target = layout(1, 6, 6);
+        let ImageFormat::Nv12 { chroma_offset, .. } = target.format else {
+            panic!("nv12")
+        };
+        let c = chroma_offset as usize;
+        let u: Vec<u8> = (10..19).collect();
+        let v: Vec<u8> = (20..29).collect();
+        let planar = yuv(6, 6, vec![1; 36], u.clone(), v.clone(), false);
+        let image = write_picture(&planar, &target, &mut ConvertScratch::default()).unwrap();
+        for row in 0..3 {
+            let at = c + row * 256;
+            let expect: Vec<u8> = (0..3)
+                .flat_map(|i| [u[row * 3 + i], v[row * 3 + i]])
+                .collect();
+            assert_eq!(
+                &image[at..at + 7],
+                &[expect.as_slice(), &[0]].concat()[..],
+                "row {row}"
+            );
+        }
+        let uv: Vec<u8> = (30..48).collect();
+        let interleaved = Picture {
+            planes: PicturePlanes::Nv12 {
+                y: vec![1; 36],
+                uv: uv.clone(),
+            },
+            ..planar.clone()
+        };
+        let image = write_picture(&interleaved, &target, &mut ConvertScratch::default()).unwrap();
+        for row in 0..3 {
+            let at = c + row * 256;
+            assert_eq!(&image[at..at + 6], &uv[row * 6..row * 6 + 6], "row {row}");
+            assert_eq!(image[at + 6], 0);
+        }
+        // RGBA: chroma pairs of an NV12 picture are read per column.
+        let rgba = layout(5, 32, 8);
+        let mut uv = [128_u8; 2 * 4 * 2];
+        uv[2] = 102; // column pair 1: Cb
+        uv[3] = 240; // column pair 1: Cr
+        let red = Picture {
+            width: 4,
+            height: 2,
+            full_range: false,
+            submission_id: 0,
+            planes: PicturePlanes::Nv12 {
+                y: vec![63; 8],
+                uv: uv[..4].to_vec(),
+            },
+        };
+        let linear = unswizzle(
+            &rgba,
+            &write_picture(&red, &rgba, &mut ConvertScratch::default()).unwrap(),
+        );
+        assert_eq!(px(&linear, 0, 0), [55, 55, 55, 255]);
+        assert_eq!(px(&linear, 2, 1), [255, 1, 0, 255]);
+        assert_eq!(px(&linear, 3, 0), [255, 1, 0, 255]);
     }
 
     #[test]

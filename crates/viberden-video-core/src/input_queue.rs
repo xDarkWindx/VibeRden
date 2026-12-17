@@ -207,6 +207,15 @@ mod tests {
         fill(&mut queue, 24);
         assert_eq!(queue.submit(vec![9], 7, false, 1 << 20).accepted, None);
         assert!(queue.submit(vec![8], 7, false, 1 << 20).promoted_held);
+        // Only the timestamp, or only the EOS flag, differing also counts.
+        queue.clear();
+        fill(&mut queue, 24);
+        assert_eq!(queue.submit(vec![9], 7, false, 1 << 20).accepted, None);
+        assert!(queue.submit(vec![9], 8, false, 1 << 20).promoted_held);
+        queue.clear();
+        fill(&mut queue, 24);
+        assert_eq!(queue.submit(vec![9], 7, false, 1 << 20).accepted, None);
+        assert!(queue.submit(vec![9], 7, true, 1 << 20).promoted_held);
     }
 
     #[test]

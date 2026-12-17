@@ -81,6 +81,7 @@ impl StreamDecoder for FakeDecoder {
 struct FakeBackend {
     delay: usize,
     refuse_extradata: bool,
+    fail_plain: bool,
     calls: Arc<Mutex<Calls>>,
 }
 
@@ -100,6 +101,9 @@ impl VideoBackend for FakeBackend {
         }
         if self.refuse_extradata && !extradata.is_empty() {
             return Err(BackendError::InvalidData("extradata".into()));
+        }
+        if self.fail_plain && extradata.is_empty() {
+            return Err(BackendError::Unavailable("plain".into()));
         }
         Ok(Box::new(FakeDecoder {
             delay: self.delay,
@@ -680,11 +684,18 @@ fn h264_input_is_rewritten_to_annex_b() {
     session.start().unwrap();
     let mut effects = Effects::default();
     session
-        .submit(&[0, 0, 0, 1, 0x65], 0, false, TM, &|_| true, &mut effects)
+        .submit(
+            &[0, 0, 0, 2, 0xAB, 0xCD],
+            0,
+            false,
+            TM,
+            &|_| true,
+            &mut effects,
+        )
         .unwrap();
     assert_eq!(
         backend.calls.lock().unwrap().packets,
-        [vec![0, 0, 0, 1, 0x65]]
+        [vec![0, 0, 0, 1, 0xAB, 0xCD]]
     );
 }
 
@@ -732,4 +743,228 @@ fn an_avcc_record_reaches_the_decoder_as_annex_b() {
         backend.calls.lock().unwrap().opened,
         [(Codec::H264, vec![0, 0, 0, 1, 0x67, 0xA, 0, 0, 0, 1, 0x68])]
     );
+}
+
+#[test]
+fn other_codecs_get_their_packets_unchanged() {
+    let mut rig = Rig::new(1);
+    rig.session.start().unwrap();
+    rig.submit(&[0, 0, 0, 2, 0xAB, 0xCD], 0).unwrap();
+    assert_eq!(
+        rig.backend.calls.lock().unwrap().packets,
+        [vec![0, 0, 0, 2, 0xAB, 0xCD]]
+    );
+}
+
+#[test]
+fn sizes_at_the_limits_are_accepted() {
+    // Input capacity equal to the work memory, and a packet of exactly the capacity.
+    let backend = FakeBackend::default();
+    let mut session = VideoSession::new();
+    session
+        .initialize(
+            VideoInit {
+                memory_size: 0x1000,
+                codec: 1,
+            },
+            0x1000,
+        )
+        .unwrap();
+    assert!(!session.configured());
+    session.configure(config(), b"video/av1", &backend).unwrap();
+    assert!(session.configured());
+    // A larger image than the stream is fine.
+    let mut alloc = || Some((SYNCPOINT, 0));
+    let big = ImageTarget {
+        layout: nv12_layout(8, 4),
+        address: 0,
+    };
+    session.register_image(1, big, &mut alloc).unwrap();
+    session.start().unwrap();
+    let mut effects = Effects::default();
+    assert_eq!(
+        session.submit(&[1; 0x1000], 0, false, 0x1000, &|_| true, &mut effects),
+        Ok(0x1000)
+    );
+    assert_eq!(effects.writes.len(), 1);
+}
+
+#[test]
+fn configure_reports_both_backend_failures() {
+    let backend = FakeBackend {
+        refuse_extradata: true,
+        fail_plain: true,
+        ..FakeBackend::default()
+    };
+    let mut session = VideoSession::new();
+    session
+        .initialize(
+            VideoInit {
+                memory_size: TM,
+                codec: 0,
+            },
+            TM,
+        )
+        .unwrap();
+    let failure = session
+        .configure(config(), &[0, 0, 0, 1, 0x67, 0x42], &backend)
+        .unwrap_err();
+    assert_eq!(failure.error, VideoError::NotImplemented);
+    assert!(
+        failure.reason.contains("extradata") && failure.reason.contains("; without extradata: "),
+        "{}",
+        failure.reason
+    );
+    let single = session
+        .configure(config(), b"video/hevc", &backend)
+        .unwrap_err();
+    assert!(
+        !single.reason.contains("without extradata"),
+        "{}",
+        single.reason
+    );
+    assert_eq!(crate::backend::NoBackend.name(), "none");
+    assert!(
+        crate::backend::NoBackend
+            .open(Codec::Vp9, &[])
+            .unwrap_err()
+            .to_string()
+            .contains("VP9")
+    );
+}
+
+#[test]
+fn timestamps_above_32_bits_of_nanoseconds_reach_the_high_word() {
+    let mut rig = Rig::new(1);
+    rig.session.start().unwrap();
+    // 5 s in microseconds is 5e9 ns: past 2^32.
+    rig.submit(&[1], 5_000_000).unwrap();
+    let record = rig.output().unwrap();
+    let ns: u64 = 5_000_000_000;
+    assert_eq!(
+        (record[6], record[7]),
+        ((ns & 0xFFFF_FFFF) as u32, (ns >> 32) as u32)
+    );
+}
+
+#[test]
+fn a_reached_image_is_filled_before_a_pending_one() {
+    let mut rig = Rig::with_backend(
+        FakeBackend {
+            delay: 1,
+            ..FakeBackend::default()
+        },
+        2,
+    );
+    rig.session.start().unwrap();
+    rig.submit(&[1], 0).unwrap();
+    rig.submit(&[2], 1).unwrap();
+    rig.submit(&[], 2).unwrap();
+    // Both images hold output (the second with the end of stream); the client owns them.
+    assert_eq!(
+        rig.drain_outputs().iter().map(|o| o.1).collect::<Vec<_>>(),
+        [0, 1]
+    );
+    // After the end: image 10 completes at once and goes back to the decoder.
+    let reached_fence = rig.release(10).unwrap();
+    assert!(rig.reached(reached_fence));
+    // A new stream starts (its first picture still in the decoder); image 11 comes back
+    // with a pending fence.
+    rig.submit(&[3], 3).unwrap();
+    let pending = rig.release(11).unwrap();
+    assert!(!rig.reached(pending));
+    let before = rig.syncpoint;
+    rig.submit(&[4], 4).unwrap();
+    rig.submit(&[5], 5).unwrap();
+    // Picture 3 goes to the reached image without an increment, picture 4 to the pending one.
+    assert_eq!(&rig.writes[rig.writes.len() - 2..], &[(10, 3), (11, 4)]);
+    assert_eq!(rig.syncpoint, before.wrapping_add(1));
+    assert!(rig.reached(pending));
+}
+
+#[test]
+fn pending_work_resumes_when_the_release_fence_passes() {
+    let mut rig = Rig::new(1);
+    assert!(!rig.session.has_pending_work());
+    rig.session.start().unwrap();
+    assert!(!rig.session.has_pending_work());
+    rig.submit(&[1], 0).unwrap();
+    rig.output().unwrap();
+    let gpu = Cell::new(false);
+    let client = Fence {
+        syncpoint: 3,
+        value: 1,
+    };
+    let reached = |f: Fence| f != client || gpu.get();
+    rig.release_with(10, Some(client), &reached).unwrap();
+    let mut effects = Effects::default();
+    rig.session
+        .submit(&[2], 0, false, TM, &reached, &mut effects)
+        .unwrap();
+    assert_eq!(effects.writes, []);
+    assert!(rig.session.has_pending_work());
+    // Nothing to do while the fence has not passed.
+    rig.session
+        .resume_after_release(&reached, &mut effects)
+        .unwrap();
+    assert_eq!(effects.writes, []);
+    gpu.set(true);
+    rig.session
+        .resume_after_release(&reached, &mut effects)
+        .unwrap();
+    assert_eq!(effects.writes.len(), 1);
+    assert_eq!(effects.syncpoint_increments, 1);
+    assert!(!rig.session.has_pending_work());
+    // A decoded picture waiting for an image is pending work too.
+    let mut rig = Rig::with_backend(
+        FakeBackend {
+            delay: 0,
+            ..FakeBackend::default()
+        },
+        1,
+    );
+    rig.session.start().unwrap();
+    rig.submit(&[1], 0).unwrap();
+    rig.submit(&[2], 0).unwrap();
+    assert!(rig.session.has_pending_work());
+    // Stopped: nothing is pending, whatever is queued.
+    let stopped = rig.session.stop().unwrap();
+    rig.apply(stopped);
+    assert!(!rig.session.has_pending_work());
+    let mut effects = Effects::default();
+    rig.session
+        .resume_after_release(&|_| true, &mut effects)
+        .unwrap();
+    assert_eq!(effects, Effects::default());
+}
+
+#[test]
+fn old_timestamps_are_forgotten_past_the_limit() {
+    // A decoder that holds every picture until the end, like hidden frames never output.
+    let mut rig = Rig::with_backend(
+        FakeBackend {
+            delay: 1000,
+            ..FakeBackend::default()
+        },
+        1,
+    );
+    rig.session.start().unwrap();
+    for i in 0..70_u64 {
+        rig.submit(&[1], 1000 + i).unwrap();
+    }
+    rig.submit(&[], 9999).unwrap();
+    let mut stamps = Vec::new();
+    while let Ok(record) = rig.output() {
+        stamps.push(u64::from(record[6]) | (u64::from(record[7]) << 32));
+        rig.release(10).unwrap();
+    }
+    assert_eq!(stamps.len(), 70);
+    // The six oldest ids fell out of the 64-entry map and take the end-of-stream input's time.
+    assert!(
+        stamps[..6].iter().all(|&t| t == 9_999_000),
+        "{:?}",
+        &stamps[..8]
+    );
+    assert_eq!(stamps[6], 1_006_000);
+    assert_eq!(stamps[69], 1_069_000);
 }

@@ -1204,6 +1204,58 @@ impl PageLedger {
         Ok(self.read_record_or_default(page).to_snapshot())
     }
 
+    /// Protection states of pages `[start, start + count)` as maximal `(first, count, state)` runs.
+    ///
+    /// Unallocated chunks hold default records and are reported a chunk at a time, so a range
+    /// over untouched DRAM costs its number of chunks, not its number of pages.
+    pub fn protection_state_runs(
+        &self,
+        start: PageIndex,
+        count: u64,
+    ) -> Result<Vec<(PageIndex, u64, PageProtectionState)>, PageLedgerError> {
+        let mut out: Vec<(PageIndex, u64, PageProtectionState)> = Vec::new();
+        if count == 0 {
+            return Ok(out);
+        }
+        let end = start.get().saturating_add(count);
+        self.validate_page(PageIndex::new(end.saturating_sub(1)))?;
+        let mut push = |first: u64, n: u64, state: PageProtectionState| {
+            if let Some(last) = out.last_mut()
+                && last.0.get().saturating_add(last.1) == first
+                && last.2 == state
+            {
+                last.1 = last.1.saturating_add(n);
+            } else {
+                out.push((PageIndex::new(first), n, state));
+            }
+        };
+        let mut page = start.get();
+        while page < end {
+            let chunk_base = page.saturating_sub(page % CHUNK_PAGES_U64);
+            let chunk_end = chunk_base.saturating_add(CHUNK_PAGES_U64).min(end);
+            let chunk = usize::try_from(page / CHUNK_PAGES_U64)
+                .ok()
+                .and_then(|idx| self.chunks.get(idx))
+                .and_then(Option::as_ref);
+            if let Some(chunk) = chunk {
+                for p in page..chunk_end {
+                    let state = usize::try_from(p.saturating_sub(chunk_base))
+                        .ok()
+                        .and_then(|i| chunk.get(i))
+                        .copied()
+                        .unwrap_or_default()
+                        .protection_state;
+                    push(p, 1, state);
+                }
+            } else {
+                let state = PageRecord::default().protection_state;
+                push(page, chunk_end.saturating_sub(page), state);
+            }
+            page = chunk_end;
+        }
+        Ok(out)
+    }
+
     /// Returns the currently tracked protection permission for `host_page`.
     #[must_use]
     pub fn host_page_access(&self, host_page: HostPageIndex) -> HostPageAccess {
@@ -2982,6 +3034,57 @@ mod tests {
     };
 
     const PAGE: u64 = GUEST_PAGE_SIZE;
+
+    #[test]
+    fn protection_state_runs_coalesce_untouched_chunks_and_split_at_armed_pages() {
+        let chunk = PAGE_LEDGER_CHUNK_PAGES as u64;
+        let total = chunk * 4;
+        let host_4k = HostPageSize::new(PAGE).unwrap();
+        let mut ledger = PageLedger::new(total, host_4k, PageRewatchConfig::Always).unwrap();
+        let untracked = PageProtectionState::Untracked;
+        assert_eq!(
+            ledger
+                .protection_state_runs(PageIndex::new(5), total - 5)
+                .unwrap(),
+            [(PageIndex::new(5), total - 5, untracked)]
+        );
+        let armed_page = chunk + 7;
+        let _ = ledger
+            .watch_write(
+                test_buf_owner(1),
+                GuestPAddr::new(armed_page * PAGE),
+                ByteLen::new(PAGE),
+            )
+            .unwrap();
+        let armed = ledger
+            .page_snapshot(PageIndex::new(armed_page))
+            .unwrap()
+            .protection_state;
+        assert_ne!(armed, untracked);
+        assert_eq!(
+            ledger
+                .protection_state_runs(PageIndex::new(0), total)
+                .unwrap(),
+            [
+                (PageIndex::new(0), armed_page, untracked),
+                (PageIndex::new(armed_page), 1, armed),
+                (
+                    PageIndex::new(armed_page + 1),
+                    total - armed_page - 1,
+                    untracked
+                ),
+            ]
+        );
+        assert!(
+            ledger
+                .protection_state_runs(PageIndex::new(0), total + 1)
+                .is_err()
+        );
+        assert_eq!(
+            ledger.protection_state_runs(PageIndex::new(3), 0).unwrap(),
+            []
+        );
+    }
 
     fn test_buf_owner(idx: u32) -> ResourceOwner {
         ResourceOwner::Buffer(BufferHandle::from_raw_parts(idx, 1).unwrap())

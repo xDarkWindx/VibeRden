@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::contract::{ShaderError, ShaderStage, TranslateConfig};
 use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, AmpereOpKind, classify};
+use crate::frontend::ampere::jump_table::IndirectBranch;
 use crate::frontend::ampere::lower::{
     AmpereLowerCtx, AmpereLowerOutput, BlockOriginSummary, CbufOrigin,
 };
@@ -42,11 +43,16 @@ enum CfgTerm {
         second: AmpereGuard,
         fall_pc: u32,
     },
+    Indirect {
+        reg: u8,
+        uniform: bool,
+    },
 }
 
 struct CfgBlock {
     body: Vec<AmpereInsn>,
     term: CfgTerm,
+    indirect: Vec<(u32, u32)>,
     control_insns: u32,
 }
 
@@ -67,7 +73,8 @@ pub(super) fn needs_general_cfg(insns: &[AmpereInsn], demote_to_helper_invocatio
             | AmpereOpKind::Break
             | AmpereOpKind::Call
             | AmpereOpKind::Ret
-            | AmpereOpKind::Brx => return true,
+            | AmpereOpKind::Brx
+            | AmpereOpKind::Trap => return true,
             AmpereOpKind::Exit => {
                 let second = insn.second_pred();
                 if !guard.is_always_true() || !second.is_always_true() {
@@ -127,9 +134,19 @@ fn is_skip_call(insns: &[AmpereInsn], idx: usize) -> bool {
         .is_some_and(|t| t == idx.saturating_add(2))
 }
 
-fn collect_leaders(insns: &[AmpereInsn]) -> BTreeSet<usize> {
+fn collect_leaders(
+    insns: &[AmpereInsn],
+    indirect_branches: &BTreeMap<u32, IndirectBranch>,
+) -> BTreeSet<usize> {
     let mut leaders = BTreeSet::new();
     leaders.insert(0);
+    for branch in indirect_branches.values() {
+        for &(_, target_idx) in &branch.targets {
+            if target_idx < insns.len() {
+                leaders.insert(target_idx);
+            }
+        }
+    }
     for (idx, insn) in insns.iter().enumerate() {
         if insn.guard().is_always_false() {
             continue;
@@ -145,7 +162,12 @@ fn collect_leaders(insns: &[AmpereInsn]) -> BTreeSet<usize> {
                     leaders.insert(idx.saturating_add(1));
                 }
             }
-            AmpereOpKind::Bsync | AmpereOpKind::Exit | AmpereOpKind::Kill | AmpereOpKind::Ret
+            AmpereOpKind::Bsync
+            | AmpereOpKind::Exit
+            | AmpereOpKind::Kill
+            | AmpereOpKind::Ret
+            | AmpereOpKind::Brx
+            | AmpereOpKind::Trap
                 if idx.saturating_add(1) < insns.len() =>
             {
                 leaders.insert(idx.saturating_add(1));
@@ -165,9 +187,10 @@ fn build_cfg(
     insns: &[AmpereInsn],
     stage: ShaderStage,
     demote: bool,
+    indirect_branches: &BTreeMap<u32, IndirectBranch>,
     budget: &mut IrPassBudget,
 ) -> Result<Vec<CfgBlock>, ShaderError> {
-    let leaders = collect_leaders(insns);
+    let leaders = collect_leaders(insns, indirect_branches);
     let mut state_to_pc: BTreeMap<StateKey, u32> = BTreeMap::new();
     let mut worklist: VecDeque<(u32, StateKey)> = VecDeque::new();
     let mut blocks: Vec<Option<CfgBlock>> = Vec::new();
@@ -215,6 +238,7 @@ fn build_cfg(
         blocks.push(Some(CfgBlock {
             body: Vec::new(),
             term: CfgTerm::Exit,
+            indirect: Vec::new(),
             control_insns: 0,
         }));
         *canonical_exit_pc = Some(pc);
@@ -224,6 +248,7 @@ fn build_cfg(
     while let Some((pc, (start_idx, mut barriers, mut call_stack))) = worklist.pop_front() {
         let mut idx = start_idx;
         let mut body = Vec::new();
+        let mut indirect = Vec::new();
         let mut control_insns = 0u32;
 
         let term = loop {
@@ -447,10 +472,60 @@ fn build_cfg(
                     };
                 }
                 AmpereOpKind::Brx => {
-                    return Err(ShaderError::UnsupportedFeature {
-                        offset: insn.offset,
-                        detail: "Ampere indirect BRX without resolved jump table",
-                    });
+                    let Some(branch) = indirect_branches.get(&insn.offset) else {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: insn.offset,
+                            detail: "Ampere indirect BRX without resolved jump table",
+                        });
+                    };
+                    control_insns = control_insns.saturating_add(1);
+                    let mut targets = Vec::with_capacity(branch.targets.len());
+                    for &(entry, target_idx) in &branch.targets {
+                        let target_pc = alloc_state(
+                            (target_idx, barriers.clone(), call_stack.clone()),
+                            &mut state_to_pc,
+                            &mut worklist,
+                            &mut blocks,
+                            insn.offset,
+                        )?;
+                        targets.push((entry, target_pc));
+                    }
+                    indirect = targets;
+                    break CfgTerm::Indirect {
+                        reg: branch.register,
+                        uniform: branch.uniform,
+                    };
+                }
+                AmpereOpKind::Trap => {
+                    // BPT.TRAP (op12 = 0x95C, mode = 4 in words[1]) halts execution on hardware.
+                    // Guarded traps terminate only the trap path while the safe path continues.
+                    if insn.words[1] != 4 {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: insn.offset,
+                            detail: "Ampere unsupported BPT mode (only BPT.TRAP supported)",
+                        });
+                    }
+                    control_insns = control_insns.saturating_add(1);
+                    if guard.is_always_true() {
+                        break CfgTerm::Exit;
+                    }
+                    let fall_idx = idx.saturating_add(1);
+                    let fall_pc = if fall_idx < insns.len() {
+                        alloc_state(
+                            (fall_idx, barriers, call_stack),
+                            &mut state_to_pc,
+                            &mut worklist,
+                            &mut blocks,
+                            insn.offset,
+                        )?
+                    } else {
+                        get_exit_pc(&mut canonical_exit_pc, &mut blocks, insn.offset)?
+                    };
+                    break CfgTerm::CondExit {
+                        guard,
+                        second: AmpereGuard::ALWAYS,
+                        fall_pc,
+                    };
                 }
                 AmpereOpKind::Exit => {
                     let second = insn.second_pred();
@@ -527,6 +602,7 @@ fn build_cfg(
             *slot = Some(CfgBlock {
                 body,
                 term,
+                indirect,
                 control_insns,
             });
         }
@@ -537,6 +613,7 @@ fn build_cfg(
         out.push(opt.unwrap_or(CfgBlock {
             body: Vec::new(),
             term: CfgTerm::Exit,
+            indirect: Vec::new(),
             control_insns: 0,
         }));
     }
@@ -613,6 +690,9 @@ fn propagate_block_origins(
             Some(CfgTerm::CondExit { fall_pc, .. } | CfgTerm::CondKill { fall_pc, .. }) => {
                 vec![fall_pc]
             }
+            Some(CfgTerm::Indirect { .. }) => cfg_blocks
+                .get(b_idx)
+                .map_or_default(|b| b.indirect.iter().map(|&(_, pc)| pc).collect()),
             _ => Vec::new(),
         };
         for succ in succs {
@@ -648,6 +728,7 @@ fn propagate_block_origins(
 pub(super) fn lower_general_cfg(
     header: &MaxwellHeader,
     insns: &[AmpereInsn],
+    indirect_branches: &BTreeMap<u32, IndirectBranch>,
     config: &TranslateConfig,
 ) -> Result<AmpereLowerOutput, ShaderError> {
     let mut budget = IrPassBudget::new(config.ir_visit_budget);
@@ -655,6 +736,7 @@ pub(super) fn lower_general_cfg(
         insns,
         header.stage,
         config.demote_to_helper_invocation,
+        indirect_branches,
         &mut budget,
     )?;
 
@@ -763,7 +845,7 @@ fn emit_cfg_program(
 
         let summary = ctx.take_block_origin_summary();
         summaries.push(summary);
-        emit_cfg_terminator(&mut ctx, cfg_blk.term, pc_local, switch_merge);
+        emit_cfg_terminator(&mut ctx, cfg_blk, pc_local, switch_merge);
     }
 
     // Switch merge -> loop continue -> loop header; loop merge -> Return.
@@ -793,13 +875,17 @@ fn emit_cfg_program(
     Ok((out, summaries, origin_missing))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "handles all structured CFG block terminators including BRX indirect dispatch"
+)]
 fn emit_cfg_terminator(
     ctx: &mut AmpereLowerCtx<'_>,
-    term: CfgTerm,
+    block: &CfgBlock,
     pc_local: LocalId,
     switch_merge: BlockId,
 ) {
-    match term {
+    match block.term {
         CfgTerm::Jump(dst) => {
             ctx.flush_dirty_locals();
             let dst_val = ctx.const_u32(dst);
@@ -939,6 +1025,45 @@ fn emit_cfg_terminator(
 
             ctx.program.push_block(join_blk);
             ctx.cur_block = join_blk;
+            ctx.emit(None, Inst::Branch(switch_merge));
+        }
+        CfgTerm::Indirect { reg, uniform } => {
+            let value = if uniform {
+                ctx.read_ur(reg)
+            } else {
+                ctx.read_u32(reg)
+            };
+            ctx.flush_dirty_locals();
+            let mut next_pc = ctx.const_u32(u32::MAX);
+            for &(entry, target_pc) in &block.indirect {
+                let entry_val = ctx.const_u32(entry);
+                let pc_val = ctx.const_u32(target_pc);
+                let cond = ctx.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: value,
+                        rhs: entry_val,
+                    },
+                );
+                next_pc = ctx.emit(
+                    Some(IrType::U32),
+                    Inst::Select {
+                        cond,
+                        if_true: pc_val,
+                        if_false: next_pc,
+                        ty: IrType::U32,
+                    },
+                );
+            }
+            ctx.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: next_pc,
+                },
+            );
             ctx.emit(None, Inst::Branch(switch_merge));
         }
     }

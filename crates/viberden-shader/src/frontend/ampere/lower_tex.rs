@@ -697,16 +697,28 @@ impl AmpereLowerCtx<'_> {
         insn: &AmpereInsn,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
+        let bindless = insn.op12() == 0x370;
         let dest = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
-        let lod_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
-        let cbuf_byte_offset = insn.bits(40, 14).saturating_mul(4);
-        let bank = insn.bits(54, 5);
-        if bank >= MAX_UBOS_PER_STAGE {
-            return Err(ShaderError::UnsupportedFeature {
-                offset: insn.offset,
-                detail: "Ampere TXQ descriptor bank >= 32",
-            });
-        }
+        let dest_b = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
+        let src_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+
+        let (bank, cbuf_byte_offset, lod_reg) = if bindless {
+            let handle = self.read_u32(src_reg);
+            let origin = self.reg_origins.get(&src_reg).copied();
+            let (b, off) = self.resolve_cbuf_handle(handle, origin, insn.offset)?;
+            (b, off, src_reg.saturating_add(1))
+        } else {
+            let off = insn.bits(40, 14).saturating_mul(4);
+            let b = insn.bits(54, 5);
+            if b >= MAX_UBOS_PER_STAGE {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: insn.offset,
+                    detail: "Ampere TXQ descriptor bank >= 32",
+                });
+            }
+            (b, off, src_reg)
+        };
+
         let mask = insn.bits(72, 4);
         let lod = self.read_u32(lod_reg);
         let mut stored = 0u8;
@@ -733,7 +745,11 @@ impl AmpereLowerCtx<'_> {
                     },
                 )
             };
-            let target_reg = dest.saturating_add(stored);
+            let target_reg = if dest_b != REG_RZ && stored >= 2 {
+                dest_b.saturating_add(stored.saturating_sub(2))
+            } else {
+                dest.saturating_add(stored)
+            };
             if target_reg < REG_RZ {
                 self.write_u32(target_reg, val, guard);
             }

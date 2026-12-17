@@ -14,6 +14,7 @@ use crate::frontend::ampere::decode::{
     AmpereGuard, AmpereInsn, AmpereOpKind, Operand, OperandKind, PRED_PT, REG_RZ, UREG_URZ,
     classify, decode_instructions,
 };
+use crate::frontend::ampere::jump_table;
 use crate::header::MaxwellHeader;
 use crate::ir::pass::{IrPassBudget, MemoCache, trace_unique_cbuf_origin};
 use crate::ir::{
@@ -66,10 +67,12 @@ pub fn lower_ampere(
     code: &[u8],
     config: &TranslateConfig,
 ) -> Result<AmpereLowerOutput, ShaderError> {
-    let insns = decode_instructions(code)?;
+    let (raw_code, jump_entries) = jump_table::split_jump_tables(code);
+    let insns = decode_instructions(raw_code)?;
+    let indirect_branches = jump_table::indirect_branches(&insns, &jump_entries)?;
 
     if cfg::needs_general_cfg(&insns, config.demote_to_helper_invocation) {
-        return cfg::lower_general_cfg(header, &insns, config);
+        return cfg::lower_general_cfg(header, &insns, &indirect_branches, config);
     }
 
     let mut ctx = AmpereLowerCtx::new(header, config);
@@ -114,7 +117,7 @@ pub fn lower_ampere(
             }
             _ => {
                 // Control-flow ops should have taken general CFG path.
-                return cfg::lower_general_cfg(header, &insns, config);
+                return cfg::lower_general_cfg(header, &insns, &indirect_branches, config);
             }
         }
     }
@@ -1278,6 +1281,9 @@ impl<'a> AmpereLowerCtx<'a> {
             0x387 => return self.lower_stl(insn, guard),
             0x984 => return self.lower_lds(insn, guard),
             0x388 => return self.lower_sts(insn, guard),
+            0x83B => return self.lower_ldsm(insn, raw_guard),
+            0x23A => return self.lower_movm(insn, raw_guard),
+            0xFAE => return self.lower_ldgsts(insn, guard),
             0x38C => return self.lower_atoms(insn, guard),
             0xF8C => {
                 self.lower_atoms_popc(insn, guard);
@@ -1324,7 +1330,7 @@ impl<'a> AmpereLowerCtx<'a> {
             0xB66 | 0xF66 => return self.lower_tld(insn, guard),
             0xB63 | 0xF63 => return self.lower_tld4(insn, guard),
             0xB6C => return self.lower_txd(insn, guard),
-            0xB6F => return self.lower_txq(insn, guard),
+            0x370 | 0xB6F => return self.lower_txq(insn, guard),
             0xB69 => return self.lower_tmml(insn, guard),
             0xB97 => return self.lower_suld(insn, guard),
             0xB9B | 0xB9D => return self.lower_sust(insn, guard),

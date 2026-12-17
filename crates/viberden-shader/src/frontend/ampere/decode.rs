@@ -223,6 +223,7 @@ pub enum AmpereOpKind {
     Call,
     Ret,
     Brx,
+    Trap,
     Nop,
 }
 
@@ -265,10 +266,11 @@ pub const fn classify(op12: u32) -> AmpereOpInfo {
         0x944 => return cf(AmpereOpKind::Call),
         0x950 => return cf(AmpereOpKind::Ret),
         0x949 | 0x958 => return cf(AmpereOpKind::Brx),
+        0x95C => return cf(AmpereOpKind::Trap),
         0x348 | 0x748 | 0x948 | 0x918 | 0x91A => return cf(AmpereOpKind::Nop),
         // Exact pure vector instructions
         0x326 | 0x321 | 0xB82 | 0x805 | 0x301 | 0x822 | 0x3C2 | 0x919 | 0x803 | 0x804 | 0x81C
-        | 0x202 | 0x802 | 0xA02 | 0xC02 | 0x355 | 0x356 | 0x91C | 0x91F => {
+        | 0x202 | 0x802 | 0xA02 | 0xC02 | 0x355 | 0x356 | 0x91C | 0x91F | 0x23A => {
             return plain(true, false);
         }
         // Exact uniform datapath instructions

@@ -32,6 +32,10 @@ pub use contract::{
     ssbo_descriptor_binding, stage_binding_base, storage_image_descriptor_binding,
     texture_2d_descriptor_binding, validate_push_constant_layout,
 };
+pub use frontend::ampere::{
+    AmpereJumpTable, attach_jump_tables as attach_ampere_jump_tables,
+    discover_jump_tables as discover_ampere_jump_tables,
+};
 pub use header::{MAXWELL_HEADER_BYTES, MaxwellHeader, MaxwellSphType, PixelImap};
 pub use ir::{
     AtomicOp, AttrId, BarrierScope, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst,

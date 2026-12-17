@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 
 use viberden_shader::frontend::ampere::pack_instructions;
 use viberden_shader::{
-    GeometryOutputTopology, MaxwellHeader, PixelImap, ShaderCacheKey, ShaderError, ShaderIsa,
-    ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig, cbuf_descriptor_binding,
+    GeometryOutputTopology, MAXWELL_HEADER_BYTES, MaxwellHeader, PixelImap, ShaderCacheKey,
+    ShaderError, ShaderIsa, ShaderStage, ShaderUnknownOpcodePolicy, TranslateConfig,
+    attach_ampere_jump_tables, cbuf_descriptor_binding, discover_ampere_jump_tables,
     translate_ampere_compute_to_spirv, translate_ampere_to_spirv, translate_to_spirv,
     validate_spirv_structure,
 };
@@ -693,4 +694,506 @@ fn ampere_unknown_opcode_policy_and_cache_key_separation() {
     let k_ampere =
         ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &fs_hdr, &cfg_ampere);
     assert_ne!(k_maxwell, k_ampere);
+
+    // UnknownOpcode Display preserves backward-compatible prefix while surfacing op12
+    let err = translate_ampere_to_spirv(&stream, &exact_cfg).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("unknown Maxwell opcode"), "got: {msg}");
+    assert!(msg.contains("op12=0x0ff"), "got: {msg}");
+}
+
+// ---- Probe #25 Ampere gap tests: LDSM, MOVM, LDGSTS, BPT.TRAP, F2I (all widths), BRX/BRXU, TXQ.B ----
+
+const fn enc_ldsm(
+    dst: u8,
+    addr_reg: u8,
+    uniform_reg: Option<u8>,
+    offset: u32,
+    count_select: u32,
+    transpose: bool,
+    pred: u8,
+) -> [u32; 4] {
+    let ureg = match uniform_reg {
+        Some(u) => u as u32 & 0x3F,
+        None => 0,
+    };
+    let w1 = ureg | ((offset & 0x00FF_FFFF) << 8);
+    let w2 = ((count_select & 3) << 8)
+        | ((transpose as u32) << 14)
+        | ((uniform_reg.is_some() as u32) << 27);
+    [w0(0x83B, pred, false, dst, addr_reg), w1, w2, 0]
+}
+
+const fn enc_movm(dst: u8, src: u8) -> [u32; 4] {
+    [pt_w0(0x23A, dst, src), 0, 0, 0]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere LDGSTS instruction fields"
+)]
+const fn enc_ldgsts(
+    shared_reg: u8,
+    global_reg: u8,
+    global_imm12: i16,
+    shared_off_16b: i16,
+    width_code: u32,
+    enable_pred: u8,
+    enable_neg: bool,
+    promoted: bool,
+) -> [u32; 4] {
+    let g_imm = (global_imm12.cast_unsigned() as u32) & 0xFFF;
+    let s_imm = (shared_off_16b.cast_unsigned() as u32) & 0xFFFF;
+    let w1 = g_imm | (s_imm << 16);
+    let w2 = if promoted {
+        0x0810_0140
+            | ((width_code & 7) << 9)
+            | (1 << 12)
+            | (((enable_pred as u32) & 7) << 23)
+            | ((enable_neg as u32) << 26)
+    } else {
+        0x0C10_0000
+            | ((width_code & 7) << 9)
+            | (1 << 12)
+            | ((enable_neg as u32) << 6)
+            | (((enable_pred as u32) & 7) << 23)
+    };
+    [pt_w0(0xFAE, shared_reg, global_reg), w1, w2, 0]
+}
+
+const fn enc_bpt_trap(pred: u8, neg: bool) -> [u32; 4] {
+    // Matches live Probe #25 encoding 0x00000004_0000795c (with w2 = 0x00300000).
+    [w0(0x95C, pred, neg, 0, 0), 4, 0x0030_0000, 0]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere F2I register instruction fields"
+)]
+const fn enc_f2i_reg(
+    op12: u32,
+    dst: u8,
+    src_reg: u8,
+    dst_signed: bool,
+    dst_size: u32,
+    rounding: u32,
+    src_size: u32,
+    high_half: bool,
+) -> [u32; 4] {
+    let w1 = (src_reg as u32) | ((high_half as u32) << 28);
+    let w2 = (dst_signed as u32) << 8
+        | ((dst_size & 3) << 11)
+        | ((rounding & 3) << 14)
+        | (1 << 16)
+        | ((src_size & 3) << 20);
+    [pt_w0(op12, dst, 0), w1, w2, 0]
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test encoder mirrors all Ampere F2I cbuf instruction fields"
+)]
+const fn enc_f2i_cbuf(
+    op12: u32,
+    dst: u8,
+    bank: u32,
+    byte_off: u32,
+    dst_signed: bool,
+    dst_size: u32,
+    rounding: u32,
+    src_size: u32,
+) -> [u32; 4] {
+    let w1 = ((byte_off & 0xFFFF) << 6) | ((bank & 0x1F) << 22);
+    let w2 = (dst_signed as u32) << 8
+        | ((dst_size & 3) << 11)
+        | ((rounding & 3) << 14)
+        | (1 << 16)
+        | ((src_size & 3) << 20);
+    [pt_w0(op12, dst, 0), w1, w2, 0]
+}
+
+const fn enc_imnmx_imm(dst: u8, src: u8, imm: u32) -> [u32; 4] {
+    [pt_w0(0x817, dst, src), imm, 7 << 23, 0]
+}
+
+const fn enc_imad_imm(dst: u8, src: u8, imm: u32) -> [u32; 4] {
+    [pt_w0(0x824, dst, src), imm, 0x078E_00FF, 0]
+}
+
+const fn enc_ldc(dst: u8, offset_reg: u8, bank: u32, byte_off: u32) -> [u32; 4] {
+    let w1 = ((byte_off & 0xFFFF) << 6) | ((bank & 0x1F) << 22);
+    [pt_w0(0xB82, dst, offset_reg), w1, 4 << 9, 0]
+}
+
+const fn enc_brx(reg: u8, rel_bytes: i64) -> [u32; 4] {
+    let raw = rel_bytes.cast_unsigned();
+    let lo_bytes = raw.to_le_bytes();
+    let w1 = u32::from_le_bytes([lo_bytes[0], lo_bytes[1], lo_bytes[2], lo_bytes[3]]) & !3u32;
+    let hi = u32::from_le_bytes([lo_bytes[4], lo_bytes[5], lo_bytes[6], lo_bytes[7]]);
+    let w2 = (hi & 0x3_FFFF) | (7 << 23);
+    [pt_w0(0x949, 0, reg), w1, w2, 0]
+}
+
+const fn enc_brxu(ureg: u8, rel_bytes: i64) -> [u32; 4] {
+    let raw = rel_bytes.cast_unsigned();
+    let lo_bytes = raw.to_le_bytes();
+    let w1 = u32::from_le_bytes([lo_bytes[0], lo_bytes[1], lo_bytes[2], lo_bytes[3]]) & !3u32;
+    let hi = u32::from_le_bytes([lo_bytes[4], lo_bytes[5], lo_bytes[6], lo_bytes[7]]);
+    let w2 = (hi & 0x3_FFFF) | (7 << 23) | (1 << 27);
+    [pt_w0(0x958, 0, ureg & 0x3F), w1, w2, 0]
+}
+
+const fn enc_uisetp_lt_imm(dst_up: u8, src_ur: u8, imm: u32) -> [u32; 4] {
+    // UISETP.LT.U32 dst_up, UPT, src_ur, imm, UPT
+    let w2 = (1 << 12) | ((dst_up as u32 & 7) << 17) | (7 << 20) | (7 << 23) | (1 << 27);
+    [pt_w0(0x88C, 0, src_ur & 0x3F), imm, w2, 0]
+}
+
+const fn enc_usel_imm(dst_ur: u8, src_ur: u8, imm: u32, cond_up: u8) -> [u32; 4] {
+    let w2 = (((cond_up as u32) & 7) << 23) | (1 << 27);
+    [pt_w0(0x887, dst_ur & 0x3F, src_ur & 0x3F), imm, w2, 0]
+}
+
+const fn enc_ushf_l_imm(dst_ur: u8, src_ur: u8, shift: u32) -> [u32; 4] {
+    [
+        pt_w0(0x899, dst_ur & 0x3F, src_ur & 0x3F),
+        shift,
+        0x0800_063F,
+        0,
+    ]
+}
+
+const fn enc_txq_bindless(dst: u8, src_pair: u8, mask: u32) -> [u32; 4] {
+    [
+        pt_w0(0x370, dst, src_pair),
+        0x0800_0000,
+        0xFF | ((mask & 0xF) << 8),
+        0,
+    ]
+}
+
+#[test]
+fn ampere_ldsm_movm_and_ldgsts_compute_validate_with_spirv_val() {
+    let insns: &[[u32; 4]] = &[
+        // Global SSBO base pointer in UR4:UR5 -> R4:R5 (via c[24][0x00])
+        enc_uldc(4, 24, 0x00, 5),
+        [pt_w0(0xC02, 4, 0), 4, (0xF << 8) | (1 << 27), 0],
+        [pt_w0(0xC02, 5, 0), 5, (0xF << 8) | (1 << 27), 0],
+        // Uniform shared offset UR6 = 0x10
+        enc_umov_imm(6, 0x10),
+        // Shared base R2 = TID.X * 16
+        enc_s2r(2, 33),
+        enc_shf_l_imm(2, 2, 4, 255, false),
+        // Dynamic enable predicate P0 = (R2 < 256)
+        enc_isetp_imm(0, 2, 256, 1, false),
+        // LDGSTS.E.BYPASS.128 descriptor form with dynamic predicate P0
+        enc_ldgsts(2, 4, 16, 1, 6, 0, false, false),
+        // LDGSTS.E.BYPASS.64 promoted form with PT
+        enc_ldgsts(2, 4, -16, 2, 5, 7, false, true),
+        // LDGSTS.E.BYPASS.32 always-disabled (!PT) zero-fill path
+        enc_ldgsts(2, 4, 0, 3, 4, 7, true, false),
+        enc_bar_sync(),
+        // LDSM.16.M88.1 (1 matrix, normal)
+        enc_ldsm(8, 2, None, 0, 0, false, 7),
+        // LDSM.16.M88.2 (2 matrices, normal)
+        enc_ldsm(10, 2, None, 0x20, 1, false, 7),
+        // LDSM.16.M88.4.T (4 matrices, transposed + uniform offset UR6)
+        enc_ldsm(12, 2, Some(6), 0x40, 2, true, 7),
+        // MOVM.16.MT88
+        enc_movm(16, 8),
+        // Store result to SSBO
+        enc_stg_uniform(255, 16, 4, 0, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [32, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 0, &cfg).expect("LDSM/MOVM/LDGSTS CS");
+    assert!(res.resources.shared_mem_words > 0);
+    assert!(
+        res.resources
+            .ssbos
+            .iter()
+            .any(|s| s.cbuf_binding == 24 && s.cbuf_byte_offset == 0 && s.writable)
+    );
+    assert_spirv_val_passes("ampere_ldsm_movm_ldgsts", &res.spirv);
+
+    // Fail-closed: predicated LDSM must be rejected
+    let pred_ldsm = pack_instructions(&[enc_ldsm(8, 2, None, 0, 1, false, 0), enc_exit()]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&pred_ldsm, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+
+    // Fail-closed: misaligned LDGSTS global address pair must be rejected
+    let bad_ldgsts = pack_instructions(&[enc_ldgsts(2, 3, 0, 0, 6, 7, false, false), enc_exit()]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&bad_ldgsts, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
+#[test]
+fn ampere_bpt_trap_guarded_and_predicated_validate_with_spirv_val() {
+    let insns: &[[u32; 4]] = &[
+        // 0: ULDC.64 UR4:UR5, c[24][0x00]
+        enc_uldc(4, 24, 0x00, 5),
+        // 1: S2R R0, TID.X
+        enc_s2r(0, 33),
+        // 2: ISETP.LT.U32 P0, R0, 64
+        enc_isetp_imm(0, 0, 64, 1, false),
+        // 3: @P0 BRA safe (index 5 -> rel = +16)
+        enc_bra(16, 0, false),
+        // 4: BPT.TRAP (exact Probe #25 word 0x00000004_0000795C)
+        enc_bpt_trap(7, false),
+        // 5 (safe): ISETP.EQ.U32 P1, R0, 63
+        enc_isetp_imm(1, 0, 63, 2, false),
+        // 6: @P1 BPT.TRAP (predicated trap)
+        enc_bpt_trap(1, false),
+        // 7: STG [UR4 + 0], R0
+        enc_stg_uniform(255, 0, 4, 0, 4),
+        // 8: EXIT
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [64, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 0, &cfg).expect("BPT.TRAP compute");
+    assert_spirv_val_passes("ampere_bpt_trap", &res.spirv);
+
+    // Fail-closed: non-TRAP BPT mode (w1 != 4) must be rejected
+    let bad_bpt = pack_instructions(&[[pt_w0(0x95C, 0, 0), 1, 0, 0], enc_exit()]);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&bad_bpt, 0, &cfg),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
+#[test]
+fn ampere_f2i_all_source_and_destination_widths_validate_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns: &[[u32; 4]] = &[
+        // Seed F16, F32, and F64 source values
+        enc_mov32i(2, 0x3C00_4000), // packed F16 (2.0, 1.0)
+        enc_mov32i(3, 123.75f32.to_bits()),
+        enc_mov32i(4, 0x0000_0000), // F64 low (42.5 = 0x40454000_00000000)
+        enc_mov32i(5, 0x4045_4000), // F64 high
+        enc_umov_imm(2, 99.5f32.to_bits()),
+        // F16 -> S8, U8, S16, U16, S32, U32, S64, U64
+        enc_f2i_reg(0x305, 6, 2, true, 0, 0, 1, false),
+        enc_f2i_reg(0x305, 7, 2, false, 0, 1, 1, true),
+        enc_f2i_reg(0x305, 8, 2, true, 1, 2, 1, false),
+        enc_f2i_reg(0x305, 9, 2, false, 1, 3, 1, true),
+        enc_f2i_reg(0x305, 10, 2, true, 2, 0, 1, false),
+        enc_f2i_reg(0x305, 11, 2, false, 2, 3, 1, true),
+        enc_f2i_reg(0x311, 12, 2, true, 3, 3, 1, false),
+        enc_f2i_reg(0x311, 14, 2, false, 3, 3, 1, true),
+        // F32 -> S8, U8, S16, U16, S32, U32, S64, U64 (incl. exact 0x311 F2I.FTZ.U64.TRUNC w2=0x0021D800)
+        enc_f2i_reg(0x305, 16, 3, true, 0, 0, 2, false),
+        enc_f2i_reg(0x305, 17, 3, false, 0, 1, 2, false),
+        enc_f2i_reg(0x305, 18, 3, true, 1, 2, 2, false),
+        enc_f2i_reg(0x305, 19, 3, false, 1, 3, 2, false),
+        enc_f2i_reg(0x305, 20, 3, true, 2, 0, 2, false),
+        enc_f2i_reg(0x305, 21, 3, false, 2, 3, 2, false),
+        enc_f2i_reg(0x311, 22, 3, true, 3, 3, 2, false),
+        [pt_w0(0x311, 24, 0), 3, 0x0021_D800, 0],
+        // F64 (reg pair & cbuf pair) -> S32, U32, S64, U64
+        enc_f2i_reg(0x311, 26, 4, true, 2, 3, 3, false),
+        enc_f2i_reg(0x311, 27, 4, false, 2, 0, 3, false),
+        enc_f2i_reg(0x311, 28, 4, true, 3, 1, 3, false),
+        enc_f2i_cbuf(0xB11, 30, 0, 0x10, false, 3, 3, 3),
+        // Uniform UF2I (0x25C): F32 -> U32 and F32 -> S64
+        enc_f2i_reg(0x25C, 4, 2, false, 2, 3, 2, false),
+        enc_f2i_reg(0x25C, 6, 2, true, 3, 3, 2, false),
+        // Write combined outputs to RT0
+        [pt_w0(0x202, 0, 0), 24, 0xF << 8, 0],
+        [pt_w0(0x202, 1, 0), 25, 0xF << 8, 0],
+        [pt_w0(0x202, 2, 0), 28, 0xF << 8, 0],
+        [pt_w0(0x202, 3, 0), 30, 0xF << 8, 0],
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res =
+        translate_ampere_to_spirv(&stream, &TranslateConfig::default()).expect("F2I all widths");
+    assert_spirv_val_passes("ampere_f2i_all_widths", &res.spirv);
+
+    // Fail-closed: unaligned 64-bit F2I destination must be rejected
+    let bad = build_ampere_stream(fs_hdr, &[enc_f2i_reg(0x311, 3, 2, false, 3, 3, 2, false), enc_exit()]);
+    assert!(matches!(
+        translate_ampere_to_spirv(&bad, &TranslateConfig::default()),
+        Err(ShaderError::UnsupportedFeature { offset: 0, .. })
+    ));
+}
+
+#[test]
+fn ampere_brx_and_brxu_jump_tables_validate_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+
+    // Pattern A: IMNMX + BSSY + SHF.L 2 + LDC c[1][R6 + 0x20] + self-relative BRX (Fire Emblem pattern)
+    // Instruction indices:
+    //  0 (0x00): LDC R4, c[0][0x00] (selector)
+    //  1 (0x10): IMNMX R4, R4, 3, PT (4 entries: 0..=3)
+    //  2 (0x20): BSSY B0 -> idx 14 (0xE0): rel = 0xE0 - 0x30 = +0xB0
+    //  3 (0x30): SHF.L R6, R4, 2, RZ
+    //  4 (0x40): LDC R4, c[1][R6 + 0x20]
+    //  5 (0x50): BRX R4, -0x60  (0x50 + 0x10 - 0x60 == 0 => absolute byte offsets!)
+    //  6 (0x60): Case 0: MOV32I R0, 1.0; BRA -> idx 13 (0xD0)
+    //  8 (0x80): Case 1: MOV32I R0, 2.0; BRA -> idx 13 (0xD0)
+    // 10 (0xA0): Case 2: MOV32I R0, 3.0; BRA -> idx 13 (0xD0)
+    // 12 (0xC0): Case 3: MOV32I R0, 4.0 (falls through to BSYNC)
+    // 13 (0xD0): BSYNC B0
+    // 14 (0xE0): MOV32I R1..R3, EXIT
+    let insns_a: &[[u32; 4]] = &[
+        enc_ldc(4, 255, 0, 0x00),
+        enc_imnmx_imm(4, 4, 3),
+        enc_bssy(0, 0xB0),
+        enc_shf_l_imm(6, 4, 2, 255, false),
+        enc_ldc(4, 6, 1, 0x20),
+        enc_brx(4, -0x60),
+        enc_mov32i(0, 1.0f32.to_bits()),
+        enc_bra(0x50, 7, false),
+        enc_mov32i(0, 2.0f32.to_bits()),
+        enc_bra(0x30, 7, false),
+        enc_mov32i(0, 3.0f32.to_bits()),
+        enc_bra(0x10, 7, false),
+        enc_mov32i(0, 4.0f32.to_bits()),
+        enc_bsync(0),
+        enc_mov32i(1, 0.0f32.to_bits()),
+        enc_mov32i(2, 0.0f32.to_bits()),
+        enc_mov32i(3, 1.0f32.to_bits()),
+        enc_exit(),
+    ];
+    let raw_stream_a = build_ampere_stream(fs_hdr, insns_a);
+
+    // Without attached table, BRX must fail closed
+    assert!(matches!(
+        translate_ampere_to_spirv(&raw_stream_a, &TranslateConfig::default()),
+        Err(ShaderError::UnsupportedFeature { offset: 0x50, .. })
+    ));
+
+    // Discover table metadata statically
+    let discovered_a = discover_ampere_jump_tables(&raw_stream_a[MAXWELL_HEADER_BYTES..]);
+    assert_eq!(discovered_a.len(), 1);
+    assert_eq!(discovered_a[0].branch_offset, 0x50);
+    assert_eq!(discovered_a[0].register, 4);
+    assert!(!discovered_a[0].uniform);
+    assert_eq!(discovered_a[0].bank, 1);
+    assert_eq!(discovered_a[0].byte_offset, 0x20);
+    assert_eq!(discovered_a[0].entries, 4);
+    assert_eq!(discovered_a[0].target(0x60), Some(0x60));
+
+    let mut stream_a1 = raw_stream_a.clone();
+    let table_a1 = [0x60u32, 0x80, 0xA0, 0xC0];
+    attach_ampere_jump_tables(&mut stream_a1, MAXWELL_HEADER_BYTES, |bank, off| {
+        assert_eq!(bank, 1);
+        let idx = usize::try_from((off - 0x20) / 4).map_err(|_| "bad idx")?;
+        table_a1.get(idx).copied().ok_or("oob")
+    })
+    .expect("attach jump table A1");
+    let res_a1 = translate_ampere_to_spirv(&stream_a1, &TranslateConfig::default())
+        .expect("BRX SHF.L2 translation");
+    assert_spirv_val_passes("ampere_brx_shf_l2", &res_a1.spirv);
+
+    // Changing a table entry MUST change ShaderCacheKey
+    let mut stream_a2 = raw_stream_a.clone();
+    let table_a2 = [0xC0u32, 0xA0, 0x80, 0x60];
+    attach_ampere_jump_tables(&mut stream_a2, MAXWELL_HEADER_BYTES, |_bank, off| {
+        let idx = usize::try_from((off - 0x20) / 4).map_err(|_| "bad idx")?;
+        table_a2.get(idx).copied().ok_or("oob")
+    })
+    .expect("attach jump table A2");
+    let res_a2 = translate_ampere_to_spirv(&stream_a2, &TranslateConfig::default())
+        .expect("BRX A2 translation");
+    assert_ne!(res_a1.cache_key, res_a2.cache_key);
+
+    // Out-of-bounds table entry MUST fail closed
+    let mut stream_oob = raw_stream_a;
+    attach_ampere_jump_tables(&mut stream_oob, MAXWELL_HEADER_BYTES, |_, _| {
+        Ok::<u32, ()>(0x9000)
+    })
+    .expect("attach OOB table");
+    assert!(matches!(
+        translate_ampere_to_spirv(&stream_oob, &TranslateConfig::default()),
+        Err(ShaderError::UnsupportedFeature { offset: 0x50, .. })
+    ));
+
+    // Pattern B: IMNMX + IMAD.SHL 4 (0x824) + LDC + BRX
+    let insns_b: &[[u32; 4]] = &[
+        enc_ldc(4, 255, 0, 0x00),
+        enc_imnmx_imm(4, 4, 1),
+        enc_imad_imm(6, 4, 4),
+        enc_ldc(4, 6, 1, 0x40),
+        enc_brx(4, -0x50),
+        enc_mov32i(0, 1.0f32.to_bits()),
+        enc_exit(),
+        enc_mov32i(0, 0.5f32.to_bits()),
+        enc_exit(),
+    ];
+    let mut stream_b = build_ampere_stream(fs_hdr, insns_b);
+    let table_b = [0x50u32, 0x70];
+    attach_ampere_jump_tables(&mut stream_b, MAXWELL_HEADER_BYTES, |bank, off| {
+        assert_eq!(bank, 1);
+        let idx = usize::try_from((off - 0x40) / 4).map_err(|_| "bad idx")?;
+        table_b.get(idx).copied().ok_or("oob")
+    })
+    .expect("attach jump table B");
+    let res_b = translate_ampere_to_spirv(&stream_b, &TranslateConfig::default())
+        .expect("BRX IMAD*4 translation");
+    assert_spirv_val_passes("ampere_brx_imad_mul4", &res_b.spirv);
+
+    // Pattern C: UISETP (0x88C) + 3 intervening non-uniform insns + USEL (0x887) + USHF.L 2 + ULDC + BRXU (0x958)
+    let insns_c: &[[u32; 4]] = &[
+        enc_uldc(2, 0, 0x00, 4),
+        enc_uisetp_lt_imm(0, 2, 1),
+        enc_mov32i(1, 0.0f32.to_bits()),
+        enc_mov32i(2, 0.0f32.to_bits()),
+        enc_mov32i(3, 1.0f32.to_bits()),
+        enc_usel_imm(2, 2, 1, 0),
+        enc_ushf_l_imm(4, 2, 2),
+        enc_uldc_indexed(6, 4, 1, 0x60, 4),
+        enc_brxu(6, -0x90),
+        enc_mov32i(0, 1.0f32.to_bits()),
+        enc_exit(),
+        enc_mov32i(0, 0.25f32.to_bits()),
+        enc_exit(),
+    ];
+    let mut stream_c = build_ampere_stream(fs_hdr, insns_c);
+    let disc_c = discover_ampere_jump_tables(&stream_c[MAXWELL_HEADER_BYTES..]);
+    assert_eq!(disc_c.len(), 1);
+    assert!(disc_c[0].uniform);
+    assert_eq!(disc_c[0].register, 6);
+    assert_eq!(disc_c[0].entries, 2);
+    let table_c = [0x90u32, 0xB0];
+    attach_ampere_jump_tables(&mut stream_c, MAXWELL_HEADER_BYTES, |bank, off| {
+        assert_eq!(bank, 1);
+        let idx = usize::try_from((off - 0x60) / 4).map_err(|_| "bad idx")?;
+        table_c.get(idx).copied().ok_or("oob")
+    })
+    .expect("attach jump table C");
+    let res_c = translate_ampere_to_spirv(&stream_c, &TranslateConfig::default())
+        .expect("BRXU UISETP+USEL scanback translation");
+    assert_spirv_val_passes("ampere_brxu_uisetp_usel", &res_c.spirv);
+}
+
+#[test]
+fn ampere_bindless_txq_validates_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let insns: &[[u32; 4]] = &[
+        // R4 = bindless texture handle from c[0][0x10], R5 = LOD 0
+        enc_ldc(4, 255, 0, 0x10),
+        enc_mov32i(5, 0),
+        // Bindless TXQ (0x370) querying width, height, and mip levels (mask = 0b1011)
+        enc_txq_bindless(0, 4, 0xB),
+        enc_mov32i(3, 1.0f32.to_bits()),
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res =
+        translate_ampere_to_spirv(&stream, &TranslateConfig::default()).expect("bindless TXQ");
+    assert_eq!(res.resources.textures_2d.len(), 1);
+    assert_spirv_val_passes("ampere_txq_bindless", &res.spirv);
 }

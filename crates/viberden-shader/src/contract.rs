@@ -1231,9 +1231,10 @@ impl fmt::Display for ShaderError {
             ),
             Self::InvalidHeader { reason } => write!(f, "invalid Maxwell shader header: {reason}"),
             Self::UnknownOpcode { offset, word } => {
+                let op12 = word & 0x0FFF;
                 write!(
                     f,
-                    "unknown Maxwell opcode at offset 0x{offset:04x}: 0x{word:016x}"
+                    "unknown Maxwell opcode at offset 0x{offset:04x}: 0x{word:016x} (op12=0x{op12:03x})"
                 )
             }
             Self::UnsupportedStage(stage) => write!(f, "unsupported shader stage: {stage:?}"),

@@ -7,9 +7,9 @@
 //! Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_memory,ops_misc}.cpp`.
 
 use crate::contract::{MAX_UBOS_PER_STAGE, ShaderError};
-use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, REG_RZ, UREG_URZ};
+use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, PRED_PT, REG_RZ, UREG_URZ};
 use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
-use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
+use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId};
 
 fn sign_extend_24(raw: u32) -> i32 {
     ((raw << 8).cast_signed()) >> 8
@@ -1161,5 +1161,320 @@ impl AmpereLowerCtx<'_> {
         self.emit_predicated_side_effect(guard, |c| {
             c.emit(None, Inst::MemoryBarrier(scope));
         });
+    }
+
+    /// Transposes an 8x8 b16 register matrix across the 32-lane warp (`MOVM.16.MT88` & `LDSM.*.T`).
+    ///
+    /// Matches `Vibeden/src/shader_recompiler/frontend/ampere/ops_half.cpp` `TransposeB16`:
+    /// lane `l` (`r = l / 4`, `q = l % 4`) gathers elements `(2q, r)` and `(2q + 1, r)`.
+    fn transpose_b16(&mut self, value: ValueId) -> ValueId {
+        let lane = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId));
+        let c3 = self.const_u32(3);
+        let c4 = self.const_u32(4);
+        let c2 = self.const_u32(2);
+        let c16 = self.const_u32(16);
+        let mask16 = self.const_u32(0xFFFF);
+
+        let lane_mod4 = self.emit(Some(IrType::U32), Inst::BitAnd(lane, c3));
+        let lane_hi = self.emit(Some(IrType::U32), Inst::Shl(lane_mod4, c3));
+        let lane_div8 = self.emit(Some(IrType::U32), Inst::ShrU(lane, c3));
+        let low_lane = self.emit(Some(IrType::U32), Inst::IAdd(lane_hi, lane_div8));
+        let high_lane = self.emit(Some(IrType::U32), Inst::IAdd(low_lane, c4));
+
+        let lane_bit2 = self.emit(Some(IrType::U32), Inst::BitAnd(lane, c4));
+        let shift = self.emit(Some(IrType::U32), Inst::Shl(lane_bit2, c2));
+
+        let shuf0 = self.emit(
+            Some(IrType::U32),
+            Inst::SubgroupShuffle {
+                mode: ShuffleMode::Idx,
+                value,
+                lane_or_delta: low_lane,
+            },
+        );
+        let first_shifted = self.emit(Some(IrType::U32), Inst::ShrU(shuf0, shift));
+        let first = self.emit(Some(IrType::U32), Inst::BitAnd(first_shifted, mask16));
+
+        let shuf1 = self.emit(
+            Some(IrType::U32),
+            Inst::SubgroupShuffle {
+                mode: ShuffleMode::Idx,
+                value,
+                lane_or_delta: high_lane,
+            },
+        );
+        let second_shifted = self.emit(Some(IrType::U32), Inst::ShrU(shuf1, shift));
+        let second = self.emit(Some(IrType::U32), Inst::BitAnd(second_shifted, mask16));
+        let second_hi = self.emit(Some(IrType::U32), Inst::Shl(second, c16));
+        self.emit(Some(IrType::U32), Inst::BitOr(first, second_hi))
+    }
+
+    /// `MOVM.16.MT88` (`0x23A`): warp-wide 8x8 b16 register matrix transpose.
+    pub(super) fn lower_movm(
+        &mut self,
+        insn: &AmpereInsn,
+        raw_guard: AmpereGuard,
+    ) -> Result<(), ShaderError> {
+        if !raw_guard.is_always_true() {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere predicated MOVM not supported",
+            });
+        }
+        if insn.bits(78, 2) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere MOVM unsupported layout mode",
+            });
+        }
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let src = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let val = self.read_u32(src);
+        let transposed = self.transpose_b16(val);
+        self.write_u32(dst, transposed, None);
+        Ok(())
+    }
+
+    /// `LDSM` (`0x83B`): warp-wide shared-memory matrix load (`LDSM.16.M88.1/.2/.4`, optional `.T`).
+    ///
+    /// Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/ops_half.cpp:273`.
+    pub(super) fn lower_ldsm(
+        &mut self,
+        insn: &AmpereInsn,
+        raw_guard: AmpereGuard,
+    ) -> Result<(), ShaderError> {
+        if !raw_guard.is_always_true() {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere predicated LDSM not supported",
+            });
+        }
+        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let addr_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let uniform_reg = u8::try_from(insn.bits(32, 6)).unwrap_or(UREG_URZ);
+        let offset24 = sign_extend_24(insn.bits(40, 24)).cast_unsigned();
+        let count_select = insn.bits(72, 2);
+        let layout_select = insn.bits(78, 2);
+        let uniform_addr = insn.bits(91, 1) != 0;
+
+        let matrices: u8 = match count_select {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: insn.offset,
+                    detail: "Ampere LDSM unsupported matrix count",
+                });
+            }
+        };
+        if layout_select > 1 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere LDSM unsupported matrix layout",
+            });
+        }
+        if dst != REG_RZ
+            && (!dst.is_multiple_of(matrices)
+                || usize::from(dst).saturating_add(usize::from(matrices)) > usize::from(REG_RZ))
+        {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere LDSM unaligned destination register range",
+            });
+        }
+
+        let mut address = self.read_u32(addr_reg);
+        if uniform_addr && uniform_reg < UREG_URZ {
+            let u_val = self.read_ur(uniform_reg);
+            address = self.emit(Some(IrType::U32), Inst::IAdd(address, u_val));
+        }
+
+        let lane = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId));
+        let c2 = self.const_u32(2);
+        let c3 = self.const_u32(3);
+        let row = self.emit(Some(IrType::U32), Inst::ShrU(lane, c2));
+        let col_idx = self.emit(Some(IrType::U32), Inst::BitAnd(lane, c3));
+        let col_bytes = self.emit(Some(IrType::U32), Inst::Shl(col_idx, c2));
+
+        let mut loaded = Vec::with_capacity(usize::from(matrices));
+        for matrix in 0..matrices {
+            let src_lane = if matrix == 0 {
+                row
+            } else {
+                let d = self.const_u32(u32::from(matrix).saturating_mul(8));
+                self.emit(Some(IrType::U32), Inst::IAdd(row, d))
+            };
+            let row_addr = self.emit(
+                Some(IrType::U32),
+                Inst::SubgroupShuffle {
+                    mode: ShuffleMode::Idx,
+                    value: address,
+                    lane_or_delta: src_lane,
+                },
+            );
+            let with_col = self.emit(Some(IrType::U32), Inst::IAdd(row_addr, col_bytes));
+            let byte_addr = if offset24 == 0 {
+                with_col
+            } else {
+                let off_v = self.const_u32(offset24);
+                self.emit(Some(IrType::U32), Inst::IAdd(with_col, off_v))
+            };
+            let word_idx = self.emit(Some(IrType::U32), Inst::ShrU(byte_addr, c2));
+            let mut val = self.emit(
+                Some(IrType::U32),
+                Inst::LoadSharedU32 {
+                    word_index: word_idx,
+                },
+            );
+            if layout_select == 1 {
+                val = self.transpose_b16(val);
+            }
+            loaded.push(val);
+        }
+
+        if dst != REG_RZ {
+            for (matrix, val) in loaded.into_iter().enumerate() {
+                let target = dst.saturating_add(u8::try_from(matrix).unwrap_or(0));
+                self.write_u32(target, val, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// `LDGSTS` (`0xFAE`): synchronous global-to-shared memory copy (32/64/128-bit, descriptor & promoted forms).
+    ///
+    /// Bitfields verified against `Vibeden/src/shader_recompiler/frontend/ampere/{ops_memory.cpp:484,lowering/memory.h:331}`.
+    pub(super) fn lower_ldgsts(
+        &mut self,
+        insn: &AmpereInsn,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
+        let shared_reg = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
+        let global_reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        if global_reg >= REG_RZ.saturating_sub(1) || !global_reg.is_multiple_of(2) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere LDGSTS global address must be an aligned register pair",
+            });
+        }
+        if insn.bits(44, 4) != 0 {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere LDGSTS unsupported offset flags",
+            });
+        }
+        let width_code = insn.bits(73, 3);
+        let words: u32 = match width_code {
+            4 => 1,
+            5 => 2,
+            6 => 4,
+            _ => {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: insn.offset,
+                    detail: "Ampere LDGSTS unsupported copy width",
+                });
+            }
+        };
+
+        let global_imm12 = insn.bits(32, 12);
+        let global_offset = ((global_imm12 << 20).cast_signed()) >> 20;
+        let shared_offset =
+            i32::from(u16::try_from(insn.bits(48, 16)).unwrap_or(0).cast_signed())
+                .saturating_mul(16);
+
+        // Promoted form sets bit 72 + bit 66 and stores enable negate at bit 90;
+        // descriptor form clears bit 72 and stores enable negate at bit 70.
+        let promoted_copy = insn.bits(72, 1) != 0 && insn.bits(66, 1) != 0;
+        let enable_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
+        let enable_neg = if promoted_copy {
+            insn.bits(90, 1) != 0
+        } else {
+            insn.bits(70, 1) != 0
+        };
+        let always_disabled = enable_idx == PRED_PT && enable_neg;
+        let always_enabled = enable_idx == PRED_PT && !enable_neg;
+
+        let shared_base = self.read_u32(shared_reg);
+        let enabled_val = if always_enabled || always_disabled {
+            None
+        } else {
+            Some(self.read_pred(enable_idx, enable_neg))
+        };
+
+        let resolved_global = if always_disabled {
+            None
+        } else {
+            let off24 = global_offset.cast_unsigned() & 0x00FF_FFFF;
+            Some(self.resolve_global_ssbo_addr(
+                global_reg,
+                true,
+                false,
+                UREG_URZ,
+                false,
+                off24,
+                insn.offset,
+            )?)
+        };
+
+        self.emit_predicated_side_effect(guard, |c| {
+            let zero = c.const_u32(0);
+            let c2 = c.const_u32(2);
+            for k in 0..words {
+                let delta = k.saturating_mul(4);
+                let val = if let Some((cbuf_binding, cbuf_byte_offset, base_byte_off)) =
+                    resolved_global
+                {
+                    let g_off = if delta == 0 {
+                        base_byte_off
+                    } else {
+                        let d = c.const_u32(delta);
+                        c.emit(Some(IrType::U32), Inst::IAdd(base_byte_off, d))
+                    };
+                    let loaded = c.emit(
+                        Some(IrType::U32),
+                        Inst::LoadGlobalU32 {
+                            cbuf_binding,
+                            cbuf_byte_offset,
+                            byte_offset: g_off,
+                            access_bytes: 4,
+                        },
+                    );
+                    if let Some(en) = enabled_val {
+                        c.emit(
+                            Some(IrType::U32),
+                            Inst::Select {
+                                cond: en,
+                                if_true: loaded,
+                                if_false: zero,
+                                ty: IrType::U32,
+                            },
+                        )
+                    } else {
+                        loaded
+                    }
+                } else {
+                    zero
+                };
+
+                let s_delta = shared_offset.wrapping_add(delta.cast_signed()).cast_unsigned();
+                let s_byte = if s_delta == 0 {
+                    shared_base
+                } else {
+                    let d = c.const_u32(s_delta);
+                    c.emit(Some(IrType::U32), Inst::IAdd(shared_base, d))
+                };
+                let word_idx = c.emit(Some(IrType::U32), Inst::ShrU(s_byte, c2));
+                c.emit(
+                    None,
+                    Inst::StoreSharedU32 {
+                        word_index: word_idx,
+                        value: val,
+                    },
+                );
+            }
+            c.emit(None, Inst::MemoryBarrier(BarrierScope::Workgroup));
+        });
+        Ok(())
     }
 }

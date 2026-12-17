@@ -928,7 +928,9 @@ impl ServiceHandler for BsdService {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
                 let counter = u64::from_le_bytes(*bytes);
-                if counter == u64::MAX || flags & !5 != 0 {
+                // Vibeden EventFdImpl ignores unknown flag bits. Rejecting them
+                // breaks callers that also request descriptor-local flags.
+                if counter == u64::MAX {
                     return bsd_ret_errno(-1, BsdErrno::Inval);
                 }
                 let Ok(mut guard) = self.state.lock() else {
@@ -1342,7 +1344,7 @@ mod tests {
     fn bsd_eventfd_shared_counter_and_poll() {
         let mut svc = BsdService::new("bsd:s", false, Arc::new(Mutex::new(BsdState::new())));
         let mut init = [0u8; 16];
-        init[0] = 5;
+        init[0] = 5 | 0x80; // Unknown flags must not invalidate the counter.
         init[8] = 2;
         let (fd, err) = parse_ret_errno(&call(&mut svc, 31, &init, &[], &[]).raw_out);
         assert_eq!((fd, err), (0, 0));

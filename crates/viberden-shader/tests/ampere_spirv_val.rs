@@ -35,8 +35,7 @@ fn find_spirv_val() -> PathBuf {
 }
 
 fn run_spirv_val(label: &str, words: &[u32]) -> Result<(), String> {
-    validate_spirv_structure(words)
-        .map_err(|e| format!("{label}: structural SPIR-V fail: {e}"))?;
+    validate_spirv_structure(words).map_err(|e| format!("{label}: structural SPIR-V fail: {e}"))?;
     let mut bytes = Vec::with_capacity(words.len().saturating_mul(4));
     for &w in words {
         bytes.extend_from_slice(&w.to_le_bytes());
@@ -178,7 +177,15 @@ const fn enc_ipa(dst: u8, attr_word: u8) -> [u32; 4] {
     [pt_w0(0x326, dst, 0), 255, (attr_word as u32) | (7 << 17), 0]
 }
 
-const fn enc_iadd3_reg(dst: u8, a: u8, b: u8, c: u8, ovf0: u8, extended: bool, cin0: u8) -> [u32; 4] {
+const fn enc_iadd3_reg(
+    dst: u8,
+    a: u8,
+    b: u8,
+    c: u8,
+    ovf0: u8,
+    extended: bool,
+    cin0: u8,
+) -> [u32; 4] {
     // 0x210 IADD3 reg: form=1, base=0x010
     let c0_neg = if extended { 0u32 } else { 1u32 };
     let w2 = (c as u32)
@@ -265,7 +272,12 @@ const fn enc_uisetp_imm(dest_up: u8, ua: u8, imm: u32, cmp: u8) -> [u32; 4] {
 const fn enc_usel_reg(udst: u8, ua: u8, ub: u8, cond_up: u8) -> [u32; 4] {
     // 0x287 USEL reg: cond at 87..89, bit 91=1
     let w2 = ((cond_up as u32 & 7) << 23) | (1 << 27);
-    [pt_w0(0x287, udst & 0x3F, ua & 0x3F), ub as u32 & 0x3F, w2, 0]
+    [
+        pt_w0(0x287, udst & 0x3F, ua & 0x3F),
+        ub as u32 & 0x3F,
+        w2,
+        0,
+    ]
 }
 
 const fn enc_s2r(dst: u8, special: u8) -> [u32; 4] {
@@ -280,7 +292,13 @@ const fn enc_r2ur(udst: u8, src: u8) -> [u32; 4] {
     [pt_w0(0x3C2, udst & 0x3F, src), 0, 7 << 17, 0]
 }
 
-const fn enc_ldg_uniform(dst: u8, idx_reg: u8, base_ur: u8, offset24: i32, mem_type: u8) -> [u32; 4] {
+const fn enc_ldg_uniform(
+    dst: u8,
+    idx_reg: u8,
+    base_ur: u8,
+    offset24: i32,
+    mem_type: u8,
+) -> [u32; 4] {
     // 0x981 LDG uniform: uniform at 32..37, offset at 40..63, uniform_pair=1 at 72, type at 73..75,
     // residency=7 at 81..83, use_uniform=1 at 91
     let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
@@ -289,7 +307,13 @@ const fn enc_ldg_uniform(dst: u8, idx_reg: u8, base_ur: u8, offset24: i32, mem_t
     [pt_w0(0x981, dst, idx_reg), w1, w2, 0]
 }
 
-const fn enc_stg_uniform(idx_reg: u8, data_reg: u8, base_ur: u8, offset24: i32, mem_type: u8) -> [u32; 4] {
+const fn enc_stg_uniform(
+    idx_reg: u8,
+    data_reg: u8,
+    base_ur: u8,
+    offset24: i32,
+    mem_type: u8,
+) -> [u32; 4] {
     // 0x986 STG uniform: data at 32..39, offset at 40..63, uniform at 64..69, uniform_pair=1 at 72,
     // type at 73..75, use_uniform=1 at 91
     let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
@@ -298,14 +322,17 @@ const fn enc_stg_uniform(idx_reg: u8, data_reg: u8, base_ur: u8, offset24: i32, 
     [pt_w0(0x986, 0, idx_reg), w1, w2, 0]
 }
 
-const fn enc_atomg_uniform(dst: u8, idx_reg: u8, data_reg: u8, base_ur: u8, atom_op: u8) -> [u32; 4] {
+const fn enc_atomg_uniform(
+    dst: u8,
+    idx_reg: u8,
+    data_reg: u8,
+    base_ur: u8,
+    atom_op: u8,
+) -> [u32; 4] {
     // 0x9A8 ATOMG uniform: type=0 (U32), pred_out=7 at 81..83, atom_op at 87..90, use_uniform=1 at 91
     let w1 = data_reg as u32;
-    let w2 = (base_ur as u32 & 0x3F)
-        | (1 << 8)
-        | (7 << 17)
-        | ((atom_op as u32 & 0xF) << 23)
-        | (1 << 27);
+    let w2 =
+        (base_ur as u32 & 0x3F) | (1 << 8) | (7 << 17) | ((atom_op as u32 & 0xF) << 23) | (1 << 27);
     [pt_w0(0x9A8, dst, idx_reg), w1, w2, 0]
 }
 
@@ -326,10 +353,8 @@ const fn enc_tex_bindless_ur(
     // 0xF60 TEX bindless UR: handle_ur at 40..45 (w1[13:8]), scalar=1 at 60 (w1[28]),
     // dim at 61..63 (w1[31:29]), dest_b at 64..71, mask at 72..75, residency=7 at 81..83,
     // lod_mode at 87..89, bit 91=1
-    let w1 = (src_b as u32)
-        | ((handle_ur as u32 & 0x3F) << 8)
-        | (1 << 28)
-        | ((dim as u32 & 7) << 29);
+    let w1 =
+        (src_b as u32) | ((handle_ur as u32 & 0x3F) << 8) | (1 << 28) | ((dim as u32 & 7) << 29);
     let w2 = (dest_b as u32)
         | ((mask as u32 & 0xF) << 8)
         | (7 << 17)
@@ -348,10 +373,8 @@ const fn enc_tld_bindless_ur(
     mask: u8,
 ) -> [u32; 4] {
     // 0xF66 TLD bindless UR, lod_mode=1 (zero LOD)
-    let w1 = (src_b as u32)
-        | ((handle_ur as u32 & 0x3F) << 8)
-        | (1 << 28)
-        | ((dim as u32 & 7) << 29);
+    let w1 =
+        (src_b as u32) | ((handle_ur as u32 & 0x3F) << 8) | (1 << 28) | ((dim as u32 & 7) << 29);
     let w2 = (dest_b as u32) | ((mask as u32 & 0xF) << 8) | (7 << 17) | (1 << 23) | (1 << 27);
     [pt_w0(0xF66, dest, src_a), w1, w2, 0]
 }
@@ -397,9 +420,7 @@ const fn enc_membar(scope: u8) -> [u32; 4] {
 
 const fn enc_suld_2d(dest: u8, coord_reg: u8, bank: u8, cbuf_off_words: u16, mask: u8) -> [u32; 4] {
     // 0xB97 SULD 2D (dim=3 at 61..63)
-    let w1 = ((cbuf_off_words as u32 & 0x3FFF) << 8)
-        | ((bank as u32 & 0x1F) << 22)
-        | (3 << 29);
+    let w1 = ((cbuf_off_words as u32 & 0x3FFF) << 8) | ((bank as u32 & 0x1F) << 22) | (3 << 29);
     let w2 = ((mask as u32 & 0xF) << 8) | (7 << 17);
     [pt_w0(0xB97, dest, coord_reg), w1, w2, 0]
 }
@@ -450,11 +471,16 @@ fn ampere_vertex_shader_root_tables_alu_and_uniform_datapath_validates_with_spir
         enc_lop3_reg(9, 8, 5, 4, 0x96), // A ^ B ^ C
         enc_shf_l_imm(10, 9, 2, 255, false),
         // Conversions & FP ALU: I2F, FFMA, MUFU (RCP/RSQ/SQRT/SIN/COS/EX2/LG2)
-        [pt_w0(0x306, 11, 0), 10, (1 << 10) | (2 << 11) | (2 << 20), 0], // I2F.S32->F32 R11, R10
+        [
+            pt_w0(0x306, 11, 0),
+            10,
+            (1 << 10) | (2 << 11) | (2 << 20),
+            0,
+        ], // I2F.S32->F32 R11, R10
         enc_ffma_reg(0, 0, 11, 1, false),
-        enc_mufu(1, 1, 4), // RCP
-        enc_mufu(2, 2, 5), // RSQ
-        enc_mufu(3, 3, 8), // SQRT
+        enc_mufu(1, 1, 4),  // RCP
+        enc_mufu(2, 2, 5),  // RSQ
+        enc_mufu(3, 3, 8),  // SQRT
         enc_mufu(12, 0, 1), // SIN
         enc_mufu(13, 0, 0), // COS
         enc_mufu(14, 1, 2), // EX2
@@ -470,12 +496,8 @@ fn ampere_vertex_shader_root_tables_alu_and_uniform_datapath_validates_with_spir
     let cfg = TranslateConfig::default();
     let res = translate_ampere_to_spirv(&stream, &cfg).expect("Ampere VS translation");
     assert_eq!(res.stage, ShaderStage::Vertex);
-    assert!(
-        res.resources
-            .cbufs
-            .iter()
-            .any(|c| c.binding == 24 && c.descriptor_binding == cbuf_descriptor_binding(ShaderStage::Vertex, 24))
-    );
+    assert!(res.resources.cbufs.iter().any(|c| c.binding == 24
+        && c.descriptor_binding == cbuf_descriptor_binding(ShaderStage::Vertex, 24)));
     assert_ne!(res.resources.dynamic_cbuf_mask & (1u32 << 24), 0);
     assert_spirv_val_passes("ampere_vertex_root_tables", &res.spirv);
 
@@ -491,11 +513,8 @@ fn ampere_vertex_shader_root_tables_alu_and_uniform_datapath_validates_with_spir
 
 #[test]
 fn ampere_fragment_bindless_ur_tex_half_alu_bssy_bsync_bra_kill_validates_with_spirv_val() {
-    let mut fs_hdr = MaxwellHeader::synthetic_fragment(
-        &[(0, [PixelImap::Perspective; 4])],
-        0x0000_000F,
-        true,
-    );
+    let mut fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
     // Enable ps_omap_depth (byte 76 bit 1)
     fs_hdr[76..80].copy_from_slice(&0x0000_0002u32.to_le_bytes());
 
@@ -509,9 +528,9 @@ fn ampere_fragment_bindless_ur_tex_half_alu_bssy_bsync_bra_kill_validates_with_s
         // 3: TEX R0..R3 (dest=0, dest_b=2) from UR4 (2D, mask=0xF, implicit LOD)
         enc_tex_bindless_ur(0, 2, 0, 1, 4, 1, 0xF, 0),
         // 4: Half-precision ALU: F2FP R8, R0, R1 -> HADD2 / HMUL2 / HFMA2 / HMNMX2
-        [pt_w0(0x23E, 8, 0), 1, 0, 0], // F2FP.PACK_AB R8, R0, R1
-        [pt_w0(0x230, 9, 8), 8, 0, 0], // HADD2 R9, R8, R8
-        [pt_w0(0x232, 10, 9), 8, 0, 0], // HMUL2 R10, R9, R8
+        [pt_w0(0x23E, 8, 0), 1, 0, 0],   // F2FP.PACK_AB R8, R0, R1
+        [pt_w0(0x230, 9, 8), 8, 0, 0],   // HADD2 R9, R8, R8
+        [pt_w0(0x232, 10, 9), 8, 0, 0],  // HMUL2 R10, R9, R8
         [pt_w0(0x231, 11, 10), 8, 9, 0], // HFMA2 R11, R10, R8, R9
         // 8: F2I.S32 R12, R0 (RN) + FRND R13, R1 (FLOOR) + F2F.F16.F32 R14, R2
         [pt_w0(0x305, 12, 0), 0, (1 << 8) | (2 << 11) | (2 << 20), 0],
@@ -553,11 +572,8 @@ fn ampere_fragment_bindless_ur_tex_half_alu_bssy_bsync_bra_kill_validates_with_s
 fn ampere_fragment_scalar_gpr_bindless_tex_reads_handle_after_b_group() {
     // FE fs_846d8b433d35323d @0xc7d0: scalar `TEX.B` cube with A=R34, B=R32. The coordinates are
     // R34, R35, R32 and the handle is the register after the B group (R33, loaded by LDC).
-    let fs_hdr = MaxwellHeader::synthetic_fragment(
-        &[(0, [PixelImap::Perspective; 4])],
-        0x0000_000F,
-        true,
-    );
+    let fs_hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
     let insns: &[[u32; 4]] = &[
         enc_ipa(34, 32),
         enc_ipa(35, 33),
@@ -810,7 +826,8 @@ fn ampere_call_ret_subroutine_geometry_out_and_tld_validate_with_spirv_val() {
     assert_spirv_val_passes("ampere_call_ret_tld", &fs_res.spirv);
 
     // 2. Geometry shader with OUT.EMIT + OUT.CUT
-    let gs_hdr = MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0xF);
+    let gs_hdr =
+        MaxwellHeader::synthetic_geometry(GeometryOutputTopology::TriangleStrip, 3, 1, 0xF);
     let gs_insns: &[[u32; 4]] = &[
         enc_mov32i(0, 0.0f32.to_bits()),
         enc_mov32i(1, 0.0f32.to_bits()),
@@ -1197,7 +1214,10 @@ fn ampere_f2i_all_source_and_destination_widths_validate_with_spirv_val() {
     assert_spirv_val_passes("ampere_f2i_all_widths", &res.spirv);
 
     // Fail-closed: unaligned 64-bit F2I destination must be rejected
-    let bad = build_ampere_stream(fs_hdr, &[enc_f2i_reg(0x311, 3, 2, false, 3, 3, 2, false), enc_exit()]);
+    let bad = build_ampere_stream(
+        fs_hdr,
+        &[enc_f2i_reg(0x311, 3, 2, false, 3, 3, 2, false), enc_exit()],
+    );
     assert!(matches!(
         translate_ampere_to_spirv(&bad, &TranslateConfig::default()),
         Err(ShaderError::UnsupportedFeature { offset: 0, .. })
@@ -1368,10 +1388,8 @@ const fn enc_hmma(
     src_c_f32: bool,
     pred: u8,
 ) -> [u32; 4] {
-    let w2 = (c as u32)
-        | ((deep as u32) << 11)
-        | ((dst_f32 as u32) << 12)
-        | ((src_c_f32 as u32) << 14);
+    let w2 =
+        (c as u32) | ((deep as u32) << 11) | ((dst_f32 as u32) << 12) | ((src_c_f32 as u32) << 14);
     [w0(0x23C, pred, false, dst, a), b as u32, w2, 0]
 }
 
@@ -1466,17 +1484,15 @@ fn ampere_hmma_1688_16816_f16_f32_hset2_and_mufu_tanh_validate_with_spirv_val() 
     assert_spirv_val_passes("ampere_hmma_hset2_tanh", &res.spirv);
 
     // Fail-closed: predicated HMMA rejected
-    let pred_hmma = pack_instructions(&[enc_hmma(8, 0, 4, 255, false, false, false, 0), enc_exit()]);
+    let pred_hmma =
+        pack_instructions(&[enc_hmma(8, 0, 4, 255, false, false, false, 0), enc_exit()]);
     assert!(matches!(
         translate_ampere_compute_to_spirv(&pred_hmma, 0, &cfg),
         Err(ShaderError::UnsupportedFeature { offset: 0, .. })
     ));
 
     // Fail-closed: non-FP16 input type (BF16/TF32 bits 82..83 != 0) rejected
-    let bf16_hmma = pack_instructions(&[
-        [pt_w0(0x23C, 8, 0), 4, 255 | (1 << 18), 0],
-        enc_exit(),
-    ]);
+    let bf16_hmma = pack_instructions(&[[pt_w0(0x23C, 8, 0), 4, 255 | (1 << 18), 0], enc_exit()]);
     assert!(matches!(
         translate_ampere_compute_to_spirv(&bf16_hmma, 0, &cfg),
         Err(ShaderError::UnsupportedFeature { offset: 0, .. })
@@ -1560,4 +1576,49 @@ fn ampere_bindless_txq_validates_with_spirv_val() {
         translate_ampere_to_spirv(&stream, &TranslateConfig::default()).expect("bindless TXQ");
     assert_eq!(res.resources.textures_2d.len(), 1);
     assert_spirv_val_passes("ampere_txq_bindless", &res.spirv);
+}
+
+#[test]
+fn ampere_ipa_pass_returns_the_perspective_plane_value() {
+    // Pokopia/Ocarina pattern: IPA.PASS a[0x7c] (1/w), IPA.PASS a[0x80] (attr/w on hardware),
+    // MUFU.RCP, FMUL. The host input is perspective-correct, so IPA of a perspective generic
+    // must be multiplied by gl_FragCoord.w; a flat (constant) generic must not.
+    use viberden_shader::frontend::ampere::lower_ampere;
+    use viberden_shader::ir::{AttrId, Inst};
+    let lowered = |imap: PixelImap| {
+        let hdr = MaxwellHeader::synthetic_fragment(&[(0, [imap; 4])], 0x0000_000F, true);
+        let header = MaxwellHeader::parse(&hdr).expect("fragment header");
+        let code = pack_instructions(&[enc_ipa(0, 32), enc_exit()]);
+        lower_ampere(&header, &code, &TranslateConfig::default())
+            .expect("lower")
+            .program
+    };
+    let premultiplied = |imap: PixelImap| {
+        let program = lowered(imap);
+        let insts: Vec<&Inst> = program
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|n| &n.inst))
+            .collect();
+        let loads_inverse_w = insts.iter().any(|i| {
+            matches!(
+                i,
+                Inst::LoadAttr {
+                    attr: AttrId::Position(3)
+                }
+            )
+        });
+        let multiplies = insts.iter().any(|i| matches!(i, Inst::FMul(..)));
+        loads_inverse_w && multiplies
+    };
+    assert!(premultiplied(PixelImap::Perspective));
+    assert!(!premultiplied(PixelImap::Constant));
+    let hdr =
+        MaxwellHeader::synthetic_fragment(&[(0, [PixelImap::Perspective; 4])], 0x0000_000F, true);
+    let res = translate_ampere_to_spirv(
+        &build_ampere_stream(hdr, &[enc_ipa(0, 32), enc_exit()]),
+        &TranslateConfig::default(),
+    )
+    .expect("translate");
+    assert_spirv_val_passes("ampere_ipa_perspective_plane", &res.spirv);
 }

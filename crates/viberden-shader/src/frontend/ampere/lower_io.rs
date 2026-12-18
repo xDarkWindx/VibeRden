@@ -262,8 +262,7 @@ impl AmpereLowerCtx<'_> {
                     self.const_u32(verts << 16)
                 }
                 ShaderStage::TessControl | ShaderStage::TessEval => {
-                    let pv =
-                        self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::PatchVertices));
+                    let pv = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::PatchVertices));
                     let c16 = self.const_u32(16);
                     self.emit(Some(IrType::U32), Inst::Shl(pv, c16))
                 }
@@ -395,8 +394,11 @@ impl AmpereLowerCtx<'_> {
             if ((mask >> bit_idx) & 1) == 0 {
                 continue;
             }
-            let bit_off =
-                self.const_u32(byte_idx.saturating_mul(8).saturating_add(u32::from(bit_idx)));
+            let bit_off = self.const_u32(
+                byte_idx
+                    .saturating_mul(8)
+                    .saturating_add(u32::from(bit_idx)),
+            );
             let extracted = self.emit(
                 Some(IrType::U32),
                 Inst::BitFieldExtract {
@@ -457,10 +459,7 @@ impl AmpereLowerCtx<'_> {
             self.write_dst(dst, ballot, uniform, guard);
         }
         if pred_dst != PRED_PT {
-            let v = self.emit(
-                Some(IrType::U1),
-                Inst::SubgroupVote { op, pred: src_p },
-            );
+            let v = self.emit(Some(IrType::U1), Inst::SubgroupVote { op, pred: src_p });
             self.write_pred_dp(pred_dst, v, uniform, guard);
         }
         Ok(())
@@ -732,7 +731,10 @@ impl AmpereLowerCtx<'_> {
                 continue;
             }
             let val = if let Some(vtx) = vertex_val {
-                self.emit(Some(IrType::F32), Inst::LoadAttrVertex { attr, vertex: vtx })
+                self.emit(
+                    Some(IrType::F32),
+                    Inst::LoadAttrVertex { attr, vertex: vtx },
+                )
             } else {
                 self.emit(Some(IrType::F32), Inst::LoadAttr { attr })
             };
@@ -760,7 +762,7 @@ impl AmpereLowerCtx<'_> {
                 self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, k))
             };
             let active_slot_mask = self.header.active_generic_inputs_mask();
-            let val = self.emit(
+            let mut val = self.emit(
                 Some(IrType::F32),
                 Inst::LoadAttrIndexed {
                     byte_offset: eff_off,
@@ -768,6 +770,11 @@ impl AmpereLowerCtx<'_> {
                     active_slot_mask,
                 },
             );
+            if let Ok(AttrId::Generic(slot, _)) = attr_from_byte_offset(byte_offset, insn.offset)
+                && self.generic_is_perspective(slot)
+            {
+                val = self.premultiply_by_inverse_w(val);
+            }
             self.write_f32(dst, val, guard);
             return Ok(());
         }
@@ -790,9 +797,40 @@ impl AmpereLowerCtx<'_> {
                 .entry(slot)
                 .or_insert(eff_mode);
         }
-        let val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+        let mut val = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+        if let AttrId::Generic(slot, _) = attr
+            && self.program.resources.input_generic_imap.get(&slot) == Some(&PixelImap::Perspective)
+        {
+            val = self.premultiply_by_inverse_w(val);
+        }
         self.write_f32(dst, val, guard);
         Ok(())
+    }
+
+    /// Whether the SPH interpolates generic `slot` with perspective (an unused slot counts as
+    /// perspective, as for a direct `IPA`).
+    fn generic_is_perspective(&self, slot: u8) -> bool {
+        let effective = self
+            .header
+            .ps_generic_imap(slot)
+            .iter()
+            .copied()
+            .find(|&m| m != PixelImap::Unused)
+            .unwrap_or(PixelImap::Unused);
+        matches!(effective, PixelImap::Perspective | PixelImap::Unused)
+    }
+
+    /// `IPA.PASS` of a perspective varying returns the attribute plane value `attr / w`; the
+    /// compiler recovers `attr` by multiplying with `rcp(IPA a[0x7c])`. The host input is already
+    /// perspective-correct, so the hardware value is `attr * gl_FragCoord.w` (`1 / w`).
+    fn premultiply_by_inverse_w(&mut self, val: ValueId) -> ValueId {
+        let inverse_w = self.emit(
+            Some(IrType::F32),
+            Inst::LoadAttr {
+                attr: AttrId::Position(3),
+            },
+        );
+        self.emit(Some(IrType::F32), Inst::FMul(val, inverse_w))
     }
 
     pub(super) fn lower_ast(

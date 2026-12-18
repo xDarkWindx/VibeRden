@@ -2068,6 +2068,11 @@ impl IpcRouter {
         }
         // Publish only after guest writes, including the image behind a video fence.
         if let Some(state) = &self.nvdrv_state {
+            // A channel stalled at a semaphore acquire may be released by the CPU or by the
+            // submit this request just ran; its fences must move before waiters are checked.
+            if crate::services::nvdrv::resume_parked_gpu_channels(state).is_err() {
+                return ResultCode::KERNEL_INVALID_STATE;
+            }
             let Ok(mut nv) = state.lock() else {
                 return ResultCode::KERNEL_INVALID_STATE;
             };

@@ -10,7 +10,7 @@
 //! - `/dev/nvhost-gpu` (groups `0x00`, `'H'` = `0x48`, `'G'` = `0x47`)
 //! - `/dev/nvhost-nvdec`, `/dev/nvhost-nvdec1`, `/dev/nvhost-vic` (groups `0x00`, `'H'` = `0x48`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -750,6 +750,46 @@ impl SyncpointTable {
         Some(next)
     }
 
+    /// Raises the submitted threshold (`max_val`) of `id` by `delta` for work that has not run
+    /// yet, returning the new threshold.
+    pub fn reserve(&mut self, id: u32, delta: u32) -> Option<u32> {
+        let idx = usize::try_from(id).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        slot.max_val = slot.max_val.wrapping_add(delta);
+        Some(slot.max_val)
+    }
+
+    /// Advances the completed counter (`min_val`) of `id` by `delta` for reserved work that has
+    /// run.
+    pub fn complete(&mut self, id: u32, delta: u32) -> Option<u32> {
+        let idx = usize::try_from(id).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        slot.min_val = slot.min_val.wrapping_add(delta);
+        Some(slot.min_val)
+    }
+
+    /// Applies `delta` increments that ran without a reservation: both counters move, so work
+    /// still reserved on the syncpoint stays pending.
+    pub fn advance(&mut self, id: u32, delta: u32) -> Option<u32> {
+        let idx = usize::try_from(id).ok()?;
+        let slot = self.slots.get_mut(idx)?;
+        slot.max_val = slot.max_val.wrapping_add(delta);
+        slot.min_val = slot.min_val.wrapping_add(delta);
+        Some(slot.max_val)
+    }
+
+    /// Applies every increment recorded in `local` (a table a backend ran against) as unreserved
+    /// work.
+    pub fn advance_from(&mut self, local: &Self) {
+        for (idx, slot) in local.slots.iter().enumerate() {
+            if slot.max_val != 0
+                && let Ok(id) = u32::try_from(idx)
+            {
+                let _ = self.advance(id, slot.max_val);
+            }
+        }
+    }
+
     /// Counts currently allocated syncpoints.
     #[must_use]
     pub fn allocated_count(&self) -> usize {
@@ -1067,6 +1107,11 @@ struct NvHostGpuState {
     next_obj_id: u64,
     ctx_objs: [Option<u64>; 6],
     submit_count: u64,
+    /// Fence increments of submits that wait behind an unmet semaphore acquire, oldest first;
+    /// each completes on the channel syncpoint when the backend reports its submit done.
+    owed_fences: VecDeque<u32>,
+    /// GPU timestamp of the newest submit, used when parked work resumes.
+    last_gpu_time_ns: u64,
 }
 
 impl NvHostGpuState {
@@ -1094,6 +1139,8 @@ impl NvHostGpuState {
             next_obj_id: 1,
             ctx_objs: [None; 6],
             submit_count: 0,
+            owed_fences: VecDeque::new(),
+            last_gpu_time_ns: 0,
         }
     }
 }
@@ -1383,9 +1430,10 @@ impl PendingGpuSubmit {
     #[must_use]
     pub fn execute(&self) -> (NvResult, [u8; 24]) {
         let mut local_syncpoints = SyncpointTable::new();
+        let mut parked = false;
         let exec_res = {
             if let Ok(mut backend) = self.backend.lock() {
-                match &self.entries {
+                let res = match &self.entries {
                     PendingGpfifoEntries::Inline(entries) => backend.submit_gpfifo(
                         self.channel_fd,
                         entries,
@@ -1414,7 +1462,9 @@ impl PendingGpuSubmit {
                             }
                         }
                     }
-                }
+                };
+                parked = res == NvResult::Success && backend.channel_parked(self.channel_fd);
+                res
             } else {
                 NvResult::InvalidState
             }
@@ -1428,21 +1478,28 @@ impl PendingGpuSubmit {
         let Ok(mut state) = self.nvdrv_state.lock() else {
             return (NvResult::InvalidState, out_header);
         };
-        for id in 0..MAX_SYNCPOINTS {
-            if let Ok(id_u32) = u32::try_from(id)
-                && let Some(slot) = local_syncpoints.slot(id_u32)
-                && slot.max_val != 0
-            {
-                let _ = state.syncpoints.increment_sync(id_u32, slot.max_val);
-            }
-        }
+        state.syncpoints.advance_from(&local_syncpoints);
+        let mut owes = false;
         if let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&self.channel_fd) {
             gpu.submit_count = gpu.submit_count.saturating_add(1);
+            gpu.last_gpu_time_ns = self.gpu_time_ns;
+            // Work behind a parked acquire completes later: hand out the threshold now and
+            // complete it when the backend reports this submit done.
+            if parked {
+                gpu.owed_fences.push_back(self.fence_delta);
+                owes = true;
+            }
         }
-        let new_val = state
-            .syncpoints
-            .increment_sync(self.channel_syncpoint, self.fence_delta)
-            .unwrap_or(0);
+        let new_val = if owes {
+            state
+                .syncpoints
+                .reserve(self.channel_syncpoint, self.fence_delta)
+        } else {
+            state
+                .syncpoints
+                .advance(self.channel_syncpoint, self.fence_delta)
+        }
+        .unwrap_or(0);
         let fence_id = i32::try_from(self.channel_syncpoint).unwrap_or(0);
         put_u32_le(&mut out_header, 12, 0);
         put_i32_le(&mut out_header, 16, fence_id);
@@ -1459,6 +1516,71 @@ impl PendingGpuSubmit {
         }
         (err, self.header_buf)
     }
+}
+
+/// Retries every `/dev/nvhost-gpu` channel that waits behind a semaphore acquire and completes
+/// the fences of the submits that finished. Called where waits are resolved (IPC Step 3).
+///
+/// Lock discipline matches [`PendingGpuSubmit::execute`]: `nvdrv` to snapshot, then the backend
+/// alone, then `nvdrv` again to commit.
+pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<(), NvResult> {
+    let (backend, channels) = {
+        let state = state_arc.lock().map_err(|_| NvResult::InvalidState)?;
+        let Some(backend) = state.gpu_backend.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let channels: Vec<(i32, OwnedNvGpuAsView, u64)> = state
+            .open_fds
+            .iter()
+            .filter_map(|(&fd, dev)| match dev {
+                OpenDevice::HostGpu(gpu) if !gpu.owed_fences.is_empty() => Some((
+                    fd,
+                    state.snapshot_as_view(gpu.bound_as_fd),
+                    gpu.last_gpu_time_ns,
+                )),
+                _ => None,
+            })
+            .collect();
+        (backend, channels)
+    };
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let mut local = SyncpointTable::new();
+    let mut progress = Vec::with_capacity(channels.len());
+    {
+        let mut backend = backend.lock().map_err(|_| NvResult::InvalidState)?;
+        for (fd, view, time) in &channels {
+            progress.push((*fd, backend.resume_channel(*fd, view, &mut local, *time)));
+        }
+    }
+    let mut state = state_arc.lock().map_err(|_| NvResult::InvalidState)?;
+    state.syncpoints.advance_from(&local);
+    for (fd, outcome) in progress {
+        let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&fd) else {
+            continue;
+        };
+        let syncpoint = gpu.channel_syncpoint;
+        let (finished, dropped): (Vec<u32>, usize) = match outcome {
+            Ok(done) => {
+                let done = done.min(gpu.owed_fences.len());
+                (gpu.owed_fences.drain(..done).collect(), 0)
+            }
+            // A channel error ends its work, as on hardware; its fences never complete.
+            Err(_) => {
+                let dropped = gpu.owed_fences.len();
+                gpu.owed_fences.clear();
+                (Vec::new(), dropped)
+            }
+        };
+        state.gpfifo_submits_rejected = state
+            .gpfifo_submits_rejected
+            .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+        for delta in finished {
+            let _ = state.syncpoints.complete(syncpoint, delta);
+        }
+    }
+    Ok(())
 }
 
 /// Pure Layer 1 GPU command-channel backend hook invoked by `/dev/nvhost-gpu` `SubmitGpfifo`
@@ -1485,6 +1607,24 @@ pub trait NvGpuChannelBackend: Send {
     /// Invoked when a `/dev/nvhost-gpu` channel file descriptor is closed so the backend can
     /// release per-channel executor state.
     fn on_channel_close(&mut self, _channel_fd: i32) {}
+
+    /// Whether `channel_fd` holds work stopped at a semaphore acquire whose value is not in
+    /// memory yet (the hardware puller stalls there; later submits queue behind it).
+    fn channel_parked(&self, _channel_fd: i32) -> bool {
+        false
+    }
+
+    /// Retries the parked work of `channel_fd`. Returns how many whole submits completed;
+    /// the channel may stay parked at a later acquire.
+    fn resume_channel(
+        &mut self,
+        _channel_fd: i32,
+        _as_space: &OwnedNvGpuAsView,
+        _syncpoints: &mut SyncpointTable,
+        _gpu_time_ns: u64,
+    ) -> Result<usize, NvResult> {
+        Ok(0)
+    }
 
     /// Optional hook invoked when a Switch 2 `/dev/nvhost-gpu` channel is bound to or unbound from
     /// a `/dev/nvhost-tsg-gpu` group (`tsg_id = None` on unbind) so the GPU executor can share
@@ -6457,6 +6597,25 @@ mod tests {
             let nv_res = u32::from_le_bytes(resp.raw_out[0..4].try_into().expect("nvres"));
             (nv_res, resp.copy_handles)
         }
+    }
+
+    #[test]
+    fn a_reserved_fence_passes_only_when_its_parked_work_completes() {
+        let mut table = SyncpointTable::new();
+        let id = table.allocate_syncpoint().unwrap();
+        // A finished submit (+2), then a parked one whose fence is handed out at 4.
+        assert_eq!(table.advance(id, 2), Some(2));
+        assert_eq!(table.reserve(id, 2), Some(4));
+        assert_eq!(table.read_allocated(id), Some(2));
+        // An in-band increment that runs meanwhile moves both counters, keeping the debt.
+        let mut local = SyncpointTable::new();
+        let _ = local.increment_sync(id, 1);
+        table.advance_from(&local);
+        assert_eq!(table.read_allocated(id), Some(3));
+        assert_eq!(table.slot(id).unwrap().max_val, 5);
+        // The parked submit completes.
+        assert_eq!(table.complete(id, 2), Some(5));
+        assert_eq!(table.read_allocated(id), Some(5));
     }
 
     #[test]

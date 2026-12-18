@@ -13,6 +13,7 @@
 //! - Fail-closed rejection (`GpuExecError::UnsupportedOp`) for unsupported 3D draw/clear/compute
 //!   operations.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -285,7 +286,9 @@ pub trait GpuMemoryBus {
         let mut rest = dst;
         while !rest.is_empty() {
             let to_page_end = GPU_PAGE.wrapping_sub(va % GPU_PAGE);
-            let chunk = usize::try_from(to_page_end).unwrap_or(usize::MAX).min(rest.len());
+            let chunk = usize::try_from(to_page_end)
+                .unwrap_or(usize::MAX)
+                .min(rest.len());
             let (head, tail) = rest.split_at_mut(chunk);
             match self.read_gpu(GpuVAddr::new(va), head) {
                 Ok(()) => {}
@@ -516,6 +519,23 @@ pub struct SubmitStats {
     pub draws_3d: u64,
     /// Kepler/Maxwell Compute (`0xB1C0`) dispatches executed via a [`KeplerComputeSink`].
     pub compute_dispatches: u64,
+    /// Times the channel stopped at a semaphore acquire whose value was not there yet.
+    pub acquire_suspensions: u64,
+}
+
+/// Work a channel holds behind an unmet semaphore acquire, in guest order.
+#[derive(Debug, Default)]
+struct ParkedWork {
+    /// Decoded operations left in the entry being executed, the acquire first.
+    ops: VecDeque<MaxwellOp>,
+    /// Entries not fetched yet, with the end of each submit.
+    queue: VecDeque<QueuedWork>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum QueuedWork {
+    Entry(WorkSeq, u64),
+    SubmitEnd,
 }
 
 /// Tegra X1 / Maxwell block-linear surface geometry (`GOB = 64x8 = 512 B`).
@@ -1213,6 +1233,9 @@ pub struct MaxwellChannelExecutor {
     maxwell_3d: Maxwell3dEngine,
     maxwell_compute: MaxwellComputeEngine,
     last_op_tag: &'static str,
+    /// Set while the channel waits for a semaphore that the CPU or another channel has not
+    /// released yet; the hardware puller stalls there, so later work queues behind it.
+    parked: Option<ParkedWork>,
 }
 
 impl MaxwellChannelExecutor {
@@ -1247,6 +1270,7 @@ impl MaxwellChannelExecutor {
             maxwell_3d,
             maxwell_compute,
             last_op_tag: "init",
+            parked: None,
         })
     }
 
@@ -1383,6 +1407,55 @@ impl MaxwellChannelExecutor {
         self.submit_gpfifo_inner(work_seq, entries, bus, &mut sinks)
     }
 
+    /// [`Self::resume_with_all_sinks`] with Maxwell 3D work failing closed and no compute or 2D
+    /// sink, as [`Self::submit_gpfifo`].
+    pub fn resume(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(SubmitStats, usize), GpuExecError> {
+        let mut stats = SubmitStats::default();
+        let Some(parked) = self.parked.take() else {
+            return Ok((stats, 0));
+        };
+        let mut fail_closed = FailClosed3dSink;
+        let mut sinks = ChannelSinks {
+            sink_3d: &mut fail_closed,
+            compute_sink: None,
+            sink_2d: None,
+        };
+        let completed = self.run(parked, bus, &mut sinks, &mut stats)?;
+        Ok((stats, completed))
+    }
+
+    /// Whether the channel is stopped at an unmet semaphore acquire.
+    #[must_use]
+    pub const fn is_parked(&self) -> bool {
+        self.parked.is_some()
+    }
+
+    /// Retries the work a parked channel holds. Returns the statistics of what ran and the
+    /// number of whole submits that completed; the channel stays parked when it meets another
+    /// unmet acquire.
+    pub fn resume_with_all_sinks(
+        &mut self,
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        compute_sink: &mut dyn KeplerComputeSink,
+        sink_2d: &mut dyn Fermi2dBlitSink,
+    ) -> Result<(SubmitStats, usize), GpuExecError> {
+        let mut stats = SubmitStats::default();
+        let Some(parked) = self.parked.take() else {
+            return Ok((stats, 0));
+        };
+        let mut sinks = ChannelSinks {
+            sink_3d,
+            compute_sink: Some(compute_sink),
+            sink_2d: Some(sink_2d),
+        };
+        let completed = self.run(parked, bus, &mut sinks, &mut stats)?;
+        Ok((stats, completed))
+    }
+
     fn submit_gpfifo_inner(
         &mut self,
         work_seq: WorkSeq,
@@ -1391,57 +1464,115 @@ impl MaxwellChannelExecutor {
         sinks: &mut ChannelSinks<'_>,
     ) -> Result<SubmitStats, GpuExecError> {
         let mut stats = SubmitStats::default();
-        let mut ops = Vec::new();
+        let queued = entries
+            .iter()
+            .map(|&raw| QueuedWork::Entry(work_seq, raw))
+            .chain([QueuedWork::SubmitEnd]);
+        if let Some(parked) = &mut self.parked {
+            // The puller has not reached this submit: it runs after the parked work.
+            parked.queue.extend(queued);
+            return Ok(stats);
+        }
+        let work = ParkedWork {
+            ops: VecDeque::new(),
+            queue: queued.collect(),
+        };
+        self.run(work, bus, sinks, &mut stats)?;
+        Ok(stats)
+    }
+
+    /// Executes `work` in order until it ends or an acquire is not met, which parks the rest.
+    /// Returns the number of submits that completed.
+    fn run(
+        &mut self,
+        mut work: ParkedWork,
+        bus: &mut dyn GpuMemoryBus,
+        sinks: &mut ChannelSinks<'_>,
+        stats: &mut SubmitStats,
+    ) -> Result<usize, GpuExecError> {
+        let mut completed = 0_usize;
         let mut ops_3d = Vec::new();
-
-        for &raw_entry in entries {
-            let entry = self.puller.validate_gpfifo_entry(raw_entry)?;
-            stats.gpfifo_entries = stats.gpfifo_entries.saturating_add(1);
-
-            let word_count_u64 = entry.word_count.get();
-            let word_count =
-                usize::try_from(word_count_u64).map_err(|_| GpuExecError::LimitExceeded {
-                    field: "max_gpfifo_entry_words",
-                    actual: usize::MAX,
-                    limit: self.limits.max_gpfifo_entry_words,
-                })?;
-            if word_count > self.limits.max_gpfifo_entry_words {
-                return Err(GpuExecError::LimitExceeded {
-                    field: "max_gpfifo_entry_words",
-                    actual: word_count,
-                    limit: self.limits.max_gpfifo_entry_words,
-                });
+        let mut decoded = Vec::new();
+        loop {
+            while let Some(op) = work.ops.pop_front() {
+                if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
+                    addr,
+                    payload,
+                    op: compare,
+                }) = &op.kind
+                {
+                    self.last_op_tag = "puller_semaphore_acquire";
+                    if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
+                        work.ops.push_front(op);
+                        stats.acquire_suspensions = stats.acquire_suspensions.saturating_add(1);
+                        self.parked = Some(work);
+                        return Ok(completed);
+                    }
+                }
+                self.execute_op(op, &mut ops_3d, bus, sinks, stats)?;
             }
-            if word_count == 0 {
-                continue;
-            }
-
-            let byte_len = word_count
-                .checked_mul(4)
-                .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
-            let mut raw_bytes = vec![0u8; byte_len];
-            self.last_op_tag = "gpfifo_fetch";
-            bus.read_gpu(entry.addr, &mut raw_bytes)?;
-
-            let (word_chunks, _) = raw_bytes.as_chunks::<4>();
-            let words: Vec<u32> = word_chunks
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect();
-            stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
-
-            ops.clear();
-            self.puller
-                .push_words(self.channel, work_seq, &words, &mut ops)?;
-
-            for op in ops.drain(..) {
-                self.execute_op(op, &mut ops_3d, bus, sinks, &mut stats)?;
+            match work.queue.pop_front() {
+                None => return Ok(completed),
+                Some(QueuedWork::SubmitEnd) => {
+                    self.puller.finish_submit()?;
+                    completed = completed.saturating_add(1);
+                }
+                Some(QueuedWork::Entry(work_seq, raw_entry)) => {
+                    decoded.clear();
+                    self.fetch_entry(work_seq, raw_entry, bus, stats, &mut decoded)?;
+                    work.ops.extend(decoded.drain(..));
+                }
             }
         }
+    }
 
-        self.puller.finish_submit()?;
-        Ok(stats)
+    /// Fetches and decodes one GPFIFO entry into `ops`.
+    fn fetch_entry(
+        &mut self,
+        work_seq: WorkSeq,
+        raw_entry: u64,
+        bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
+        ops: &mut Vec<MaxwellOp>,
+    ) -> Result<(), GpuExecError> {
+        let entry = self.puller.validate_gpfifo_entry(raw_entry)?;
+        stats.gpfifo_entries = stats.gpfifo_entries.saturating_add(1);
+
+        let word_count_u64 = entry.word_count.get();
+        let word_count =
+            usize::try_from(word_count_u64).map_err(|_| GpuExecError::LimitExceeded {
+                field: "max_gpfifo_entry_words",
+                actual: usize::MAX,
+                limit: self.limits.max_gpfifo_entry_words,
+            })?;
+        if word_count > self.limits.max_gpfifo_entry_words {
+            return Err(GpuExecError::LimitExceeded {
+                field: "max_gpfifo_entry_words",
+                actual: word_count,
+                limit: self.limits.max_gpfifo_entry_words,
+            });
+        }
+        if word_count == 0 {
+            return Ok(());
+        }
+
+        let byte_len = word_count
+            .checked_mul(4)
+            .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
+        let mut raw_bytes = vec![0u8; byte_len];
+        self.last_op_tag = "gpfifo_fetch";
+        bus.read_gpu(entry.addr, &mut raw_bytes)?;
+
+        let (word_chunks, _) = raw_bytes.as_chunks::<4>();
+        let words: Vec<u32> = word_chunks
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect();
+        stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
+        self.puller
+            .push_words(self.channel, work_seq, &words, ops)?;
+        Ok(())
     }
 
     fn execute_op(
@@ -1772,12 +1903,13 @@ pub(super) fn execute_i2m_upload_on_bus(
                 let src_end = src_off
                     .checked_add(line_len)
                     .ok_or(GpuExecError::InvalidSurface("I2M source end overflow"))?;
-                let row = upload
-                    .bytes
-                    .get(src_off..src_end)
-                    .ok_or(GpuExecError::InvalidSurface(
-                        "I2M payload shorter than layout",
-                    ))?;
+                let row =
+                    upload
+                        .bytes
+                        .get(src_off..src_end)
+                        .ok_or(GpuExecError::InvalidSurface(
+                            "I2M payload shorter than layout",
+                        ))?;
                 let dst_off = u64::from(line)
                     .checked_mul(u64::from(pitch))
                     .ok_or(GpuExecError::InvalidSurface("I2M pitch offset overflow"))?;
@@ -1809,13 +1941,12 @@ pub(super) fn execute_i2m_upload_on_bus(
                 block_size.height_log2,
                 block_size.depth_log2,
             )?;
-            let surf_len = usize::try_from(footprint.get()).map_err(|_| {
-                GpuExecError::LimitExceeded {
+            let surf_len =
+                usize::try_from(footprint.get()).map_err(|_| GpuExecError::LimitExceeded {
                     field: "max_surface_bytes",
                     actual: usize::MAX,
                     limit: max_surface_bytes,
-                }
-            })?;
+                })?;
             if surf_len > max_surface_bytes {
                 return Err(GpuExecError::LimitExceeded {
                     field: "max_surface_bytes",
@@ -1852,7 +1983,6 @@ pub(super) fn execute_i2m_upload_on_bus(
 }
 
 impl MaxwellChannelExecutor {
-
     fn execute_dma_copy(
         &self,
         copy: &DmaCopyOp,
@@ -4924,48 +5054,146 @@ mod tests {
             )
         };
 
-        // Release 0x0000_0005 then verify Equal(5) passes and Equal(6) fails closed.
+        // An unmet acquire parks the channel (the puller stalls); writing the awaited value and
+        // resuming completes the submit.
+        let parks_until = |exec: &mut MaxwellChannelExecutor,
+                           bus: &mut MockGpuBus,
+                           seq: u64,
+                           payload: u32,
+                           trigger_op: u32,
+                           satisfy: u32| {
+            let stats = run_trigger(exec, bus, seq, payload, trigger_op).unwrap();
+            assert_eq!(
+                stats.acquire_suspensions, 1,
+                "acquire {payload:#x} op {trigger_op}"
+            );
+            assert!(exec.is_parked());
+            assert_eq!(exec.resume(bus).unwrap().1, 0, "still unmet");
+            assert!(exec.is_parked());
+            bus.write_words(sem_va, &[satisfy]);
+            assert_eq!(exec.resume(bus).unwrap().1, 1);
+            assert!(!exec.is_parked());
+        };
+
+        // Equal: 5 passes against 5; 6 waits for 6.
         bus.write_words(sem_va, &[5]);
-        assert!(run_trigger(&mut exec, &mut bus, 1, 5, 1).is_ok());
         assert_eq!(
-            run_trigger(&mut exec, &mut bus, 2, 6, 1).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "semaphore_acquire_unmet"
-            }
+            run_trigger(&mut exec, &mut bus, 1, 5, 1)
+                .unwrap()
+                .acquire_suspensions,
+            0
         );
+        parks_until(&mut exec, &mut bus, 2, 6, 1, 6);
 
         // AcquireGequal (op=4): exact equality, greater, wrap-around (0 >= 0xFFFF_FFFF),
         // and boundary at 0x8000_0000 (0x7FFF_FFFF >= 0 is true, 0x8000_0000 >= 0 is false).
         bus.write_words(sem_va, &[5]);
-        assert!(run_trigger(&mut exec, &mut bus, 3, 5, 4).is_ok());
-        assert!(run_trigger(&mut exec, &mut bus, 4, 4, 4).is_ok());
-        assert_eq!(
-            run_trigger(&mut exec, &mut bus, 5, 6, 4).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "semaphore_acquire_unmet"
-            }
+        assert!(
+            !run_trigger(&mut exec, &mut bus, 3, 5, 4)
+                .map(|_| exec.is_parked())
+                .unwrap()
         );
+        assert!(
+            !run_trigger(&mut exec, &mut bus, 4, 4, 4)
+                .map(|_| exec.is_parked())
+                .unwrap()
+        );
+        bus.write_words(sem_va, &[5]);
+        parks_until(&mut exec, &mut bus, 5, 6, 4, 7);
         bus.write_words(sem_va, &[0]);
-        assert!(run_trigger(&mut exec, &mut bus, 6, 0xFFFF_FFFF, 4).is_ok());
+        assert!(
+            !run_trigger(&mut exec, &mut bus, 6, 0xFFFF_FFFF, 4)
+                .map(|_| exec.is_parked())
+                .unwrap()
+        );
         bus.write_words(sem_va, &[0x7FFF_FFFF]);
-        assert!(run_trigger(&mut exec, &mut bus, 7, 0, 4).is_ok());
+        assert!(
+            !run_trigger(&mut exec, &mut bus, 7, 0, 4)
+                .map(|_| exec.is_parked())
+                .unwrap()
+        );
         bus.write_words(sem_va, &[0x8000_0000]);
-        assert_eq!(
-            run_trigger(&mut exec, &mut bus, 8, 0, 4).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "semaphore_acquire_unmet"
-            }
-        );
+        parks_until(&mut exec, &mut bus, 8, 0, 4, 0);
 
-        // AcquireMask (op=8): (word & payload) != 0 passes, == 0 fails closed.
+        // AcquireMask (op=8): (word & payload) != 0 passes, == 0 waits.
         bus.write_words(sem_va, &[0x0000_0010]);
-        assert!(run_trigger(&mut exec, &mut bus, 9, 0x0000_0018, 8).is_ok());
-        assert_eq!(
-            run_trigger(&mut exec, &mut bus, 10, 0x0000_000F, 8).unwrap_err(),
-            GpuExecError::UnsupportedOp {
-                op: "semaphore_acquire_unmet"
-            }
+        assert!(
+            !run_trigger(&mut exec, &mut bus, 9, 0x0000_0018, 8)
+                .map(|_| exec.is_parked())
+                .unwrap()
         );
+        parks_until(&mut exec, &mut bus, 10, 0x0000_000F, 8, 1);
+    }
+
+    #[test]
+    fn work_after_an_unmet_acquire_waits_in_order_and_runs_on_resume() {
+        let mut bus = MockGpuBus::new(0);
+        let pb_va = 0x1000u64;
+        let pb2_va = 0x1800u64;
+        let sem_va = 0x2000u64;
+        let out_va = 0x3000u64;
+        bus.map_region(pb_va, 0x1000);
+        bus.map_region(sem_va, 0x1000);
+        bus.map_region(out_va, 0x1000);
+        let mut exec = MaxwellChannelExecutor::new(
+            ChannelHandle::from_raw_parts(1, 31).unwrap(),
+            GpuExecLimits::default(),
+        )
+        .unwrap();
+        let semaphore = |pb: &mut Vec<u32>, va: u64, payload: u32, trigger: u32| {
+            push_one(pb, 0, puller_method::SEMAPHORE_ADDRESS_HIGH, 0);
+            push_one(
+                pb,
+                0,
+                puller_method::SEMAPHORE_ADDRESS_LOW,
+                u32::try_from(va).unwrap(),
+            );
+            push_one(pb, 0, puller_method::SEMAPHORE_SEQUENCE, payload);
+            push_one(pb, 0, puller_method::SEMAPHORE_TRIGGER, trigger);
+        };
+        // Submit 1: release 1, acquire Equal(1) on a flag the CPU has not set, release 2.
+        let mut pb = Vec::new();
+        semaphore(&mut pb, out_va, 1, 2);
+        semaphore(&mut pb, sem_va, 1, 1);
+        semaphore(&mut pb, out_va, 2, 2);
+        bus.write_words(pb_va, &pb);
+        // Submit 2: release 3.
+        let mut pb2 = Vec::new();
+        semaphore(&mut pb2, out_va, 3, 2);
+        bus.write_words(pb2_va, &pb2);
+
+        exec.submit_gpfifo(
+            WorkSeq::new(1),
+            &[make_gpfifo_entry(pb_va, pb.len())],
+            &mut bus,
+        )
+        .unwrap();
+        assert!(exec.is_parked());
+        assert_eq!(
+            bus.read_vec(out_va, 4),
+            1_u32.to_le_bytes(),
+            "work before the acquire ran"
+        );
+        let queued = exec
+            .submit_gpfifo(
+                WorkSeq::new(2),
+                &[make_gpfifo_entry(pb2_va, pb2.len())],
+                &mut bus,
+            )
+            .unwrap();
+        assert_eq!(
+            queued.semaphore_releases, 0,
+            "a later submit waits behind the acquire"
+        );
+        assert_eq!(bus.read_vec(out_va, 4), 1_u32.to_le_bytes());
+
+        bus.write_words(sem_va, &[1]);
+        let (stats, completed) = exec.resume(&mut bus).unwrap();
+        assert_eq!(completed, 2);
+        assert_eq!(stats.semaphore_releases, 2);
+        assert_eq!(bus.read_vec(out_va, 4), 3_u32.to_le_bytes());
+        assert!(!exec.is_parked());
+        assert_eq!(exec.resume(&mut bus).unwrap(), (SubmitStats::default(), 0));
     }
 
     #[test]
@@ -7803,7 +8031,8 @@ mod tests {
             let y = rect.origin_y + line;
             for dx in 0..rect.extent_x_bytes {
                 let x = rect.origin_x_bytes + dx;
-                let expected = src_linear[(line as usize) * (rect.pitch_linear as usize) + (dx as usize)];
+                let expected =
+                    src_linear[(line as usize) * (rect.pitch_linear as usize) + (dx as usize)];
                 let off = block_linear_byte_offset_turing(surface, x, y, 0).unwrap();
                 assert_eq!(tiled_turing[off], expected, "mismatch at ({x}, {y})");
             }
@@ -7815,7 +8044,10 @@ mod tests {
         for line in 0..rect.num_lines as usize {
             let row_start = line * (rect.pitch_linear as usize);
             let row_end = row_start + (rect.extent_x_bytes as usize);
-            assert_eq!(dst_linear[row_start..row_end], src_linear[row_start..row_end]);
+            assert_eq!(
+                dst_linear[row_start..row_end],
+                src_linear[row_start..row_end]
+            );
         }
 
         // 2. End-to-end 0xC7B5 Ampere DMA Pitch -> BlockLinear -> Pitch + NV01_TIMER + 0xC56F via MaxwellChannelExecutor.
@@ -7826,7 +8058,8 @@ mod tests {
         let lin_dst_va = 0x0040_0000_u64;
         let w = 64_u32;
         let h = 8_u32;
-        let bl_size = usize::try_from(block_linear_footprint_bytes(w, h, 1, 0, 0).unwrap().get()).unwrap();
+        let bl_size =
+            usize::try_from(block_linear_footprint_bytes(w, h, 1, 0, 0).unwrap().get()).unwrap();
         let payload: Vec<u8> = (0..(w * h) as usize)
             .map(|i| u8::try_from((i.wrapping_mul(17).wrapping_add(3)) & 0xFF).unwrap())
             .collect();
@@ -7847,9 +8080,19 @@ mod tests {
 
         // Pitch -> BlockLinear via 0xC7B5 (Turing GOB swap).
         push_one(&mut words, 0, dma_reg::OFFSET_IN_HIGH, 0);
-        push_one(&mut words, 0, dma_reg::OFFSET_IN_LOW, u32::try_from(lin_src_va).unwrap());
+        push_one(
+            &mut words,
+            0,
+            dma_reg::OFFSET_IN_LOW,
+            u32::try_from(lin_src_va).unwrap(),
+        );
         push_one(&mut words, 0, dma_reg::OFFSET_OUT_HIGH, 0);
-        push_one(&mut words, 0, dma_reg::OFFSET_OUT_LOW, u32::try_from(tiled_va).unwrap());
+        push_one(
+            &mut words,
+            0,
+            dma_reg::OFFSET_OUT_LOW,
+            u32::try_from(tiled_va).unwrap(),
+        );
         push_one(&mut words, 0, dma_reg::PITCH_IN, w);
         push_one(&mut words, 0, dma_reg::LINE_LENGTH_IN, w);
         push_one(&mut words, 0, dma_reg::LINE_COUNT, h);
@@ -7863,8 +8106,18 @@ mod tests {
         push_one(&mut words, 0, dma_reg::LAUNCH_DMA, 1 | (1 << 7) | (1 << 9));
 
         // BlockLinear -> Pitch via 0xC7B5 (Turing GOB swap).
-        push_one(&mut words, 0, dma_reg::OFFSET_IN_LOW, u32::try_from(tiled_va).unwrap());
-        push_one(&mut words, 0, dma_reg::OFFSET_OUT_LOW, u32::try_from(lin_dst_va).unwrap());
+        push_one(
+            &mut words,
+            0,
+            dma_reg::OFFSET_IN_LOW,
+            u32::try_from(tiled_va).unwrap(),
+        );
+        push_one(
+            &mut words,
+            0,
+            dma_reg::OFFSET_OUT_LOW,
+            u32::try_from(lin_dst_va).unwrap(),
+        );
         push_one(&mut words, 0, dma_reg::PITCH_OUT, w);
         push_one(&mut words, 0, dma_reg::SRC_BLOCK_SIZE, 0);
         push_one(&mut words, 0, dma_reg::SRC_WIDTH, w);
@@ -7879,14 +8132,19 @@ mod tests {
 
         let mut exec = MaxwellChannelExecutor::with_defaults(test_channel()).unwrap();
         let stats = exec
-            .submit_gpfifo(WorkSeq::new(1), &[make_gpfifo_entry(pb_va, words.len())], &mut bus)
+            .submit_gpfifo(
+                WorkSeq::new(1),
+                &[make_gpfifo_entry(pb_va, words.len())],
+                &mut bus,
+            )
             .unwrap();
         assert_eq!(stats.dma_copies, 2);
         assert!(exec.puller().is_native_ampere_mode());
 
         // Verify intermediate tiled memory uses Turing GOB layout (NOT Maxwell!).
         let mut tiled_actual = vec![0_u8; bl_size];
-        bus.read_gpu(GpuVAddr::new(tiled_va), &mut tiled_actual).unwrap();
+        bus.read_gpu(GpuVAddr::new(tiled_va), &mut tiled_actual)
+            .unwrap();
         let mut expected_turing = vec![0_u8; bl_size];
         let full_rect = BlockLinearSubrect {
             surface: BlockLinearSurfaceDesc {
@@ -7909,7 +8167,8 @@ mod tests {
 
         // Verify Pitch -> Turing BL -> Pitch recovered exact bytes!
         let mut recovered = vec![0_u8; payload.len()];
-        bus.read_gpu(GpuVAddr::new(lin_dst_va), &mut recovered).unwrap();
+        bus.read_gpu(GpuVAddr::new(lin_dst_va), &mut recovered)
+            .unwrap();
         assert_eq!(recovered, payload);
     }
 
@@ -8074,7 +8333,8 @@ mod tests {
         let mut src_maxwell = vec![0_u8; bl_size];
         swizzle_subrect(&mut src_maxwell, &linear_src, full_rect).unwrap();
         assert_ne!(src_turing, src_maxwell);
-        bus.write_gpu(GpuVAddr::new(src_bl_va), &src_turing).unwrap();
+        bus.write_gpu(GpuVAddr::new(src_bl_va), &src_turing)
+            .unwrap();
 
         let mut words = Vec::new();
         // Bind Ampere 3D (0xC797) to activate native Ampere mode (Turing GOB swap), plus Fermi 2D.
@@ -8097,18 +8357,38 @@ mod tests {
         push_one(&mut words, 3, fermi2d_reg::OPERATION, 3);
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 0);
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_Y0, 0);
-        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH, width);
-        push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT, height);
+        push_one(
+            &mut words,
+            3,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_WIDTH,
+            width,
+        );
+        push_one(
+            &mut words,
+            3,
+            fermi2d_reg::PIXELS_FROM_MEMORY_DST_HEIGHT,
+            height,
+        );
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DU_DX_INT, 1);
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_DV_DY_INT, 1);
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_X0_INT, 0);
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
 
         // 2) BlockLinear (dst_bl_va) -> Linear (dst_lin_va) blit to verify Turing BL read decoding.
-        push_one(&mut words, 3, fermi2d_reg::SRC_BASE + 9, u32::try_from(dst_bl_va).unwrap());
+        push_one(
+            &mut words,
+            3,
+            fermi2d_reg::SRC_BASE + 9,
+            u32::try_from(dst_bl_va).unwrap(),
+        );
         push_one(&mut words, 3, fermi2d_reg::DST_BASE + 1, 1); // Linear
         push_one(&mut words, 3, fermi2d_reg::DST_BASE + 5, row_bytes);
-        push_one(&mut words, 3, fermi2d_reg::DST_BASE + 9, u32::try_from(dst_lin_va).unwrap());
+        push_one(
+            &mut words,
+            3,
+            fermi2d_reg::DST_BASE + 9,
+            u32::try_from(dst_lin_va).unwrap(),
+        );
         push_one(&mut words, 3, fermi2d_reg::PIXELS_FROM_MEMORY_SRC_Y0_INT, 0);
         bus.write_words(pb_va, &words);
 

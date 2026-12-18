@@ -2562,50 +2562,33 @@ impl CliMaxwellGpuBackend {
     }
 }
 
-impl NvGpuChannelBackend for CliMaxwellGpuBackend {
-    fn submit_gpfifo(
+/// What a channel run does: execute a new submit, or retry the work a parked channel holds.
+enum ChannelRun<'a> {
+    Submit(WorkSeq, &'a [u64]),
+    Resume,
+}
+
+impl CliMaxwellGpuBackend {
+    /// Runs `what` on the executor of `channel_fd` with the CLI bus and sinks, recording stats
+    /// or the error. Returns the number of submits that completed.
+    fn run_channel(
         &mut self,
         channel_fd: i32,
-        entries: &[u64],
+        what: ChannelRun<'_>,
         as_space: &OwnedNvGpuAsView,
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
-    ) -> NvResult {
-        if !self.executors.contains_key(&channel_fd) {
-            if self.executors.len() >= MAX_GPU_CHANNELS {
-                return NvResult::InsufficientMemory;
-            }
-            let Ok(channel_index) = u32::try_from(channel_fd) else {
-                return NvResult::BadValue;
-            };
-            let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
-                return NvResult::BadValue;
-            };
-            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
-                return NvResult::InvalidState;
-            };
-            let _ = self.executors.insert(channel_fd, executor);
-        }
-
+    ) -> Result<usize, NvResult> {
         let mut guards = Vec::with_capacity(self.hosts.len());
         for host in &self.hosts {
             let Ok(guard) = host.open_producer_view(GPU_WRITER_ID) else {
-                return NvResult::InvalidState;
+                return Err(NvResult::InvalidState);
             };
             guards.push(guard);
         }
-
-        let Ok(channel_index) = u32::try_from(channel_fd) else {
-            return NvResult::BadValue;
-        };
-        let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
-            return NvResult::BadValue;
-        };
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
-            return NvResult::InvalidState;
+            return Err(NvResult::InvalidState);
         };
-        let work_seq = WorkSeq::new(self.next_work_seq);
-        self.next_work_seq = self.next_work_seq.saturating_add(1);
         let mut bus = RecordingGpuBus {
             inner: CliGpuMemoryBus {
                 guards,
@@ -2636,26 +2619,35 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
             sink_2d: &mut self.sink_2d,
             land_handle: self.land_handle.as_ref(),
         };
-        match executor.submit_gpfifo_with_all_sinks(
-            work_seq,
-            entries,
-            &mut bus,
-            &mut sink_3d,
-            &mut sink_compute,
-            &mut sink_2d,
-        ) {
-            Ok(stats) => {
-                if let Some(rec_arc) = &self.trace_recorder
-                    && let Ok(mut guard) = rec_arc.lock()
-                    && let Some(rec) = guard.as_mut()
-                {
-                    rec.record_gpu_submit(channel_handle, entries);
-                }
+        let outcome = match what {
+            ChannelRun::Submit(work_seq, entries) => executor
+                .submit_gpfifo_with_all_sinks(
+                    work_seq,
+                    entries,
+                    &mut bus,
+                    &mut sink_3d,
+                    &mut sink_compute,
+                    &mut sink_2d,
+                )
+                // The submit counts as done only when the channel did not park inside it.
+                .map(|stats| (stats, usize::from(!executor.is_parked()))),
+            ChannelRun::Resume => executor.resume_with_all_sinks(
+                &mut bus,
+                &mut sink_3d,
+                &mut sink_compute,
+                &mut sink_2d,
+            ),
+        };
+        drop(sink_2d);
+        drop(sink_compute);
+        drop(sink_3d);
+        match outcome {
+            Ok((stats, completed)) => {
                 if let Ok(mut d) = self.diag.lock() {
                     d.record_ok(stats);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }
-                NvResult::Success
+                Ok(completed)
             }
             Err(err) => {
                 let site = executor.last_op_tag();
@@ -2675,9 +2667,87 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
                 if let Some(live) = &self.live_control {
                     live.record_gpu_device_error();
                 }
-                map_gpu_exec_error(err)
+                Err(map_gpu_exec_error(err))
             }
         }
+    }
+}
+
+impl NvGpuChannelBackend for CliMaxwellGpuBackend {
+    fn submit_gpfifo(
+        &mut self,
+        channel_fd: i32,
+        entries: &[u64],
+        as_space: &OwnedNvGpuAsView,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+    ) -> NvResult {
+        if !self.executors.contains_key(&channel_fd) {
+            if self.executors.len() >= MAX_GPU_CHANNELS {
+                return NvResult::InsufficientMemory;
+            }
+            let Ok(channel_index) = u32::try_from(channel_fd) else {
+                return NvResult::BadValue;
+            };
+            let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+                return NvResult::BadValue;
+            };
+            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
+                return NvResult::InvalidState;
+            };
+            let _ = self.executors.insert(channel_fd, executor);
+        }
+        let Ok(channel_index) = u32::try_from(channel_fd) else {
+            return NvResult::BadValue;
+        };
+        let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+            return NvResult::BadValue;
+        };
+        let work_seq = WorkSeq::new(self.next_work_seq);
+        self.next_work_seq = self.next_work_seq.saturating_add(1);
+        match self.run_channel(
+            channel_fd,
+            ChannelRun::Submit(work_seq, entries),
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+        ) {
+            Ok(_) => {
+                if let Some(rec_arc) = &self.trace_recorder
+                    && let Ok(mut guard) = rec_arc.lock()
+                    && let Some(rec) = guard.as_mut()
+                {
+                    rec.record_gpu_submit(channel_handle, entries);
+                }
+                NvResult::Success
+            }
+            Err(err) => err,
+        }
+    }
+
+    fn channel_parked(&self, channel_fd: i32) -> bool {
+        self.executors
+            .get(&channel_fd)
+            .is_some_and(|executor| executor.is_parked())
+    }
+
+    fn resume_channel(
+        &mut self,
+        channel_fd: i32,
+        as_space: &OwnedNvGpuAsView,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+    ) -> Result<usize, NvResult> {
+        if !self.channel_parked(channel_fd) {
+            return Ok(0);
+        }
+        self.run_channel(
+            channel_fd,
+            ChannelRun::Resume,
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+        )
     }
 
     fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
@@ -11017,7 +11087,9 @@ fn open_run_session_log(
     writer.write_config_line(&format!(
         "[Video] native_decoder={} version={} execution=synchronous",
         viberden_video_dec::BACKEND,
-        viberden_video_dec::backend_version().as_deref().unwrap_or("unavailable")
+        viberden_video_dec::backend_version()
+            .as_deref()
+            .unwrap_or("unavailable")
     ))?;
     let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
     writer.write_config_line(&format_host_gpu_log_line(gpu_res))?;

@@ -21,7 +21,7 @@ const DC_ZVA_MASK: u64 = !63_u64;
 
 /// Maximum queued per-VA instruction-cache invalidation operations before promoting to a full
 /// instruction-cache clear (`[D3]`).
-pub const ICACHE_OP_QUEUE_CAP: usize = 64;
+pub const ICACHE_OP_QUEUE_CAP: usize = 4096;
 
 /// Pending instruction-cache invalidation recorded by [`HostCpuMemoryAdapter::instruction_cache_op`]
 /// for consumption by the JIT core via [`HostCpuMemoryAdapter::drain_icache_ops`] (`[D3]`).

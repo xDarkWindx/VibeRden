@@ -28,13 +28,13 @@ use crate::maxwell_3d_state::{
 
 type Res<T> = Result<T, E>;
 
-const MAX_WORKER_THREADS: usize = 4;
+const MAX_WORKER_THREADS: usize = 8;
 
 /// Default hard cap on pending background pipeline prefetch jobs to prevent unbounded memory growth.
-pub const MAX_PREFETCH_QUEUE_DEPTH: usize = 64;
+pub const MAX_PREFETCH_QUEUE_DEPTH: usize = 1024;
 
 /// Default hard cap on ready compiled Vulkan graphics pipelines retained in [`PipelineCompilePool`].
-pub const DEFAULT_MAX_COMPILED_PIPELINES: usize = 256;
+pub const DEFAULT_MAX_COMPILED_PIPELINES: usize = 16_384;
 
 const fn is_prefetch_queue_full(depth: usize, cap: usize) -> bool {
     depth >= cap

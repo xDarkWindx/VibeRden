@@ -44,15 +44,15 @@ const DEFAULT_DISPLAY_NAME_U64: u64 = 0x0074_6C75_6166_6564;
 /// Maximum outstanding presentations offered by `IVi2Session::ReportedAvailability`.
 const VI2_MAX_OUTSTANDING_PRESENTS: u32 = 2;
 /// Maximum `IGraphicsSupervisor` native memory allocations per session.
-const MAX_NATIVE_MEMORIES: usize = 1024;
+const MAX_NATIVE_MEMORIES: usize = 16_384;
 /// Maximum `NativeImageRegistry` entries.
-const MAX_NATIVE_IMAGES: usize = 1024;
+const MAX_NATIVE_IMAGES: usize = 16_384;
 /// Maximum `ISyncpointSupervisor` / `IEventSupervisor` event slots.
 const MAX_SUPERVISOR_EVENTS: usize = 63;
 /// Maximum `IGpuSession` notification events.
 const MAX_GPU_NOTIFICATION_EVENTS: usize = 64;
 /// Maximum `IGpuSession` address spaces.
-const MAX_GPU_ADDRESS_SPACES: usize = 8;
+const MAX_GPU_ADDRESS_SPACES: usize = 64;
 /// Maximum `IGpuSession` graphics devices.
 const MAX_GPU_DEVICES: usize = 256;
 /// Maximum `IVi2Session` request groups.

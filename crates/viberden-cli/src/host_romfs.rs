@@ -11,9 +11,9 @@ use viberden_hos::result::ResultCode;
 use viberden_hos::{RomFsFileMeta, RomFsLayout, VirtualStorage, build_romfs_layout};
 
 /// Hard ceiling on the number of regular files indexed under a host `--romfs-dir`.
-pub(crate) const MAX_HOST_ROMFS_FILES: usize = 65_536;
+pub(crate) const MAX_HOST_ROMFS_FILES: usize = 524_288;
 /// Maximum number of host [`File`] handles kept open concurrently in the LRU cache.
-pub(crate) const MAX_OPEN_FILES: usize = 16;
+pub(crate) const MAX_OPEN_FILES: usize = 256;
 /// Distinct Horizon `ResultCode` returned on host backing-file I/O failures (distinct from
 /// `FS_OUT_OF_RANGE`, which is reserved strictly for guest out-of-bounds offsets/lengths).
 pub(crate) const HOST_IO_ERROR_RESULT: ResultCode = ResultCode::KERNEL_INVALID_STATE;

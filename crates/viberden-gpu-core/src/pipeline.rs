@@ -17,7 +17,7 @@ use crate::vrtrace::{PixelFormat, PresentTransform, SurfaceRect, VrTraceError};
 pub const QUAD_VERTEX_STRIDE_BYTES: u32 = 24;
 
 /// Maximum accepted synthetic render-target width or height in pixels.
-pub const MAX_TARGET_DIMENSION: u32 = 4096;
+pub const MAX_TARGET_DIMENSION: u32 = 16_384;
 
 /// Validated non-empty GPU virtual address range `[gpu_va, gpu_va + len)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

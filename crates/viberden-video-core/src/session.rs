@@ -23,7 +23,7 @@ use crate::input_queue::{InputQueue, PendingInput};
 use crate::layout::ImageLayout;
 
 /// Most images one decoder registers.
-pub const MAX_IMAGES: usize = 8;
+pub const MAX_IMAGES: usize = 32;
 /// Submission ids remembered for their timestamps (pictures some codecs never output, such as
 /// hidden VP9 frames, would otherwise grow the map forever).
 const MAX_TIMESTAMPS: usize = 64;

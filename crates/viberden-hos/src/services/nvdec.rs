@@ -9,7 +9,7 @@
 use std::fmt;
 
 /// Maximum supported VIC surface width or height in pixels (explicit anti-OOM cap).
-pub const MAX_VIC_SURFACE_DIM: u32 = 4096;
+pub const MAX_VIC_SURFACE_DIM: u32 = 16_384;
 
 /// NVDEC Host1x THI method word offsets (Tegra X1 `0xB0B0` / `0xB6B0`).
 pub mod nvdec_method {

@@ -10,7 +10,7 @@ use crate::ipc::HandlerId;
 use crate::result::ResultCode;
 
 /// Maximum live virtual domain objects permitted per CMIF domain session.
-pub const MAX_DOMAIN_OBJECTS_PER_SESSION: usize = 256;
+pub const MAX_DOMAIN_OBJECTS_PER_SESSION: usize = 4096;
 
 /// 1-based non-zero CMIF virtual domain object identifier (`object_id = 1` is the root object).
 #[repr(transparent)]

@@ -23,7 +23,7 @@ type Res<T> = Result<T, E>;
 
 /// Maximum number of 2D sampled texture slots per shader stage (`0..MAX_TEXTURE_2D_SLOTS`,
 /// `<= MAX_TEXTURES_PER_STAGE` so bindings `texture_2d_descriptor_binding(stage, slot)` never collide across stages).
-pub const MAX_TEXTURE_2D_SLOTS: u32 = 32;
+pub const MAX_TEXTURE_2D_SLOTS: u32 = 128;
 
 const DEPTH_STENCIL_RANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::from_raw(

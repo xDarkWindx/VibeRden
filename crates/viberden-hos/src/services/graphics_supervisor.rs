@@ -1890,6 +1890,14 @@ impl GraphicsSupervisor {
             }
         }
         ctx.defer_guest_write(read_tm.address, ro_bytes);
+        if let Ok(mut nv) = self.nvdrv_state.lock() {
+            nv.syncpoint_cache = Some(SyncpointCacheBinding::new(
+                write_tm.address,
+                read_tm.address,
+                req_ev,
+                done_ev,
+            ));
+        }
         self.syncpoint_bound = true;
         self.syncpoint_request_event = Some(req_ev);
         self.syncpoint_completed_event = Some(done_ev);
@@ -2505,6 +2513,11 @@ impl ServiceHandler for GraphicsSupervisor {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        if self.syncpoint_bound
+            && let Ok(mut nv) = self.nvdrv_state.lock()
+        {
+            nv.syncpoint_cache = None;
+        }
         if let Some(ev) = self.syncpoint_request_event.take() {
             let _ = ctx.release_service_ref(ev);
         }
@@ -4959,9 +4972,11 @@ impl ServiceHandler for VideoContext {
     }
 }
 
+mod syncpoint_cache;
 #[cfg(test)]
 mod tests_video;
 mod video;
+pub(crate) use syncpoint_cache::SyncpointCacheBinding;
 use viberden_video_core::layout::ImageLayout;
 use video::VideoCodec;
 pub(crate) use video::{PendingVideo, VideoWait};

@@ -1642,6 +1642,9 @@ pub trait NvGpuChannelBackend: Send {
 pub struct NvDrvState {
     pub(crate) native_waits: Vec<(KernelObjectHandle, u32, u64, bool)>,
     pub(crate) video_backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
+    /// Guest syncpoint cache bound by `IGraphicsSupervisor::BindSyncpointMemory`.
+    pub(crate) syncpoint_cache:
+        Option<crate::services::graphics_supervisor::SyncpointCacheBinding>,
     next_fd: i32,
     next_tsg_id: u32,
     next_as_group: u64,
@@ -1703,6 +1706,7 @@ impl NvDrvState {
         Self {
             native_waits: Vec::new(),
             video_backend: Arc::new(viberden_video_core::backend::NoBackend),
+            syncpoint_cache: None,
             next_fd: 1,
             next_tsg_id: 1,
             next_as_group: 1,

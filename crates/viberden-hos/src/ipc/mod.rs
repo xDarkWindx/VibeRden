@@ -2076,8 +2076,23 @@ impl IpcRouter {
             let Ok(mut nv) = state.lock() else {
                 return ResultCode::KERNEL_INVALID_STATE;
             };
+            // The guest reads counters from its syncpoint cache: answer its requests and move
+            // the counters it already reads, as the real service does on every increment.
+            let answered = nv.syncpoint_cache.take().and_then(|mut cache| {
+                let answered = cache.refresh(nv.syncpoints(), hle_mem);
+                nv.syncpoint_cache = Some(cache);
+                answered
+            });
             let ready = ready_native_waits(&mut nv);
             drop(nv);
+            if let Some(answered) = answered {
+                if let Err(rc) = kernel.clear_event_object(answered.request_event) {
+                    return rc;
+                }
+                if let Err(rc) = kernel.signal_event_object(answered.completed_event) {
+                    return rc;
+                }
+            }
             for ev in ready {
                 if let Err(rc) = kernel.signal_event_object(ev) {
                     return rc;

@@ -999,20 +999,41 @@ impl Hasher256 {
     }
 }
 
+/// Precomputed hash prefix over a shader's `(bytecode, stage, header_bytes)` so repeated draws
+/// using the same cached bytecode derive [`ShaderCacheKey`] in O(1) without re-hashing the SASS
+/// stream. Bit-for-bit identical to [`ShaderCacheKey::compute_for_config`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShaderBytecodeDigest {
+    lanes: [u64; 4],
+    pub stage: ShaderStage,
+}
+
+impl ShaderBytecodeDigest {
+    /// Precomputes the prefix hash state for `(bytecode, stage, header_bytes)`.
+    #[must_use]
+    pub fn compute(bytecode: &[u8], stage: ShaderStage, header_bytes: &[u8]) -> Self {
+        let mut hasher = Hasher256::new();
+        hasher.write_bytes(bytecode);
+        hasher.write_u64(u64::from(stage.as_u8()));
+        hasher.write_bytes(header_bytes);
+        Self {
+            lanes: hasher.lanes,
+            stage,
+        }
+    }
+}
+
 impl ShaderCacheKey {
-    fn hash_base(
-        bytecode: &[u8],
-        stage: ShaderStage,
-        header_bytes: &[u8],
+    fn hash_base_from_digest(
+        digest: ShaderBytecodeDigest,
         translate_policy_bits: u64,
         unknown_opcode_policy: ShaderUnknownOpcodePolicy,
         translator_revision: u32,
         device_caps: &DeviceCaps,
     ) -> Hasher256 {
-        let mut hasher = Hasher256::new();
-        hasher.write_bytes(bytecode);
-        hasher.write_u64(u64::from(stage.as_u8()));
-        hasher.write_bytes(header_bytes);
+        let mut hasher = Hasher256 {
+            lanes: digest.lanes,
+        };
         hasher.write_u64(translate_policy_bits);
         let op_pol: u64 = match unknown_opcode_policy {
             ShaderUnknownOpcodePolicy::Exact => 0,
@@ -1024,6 +1045,24 @@ impl ShaderCacheKey {
         hasher.write_u64(u64::from(BINDING_PLAN_VERSION));
         hasher.write_u64(device_caps.caps_bits());
         hasher
+    }
+
+    fn hash_base(
+        bytecode: &[u8],
+        stage: ShaderStage,
+        header_bytes: &[u8],
+        translate_policy_bits: u64,
+        unknown_opcode_policy: ShaderUnknownOpcodePolicy,
+        translator_revision: u32,
+        device_caps: &DeviceCaps,
+    ) -> Hasher256 {
+        Self::hash_base_from_digest(
+            ShaderBytecodeDigest::compute(bytecode, stage, header_bytes),
+            translate_policy_bits,
+            unknown_opcode_policy,
+            translator_revision,
+            device_caps,
+        )
     }
 
     /// Computes the content-addressed cache key over all translation-affecting inputs.
@@ -1060,10 +1099,22 @@ impl ShaderCacheKey {
         header_bytes: &[u8],
         config: &TranslateConfig,
     ) -> Self {
-        let mut hasher = Self::hash_base(
-            bytecode,
-            stage,
-            header_bytes,
+        Self::compute_from_digest(
+            ShaderBytecodeDigest::compute(bytecode, stage, header_bytes),
+            config,
+        )
+    }
+
+    /// Computes the exact same [`ShaderCacheKey`] as [`Self::compute_for_config`] from a
+    /// precomputed [`ShaderBytecodeDigest`] in O(1) time.
+    #[must_use]
+    pub fn compute_from_digest(
+        digest: ShaderBytecodeDigest,
+        config: &TranslateConfig,
+    ) -> Self {
+        let stage = digest.stage;
+        let mut hasher = Self::hash_base_from_digest(
+            digest,
             config.translate_policy_bits,
             config.unknown_opcode_policy,
             TRANSLATOR_REVISION,

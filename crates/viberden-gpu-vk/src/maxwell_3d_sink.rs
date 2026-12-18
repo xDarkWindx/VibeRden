@@ -43,8 +43,8 @@ use viberden_shader::frontend::ampere::{
 use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
-    MaxwellHeader, ShaderCacheKey, ShaderIsa, ShaderStage, SsboBinding, TexTarget,
-    Texture2dBinding, TranslateConfig, TranslateResult, texture_2d_descriptor_binding,
+    MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderIsa, ShaderStage, SsboBinding,
+    TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, texture_2d_descriptor_binding,
     translate_to_spirv,
 };
 use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
@@ -1174,6 +1174,7 @@ struct ShaderBytecodeCacheKey {
 
 struct CachedShaderBytecode {
     bytecode: Arc<[u8]>,
+    digest: Option<ShaderBytecodeDigest>,
     guest_byte_len: u64,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
@@ -1236,7 +1237,7 @@ impl ShaderBytecodeCache {
         key: ShaderBytecodeCacheKey,
         gpu_va: GpuVAddr,
         bus: &dyn GpuMemoryBus,
-    ) -> Option<(Arc<[u8]>, bool)> {
+    ) -> Option<(Arc<[u8]>, bool, Option<ShaderBytecodeDigest>)> {
         let gmmu_gen = bus.gmmu_mapping_generation()?;
         let host_epoch = bus.host_mapping_epoch();
         let cur_global = bus.global_write_epoch();
@@ -1245,30 +1246,35 @@ impl ShaderBytecodeCache {
             return None;
         }
         if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
         }
         let len = ByteLen::new(entry.guest_byte_len);
         let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
         if cur_region == Some(entry.region_write_epoch) {
             entry.global_write_epoch = cur_global;
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
         }
         if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
             if let Some(ep) = cur_region {
                 entry.region_write_epoch = ep;
             }
             entry.global_write_epoch = cur_global;
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
         }
         None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "stores cached shader bytecode, precomputed digest, and page-coherence epochs"
+    )]
     fn store(
         &mut self,
         key: ShaderBytecodeCacheKey,
         gpu_va: GpuVAddr,
         guest_byte_len: u64,
         bytecode: Arc<[u8]>,
+        digest: Option<ShaderBytecodeDigest>,
         has_brx: bool,
         bus: &mut dyn GpuMemoryBus,
     ) {
@@ -1294,6 +1300,7 @@ impl ShaderBytecodeCache {
             key,
             CachedShaderBytecode {
                 bytecode,
+                digest,
                 guest_byte_len,
                 gmmu_gen,
                 host_epoch,
@@ -1311,7 +1318,7 @@ impl ShaderBytecodeCache {
         expected_stage: ShaderStage,
         is_ampere: bool,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(Arc<[u8]>, bool), GpuExecError> {
+    ) -> Result<(Arc<[u8]>, bool, Option<ShaderBytecodeDigest>), GpuExecError> {
         let key = ShaderBytecodeCacheKey {
             gpu_va: gpu_va.get(),
             stage_tag: Self::stage_tag(expected_stage),
@@ -1331,6 +1338,14 @@ impl ShaderBytecodeCache {
         } else {
             maxwell_code_has_brx(code_slice)
         };
+        let digest = if has_brx {
+            None
+        } else {
+            MaxwellHeader::parse(&raw).ok().and_then(|header| {
+                raw.get(MAXWELL_HEADER_BYTES..)
+                    .map(|code| ShaderBytecodeDigest::compute(code, header.stage, &header.raw))
+            })
+        };
         let code_len_u64 = u64::try_from(code_slice.len()).unwrap_or(0);
         let guest_byte_len = if is_ampere {
             AMPERE_SPH_HEADER_BYTES_U64.saturating_add(code_len_u64)
@@ -1338,8 +1353,16 @@ impl ShaderBytecodeCache {
             SPH_HEADER_BYTES_U64.saturating_add(code_len_u64)
         };
         let arc: Arc<[u8]> = Arc::from(raw);
-        self.store(key, gpu_va, guest_byte_len, Arc::clone(&arc), has_brx, bus);
-        Ok((arc, has_brx))
+        self.store(
+            key,
+            gpu_va,
+            guest_byte_len,
+            Arc::clone(&arc),
+            digest,
+            has_brx,
+            bus,
+        );
+        Ok((arc, has_brx, digest))
     }
 
     pub(crate) fn fetch_compute(
@@ -1353,8 +1376,8 @@ impl ShaderBytecodeCache {
             stage_tag: 255,
             is_ampere,
         };
-        if let Some(hit) = self.lookup_valid(key, program_va, bus) {
-            return Ok(hit);
+        if let Some((arc, has_brx, _)) = self.lookup_valid(key, program_va, bus) {
+            return Ok((arc, has_brx));
         }
         let raw = if is_ampere {
             fetch_ampere_sass_instructions(program_va, bus)?
@@ -1368,7 +1391,7 @@ impl ShaderBytecodeCache {
         };
         let guest_byte_len = u64::try_from(raw.len()).unwrap_or(0);
         let arc: Arc<[u8]> = Arc::from(raw);
-        self.store(key, program_va, guest_byte_len, Arc::clone(&arc), has_brx, bus);
+        self.store(key, program_va, guest_byte_len, Arc::clone(&arc), None, has_brx, bus);
         Ok((arc, has_brx))
     }
 }
@@ -3327,17 +3350,29 @@ fn try_resolve_resident_tex_binding(
     } else {
         1
     };
+    let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
+        0
+    } else if tic.res_max_mip_level >= tic.res_min_mip_level {
+        tic.res_max_mip_level.min(tic.max_mip_level)
+    } else {
+        tic.max_mip_level
+    };
     if !matches!(
         tic.texture_type,
         TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::Texture2DArray
     ) || tic.msaa_mode != MsaaMode::Msaa1x1
         || tic.res_min_mip_level != 0
-        || tic.max_mip_level != 0
+        || eff_max_mip != 0
         || (expected_layers == 1 && tic.depth != 1)
     {
         return Ok(false);
     }
-    let Some(footprint) = compute_tic_cache_footprint(tic) else {
+    let mut mip0_tic = *tic;
+    if expected_layers == 1 {
+        mip0_tic.max_mip_level = 0;
+        mip0_tic.res_max_mip_level = 0;
+    }
+    let Some(footprint) = compute_tic_cache_footprint(&mip0_tic) else {
         return Ok(false);
     };
     let Ok(vk_format) = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb) else {
@@ -3353,7 +3388,11 @@ fn try_resolve_resident_tex_binding(
         if snap.key.array_layers != expected_layers {
             continue;
         }
-        if snap.key.phys_ranges.as_ref() != phys_ranges.as_ref() {
+        let phys_ok = snap.key.phys_ranges.as_ref() == phys_ranges.as_ref()
+            || (snap.key.phys_ranges.first().map(|&(s, _)| s)
+                == phys_ranges.first().map(|&(s, _)| s)
+                && crate::resident_surfaces::ranges_cover(&snap.key.phys_ranges, &phys_ranges));
+        if !phys_ok {
             continue;
         }
         if snap.key.height != tic.height {
@@ -5186,7 +5225,11 @@ struct WorkerResidentBlit2dReq {
 }
 
 enum WorkerSsboSlice {
-    Resident { content_id: u64, len: usize },
+    Resident {
+        content_id: u64,
+        offset: u64,
+        len: usize,
+    },
     Inline(SsboBytes),
 }
 
@@ -5200,6 +5243,8 @@ struct WorkerResidentDrawReq {
     normal_textures: Vec<DecodedTexture2d>,
     vs_bytecode: Arc<[u8]>,
     fs_bytecode: Arc<[u8]>,
+    vs_digest: Option<ShaderBytecodeDigest>,
+    fs_digest: Option<ShaderBytecodeDigest>,
     vs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     fs_pretranslated: Option<(ShaderCacheKey, Arc<TranslateResult>)>,
     topology: Maxwell3dTopology,
@@ -5916,9 +5961,11 @@ impl WorkerState {
         );
         session.resident_ssbos.note_resident_bindings(
             req.ssbos.iter().filter_map(|(stage, binding, slice)| match slice {
-                WorkerSsboSlice::Resident { content_id, len } => {
-                    Some((*stage, *binding, *content_id, *len))
-                }
+                WorkerSsboSlice::Resident {
+                    content_id,
+                    offset,
+                    len,
+                } => Some((*stage, *binding, *content_id, *offset, *len)),
                 WorkerSsboSlice::Inline(_) => None,
             }),
         );
@@ -5956,6 +6003,8 @@ impl WorkerState {
                         normal_textures: &textures,
                         heap,
                         desc: &desc,
+                        vs_digest: req.vs_digest,
+                        fs_digest: req.fs_digest,
                         tessellation: None,
                         extra_blend_states: extra_blends,
                         ssbos: &ssbo_refs,
@@ -6479,7 +6528,12 @@ struct CachedShaderTranslation {
     result: Arc<TranslateResult>,
 }
 
-type CachedStageTranslation = (Option<ShaderCacheKey>, Arc<TranslateResult>, Arc<[u8]>);
+type CachedStageTranslation = (
+    Option<ShaderCacheKey>,
+    Arc<TranslateResult>,
+    Arc<[u8]>,
+    Option<ShaderBytecodeDigest>,
+);
 
 /// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
@@ -8005,7 +8059,7 @@ impl VkMaxwell3dSink {
         use crate::kepler_compute_sink::{
             ComputeRangeOrigin, coalesce_overlapping_compute_ssbos_diag,
             compute_sampled_tex_type_masks, fetch_compute_storage_images_with_resident,
-            fetch_compute_textures_2d_inner, trim_greedy_compute_ssbos_against_non_ssbos,
+            trim_greedy_compute_ssbos_against_non_ssbos,
             write_compute_readbacks_to_bus,
         };
         if matches!(
@@ -8082,6 +8136,7 @@ impl VkMaxwell3dSink {
             let (bytes, cap_hit) = self.ssbo_content_cache.get_or_probe_for_access(
                 aligned_base,
                 min_bytes,
+                u64::from(align),
                 ssbo.writable,
                 Some(&self.dirty_surfaces),
                 Some(&self.perf),
@@ -8104,9 +8159,10 @@ impl VkMaxwell3dSink {
                 let sub_usize = usize::try_from(sub_offset)
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
                 if bytes.content_id != 0 {
+                    let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
                     resident_rw_meta.insert(
                         ssbo.binding,
-                        (aligned_base, bytes.content_id, sub_usize),
+                        (entry_base, bytes.content_id, sub_usize),
                     );
                     ssbo_acc.writebacks.push(SsboWritebackEntry {
                         binding: ssbo.binding,
@@ -8257,12 +8313,126 @@ impl VkMaxwell3dSink {
                 .saturating_add(u64::try_from(t_simg.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
 
-        // 3. Fetch sampled textures & retranslate if integer texture masks are non-zero.
+        // 3. Fetch sampled textures (matching live resident VRAM surfaces directly when possible)
+        //    and retranslate if integer texture masks are non-zero.
         let t_tex = Instant::now();
         let compute_limits = *compute_sink.compute_limits();
         let mut sampled_tex_origins = Vec::new();
         let mut null_tex_inc = 0u64;
-        let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d_inner(
+        let mut phys_cache_tex = std::mem::take(&mut self.phys_range_cache);
+        let mut tex_matcher = |tic: &TicDescriptor,
+                               guest_va: GpuVAddr,
+                               footprint: u64,
+                               width: u32,
+                               height: u32,
+                               array_layers: u32,
+                               vk_format: vk::Format,
+                               aspect: vk::ImageAspectFlags,
+                               has_compare_op: bool,
+                               bus: &mut dyn GpuMemoryBus|
+         -> Result<
+            Option<(ResidentSurfaceKey, vk::Format, vk::ImageAspectFlags)>,
+            GpuExecError,
+        > {
+            let Ok(phys_ranges) =
+                phys_cache_tex.resolve(guest_va, ByteLen::new(footprint.max(1)), bus)
+            else {
+                return Ok(None);
+            };
+            if phys_ranges.is_empty() {
+                return Ok(None);
+            }
+            for snap in snapshots.iter() {
+                if snap.key.array_layers != array_layers || snap.key.height != height {
+                    continue;
+                }
+                if snap.key.width != width {
+                    continue;
+                }
+                let layout_matches = match (tic.header_version, snap.key.layout) {
+                    (TicHeaderVersion::Pitch, ResidentSurfaceLayout::Linear { pitch_bytes }) => {
+                        tic.pitch_bytes == pitch_bytes
+                    }
+                    (
+                        TicHeaderVersion::BlockLinear,
+                        ResidentSurfaceLayout::BlockLinear {
+                            block_height_log2,
+                            block_depth_log2,
+                        },
+                    ) => {
+                        tic.block_size_log2[1] == block_height_log2
+                            && tic.block_size_log2[2] == block_depth_log2
+                    }
+                    _ => false,
+                };
+                if !layout_matches {
+                    continue;
+                }
+                let phys_ok = snap.key.phys_ranges == phys_ranges
+                    || (snap.key.phys_ranges.first().map(|&(s, _)| s)
+                        == phys_ranges.first().map(|&(s, _)| s)
+                        && crate::resident_surfaces::ranges_cover(
+                            &snap.key.phys_ranges,
+                            &phys_ranges,
+                        ));
+                if !phys_ok {
+                    continue;
+                }
+                let r32_as_d32_alias = !snap.key.is_depth_stencil
+                    && snap.base_format == vk::Format::R32_SFLOAT
+                    && vk_format == vk::Format::D32_SFLOAT
+                    && !has_compare_op;
+                if snap.key.is_depth_stencil {
+                    let depth_compatible = aspect == vk::ImageAspectFlags::DEPTH
+                        || matches!(
+                            vk_format,
+                            vk::Format::D32_SFLOAT
+                                | vk::Format::D24_UNORM_S8_UINT
+                                | vk::Format::D32_SFLOAT_S8_UINT
+                                | vk::Format::R32_SFLOAT
+                                | vk::Format::R32_UINT
+                                | vk::Format::X8_D24_UNORM_PACK32
+                        );
+                    if !depth_compatible {
+                        continue;
+                    }
+                } else if !r32_as_d32_alias
+                    && !vk_formats_alias_compatible(snap.base_format, vk_format)
+                {
+                    continue;
+                }
+                let fresh = snap.dirty_on_gpu
+                    || (!snap.page_stamps.is_empty()
+                        && ((snap.region_write_epoch.is_some()
+                            && bus.region_write_epoch_for_gpu_range(
+                                guest_va,
+                                ByteLen::new(footprint.max(1)),
+                            ) == snap.region_write_epoch)
+                            || bus.validate_gpu_page_epochs_for_range(
+                                guest_va,
+                                ByteLen::new(footprint.max(1)),
+                                &snap.page_stamps,
+                            )));
+                if !fresh {
+                    continue;
+                }
+                let eff_aspect = if snap.key.is_depth_stencil {
+                    vk::ImageAspectFlags::DEPTH
+                } else if r32_as_d32_alias {
+                    vk::ImageAspectFlags::COLOR
+                } else {
+                    aspect
+                };
+                let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
+                    snap.base_format
+                } else {
+                    vk_format
+                };
+                return Ok(Some((snap.key.clone(), eff_vk_format, eff_aspect)));
+            }
+            Ok(None)
+        };
+        let tex_res = crate::kepler_compute_sink::fetch_compute_textures_2d_with_resident(
             &tr.resources.textures_2d,
             &cbufs,
             snapshot,
@@ -8271,7 +8441,10 @@ impl VkMaxwell3dSink {
             Some(&mut null_tex_inc),
             Some(compute_sink.last_vk_error_mut()),
             Some(&mut sampled_tex_origins),
-        )?;
+            Some(&mut tex_matcher),
+        );
+        self.phys_range_cache = phys_cache_tex;
+        let (sampled_textures, sampled_tex_ranges) = tex_res?;
         *compute_sink.null_tex_counter_mut() = compute_sink
             .null_tex_counter_mut()
             .saturating_add(null_tex_inc);
@@ -8372,6 +8545,7 @@ impl VkMaxwell3dSink {
                         .map_or(0, |&(_, _, sub)| sub);
                     ResidentComputeSsboSlice::Resident {
                         content_id: sb.content_id,
+                        buf_offset: sb.offset as u64,
                         len: sb.len(),
                         sub_offset,
                     }
@@ -9341,26 +9515,43 @@ impl VkMaxwell3dSink {
             .map_err(|err| format!("failed to write `{}`: {err}", spv_path.display()))
     }
 
+    #[cfg(test)]
     fn translate_stage_shader(
         &mut self,
         bytecode: &[u8],
         config: &TranslateConfig,
         err_tag: &'static str,
     ) -> Result<CachedStageTranslation, GpuExecError> {
-        let cache_key = MaxwellHeader::parse(bytecode).ok().and_then(|header| {
-            bytecode.get(MAXWELL_HEADER_BYTES..).map(|code| {
-                ShaderCacheKey::compute_for_config(code, header.stage, &header.raw, config)
+        self.translate_stage_shader_with_digest(bytecode, None, None, config, err_tag)
+    }
+
+    fn translate_stage_shader_with_digest(
+        &mut self,
+        bytecode: &[u8],
+        bytecode_arc: Option<&Arc<[u8]>>,
+        pre_digest: Option<ShaderBytecodeDigest>,
+        config: &TranslateConfig,
+        err_tag: &'static str,
+    ) -> Result<CachedStageTranslation, GpuExecError> {
+        let digest = pre_digest.or_else(|| {
+            MaxwellHeader::parse(bytecode).ok().and_then(|header| {
+                bytecode.get(MAXWELL_HEADER_BYTES..).map(|code| {
+                    ShaderBytecodeDigest::compute(code, header.stage, &header.raw)
+                })
             })
         });
+        let cache_key = digest.map(|d| ShaderCacheKey::compute_from_digest(d, config));
         if let Some(key) = cache_key
             && let Some(cached) = self.shader_translation_cache.get(&key)
-            && cached.bytecode.as_ref() == bytecode
+            && (bytecode_arc.is_some_and(|arc| Arc::ptr_eq(&cached.bytecode, arc))
+                || cached.bytecode.as_ref() == bytecode)
         {
             self.perf.shader_tr_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 Some(key),
                 Arc::clone(&cached.result),
                 Arc::clone(&cached.bytecode),
+                digest,
             ));
         }
         let t_tr = Instant::now();
@@ -9406,7 +9597,7 @@ impl VkMaxwell3dSink {
         }
         let arc_res = Arc::new(res);
         Vk3dPerfAtomics::add_ns(&self.perf.shader_tr_ns, t_tr);
-        let arc_bytecode: Arc<[u8]> = Arc::from(bytecode);
+        let arc_bytecode: Arc<[u8]> = bytecode_arc.map_or_else(|| Arc::from(bytecode), Arc::clone);
         if let Some(key) = cache_key {
             if !self.shader_translation_cache.contains_key(&key) {
                 while self.shader_translation_cache.len() >= 16_384 {
@@ -9426,7 +9617,7 @@ impl VkMaxwell3dSink {
                 },
             );
         }
-        Ok((cache_key, arc_res, arc_bytecode))
+        Ok((cache_key, arc_res, arc_bytecode, digest))
     }
 
     fn finish_worker_reply<T>(
@@ -9646,7 +9837,8 @@ impl VkMaxwell3dSink {
 
     fn translate_stage_with_device_caps_sync<F>(
         &mut self,
-        bytecode: &[u8],
+        bytecode: &Arc<[u8]>,
+        digest: Option<ShaderBytecodeDigest>,
         target_key: &ActiveSessionKey,
         err_tag: &'static str,
         build_cfg: F,
@@ -9654,7 +9846,13 @@ impl VkMaxwell3dSink {
     where
         F: Fn(&TranslateConfig) -> TranslateConfig,
     {
-        match self.translate_stage_shader(bytecode, &build_cfg(&self.translate_config), err_tag) {
+        match self.translate_stage_shader_with_digest(
+            bytecode,
+            Some(bytecode),
+            digest,
+            &build_cfg(&self.translate_config),
+            err_tag,
+        ) {
             Ok(tr) => Ok(tr),
             Err(_)
                 if !self.device_caps_synced
@@ -9664,18 +9862,30 @@ impl VkMaxwell3dSink {
                     }) =>
             {
                 self.sync_device_caps(target_key)?;
-                self.translate_stage_shader(bytecode, &build_cfg(&self.translate_config), err_tag)
+                self.translate_stage_shader_with_digest(
+                    bytecode,
+                    Some(bytecode),
+                    digest,
+                    &build_cfg(&self.translate_config),
+                    err_tag,
+                )
             }
             Err(err) => Err(err),
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "translates VS and FS stages with cached bytecode arcs, precomputed digests, and draw config"
+    )]
     fn translate_draw_shaders(
         &mut self,
         cmd: &Maxwell3dDrawSnapshot,
         ctx: &ValidatedDrawContext,
-        vs_bytecode: &[u8],
-        fs_bytecode: &[u8],
+        vs_bytecode: &Arc<[u8]>,
+        vs_digest: Option<ShaderBytecodeDigest>,
+        fs_bytecode: &Arc<[u8]>,
+        fs_digest: Option<ShaderBytecodeDigest>,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         dual_source_blend: bool,
     ) -> Result<(CachedStageTranslation, CachedStageTranslation), GpuExecError> {
@@ -9701,6 +9911,7 @@ impl VkMaxwell3dSink {
         let dual_src = dual_source_blend && self.dual_src_blend_supported.load(Ordering::Acquire);
         let vs_tr = self.translate_stage_with_device_caps_sync(
             vs_bytecode,
+            vs_digest,
             &target_key,
             "maxwell3d_vs_translate_failed",
             |base| {
@@ -9718,6 +9929,7 @@ impl VkMaxwell3dSink {
         )?;
         let fs_tr = self.translate_stage_with_device_caps_sync(
             fs_bytecode,
+            fs_digest,
             &target_key,
             "maxwell3d_fs_translate_failed",
             |base| {
@@ -9992,7 +10204,7 @@ fn record_ssbo_bind_range_cap_hit(cap_hit: bool, count: &mut u64, logs: &mut Vec
 /// read that much per draw. An entry is reused while the guest wrote nothing in the range and the
 /// GMMU mapping is unchanged (the same epoch checks as [`TextureDecodeCache`]).
 pub(crate) struct SsboContentCache {
-    entries: HashMap<u64, SsboContentEntry>,
+    entries: BTreeMap<u64, SsboContentEntry>,
     total_bytes: u64,
     pub(crate) budget: CacheBudget,
     seq: u64,
@@ -10017,7 +10229,7 @@ struct SsboContentEntry {
 impl Default for SsboContentCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
             total_bytes: 0,
             budget: CacheBudget::buffers_from_device_local(0),
             seq: 0,
@@ -10086,23 +10298,69 @@ impl SsboContentCache {
         Ok(())
     }
 
+    /// Finds an existing cached window `[entry_base .. entry_base + entry_len)` that covers
+    /// `[aligned_base .. aligned_base + min_aligned)` with a valid `min_offset_align` sub-offset.
+    fn find_covering_entry_base(
+        &self,
+        aligned_base: u64,
+        min_aligned: u64,
+        min_offset_align: u64,
+    ) -> Option<u64> {
+        let align = min_offset_align.max(16);
+        for (&entry_base, entry) in self.entries.range(..=aligned_base).rev().take(16) {
+            let rel_off = aligned_base.saturating_sub(entry_base);
+            if rel_off % align != 0 {
+                continue;
+            }
+            let entry_len = u64::try_from(entry.bytes.len()).unwrap_or(0);
+            let Some(avail) = entry_len.checked_sub(rel_off) else {
+                continue;
+            };
+            if avail < min_aligned {
+                continue;
+            }
+            // When the cached window hit the 16 MiB cap (mapping continues past the window),
+            // require at least half the cap to remain after `aligned_base` so dynamic indexing
+            // near the tail is never truncated.
+            if entry.cap_hit && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2) {
+                continue;
+            }
+            return Some(entry_base);
+        }
+        None
+    }
+
     /// Bytes bound at `aligned_base` for a binding that needs `min_bytes`, and whether the probe
     /// hit the bind-range cap.
     fn get_or_probe(
         &mut self,
         aligned_base: u64,
         min_bytes: u64,
+        min_offset_align: u64,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
-        self.get_or_probe_for_access(aligned_base, min_bytes, false, dirty_surfaces, perf, bus)
+        self.get_or_probe_for_access(
+            aligned_base,
+            min_bytes,
+            min_offset_align,
+            false,
+            dirty_surfaces,
+            perf,
+            bus,
+        )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "range-shared SSBO cache lookup needs alignment, access mode, dirty-surface guard, perf atomics, and memory bus"
+    )]
     fn get_or_probe_for_access(
         &mut self,
         aligned_base: u64,
         min_bytes: u64,
+        min_offset_align: u64,
         need_host_cached: bool,
         dirty_surfaces: Option<&DirtySurfaceIndex>,
         perf: Option<&Vk3dPerfAtomics>,
@@ -10111,10 +10369,13 @@ impl SsboContentCache {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
-        let base = GpuVAddr::new(aligned_base);
-        if let Some(entry) = self.entries.get_mut(&aligned_base)
-            && u64::try_from(entry.bytes.len()).unwrap_or(0) >= min_aligned
+        if let Some(entry_base) =
+            self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align)
+            && let Some(entry) = self.entries.get_mut(&entry_base)
         {
+            let rel_off = usize::try_from(aligned_base.saturating_sub(entry_base)).unwrap_or(0);
+            let avail_len = entry.bytes.len().saturating_sub(rel_off);
+            let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
             let cur_epoch = bus
@@ -10137,7 +10398,12 @@ impl SsboContentCache {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
                 return Ok((
-                    SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                    SsboBytes::shared_subrange(
+                        Arc::clone(&entry.bytes),
+                        rel_off,
+                        avail_len,
+                        entry.content_id,
+                    ),
                     entry.cap_hit,
                 ));
             }
@@ -10162,7 +10428,12 @@ impl SsboContentCache {
                             p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                         }
                         return Ok((
-                            SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                            SsboBytes::shared_subrange(
+                                Arc::clone(&entry.bytes),
+                                rel_off,
+                                avail_len,
+                                entry.content_id,
+                            ),
                             entry.cap_hit,
                         ));
                     }
@@ -10209,7 +10480,7 @@ impl SsboContentCache {
                                 let mut ok = true;
                                 let mut new_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::new();
                                 for &(s, e) in &spans {
-                                    let span_va = GpuVAddr::new(aligned_base.saturating_add(s as u64));
+                                    let span_va = GpuVAddr::new(entry_base.saturating_add(s as u64));
                                     let span_len = ByteLen::new((e - s) as u64);
                                     match bus.arm_ro_gpu_range(span_va, span_len) {
                                         Ok(Some(st)) => new_stamps.extend_from_slice(&st),
@@ -10224,7 +10495,7 @@ impl SsboContentCache {
                                     let buf = Arc::make_mut(&mut entry.bytes);
                                     for &(s, e) in &spans {
                                         let span_va =
-                                            GpuVAddr::new(aligned_base.saturating_add(s as u64));
+                                            GpuVAddr::new(entry_base.saturating_add(s as u64));
                                         if let Some(slice) = buf.get_mut(s..e) {
                                             if bus.read_gpu(span_va, slice).is_err() {
                                                 ok = false;
@@ -10268,8 +10539,10 @@ impl SsboContentCache {
                                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                                     }
                                     return Ok((
-                                        SsboBytes::shared(
+                                        SsboBytes::shared_subrange(
                                             Arc::clone(&entry.bytes),
+                                            rel_off,
+                                            avail_len,
                                             entry.content_id,
                                         ),
                                         entry.cap_hit,
@@ -10296,7 +10569,12 @@ impl SsboContentCache {
                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                     }
                     return Ok((
-                        SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                        SsboBytes::shared_subrange(
+                            Arc::clone(&entry.bytes),
+                            rel_off,
+                            avail_len,
+                            entry.content_id,
+                        ),
                         entry.cap_hit,
                     ));
                 }
@@ -10306,14 +10584,27 @@ impl SsboContentCache {
         if let Some(p) = perf {
             p.ssbo_ro_misses.fetch_add(1, Ordering::Relaxed);
         }
+        // Align the cached window base downward (up to 4 MiB, bounded so at least half the 16 MiB
+        // window remains past `aligned_base`) so dynamic ring/pool offsets in any order share one
+        // backing `VkBuffer` and incremental 4 KiB page tracker instead of cloning 16 MiB windows.
+        let probe_base = probe_ssbo_aligned_start(
+            aligned_base,
+            min_aligned,
+            min_offset_align,
+            dirty_surfaces,
+            bus,
+        );
+        let prefix_u64 = aligned_base.saturating_sub(probe_base);
+        let probe_min_bytes = min_bytes.saturating_add(prefix_u64);
+        let base = GpuVAddr::new(probe_base);
         // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
         // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
         let (len_u64, cap_hit, fallback_bytes) =
-            match probe_contiguous_mapped_len(aligned_base, min_bytes, dirty_surfaces, bus)? {
+            match probe_contiguous_mapped_len(probe_base, probe_min_bytes, dirty_surfaces, bus)? {
                 Some((len_u64, cap_hit)) => (len_u64, cap_hit, None),
                 None => {
                     let (probed, cap_hit) =
-                        probe_contiguous_mapped_ssbo_fallback(aligned_base, min_bytes, bus)?;
+                        probe_contiguous_mapped_ssbo_fallback(probe_base, probe_min_bytes, bus)?;
                     let len_u64 = u64::try_from(probed.len())
                         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
                     (len_u64, cap_hit, Some(probed))
@@ -10332,10 +10623,13 @@ impl SsboContentCache {
         };
         let total_usize = usize::try_from(len_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        let rel_off = usize::try_from(prefix_u64)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        let avail_len = total_usize.saturating_sub(rel_off);
         let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
             (pre_epoch, pre_gen, stamps)
         else {
-            if let Some(prev) = self.entries.remove(&aligned_base) {
+            if let Some(prev) = self.entries.remove(&probe_base) {
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
@@ -10351,7 +10645,10 @@ impl SsboContentCache {
                     b
                 }
             };
-            return Ok((SsboBytes::from(buf), cap_hit));
+            return Ok((
+                SsboBytes::shared_subrange(Arc::new(buf), rel_off, avail_len, 0),
+                cap_hit,
+            ));
         };
         let mut kept = match fallback_bytes {
             Some(b) => b,
@@ -10359,7 +10656,7 @@ impl SsboContentCache {
         };
         bus.read_gpu(base, &mut kept)?;
         let bytes: Arc<Vec<u8>> = Arc::new(kept);
-        if let Some(prev) = self.entries.remove(&aligned_base) {
+        if let Some(prev) = self.entries.remove(&probe_base) {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
@@ -10396,7 +10693,7 @@ impl SsboContentCache {
             host_cached: need_host_cached,
         });
         self.entries.insert(
-            aligned_base,
+            probe_base,
             SsboContentEntry {
                 bytes: Arc::clone(&bytes),
                 cap_hit,
@@ -10409,8 +10706,80 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        Ok((SsboBytes::shared(bytes, content_id), cap_hit))
+        Ok((
+            SsboBytes::shared_subrange(bytes, rel_off, avail_len, content_id),
+            cap_hit,
+        ))
     }
+}
+
+/// Finds a coarse-aligned mapped start VA `<= aligned_base` (up to 4 MiB below, bounded so at
+/// least half of `MAX_SSBO_BIND_RANGE` remains past `aligned_base`) whose prefix
+/// `[probe_base..aligned_base)` is contiguously mapped and free of dirty resident surfaces.
+fn probe_ssbo_aligned_start(
+    aligned_base: u64,
+    min_aligned: u64,
+    min_offset_align: u64,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    bus: &dyn GpuMemoryBus,
+) -> u64 {
+    const SSBO_CACHE_ALIGN_DOWN: u64 = 4 * 1024 * 1024;
+    let align = min_offset_align.max(16);
+    if aligned_base == 0 || min_aligned >= MAX_SSBO_BIND_RANGE / 2 {
+        return aligned_base;
+    }
+    let max_prefix = (MAX_SSBO_BIND_RANGE / 2).min(MAX_SSBO_BIND_RANGE.saturating_sub(min_aligned));
+    let min_floor = aligned_base.saturating_sub(max_prefix);
+    let floor_base = (aligned_base & !(SSBO_CACHE_ALIGN_DOWN - 1)).max(min_floor);
+    // Keep `aligned_base - floor_base` aligned to `align`.
+    let floor_base = aligned_base.saturating_sub(
+        aligned_base
+            .saturating_sub(floor_base)
+            .checked_div(align)
+            .unwrap_or(0)
+            .saturating_mul(align),
+    );
+    if floor_base >= aligned_base {
+        return aligned_base;
+    }
+    let mut tmp = Vec::new();
+    let is_clean_mapped = |start: u64, tmp: &mut Vec<(u64, u64)>| -> Option<bool> {
+        let span = aligned_base.saturating_sub(start);
+        if span == 0 {
+            return Some(true);
+        }
+        tmp.clear();
+        match bus.resolve_gpu_physical_ranges(GpuVAddr::new(start), ByteLen::new(span), tmp) {
+            Ok(()) if tmp.is_empty() => None, // Bus does not expose GMMU physical ranges.
+            Ok(()) => {
+                let dirty = dirty_surfaces.is_some_and(|d| d.count() > 0 && d.overlaps(tmp));
+                Some(!dirty)
+            }
+            Err(_) => Some(false),
+        }
+    };
+    match is_clean_mapped(floor_base, &mut tmp) {
+        None => return aligned_base,
+        Some(true) => return floor_base,
+        Some(false) => {}
+    }
+    let step_align = align.max(0x1000);
+    let mut bad = floor_base;
+    let mut good = aligned_base;
+    while good.saturating_sub(bad) > step_align {
+        let mid_raw = bad.saturating_add(good.saturating_sub(bad) >> 1);
+        let delta = aligned_base.saturating_sub(mid_raw);
+        let delta_aligned = (delta / step_align).saturating_mul(step_align);
+        let mid = aligned_base.saturating_sub(delta_aligned);
+        if mid <= bad || mid >= good {
+            break;
+        }
+        match is_clean_mapped(mid, &mut tmp) {
+            Some(true) => good = mid,
+            _ => bad = mid,
+        }
+    }
+    good
 }
 
 /// Discovers the contiguous mapped SSBO span `[aligned_base, aligned_base + lo)` using only GMMU
@@ -10669,6 +11038,7 @@ fn probe_contiguous_mapped_ssbo_fallback(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsboBytes {
     data: Arc<Vec<u8>>,
+    pub(crate) offset: usize,
     len: usize,
     pub(crate) content_id: u64,
 }
@@ -10677,7 +11047,24 @@ impl SsboBytes {
     pub(crate) fn shared(data: Arc<Vec<u8>>, content_id: u64) -> Self {
         Self {
             len: data.len(),
+            offset: 0,
             data,
+            content_id,
+        }
+    }
+
+    pub(crate) fn shared_subrange(
+        data: Arc<Vec<u8>>,
+        offset: usize,
+        len: usize,
+        content_id: u64,
+    ) -> Self {
+        let clamped_off = offset.min(data.len());
+        let clamped_len = len.min(data.len().saturating_sub(clamped_off));
+        Self {
+            data,
+            offset: clamped_off,
+            len: clamped_len,
             content_id,
         }
     }
@@ -10696,7 +11083,9 @@ impl From<Vec<u8>> for SsboBytes {
 impl std::ops::Deref for SsboBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        self.data.get(..self.len).unwrap_or(&[])
+        self.data
+            .get(self.offset..self.offset.saturating_add(self.len))
+            .unwrap_or(&[])
     }
 }
 
@@ -10864,9 +11253,14 @@ fn fetch_stage_ssbos_with_root_tables(
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let (bytes, cap_hit) = match content_cache.as_deref_mut() {
-            Some(cache) if !ssbo.writable => {
-                cache.get_or_probe(aligned_base, min_bytes, dirty_surfaces, perf, bus)?
-            }
+            Some(cache) if !ssbo.writable => cache.get_or_probe(
+                aligned_base,
+                min_bytes,
+                align_u64,
+                dirty_surfaces,
+                perf,
+                bus,
+            )?,
             _ => {
                 if ssbo.writable
                     && let Some(p) = perf
@@ -14104,8 +14498,8 @@ impl VkMaxwell3dSink {
         scissor: Maxwell3dScissor,
         depth_state: DepthState,
         blend_states: Vec<BlendState>,
-        (vs_key, vs_tr, vs_bytecode): CachedStageTranslation,
-        (fs_key, fs_tr, fs_bytecode): CachedStageTranslation,
+        (vs_key, vs_tr, vs_bytecode, vs_digest): CachedStageTranslation,
+        (fs_key, fs_tr, fs_bytecode, fs_digest): CachedStageTranslation,
         vertex_layout: Maxwell3dVertexLayout,
         lower_left_frag_coord_height_bits: Option<u32>,
         fixed_point_size_bits: Option<u32>,
@@ -14157,9 +14551,12 @@ impl VkMaxwell3dSink {
                 &mut self.phys_range_cache,
                 bus,
             )?;
-            // Any ZETA bound as DEPTH_STENCIL_ATTACHMENT_OPTIMAL (even read-only) requires
-            // FeedbackCopy when sampled by the shader to avoid layout/feedback hazard (`[B2]`).
-            active_write_ranges.extend_from_slice(&key.phys_ranges);
+            // Only writable ZETA requires FeedbackCopy when sampled; read-only ZETA is bound in
+            // `DEPTH_STENCIL_READ_ONLY_OPTIMAL` and can be depth-tested and sampled directly.
+            let zeta_writes = depth_state.write_enable || ctx.stencil_state.enable;
+            if zeta_writes {
+                active_write_ranges.extend_from_slice(&key.phys_ranges);
+            }
             Some((key, footprint, zeta))
         } else {
             None
@@ -15178,6 +15575,7 @@ impl VkMaxwell3dSink {
                 let slice = if sb.content_id != 0 {
                     WorkerSsboSlice::Resident {
                         content_id: sb.content_id,
+                        offset: sb.offset as u64,
                         len: sb.len(),
                     }
                 } else {
@@ -15205,6 +15603,8 @@ impl VkMaxwell3dSink {
             normal_textures,
             vs_bytecode,
             fs_bytecode,
+            vs_digest,
+            fs_digest,
             vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
             fs_pretranslated: fs_key.map(|k| (k, fs_tr)),
             topology,
@@ -15632,14 +16032,19 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         };
 
         let t_sh = Instant::now();
-        let (vs_bytecode, fs_bytecode): (Arc<[u8]>, Arc<[u8]>) = {
-            let (vs_arc, vs_has_brx) = self.shader_bytecode_cache.fetch_graphics(
+        let (vs_bytecode, vs_digest, fs_bytecode, fs_digest): (
+            Arc<[u8]>,
+            Option<ShaderBytecodeDigest>,
+            Arc<[u8]>,
+            Option<ShaderBytecodeDigest>,
+        ) = {
+            let (vs_arc, vs_has_brx, vs_dig) = self.shader_bytecode_cache.fetch_graphics(
                 cmd.vertex_program.gpu_va,
                 ShaderStage::Vertex,
                 cmd.is_ampere_shader,
                 bus,
             )?;
-            let vs = if vs_has_brx {
+            let (vs, vs_d) = if vs_has_brx {
                 let mut buf = vs_arc.to_vec();
                 if cmd.is_ampere_shader {
                     attach_ampere_stage_jump_tables(
@@ -15651,12 +16056,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 } else {
                     attach_stage_jump_tables(&mut buf, &cmd.const_buffers[0], bus)?;
                 }
-                Arc::from(buf)
+                (Arc::from(buf), None)
             } else {
-                vs_arc
+                (vs_arc, vs_dig)
             };
-            let fs = if cmd.fragment_program.enabled {
-                let (fs_arc, fs_has_brx) = self.shader_bytecode_cache.fetch_graphics(
+            let (fs, fs_d) = if cmd.fragment_program.enabled {
+                let (fs_arc, fs_has_brx, fs_dig) = self.shader_bytecode_cache.fetch_graphics(
                     cmd.fragment_program.gpu_va,
                     ShaderStage::Fragment,
                     cmd.is_ampere_shader,
@@ -15674,16 +16079,36 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     } else {
                         attach_stage_jump_tables(&mut buf, &cmd.const_buffers[4], bus)?;
                     }
-                    Arc::from(buf)
+                    (Arc::from(buf), None)
                 } else {
-                    fs_arc
+                    (fs_arc, fs_dig)
                 }
             } else if cmd.is_ampere_shader {
-                Arc::from(empty_ampere_fragment_shader())
+                static EMPTY_AMPERE_FS: std::sync::OnceLock<(Arc<[u8]>, Option<ShaderBytecodeDigest>)> =
+                    std::sync::OnceLock::new();
+                let (arc, dig) = EMPTY_AMPERE_FS.get_or_init(|| {
+                    let raw = empty_ampere_fragment_shader();
+                    let d = MaxwellHeader::parse(&raw).ok().and_then(|h| {
+                        raw.get(MAXWELL_HEADER_BYTES..)
+                            .map(|c| ShaderBytecodeDigest::compute(c, h.stage, &h.raw))
+                    });
+                    (Arc::from(raw), d)
+                });
+                (Arc::clone(arc), *dig)
             } else {
-                Arc::from(empty_fragment_shader())
+                static EMPTY_MAXWELL_FS: std::sync::OnceLock<(Arc<[u8]>, Option<ShaderBytecodeDigest>)> =
+                    std::sync::OnceLock::new();
+                let (arc, dig) = EMPTY_MAXWELL_FS.get_or_init(|| {
+                    let raw = empty_fragment_shader();
+                    let d = MaxwellHeader::parse(&raw).ok().and_then(|h| {
+                        raw.get(MAXWELL_HEADER_BYTES..)
+                            .map(|c| ShaderBytecodeDigest::compute(c, h.stage, &h.raw))
+                    });
+                    (Arc::from(raw), d)
+                });
+                (Arc::clone(arc), *dig)
             };
-            (vs, fs)
+            (vs, vs_d, fs, fs_d)
         };
 
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
@@ -15692,15 +16117,19 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             .iter()
             .copied()
             .any(crate::maxwell_3d::blend_state_uses_dual_source);
-        let ((vs_key, vs_tr, vs_bytecode), (fs_key, fs_tr, fs_bytecode)) = self
-            .translate_draw_shaders(
-                cmd,
-                &ctx,
-                &vs_bytecode,
-                &fs_bytecode,
-                alpha_test,
-                wants_dual_src,
-            )?;
+        let (
+            (vs_key, vs_tr, vs_bytecode, vs_digest),
+            (fs_key, fs_tr, fs_bytecode, fs_digest),
+        ) = self.translate_draw_shaders(
+            cmd,
+            &ctx,
+            &vs_bytecode,
+            vs_digest,
+            &fs_bytecode,
+            fs_digest,
+            alpha_test,
+            wants_dual_src,
+        )?;
         Vk3dPerfAtomics::add_ns(&self.perf.draw_sh_ns, t_sh);
         let vertex_layout = map_maxwell_vertex_layout_for_inputs(
             &cmd.vertex_streams,
@@ -15748,8 +16177,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 scissor,
                 depth_state,
                 blend_states,
-                (vs_key, vs_tr, vs_bytecode),
-                (fs_key, fs_tr, fs_bytecode),
+                (vs_key, vs_tr, vs_bytecode, vs_digest),
+                (fs_key, fs_tr, fs_bytecode, fs_digest),
                 vertex_layout,
                 lower_left_frag_coord_height_bits,
                 fixed_point_size_bits,

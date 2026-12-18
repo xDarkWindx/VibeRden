@@ -872,6 +872,8 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) pixels: Vec<u8>,
     pub(crate) metadata_only: bool,
     pub(crate) sampler: Maxwell3dSamplerConfig,
+    /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
+    pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1324,6 +1326,7 @@ fn make_null_compute_texture(
         pixels,
         metadata_only: false,
         sampler,
+        resident_surface: None,
     }
 }
 
@@ -1377,12 +1380,60 @@ fn fetch_compute_textures_2d_with_counter(
     )
 }
 
+pub(crate) type ComputeResidentTexMatcher<'a> = &'a mut dyn FnMut(
+    &TicDescriptor,
+    GpuVAddr,
+    u64,
+    u32,
+    u32,
+    u32,
+    vk::Format,
+    vk::ImageAspectFlags,
+    bool,
+    &mut dyn GpuMemoryBus,
+) -> Result<
+    Option<(
+        crate::resident_surfaces::ResidentSurfaceKey,
+        vk::Format,
+        vk::ImageAspectFlags,
+    )>,
+    GpuExecError,
+>;
+
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, and per-layer alias ranges"
+    reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, resident VRAM matching, and per-layer alias ranges"
 )]
 pub(crate) fn fetch_compute_textures_2d_inner(
+    bindings: &[Texture2dBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    limits: &ComputeDeviceLimits,
+    bus: &mut dyn GpuMemoryBus,
+    null_tex_counter: Option<&mut u64>,
+    last_err: Option<&mut Option<String>>,
+    origins: Option<&mut Vec<ComputeRangeOrigin>>,
+) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
+    fetch_compute_textures_2d_with_resident(
+        bindings,
+        cbufs,
+        snapshot,
+        limits,
+        bus,
+        null_tex_counter,
+        last_err,
+        origins,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, resident VRAM matching, and per-layer alias ranges"
+)]
+pub(crate) fn fetch_compute_textures_2d_with_resident(
     bindings: &[Texture2dBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
@@ -1391,6 +1442,7 @@ pub(crate) fn fetch_compute_textures_2d_inner(
     mut null_tex_counter: Option<&mut u64>,
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
+    mut resident_matcher: Option<ComputeResidentTexMatcher<'_>>,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
@@ -1522,6 +1574,7 @@ pub(crate) fn fetch_compute_textures_2d_inner(
                 pixels: Vec::new(),
                 metadata_only: true,
                 sampler,
+                resident_surface: None,
             });
             continue;
         }
@@ -1534,6 +1587,85 @@ pub(crate) fn fetch_compute_textures_2d_inner(
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
+        }
+        // Fast path: match a single-mip-0 2D/2DArray resident VRAM surface directly (zero landing,
+        // zero CPU detile, zero staging upload).
+        let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
+            0
+        } else if tic.res_max_mip_level >= tic.res_min_mip_level {
+            tic.res_max_mip_level.min(tic.max_mip_level)
+        } else {
+            tic.max_mip_level
+        };
+        if matches!(tex.target, TexTarget::Color2D | TexTarget::ColorArray2D)
+            && matches!(
+                tic.texture_type,
+                TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::Texture2DArray
+            )
+            && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
+            && tic.res_min_mip_level == 0
+            && eff_max_mip == 0
+            && let Some(matcher) = resident_matcher.as_deref_mut()
+        {
+            let mut mip0_tic = tic;
+            mip0_tic.max_mip_level = 0;
+            mip0_tic.res_max_mip_level = 0;
+            if let Ok(meta) = decode_tic_metadata_with_format(&mip0_tic)
+                && validate_compute_tic_view(&tic, &meta).is_ok()
+                && let Some(retargeted) = retarget_decoded_texture(meta, tex.target)
+                && let Some((surface_key, eff_vk_format, eff_aspect)) = matcher(
+                    &mip0_tic,
+                    tic.address,
+                    retargeted.guest_footprint.max(1),
+                    retargeted.width,
+                    retargeted.height,
+                    retargeted.array_layers,
+                    retargeted.vk_format,
+                    retargeted.aspect,
+                    sampler.compare_op.is_some(),
+                    bus,
+                )?
+            {
+                let range = GpuVAddrRange::new(
+                    tic.address,
+                    ByteLen::new(retargeted.guest_footprint.max(1)),
+                )
+                .map_err(|_| {
+                    GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+                })?;
+                ranges.push((range, false));
+                if let Some(orig) = origins.as_deref_mut() {
+                    orig.push(ComputeRangeOrigin::SampledTex {
+                        binding: tex.binding,
+                        tic_va: tic.address.get(),
+                        res_min_mip: tic.res_min_mip_level,
+                        res_max_mip: tic.res_max_mip_level,
+                        max_mip: tic.max_mip_level,
+                        base_layer: tic.base_layer,
+                        layer: 0,
+                        cbuf_slot: cb_slot,
+                        cbuf_off: tex.cbuf_byte_offset,
+                    });
+                }
+                reqs.push(ComputeSampledTextureReq {
+                    binding: tex.binding,
+                    target: retargeted.target,
+                    vk_format: eff_vk_format,
+                    aspect: eff_aspect,
+                    width: retargeted.width,
+                    height: retargeted.height,
+                    depth: retargeted.depth,
+                    array_layers: retargeted.array_layers,
+                    mip_levels: 1,
+                    swizzle: retargeted.swizzle,
+                    mip_regions: Vec::new(),
+                    pixels: Vec::new(),
+                    metadata_only: false,
+                    sampler,
+                    resident_surface: Some(surface_key),
+                });
+                continue;
+            }
         }
         let decoded = match read_tic_texture_data_with_gob_swap_diag(
             &tic,
@@ -1627,6 +1759,7 @@ pub(crate) fn fetch_compute_textures_2d_inner(
             pixels: decoded.pixels.to_vec(),
             metadata_only: false,
             sampler,
+            resident_surface: None,
         });
     }
     Ok((reqs, ranges))

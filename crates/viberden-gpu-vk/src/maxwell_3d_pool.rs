@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::DepthD24EarlyZMode;
-use viberden_shader::TranslateConfig;
+use viberden_shader::{ShaderBytecodeDigest, TranslateConfig};
 
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;
@@ -21,6 +21,7 @@ use crate::maxwell_3d::{
     AsyncPipelineCompileMode, CompilePipelineInputs, Maxwell3dDeviceLimits, Maxwell3dPipelineKey,
     Maxwell3dTopology, Maxwell3dVertexLayout, Maxwell3dVkPipeline, PipelineCompileRequest,
     compile_maxwell_pipeline_unlocked, compute_pipeline_key_with_depth_policy,
+    compute_pipeline_key_with_depth_policy_and_digests,
 };
 use crate::maxwell_3d_state::{
     BlendState, DepthState, Maxwell3dSampleCount, MaxwellDepthFormat, RasterizerState, StencilState,
@@ -529,6 +530,7 @@ impl PipelineCompilePool {
 
     /// Returns a cached pipeline immediately on hit, waits on the key's condvar if `InFlight`,
     /// or compiles lock-free on the calling thread on miss.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "internal cache lookup takes all pipeline key components directly"
@@ -549,17 +551,60 @@ impl PipelineCompilePool {
         blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        self.get_or_compile_with_digests(
+            vs_bytecode,
+            None,
+            ctrl_bytecode,
+            eval_bytecode,
+            gs_bytecode,
+            fs_bytecode,
+            None,
+            target_formats,
+            depth_format,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "pipeline lookup takes all optional stages, precomputed bytecode digests, and graphics state"
+    )]
+    pub(crate) fn get_or_compile_with_digests(
+        &self,
+        vs_bytecode: &[u8],
+        vs_digest: Option<ShaderBytecodeDigest>,
+        ctrl_bytecode: Option<&[u8]>,
+        eval_bytecode: Option<&[u8]>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        fs_digest: Option<ShaderBytecodeDigest>,
+        target_formats: &[MaxwellRtFormat],
+        depth_format: MaxwellDepthFormat,
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: RasterizerState,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
         enum Lookup {
             Ready(Arc<Maxwell3dVkPipeline>),
             Wait(Arc<InFlightSlot>),
             Compile(Arc<InFlightSlot>),
         }
-        let key = compute_pipeline_key_with_depth_policy(
+        let key = compute_pipeline_key_with_depth_policy_and_digests(
             vs_bytecode,
+            vs_digest,
             ctrl_bytecode,
             eval_bytecode,
             gs_bytecode,
             fs_bytecode,
+            fs_digest,
             target_formats,
             depth_format,
             topology,

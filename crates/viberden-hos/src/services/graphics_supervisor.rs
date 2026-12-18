@@ -370,10 +370,53 @@ struct NativeImageBacking {
     offset: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NativeGpuImageMapping {
+    as_id: u32,
+    image_id: u32,
+    address: u64,
+    size: u64,
+    references: u32,
+}
+
 #[derive(Debug, Default)]
 struct NativeImageRegistry {
     images: Vec<NativeImageEntry>,
     backings: Vec<NativeImageBacking>,
+    gpu_mappings: Vec<NativeGpuImageMapping>,
+}
+
+fn build_native_gpu_image_descriptor(
+    img: &NativeImageEntry,
+) -> Result<(u64, u64, [u64; 16]), ResultCode> {
+    let mut descriptor = [0u64; 16];
+    if let Some(pool_id) = img.video_pool_id {
+        let index = img
+            .id
+            .checked_sub(pool_id)
+            .ok_or(ResultCode::KERNEL_INVALID_SIZE)?;
+        let count = index
+            .checked_add(1)
+            .ok_or(ResultCode::KERNEL_INVALID_SIZE)?;
+        if let Some(layout) = ImageLayout::from_preference(&img.preference, count) {
+            let offset = layout.image_offset(index);
+            if offset > u64::from(u32::MAX) {
+                return Err(ResultCode::KERNEL_INVALID_SIZE);
+            }
+            let image_bytes = u64::from(layout.image_bytes);
+            descriptor[0] = 1;
+            descriptor[1] = u64::from(img.preference[2]);
+            descriptor[4] = 0x1_0100_0001;
+            descriptor[5] = offset | (image_bytes << 32);
+            return Ok((offset, image_bytes, descriptor));
+        }
+    }
+    let map_size = (img.size.saturating_add(0xFFF)) & !0xFFF;
+    descriptor[0] = 1;
+    descriptor[1] = u64::from(img.preference[2]);
+    descriptor[4] = 0x1_0100_0001;
+    descriptor[5] = map_size << 32;
+    Ok((0, map_size, descriptor))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1703,9 +1746,13 @@ impl GraphicsSupervisor {
             let id = read_u32_le(req.raw_in, 0).unwrap_or(0);
             if let Ok(reg) = self.images.lock() {
                 if let Some(img) = reg.images.iter().find(|i| i.id == id) {
-                    descriptor[0] = img.size;
-                    descriptor[1] = u64::from(img.preference[2]);
-                    rc = ResultCode::SUCCESS;
+                    match build_native_gpu_image_descriptor(img) {
+                        Ok((_, _, desc)) => {
+                            descriptor = desc;
+                            rc = ResultCode::SUCCESS;
+                        }
+                        Err(err) => rc = err,
+                    }
                 } else {
                     rc = ResultCode::KERNEL_NOT_FOUND;
                 }
@@ -1741,33 +1788,63 @@ impl GraphicsSupervisor {
                 });
                 if !owns_as {
                     rc = ResultCode::KERNEL_NOT_FOUND;
-                } else if let Ok(reg) = self.images.lock()
-                    && let Some(img) = reg.images.iter().find(|i| i.id == image_id)
-                {
-                    let map_size = (img.size.saturating_add(0xFFF)) & !0xFFF;
-                    if let (Ok(as_fd), Ok(mut nv)) = (i32::try_from(as_id), self.nvdrv_state.lock())
-                    {
-                        if let Some((va_start, _)) = nv.as_va_bounds(as_fd) {
-                            let target_va = va_start.saturating_add(0x10_0000);
-                            if nv.as_map_native_4k(as_fd, img.memory_id, target_va, 0, map_size, 0)
-                                == NvResult::Success
-                            {
-                                address = target_va;
-                                size = map_size;
-                                descriptor[0] = map_size;
-                                descriptor[1] = u64::from(img.preference[2]);
-                                rc = ResultCode::SUCCESS;
-                            } else {
-                                rc = ResultCode::KERNEL_INVALID_CURRENT_MEMORY;
+                } else if let Ok(mut reg) = self.images.lock() {
+                    if let Some(img) = reg.images.iter().find(|i| i.id == image_id).cloned() {
+                        match build_native_gpu_image_descriptor(&img) {
+                            Ok((offset, image_bytes, mut desc)) => {
+                                if let Some(existing) = reg
+                                    .gpu_mappings
+                                    .iter_mut()
+                                    .find(|m| m.as_id == as_id && m.image_id == image_id)
+                                {
+                                    if let Some(next_ref) = existing.references.checked_add(1) {
+                                        existing.references = next_ref;
+                                        address = existing.address;
+                                        size = existing.size;
+                                        desc[5] &= 0xFFFF_FFFF_0000_0000;
+                                        descriptor = desc;
+                                        rc = ResultCode::SUCCESS;
+                                    } else {
+                                        rc = ResultCode::KERNEL_OUT_OF_RESOURCE;
+                                    }
+                                } else if let (Ok(as_fd), Ok(mut nv)) =
+                                    (i32::try_from(as_id), self.nvdrv_state.lock())
+                                {
+                                    let map_size = (image_bytes.saturating_add(0xFFF)) & !0xFFF;
+                                    match nv.as_map_native_image_4k(
+                                        as_fd,
+                                        img.memory_id,
+                                        offset,
+                                        map_size,
+                                        0,
+                                    ) {
+                                        Ok(mapped_va) => {
+                                            reg.gpu_mappings.push(NativeGpuImageMapping {
+                                                as_id,
+                                                image_id,
+                                                address: mapped_va,
+                                                size: map_size,
+                                                references: 1,
+                                            });
+                                            address = mapped_va;
+                                            size = map_size;
+                                            desc[5] &= 0xFFFF_FFFF_0000_0000;
+                                            descriptor = desc;
+                                            rc = ResultCode::SUCCESS;
+                                        }
+                                        Err(_) => rc = ResultCode::KERNEL_OUT_OF_RESOURCE,
+                                    }
+                                } else {
+                                    rc = ResultCode::KERNEL_NOT_FOUND;
+                                }
                             }
-                        } else {
-                            rc = ResultCode::KERNEL_NOT_FOUND;
+                            Err(err) => rc = err,
                         }
                     } else {
                         rc = ResultCode::KERNEL_NOT_FOUND;
                     }
                 } else {
-                    rc = ResultCode::KERNEL_NOT_FOUND;
+                    rc = ResultCode::KERNEL_INVALID_STATE;
                 }
             }
         }
@@ -1792,6 +1869,7 @@ impl GraphicsSupervisor {
         if req.raw_in.len() != 24 {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
         }
+        let image_id = read_u32_le(req.raw_in, 0).unwrap_or(0);
         let as_id = read_u32_le(req.raw_in, 4).unwrap_or(0);
         let addr = read_u64_le(req.raw_in, 8).unwrap_or(0);
         let end = read_u64_le(req.raw_in, 16).unwrap_or(0);
@@ -1812,6 +1890,29 @@ impl GraphicsSupervisor {
         let Some(size) = end.checked_sub(addr).and_then(|d| d.checked_add(1)) else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
         };
+        if let Ok(mut reg) = self.images.lock()
+            && let Some(pos) = reg.gpu_mappings.iter().position(|m| {
+                m.as_id == as_id
+                    && m.image_id == image_id
+                    && m.address == addr
+                    && m.size == size
+            })
+        {
+            if let Some(m) = reg.gpu_mappings.get_mut(pos)
+                && m.references > 1
+            {
+                m.references -= 1;
+                return IpcResponse::ok();
+            }
+            reg.gpu_mappings.swap_remove(pos);
+            drop(reg);
+            if let Ok(mut nv) = self.nvdrv_state.lock()
+                && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
+            {
+                return IpcResponse::ok();
+            }
+            return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+        }
         if let Ok(mut nv) = self.nvdrv_state.lock()
             && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
         {
@@ -2397,9 +2498,43 @@ impl ServiceHandler for GraphicsSupervisor {
                     } else if let Ok(reg) = self.images.lock()
                         && let Some(img) = reg.images.iter().find(|i| i.id == id)
                     {
-                        desc[0] = img.size;
-                        desc[1] = u64::from(img.preference[2]);
-                        rc = ResultCode::SUCCESS;
+                        if let Some(pool_id) = img.video_pool_id
+                            && let Some(index) = img.id.checked_sub(pool_id)
+                            && let Some(count) = index.checked_add(1)
+                            && let Some(layout) = ImageLayout::from_preference(&img.preference, count)
+                        {
+                            let offset = layout.image_offset(index);
+                            if offset.saturating_add(u64::from(layout.image_bytes))
+                                <= u64::from(u32::MAX)
+                            {
+                                match layout.format {
+                                    viberden_video_core::layout::ImageFormat::Rgba8BlockLinear => {
+                                        desc[0] = (u64::from(img.preference[2]) << 32) | 0x9;
+                                        desc[1] = (u64::from(layout.image_bytes) << 32) | offset;
+                                        desc[2] = u64::from(layout.row_bytes);
+                                    }
+                                    viberden_video_core::layout::ImageFormat::Nv12 {
+                                        chroma_offset,
+                                        luma_bytes,
+                                        chroma_bytes,
+                                    } => {
+                                        desc[0] = (u64::from(img.preference[2]) << 32) | 0xa;
+                                        desc[1] = (u64::from(luma_bytes) << 32) | offset;
+                                        desc[2] = u64::from(layout.row_bytes);
+                                        desc[3] = (u64::from(chroma_bytes) << 32)
+                                            | offset.saturating_add(u64::from(chroma_offset));
+                                        desc[4] = u64::from(layout.row_bytes);
+                                    }
+                                }
+                                rc = ResultCode::SUCCESS;
+                            } else {
+                                rc = ResultCode::KERNEL_INVALID_SIZE;
+                            }
+                        } else {
+                            desc[0] = (u64::from(img.preference[2]) << 32) | 0x9;
+                            desc[1] = img.size << 32;
+                            rc = ResultCode::SUCCESS;
+                        }
                     } else {
                         rc = ResultCode::KERNEL_NOT_FOUND;
                     }

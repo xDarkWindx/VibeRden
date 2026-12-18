@@ -3033,6 +3033,71 @@ impl NvDrvState {
         }
     }
 
+    /// Dynamically allocates a free 4 KiB-aligned GPU VA range in `fd` and maps `[buffer_offset ..
+    /// buffer_offset + size)` of `handle_id` into it (Switch 2 `IGraphicsSupervisor` cmd `426`,
+    /// matching Vibeden `nvhost_as_gpu::MapNativeImage`).
+    pub(crate) fn as_map_native_image_4k(
+        &mut self,
+        fd: i32,
+        handle_id: u32,
+        buffer_offset: u64,
+        size: u64,
+        kind: u8,
+    ) -> Result<u64, NvResult> {
+        if size == 0
+            || !size.is_multiple_of(NVDRV_PAGE_SIZE)
+            || !buffer_offset.is_multiple_of(NVDRV_PAGE_SIZE)
+        {
+            return Err(NvResult::BadParameter);
+        }
+        let Some(handle) = self.nvmap.get(handle_id).cloned() else {
+            return Err(NvResult::BadParameter);
+        };
+        if !handle.allocated
+            || buffer_offset > handle.size
+            || size > handle.size.saturating_sub(buffer_offset)
+        {
+            return Err(NvResult::BadParameter);
+        }
+        let Ok(pages) = u32::try_from(size >> SMALL_PAGE_BITS) else {
+            return Err(NvResult::BadParameter);
+        };
+        let mut alloc_in = [0u8; 24];
+        let mut alloc_out = [0u8; 24];
+        put_u32_le(&mut alloc_in, 0, pages);
+        put_u32_le(
+            &mut alloc_in,
+            4,
+            u32::try_from(NVDRV_PAGE_SIZE).unwrap_or(0x1000),
+        );
+        let res = self.as_allocate_space(fd, &alloc_in, &mut alloc_out, true);
+        if res != NvResult::Success {
+            return Err(res);
+        }
+        let address = get_u64_le(&alloc_out, 16);
+        let Some(device_va) = handle.guest_va.checked_add(buffer_offset) else {
+            let _ = self.as_unmap_native_4k(fd, address, size);
+            return Err(NvResult::BadParameter);
+        };
+        let can_pin = self.nvmap.can_pin(handle_id, 1);
+        let Ok(offset_i64) = i64::try_from(address) else {
+            let _ = self.as_unmap_native_4k(fd, address, size);
+            return Err(NvResult::BadParameter);
+        };
+        match self.as_map_buffer_ex_commit(
+            fd, handle_id, 0x1000, device_va, size, offset_i64, true, can_pin, kind,
+        ) {
+            Ok(_) => {
+                let _ = self.nvmap.pin(handle_id);
+                Ok(address)
+            }
+            Err(err) => {
+                let _ = self.as_unmap_native_4k(fd, address, size);
+                Err(err)
+            }
+        }
+    }
+
     /// Reserves a 4 KiB-page sparse VA range at `address` in `fd` (used by `IGpuWorker`).
     pub(crate) fn as_reserve_native_sparse_4k(
         &mut self,

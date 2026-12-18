@@ -268,6 +268,80 @@ estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → de
 ignora a configuração persistida para testes herméticos. A GUI envia o estado da partida por `--config-stdin`. Sem config nem `--sd-dir`,
 a CLI headless usa `MemorySdFs` em memória.
 
+### Como validar imagem e FPS do jogador no Windows
+
+Use [`run_games.py`](../tools/windows/run_games.py) com **a mesma entrada da biblioteca que o jogador abre**.
+O script inicia a GUI, que aplica o perfil do título, update, mods, controles e diretórios de saves.
+A CLI filha recebe a configuração da partida e apresenta na janela Vulkan da GUI.
+`--frame-tcp` lê pixels de volta pela CPU e pode mostrar imagem mesmo com a janela preta.
+Headless, replay e CLI isolada servem para investigar componentes. Não use esses resultados para
+afirmar o que aparece na tela ou quantos FPS o jogador vê.
+
+**Prepare a referência.** Na raiz do checkout limpo, use a mesma conta, raiz de usuário, GPU e
+ambiente do jogador. Confira `VIBERDEN_USER_DIR`, `VIBERDEN_POLICY` e `VIBERDEN_STATS` herdados.
+Mantenha os executáveis juntos na pasta de build. Não copie a CLI, não use `--no-config` e não
+reconstrua as opções da GUI à mão. A partida usa os saves reais. Escolha uma cena reproduzível.
+
+```powershell
+if (git status --porcelain) { throw 'Checkout com alterações locais' }
+.\tools\windows\viberden.ps1 gui -NoLaunch
+if ($LASTEXITCODE -ne 0) { throw 'Falha no build' }
+$gui = 'target/release/viberden-gui.exe'
+$jogo = 'E:\Jogos\Exemplo.nsp'  # substitua pelo caminho da entrada base da biblioteca
+$saida = Join-Path $env:TEMP ("vr-" + (Get-Date -Format yyyyMMdd-HHmmss))
+python -I tools/windows/run_games.py --gui $gui --out $saida --seconds 90 --interval 5 "imagem=$jogo"
+if ($LASTEXITCODE -ne 0) { throw 'Rodada de imagem inválida' }
+```
+
+**Imagem.** Use Pillow e um desktop interativo. Mantenha o jogo em primeiro plano, sem janelas
+por cima. Abra `$saida\sheet.png` e os originais em `$saida\imagem\frame-*.png`. Confira a cena
+esperada, por exemplo o menu com texto legível. Um único pixel não preto já pode produzir
+`first-visible.png`. Saída zero sozinha não prova que o jogo chegou à cena ou que a imagem está correta.
+
+**FPS.** Rode separadamente, sem capturas. O segundo comando abaixo exemplifica uma troca
+temporária de VSync. Omita-o se essa não for a variável em teste. Use nomes novos em cada
+repetição porque o script reutiliza os arquivos do mesmo nome.
+
+```powershell
+python -I tools/windows/run_games.py --gui $gui --out $saida --seconds 90 --fps-only "base1=$jogo"
+if ($LASTEXITCODE -ne 0) { throw 'Referência inválida' }
+python -I tools/windows/run_games.py --gui $gui --out $saida --seconds 90 --fps-only "fifo1=$jogo" -- --vsync fifo
+if ($LASTEXITCODE -ne 0) { throw 'Variante inválida' }
+```
+
+Em cada pasta, `gui.out` amostra o FPS instantâneo da interface. A última linha não é a média da
+rodada. Para A/B, compare o mesmo trecho após o aquecimento, com a mesma resolução da janela,
+rota, saves e estado de cache. Faça pelo menos três rodadas por condição, registre a variação e
+compare os blocos de configuração do `run.log`. Só deve mudar o fator em teste. Argumentos após
+`--` seguem para a CLI filha. Para políticas use, por exemplo, `--policy gpu_residency=verify` antes
+do nome da partida.
+
+**Aceite e descarte.** Exija o mesmo build na GUI e na CLI, `dirty=false`, `benchmark_clean=true`,
+`present_path=win32-swapchain` e a configuração esperada em `[Policy]` e `[Log]`. Confira update,
+mods, filtro, escala e os valores reais de `mode_actual`, `extent`, `frames_presented`,
+`fallback_presents`, `frames_dropped` e `present_errors` em `swapchain_present`. Investigue
+diferenças antes de comparar. Interrompa ao detectar `svc_breaks>0`, `benchmark_valid=false`
+ou build sujo. Descarte rodadas com erros de saúde, captura ausente no teste visual, log incompleto
+ou código de saída diferente de zero. O encerramento pelo script pode registrar
+`[Exit] status=quit_requested` com `[Health] benchmark_valid=true` e `[Process] ... log_complete=true`.
+
+**Diagnóstico na mesma janela.** Durante a execução, use o pipe de `[Control] pipe=...` em
+`gui.out` com [`ctl.py`](../tools/debug-server/ctl.py) (§6). Para uma investigação separada
+com instrumentação que invalida medições, abra diretamente a entrada pela GUI e use outro terminal.
+
+```powershell
+& $gui --run $jogo --run-log "$saida\debug.log"
+# No outro terminal, substitua o exemplo pelo pipe impresso pela GUI
+python -I tools/debug-server/ctl.py --pipe '\\.\pipe\viberden-gui-1234' status
+```
+
+A leitura de memória exige autorização explícita na partida com `-- --allow-read-mem`.
+Para investigar tela preta, primeiro preserve os quadros do desktop. Depois faça uma rodada com
+`--present-only` e outro nome, ou peça `shot` no pipe da mesma sessão. A recaptura pode
+reapresentar o quadro. Se `swapchain-repaint.png` tem imagem e o desktop está preto, confira
+primeiro o parentesco do HWND, a posição e a visibilidade do viewport. A recaptura não substitui
+a evidência do desktop. `--fps-only` e `--present-only` dispensam Pillow.
+
 ### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
 
 - **Arquivo de modo (`sdmc:/amberlith/mode`):** crie `<sd_dir>\amberlith\mode` (**sem extensão
@@ -338,25 +412,8 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   O `.rdc` cobre só o motor 3D: 2D e compute usam dispositivos Vulkan próprios e ficam de fora.
   O RenderDoc abre a porta TCP 38920 em todas as interfaces; uma regra de firewall que bloqueie a entrada
   em 38920-38927 evita o aviso do Windows a cada execução e não afeta a captura.
-- [`tools/windows/run_games.py`](../tools/windows/run_games.py) abre a mesma entrada da biblioteca
-  que o jogador, com update, perfil, mods e janela Vulkan. Use a mesma pasta de build, raiz de usuário
-  e ambiente. Para um par controlado na raiz do repositório, execute em ordem
-
-  ```powershell
-  .\tools\windows\viberden.ps1 gui -NoLaunch
-  python -I tools/windows/run_games.py --gui target/release/viberden-gui.exe --out E:/Temp/vr-runs "nome=<caminho da entrada>"
-  ```
-
-  A captura padrão usa Pillow e exige desktop Windows interativo, viewport desobstruído em primeiro
-  plano. Para medir use `--fps-only` (sem screenshots). `gui.out` contém amostras do FPS instantâneo
-  da interface e o pipe para `python -I tools/debug-server/ctl.py --pipe <pipe> status`, entrada,
-  captura e demais comandos. `--present-only` solicita uma recaptura que pode reapresentar o quadro.
-  Esse PNG não comprova o que o jogador viu. Ambas as opções dispensam Pillow.
-  Confira no `run.log` build, políticas, display, update, mods e `present_path=win32-swapchain`.
-  Altere só a opção em teste (por exemplo `--policy gpu_residency=verify`). O lote para na primeira
-  falha. Argumentos após \`--\` seguem para a CLI da partida, por exemplo \`-- --vsync fifo\` ou
-  \`-- --allow-read-mem\` para inspeção explícita. Para investigar com instrumentação que invalida medições, use diretamente
-  `viberden-gui --run <entrada> --run-log <log>` e o pipe anunciado em stdout.
+- [`tools/windows/run_games.py`](../tools/windows/run_games.py) executa a partida pela GUI.
+  Siga [Como validar imagem e FPS do jogador no Windows](#como-validar-imagem-e-fps-do-jogador-no-windows).
 - [`tools/diagsession-json/`](../tools/diagsession-json/README.md): perfil de CPU (`.etl` ou
   `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
 - [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das

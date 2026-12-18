@@ -31,6 +31,30 @@ pub(crate) struct PersistedUserConfig {
     pub(crate) warnings: Vec<String>,
 }
 
+/// The launcher sends its in-memory settings, including the selected game's
+/// overlay. Both records must be complete before any guest work can start.
+pub(crate) fn read_launch_config(
+    reader: impl std::io::Read,
+) -> Result<PersistedUserConfig, String> {
+    let limit = MAX_SETTINGS_BYTES + MAX_RUNTIME_SETTINGS_BYTES + 2;
+    let mut raw = String::new();
+    reader
+        .take((limit as u64).saturating_add(1))
+        .read_to_string(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let (gui, runtime) = raw
+        .strip_suffix('\0')
+        .and_then(|s| s.split_once('\0'))
+        .filter(|(g, r)| !g.is_empty() && !r.is_empty() && !r.contains('\0'))
+        .ok_or("expected two complete NUL-terminated settings records")?;
+    Ok(PersistedUserConfig {
+        gui: Some(GuiSettings::from_kv_str(gui).map_err(|e| e.to_string())?),
+        runtime: Some(RuntimeSettings::from_kv_str(runtime)?),
+        loaded_files: vec![PathBuf::from("launcher:stdin")],
+        ..PersistedUserConfig::default()
+    })
+}
+
 /// Resolves the canonical VibeRden user-data layout for the current host process.
 #[expect(
     clippy::disallowed_methods,
@@ -324,11 +348,19 @@ fn apply_runtime_settings_to_run(
     {
         args.log.shared_font_dir = Some(PathBuf::from(d.trim()));
     }
-    if args.log.mod_dir.is_none()
-        && matches!(
-            args.target,
-            RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. }
-        )
+    let supports_mods = matches!(
+        args.target,
+        RunTarget::Nsp { .. } | RunTarget::Xci { .. } | RunTarget::Exefs { .. } | RunTarget::Nup(_)
+    );
+    if supports_mods {
+        for name in &rt.disabled_mods {
+            if !args.log.disabled_mods.contains(name) {
+                args.log.disabled_mods.push(name.clone());
+            }
+        }
+    }
+    if supports_mods
+        && args.log.mod_dir.is_none()
         && let Some(ref d) = rt.mod_dir
         && !d.trim().is_empty()
     {
@@ -356,8 +388,9 @@ fn apply_runtime_settings_to_run(
     // omit them in headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
     if args.log.frame_tcp.is_some() || args.log.present_hwnd.is_some() {
         let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
-        if !args.log.explicit.present_filter && !policy_has_key(env_raw, "present_filter") {
+        if !args.log.present_filter_explicit && !policy_has_key(env_raw, "present_filter") {
             args.log.display.present_filter = rt.display.present_filter;
+            args.log.present_filter_explicit = true;
         }
         if !args.log.explicit.present_aa {
             args.log.display.present_aa = rt.display.present_aa;
@@ -461,6 +494,64 @@ mod tests {
         assert_eq!(bad.warnings.len(), 2);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_and_disk_resolve_the_same_native_session() {
+        let gui = GuiSettings {
+            cpu_backend: GuiCpuBackend::Interp,
+            gpu_residency: GpuResidencyMode::Resident,
+            ..GuiSettings::default()
+        };
+        let mut rt = RuntimeSettings::default();
+        rt.display.present_filter = PresentFilterMode::ScaleForce;
+        rt.display.vsync = VSyncMode::Immediate;
+        rt.disabled_mods.push("disabled".into());
+        rt.mod_dir = Some("mods".into());
+        let wire = format!("{}\0{}\0", gui.to_kv_string(), rt.to_kv_string());
+        assert!(super::read_launch_config(wire.trim_end_matches('\0').as_bytes()).is_err());
+        let launch = super::read_launch_config(wire.as_bytes()).unwrap();
+        assert_eq!(launch.gui.as_ref(), Some(&gui));
+        assert_eq!(launch.loaded_files, [PathBuf::from("launcher:stdin")]);
+        let disk = PersistedUserConfig {
+            gui: Some(gui),
+            runtime: Some(rt),
+            ..Default::default()
+        };
+        for cfg in [&launch, &disk] {
+            let mut run = parse_run(&["run", "game.nup", "--present-hwnd", "123"]);
+            let env = apply_persisted_config_to_run(&mut run, Ok(None), cfg, false);
+            let resolved = crate::run::resolve_run_config(&run, env).unwrap();
+            assert_eq!(
+                resolved.policies.present_filter_mode(),
+                PresentFilterMode::ScaleForce
+            );
+            assert_eq!(run.log.display.vsync, VSyncMode::Immediate);
+            assert_eq!(run.log.disabled_mods, ["disabled"]);
+            assert_eq!(run.log.mod_dir, Some(PathBuf::from("mods")));
+            let mut overridden = parse_run(&[
+                "run",
+                "game.nup",
+                "--present-hwnd",
+                "123",
+                "--vsync",
+                "fifo",
+            ]);
+            let env = apply_persisted_config_to_run(
+                &mut overridden,
+                Ok(Some("present_filter=nearest".into())),
+                cfg,
+                false,
+            );
+            assert_eq!(
+                crate::run::resolve_run_config(&overridden, env)
+                    .unwrap()
+                    .policies
+                    .present_filter_mode(),
+                PresentFilterMode::Nearest
+            );
+            assert_eq!(overridden.log.display.vsync, VSyncMode::Fifo);
+        }
     }
 
     #[test]

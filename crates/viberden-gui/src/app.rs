@@ -1,7 +1,7 @@
 //! Main `eframe::App` state machine wiring theme resolution, EmuAmp/standard views, and runner.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Color32, Stroke, Visuals};
@@ -24,7 +24,7 @@ use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
 use crate::runner::{
-    CliRunner, ControllerInputState, RuntimeSettings, legacy_exe_config_path,
+    CliRunner, ControllerInputState, RunStatus, RuntimeSettings, legacy_exe_config_path,
     load_runtime_settings_with_legacy_fallback, load_settings_with_legacy_fallback,
     resolve_host_user_dirs, runtime_settings_file_path, save_runtime_settings_to, save_settings_to,
     settings_file_path,
@@ -180,6 +180,13 @@ pub(crate) struct VibeRdenApp {
     active_runtime: Option<RuntimeSettings>,
     /// Focusless Win32 child `HWND` hosting `viberden-cli`'s direct Vulkan swapchain surface.
     native_viewport: Option<Win32ChildViewport>,
+    startup_launch: Option<(usize, Option<crate::RunOptions>)>,
+    automated_run: Option<AutomatedRun>,
+}
+
+#[derive(Default)]
+struct AutomatedRun {
+    last_sample: Option<(std::time::Instant, u64)>,
 }
 
 impl std::fmt::Debug for VibeRdenApp {
@@ -266,6 +273,68 @@ impl VibeRdenApp {
             game_props: GamePropsWindow::default(),
             active_runtime: None,
             native_viewport: None,
+            startup_launch: None,
+            automated_run: None,
+        }
+    }
+
+    pub(crate) fn queue_library_launch(
+        &mut self,
+        path: &Path,
+        log: Option<crate::RunOptions>,
+    ) -> Result<(), std::io::Error> {
+        let wanted = path.canonicalize()?;
+        let index = self
+            .games
+            .iter()
+            .position(|game| game.path.canonicalize().is_ok_and(|p| p == wanted))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("o título `{}` não está na biblioteca", path.display()),
+                )
+            })?;
+        self.startup_launch = Some((index, log));
+        Ok(())
+    }
+
+    fn report_telemetry(&mut self, telemetry: &crate::runner::LiveTelemetry) {
+        // Sample the same snapshot the overlay paints. Never infer FPS from screenshots.
+        if let Some(run) = &mut self.automated_run
+            && self.runner.is_running()
+            && telemetry.frame_num > 0
+            && run.last_sample.is_none_or(|(at, frame)| {
+                at.elapsed().as_secs() >= 1 && frame != telemetry.frame_num
+            })
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stdout().lock(),
+                "[GUI] frame={} fps={:.1} frametime_ms={:.3} size={}x{}",
+                telemetry.frame_num,
+                telemetry.fps,
+                telemetry.frametime_ms,
+                telemetry.width,
+                telemetry.height
+            );
+            run.last_sample = Some((std::time::Instant::now(), telemetry.frame_num));
+        }
+    }
+
+    fn start_queued_game(&mut self, ctx: &egui::Context) {
+        if let Some((index, log)) = self.startup_launch.take() {
+            self.selected_idx = Some(index);
+            self.automated_run = log.as_ref().map(|_| AutomatedRun::default());
+            self.runner.set_next_run(log);
+            self.launch_game_at(index, ctx, true);
+            self.runner.set_next_run(None);
+            if self.automated_run.is_some() && !self.runner.is_running() {
+                if let Some(message) = &self.status_banner {
+                    use std::io::Write as _;
+                    let _ = writeln!(std::io::stderr().lock(), "{message}");
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -697,8 +766,14 @@ impl VibeRdenApp {
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _ = self.ensure_native_viewport();
+        self.start_queued_game(ctx);
         let input_label = self.poll_live_input_and_video(ctx);
+        if self.automated_run.is_some() && matches!(self.runner.status, RunStatus::Finished { .. })
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         let telemetry = self.runner.telemetry();
+        self.report_telemetry(&telemetry);
 
         let screen = ctx.screen_rect();
         let vw = f32_to_u16_clamped(screen.width());

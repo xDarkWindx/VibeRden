@@ -117,7 +117,6 @@ pub(crate) enum RunTarget {
     reason = "per-flag CLI presence bits used to preserve explicit CLI override precedence over config files"
 )]
 pub(crate) struct RunCliExplicit {
-    pub(crate) present_filter: bool,
     pub(crate) present_aa: bool,
     pub(crate) fsr_sharpness: bool,
     pub(crate) vsync: bool,
@@ -766,7 +765,6 @@ fn finalize_display_locale(
     if let Some(f) = scratch.present_filter {
         log.display.present_filter = f;
         log.present_filter_explicit = true;
-        log.explicit.present_filter = true;
     }
     if let Some(aa) = scratch.present_aa {
         log.display.present_aa = aa;

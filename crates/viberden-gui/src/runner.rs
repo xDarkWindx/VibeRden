@@ -14,11 +14,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
-use viberden_policy::{ENV_POLICY_VAR, GpuResidencyMode, MemoryLayoutMode, read_env_policy};
+use viberden_policy::{GpuResidencyMode, read_env_policy};
 pub(crate) use viberden_session::RuntimeSettings;
-use viberden_session::{DockedMode, ResolutionScale, UserDataDirs, UserDataEnv};
+use viberden_session::{UserDataDirs, UserDataEnv};
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
-use viberden_types::Platform;
 
 const MAX_LOG_LINES: usize = 500;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
@@ -367,6 +366,7 @@ pub(crate) struct CliRunner {
     launch_seq: u64,
     active_control_pipe: Option<String>,
     active_log_file: Option<PathBuf>,
+    next_run: Option<crate::RunOptions>,
     /// Set right before a hard kill so the exit watcher does not report it as a crash.
     killed_by_gui: Arc<AtomicBool>,
     /// Signals the active `VRFR` / `VRTM` TCP receiver thread to exit cleanly.
@@ -496,6 +496,7 @@ impl Default for CliRunner {
             launch_seq: 0,
             active_control_pipe: None,
             active_log_file: None,
+            next_run: None,
             killed_by_gui: Arc::new(AtomicBool::new(false)),
             receiver_stop: Arc::new(AtomicBool::new(false)),
             using_native_swapchain: false,
@@ -505,6 +506,10 @@ impl Default for CliRunner {
 }
 
 impl CliRunner {
+    pub(crate) fn set_next_run(&mut self, path: Option<crate::RunOptions>) {
+        self.next_run = path;
+    }
+
     /// Returns true if a game process is currently active.
     #[must_use]
     pub(crate) const fn is_running(&self) -> bool {
@@ -751,13 +756,28 @@ impl CliRunner {
 
         let user_dirs = resolve_host_user_dirs();
         let default_sd = ensure_default_sd_dir(&req.settings, &user_dirs);
-        let (log_file, frametimes_csv) =
-            prepare_session_log_paths(&req.title, &req.settings, &user_dirs);
+        let (requested_log, overrides) = self
+            .next_run
+            .take()
+            .map_or_default(|run| (Some(run.log), run.overrides));
+        let report_control_pipe = requested_log.is_some();
+        let (log_file, frametimes_csv) = if let Some(path) = requested_log {
+            let csv = req
+                .settings
+                .has_active_stats()
+                .then(|| path.with_extension("frametimes.csv"));
+            (Some(path), csv)
+        } else {
+            prepare_session_log_paths(&req.title, &req.settings, &user_dirs)
+        };
         let control_pipe = if cfg!(windows) || req.settings.debug_server_enabled {
             Some(format_gui_control_pipe(std::process::id(), self.launch_seq))
         } else {
             None
         };
+        if report_control_pipe && let Some(pipe) = &control_pipe {
+            let _ = writeln!(std::io::stdout().lock(), "[Control] pipe={pipe}");
+        }
         self.active_control_pipe.clone_from(&control_pipe);
         self.active_log_file.clone_from(&log_file);
         self.killed_by_gui = Arc::new(AtomicBool::new(false));
@@ -780,13 +800,11 @@ impl CliRunner {
         };
 
         let cli_bin = locate_cli_binary();
-        let args = build_cli_run_args(&req.target, &req.settings, &req.runtime, &extras);
+        let (mut args, snapshot) =
+            build_cli_run_args(&req.target, &req.settings, &req.runtime, &extras);
+        args.extend(overrides);
         let mut cmd = Command::new(&cli_bin);
-        cmd.args(&args);
-        let env_vars = build_cli_env_vars_with_inherited(&req.settings, inherited_env_policy());
-        for (k, v) in &env_vars {
-            cmd.env(k, v);
-        }
+        cmd.args(&args).stdin(Stdio::piped());
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
         let args_display: Vec<String> = args
@@ -798,14 +816,11 @@ impl CliRunner {
             cli_bin.display(),
             args_display.join(" ")
         ));
-        if let Some((_, val)) = env_vars.iter().find(|(k, _)| *k == ENV_POLICY_VAR) {
-            self.push_line(format!("[VibeRden] {ENV_POLICY_VAR}={val}"));
-        }
-
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         spawn_cli_child_watcher(
             cmd,
+            snapshot,
             cli_bin,
             exit_log,
             Arc::clone(&self.child),
@@ -948,6 +963,7 @@ impl Drop for CliRunner {
 )]
 fn spawn_cli_child_watcher(
     mut cmd: Command,
+    snapshot: String,
     cli_bin: PathBuf,
     exit_log: Option<PathBuf>,
     child_slot: Arc<Mutex<Option<Child>>>,
@@ -977,6 +993,15 @@ fn spawn_cli_child_watcher(
             let _ = child.kill();
             let _ = child.wait();
             return;
+        }
+        // Drop stdin after the second record. The CLI rejects truncated snapshots.
+        let sent = child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("missing child stdin"))
+            .and_then(|mut pipe| pipe.write_all(snapshot.as_bytes()));
+        if let Err(err) = sent {
+            let _ = tx.send(RunnerEvent::Line(format!("[ERRO] CLI config: {err}")));
         }
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -1532,9 +1557,6 @@ pub(crate) fn effective_gpu_residency(
     settings: &GuiSettings,
     inherited_policy: Option<&str>,
 ) -> GpuResidencyMode {
-    if settings.gpu_residency != GpuResidencyMode::Exact {
-        return settings.gpu_residency;
-    }
     if let Some(raw) = inherited_policy {
         for tok in raw.split(',') {
             let trimmed = tok.trim();
@@ -1546,64 +1568,7 @@ pub(crate) fn effective_gpu_residency(
             }
         }
     }
-    GpuResidencyMode::Exact
-}
-
-/// Builds environment variables passed to `viberden-cli`, merging inherited `VIBERDEN_POLICY`
-/// tokens with explicit GUI overrides without emitting duplicate policy keys.
-#[must_use]
-pub(crate) fn build_cli_env_vars_with_inherited(
-    settings: &GuiSettings,
-    inherited_policy: Option<&str>,
-) -> Vec<(&'static str, String)> {
-    let mut overrides = Vec::new();
-    if settings.memory_layout != MemoryLayoutMode::Auto {
-        overrides.push(("memory_layout", settings.memory_layout.as_str(), false));
-    }
-    if settings.gpu_residency != GpuResidencyMode::Exact {
-        overrides.push(("gpu_residency", settings.gpu_residency.as_str(), false));
-    }
-
-    let mut tokens = Vec::new();
-    if let Some(raw) = inherited_policy {
-        for tok in raw.split(',') {
-            let trimmed = tok.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let key = trimmed.split_once('=').map_or(trimmed, |(k, _)| k.trim());
-            if let Some((_, val, applied)) = overrides.iter_mut().find(|(k, _, _)| *k == key) {
-                tokens.push(format!("{key}={val}"));
-                *applied = true;
-            } else {
-                tokens.push(trimmed.to_owned());
-            }
-        }
-    }
-    for (key, val, applied) in overrides {
-        if !applied {
-            tokens.push(format!("{key}={val}"));
-        }
-    }
-
-    if tokens.is_empty() {
-        Vec::new()
-    } else {
-        vec![(ENV_POLICY_VAR, tokens.join(","))]
-    }
-}
-
-/// Builds environment variables passed to `viberden-cli` from the active [`GuiSettings`].
-#[must_use]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "convenience wrapper kept for unit tests and call sites without inherited policy"
-    )
-)]
-pub(crate) fn build_cli_env_vars(settings: &GuiSettings) -> Vec<(&'static str, String)> {
-    build_cli_env_vars_with_inherited(settings, None)
+    settings.gpu_residency
 }
 
 /// Builds the `viberden-cli run ...` argument list for `.nro`, `.nsp`, `ExeFS`, or game-root folders.
@@ -1613,8 +1578,8 @@ pub(crate) fn build_cli_run_args(
     settings: &GuiSettings,
     runtime: &RuntimeSettings,
     extras: &CliLaunchExtras,
-) -> Vec<OsString> {
-    let mut args = vec![OsString::from("run"), OsString::from("--no-config")];
+) -> (Vec<OsString>, String) {
+    let mut args = vec![OsString::from("run"), OsString::from("--config-stdin")];
     let is_nsp = !target.is_dir()
         && target
             .extension()
@@ -1625,12 +1590,6 @@ pub(crate) fn build_cli_run_args(
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("xci"));
-    let is_nup_file = !target.is_dir()
-        && target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("nup"));
-    let supports_mods = target.is_dir() || is_nsp || is_xci || is_nup_file;
     if target.is_dir() {
         let nested_exefs = target.join("exefs");
         if nested_exefs.is_dir() {
@@ -1655,16 +1614,6 @@ pub(crate) fn build_cli_run_args(
         }
     } else {
         args.push(target.as_os_str().to_os_string());
-        if (is_nsp || is_xci)
-            && let Some(keys) = settings
-                .prod_keys_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            args.push(OsString::from("--keys"));
-            args.push(OsString::from(keys));
-        }
         if is_nsp || is_xci {
             if let Some(ref upd) = extras.update_path {
                 args.push(OsString::from("--update"));
@@ -1677,26 +1626,11 @@ pub(crate) fn build_cli_run_args(
         }
     }
 
-    args.push(OsString::from("--cpu"));
-    args.push(OsString::from(settings.cpu_backend.as_str()));
-    args.push(OsString::from("--platform"));
-    args.push(OsString::from(match settings.platform {
-        None => "auto",
-        Some(Platform::Switch1) => "switch1",
-        Some(Platform::Switch2) => "switch2",
-    }));
-    if let Some(ref sd) = settings.sd_dir
-        && !sd.trim().is_empty()
-    {
-        args.push(OsString::from("--sd-dir"));
-        args.push(OsString::from(sd));
-    } else if let Some(ref sd) = extras.default_sd_dir {
+    if let Some(ref sd) = extras.default_sd_dir {
         args.push(OsString::from("--sd-dir"));
         args.push(sd.as_os_str().to_os_string());
     }
     let native_hwnd = extras.present_hwnd.filter(|&h| h != 0);
-    let has_live_present = native_hwnd.is_some() || extras.frame_tcp.is_some();
-    append_runtime_cli_args(&mut args, runtime, supports_mods, has_live_present);
     if let Some(steps) = extras.max_steps {
         args.push(OsString::from("--max-steps"));
         args.push(OsString::from(steps.to_string()));
@@ -1722,18 +1656,12 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--log-file"));
         args.push(log_file.as_os_str().to_os_string());
     }
-    if let Some(stats_spec) = settings.format_viberden_stats_env() {
-        args.push(OsString::from("--stats"));
-        args.push(OsString::from(stats_spec));
-    }
-    // Wave 16 Delta-2 strict pre-boot gate: `--stats-window` ONLY when stats != off AND `--log-file` is active.
-    if settings.has_active_stats() && extras.log_file.is_some() {
-        args.push(OsString::from("--stats-window"));
-        args.push(OsString::from(settings.log_window_secs.to_string()));
-        if let Some(ref csv) = extras.frametimes_csv {
-            args.push(OsString::from("--frametimes-csv"));
-            args.push(csv.as_os_str().to_os_string());
-        }
+    if settings.has_active_stats()
+        && extras.log_file.is_some()
+        && let Some(ref csv) = extras.frametimes_csv
+    {
+        args.push(OsString::from("--frametimes-csv"));
+        args.push(csv.as_os_str().to_os_string());
     }
     if let Some(ref pipe) = extras.control_pipe {
         args.push(OsString::from("--control-pipe"));
@@ -1743,75 +1671,12 @@ pub(crate) fn build_cli_run_args(
         args.push(OsString::from("--dump-shaders"));
         args.push(dir.as_os_str().to_os_string());
     }
-    args
-}
-
-fn append_runtime_cli_args(
-    args: &mut Vec<OsString>,
-    runtime: &RuntimeSettings,
-    supports_mods: bool,
-    has_frame_tcp: bool,
-) {
-    let gpu = runtime.gpu_filter.trim();
-    if !gpu.is_empty() {
-        args.push(OsString::from("--gpu"));
-        args.push(OsString::from(gpu));
-    }
-    if runtime.display.resolution_scale == ResolutionScale::Native {
-        args.push(OsString::from("--resolution-scale"));
-        args.push(OsString::from(runtime.display.resolution_scale.as_str()));
-    }
-    if has_frame_tcp {
-        args.push(OsString::from("--present-filter"));
-        args.push(OsString::from(runtime.display.present_filter.as_str()));
-        args.push(OsString::from("--present-aa"));
-        args.push(OsString::from(runtime.display.present_aa.as_str()));
-        args.push(OsString::from("--fsr-sharpness"));
-        args.push(OsString::from(
-            runtime.display.fsr_sharpness_percent.to_string(),
-        ));
-        args.push(OsString::from("--aspect-ratio"));
-        args.push(OsString::from(runtime.display.aspect_ratio.as_str()));
-    }
-    args.push(OsString::from(match runtime.locale.docked_mode {
-        DockedMode::Docked => "--docked",
-        DockedMode::Handheld => "--handheld",
-    }));
-    args.push(OsString::from("--language"));
-    args.push(OsString::from(runtime.locale.language.as_str()));
-    args.push(OsString::from("--region"));
-    args.push(OsString::from(runtime.locale.region.as_str()));
-    if !runtime.locale.profile_name.trim().is_empty() {
-        args.push(OsString::from("--profile-name"));
-        args.push(OsString::from(runtime.locale.profile_name.as_str()));
-    }
-    args.push(OsString::from("--controller"));
-    args.push(OsString::from(runtime.controller.as_str()));
-    if let Some(ref dir) = runtime.save_dir
-        && !dir.trim().is_empty()
-    {
-        args.push(OsString::from("--save-dir"));
-        args.push(OsString::from(dir.trim()));
-    }
-    if let Some(ref dir) = runtime.shared_font_dir
-        && !dir.trim().is_empty()
-    {
-        args.push(OsString::from("--shared-font-dir"));
-        args.push(OsString::from(dir.trim()));
-    }
-    if supports_mods
-        && let Some(ref dir) = runtime.mod_dir
-        && !dir.trim().is_empty()
-    {
-        args.push(OsString::from("--mod-dir"));
-        args.push(OsString::from(dir.trim()));
-    }
-    if supports_mods {
-        for name in &runtime.disabled_mods {
-            args.push(OsString::from("--disable-mod"));
-            args.push(OsString::from(name.as_str()));
-        }
-    }
+    // Keep paths and profile data out of the process command line. The child
+    // resolves this snapshot exactly like the two persisted settings files.
+    (
+        args,
+        format!("{}\0{}\0", settings.to_kv_string(), runtime.to_kv_string()),
+    )
 }
 
 /// Locates sibling `viberden-cli.exe` next to `viberden-gui.exe`.
@@ -2057,7 +1922,9 @@ mod tests {
         AspectRatioMode, ControllerStyle, FullscreenMode, PresentAaMode, SystemLanguage,
         SystemRegion, VSyncMode,
     };
+    use viberden_session::{DockedMode, ResolutionScale};
     use viberden_theme::GuiCpuBackend;
+    use viberden_types::Platform;
 
     fn make_test_dir(tag: &str) -> PathBuf {
         let dir =
@@ -2086,38 +1953,17 @@ mod tests {
             ..CliLaunchExtras::default()
         };
         let runtime = RuntimeSettings::default();
-        let args = build_cli_run_args(&nro, &settings, &runtime, &extras);
+        let (args, snapshot) = build_cli_run_args(&nro, &settings, &runtime, &extras);
+        assert_eq!(
+            snapshot,
+            format!("{}\0{}\0", settings.to_kv_string(), runtime.to_kv_string())
+        );
         assert_eq!(
             args,
             vec![
                 OsString::from("run"),
-                OsString::from("--no-config"),
+                OsString::from("--config-stdin"),
                 nro.into_os_string(),
-                OsString::from("--cpu"),
-                OsString::from("interp"),
-                OsString::from("--platform"),
-                OsString::from("switch1"),
-                OsString::from("--sd-dir"),
-                OsString::from("D:/SD"),
-                OsString::from("--resolution-scale"),
-                OsString::from("1x"),
-                OsString::from("--present-filter"),
-                OsString::from("bilinear"),
-                OsString::from("--present-aa"),
-                OsString::from("none"),
-                OsString::from("--fsr-sharpness"),
-                OsString::from("88"),
-                OsString::from("--aspect-ratio"),
-                OsString::from("default_16x9"),
-                OsString::from("--docked"),
-                OsString::from("--language"),
-                OsString::from("american_english"),
-                OsString::from("--region"),
-                OsString::from("usa"),
-                OsString::from("--profile-name"),
-                OsString::from("VibeRden"),
-                OsString::from("--controller"),
-                OsString::from("pro"),
                 OsString::from("--max-steps"),
                 OsString::from("500000"),
                 OsString::from("--frame-tcp"),
@@ -2140,7 +1986,7 @@ mod tests {
             ..GuiSettings::default()
         };
 
-        let args = build_cli_run_args(
+        let (args, _) = build_cli_run_args(
             &exefs,
             &settings,
             &RuntimeSettings::default(),
@@ -2148,13 +1994,9 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
-            OsString::from("--no-config"),
+            OsString::from("--config-stdin"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
-            OsString::from("--cpu"),
-            OsString::from("dynarmic"),
-            OsString::from("--platform"),
-            OsString::from("switch2"),
         ]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2168,7 +2010,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(
+        let (args, _) = build_cli_run_args(
             &exefs,
             &settings,
             &RuntimeSettings::default(),
@@ -2176,15 +2018,11 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
-            OsString::from("--no-config"),
+            OsString::from("--config-stdin"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
             OsString::from("--romfs-dir"),
             romfs.into_os_string(),
-            OsString::from("--cpu"),
-            OsString::from("dynarmic"),
-            OsString::from("--platform"),
-            OsString::from("auto"),
         ]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2198,7 +2036,7 @@ mod tests {
         fs::create_dir_all(&romfs).unwrap();
         let settings = GuiSettings::default();
 
-        let args = build_cli_run_args(
+        let (args, _) = build_cli_run_args(
             &dir,
             &settings,
             &RuntimeSettings::default(),
@@ -2206,15 +2044,11 @@ mod tests {
         );
         assert!(args.starts_with(&[
             OsString::from("run"),
-            OsString::from("--no-config"),
+            OsString::from("--config-stdin"),
             OsString::from("--exefs-dir"),
             exefs.into_os_string(),
             OsString::from("--romfs-dir"),
             romfs.into_os_string(),
-            OsString::from("--cpu"),
-            OsString::from("dynarmic"),
-            OsString::from("--platform"),
-            OsString::from("auto"),
         ]));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2238,16 +2072,13 @@ mod tests {
             control_pipe: Some(format_gui_control_pipe(4242, 1)),
             ..CliLaunchExtras::default()
         };
-        let args = build_cli_run_args(&nsp, &settings, &RuntimeSettings::default(), &extras);
-        assert!(args.contains(&OsString::from("--no-config")));
-        assert!(args.contains(&OsString::from("--keys")));
-        assert!(args.contains(&OsString::from(r"E:\keys\prod.keys")));
+        let (args, snapshot) =
+            build_cli_run_args(&nsp, &settings, &RuntimeSettings::default(), &extras);
+        assert!(args.contains(&OsString::from("--config-stdin")));
+        let (gui, _) = snapshot.split_once('\0').unwrap();
+        assert_eq!(GuiSettings::from_kv_str(gui).unwrap(), settings);
         assert!(args.contains(&OsString::from("--log-file")));
         assert!(args.contains(&OsString::from(r"D:\Temp\123_title.log")));
-        assert!(args.contains(&OsString::from("--stats")));
-        assert!(args.contains(&OsString::from("medium,shaders")));
-        assert!(args.contains(&OsString::from("--stats-window")));
-        assert!(args.contains(&OsString::from("6")));
         assert!(args.contains(&OsString::from("--frametimes-csv")));
         assert!(args.contains(&OsString::from(r"D:\Temp\123_title.frametimes.csv")));
         assert!(args.contains(&OsString::from("--control-pipe")));
@@ -2255,7 +2086,7 @@ mod tests {
 
         // When stats is `off`, `--stats-window` and `--frametimes-csv` must NOT be passed.
         let off_settings = GuiSettings::default();
-        let off_args = build_cli_run_args(
+        let (off_args, _) = build_cli_run_args(
             &dir.join("a.nro"),
             &off_settings,
             &RuntimeSettings::default(),
@@ -2293,75 +2124,16 @@ mod tests {
     }
 
     #[test]
-    fn build_cli_env_vars_emits_policy_only_when_non_auto() {
-        use super::{GpuResidencyMode, build_cli_env_vars_with_inherited, effective_gpu_residency};
-
-        let mut settings = GuiSettings::default();
-        assert_eq!(build_cli_env_vars(&settings), Vec::<(&str, String)>::new());
-
-        settings.memory_layout = MemoryLayoutMode::Gb6;
-        assert_eq!(
-            build_cli_env_vars(&settings),
-            vec![(ENV_POLICY_VAR, String::from("memory_layout=6gb"))]
-        );
-
-        settings.memory_layout = MemoryLayoutMode::Auto;
-        settings.gpu_residency = GpuResidencyMode::Resident;
-        assert_eq!(
-            build_cli_env_vars(&settings),
-            vec![(ENV_POLICY_VAR, String::from("gpu_residency=resident"))]
-        );
-
-        settings.gpu_residency = GpuResidencyMode::Verify;
-        assert_eq!(
-            build_cli_env_vars(&settings),
-            vec![(ENV_POLICY_VAR, String::from("gpu_residency=verify"))]
-        );
-
-        settings.memory_layout = MemoryLayoutMode::Gb6;
-        settings.gpu_residency = GpuResidencyMode::Resident;
-        assert_eq!(
-            build_cli_env_vars(&settings),
-            vec![(
-                ENV_POLICY_VAR,
-                String::from("memory_layout=6gb,gpu_residency=resident")
-            )]
-        );
-
-        // Inherited policy merging & deduplication:
+    fn residency_indicator_respects_explicit_environment_override() {
         let default_settings = GuiSettings::default();
-        assert_eq!(
-            build_cli_env_vars_with_inherited(&default_settings, Some("gpu_residency=resident")),
-            vec![(ENV_POLICY_VAR, String::from("gpu_residency=resident"))]
-        );
-
-        let ram6 = GuiSettings {
-            memory_layout: MemoryLayoutMode::Gb6,
-            ..GuiSettings::default()
-        };
-        assert_eq!(
-            build_cli_env_vars_with_inherited(&ram6, Some("gpu_residency=resident")),
-            vec![(
-                ENV_POLICY_VAR,
-                String::from("gpu_residency=resident,memory_layout=6gb")
-            )]
-        );
-
         let verify_gui = GuiSettings {
             gpu_residency: GpuResidencyMode::Verify,
             ..GuiSettings::default()
         };
         assert_eq!(
-            build_cli_env_vars_with_inherited(
-                &verify_gui,
-                Some("gpu_threading=split,gpu_residency=resident")
-            ),
-            vec![(
-                ENV_POLICY_VAR,
-                String::from("gpu_threading=split,gpu_residency=verify")
-            )]
+            effective_gpu_residency(&verify_gui, None),
+            GpuResidencyMode::Verify
         );
-
         // Effective GPU residency resolution:
         assert_eq!(
             effective_gpu_residency(&default_settings, None),
@@ -2373,7 +2145,7 @@ mod tests {
         );
         assert_eq!(
             effective_gpu_residency(&verify_gui, Some("gpu_residency=resident")),
-            GpuResidencyMode::Verify
+            GpuResidencyMode::Resident
         );
     }
 
@@ -2467,9 +2239,6 @@ mod tests {
         assert!(RuntimeSettings::from_kv_str("present_filter=bogus\n").is_err());
         assert!(RuntimeSettings::from_kv_str("resolution_scale=99x\n").is_err());
 
-        // XCI/NSP targets receive --keys, --mod-dir, --update, --dlc, --resolution-scale,
-        // --save-dir, --shared-font-dir, --gpu, and omit headless-gated flags
-        // (--speed-limit, --vsync, --timezone, --nand-dir).
         let dir = make_test_dir("w27d-args");
         let xci = dir.join("game.xci");
         let upd = dir.join("game_upd.nsp");
@@ -2490,65 +2259,24 @@ mod tests {
             dlc_path: Some(dlc.clone()),
             ..CliLaunchExtras::default()
         };
-        let xci_args = build_cli_run_args(&xci, &gui_with_keys, &rt, &extras_live);
+        let (xci_args, snapshot) = build_cli_run_args(&xci, &gui_with_keys, &rt, &extras_live);
         let has_pair = |args: &[OsString], flag: &str, val: &str| {
             args.windows(2).any(|w| w[0] == flag && w[1] == val)
         };
-        assert!(has_pair(&xci_args, "--keys", "D:/Keys/prod.keys"));
+        let (gui, runtime) = snapshot
+            .strip_suffix('\0')
+            .unwrap()
+            .split_once('\0')
+            .unwrap();
+        assert_eq!(GuiSettings::from_kv_str(gui).unwrap(), gui_with_keys);
+        assert_eq!(RuntimeSettings::from_kv_str(runtime).unwrap(), rt);
         assert!(has_pair(&xci_args, "--update", upd.to_str().unwrap()));
         // `--dlc` is intentionally omitted until `aoc:u` is wired in `viberden-cli`.
         assert!(!xci_args.contains(&OsString::from("--dlc")));
-        assert!(has_pair(&xci_args, "--gpu", "Radeon"));
-        // Non-native `ResolutionScale::Double` is intentionally omitted until scaled RT transfers land.
-        assert!(!xci_args.contains(&OsString::from("--resolution-scale")));
-        assert!(has_pair(&xci_args, "--present-filter", "fsr1"));
-        assert!(has_pair(&xci_args, "--present-aa", "smaa"));
-        assert!(has_pair(&xci_args, "--fsr-sharpness", "72"));
-        assert!(has_pair(&xci_args, "--aspect-ratio", "force_4x3"));
-        assert!(xci_args.contains(&OsString::from("--handheld")));
-        assert!(!xci_args.contains(&OsString::from("--docked")));
-        assert!(has_pair(&xci_args, "--language", "brazilian_portuguese"));
-        assert!(has_pair(&xci_args, "--region", "europe"));
-        assert!(has_pair(&xci_args, "--controller", "dual-joycon"));
-        assert!(has_pair(&xci_args, "--save-dir", "D:/VibeRden/saves"));
-        assert!(has_pair(
-            &xci_args,
-            "--shared-font-dir",
-            "D:/VibeRden/fonts"
-        ));
-        assert!(has_pair(&xci_args, "--mod-dir", "D:/VibeRden/mods"));
-        // Headless-gated flags MUST NOT be emitted by GUI launch.
-        assert!(!xci_args.contains(&OsString::from("--speed-limit")));
-        assert!(!xci_args.contains(&OsString::from("--vsync")));
-        assert!(!xci_args.contains(&OsString::from("--timezone")));
-        assert!(!xci_args.contains(&OsString::from("--nand-dir")));
-
-        // Without --frame-tcp, ALL 4 present-pipeline flags MUST be omitted;
-        // NRO target MUST also omit --mod-dir, --keys, --update, --dlc, and empty GPU omits --gpu.
-        let mut rt_nro = rt.clone();
-        rt_nro.gpu_filter.clear();
-        rt_nro.display.resolution_scale = ResolutionScale::Native;
-        let nro_args =
-            build_cli_run_args(&nro, &gui_with_keys, &rt_nro, &CliLaunchExtras::default());
-        assert!(!nro_args.contains(&OsString::from("--mod-dir")));
-        assert!(!nro_args.contains(&OsString::from("--keys")));
-        assert!(!nro_args.contains(&OsString::from("--dlc")));
-        assert!(!nro_args.contains(&OsString::from("--gpu")));
-        assert!(has_pair(&nro_args, "--resolution-scale", "1x"));
-        assert!(!nro_args.contains(&OsString::from("--present-filter")));
-        assert!(!nro_args.contains(&OsString::from("--present-aa")));
-        assert!(!nro_args.contains(&OsString::from("--fsr-sharpness")));
-        assert!(!nro_args.contains(&OsString::from("--aspect-ratio")));
-        assert!(!nro_args.contains(&OsString::from("--speed-limit")));
-        assert!(!nro_args.contains(&OsString::from("--vsync")));
-        assert!(!nro_args.contains(&OsString::from("--timezone")));
-        assert!(!nro_args.contains(&OsString::from("--nand-dir")));
-        assert!(has_pair(&nro_args, "--save-dir", "D:/VibeRden/saves"));
-        assert!(has_pair(
-            &nro_args,
-            "--shared-font-dir",
-            "D:/VibeRden/fonts"
-        ));
+        let (nro_args, nro_snapshot) =
+            build_cli_run_args(&nro, &gui_with_keys, &rt, &CliLaunchExtras::default());
+        assert_eq!(nro_snapshot, snapshot);
+        assert!(!nro_args.contains(&OsString::from("--update")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3417,11 +3145,12 @@ mod tests {
             present_hwnd: Some(0x1234),
             ..CliLaunchExtras::default()
         };
-        let native_args = build_cli_run_args(&nro, &settings, &runtime, &native_extras);
+        let (native_args, native_cfg) =
+            build_cli_run_args(&nro, &settings, &runtime, &native_extras);
         assert!(has_pair(&native_args, "--present-hwnd", "4660"));
         assert!(has_pair(&native_args, "--input-tcp", "127.0.0.1:45678"));
         assert!(has_pair(&native_args, "--gamepad", "off"));
-        assert!(has_pair(&native_args, "--present-filter", "bilinear"));
+        assert!(native_args.contains(&OsString::from("--config-stdin")));
         assert!(!native_args.contains(&OsString::from("--frame-tcp")));
 
         // Fallback (`present_hwnd: None` or `Some(0)`): emits `--frame-tcp` and omits `--present-hwnd` / `--input-tcp`.
@@ -3431,7 +3160,9 @@ mod tests {
                 present_hwnd: fallback_hwnd,
                 ..CliLaunchExtras::default()
             };
-            let fallback_args = build_cli_run_args(&nro, &settings, &runtime, &fallback_extras);
+            let (fallback_args, fallback_cfg) =
+                build_cli_run_args(&nro, &settings, &runtime, &fallback_extras);
+            assert_eq!(fallback_cfg, native_cfg);
             assert!(has_pair(&fallback_args, "--frame-tcp", "127.0.0.1:45678"));
             assert!(has_pair(&fallback_args, "--gamepad", "off"));
             assert!(!fallback_args.contains(&OsString::from("--present-hwnd")));

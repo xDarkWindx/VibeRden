@@ -131,7 +131,20 @@ fn main() -> ExitCode {
         }
     }
     install_panic_log_hook(&cli_args);
-    let persisted = user_config::load_host_persisted_config();
+    let persisted = if cli_args.first().is_some_and(|s| s == "run")
+        && cli_args.get(1).is_some_and(|s| s == "--config-stdin")
+    {
+        cli_args.remove(1);
+        match user_config::read_launch_config(io::stdin().lock()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                let _ = writeln!(stderr, "viberden-cli: invalid launcher config: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        user_config::load_host_persisted_config()
+    };
     let has_env_stats = viberden_policy::read_env_stats().is_ok_and(|s| s.is_enabled());
     run_cli_with_config(
         &cli_args,

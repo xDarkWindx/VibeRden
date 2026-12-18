@@ -7,6 +7,7 @@
 //! This module contains zero `unsafe` code; all Vulkan FFI stays isolated on the dedicated owner
 //! thread inside [`Maxwell3dVkSession`].
 
+use crate::texture_budget::{TextureBudget, collect_lru};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -97,8 +98,8 @@ pub const MAX_SHADER_CODE_BYTES: u32 = 0x0001_0000;
 /// with mip chain while bounding host RAM against OOM, `#292 [D1]`).
 pub const MAX_ASTC_DECODED_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 
-const MAX_TEXTURE_DECODE_CACHE_ENTRIES: usize = 128;
-const MAX_TEXTURE_DECODE_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Largest single texture the decode cache keeps; the cache total follows [`TextureBudget`].
+const MAX_CACHEABLE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maxwell 3D `BIND_GROUPS` index for the Vertex stage.
 const BIND_GROUP_STAGE_VERTEX: usize = 0;
@@ -2415,6 +2416,7 @@ struct TextureDecodeCache {
     turing_gob_swap: bool,
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     total_bytes: usize,
+    budget: TextureBudget,
     seq: u64,
     next_content_id: u64,
     hits: u64,
@@ -2432,7 +2434,7 @@ impl Default for TextureDecodeCache {
 }
 
 const fn is_cacheable_texture_footprint(len: usize) -> bool {
-    len > 0 && len <= MAX_TEXTURE_DECODE_CACHE_BYTES
+    len > 0 && len <= MAX_CACHEABLE_TEXTURE_BYTES
 }
 
 impl TextureDecodeCache {
@@ -2449,6 +2451,7 @@ impl TextureDecodeCache {
             turing_gob_swap,
             entries: HashMap::new(),
             total_bytes: 0,
+            budget: TextureBudget::from_device_local(0),
             seq: 0,
             next_content_id: 0,
             hits: 0,
@@ -2458,6 +2461,11 @@ impl TextureDecodeCache {
             volatile_promotions: 0,
             verify_mismatches: 0,
         }
+    }
+
+    /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
+    fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
+        self.budget = TextureBudget::from_device_local(device_local_bytes);
     }
 
     fn read_and_hash_guest_bytes(
@@ -2499,14 +2507,19 @@ impl TextureDecodeCache {
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.decoded.pixels.len());
         }
-        while (self.entries.len() >= MAX_TEXTURE_DECODE_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(entry_bytes) > MAX_TEXTURE_DECODE_CACHE_BYTES)
-            && let Some(evict_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
-        {
+        let victims = collect_lru(
+            self.budget,
+            u64::try_from(self.total_bytes).unwrap_or(u64::MAX),
+            u64::try_from(entry_bytes).unwrap_or(u64::MAX),
+            self.entries.iter().map(|(k, e)| {
+                (
+                    *k,
+                    e.last_used,
+                    u64::try_from(e.decoded.pixels.len()).unwrap_or(u64::MAX),
+                )
+            }),
+        );
+        for evict_key in victims {
             if let Some(removed) = self.entries.remove(&evict_key) {
                 self.total_bytes = self
                     .total_bytes
@@ -4886,6 +4899,9 @@ struct WorkerState {
     dual_src_blend_supported: Arc<AtomicBool>,
     demote_supported: Arc<AtomicBool>,
     storage_image_extended_formats_supported: Arc<AtomicBool>,
+    /// DEVICE_LOCAL heap bytes of the live device (`0` until the worker opens it); sizes the
+    /// decoded-texture cache the same way the worker sizes its resident textures.
+    device_local_bytes: Arc<AtomicU64>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     pipelines_evicted: Arc<AtomicU64>,
     pipeline_cache_loaded: Arc<AtomicU64>,
@@ -5075,6 +5091,8 @@ impl WorkerState {
                 session.device_limits().storage_image_extended_formats,
                 Ordering::Release,
             );
+            self.device_local_bytes
+                .store(session.device_local_bytes(), Ordering::Release);
             self.session = Some(session);
             self.sync_swapchain_stats();
         }
@@ -5897,6 +5915,9 @@ pub struct VkMaxwell3dSink {
     dual_src_blend_supported: Arc<AtomicBool>,
     demote_supported: Arc<AtomicBool>,
     storage_image_extended_formats_supported: Arc<AtomicBool>,
+    /// DEVICE_LOCAL heap bytes of the live device (`0` until the worker opens it); sizes the
+    /// decoded-texture cache the same way the worker sizes its resident textures.
+    device_local_bytes: Arc<AtomicU64>,
     depth_fallback_logs: Arc<Mutex<Vec<String>>>,
     last_vk_error: Option<String>,
     shader_watchdog_reports: u64,
@@ -6563,6 +6584,7 @@ impl VkMaxwell3dSink {
             dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
             demote_supported: Arc::new(AtomicBool::new(false)),
             storage_image_extended_formats_supported: Arc::new(AtomicBool::new(true)),
+            device_local_bytes: Arc::new(AtomicU64::new(0)),
             depth_fallback_logs: Arc::new(Mutex::new(Vec::new())),
             last_vk_error: None,
             shader_watchdog_reports: 0,
@@ -7519,6 +7541,7 @@ impl VkMaxwell3dSink {
             let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
             let worker_demote = Arc::clone(&self.demote_supported);
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
+            let worker_device_local_bytes = Arc::clone(&self.device_local_bytes);
             let worker_depth_fallback_logs = Arc::clone(&self.depth_fallback_logs);
             let worker_pipelines_evicted = Arc::clone(&self.pipelines_evicted);
             let worker_pcache_loaded = Arc::clone(&self.pipeline_cache_loaded);
@@ -7548,6 +7571,7 @@ impl VkMaxwell3dSink {
                         dual_src_blend_supported: worker_dual_src_blend,
                         demote_supported: worker_demote,
                         storage_image_extended_formats_supported: worker_si_ext_fmts,
+                        device_local_bytes: worker_device_local_bytes,
                         depth_fallback_logs: worker_depth_fallback_logs,
                         pipelines_evicted: worker_pipelines_evicted,
                         pipeline_cache_loaded: worker_pcache_loaded,
@@ -11805,6 +11829,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.step_rdc_capture();
+        self.texture_cache
+            .set_device_local_bytes(self.device_local_bytes.load(Ordering::Acquire));
         let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
@@ -24813,13 +24839,13 @@ mod tests {
         assert_eq!(&third.pixels[0..4], &[200, 20, 30, 255]);
 
         // Constant + footprint/read_and_hash_guest_bytes boundary + entry/byte-budget eviction guards.
-        assert_eq!(super::MAX_TEXTURE_DECODE_CACHE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(super::MAX_CACHEABLE_TEXTURE_BYTES, 128 * 1024 * 1024);
         assert!(!super::is_cacheable_texture_footprint(0));
         assert!(super::is_cacheable_texture_footprint(
-            super::MAX_TEXTURE_DECODE_CACHE_BYTES
+            super::MAX_CACHEABLE_TEXTURE_BYTES
         ));
         assert!(!super::is_cacheable_texture_footprint(
-            super::MAX_TEXTURE_DECODE_CACHE_BYTES + 1
+            super::MAX_CACHEABLE_TEXTURE_BYTES + 1
         ));
         assert!(!super::session_needs_recreate_for_samples(
             crate::Maxwell3dSampleCount::S1,
@@ -24841,7 +24867,7 @@ mod tests {
         assert_eq!(
             TextureDecodeCache::read_and_hash_guest_bytes(
                 GpuVAddr::new(tex_va),
-                (super::MAX_TEXTURE_DECODE_CACHE_BYTES as u64) + 1,
+                (super::MAX_CACHEABLE_TEXTURE_BYTES as u64) + 1,
                 &mut bus,
                 &mut scratch,
             ),
@@ -24857,31 +24883,32 @@ mod tests {
             super::read_from_snapshot(0x1000, &[0u8; 8], GpuVAddr::new(0x1006), &mut oob_dst)
                 .is_err()
         );
-        // Byte-budget eviction: pre-bias total_bytes to exact cap so inserting a 32-byte entry
-        // evicts the existing entry (kills `>` vs `<`/`==`/`>=` and `||` vs `&&` mutants).
+        // Byte-budget eviction: pre-bias total_bytes to the budget so inserting a 32-byte entry
+        // collects the existing entry.
+        let expected = usize::try_from(cache.budget.expected).unwrap();
         let tex_va2 = 0x0041_0000u64;
         bus.write_bytes(tex_va2, &raw_pixels);
         let header2 = make_tic_a8b8g8r8(tex_va2, 4, 2, false, 32, 1);
         let tic2 = TicDescriptor::decode(header2).unwrap();
-        cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES;
+        cache.total_bytes = expected;
         let _ = cache
             .get_or_decode(&tic2, header2, &mut bus, &mut scratch)
             .unwrap();
         assert_eq!(cache.entries.len(), 1);
-        // Exact budget fit (total_bytes + 32 == cap) MUST NOT evict.
+        // Exact budget fit (total_bytes + 32 == expected) MUST NOT evict.
         let tex_va3 = 0x0042_0000u64;
         bus.write_bytes(tex_va3, &raw_pixels);
         let header3 = make_tic_a8b8g8r8(tex_va3, 4, 2, false, 32, 1);
         let tic3 = TicDescriptor::decode(header3).unwrap();
-        cache.total_bytes = super::MAX_TEXTURE_DECODE_CACHE_BYTES - 32;
+        cache.total_bytes = expected - 32;
         let _ = cache
             .get_or_decode(&tic3, header3, &mut bus, &mut scratch)
             .unwrap();
         assert_eq!(cache.entries.len(), 2);
-        // Entry-count eviction: fill to MAX_TEXTURE_DECODE_CACHE_ENTRIES + 1 -> stays bounded.
+        // No entry-count cap: a bindless heap keeps thousands of small textures cached at once.
         cache.total_bytes = 0;
-        for i in 0..=super::MAX_TEXTURE_DECODE_CACHE_ENTRIES {
-            let va_i = 0x0050_0000u64 + (u64::try_from(i).unwrap() * 64);
+        for i in 0..=256u64 {
+            let va_i = 0x0050_0000u64 + (i * 64);
             bus.write_bytes(va_i, &raw_pixels);
             let hdr_i = make_tic_a8b8g8r8(va_i, 4, 2, false, 32, 1);
             let tic_i = TicDescriptor::decode(hdr_i).unwrap();
@@ -24889,7 +24916,7 @@ mod tests {
                 .get_or_decode(&tic_i, hdr_i, &mut bus, &mut scratch)
                 .unwrap();
         }
-        assert_eq!(cache.entries.len(), super::MAX_TEXTURE_DECODE_CACHE_ENTRIES);
+        assert_eq!(cache.entries.len(), 2 + 257);
 
         // VkMaxwell3dSink texture cache telemetry getters start at 0 and reflect cache state.
         let mut sink = VkMaxwell3dSink::new(VkMaxwell3dSinkConfig::default());

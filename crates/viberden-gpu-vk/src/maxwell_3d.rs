@@ -5,6 +5,7 @@
 //! All `ash::vk::*` handles remain private or `pub(crate)`; every `unsafe` block holds at most
 //! one Vulkan operation with an explicit `// SAFETY:` invariant.
 
+use crate::texture_budget::{TextureBudget, collect_lru};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -6117,9 +6118,6 @@ pub(crate) struct DirtySurfaceReadback {
     pub(crate) stencil_bytes: Option<Vec<u8>>,
 }
 
-const MAX_RESIDENT_TEXTURE_ENTRIES: usize = 256;
-const MAX_RESIDENT_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
-
 struct ResidentTextureEntry {
     image: ResidentTextureImage,
     last_used: u64,
@@ -6678,6 +6676,14 @@ impl Maxwell3dVkSession {
     pub const fn oob_vertex_index_draws(&self) -> u64 {
         self.oob_vertex_index_draws
     }
+    /// Bytes of the device's DEVICE_LOCAL heaps (`0` before the context exists).
+    pub(crate) fn device_local_bytes(&self) -> u64 {
+        self.context
+            .as_ref()
+            .and_then(|ctx| ctx.handles().ok())
+            .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties))
+    }
+
 
     /// Returns the physical-device limits snapshot captured at session creation.
     #[must_use]
@@ -7208,25 +7214,33 @@ impl Maxwell3dVkSession {
         incoming_bytes: usize,
         retired: &mut Vec<ResidentTextureImage>,
     ) {
-        let over_budget = |this: &Self| {
-            this.resident_textures.len() >= MAX_RESIDENT_TEXTURE_ENTRIES
-                || this.resident_texture_bytes.saturating_add(incoming_bytes)
-                    > MAX_RESIDENT_TEXTURE_BYTES
-        };
-        if !over_budget(self) {
+        // The budget follows the device's DEVICE_LOCAL heaps (Vibeden texture cache thresholds):
+        // a bindless heap keeps thousands of textures alive, and a fixed cap below that set makes
+        // every frame re-upload all of them.
+        let budget = TextureBudget::from_device_local(self.device_local_bytes());
+        let total = u64::try_from(self.resident_texture_bytes).unwrap_or(u64::MAX);
+        let incoming = u64::try_from(incoming_bytes).unwrap_or(u64::MAX);
+        if !budget.needs_collection(total, incoming) {
             return;
         }
-        // Bound images (draw slots and bindless heap slots) are never evicted; one set lookup per
-        // candidate keeps this linear when the heap pins many textures.
+        // Bound images (draw slots and bindless heap slots) are never evicted.
         let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
-        while over_budget(self)
-            && let Some(evict_key) = self
-                .resident_textures
+        let victims = collect_lru(
+            budget,
+            total,
+            incoming,
+            self.resident_textures
                 .iter()
                 .filter(|(_, e)| !bound.contains(&e.image.image))
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
-        {
+                .map(|(k, e)| {
+                    (
+                        *k,
+                        e.last_used,
+                        u64::try_from(e.image.byte_size).unwrap_or(u64::MAX),
+                    )
+                }),
+        );
+        for evict_key in victims {
             if let Some(removed) = self.resident_textures.remove(&evict_key) {
                 self.resident_texture_bytes = self
                     .resident_texture_bytes

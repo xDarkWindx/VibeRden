@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 MAX_LINE_BYTES = 65_536
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_SCREENSHOT_RESPONSE_BYTES = 48 * 1024 * 1024  # Base64-wrapped RGBA 4K PNG with stored blocks.
 DEFAULT_PIPE_ENV = "VIBERDEN_CONTROL_PIPE"
 
 
@@ -65,7 +66,7 @@ def validate_endpoint(endpoint: str) -> str:
     return ep
 
 
-def _send_recv_windows_pipe(pipe_path: str, payload: bytes, timeout: float) -> bytes:
+def _send_recv_windows_pipe(pipe_path: str, payload: bytes, timeout: float, response_limit: int) -> bytes:
     import ctypes
     from ctypes import wintypes
 
@@ -157,7 +158,7 @@ def _send_recv_windows_pipe(pipe_path: str, payload: bytes, timeout: float) -> b
                 break
             chunk = buf.raw[: read_count.value]
             chunks.extend(chunk)
-            if len(chunks) > MAX_RESPONSE_BYTES:
+            if len(chunks) > response_limit:
                 raise ControlTransportError("control response exceeded maximum size")
             if b"\n" in chunk:
                 break
@@ -166,7 +167,7 @@ def _send_recv_windows_pipe(pipe_path: str, payload: bytes, timeout: float) -> b
         kernel32.CloseHandle(handle)
 
 
-def _send_recv_unix_socket(sock_path: str, payload: bytes, timeout: float) -> bytes:
+def _send_recv_unix_socket(sock_path: str, payload: bytes, timeout: float, response_limit: int) -> bytes:
     if not hasattr(socket, "AF_UNIX"):
         raise ControlTransportError("AF_UNIX sockets are not supported on this platform")
     try:
@@ -180,7 +181,7 @@ def _send_recv_unix_socket(sock_path: str, payload: bytes, timeout: float) -> by
                 if not chunk:
                     break
                 chunks.extend(chunk)
-                if len(chunks) > MAX_RESPONSE_BYTES:
+                if len(chunks) > response_limit:
                     raise ControlTransportError("control response exceeded maximum size")
                 if b"\n" in chunk:
                     break
@@ -216,10 +217,11 @@ class ControlClient:
             raise ControlTransportError(
                 f"encoded request length {len(encoded) - 1} exceeds {MAX_LINE_BYTES} bytes"
             )
+        response_limit = MAX_SCREENSHOT_RESPONSE_BYTES if method == "screenshot" else MAX_RESPONSE_BYTES
         if os.name == "nt":
-            raw = _send_recv_windows_pipe(self.endpoint, encoded, self.timeout)
+            raw = _send_recv_windows_pipe(self.endpoint, encoded, self.timeout, response_limit)
         else:
-            raw = _send_recv_unix_socket(self.endpoint, encoded, self.timeout)
+            raw = _send_recv_unix_socket(self.endpoint, encoded, self.timeout, response_limit)
         line = raw.split(b"\n", 1)[0].decode("utf-8", errors="strict").strip()
         if not line:
             raise ControlTransportError("empty response from control server")

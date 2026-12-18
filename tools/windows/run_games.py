@@ -1,299 +1,357 @@
 #!/usr/bin/env python3
-"""Runs titles headless with viberden-cli and shows what each one puts on screen.
+"""Open library games in the Windows GUI and capture their visible Vulkan viewport.
 
-    python tools/windows/run_games.py --cli <viberden-cli.exe> --keys <prod.keys> \
-        --out <dir> --seconds 120 "broforce=<base.nsp>|<update.nsp>" "kirby=<base.nsp>"
+    python tools/windows/run_games.py --gui <viberden-gui.exe> --out <dir> "broforce=<base.nsp>"
 
-Each title gets its own loopback port, SD and save directories, log, periodic PNG captures and one
-contact sheet (`sheet.png`, one row per title). The emulator is always closed on the way out: first
-through its control pipe, so the log keeps the final guest state, then by force. Uses only the
-standard library. Captures stay outside the repository.
+Desktop capture requires Pillow and an interactive Windows desktop with the GUI
+in the foreground. Use --present-only for a swapchain diagnostic without Pillow.
+Titles run sequentially so their windows never cover each other.
+Settings, keys, updates, mods and saves come from the player's GUI and library.
 """
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
+import math
 import os
+from pathlib import Path
 import re
-import socket
-import struct
 import subprocess
 import sys
-import threading
 import time
-import zlib
 
+
+VIEWPORT_CLASS = "VibeRdenVulkanViewportChild"
+WM_CLOSE = 0x0010
+BAD_HEALTH = re.compile(
+    r"\b(?:svc_breaks|gpu_device_errors|verify_mismatches|unmapped_faults|oom_alloc_failures)=[1-9]"
+)
+TILE_SIZE = (320, 180)
 SHEET_COLUMNS = 6
-TILE_W, TILE_H = 320, 180
+CONTROL_SCRIPT = Path(__file__).resolve().parents[1] / "debug-server" / "ctl.py"
 
 
-def write_png(path, width, height, rgb):
-    def chunk(tag, body):
-        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
+class Desktop:
+    def __init__(self):
+        from PIL import Image, ImageGrab
 
-    rows = b"".join(b"\0" + rgb[y * width * 3 : (y + 1) * width * 3] for y in range(height))
-    with open(path, "wb") as out:
-        out.write(b"\x89PNG\r\n\x1a\n")
-        out.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)))
-        out.write(chunk(b"IDAT", zlib.compress(rows, 1)))
-        out.write(chunk(b"IEND", b""))
+        self.image = Image
+        self.grab = ImageGrab.grab
+        self.user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd, uint = wintypes.HWND, wintypes.UINT
+        self.window_callback = ctypes.WINFUNCTYPE(wintypes.BOOL, hwnd, wintypes.LPARAM)
+        signatures = {
+            "EnumWindows": (wintypes.BOOL, self.window_callback, wintypes.LPARAM),
+            "GetWindowThreadProcessId": (wintypes.DWORD, hwnd, ctypes.POINTER(wintypes.DWORD)),
+            "FindWindowExW": (hwnd, hwnd, hwnd, wintypes.LPCWSTR, wintypes.LPCWSTR),
+            "GetForegroundWindow": (hwnd,),
+            "SetForegroundWindow": (wintypes.BOOL, hwnd),
+            "IsWindowVisible": (wintypes.BOOL, hwnd),
+            "GetWindowRect": (wintypes.BOOL, hwnd, ctypes.POINTER(wintypes.RECT)),
+            "PostMessageW": (wintypes.BOOL, hwnd, uint, wintypes.WPARAM, wintypes.LPARAM),
+            "SetThreadDpiAwarenessContext": (wintypes.HANDLE, wintypes.HANDLE),
+        }
+        for name, (result, *arguments) in signatures.items():
+            fn = getattr(self.user32, name)
+            fn.restype = result
+            fn.argtypes = arguments
+        # GetWindowRect must return physical pixels, including on mixed-DPI desktops.
+        if not self.user32.SetThreadDpiAwarenessContext(-4):
+            raise ctypes.WinError(ctypes.get_last_error())
 
+    def game_window(self, pid):
+        windows = []
 
-def to_rgb(rgba):
-    rgb = bytearray(len(rgba) // 4 * 3)
-    for channel in range(3):
-        rgb[channel::3] = rgba[channel::4]
-    return bytes(rgb)
+        @self.window_callback
+        def visit(hwnd, _):
+            owner = wintypes.DWORD()
+            self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == pid and self.user32.IsWindowVisible(hwnd):
+                windows.append(hwnd)
+            return True
 
+        self.user32.EnumWindows(visit, 0)
+        for hwnd in windows:
+            viewport = self.user32.FindWindowExW(hwnd, None, VIEWPORT_CLASS, None)
+            if viewport:
+                return hwnd, viewport
+        return (windows[0], None) if windows else (None, None)
 
-def shrink(width, height, rgb):
-    out = bytearray()
-    xs = [x * width // TILE_W * 3 for x in range(TILE_W)]
-    for y in range(TILE_H):
-        row = y * height // TILE_H * width * 3
-        for x in xs:
-            out += rgb[row + x : row + x + 3]
-    return bytes(out)
-
-
-class Title:
-    def __init__(self, name, paths, args):
-        self.name, self.paths, self.args = name, paths, args
-        self.dir = os.path.join(args.out, name)
-        self.frames = 0
-        self.first_frame_s = None
-        self.first_visible = None
-        self.guest_frame = None
-        self.blank = b""
-        self.shots = []  # (colors, tile)
-        self.error = None
-        self.process = None
-        self.lock = threading.Lock()
-        self.receiver = None
-
-    def path(self, leaf):
-        return os.path.join(self.dir, leaf)
-
-    def start(self):
-        for leaf in ("sd", "save"):
-            os.makedirs(self.path(leaf), exist_ok=True)
-        for leaf in os.listdir(self.dir):
-            if leaf.endswith(".png") or leaf in ("run.log", "run.out", "run.err"):
-                os.remove(self.path(leaf))
-        # Port 0: the system hands out a free one, so parallel or leftover runs never collide.
-        server = socket.create_server(("127.0.0.1", 0))
-        # Room for a whole frame, so a capture in progress does not hold the emulator back.
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 << 20)
-        server.settimeout(1)
-        self.pipe = rf"\\.\pipe\viberden-run-{os.getpid()}-{self.name}"
-        command = [self.args.cli, "run", self.paths[0]]
-        for update in self.paths[1:]:
-            command += ["--update", update]
-        if self.args.keys:  # `.nup` trees are plaintext and refuse `--keys`
-            command += ["--keys", self.args.keys]
-        command += ["--cpu", "dynarmic"]
-        command += ["--sd-dir", self.path("sd"), "--save-dir", self.path("save")]
-        command += ["--log-file", self.path("run.log"), "--control-pipe", self.pipe]
-        command += ["--frame-tcp", f"127.0.0.1:{server.getsockname()[1]}"]
-        command += ["--max-steps", str(self.args.steps)]
-        env = dict(os.environ)
-        if self.args.policy:
-            env["VIBERDEN_POLICY"] = self.args.policy
-        self.started = time.monotonic()
-        with open(self.path("run.out"), "wb") as out, open(self.path("run.err"), "wb") as err:
-            self.process = subprocess.Popen(command, stdout=out, stderr=err, env=env)
-        self.receiver = threading.Thread(target=self.receive, args=(server,), daemon=True)
-        self.receiver.start()
-
-    def receive(self, server):
-        try:
-            connection = None
-            while connection is None:
-                try:
-                    connection, _ = server.accept()
-                except TimeoutError:
-                    if self.process.poll() is not None:
-                        return
-            server.close()
-            connection.settimeout(None)
-            if self.args.tap:
-                threading.Thread(target=self.tap, args=(connection,), daemon=True).start()
-            next_shot = 0.0
-            while True:
-                header = self.read(connection, 36)
-                if header[:4] != b"VRFR":
-                    raise ValueError("unexpected frame header")
-                width, height = struct.unpack("<II", header[4:12])
-                if not width or not height or width * height > 8192 * 8192:
-                    raise ValueError(f"invalid frame size {width}x{height}")
-                rgba = self.read(connection, width * height * 4)
-                self.frames += 1
-                now = time.monotonic() - self.started
-                if self.first_frame_s is None:
-                    self.first_frame_s = now
-                # The stream can skip frames. Preserve guest indices and ignore alpha.
-                self.guest_frame, steps = struct.unpack_from("<QQ", header, 12)
-                if self.args.first_visible and self.first_visible is None and rgba:
-                    pixel = bytes((0, 0, 0, rgba[3]))
-                    if len(self.blank) != len(rgba) or self.blank[:4] != pixel:
-                        self.blank = pixel * (width * height)
-                    if rgba != self.blank and any(rgba[i::4].strip(b"\0") for i in range(3)):
-                        self.first_visible = (self.guest_frame, steps, now)
-                        self.blank = b""
-                        write_png(self.path("first-visible.png"), width, height, to_rgb(rgba))
-                        print(f"{self.name}: first visible received frame={self.guest_frame} "
-                              f"steps={steps} elapsed={now:.2f}s", flush=True)
-                if now >= next_shot:
-                    next_shot = now + self.args.interval
-                    self.capture(width, height, rgba, now)
-        except (EOFError, ConnectionError):
-            pass
-        except Exception as err:
-            self.error = f"{type(err).__name__}: {err}"
-        finally:
-            server.close()
-            if connection is not None:
-                connection.close()
+    def capture(self, parent, viewport):
+        if not viewport or not self.user32.IsWindowVisible(viewport):
+            return None
+        if self.user32.GetForegroundWindow() != parent:
+            return None
+        rect = wintypes.RECT()
+        if not self.user32.GetWindowRect(viewport, ctypes.byref(rect)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        return self.grab(
+            bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True
+        ).convert("RGB")
 
 
-    @staticmethod
-    def read(connection, count):
-        data = bytearray()
-        while len(data) < count:
-            part = connection.recv(min(1 << 20, count - len(data)))
-            if not part:
-                raise EOFError
-            data += part
-        return bytes(data)
+def run_title(desktop, args, name, game):
+    destination = args.out / name
+    destination.mkdir(parents=True, exist_ok=True)
+    log_path = destination / "run.log"
+    log_path.unlink(missing_ok=True)
+    for old_capture in destination.glob("frame-*.png"):
+        if re.fullmatch(r"frame-\d+\.png", old_capture.name):
+            old_capture.unlink()
+    (destination / "first-visible.png").unlink(missing_ok=True)
+    shot_path = destination / "swapchain-repaint.png"
+    shot_path.unlink(missing_ok=True)
 
-    def capture(self, width, height, rgba, now):
-        rgb = to_rgb(rgba)
-        tile = shrink(width, height, rgb)
-        colors = len({tile[i : i + 3] for i in range(0, len(tile), 3)})
-        with self.lock:
-            best = max((c for c, _ in self.shots), default=0)
-            self.shots.append((colors, tile))
-        write_png(self.path(f"t{int(now):04d}.png"), width, height, rgb)
-        if colors > best:
-            write_png(self.path("best.png"), width, height, rgb)
-
-    def tap(self, connection):
-        pressed = False
-        while True:
-            time.sleep(0.75)
-            pressed = not pressed
+    (destination / "control.err").unlink(missing_ok=True)
+    command = [args.gui, "--run", game, "--run-log", log_path]
+    if args.overrides:
+        command.extend(["--", *args.overrides])
+    stdout_path = destination / "gui.out"
+    print(f"{name}: {subprocess.list2cmdline(command)}", flush=True)
+    env = os.environ.copy()
+    if args.policy is not None:
+        keys = {item.partition("=")[0].strip() for item in args.policy.split(",")}
+        inherited = [item for item in env.get("VIBERDEN_POLICY", "").split(",")
+                     if item.strip() and item.partition("=")[0].strip() not in keys]
+        env["VIBERDEN_POLICY"] = ",".join([*inherited, args.policy])
+    with stdout_path.open("wb") as out, (destination / "gui.err").open("wb") as err:
+        process = subprocess.Popen(command, stdout=out, stderr=err, env=env)
+    start = time.monotonic()
+    samples = []
+    first_visible = None
+    capture_count = 0
+    focus_requested = False
+    errors = []
+    next_capture = start
+    next_poll = start
+    checked = False
+    print(f"{name}: {stdout_path} (control pipe and GUI telemetry)", flush=True)
+    try:
+        while process.poll() is None and time.monotonic() - start < args.seconds:
+            # A completed or failed emulation leaves the library window open.
+            if "\n[Process]" in read_log(log_path, tail_only=True):
+                break
+            if time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + 2
+                output = read_log(stdout_path)
+                if f"[GUI] build={args.build}" not in output.splitlines() and "[GUI] build=" in output:
+                    errors.append("GUI and CLI builds differ or GUI is dirty")
+                    break
+                pipe = control_endpoint(stdout_path)
+                if pipe:
+                    status = query_status(pipe)
+                    if status is not None:
+                        checked = True
+                        if status.get("dirty") is not False or status.get("benchmark_valid") is not True or status.get("svc_breaks") != 0:
+                            errors.append(f"invalid session: {status}")
+                            break
+                    elif checked:
+                        errors.append("lost live control connection")
+                        break
+            frame = None
+            if desktop is not None and time.monotonic() >= next_capture:
+                next_capture = time.monotonic() + args.interval
+                parent, viewport = desktop.game_window(process.pid)
+                if parent and not focus_requested:
+                    desktop.user32.SetForegroundWindow(parent)
+                    focus_requested = True
+                frame = desktop.capture(parent, viewport)
+            if frame is not None:
+                capture_count += 1
+                elapsed = time.monotonic() - start
+                frame.save(destination / f"frame-{capture_count:04d}.png")
+                samples.append(frame.resize(TILE_SIZE))
+                # Ignore alpha so opaque black is still black.
+                if first_visible is None and frame.getbbox():
+                    first_visible = elapsed
+                    frame.save(destination / "first-visible.png")
+            remaining = args.seconds - (time.monotonic() - start)
+            if remaining > 0:
+                time.sleep(min(0.25, remaining))
+        pipe = control_endpoint(stdout_path)
+        if args.present_only and not errors and checked and process.poll() is None and pipe:
+            control(pipe, destination, "shot", "--out", shot_path)
+    finally:
+        if process.poll() is None:
+            pipe = control_endpoint(stdout_path)
+            quitting = pipe and control(pipe, destination, "quit")
+            if not quitting and desktop is not None:
+                parent, _ = desktop.game_window(process.pid)
+                if parent:
+                    desktop.user32.PostMessageW(parent, WM_CLOSE, 0, 0)
             try:
-                connection.sendall(b"VRIN" + struct.pack("<Qiiii", int(pressed), 0, 0, 0, 0))
-            except OSError:
-                return
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                errors.append("GUI did not close normally")
 
-    def stop(self):
-        """Asks for a clean exit so the final guest state reaches the log, then insists."""
-        if self.process is None or self.process.poll() is not None:
-            return
+    log = read_log(log_path)
+    log_lines = log.splitlines()
+    output = read_log(stdout_path)
+    if not checked or f"[GUI] build={args.build}" not in output.splitlines():
+        errors.append("missing live health check or matching GUI build")
+    if not any(line.startswith(f"VibeRden build={args.build} ") for line in log_lines):
+        errors.append("unexpected CLI build in run.log")
+    if not any(line.startswith("[Health] ") and "benchmark_valid=true" in line for line in log_lines):
+        errors.append("missing or invalid final health")
+    telemetry = [line for line in output.splitlines() if line.startswith("[GUI] frame=")]
+    if not telemetry:
+        errors.append("no presented frame reported by the GUI")
+    else:
+        print(telemetry[-1], flush=True)
+    if "[Log] present_path=win32-swapchain" not in log_lines:
+        errors.append("no native GUI presentation recorded in run.log")
+    if "[Process] exit_code=0x00000000 cause=ok log_complete=true" not in log_lines:
+        errors.append("emulator did not log a clean exit")
+    bad_health = next(
+        (line for line in log_lines if line.startswith("[Health]") and BAD_HEALTH.search(line)),
+        None,
+    )
+    if bad_health:
+        errors.append(bad_health)
+    if process.returncode != 0:
+        errors.append(f"GUI exit={process.returncode}, see gui.err")
+    if args.present_only and not shot_path.is_file():
+        errors.append("no swapchain diagnostic captured; see control.err")
+    elif desktop is not None and not capture_count:
+        errors.append("no visible viewport captured; keep the GUI in the foreground")
+    elif desktop is not None and first_visible is None:
+        errors.append("all captured viewport frames were black")
+
+    result = f"{name}: desktop_captures={capture_count} swapchain_repaint={shot_path.is_file()}"
+    if first_visible is not None:
+        result += f" first_visible_sample={first_visible:.1f}s"
+    print(result, flush=True)
+    for error in errors:
+        print(f"  {error}", flush=True)
+    return samples, not errors
+
+
+def query_status(pipe):
+    try:
+        response = subprocess.run(
+            [sys.executable, "-I", CONTROL_SCRIPT, "--pipe", pipe, "status"],
+            capture_output=True, timeout=3, check=False,
+        )
+        return json.loads(response.stdout)
+    except (subprocess.TimeoutExpired, ValueError):
+        # The GUI publishes the pipe before the child binds it.
+        return None
+
+
+def control_endpoint(path):
+    prefix = "[Control] pipe="
+    return next((line[len(prefix):] for line in read_log(path).splitlines()
+                 if line.startswith(prefix)), None)
+
+
+def control(pipe, destination, *command):
+    with (destination / "control.err").open("ab") as err:
         try:
-            with open(self.pipe, "r+b", buffering=0) as pipe:
-                pipe.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "quit"}).encode() + b"\n")
-                pipe.read(1)
-        except OSError:
-            pass
-        try:
-            self.process.wait(20)
+            result = subprocess.run(
+                [sys.executable, "-I", CONTROL_SCRIPT, "--pipe", pipe, *command],
+                stdout=subprocess.DEVNULL, stderr=err, timeout=10, check=False,
+            )
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
-            self.error = self.error or "killed: did not answer the quit request"
-
-    def summary(self):
-        try:
-            with open(self.path("run.log"), encoding="utf-8", errors="replace") as log:
-                text = log.read()
-        except OSError:
-            text = ""
-        health = re.search(r"^\[Health\].*", text, re.M)
-        if health and re.search(r"\b(?:svc_breaks|gpu_device_errors|verify_mismatches|unmapped_faults|oom_alloc_failures)=[1-9]", health[0]):
-            self.error = self.error or health[0]
-        colors = max((c for c, _ in self.shots), default=0)
-        first = "-" if self.first_frame_s is None else f"{self.first_frame_s:.1f}s"
-        lines = [f"{self.name}: frames={self.frames} first_frame={first} best_colors={colors}"]
-        if self.args.first_visible:
-            lines.append(f"  last_guest_frame={self.guest_frame} first_visible={self.first_visible}")
-        stop = re.search(r"^\[Stop\].*", text, re.M)
-        if stop:
-            lines.append("  " + stop.group(0)[:200])
-        errors = {}
-        for line in re.findall(r"^\[Error\].*", text, re.M):
-            errors[re.sub(r"count=\d+( \(\+\d+ suppressed\))?", "", line)[:220]] = line[:260]
-        lines += ["  " + line for line in list(errors.values())[:12]]
-        if self.error:
-            lines.append(f"  runner: {self.error}")
-        return "\n".join(lines)
+            err.write(f"{command[0]}: control request timed out\n".encode("ascii"))
+            return False
+    return result.returncode == 0
 
 
-def write_sheet(titles, path):
-    blank = bytes(TILE_W * TILE_H * 3)
-    sheet = bytearray()
-    for title in titles:
-        shots = [tile for _, tile in title.shots]
-        if len(shots) > SHEET_COLUMNS:
-            last = len(shots) - 1
-            shots = [shots[i * last // (SHEET_COLUMNS - 1)] for i in range(SHEET_COLUMNS)]
-        shots += [blank] * (SHEET_COLUMNS - len(shots))
-        for y in range(TILE_H):
-            for tile in shots:
-                sheet += tile[y * TILE_W * 3 : (y + 1) * TILE_W * 3]
-    write_png(path, TILE_W * SHEET_COLUMNS, TILE_H * len(titles), bytes(sheet))
+def read_log(path, tail_only=False):
+    try:
+        with path.open("rb") as log:
+            if tail_only:
+                log.seek(max(0, path.stat().st_size - 4096))
+            return log.read().decode("utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def write_sheet(image, rows, path):
+    width, height = TILE_SIZE
+    sheet = image.new("RGB", (width * SHEET_COLUMNS, height * len(rows)))
+    for row, samples in enumerate(rows):
+        if len(samples) > SHEET_COLUMNS:
+            last = len(samples) - 1
+            samples = [samples[i * last // (SHEET_COLUMNS - 1)] for i in range(SHEET_COLUMNS)]
+        for column, sample in enumerate(samples):
+            sheet.paste(sample, (column * width, row * height))
+    sheet.save(path)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--cli", required=True, help="viberden-cli executable")
-    parser.add_argument("--keys", help="prod.keys path (omit for .nup titles)")
-    parser.add_argument("--out", required=True, help="output directory, outside the repository")
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="Append -- followed by explicit run options, e.g. -- --vsync fifo",
+    )
+    exe = parser.add_mutually_exclusive_group(required=True)
+    exe.add_argument("--gui", type=Path, help="viberden-gui.exe from the build")
+    exe.add_argument("--cli", type=Path, help="locate the GUI next to this viberden-cli.exe")
+    parser.add_argument("--out", type=Path, required=True, help="output directory outside the repository")
     parser.add_argument("--seconds", type=float, default=120, help="wall time per title")
-    parser.add_argument("--steps", type=int, default=10**15, help="guest instruction limit")
     parser.add_argument("--interval", type=float, default=5, help="seconds between captures")
-    parser.add_argument("--policy", default="gpu_residency=resident", help="VIBERDEN_POLICY value")
-    parser.add_argument("--first-visible", action="store_true",
-                        help="save the first received frame with nonzero RGB (extra CPU cost)")
-    parser.add_argument("--no-tap", dest="tap", action="store_false", help="do not press A")
-    parser.add_argument("titles", nargs="+", metavar="name=base[|update...]")
-    args = parser.parse_args()
+    parser.add_argument("--policy", help="VIBERDEN_POLICY inherited by the GUI")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fps-only", action="store_true",
+                      help="sample GUI telemetry without screenshots or GPU readback")
+    mode.add_argument("--present-only", action="store_true",
+                        help="capture the GUI swapchain repaint without desktop capture")
+    parser.add_argument("titles", nargs="+", metavar="name=library-entry-path")
+    argv = sys.argv[1:]
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:split])
+    args.overrides = argv[split + 1:]
 
-    titles = []
+    if sys.platform != "win32":
+        parser.error("GUI viewport capture requires Windows")
+    if any(not math.isfinite(value) or value <= 0 for value in (args.seconds, args.interval)):
+        parser.error("--seconds and --interval must be positive")
+    if args.cli is not None:
+        args.gui = args.cli.with_name("viberden-gui.exe")
+    if not args.gui.is_file():
+        parser.error(f"GUI executable not found: {args.gui}")
+    args.gui = args.gui.resolve()
+    cli = args.gui.with_name("viberden-cli.exe")
+    if not cli.is_file() or (args.cli and args.cli.resolve() != cli):
+        parser.error(f"expected sibling CLI: {cli}")
+    info = subprocess.run([cli, "build-info"], capture_output=True, text=True, check=True).stdout
+    identity = re.search(r"VibeRden build=([0-9a-f]+) ", info)
+    if not identity or "benchmark_clean=true" not in info:
+        parser.error(f"requires a confirmed clean release (cargo xtask build-cli --release): {info}")
+    args.build = identity[1]
+    args.out = args.out.resolve()
+    games = {}
     for spec in args.titles:
-        name, separator, paths = spec.partition("=")
-        paths = paths.split("|")
-        if any(t.name == name for t in titles):
-            parser.error(f"duplicate title {name}")
-        if not separator or not re.fullmatch(r"[\w-]+", name):
-            parser.error(f"expected name=path, got `{spec}`")
-        titles.append(Title(name, paths, args))
-    missing = [p for p in [args.cli] + ([args.keys] if args.keys else []) + [p for t in titles for p in t.paths] if not os.path.isfile(p)]
-    if missing:
-        parser.error("not found: " + ", ".join(missing))
+        name, separator, path = spec.partition("=")
+        if not separator or not path or not re.fullmatch(r"[\w-]+", name) or name in games:
+            parser.error(f"expected a unique name=library-entry-path, got {spec!r}")
+        game = Path(path)
+        if not game.exists():
+            parser.error(f"library entry path not found: {game}")
+        games[name] = game.resolve()
 
-    try:
-        for title in titles:
-            title.start()
-        deadline = time.monotonic() + args.seconds
-        while time.monotonic() < deadline and any(t.process.poll() is None for t in titles):
-            time.sleep(0.25)
-    finally:
-        stops = [threading.Thread(target=t.stop) for t in titles]
-        for thread in stops:
-            thread.start()
-        for thread in stops:
-            thread.join()
-    for title in titles:
-        title.receiver.join(timeout=5)
-        if title.receiver.is_alive():
-            title.error = "receiver did not finish"
-    write_sheet(titles, os.path.join(args.out, "sheet.png"))
-    for title in titles:
-        print(title.summary())
-    return 0 if all(t.frames and not t.error and t.process.returncode == 0
-                    and (not args.first_visible or t.first_visible is not None)
-                    for t in titles) else 1
+    desktop = None
+    if not args.present_only and not args.fps_only:
+        try:
+            desktop = Desktop()
+        except ImportError:
+            parser.error("use --present-only or install Pillow with python -m pip install Pillow")
+    rows = []
+    passed = True
+    for name, path in games.items():
+        samples, ok = run_title(desktop, args, name, path)
+        rows.append(samples)
+        if not ok:
+            passed = False
+            break
+    if desktop is not None:
+        write_sheet(desktop.image, rows, args.out / "sheet.png")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":

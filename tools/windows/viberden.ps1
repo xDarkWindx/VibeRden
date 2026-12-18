@@ -815,13 +815,22 @@ function Invoke-Gui {
     if (-not $UseDebug) {
         $buildArgs.Add('--release')
     }
-    $buildArgs.Add('-p')
-    $buildArgs.Add('viberden-cli')
+    if ($UseDebug) {
+        $buildArgs.Add('-p')
+        $buildArgs.Add('viberden-cli')
+    }
     $buildArgs.Add('-p')
     $buildArgs.Add('viberden-gui')
     $res = Invoke-Captured -Exe 'cargo' -CmdArgs @($buildArgs) -WorkingDir $RepoRoot
     if ($res.ExitCode -ne 0) {
         throw ("cargo build ({0}) for viberden-cli + viberden-gui failed with exit code {1}" -f $profileLabel, $res.ExitCode)
+    }
+    if (-not $UseDebug) {
+        # Keep the confirmed CLI beside the GUI, including portable user data.
+        $res = Invoke-Captured -Exe 'cargo' -CmdArgs @('xtask', 'build-cli', '--release', '--target-dir', 'target') -WorkingDir $RepoRoot
+        if ($res.ExitCode -ne 0) {
+            throw ("Controlled CLI build failed with exit code {0}" -f $res.ExitCode)
+        }
     }
     $targetDir = Join-Path (Join-Path $RepoRoot 'target') $profileLabel
     $cliExe = Join-Path $targetDir 'viberden-cli.exe'

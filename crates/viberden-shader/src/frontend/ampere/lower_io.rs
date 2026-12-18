@@ -779,6 +779,11 @@ impl AmpereLowerCtx<'_> {
             return Ok(());
         }
 
+        if byte_offset == 0x3FC {
+            let v = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::FrontFacing));
+            self.write_u32(dst, v, guard);
+            return Ok(());
+        }
         let attr = attr_from_byte_offset(byte_offset, insn.offset)?;
         if let AttrId::Generic(slot, comp) = attr {
             let modes = self.header.ps_generic_imap(slot);

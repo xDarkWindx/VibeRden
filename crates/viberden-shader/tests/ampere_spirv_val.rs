@@ -1622,3 +1622,31 @@ fn ampere_ipa_pass_returns_the_perspective_plane_value() {
     .expect("translate");
     assert_spirv_val_passes("ampere_ipa_perspective_plane", &res.spirv);
 }
+
+#[test]
+fn ampere_predicated_cbuf_pointer_write_feeds_a_store_under_the_same_predicate() {
+    // Pokopia compute: `@P2 LEA R0, P0, R0, c[0x0][0x20], 0x2`, `@P2 IADD3.X R1, RZ,
+    // c[0x0][0x24], RZ, P0, !PT`, `@P2 STG.E.STRONG.SM [R0], R3`. R0 held no pointer before, so
+    // the guarded store's address is the cbuf pointer (the hardware stores nothing when P2 fails).
+    let insns: &[[u32; 4]] = &[
+        [0x2a11, 0x800, 0x0780_10ff, 0x000f_e400],
+        [0xff01_2a10, 0x900, 0x007f_e4ff, 0x000f_e400],
+        [0x2386, 0x3, 0x0010_a900, 0x0083_ec00],
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [64, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 0, &cfg).expect("predicated cbuf pointer");
+    assert!(
+        res.resources
+            .ssbos
+            .iter()
+            .any(|s| s.cbuf_binding == 0 && s.cbuf_byte_offset == 0x20 && s.writable),
+        "{:?}",
+        res.resources.ssbos
+    );
+    assert_spirv_val_passes("ampere_predicated_cbuf_pointer", &res.spirv);
+}

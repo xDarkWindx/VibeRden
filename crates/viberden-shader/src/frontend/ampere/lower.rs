@@ -61,22 +61,6 @@ pub(super) struct BlockOriginSummary {
     pub(super) killed_uregs: BTreeSet<u8>,
 }
 
-/// Cbuf origin of a register after a predicated write `Select(guard, new, old)`. A base pointer
-/// survives selection (Vibeden `address_tracking.cpp`): the address used under the same guard is
-/// the new pointer, the one used without it the old one. Pointers to two bases are ambiguous.
-fn guarded_origin(old: Option<CbufOrigin>, new: Option<CbufOrigin>) -> Option<CbufOrigin> {
-    match (old, new) {
-        (Some(o), Some(n)) if o == n => Some(o),
-        // The same base with and without an offset: `Based` subtracts the base word at the use.
-        (Some(o), Some(n)) => {
-            let (bank, byte_offset) = o.base();
-            (o.base() == n.base()).then_some(CbufOrigin::Based { bank, byte_offset })
-        }
-        (Some(o), None) => Some(o),
-        (None, n) => n,
-    }
-}
-
 /// Lowers Ampere `SM_86`/`SM_87` 128-bit instruction bytes into an [`IrProgram`].
 pub fn lower_ampere(
     header: &MaxwellHeader,
@@ -184,11 +168,7 @@ pub(super) struct AmpereLowerCtx<'a> {
     bindless_memo: MemoCache<CbufBinding>,
 }
 
-fn init_program_metadata(
-    program: &mut IrProgram,
-    header: &MaxwellHeader,
-    config: &TranslateConfig,
-) {
+fn init_program_metadata(program: &mut IrProgram, header: &MaxwellHeader, config: &TranslateConfig) {
     program.compute_local_size = config.compute_local_size;
     program.y_negate = config.y_negate;
     program.resources.local_mem_words = u32::try_from(header.local_memory_size.div_ceil(4))
@@ -534,11 +514,9 @@ impl<'a> AmpereLowerCtx<'a> {
                 self.reg_origins.remove(&reg);
             }
         } else {
-            match guarded_origin(self.reg_origins.get(&reg).copied(), origin) {
-                Some(orig) => {
-                    self.reg_origins.insert(reg, orig);
-                }
-                None => {
+            match (self.reg_origins.get(&reg).copied(), origin) {
+                (Some(prev), Some(new_o)) if prev == new_o => {}
+                _ => {
                     self.reg_origins.remove(&reg);
                 }
             }
@@ -620,11 +598,9 @@ impl<'a> AmpereLowerCtx<'a> {
                 self.ureg_origins.remove(&ureg);
             }
         } else {
-            match guarded_origin(self.ureg_origins.get(&ureg).copied(), origin) {
-                Some(orig) => {
-                    self.ureg_origins.insert(ureg, orig);
-                }
-                None => {
+            match (self.ureg_origins.get(&ureg).copied(), origin) {
+                (Some(prev), Some(new_o)) if prev == new_o => {}
+                _ => {
                     self.ureg_origins.remove(&ureg);
                 }
             }
@@ -996,12 +972,11 @@ impl<'a> AmpereLowerCtx<'a> {
                     first,
                     second,
                 } => {
-                    let packed = crate::ir::pack_handle_pair(first, second).ok_or(
-                        ShaderError::UnsupportedFeature {
+                    let packed =
+                        crate::ir::pack_handle_pair(first, second).ok_or(ShaderError::UnsupportedFeature {
                             offset: insn_offset,
                             detail: "Ampere paired bindless handle offset out of range",
-                        },
-                    )?;
+                        })?;
                     Ok((bank, packed))
                 }
             };

@@ -6517,6 +6517,7 @@ pub(crate) struct ResidentComputeSsboDiff {
 pub(crate) struct ResidentComputeReq {
     pub(crate) spirv: Vec<u32>,
     pub(crate) grid: [u32; 3],
+    pub(crate) uses_bindless_heap: bool,
     pub(crate) ubos: Vec<(u32, Vec<u8>)>,
     pub(crate) ssbos: Vec<(u32, ResidentComputeSsboSlice, bool)>,
     pub(crate) ssbo_updates: Vec<ResidentSsboUpdate>,
@@ -15653,17 +15654,24 @@ impl Maxwell3dVkSession {
                 viberden_shader::TRANSLATOR_REVISION,
             ),
             bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
+            uses_bindless_heap: req.uses_bindless_heap,
         };
         let (set_layout, pipeline_layout, pipeline) =
             if let Some(entry) = self.compute_state.pipelines.get(&pipe_key) {
                 (entry.set_layout, entry.pipeline_layout, entry.pipeline)
             } else {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let created = create_compute_pipeline(ctx, &req.spirv, &bindings)?;
+                let created =
+                    create_compute_pipeline(ctx, &req.spirv, &bindings, req.uses_bindless_heap)?;
                 let out = (created.set_layout, created.pipeline_layout, created.pipeline);
                 self.compute_state.pipelines.insert(pipe_key, created);
                 out
             };
+        let heap_set = if req.uses_bindless_heap {
+            Some(self.sync_bindless_heap(None)?)
+        } else {
+            None
+        };
 
         // 3. Populate buffers, resident VRAM storage images, and inline fallback images.
         let mut ubo_bufs: Vec<(u32, VkBufferEntry)> = Vec::with_capacity(req.ubos.len());
@@ -16383,6 +16391,23 @@ impl Maxwell3dVkSession {
                         std::slice::from_ref(&desc_set),
                         &[],
                     );
+                }
+            }
+            if let Some(hset) = heap_set {
+                // SAFETY: `pipeline_layout` includes the bindless heap layout at set 1 and
+                // `hset` is owned by `self.bindless_heap` for the lifetime of this batch.
+                unsafe {
+                    dev.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        pipeline_layout,
+                        viberden_shader::BINDLESS_HEAP_SET,
+                        std::slice::from_ref(&hset),
+                        &[],
+                    );
+                }
+                if let Some(heap) = self.bindless_heap.as_mut() {
+                    heap.used_in_pending = true;
                 }
             }
             // SAFETY: Grid dimensions were validated against compute limits.

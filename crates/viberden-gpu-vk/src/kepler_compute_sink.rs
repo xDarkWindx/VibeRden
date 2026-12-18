@@ -1926,10 +1926,12 @@ pub(crate) fn write_compute_readbacks_to_bus(
 pub(crate) struct ComputePipelineKey {
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) bindings: Vec<(u32, i32)>,
+    pub(crate) uses_bindless_heap: bool,
 }
 
 pub(crate) struct CachedComputePipeline {
     pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) heap_set_layout: Option<vk::DescriptorSetLayout>,
     pub(crate) pipeline_layout: vk::PipelineLayout,
     pub(crate) pipeline: vk::Pipeline,
 }
@@ -1940,6 +1942,10 @@ impl CachedComputePipeline {
         unsafe { dev.destroy_pipeline(self.pipeline, None) };
         // SAFETY: Pipeline using `pipeline_layout` was just destroyed.
         unsafe { dev.destroy_pipeline_layout(self.pipeline_layout, None) };
+        if let Some(heap_layout) = self.heap_set_layout {
+            // SAFETY: Pipeline layout using `heap_layout` was just destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(heap_layout, None) };
+        }
         // SAFETY: Pipeline layout using `set_layout` was just destroyed.
         unsafe { dev.destroy_descriptor_set_layout(self.set_layout, None) };
     }
@@ -2305,6 +2311,7 @@ pub(crate) fn create_compute_pipeline(
     ctx: &VkHeadlessContext,
     spirv: &[u32],
     bindings: &[(u32, vk::DescriptorType)],
+    uses_bindless_heap: bool,
 ) -> Result<CachedComputePipeline, E> {
     validate_spirv_words(spirv)?;
     let (_, dev) = dev_handles(ctx)?;
@@ -2322,14 +2329,41 @@ pub(crate) fn create_compute_pipeline(
     // SAFETY: `dev` is live and `layout_bindings` lives across the call.
     let set_layout = unsafe { dev.create_descriptor_set_layout(&dsl_info, None) }
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))?;
-    let pl_info =
-        vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&set_layout));
-    // SAFETY: `dev` and `set_layout` are valid handles.
+    let heap_set_layout = if uses_bindless_heap {
+        match crate::bindless_heap::create_heap_set_layout(dev) {
+            Ok(layout) => Some(layout),
+            Err(e) => {
+                // SAFETY: Roll back `set_layout` on error.
+                unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let rollback_layouts = |dev: &ash::Device| {
+        if let Some(hl) = heap_set_layout {
+            // SAFETY: Rolling back `heap_set_layout` before pipeline creation succeeded.
+            unsafe { dev.destroy_descriptor_set_layout(hl, None) };
+        }
+        // SAFETY: Rolling back `set_layout` before pipeline creation succeeded.
+        unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+    };
+    let layouts_two = [
+        set_layout,
+        heap_set_layout.unwrap_or(vk::DescriptorSetLayout::null()),
+    ];
+    let set_layouts: &[vk::DescriptorSetLayout] = if heap_set_layout.is_some() {
+        &layouts_two
+    } else {
+        std::slice::from_ref(&set_layout)
+    };
+    let pl_info = vk::PipelineLayoutCreateInfo::default().set_layouts(set_layouts);
+    // SAFETY: `dev` and every layout in `set_layouts` are valid handles.
     let pipeline_layout = match unsafe { dev.create_pipeline_layout(&pl_info, None) } {
         Ok(pl) => pl,
         Err(e) => {
-            // SAFETY: Roll back `set_layout` on error.
-            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            rollback_layouts(dev);
             return Err(vk_err("vkCreatePipelineLayout", e));
         }
     };
@@ -2338,10 +2372,9 @@ pub(crate) fn create_compute_pipeline(
     let module = match unsafe { dev.create_shader_module(&sm_info, None) } {
         Ok(m) => m,
         Err(e) => {
-            // SAFETY: Roll back `pipeline_layout` and `set_layout` on error.
+            // SAFETY: Roll back `pipeline_layout` and descriptor set layouts on error.
             unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
-            // SAFETY: `pipeline_layout` was just destroyed.
-            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            rollback_layouts(dev);
             return Err(vk_err("vkCreateShaderModule", e));
         }
     };
@@ -2360,10 +2393,9 @@ pub(crate) fn create_compute_pipeline(
     match create_res {
         Ok(list) => {
             let Some(pipeline) = list.into_iter().next() else {
-                // SAFETY: Roll back `pipeline_layout` and `set_layout` on empty pipeline list.
+                // SAFETY: Roll back `pipeline_layout` and descriptor set layouts on empty result.
                 unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
-                // SAFETY: `pipeline_layout` was just destroyed.
-                unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+                rollback_layouts(dev);
                 return Err(vk_err(
                     "vkCreateComputePipelines",
                     vk::Result::ERROR_INITIALIZATION_FAILED,
@@ -2371,15 +2403,15 @@ pub(crate) fn create_compute_pipeline(
             };
             Ok(CachedComputePipeline {
                 set_layout,
+                heap_set_layout,
                 pipeline_layout,
                 pipeline,
             })
         }
         Err((_, e)) => {
-            // SAFETY: Roll back `pipeline_layout` and `set_layout` on error.
+            // SAFETY: Roll back `pipeline_layout` and descriptor set layouts on error.
             unsafe { dev.destroy_pipeline_layout(pipeline_layout, None) };
-            // SAFETY: `pipeline_layout` was just destroyed.
-            unsafe { dev.destroy_descriptor_set_layout(set_layout, None) };
+            rollback_layouts(dev);
             Err(vk_err("vkCreateComputePipelines", e))
         }
     }
@@ -2833,6 +2865,7 @@ impl ComputeWorker {
         let key = ComputePipelineKey {
             spirv_hash: hash_spirv_words(spirv, TRANSLATOR_REVISION),
             bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
+            uses_bindless_heap: false,
         };
         if let Some(entry) = self.pipelines.get(&key) {
             return Ok((entry.set_layout, entry.pipeline_layout, entry.pipeline));
@@ -2844,7 +2877,7 @@ impl ComputeWorker {
             let (_, dev) = dev_handles(&self.ctx)?;
             entry.destroy(dev);
         }
-        let created = create_compute_pipeline(&self.ctx, spirv, bindings)?;
+        let created = create_compute_pipeline(&self.ctx, spirv, bindings, false)?;
         let out = (
             created.set_layout,
             created.pipeline_layout,

@@ -8569,6 +8569,7 @@ impl VkMaxwell3dSink {
         let req = Box::new(ResidentComputeReq {
             spirv: tr.spirv,
             grid: snapshot.qmd.cta_raster_dim,
+            uses_bindless_heap: tr.resources.bindless_heap_bindings != 0,
             ubos,
             ssbos: req_ssbos,
             ssbo_updates,

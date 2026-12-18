@@ -19,6 +19,7 @@ rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
+raw-window-handle = "0.6"
 
 [lints]
 workspace = true

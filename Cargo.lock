@@ -2787,6 +2787,7 @@ dependencies = [
  "eframe",
  "image",
  "libloading",
+ "raw-window-handle",
  "rfd",
  "viberden-build-info",
  "viberden-hos",

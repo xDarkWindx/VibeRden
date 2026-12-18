@@ -272,7 +272,7 @@ impl VibeRdenApp {
             diagnostics,
             game_props: GamePropsWindow::default(),
             active_runtime: None,
-            native_viewport: None,
+            native_viewport: Win32ChildViewport::try_create(cc),
             startup_launch: None,
             automated_run: None,
         }
@@ -338,10 +338,7 @@ impl VibeRdenApp {
         }
     }
 
-    fn ensure_native_viewport(&mut self) -> Option<u64> {
-        if self.native_viewport.is_none() {
-            self.native_viewport = Win32ChildViewport::try_create_for_current_thread();
-        }
+    fn present_hwnd(&self) -> Option<u64> {
         self.native_viewport
             .as_ref()
             .map(Win32ChildViewport::hwnd_u64)
@@ -420,7 +417,7 @@ impl VibeRdenApp {
         self.last_uploaded_image = None;
         self.show_console_log = false;
         self.game_props = GamePropsWindow::default();
-        let present_hwnd = self.ensure_native_viewport();
+        let present_hwnd = self.present_hwnd();
         self.runner.launch(
             &game.title,
             &game.path,
@@ -538,7 +535,7 @@ impl VibeRdenApp {
             self.show_console_log = false;
             self.game_props = GamePropsWindow::default();
             self.active_runtime = None;
-            let present_hwnd = self.ensure_native_viewport();
+            let present_hwnd = self.present_hwnd();
             self.runner.launch(
                 &title,
                 &path,
@@ -711,7 +708,7 @@ impl VibeRdenApp {
                         .active_runtime
                         .clone()
                         .unwrap_or_else(|| self.runtime_settings.clone());
-                    let present_hwnd = self.ensure_native_viewport();
+                    let present_hwnd = self.present_hwnd();
                     self.runner
                         .restart(&self.settings, &runtime, present_hwnd, ctx);
                 }
@@ -750,7 +747,7 @@ impl VibeRdenApp {
                         .active_runtime
                         .clone()
                         .unwrap_or_else(|| self.runtime_settings.clone());
-                    let present_hwnd = self.ensure_native_viewport();
+                    let present_hwnd = self.present_hwnd();
                     self.runner
                         .restart(&self.settings, &runtime, present_hwnd, ctx);
                 }
@@ -765,7 +762,6 @@ impl VibeRdenApp {
 
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let _ = self.ensure_native_viewport();
         self.start_queued_game(ctx);
         let input_label = self.poll_live_input_and_video(ctx);
         if self.automated_run.is_some() && matches!(self.runner.status, RunStatus::Finished { .. })

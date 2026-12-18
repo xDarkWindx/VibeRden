@@ -88,6 +88,14 @@ class Desktop:
             raise ctypes.WinError(ctypes.get_last_error())
         if rect.right <= rect.left or rect.bottom <= rect.top:
             return None
+        bounds = wintypes.RECT()
+        if not self.user32.GetWindowRect(parent, ctypes.byref(bounds)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # A child of a helper window can have the expected dimensions but be
+        # entirely clipped. Never count unrelated desktop pixels as game output.
+        if not (bounds.left <= rect.left and bounds.top <= rect.top
+                and rect.right <= bounds.right and rect.bottom <= bounds.bottom):
+            raise RuntimeError("Vulkan viewport lies outside the GUI window")
         return self.grab(
             bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True
         ).convert("RGB")
@@ -155,10 +163,14 @@ def run_title(desktop, args, name, game):
             if desktop is not None and time.monotonic() >= next_capture:
                 next_capture = time.monotonic() + args.interval
                 parent, viewport = desktop.game_window(process.pid)
-                if parent and not focus_requested:
+                if parent and viewport and not focus_requested:
                     desktop.user32.SetForegroundWindow(parent)
                     focus_requested = True
-                frame = desktop.capture(parent, viewport)
+                try:
+                    frame = desktop.capture(parent, viewport)
+                except (OSError, RuntimeError) as exc:
+                    errors.append(str(exc))
+                    break
             if frame is not None:
                 capture_count += 1
                 elapsed = time.monotonic() - start

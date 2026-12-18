@@ -134,7 +134,6 @@ mod imp {
     const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
     const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-    const GW_OWNER: u32 = 4;
 
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_MOUSEACTIVATE: u32 = 0x0021;
@@ -152,7 +151,6 @@ mod imp {
     const VIEWPORT_CLASS_NAME: &str = "VibeRdenVulkanViewportChild";
 
     type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
-    type EnumWindowsProc = unsafe extern "system" fn(isize, *mut isize) -> i32;
 
     #[repr(C)]
     struct WndClassExW {
@@ -172,11 +170,10 @@ mod imp {
 
     #[expect(
         unsafe_code,
-        reason = "Win32 kernel32 imports for current thread ID, module handle, and error check"
+        reason = "Win32 kernel32 imports for module handle, and error check"
     )]
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn GetLastError() -> u32;
     }
@@ -187,10 +184,8 @@ mod imp {
     )]
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn EnumThreadWindows(dw_thread_id: u32, lpfn: EnumWindowsProc, l_param: *mut isize) -> i32;
-        fn IsWindowVisible(h_wnd: isize) -> i32;
+        #[cfg(test)]
         fn GetParent(h_wnd: isize) -> isize;
-        fn GetWindow(h_wnd: isize, u_cmd: u32) -> isize;
         fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
         fn CreateWindowExW(
             dw_ex_style: u32,
@@ -246,51 +241,6 @@ mod imp {
 
     #[expect(
         unsafe_code,
-        reason = "EnumThreadWindows callback queries window visibility/ownership and writes out slot"
-    )]
-    unsafe extern "system" fn enum_top_level_cb(hwnd: isize, out_ptr: *mut isize) -> i32 {
-        if hwnd == 0 || out_ptr.is_null() {
-            return 1;
-        }
-        // SAFETY: `hwnd` is a valid window handle supplied by `EnumThreadWindows`.
-        let visible = unsafe { IsWindowVisible(hwnd) };
-        if visible == 0 {
-            return 1;
-        }
-        // SAFETY: `hwnd` is a valid window handle supplied by `EnumThreadWindows`.
-        let parent = unsafe { GetParent(hwnd) };
-        if parent != 0 {
-            return 1;
-        }
-        // SAFETY: `hwnd` is a valid window handle supplied by `EnumThreadWindows`.
-        let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
-        if owner != 0 {
-            return 1;
-        }
-        // SAFETY: `out_ptr` points to the live stack slot owned by `find_parent_hwnd` for the
-        // duration of this synchronous `EnumThreadWindows` call.
-        unsafe {
-            *out_ptr = hwnd;
-        }
-        0
-    }
-
-    #[expect(
-        unsafe_code,
-        reason = "Win32 thread-window enumeration discovers the visible top-level GUI HWND"
-    )]
-    fn find_parent_hwnd() -> Option<isize> {
-        // SAFETY: `GetCurrentThreadId` has no preconditions and always succeeds.
-        let tid = unsafe { GetCurrentThreadId() };
-        let mut found: isize = 0;
-        // SAFETY: `enum_top_level_cb` matches `WNDENUMPROC` ABI and `&raw mut found` remains valid
-        // for the synchronous duration of `EnumThreadWindows`.
-        let _ = unsafe { EnumThreadWindows(tid, enum_top_level_cb, &raw mut found) };
-        (found != 0).then_some(found)
-    }
-
-    #[expect(
-        unsafe_code,
         reason = "registers the focusless Vulkan child viewport WNDCLASSEXW once per process"
     )]
     fn ensure_window_class(h_instance: isize, class_wide: &[u16]) -> bool {
@@ -341,15 +291,23 @@ mod imp {
     }
 
     impl Win32ChildViewport {
-        /// Discovers the GUI thread's main visible top-level `HWND` and creates a hidden focusless
-        /// child viewport window inside it.
+        /// Only the eframe root owns the client coordinates used by egui.
+        /// Enumerating the thread can select a visible helper window instead.
+        #[must_use]
+        pub(crate) fn try_create(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+            use raw_window_handle::HasWindowHandle as _;
+            Self::attach(cc.window_handle().ok()?)
+        }
+
         #[expect(
             unsafe_code,
-            reason = "creates a Win32 child HWND attached to the current GUI thread's top-level window"
+            reason = "creates a child of the borrowed eframe root on its UI thread"
         )]
-        #[must_use]
-        pub(crate) fn try_create_for_current_thread() -> Option<Self> {
-            let parent_hwnd = find_parent_hwnd()?;
+        fn attach(parent: raw_window_handle::WindowHandle<'_>) -> Option<Self> {
+            let raw_window_handle::RawWindowHandle::Win32(handle) = parent.as_raw() else {
+                return None;
+            };
+            let parent_hwnd = handle.hwnd.get();
             // SAFETY: Passing NULL retrieves the HMODULE of the current executable image.
             let h_instance = unsafe { GetModuleHandleW(ptr::null()) };
             if h_instance == 0 {
@@ -364,7 +322,7 @@ mod imp {
             }
             let empty_title: [u16; 1] = [0];
             // SAFETY: `class_wide` and `empty_title` are valid NUL-terminated UTF-16 buffers,
-            // `parent_hwnd` is an owned visible top-level window on the current thread, and the
+            // `parent_hwnd` is borrowed from eframe on the current UI thread, and the
             // child starts hidden (`WS_CHILD | WS_CLIPSIBLINGS` without `WS_VISIBLE`).
             let hwnd = unsafe {
                 CreateWindowExW(
@@ -431,6 +389,45 @@ mod imp {
         }
     }
 
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "exercise the real Win32 parent relationship before first show"
+    )]
+    fn viewport_attaches_to_supplied_root_even_when_hidden() {
+        use raw_window_handle::{RawWindowHandle, Win32WindowHandle, WindowHandle};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        // SAFETY: The built-in class is NUL-terminated. No title, menu or user data is passed.
+        let root = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                640,
+                480,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        let hwnd = std::num::NonZeroIsize::new(root).expect("create hidden root");
+        let raw = RawWindowHandle::Win32(Win32WindowHandle::new(hwnd));
+        // SAFETY: The root remains live on this thread until the child is dropped.
+        let parent = unsafe { WindowHandle::borrow_raw(raw) };
+        let child = Win32ChildViewport::attach(parent).expect("create native viewport");
+        // SAFETY: The child belongs to this thread and is still live.
+        let actual = unsafe { GetParent(child.hwnd) };
+        drop(child);
+        // SAFETY: The root was created by the current thread and is no longer borrowed.
+        let destroyed = unsafe { DestroyWindow(root) };
+        assert_ne!(destroyed, 0);
+        assert_eq!(actual, root);
+    }
+
     impl Drop for Win32ChildViewport {
         #[expect(
             unsafe_code,
@@ -460,7 +457,7 @@ mod imp {
     impl Win32ChildViewport {
         /// Always returns `None` outside Windows so the GUI falls back to `--frame-tcp`.
         #[must_use]
-        pub(crate) const fn try_create_for_current_thread() -> Option<Self> {
+        pub(crate) const fn try_create(_cc: &eframe::CreationContext<'_>) -> Option<Self> {
             None
         }
 

@@ -54,7 +54,8 @@ pub use maxwell_3d::{
     Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput, Maxwell3dTessellationStages,
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
-    Maxwell3dVkSession, PipelineCacheIdentity, PipelineCompileRequest, color_output_type_for_rt,
+    Maxwell3dVkSession, PipelineCacheIdentity, PipelineCompileRequest, Vk3dPerfSnapshot,
+    color_output_type_for_rt,
     decode_pipeline_cache_blob, encode_pipeline_cache_blob, load_pipeline_cache_from_disk,
     map_rt_format_to_vk, pixel_format_to_maxwell_rt, save_pipeline_cache_to_disk,
 };

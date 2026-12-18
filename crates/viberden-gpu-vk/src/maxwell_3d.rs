@@ -11,6 +11,8 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::BitOr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use ash::vk::{
     self, AccessFlags as Acc, BufferUsageFlags as BufUse, ImageLayout as Lay,
@@ -6386,6 +6388,121 @@ enum LastPresentedSource {
 }
 
 /// Single-owner Vulkan 1.3 Maxwell 3D offscreen rendering session consuming `viberden-shader` SPIR-V.
+/// Zero-allocation atomic performance counters shared across `VkMaxwell3dSink` and its worker.
+#[derive(Debug, Default)]
+pub(crate) struct Vk3dPerfAtomics {
+    pub(crate) draw_ns: AtomicU64,
+    pub(crate) clear_ns: AtomicU64,
+    pub(crate) rblit_ns: AtomicU64,
+    pub(crate) shader_tr_ns: AtomicU64,
+    pub(crate) shader_tr_hits: AtomicU64,
+    pub(crate) shader_tr_misses: AtomicU64,
+    pub(crate) shader_tr_evicts: AtomicU64,
+    pub(crate) tex_fetch_ns: AtomicU64,
+    pub(crate) bindless_heap_ns: AtomicU64,
+    pub(crate) ssbo_fetch_ns: AtomicU64,
+    pub(crate) phys_range_ns: AtomicU64,
+    pub(crate) phys_range_hits: AtomicU64,
+    pub(crate) phys_range_misses: AtomicU64,
+    pub(crate) phys_range_clears: AtomicU64,
+    pub(crate) res_query_ns: AtomicU64,
+    pub(crate) res_query_roundtrips: AtomicU64,
+    pub(crate) pre_land_ns: AtomicU64,
+    pub(crate) pre_land_evicts: AtomicU64,
+    pub(crate) worker_wait_ns: AtomicU64,
+    pub(crate) vk_submit_wait_ns: AtomicU64,
+    pub(crate) vk_submits: AtomicU64,
+    pub(crate) vk_batch_flushes: AtomicU64,
+    pub(crate) vk_defer_reject_cap: AtomicU64,
+    pub(crate) vk_defer_reject_ring: AtomicU64,
+    pub(crate) vk_defer_reject_pool: AtomicU64,
+    pub(crate) vk_defer_reject_writable: AtomicU64,
+    pub(crate) vk_defer_reject_force: AtomicU64,
+    pub(crate) vk_bindless_ns: AtomicU64,
+    pub(crate) vk_bindless_flushes: AtomicU64,
+    pub(crate) vk_land_ns: AtomicU64,
+    pub(crate) vk_land_calls: AtomicU64,
+}
+
+impl Vk3dPerfAtomics {
+    pub(crate) fn add_ns(counter: &AtomicU64, started: Instant) {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        counter.fetch_add(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot(&self) -> Vk3dPerfSnapshot {
+        Vk3dPerfSnapshot {
+            draw_ns: self.draw_ns.load(Ordering::Relaxed),
+            clear_ns: self.clear_ns.load(Ordering::Relaxed),
+            rblit_ns: self.rblit_ns.load(Ordering::Relaxed),
+            shader_tr_ns: self.shader_tr_ns.load(Ordering::Relaxed),
+            shader_tr_hits: self.shader_tr_hits.load(Ordering::Relaxed),
+            shader_tr_misses: self.shader_tr_misses.load(Ordering::Relaxed),
+            shader_tr_evicts: self.shader_tr_evicts.load(Ordering::Relaxed),
+            tex_fetch_ns: self.tex_fetch_ns.load(Ordering::Relaxed),
+            bindless_heap_ns: self.bindless_heap_ns.load(Ordering::Relaxed),
+            ssbo_fetch_ns: self.ssbo_fetch_ns.load(Ordering::Relaxed),
+            phys_range_ns: self.phys_range_ns.load(Ordering::Relaxed),
+            phys_range_hits: self.phys_range_hits.load(Ordering::Relaxed),
+            phys_range_misses: self.phys_range_misses.load(Ordering::Relaxed),
+            phys_range_clears: self.phys_range_clears.load(Ordering::Relaxed),
+            res_query_ns: self.res_query_ns.load(Ordering::Relaxed),
+            res_query_roundtrips: self.res_query_roundtrips.load(Ordering::Relaxed),
+            pre_land_ns: self.pre_land_ns.load(Ordering::Relaxed),
+            pre_land_evicts: self.pre_land_evicts.load(Ordering::Relaxed),
+            worker_wait_ns: self.worker_wait_ns.load(Ordering::Relaxed),
+            vk_submit_wait_ns: self.vk_submit_wait_ns.load(Ordering::Relaxed),
+            vk_submits: self.vk_submits.load(Ordering::Relaxed),
+            vk_batch_flushes: self.vk_batch_flushes.load(Ordering::Relaxed),
+            vk_defer_reject_cap: self.vk_defer_reject_cap.load(Ordering::Relaxed),
+            vk_defer_reject_ring: self.vk_defer_reject_ring.load(Ordering::Relaxed),
+            vk_defer_reject_pool: self.vk_defer_reject_pool.load(Ordering::Relaxed),
+            vk_defer_reject_writable: self.vk_defer_reject_writable.load(Ordering::Relaxed),
+            vk_defer_reject_force: self.vk_defer_reject_force.load(Ordering::Relaxed),
+            vk_bindless_ns: self.vk_bindless_ns.load(Ordering::Relaxed),
+            vk_bindless_flushes: self.vk_bindless_flushes.load(Ordering::Relaxed),
+            vk_land_ns: self.vk_land_ns.load(Ordering::Relaxed),
+            vk_land_calls: self.vk_land_calls.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Cumulative timing and cache breakdown snapshot for `VkMaxwell3dSink`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Vk3dPerfSnapshot {
+    pub draw_ns: u64,
+    pub clear_ns: u64,
+    pub rblit_ns: u64,
+    pub shader_tr_ns: u64,
+    pub shader_tr_hits: u64,
+    pub shader_tr_misses: u64,
+    pub shader_tr_evicts: u64,
+    pub tex_fetch_ns: u64,
+    pub bindless_heap_ns: u64,
+    pub ssbo_fetch_ns: u64,
+    pub phys_range_ns: u64,
+    pub phys_range_hits: u64,
+    pub phys_range_misses: u64,
+    pub phys_range_clears: u64,
+    pub res_query_ns: u64,
+    pub res_query_roundtrips: u64,
+    pub pre_land_ns: u64,
+    pub pre_land_evicts: u64,
+    pub worker_wait_ns: u64,
+    pub vk_submit_wait_ns: u64,
+    pub vk_submits: u64,
+    pub vk_batch_flushes: u64,
+    pub vk_defer_reject_cap: u64,
+    pub vk_defer_reject_ring: u64,
+    pub vk_defer_reject_pool: u64,
+    pub vk_defer_reject_writable: u64,
+    pub vk_defer_reject_force: u64,
+    pub vk_bindless_ns: u64,
+    pub vk_bindless_flushes: u64,
+    pub vk_land_ns: u64,
+    pub vk_land_calls: u64,
+}
+
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     swapchain: Option<WindowSwapchainCore>,
@@ -6443,6 +6560,7 @@ pub struct Maxwell3dVkSession {
     depth_fallback_logs: Vec<String>,
     blend_constants: [f32; 4],
     depth_bias: DepthBiasParams,
+    perf: Arc<Vk3dPerfAtomics>,
     _not_send_or_sync: PhantomData<*const ()>,
 }
 
@@ -6692,8 +6810,13 @@ impl Maxwell3dVkSession {
             depth_fallback_logs,
             blend_constants: [0.0; 4],
             depth_bias: DepthBiasParams::default(),
+            perf: Arc::new(Vk3dPerfAtomics::default()),
             _not_send_or_sync: PhantomData,
         })
+    }
+
+    pub(crate) fn set_perf_atomics(&mut self, perf: Arc<Vk3dPerfAtomics>) {
+        self.perf = perf;
     }
 
     #[must_use]
@@ -7627,6 +7750,7 @@ impl Maxwell3dVkSession {
     /// at set 1. A changed slot first flushes the pending batch if recorded work bound the heap,
     /// because descriptor contents are read at submission.
     fn sync_bindless_heap(&mut self, input: Option<&HeapDrawInput<'_>>) -> Res<vk::DescriptorSet> {
+        let t0 = Instant::now();
         self.ensure_bindless_heap()?;
         if let Some(input) = input {
             let mut images = Vec::with_capacity(
@@ -7656,6 +7780,9 @@ impl Maxwell3dVkSession {
             if !diff.is_empty() && heap.used_in_pending {
                 self.flush_pending_batch()?;
                 self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
+                self.perf
+                    .vk_bindless_flushes
+                    .fetch_add(1, Ordering::Relaxed);
             }
             self.bindless_heap_writes = self
                 .bindless_heap_writes
@@ -7668,6 +7795,7 @@ impl Maxwell3dVkSession {
         }
         let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
         heap.used_in_pending = true;
+        Vk3dPerfAtomics::add_ns(&self.perf.vk_bindless_ns, t0);
         Ok(heap.set)
     }
 
@@ -7980,6 +8108,7 @@ impl Maxwell3dVkSession {
             return Ok(());
         };
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
+        self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.used_in_pending = false;
         }
@@ -8004,17 +8133,45 @@ impl Maxwell3dVkSession {
         has_writable_resources: bool,
         desc_pool: vk::DescriptorPool,
     ) -> bool {
-        !force_flush
-            && !has_writable_resources
-            && desc_pool == vk::DescriptorPool::null()
-            && self.pending_ops < MAX_BATCHED_RESIDENT_OPS
-            && self
-                .upload_ring
-                .as_ref()
-                .is_none_or(|r| r.remaining_before_wrap() >= MIN_BATCH_RING_HEADROOM_BYTES)
+        if force_flush {
+            self.perf
+                .vk_defer_reject_force
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if has_writable_resources {
+            self.perf
+                .vk_defer_reject_writable
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if desc_pool != vk::DescriptorPool::null() {
+            self.perf
+                .vk_defer_reject_pool
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS {
+            self.perf
+                .vk_defer_reject_cap
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        if !self
+            .upload_ring
+            .as_ref()
+            .is_none_or(|r| r.remaining_before_wrap() >= MIN_BATCH_RING_HEADROOM_BYTES)
+        {
+            self.perf
+                .vk_defer_reject_ring
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
+        let t0 = Instant::now();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
         // SAFETY: `cb` is recording outside any render pass.
@@ -8037,8 +8194,11 @@ impl Maxwell3dVkSession {
         unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
-        wait_timeline_semaphore_raw(dev, h.timeline_semaphore, next_fence)
-            .map_err(|e| vk_err("vkWaitSemaphores", e))
+        let res = wait_timeline_semaphore_raw(dev, h.timeline_semaphore, next_fence)
+            .map_err(|e| vk_err("vkWaitSemaphores", e));
+        self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
+        Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        res
     }
 
     /// Uploads raw tightly-packed target-format pixels (`width * height * bpp` bytes in native

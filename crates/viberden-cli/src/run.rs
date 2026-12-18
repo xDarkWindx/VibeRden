@@ -1737,6 +1737,87 @@ impl PartialEq for LiveSessionLogWeak {
 
 impl Eq for LiveSessionLogWeak {}
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CliPerfTiming {
+    gpfifo_ns: u64,
+    gpfifo_calls: u64,
+    compute_ns: u64,
+    compute_land_ns: u64,
+    blit2d_ns: u64,
+    present_total_ns: u64,
+    present_vram_ns: u64,
+    present_fallback_read_ns: u64,
+    present_fallback_decode_ns: u64,
+    present_fallback_upload_ns: u64,
+    present_fallback_crop: u64,
+    present_fallback_transform: u64,
+    present_fallback_phys_miss: u64,
+    present_fallback_vram_miss: u64,
+}
+
+impl CliPerfTiming {
+    fn ns_to_ms(ns: u64) -> f64 {
+        (ns as f64) / 1_000_000.0
+    }
+
+    fn format_cli_line(&self) -> String {
+        format!(
+            "timing_ms: gpfifo={:.1} (calls={}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
+            Self::ns_to_ms(self.gpfifo_ns),
+            self.gpfifo_calls,
+            Self::ns_to_ms(self.compute_ns),
+            Self::ns_to_ms(self.compute_land_ns),
+            Self::ns_to_ms(self.blit2d_ns),
+            Self::ns_to_ms(self.present_total_ns),
+            Self::ns_to_ms(self.present_vram_ns),
+            Self::ns_to_ms(self.present_fallback_read_ns),
+            Self::ns_to_ms(self.present_fallback_decode_ns),
+            Self::ns_to_ms(self.present_fallback_upload_ns),
+            self.present_fallback_crop,
+            self.present_fallback_transform,
+            self.present_fallback_phys_miss,
+            self.present_fallback_vram_miss,
+        )
+    }
+
+    fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
+        format!(
+            "vk3d_ms: draw={:.1} clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} ssbo={:.1} pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={})",
+            Self::ns_to_ms(p.draw_ns),
+            Self::ns_to_ms(p.clear_ns),
+            Self::ns_to_ms(p.rblit_ns),
+            Self::ns_to_ms(p.shader_tr_ns),
+            p.shader_tr_hits,
+            p.shader_tr_misses,
+            p.shader_tr_evicts,
+            Self::ns_to_ms(p.tex_fetch_ns),
+            Self::ns_to_ms(p.bindless_heap_ns),
+            Self::ns_to_ms(p.ssbo_fetch_ns),
+            Self::ns_to_ms(p.phys_range_ns),
+            p.phys_range_hits,
+            p.phys_range_misses,
+            p.phys_range_clears,
+            Self::ns_to_ms(p.res_query_ns),
+            p.res_query_roundtrips,
+            Self::ns_to_ms(p.pre_land_ns),
+            p.pre_land_evicts,
+            Self::ns_to_ms(p.worker_wait_ns),
+            Self::ns_to_ms(p.vk_submit_wait_ns),
+            p.vk_submits,
+            p.vk_batch_flushes,
+            p.vk_defer_reject_cap,
+            p.vk_defer_reject_ring,
+            p.vk_defer_reject_pool,
+            p.vk_defer_reject_writable,
+            p.vk_defer_reject_force,
+            Self::ns_to_ms(p.vk_bindless_ns),
+            p.vk_bindless_flushes,
+            Self::ns_to_ms(p.vk_land_ns),
+            p.vk_land_calls,
+        )
+    }
+}
+
 /// Bounded per-run Maxwell GPU execution counters and error breakdown (`#127 D-W10-5`, `#128`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CliGpuExecDiagnostics {
@@ -1797,6 +1878,10 @@ struct CliGpuExecDiagnostics {
     first_2d_cpu_fallback: Option<String>,
     /// Optional weak sink to flush each distinct GPU execution error immediately on first occurrence.
     live_session_log: LiveSessionLogWeak,
+    /// Cumulative wall-time breakdown of GPU submission, compute, 2D blits, and presentation.
+    perf_timing: CliPerfTiming,
+    /// Cumulative `VkMaxwell3dSink` and Vulkan worker timing breakdown.
+    vk3d_perf: viberden_gpu_vk::Vk3dPerfSnapshot,
 }
 
 /// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
@@ -1870,6 +1955,7 @@ impl CliGpuExecDiagnostics {
         self.resident_2d_blits = sink_3d.resident_2d_blits();
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
+        self.vk3d_perf = sink_3d.perf_snapshot();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -2167,16 +2253,23 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t0 = Instant::now();
         let handled = self
             .sink_3d
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
             .try_resident_blit_2d(op, bus)?;
-        if handled {
-            return Ok(());
+        let res = if handled {
+            Ok(())
+        } else {
+            self.land_dirty_for_2d_blit(op, bus)?;
+            self.sink_2d.blit_2d(op, bus)
+        };
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Ok(mut d) = self.skipped.diag.lock() {
+            d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(ns);
         }
-        self.land_dirty_for_2d_blit(op, bus)?;
-        self.sink_2d.blit_2d(op, bus)
+        res
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
@@ -2202,12 +2295,22 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t0 = Instant::now();
+        let mut land_ns = 0u64;
         if let Some(handle) = self.land_handle
             && handle.dirty_surface_count() > 0
         {
+            let tl = Instant::now();
             let _ = handle.land_all_dirty_surfaces(bus)?;
+            land_ns = u64::try_from(tl.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
-        self.inner.dispatch(snapshot, bus)
+        let res = self.inner.dispatch(snapshot, bus);
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Ok(mut d) = self.skipped.diag.lock() {
+            d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(ns);
+            d.perf_timing.compute_land_ns = d.perf_timing.compute_land_ns.saturating_add(land_ns);
+        }
+        res
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
@@ -2619,6 +2722,7 @@ impl CliMaxwellGpuBackend {
             sink_2d: &mut self.sink_2d,
             land_handle: self.land_handle.as_ref(),
         };
+        let t_gpfifo = Instant::now();
         let outcome = match what {
             ChannelRun::Submit(work_seq, entries) => executor
                 .submit_gpfifo_with_all_sinks(
@@ -2641,9 +2745,12 @@ impl CliMaxwellGpuBackend {
         drop(sink_2d);
         drop(sink_compute);
         drop(sink_3d);
+        let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
         match outcome {
             Ok((stats, completed)) => {
                 if let Ok(mut d) = self.diag.lock() {
+                    d.perf_timing.gpfifo_ns = d.perf_timing.gpfifo_ns.saturating_add(gpfifo_ns);
+                    d.perf_timing.gpfifo_calls = d.perf_timing.gpfifo_calls.saturating_add(1);
                     d.record_ok(stats);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }
@@ -10031,6 +10138,22 @@ impl PeriodicStatsState {
             ) {
                 writer.record_deferred_error(err);
             }
+            if let Err(err) = writer.emit_stats_line(
+                viberden_policy::LogGroup::Perf,
+                viberden_policy::StatsLevel::Medium,
+                false,
+                &diag.perf_timing.format_cli_line(),
+            ) {
+                writer.record_deferred_error(err);
+            }
+            if let Err(err) = writer.emit_stats_line(
+                viberden_policy::LogGroup::Perf,
+                viberden_policy::StatsLevel::Medium,
+                false,
+                &CliPerfTiming::format_vk3d_line(&diag.vk3d_perf),
+            ) {
+                writer.record_deferred_error(err);
+            }
         }
         self.last_emit = now;
         true
@@ -10352,16 +10475,34 @@ fn present_frame_direct_swapchain(
     info: viberden_hos::PresentedFrameInfo,
     scratch_mutex: &Mutex<DirectPresentScratch>,
     turing_gob_swap: bool,
+    diag_cb: &Arc<Mutex<CliGpuExecDiagnostics>>,
 ) -> DirectPresentOutcome {
+    let t_total = Instant::now();
     let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
     let supported_direct_transform = (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
-    if supported_direct_transform
-        && is_full_frame_crop(info)
-        && let Some((_guest_va, _tiled_size, phys_ranges)) =
-            resolve_presented_phys_ranges(host, nvdrv_state, info)
+    let full_crop = is_full_frame_crop(info);
+    let mut fb_crop = 0u64;
+    let mut fb_xform = 0u64;
+    let mut fb_phys = 0u64;
+    let mut fb_vram = 0u64;
+    if !supported_direct_transform {
+        fb_xform = 1;
+    } else if !full_crop {
+        fb_crop = 1;
+    } else if let Some((_guest_va, _tiled_size, phys_ranges)) =
+        resolve_presented_phys_ranges(host, nvdrv_state, info)
     {
+        let t_vram = Instant::now();
         match present_handle.try_present_resident(phys_ranges, info.width, info.height, flip_v) {
             Ok(true) => {
+                let vram_ns = u64::try_from(t_vram.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let tot_ns = u64::try_from(t_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                if let Ok(mut d) = diag_cb.lock() {
+                    d.perf_timing.present_total_ns =
+                        d.perf_timing.present_total_ns.saturating_add(tot_ns);
+                    d.perf_timing.present_vram_ns =
+                        d.perf_timing.present_vram_ns.saturating_add(vram_ns);
+                }
                 return DirectPresentOutcome {
                     telemetry_dims: Some((info.width, info.height)),
                     undecodable: None,
@@ -10376,15 +10517,23 @@ fn present_frame_direct_swapchain(
                 };
             }
             Ok(false) => {
+                fb_vram = 1;
                 // Frame is not resident in GPU VRAM (e.g. `exact` mode or CPU-rendered surface):
                 // fall through to guest DRAM readback + decode + RGBA8 fallback on the same device.
             }
         }
+    } else {
+        fb_phys = 1;
     }
 
+    let mut read_ns = 0u64;
+    let mut decode_ns = 0u64;
     let decoded = scratch_mutex.lock().ok().and_then(|mut scratch| {
+        let t_read = Instant::now();
         let tiled_size =
             read_presented_tiled_frame_into(host, nvdrv_state, info, &mut scratch.tiled)?;
+        read_ns = u64::try_from(t_read.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let t_dec = Instant::now();
         let DirectPresentScratch {
             tiled,
             linear,
@@ -10397,6 +10546,7 @@ fn present_frame_direct_swapchain(
             linear,
             rgba,
         )?;
+        decode_ns = u64::try_from(t_dec.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let owned_rgba = std::mem::take(rgba);
         Some((out_w, out_h, owned_rgba))
     });
@@ -10409,7 +10559,36 @@ fn present_frame_direct_swapchain(
     };
     // `decode_presented_rgba8_into` already applies `info.transform` (including `TRANSFORM_FLIP_V`),
     // so pass `flip_v = false` to avoid double-flipping.
-    match present_handle.present_rgba8_fallback(owned_rgba, out_w, out_h, false) {
+    let t_upl = Instant::now();
+    let res = present_handle.present_rgba8_fallback(owned_rgba, out_w, out_h, false);
+    let upl_ns = u64::try_from(t_upl.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let tot_ns = u64::try_from(t_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if let Ok(mut d) = diag_cb.lock() {
+        d.perf_timing.present_total_ns = d.perf_timing.present_total_ns.saturating_add(tot_ns);
+        d.perf_timing.present_fallback_read_ns =
+            d.perf_timing.present_fallback_read_ns.saturating_add(read_ns);
+        d.perf_timing.present_fallback_decode_ns = d
+            .perf_timing
+            .present_fallback_decode_ns
+            .saturating_add(decode_ns);
+        d.perf_timing.present_fallback_upload_ns =
+            d.perf_timing.present_fallback_upload_ns.saturating_add(upl_ns);
+        d.perf_timing.present_fallback_crop =
+            d.perf_timing.present_fallback_crop.saturating_add(fb_crop);
+        d.perf_timing.present_fallback_transform = d
+            .perf_timing
+            .present_fallback_transform
+            .saturating_add(fb_xform);
+        d.perf_timing.present_fallback_phys_miss = d
+            .perf_timing
+            .present_fallback_phys_miss
+            .saturating_add(fb_phys);
+        d.perf_timing.present_fallback_vram_miss = d
+            .perf_timing
+            .present_fallback_vram_miss
+            .saturating_add(fb_vram);
+    }
+    match res {
         Ok(()) => DirectPresentOutcome {
             telemetry_dims: Some((out_w, out_h)),
             undecodable: None,
@@ -10543,6 +10722,7 @@ fn install_vi_present_hook(
                     info,
                     &direct_scratch,
                     turing_gob_swap,
+                    &diag_cb,
                 );
                 undecodable = outcome.undecodable;
                 swapchain_error = outcome.present_error;
@@ -10900,6 +11080,18 @@ fn finish_run_session_artifacts(
                 summary.gpu_exec_diag.ssbo_probed_bytes,
                 summary.gpu_exec_diag.ssbo_alias_rejects
             ),
+        )?;
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Perf,
+            viberden_policy::StatsLevel::Medium,
+            false,
+            &summary.gpu_exec_diag.perf_timing.format_cli_line(),
+        )?;
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Perf,
+            viberden_policy::StatsLevel::Medium,
+            false,
+            &CliPerfTiming::format_vk3d_line(&summary.gpu_exec_diag.vk3d_perf),
         )?;
         let ipc_line = format_ipc_diag_summary_line(&summary.report.ipc_diag);
         writer.write_config_line(ipc_line.trim_end())?;

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -63,6 +63,7 @@ use crate::maxwell_3d::{
     DirtySurfaceReadback, DrawKind, FusedDrawRequest, HeapDrawInput, MAX_COLOR_ATTACHMENTS,
     Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor,
     Maxwell3dSessionConfig, Maxwell3dSharedSsboGroup, Maxwell3dStorageImageInput,
+    Vk3dPerfAtomics, Vk3dPerfSnapshot,
     Maxwell3dTessellationStages, Maxwell3dTopology, Maxwell3dVertexAttribute,
     Maxwell3dVertexFormat, Maxwell3dVertexInputRate, Maxwell3dVertexLayout,
     Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
@@ -4916,6 +4917,7 @@ struct WorkerState {
     mirror_epoch: Arc<AtomicU64>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+    perf: Arc<Vk3dPerfAtomics>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -5073,6 +5075,7 @@ impl WorkerState {
             session_cfg.sample_count = target.sample_count;
             session_cfg.residency_mode = self.config.residency_mode;
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
+            session.set_perf_atomics(Arc::clone(&self.perf));
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }
@@ -5956,6 +5959,7 @@ pub struct VkMaxwell3dSink {
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_mirror_epoch: u64,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
+    perf: Arc<Vk3dPerfAtomics>,
 }
 
 const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 512;
@@ -5967,9 +5971,19 @@ struct PhysRangeCache {
     gmmu_gen: Option<u64>,
     host_epoch: Option<u64>,
     entries: HashMap<(u64, u64), PhysRangeList>,
+    perf: Option<Arc<Vk3dPerfAtomics>>,
 }
 
 impl PhysRangeCache {
+    fn with_perf(perf: Arc<Vk3dPerfAtomics>) -> Self {
+        Self {
+            gmmu_gen: None,
+            host_epoch: None,
+            entries: HashMap::new(),
+            perf: Some(perf),
+        }
+    }
+
     fn resolve(
         &mut self,
         gpu_va: GpuVAddr,
@@ -5979,23 +5993,39 @@ impl PhysRangeCache {
         let cur_gmmu = bus.gmmu_mapping_generation();
         let cur_host = bus.host_mapping_epoch();
         if self.gmmu_gen != cur_gmmu || self.host_epoch != cur_host {
+            if !self.entries.is_empty()
+                && let Some(perf) = &self.perf
+            {
+                perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
+            }
             self.entries.clear();
             self.gmmu_gen = cur_gmmu;
             self.host_epoch = cur_host;
         }
         let key = (gpu_va.get(), len.get());
         if let Some(cached) = self.entries.get(&key) {
+            if let Some(perf) = &self.perf {
+                perf.phys_range_hits.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(Arc::clone(cached));
         }
+        let t0 = Instant::now();
         let mut phys_ranges = Vec::new();
         bus.resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
         normalize_phys_ranges(&mut phys_ranges);
         let arc: Arc<[(u64, u64)]> = Arc::from(phys_ranges);
         if cur_gmmu.is_some() || cur_host.is_some() {
             if self.entries.len() >= MAX_PHYS_RANGE_CACHE_ENTRIES {
+                if let Some(perf) = &self.perf {
+                    perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
+                }
                 self.entries.clear();
             }
             self.entries.insert(key, Arc::clone(&arc));
+        }
+        if let Some(perf) = &self.perf {
+            perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
+            Vk3dPerfAtomics::add_ns(&perf.phys_range_ns, t0);
         }
         Ok(arc)
     }
@@ -6119,6 +6149,7 @@ pub struct VkMaxwell3dLandHandle {
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     resident_rt_landings: Arc<AtomicU64>,
     turing_gob_swap: bool,
+    perf: Arc<Vk3dPerfAtomics>,
 }
 
 impl fmt::Debug for VkMaxwell3dLandHandle {
@@ -6215,6 +6246,19 @@ impl VkMaxwell3dLandHandle {
     }
 
     fn land_filtered_with(
+        &self,
+        phys_ranges: Option<Vec<(u64, u64)>>,
+        commit: &mut ResidentLandCommitFn<'_>,
+        rearm: Option<&mut ResidentRearmFn<'_>>,
+    ) -> Result<u64, GpuExecError> {
+        let t_land = Instant::now();
+        self.perf.vk_land_calls.fetch_add(1, Ordering::Relaxed);
+        let res = self.land_filtered_with_inner(phys_ranges, commit, rearm);
+        Vk3dPerfAtomics::add_ns(&self.perf.vk_land_ns, t_land);
+        res
+    }
+
+    fn land_filtered_with_inner(
         &self,
         phys_ranges: Option<Vec<(u64, u64)>>,
         commit: &mut ResidentLandCommitFn<'_>,
@@ -6559,6 +6603,7 @@ impl VkMaxwell3dSink {
             .window_present
             .as_ref()
             .map_or(VSyncMode::Fifo, |wp| wp.display.vsync);
+        let perf = Arc::new(Vk3dPerfAtomics::default());
         let mut sink = Self {
             rdc_capture: None,
             config,
@@ -6619,11 +6664,12 @@ impl VkMaxwell3dSink {
             resident_2d_blits: Arc::new(AtomicU64::new(0)),
             resident_batch_flushes: Arc::new(AtomicU64::new(0)),
             verify_blit_sink: None,
-            phys_range_cache: PhysRangeCache::default(),
+            phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Arc::from([]),
             cached_mirror_epoch: 0,
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
+            perf,
         };
         if has_window_present {
             // Spawn the worker immediately so CPU-fallback presents and screenshots work even
@@ -6691,6 +6737,7 @@ impl VkMaxwell3dSink {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<bool, GpuExecError> {
+        let t_rblit = Instant::now();
         self.step_rdc_capture();
         if !self.can_execute_resident_2d_blit(op) {
             return Ok(false);
@@ -6896,9 +6943,11 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
+        let t_rblit_w = Instant::now();
         let Some((dst_img_id, _dst_gen, newly_dirty, _dirty_count)) =
             self.finish_worker_reply(reply_rx.recv())?
         else {
+            Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
             let mut overlap_phys =
                 Vec::with_capacity(src_phys.len().saturating_add(dst_phys.len()));
             overlap_phys.extend_from_slice(&src_phys);
@@ -6910,6 +6959,8 @@ impl VkMaxwell3dSink {
             return Ok(false);
         };
         self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
+        Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
             let work_seq = self.next_work_seq();
             bus.mark_gpu_image_producer_ranges(dst_img_id, &dst_phys, work_seq)?;
@@ -6998,6 +7049,12 @@ impl VkMaxwell3dSink {
         Ok(true)
     }
 
+    /// Returns a snapshot of cumulative timing and cache breakdown counters.
+    #[must_use]
+    pub fn perf_snapshot(&self) -> Vk3dPerfSnapshot {
+        self.perf.snapshot()
+    }
+
     /// Returns a cloneable [`VkMaxwell3dLandHandle`] for on-demand landing of dirty resident surfaces.
     #[must_use]
     pub fn land_handle(&self) -> VkMaxwell3dLandHandle {
@@ -7006,6 +7063,7 @@ impl VkMaxwell3dSink {
             dirty_surfaces: Arc::clone(&self.dirty_surfaces),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
             turing_gob_swap: self.config.turing_gob_swap,
+            perf: Arc::clone(&self.perf),
         }
     }
 
@@ -7254,7 +7312,8 @@ impl VkMaxwell3dSink {
             .translate_config
             .device_caps
             .effective_ssbo_offset_align();
-        fetch_all_draw_ssbos_recorded(
+        let t_ssbo = Instant::now();
+        let res = fetch_all_draw_ssbos_recorded(
             vs_ssbos,
             fs_ssbos,
             cbufs,
@@ -7265,7 +7324,9 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_alias_rejects,
             Some(&mut self.last_vk_error),
             Some(&mut self.ssbo_content_cache),
-        )
+        );
+        Vk3dPerfAtomics::add_ns(&self.perf.ssbo_fetch_ns, t_ssbo);
+        res
     }
 
     /// Number of times raw-pointer SSBO probing hit the 16 MiB [`MAX_SSBO_BIND_RANGE`] cap (`#249 [B1]`).
@@ -7399,12 +7460,15 @@ impl VkMaxwell3dSink {
             && let Some(cached) = self.shader_translation_cache.get(&key)
             && cached.bytecode.as_ref() == bytecode
         {
+            self.perf.shader_tr_hits.fetch_add(1, Ordering::Relaxed);
             return Ok((
                 Some(key),
                 Arc::clone(&cached.result),
                 Arc::clone(&cached.bytecode),
             ));
         }
+        let t_tr = Instant::now();
+        self.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
         let res = translate_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
             match self.dump_failed_shader(bytecode, config, err_tag, &err_msg) {
@@ -7445,6 +7509,7 @@ impl VkMaxwell3dSink {
             self.last_failed_shader_dump_error = Some(dump_err);
         }
         let arc_res = Arc::new(res);
+        Vk3dPerfAtomics::add_ns(&self.perf.shader_tr_ns, t_tr);
         let arc_bytecode: Arc<[u8]> = Arc::from(bytecode);
         if let Some(key) = cache_key {
             if !self.shader_translation_cache.contains_key(&key) {
@@ -7453,6 +7518,7 @@ impl VkMaxwell3dSink {
                         break;
                     };
                     self.shader_translation_cache.remove(&oldest);
+                    self.perf.shader_tr_evicts.fetch_add(1, Ordering::Relaxed);
                 }
                 self.shader_translation_fifo.push_back(key);
             }
@@ -7571,6 +7637,7 @@ impl VkMaxwell3dSink {
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
+            let worker_perf = Arc::clone(&self.perf);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -7601,6 +7668,7 @@ impl VkMaxwell3dSink {
                         mirror_epoch: worker_mirror_epoch,
                         dirty_surfaces: worker_dirty_surfaces,
                         swapchain_stats: worker_swapchain_stats,
+                        perf: worker_perf,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -10663,6 +10731,7 @@ impl VkMaxwell3dSink {
         target: &ActiveSessionKey,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t_pre_land = Instant::now();
         let mut landed_any = false;
         let land_handle = self.land_handle();
         for key in target_keys {
@@ -10709,6 +10778,10 @@ impl VkMaxwell3dSink {
                 }
             }
             if !victim_keys.is_empty() {
+                self.perf.pre_land_evicts.fetch_add(
+                    u64::try_from(victim_keys.len()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
                 let (evict_tx, evict_rx) = mpsc::sync_channel(1);
                 let send_res = self
                     .ensure_worker()?
@@ -10727,6 +10800,7 @@ impl VkMaxwell3dSink {
         if landed_any {
             *snapshots = self.query_resident_surfaces(target)?;
         }
+        Vk3dPerfAtomics::add_ns(&self.perf.pre_land_ns, t_pre_land);
         Ok(())
     }
 
@@ -10738,6 +10812,10 @@ impl VkMaxwell3dSink {
         if self.cached_mirror_epoch == cur_epoch && self.cached_snapshots.len() < 120 {
             return Ok(Arc::clone(&self.cached_snapshots));
         }
+        let t_q = Instant::now();
+        self.perf
+            .res_query_roundtrips
+            .fetch_add(1, Ordering::Relaxed);
         // Ensure worker is alive before querying.
         let _ = self.sync_device_caps(target);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -10753,6 +10831,7 @@ impl VkMaxwell3dSink {
             self.cached_snapshots = Arc::clone(&snaps);
             self.cached_mirror_epoch = cur_epoch;
         }
+        Vk3dPerfAtomics::add_ns(&self.perf.res_query_ns, t_q);
         Ok(snaps)
     }
 
@@ -10783,6 +10862,7 @@ impl VkMaxwell3dSink {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t_rclear = Instant::now();
         let req_mask = clear_color_mask(cmd);
         let any_color = req_mask != 0;
         let any_ds = cmd.clear_z || cmd.clear_s;
@@ -11054,7 +11134,10 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
+        let t_rclear_w = Instant::now();
         let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
+        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rclear_w);
+        Vk3dPerfAtomics::add_ns(&self.perf.clear_ns, t_rclear);
 
         let work_seq = self.next_work_seq();
         if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
@@ -11268,6 +11351,7 @@ impl VkMaxwell3dSink {
         ),
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t_rdraw = Instant::now();
         let need_depth =
             depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
         let need_ds = need_depth || ctx.stencil_state.enable;
@@ -11335,6 +11419,7 @@ impl VkMaxwell3dSink {
             as_tex_hits: &self.resident_rt_as_tex_hits,
             feedback_copies: &self.resident_rt_feedback_copies,
         };
+        let t_tex = Instant::now();
         let root_tables = cmd.native_root_tables.as_deref();
         let mut normal_textures = fetch_maxwell_textures_2d_inner_diag(
             ShaderStage::Vertex,
@@ -11371,10 +11456,12 @@ impl VkMaxwell3dSink {
             Some(&mut self.last_vk_error),
         )?;
         normal_textures.append(&mut fs_normal_textures);
+        Vk3dPerfAtomics::add_ns(&self.perf.tex_fetch_ns, t_tex);
         let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
             | fs_tr.resources.bindless_heap_bindings)
             != 0
         {
+            let t_heap = Instant::now();
             let fetch = fetch_bindless_heap(
                 cmd.tic_pool,
                 cmd.tsc_pool,
@@ -11385,6 +11472,7 @@ impl VkMaxwell3dSink {
                 Some(&mut self.scratch_buffers),
                 Some(&mut res_tex_ctx),
             )?;
+            Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
             self.bindless_heap_null_slots
                 .fetch_add(fetch.skipped, Ordering::Relaxed);
             self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
@@ -11715,7 +11803,10 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
+        let t_rdraw_w = Instant::now();
         let out = self.finish_worker_reply(reply_rx.recv())?;
+        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rdraw_w);
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
 
         let work_seq = self.next_work_seq();
         for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {

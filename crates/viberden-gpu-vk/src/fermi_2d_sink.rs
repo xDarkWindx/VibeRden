@@ -210,11 +210,6 @@ pub(crate) fn compute_fermi2d_blit_regions(
     if op.du_dx == 0 || op.dv_dy == 0 {
         return Err(GpuExecError::InvalidSurface("fermi2d_zero_step"));
     }
-    if op.origin == Fermi2dOrigin::Corner && op.filter == Fermi2dFilter::Bilinear {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "fermi2d_corner_bilinear_unsupported",
-        });
-    }
     if op.dst_rect.x0 >= op.dst_rect.x1
         || op.dst_rect.y0 >= op.dst_rect.y1
         || op.dst_rect.x1 > op.dst.width
@@ -236,26 +231,23 @@ pub(crate) fn compute_fermi2d_blit_regions(
     let off_col_end = i128::from(clipped_dst.x1.saturating_sub(op.dst_rect.x0));
     let off_row_end = i128::from(clipped_dst.y1.saturating_sub(op.dst_rect.y0));
 
-    let src_col0 =
-        i128::from(op.src_x0).saturating_add(off_col_start.saturating_mul(i128::from(op.du_dx)));
-    let src_row0 =
-        i128::from(op.src_y0).saturating_add(off_row_start.saturating_mul(i128::from(op.dv_dy)));
-    let src_col1 =
-        i128::from(op.src_x0).saturating_add(off_col_end.saturating_mul(i128::from(op.du_dx)));
-    let src_row1 =
-        i128::from(op.src_y0).saturating_add(off_row_end.saturating_mul(i128::from(op.dv_dy)));
+    // Per Tegra Fermi 2D / Vibeden `fermi_2d.cpp:79-99`, `Origin::Corner` shifts the source start
+    // by `floor(step / 2)` whole texels into Vulkan's pixel-center blit coordinate space.
+    let (adj_src_x0, adj_src_y0) = if op.origin == Fermi2dOrigin::Corner {
+        (
+            i128::from(op.src_x0).saturating_sub(i128::from((op.du_dx >> 33) << 32)),
+            i128::from(op.src_y0).saturating_sub(i128::from((op.dv_dy >> 33) << 32)),
+        )
+    } else {
+        (i128::from(op.src_x0), i128::from(op.src_y0))
+    };
 
-    let fixed_one = 1_i64 << 32;
-    let is_corner_point_1to1 = op.origin == Fermi2dOrigin::Corner
-        && op.filter == Fermi2dFilter::Point
-        && op.du_dx == fixed_one
-        && op.dv_dy == fixed_one;
-    let (left_s, top_s, right_s, bottom_s) = if is_corner_point_1to1 {
-        // For `origin == Corner`, `filter == Point`, `du_dx == dv_dy == 1.0`, Tegra hardware
-        // evaluates `floor(src0 + k) = (src0 >> 32) + k` for any non-negative fractional offset in
-        // `[0, 1)`. NVN/Vulkan drivers emit `src0 = N + 0.5` (`0x8000_0000`) for exact 1:1 pixel
-        // copies, which is bit-exact with `vkCmdBlitImage(VK_FILTER_NEAREST)` over integer
-        // `[left_s, right_s] x [top_s, bottom_s]`.
+    let src_col0 = adj_src_x0.saturating_add(off_col_start.saturating_mul(i128::from(op.du_dx)));
+    let src_row0 = adj_src_y0.saturating_add(off_row_start.saturating_mul(i128::from(op.dv_dy)));
+    let src_col1 = adj_src_x0.saturating_add(off_col_end.saturating_mul(i128::from(op.du_dx)));
+    let src_row1 = adj_src_y0.saturating_add(off_row_end.saturating_mul(i128::from(op.dv_dy)));
+
+    let (left_s, top_s, right_s, bottom_s) = if op.origin == Fermi2dOrigin::Corner {
         let to_floor_i32 = |val: i128, max_dim: u32| -> Result<i32, GpuExecError> {
             let int_part = val >> 32;
             if val < 0 || int_part < 0 || int_part > i128::from(max_dim) {
@@ -278,11 +270,6 @@ pub(crate) fn compute_fermi2d_blit_regions(
             fixed_32_32_to_i32_exact(src_row1, op.src.height)?,
         )
     };
-    if op.origin == Fermi2dOrigin::Corner && (op.du_dx != fixed_one || op.dv_dy != fixed_one) {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "fermi2d_corner_scaled_unsupported",
-        });
-    }
     if left_s == right_s || top_s == bottom_s {
         return Err(GpuExecError::InvalidSurface("fermi2d_degenerate_src_rect"));
     }

@@ -375,6 +375,12 @@ pub trait GpuMemoryBus {
         None
     }
 
+    /// Returns the monotonic write-epoch counter for 2 MiB physical region `region_idx`
+    /// (`page_index >> 9`), or `None` when not backed by a coherent host-memory session.
+    fn physical_region_write_epoch(&self, _region_idx: usize) -> Option<u64> {
+        None
+    }
+
     /// Validates whether `stamps` still matches both the exact physical `PageIndex` set currently
     /// backing `[gpu_va, gpu_va + len)` and every page's host-memory ledger epoch (`#378 [D1/D2]`).
     fn validate_gpu_page_epochs_for_range(

@@ -314,6 +314,26 @@ impl VkBufferEntry {
         Ok(out)
     }
 
+    /// Borrows the persistently mapped host-coherent buffer slice `[0..len)` without allocating.
+    /// Caller must ensure all GPU writes to this buffer have completed and been made host-visible.
+    pub(crate) fn mapped_slice(&self, len: usize) -> Res<&[u8]> {
+        let _len_u64 = checked_host_map(
+            self.host_coherent,
+            len,
+            self.size_bytes,
+            "read_exceeds_buffer",
+        )?;
+        let Some(base) = self.mapped_ptr else {
+            return Err(E::ReadbackError(String::from("buffer_not_host_coherent")));
+        };
+        if len == 0 {
+            return Ok(&[]);
+        }
+        // SAFETY: `base` covers `len <= self.size_bytes` readable host-coherent bytes and caller
+        // ensures no concurrent GPU writes overlap this slice.
+        Ok(unsafe { std::slice::from_raw_parts(base.as_ptr(), len) })
+    }
+
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((_, dev)) = dev_handles(ctx) {
             if self.mapped_ptr.is_some() {
@@ -352,7 +372,8 @@ impl VkUploadStreamRing {
         let usage = vk::BufferUsageFlags::TRANSFER_SRC
             .bitor(vk::BufferUsageFlags::VERTEX_BUFFER)
             .bitor(vk::BufferUsageFlags::INDEX_BUFFER)
-            .bitor(vk::BufferUsageFlags::UNIFORM_BUFFER);
+            .bitor(vk::BufferUsageFlags::UNIFORM_BUFFER)
+            .bitor(vk::BufferUsageFlags::STORAGE_BUFFER);
         let mem_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let buffer = VkBufferEntry::create(ctx, size_bytes, usage, mem_flags, false)?;
         Ok(Self {
@@ -476,6 +497,35 @@ pub(crate) fn create_2d_image_mutable_with_formats(
     sample_count: vk::SampleCountFlags,
     usage: vk::ImageUsageFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    create_2d_array_image_mutable_with_formats(
+        ctx,
+        width,
+        height,
+        1,
+        vk_format,
+        compatible_formats,
+        sample_count,
+        usage,
+    )
+}
+
+/// Creates a 2D or 2D-array `DEVICE_LOCAL` image with optional `MUTABLE_FORMAT` +
+/// `VkImageFormatListCreateInfo` when `compatible_formats.len() > 1`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors VkImageCreateInfo parameters for resident 2D/Array2D surfaces"
+)]
+pub(crate) fn create_2d_array_image_mutable_with_formats(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    array_layers: u32,
+    vk_format: vk::Format,
+    compatible_formats: &[vk::Format],
+    sample_count: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
+    let layers = array_layers.max(1);
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
@@ -490,7 +540,7 @@ pub(crate) fn create_2d_image_mutable_with_formats(
             depth: 1,
         })
         .mip_levels(1)
-        .array_layers(1)
+        .array_layers(layers)
         .samples(sample_count)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)

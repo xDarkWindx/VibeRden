@@ -47,7 +47,9 @@ pub use device_policy::{
 };
 pub use fermi_2d_sink::{VkFermi2dSink, VkFermi2dSinkConfig};
 pub use headless::{HeadlessRenderSummary, RenderedFrame, VkHeadlessRenderer};
-pub use kepler_compute_sink::{VkKeplerComputeSink, VkKeplerComputeSinkConfig};
+pub use kepler_compute_sink::{
+    ComputePerfSnapshot, VkKeplerComputeSink, VkKeplerComputeSinkConfig,
+};
 pub use maxwell_3d::{
     AsyncPipelineCompileMode, Maxwell3dClearColor, Maxwell3dDeviceLimits, Maxwell3dDrawDesc,
     Maxwell3dIndexType, Maxwell3dPipelineKey, Maxwell3dScissor, Maxwell3dSessionConfig,

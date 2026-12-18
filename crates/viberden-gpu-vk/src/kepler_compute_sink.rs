@@ -42,7 +42,8 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
     ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry,
     StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
-    compute_block_linear_mip_layout, decode_tic_metadata_only, fetch_stage_ssbos_with_cache,
+    compute_block_linear_mip_layout, decode_tic_metadata_only, decode_tic_metadata_with_format,
+    fetch_stage_ssbos_with_cache,
     find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
     record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
@@ -63,21 +64,21 @@ const MAX_CACHED_COMPUTE_PIPELINES: usize = 4096;
 
 // Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
 // HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
-const HOST_VISIBLE_COHERENT: vk::MemoryPropertyFlags =
+pub(crate) const HOST_VISIBLE_COHERENT: vk::MemoryPropertyFlags =
     vk::MemoryPropertyFlags::from_raw(0x0000_0006);
 // TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) = 0x3
 const STAGING_BUF_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(0x0000_0003);
 // TRANSFER_SRC (0x1) | TRANSFER_DST (0x2) | STORAGE (0x8) = 0xB
-const STORAGE_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_000B);
+pub(crate) const STORAGE_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_000B);
 // TRANSFER_DST (0x2) | SAMPLED (0x4) = 0x6
-const SAMPLED_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_0006);
+pub(crate) const SAMPLED_IMG_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(0x0000_0006);
 // TRANSFER_READ (0x800) | HOST_READ (0x2000) = 0x2800
-const POST_COMPUTE_DST_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_2800);
+pub(crate) const POST_COMPUTE_DST_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_2800);
 // TRANSFER (0x1000) | HOST (0x4000) = 0x5000
-const POST_COMPUTE_DST_STAGE: vk::PipelineStageFlags =
+pub(crate) const POST_COMPUTE_DST_STAGE: vk::PipelineStageFlags =
     vk::PipelineStageFlags::from_raw(0x0000_5000);
 // SHADER_READ (0x20) | SHADER_WRITE (0x40) = 0x60
-const SHADER_READ_WRITE_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_0060);
+pub(crate) const SHADER_READ_WRITE_ACCESS: vk::AccessFlags = vk::AccessFlags::from_raw(0x0000_0060);
 
 fn vk_err(op: &'static str, code: vk::Result) -> E {
     E::VulkanApi {
@@ -145,7 +146,7 @@ impl Default for ComputeDeviceLimits {
 }
 
 impl ComputeDeviceLimits {
-    fn from_vk_limits(
+    pub(crate) fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
         storage_image_extended_formats: bool,
@@ -700,7 +701,7 @@ fn fetch_compute_cbufs(
     fetch_compute_cbufs_with_counter(resources, bindless_cb_slot, qmd_cbufs, bus, None)
 }
 
-fn fetch_compute_cbufs_with_counter(
+pub(crate) fn fetch_compute_cbufs_with_counter(
     resources: &viberden_shader::ResourceInfo,
     bindless_cb_slot: u32,
     qmd_cbufs: &[QmdConstBuffer; 8],
@@ -826,16 +827,17 @@ fn read_pool_descriptor_words(
 }
 
 #[derive(Debug, Clone)]
-struct ComputeStorageImageReq {
-    binding: u32,
-    target: TexTarget,
-    vk_format: vk::Format,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    writable: bool,
-    pixels: Vec<u8>,
+pub(crate) struct ComputeStorageImageReq {
+    pub(crate) binding: u32,
+    pub(crate) target: TexTarget,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) writable: bool,
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -855,25 +857,25 @@ pub(crate) struct StorageImageWriteback {
 }
 
 #[derive(Debug, Clone)]
-struct ComputeSampledTextureReq {
-    binding: u32,
-    target: TexTarget,
-    vk_format: vk::Format,
-    aspect: vk::ImageAspectFlags,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    mip_levels: u32,
-    swizzle: [vk::ComponentSwizzle; 4],
-    mip_regions: Vec<Maxwell3dMipCopyRegion>,
-    pixels: Vec<u8>,
-    metadata_only: bool,
-    sampler: Maxwell3dSamplerConfig,
+pub(crate) struct ComputeSampledTextureReq {
+    pub(crate) binding: u32,
+    pub(crate) target: TexTarget,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) swizzle: [vk::ComponentSwizzle; 4],
+    pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) metadata_only: bool,
+    pub(crate) sampler: Maxwell3dSamplerConfig,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ComputeRangeOrigin {
+pub(crate) enum ComputeRangeOrigin {
     Ssbo {
         idx: usize,
     },
@@ -937,7 +939,7 @@ impl fmt::Display for ComputeRangeOrigin {
     }
 }
 
-type ComputeStorageImageFetchResult = (
+pub(crate) type ComputeStorageImageFetchResult = (
     Vec<ComputeStorageImageReq>,
     Vec<StorageImageWriteback>,
     Vec<(GpuVAddrRange, bool)>,
@@ -973,7 +975,43 @@ fn fetch_compute_storage_images_diag(
     )
 }
 
+pub(crate) type ResidentStorageMatcher<'a> = dyn FnMut(
+        &TicDescriptor,
+        GpuVAddr,
+        u64,
+        u32,
+        u32,
+        vk::Format,
+        &mut dyn GpuMemoryBus,
+    ) -> Result<Option<crate::resident_surfaces::ResidentSurfaceKey>, GpuExecError>
+    + 'a;
+
 fn fetch_compute_storage_images_inner(
+    bindings: &[StorageImageBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    snapshot: &KeplerComputeDispatchSnapshot,
+    extended_formats_supported: bool,
+    bus: &mut dyn GpuMemoryBus,
+    last_err: Option<&mut Option<String>>,
+    origins: Option<&mut Vec<ComputeRangeOrigin>>,
+) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
+    fetch_compute_storage_images_with_resident(
+        bindings,
+        cbufs,
+        snapshot,
+        extended_formats_supported,
+        bus,
+        last_err,
+        origins,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fetches compute storage images with optional resident VRAM surface matcher"
+)]
+pub(crate) fn fetch_compute_storage_images_with_resident(
     bindings: &[StorageImageBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
@@ -981,6 +1019,7 @@ fn fetch_compute_storage_images_inner(
     bus: &mut dyn GpuMemoryBus,
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
+    mut resident_matcher: Option<&mut ResidentStorageMatcher<'_>>,
 ) -> Result<ComputeStorageImageFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut writebacks = Vec::new();
@@ -1038,6 +1077,63 @@ fn fetch_compute_storage_images_inner(
         // faulted on while preserving `max_mip_level` for `layer_stride` and tile-height math.
         let mut slice_tic = tic;
         slice_tic.res_max_mip_level = slice_tic.res_min_mip_level.min(slice_tic.max_mip_level);
+        // Note: `tic.address` already points to the view's first layer (`base_layer` locates that
+        // layer inside the parent resource and does not offset `tic.address`), so do not reject
+        // non-zero `tic.base_layer` here.
+        if img.dim == StorageImageDim::Dim2D
+            && tic.res_min_mip_level == 0
+            && let Some(matcher) = resident_matcher.as_deref_mut()
+            && let Ok(meta) = decode_tic_metadata_with_format(&slice_tic)
+            && validate_storage_image_tic_view(img.dim, &tic, &meta).is_ok()
+            && let storage_vk_format = storage_image_linear_vk_format(meta.vk_format)
+            && let Ok(bpp) = validate_storage_image_format_compat_with_caps(
+                img.format,
+                storage_vk_format,
+                extended_formats_supported,
+            )
+            && let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp)
+            && layout.depth == 1
+            && layout.array_layers == 1
+            && let Some(surface_key) = matcher(
+                &tic,
+                layout.guest_va,
+                layout.slice_footprint,
+                layout.width,
+                layout.height,
+                storage_vk_format,
+                bus,
+            )?
+        {
+            for (layer_idx, &slice_range) in layout.slice_ranges.iter().enumerate() {
+                ranges.push((slice_range, img.writable));
+                if let Some(orig) = origins.as_deref_mut() {
+                    orig.push(ComputeRangeOrigin::StorageImage {
+                        binding: img.binding,
+                        tic_va: tic.address.get(),
+                        res_min_mip: tic.res_min_mip_level,
+                        res_max_mip: tic.res_max_mip_level,
+                        max_mip: tic.max_mip_level,
+                        base_layer: tic.base_layer,
+                        layer: layer_idx,
+                        cbuf_slot: cb_slot,
+                        cbuf_off: img.handle.cbuf_byte_offset,
+                    });
+                }
+            }
+            reqs.push(ComputeStorageImageReq {
+                binding: img.binding,
+                target: layout.target,
+                vk_format: storage_vk_format,
+                width: layout.width,
+                height: layout.height,
+                depth: layout.depth,
+                array_layers: layout.array_layers,
+                writable: img.writable,
+                pixels: Vec::new(),
+                resident_surface: Some(surface_key),
+            });
+            continue;
+        }
         let decoded = match read_tic_texture_data_with_gob_swap_diag(
             &slice_tic,
             snapshot.is_ampere_shader,
@@ -1142,6 +1238,7 @@ fn fetch_compute_storage_images_inner(
             array_layers: layout.array_layers,
             writable: img.writable,
             pixels: slice_pixels,
+            resident_surface: None,
         });
     }
     Ok((reqs, writebacks, ranges))
@@ -1190,6 +1287,7 @@ fn make_null_compute_storage_image(
         array_layers: 1,
         writable: img.writable,
         pixels: vec![0u8; bpp],
+        resident_surface: None,
     })
 }
 
@@ -1229,7 +1327,7 @@ fn make_null_compute_texture(
     }
 }
 
-fn compute_sampled_tex_type_masks(textures: &[ComputeSampledTextureReq]) -> (u128, u128) {
+pub(crate) fn compute_sampled_tex_type_masks(textures: &[ComputeSampledTextureReq]) -> (u128, u128) {
     let base_binding = viberden_shader::texture_2d_descriptor_binding(ShaderStage::Compute, 0);
     let (mut uint_mask, mut sint_mask) = (0u128, 0u128);
     for tex in textures {
@@ -1284,7 +1382,7 @@ fn fetch_compute_textures_2d_with_counter(
     clippy::too_many_lines,
     reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, and per-layer alias ranges"
 )]
-fn fetch_compute_textures_2d_inner(
+pub(crate) fn fetch_compute_textures_2d_inner(
     bindings: &[Texture2dBinding],
     cbufs: &[(ShaderStage, u32, Vec<u8>)],
     snapshot: &KeplerComputeDispatchSnapshot,
@@ -1657,7 +1755,7 @@ pub(crate) fn write_storage_image_readback_to_bus_with_gob_swap(
     }
 }
 
-fn write_compute_readbacks_to_bus(
+pub(crate) fn write_compute_readbacks_to_bus(
     ssbo_writebacks: &[SsboWritebackEntry],
     ssbo_readbacks: &[(u32, Vec<u8>)],
     image_writebacks: &[StorageImageWriteback],
@@ -1692,19 +1790,19 @@ fn write_compute_readbacks_to_bus(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ComputePipelineKey {
-    spirv_hash: [u8; 32],
-    bindings: Vec<(u32, i32)>,
+pub(crate) struct ComputePipelineKey {
+    pub(crate) spirv_hash: [u8; 32],
+    pub(crate) bindings: Vec<(u32, i32)>,
 }
 
-struct CachedComputePipeline {
-    set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
+pub(crate) struct CachedComputePipeline {
+    pub(crate) set_layout: vk::DescriptorSetLayout,
+    pub(crate) pipeline_layout: vk::PipelineLayout,
+    pub(crate) pipeline: vk::Pipeline,
 }
 
 impl CachedComputePipeline {
-    fn destroy(self, dev: &ash::Device) {
+    pub(crate) fn destroy(self, dev: &ash::Device) {
         // SAFETY: Worker drained before teardown; handles belong to `dev`.
         unsafe { dev.destroy_pipeline(self.pipeline, None) };
         // SAFETY: Pipeline using `pipeline_layout` was just destroyed.
@@ -1715,21 +1813,21 @@ impl CachedComputePipeline {
 }
 
 #[derive(Debug, PartialEq)]
-struct ComputeSharedSsboGroup {
-    readback_binding: u32,
-    writable: bool,
-    bytes: Vec<u8>,
-    members: Vec<(ShaderStage, u32, u64, u64)>,
+pub(crate) struct ComputeSharedSsboGroup {
+    pub(crate) readback_binding: u32,
+    pub(crate) writable: bool,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) members: Vec<(ShaderStage, u32, u64, u64)>,
 }
 
 #[derive(Debug, PartialEq)]
-struct FetchedComputeSsbos {
-    ssbos: Vec<(u32, SsboBytes, bool)>,
-    shared_groups: Vec<ComputeSharedSsboGroup>,
-    writebacks: Vec<SsboWritebackEntry>,
-    ranges: Vec<(GpuVAddrRange, bool)>,
-    range_min_ends: Vec<u64>,
-    range_owners: Vec<SsboRangeOwner>,
+pub(crate) struct FetchedComputeSsbos {
+    pub(crate) ssbos: Vec<(u32, SsboBytes, bool)>,
+    pub(crate) shared_groups: Vec<ComputeSharedSsboGroup>,
+    pub(crate) writebacks: Vec<SsboWritebackEntry>,
+    pub(crate) ranges: Vec<(GpuVAddrRange, bool)>,
+    pub(crate) range_min_ends: Vec<u64>,
+    pub(crate) range_owners: Vec<SsboRangeOwner>,
 }
 
 fn validate_coalesced_compute_ssbo_span(span_len: u64) -> Result<usize, GpuExecError> {
@@ -1777,7 +1875,7 @@ fn coalesce_overlapping_compute_ssbos(
 /// writable) into shared-backing groups backed by a single `vk::Buffer` (`#312 [D5]`). Distinct
 /// GPU VAs aliasing the same physical page are NOT merged and remain rejected fail-closed by
 /// `reject_overlapping_writable_ssbos`.
-fn coalesce_overlapping_compute_ssbos_diag(
+pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
     mut acc: StageSsboAcc,
     bus: &mut dyn GpuMemoryBus,
     mut last_err: Option<&mut Option<String>>,
@@ -1912,7 +2010,7 @@ fn coalesce_overlapping_compute_ssbos_diag(
     })
 }
 
-fn trim_greedy_compute_ssbos_against_non_ssbos(
+pub(crate) fn trim_greedy_compute_ssbos_against_non_ssbos(
     ssbos: &mut FetchedComputeSsbos,
     non_ssbo_ranges: &[(GpuVAddrRange, bool)],
 ) {
@@ -2032,29 +2130,29 @@ struct ComputeWorker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PooledComputeImageKey {
-    target: TexTarget,
-    vk_format: i32,
-    aspect: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    mip_levels: u32,
-    usage: u32,
-    swizzle: [i32; 4],
-    sampler_cfg: Option<Maxwell3dSamplerConfig>,
+pub(crate) struct PooledComputeImageKey {
+    pub(crate) target: TexTarget,
+    pub(crate) vk_format: i32,
+    pub(crate) aspect: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) usage: u32,
+    pub(crate) swizzle: [i32; 4],
+    pub(crate) sampler_cfg: Option<Maxwell3dSamplerConfig>,
 }
 
-struct PooledComputeImage {
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
-    sampler: Option<vk::Sampler>,
+pub(crate) struct PooledComputeImage {
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) sampler: Option<vk::Sampler>,
 }
 
 impl PooledComputeImage {
-    fn destroy(self, ctx: &VkHeadlessContext) {
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((_, dev)) = dev_handles(ctx) {
             if let Some(s) = self.sampler {
                 // SAFETY: GPU work completed before teardown; sampler belongs to `dev`.
@@ -2070,7 +2168,7 @@ impl PooledComputeImage {
     }
 }
 
-fn create_compute_pipeline(
+pub(crate) fn create_compute_pipeline(
     ctx: &VkHeadlessContext,
     spirv: &[u32],
     bindings: &[(u32, vk::DescriptorType)],
@@ -2154,28 +2252,28 @@ fn create_compute_pipeline(
     }
 }
 
-struct TransientImage {
-    pool_key: Option<PooledComputeImageKey>,
-    image: vk::Image,
-    memory: vk::DeviceMemory,
-    view: vk::ImageView,
-    sampler: Option<vk::Sampler>,
-    staging: Option<VkBufferEntry>,
-    aspect: vk::ImageAspectFlags,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    mip_levels: u32,
-    mip_regions: Vec<Maxwell3dMipCopyRegion>,
-    binding: u32,
-    writable: bool,
-    metadata_only: bool,
-    byte_len: usize,
+pub(crate) struct TransientImage {
+    pub(crate) pool_key: Option<PooledComputeImageKey>,
+    pub(crate) image: vk::Image,
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) view: vk::ImageView,
+    pub(crate) sampler: Option<vk::Sampler>,
+    pub(crate) staging: Option<VkBufferEntry>,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub(crate) binding: u32,
+    pub(crate) writable: bool,
+    pub(crate) metadata_only: bool,
+    pub(crate) byte_len: usize,
 }
 
 impl TransientImage {
-    fn destroy(self, ctx: &VkHeadlessContext) {
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
         if let Ok((_, dev)) = dev_handles(ctx) {
             if let Some(s) = self.sampler {
                 // SAFETY: GPU work completed before teardown; sampler belongs to `dev`.
@@ -2194,23 +2292,23 @@ impl TransientImage {
     }
 }
 
-struct TransientImageDesc<'a> {
-    target: TexTarget,
-    vk_format: vk::Format,
-    aspect: vk::ImageAspectFlags,
-    width: u32,
-    height: u32,
-    depth: u32,
-    array_layers: u32,
-    mip_levels: u32,
-    usage: vk::ImageUsageFlags,
-    swizzle: [vk::ComponentSwizzle; 4],
-    sampler_cfg: Option<Maxwell3dSamplerConfig>,
-    mip_regions: &'a [Maxwell3dMipCopyRegion],
-    pixels: &'a [u8],
-    binding: u32,
-    writable: bool,
-    metadata_only: bool,
+pub(crate) struct TransientImageDesc<'a> {
+    pub(crate) target: TexTarget,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) mip_levels: u32,
+    pub(crate) usage: vk::ImageUsageFlags,
+    pub(crate) swizzle: [vk::ComponentSwizzle; 4],
+    pub(crate) sampler_cfg: Option<Maxwell3dSamplerConfig>,
+    pub(crate) mip_regions: &'a [Maxwell3dMipCopyRegion],
+    pub(crate) pixels: &'a [u8],
+    pub(crate) binding: u32,
+    pub(crate) writable: bool,
+    pub(crate) metadata_only: bool,
 }
 
 fn create_general_image_and_mem(
@@ -2284,7 +2382,7 @@ fn create_transient_image(
     create_transient_image_pooled(ctx, desc, None, None, None)
 }
 
-fn create_transient_image_pooled(
+pub(crate) fn create_transient_image_pooled(
     ctx: &VkHeadlessContext,
     desc: &TransientImageDesc<'_>,
     image_pool: Option<&mut Vec<(PooledComputeImageKey, PooledComputeImage)>>,
@@ -2434,19 +2532,19 @@ fn create_transient_image_pooled(
 }
 
 #[derive(Clone, Copy)]
-struct ImageBarrierSpec {
-    old_layout: vk::ImageLayout,
-    new_layout: vk::ImageLayout,
-    src_stage: vk::PipelineStageFlags,
-    src_access: vk::AccessFlags,
-    dst_stage: vk::PipelineStageFlags,
-    dst_access: vk::AccessFlags,
-    aspect: vk::ImageAspectFlags,
-    mip_levels: u32,
-    array_layers: u32,
+pub(crate) struct ImageBarrierSpec {
+    pub(crate) old_layout: vk::ImageLayout,
+    pub(crate) new_layout: vk::ImageLayout,
+    pub(crate) src_stage: vk::PipelineStageFlags,
+    pub(crate) src_access: vk::AccessFlags,
+    pub(crate) dst_stage: vk::PipelineStageFlags,
+    pub(crate) dst_access: vk::AccessFlags,
+    pub(crate) aspect: vk::ImageAspectFlags,
+    pub(crate) mip_levels: u32,
+    pub(crate) array_layers: u32,
 }
 
-fn cmd_image_layout_barrier(
+pub(crate) fn cmd_image_layout_barrier(
     dev: &ash::Device,
     cmd: vk::CommandBuffer,
     image: vk::Image,
@@ -2582,7 +2680,7 @@ impl TransientDispatchState {
     }
 }
 
-fn take_pooled_buffer(pool: &mut Vec<VkBufferEntry>, min_size: u64) -> Option<VkBufferEntry> {
+pub(crate) fn take_pooled_buffer(pool: &mut Vec<VkBufferEntry>, min_size: u64) -> Option<VkBufferEntry> {
     let max_size = min_size.saturating_mul(4).max(65_536);
     let best_idx = pool
         .iter()
@@ -3407,6 +3505,26 @@ fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
 }
 
 /// Dedicated Vulkan 1.3+ compute sink implementing [`KeplerComputeSink`].
+/// Cumulative timing and byte-volume breakdown for [`VkKeplerComputeSink`] dispatches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ComputePerfSnapshot {
+    pub dispatches: u64,
+    pub shader_ns: u64,
+    pub cbuf_ns: u64,
+    pub ssbo_ns: u64,
+    pub ssbo_ro_bytes: u64,
+    pub ssbo_rw_bytes: u64,
+    pub simg_ns: u64,
+    pub simg_bytes: u64,
+    pub tex_ns: u64,
+    pub tex_bytes: u64,
+    pub alias_ns: u64,
+    pub wk_ns: u64,
+    pub wb_ns: u64,
+    pub wb_ssbo_bytes: u64,
+    pub wb_img_bytes: u64,
+}
+
 pub struct VkKeplerComputeSink {
     config: VkKeplerComputeSinkConfig,
     translate_config: TranslateConfig,
@@ -3431,6 +3549,7 @@ pub struct VkKeplerComputeSink {
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
     last_vk_error: Option<String>,
+    perf: ComputePerfSnapshot,
 }
 
 impl fmt::Debug for VkKeplerComputeSink {
@@ -3493,6 +3612,7 @@ impl VkKeplerComputeSink {
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
             last_vk_error: None,
+            perf: ComputePerfSnapshot::default(),
         }
     }
 
@@ -3637,6 +3757,125 @@ error={err_msg}
     #[must_use]
     pub const fn dispatches_executed(&self) -> u64 {
         self.dispatches_executed
+    }
+
+    pub(crate) fn perf_mut(&mut self) -> &mut ComputePerfSnapshot {
+        &mut self.perf
+    }
+
+    pub(crate) fn compute_limits(&self) -> &ComputeDeviceLimits {
+        &self.compute_limits
+    }
+
+    pub(crate) fn sync_caps_from_3d(&mut self, caps: ShaderDeviceCaps, limits: ComputeDeviceLimits) {
+        if !self.caps_synced {
+            self.translate_config.device_caps = caps;
+            self.compute_limits = limits;
+            self.caps_synced = true;
+        }
+    }
+
+    pub(crate) fn prepare_shader_for_resident(
+        &mut self,
+        snapshot: &KeplerComputeDispatchSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(Vec<u8>, ShaderIsa, viberden_shader::TranslateResult, Vec<(ShaderStage, u32, Vec<u8>)>), GpuExecError> {
+        validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
+        let isa = if snapshot.is_ampere_shader {
+            ShaderIsa::Ampere
+        } else {
+            ShaderIsa::Maxwell
+        };
+        let t_sh = std::time::Instant::now();
+        let (code_arc, has_brx) = self.shader_bytecode_cache.fetch_compute(
+            snapshot.program_address,
+            snapshot.is_ampere_shader,
+            bus,
+        )?;
+        let code_owned: Option<Vec<u8>> = if snapshot.is_ampere_shader && has_brx {
+            let mut buf = code_arc.to_vec();
+            viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
+                let cb = usize::try_from(bank)
+                    .ok()
+                    .and_then(|b| snapshot.qmd.constant_buffers.get(b).copied())
+                    .filter(|cb| cb.valid && cb.address.get() != 0)
+                    .ok_or(GpuExecError::InvalidSurface(
+                        "kepler_compute_missing_jump_table_cbuf",
+                    ))?;
+                let end = u64::from(offset).checked_add(4).ok_or(
+                    GpuExecError::InvalidSurface("kepler_compute_jump_table_oob"),
+                )?;
+                if end > u64::from(cb.size) {
+                    return Err(GpuExecError::InvalidSurface(
+                        "kepler_compute_jump_table_oob",
+                    ));
+                }
+                let addr = cb.address.get().checked_add(u64::from(offset)).ok_or(
+                    GpuExecError::InvalidSurface("kepler_compute_jump_table_oob"),
+                )?;
+                let mut buf = [0u8; 4];
+                bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
+                Ok(u32::from_le_bytes(buf))
+            })?;
+            Some(buf)
+        } else {
+            None
+        };
+        let code_slice: &[u8] = code_owned.as_deref().unwrap_or(&code_arc);
+        let tr = self.translate_compute_cached(&snapshot.qmd, code_slice, isa)?;
+        self.perf.shader_ns = self
+            .perf
+            .shader_ns
+            .saturating_add(u64::try_from(t_sh.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_cb = std::time::Instant::now();
+        let cbufs = fetch_compute_cbufs_with_counter(
+            &tr.resources,
+            snapshot.bindless_cb_slot,
+            &snapshot.qmd.constant_buffers,
+            bus,
+            Some(&mut self.zero_cbuf_bindings),
+        )?;
+        self.perf.cbuf_ns = self
+            .perf
+            .cbuf_ns
+            .saturating_add(u64::try_from(t_cb.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let code_vec = code_owned.unwrap_or_else(|| code_arc.to_vec());
+        Ok((code_vec, isa, tr, cbufs))
+    }
+
+    pub(crate) fn retranslate_for_resident(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &[u8],
+        isa: ShaderIsa,
+        uint_tex_mask: u128,
+        sint_tex_mask: u128,
+    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+        self.translate_compute_cached_with_tex_masks(qmd, code, isa, uint_tex_mask, sint_tex_mask, 0)
+    }
+
+    pub(crate) fn record_resident_dispatch_ok(&mut self, probed_bytes: u64) {
+        self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(probed_bytes);
+        self.perf.dispatches = self.perf.dispatches.saturating_add(1);
+        self.dispatches_executed = self.dispatches_executed.saturating_add(1);
+    }
+
+    pub(crate) fn note_resident_alias_reject(&mut self, detail: String) {
+        self.last_vk_error = Some(detail);
+        self.ssbo_alias_rejects = self.ssbo_alias_rejects.saturating_add(1);
+    }
+
+    pub(crate) fn null_tex_counter_mut(&mut self) -> &mut u64 {
+        &mut self.null_texture_bindings
+    }
+
+    pub(crate) fn last_vk_error_mut(&mut self) -> &mut Option<String> {
+        &mut self.last_vk_error
+    }
+
+    #[must_use]
+    pub const fn perf_snapshot(&self) -> ComputePerfSnapshot {
+        self.perf
     }
 
     /// Current number of cached Vulkan compute pipelines on the worker thread.
@@ -3968,6 +4207,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         } else {
             ShaderIsa::Maxwell
         };
+        let t_sh = std::time::Instant::now();
         let (code_arc, has_brx) = self.shader_bytecode_cache.fetch_compute(
             snapshot.program_address,
             snapshot.is_ampere_shader,
@@ -4004,7 +4244,12 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         };
         let code: &[u8] = code_owned.as_deref().unwrap_or(&code_arc);
         let tr = self.translate_compute_cached(&snapshot.qmd, code, isa)?;
+        self.perf.shader_ns = self
+            .perf
+            .shader_ns
+            .saturating_add(u64::try_from(t_sh.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
+        let t_cb = std::time::Instant::now();
         let cbufs = fetch_compute_cbufs_with_counter(
             &tr.resources,
             snapshot.bindless_cb_slot,
@@ -4012,7 +4257,12 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             bus,
             Some(&mut self.zero_cbuf_bindings),
         )?;
+        self.perf.cbuf_ns = self
+            .perf
+            .cbuf_ns
+            .saturating_add(u64::try_from(t_cb.elapsed().as_nanos()).unwrap_or(u64::MAX));
 
+        let t_ssbo = std::time::Instant::now();
         let mut ssbo_acc = StageSsboAcc::default();
         let align = self
             .translate_config
@@ -4034,6 +4284,27 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             coalesce_overlapping_compute_ssbos_diag(ssbo_acc, bus, Some(&mut self.last_vk_error)),
             &mut self.ssbo_alias_rejects,
         )?;
+        for (_, b, wr) in &fetched_ssbos.ssbos {
+            if *wr {
+                self.perf.ssbo_rw_bytes = self.perf.ssbo_rw_bytes.saturating_add(b.len() as u64);
+            } else {
+                self.perf.ssbo_ro_bytes = self.perf.ssbo_ro_bytes.saturating_add(b.len() as u64);
+            }
+        }
+        for g in &fetched_ssbos.shared_groups {
+            if g.writable {
+                self.perf.ssbo_rw_bytes =
+                    self.perf.ssbo_rw_bytes.saturating_add(g.bytes.len() as u64);
+            } else {
+                self.perf.ssbo_ro_bytes =
+                    self.perf.ssbo_ro_bytes.saturating_add(g.bytes.len() as u64);
+            }
+        }
+        self.perf.ssbo_ns = self
+            .perf
+            .ssbo_ns
+            .saturating_add(u64::try_from(t_ssbo.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_simg = std::time::Instant::now();
         let mut storage_img_origins = Vec::new();
         let (storage_images, image_writebacks, storage_img_ranges) =
             fetch_compute_storage_images_inner(
@@ -4045,6 +4316,14 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 Some(&mut self.last_vk_error),
                 Some(&mut storage_img_origins),
             )?;
+        for si in &storage_images {
+            self.perf.simg_bytes = self.perf.simg_bytes.saturating_add(si.pixels.len() as u64);
+        }
+        self.perf.simg_ns = self
+            .perf
+            .simg_ns
+            .saturating_add(u64::try_from(t_simg.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_tex = std::time::Instant::now();
         let mut sampled_tex_origins = Vec::new();
         let (sampled_textures, sampled_tex_ranges) = fetch_compute_textures_2d_inner(
             &tr.resources.textures_2d,
@@ -4056,6 +4335,14 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             Some(&mut self.last_vk_error),
             Some(&mut sampled_tex_origins),
         )?;
+        for st in &sampled_textures {
+            self.perf.tex_bytes = self.perf.tex_bytes.saturating_add(st.pixels.len() as u64);
+        }
+        self.perf.tex_ns = self
+            .perf
+            .tex_ns
+            .saturating_add(u64::try_from(t_tex.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_alias = std::time::Instant::now();
         let (uint_tex_mask, sint_tex_mask) = compute_sampled_tex_type_masks(&sampled_textures);
         let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
             self.translate_compute_cached_with_tex_masks(
@@ -4146,6 +4433,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             storage_images,
             sampled_textures,
         });
+        self.perf.alias_ns = self
+            .perf
+            .alias_ns
+            .saturating_add(u64::try_from(t_alias.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_wk = std::time::Instant::now();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let tx = self.ensure_worker()?;
         if tx
@@ -4182,6 +4474,17 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 ));
             }
         };
+        self.perf.wk_ns = self
+            .perf
+            .wk_ns
+            .saturating_add(u64::try_from(t_wk.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        let t_wb = std::time::Instant::now();
+        for (_, b) in &ssbo_readbacks {
+            self.perf.wb_ssbo_bytes = self.perf.wb_ssbo_bytes.saturating_add(b.len() as u64);
+        }
+        for (_, b) in &image_readbacks {
+            self.perf.wb_img_bytes = self.perf.wb_img_bytes.saturating_add(b.len() as u64);
+        }
         write_compute_readbacks_to_bus(
             &fetched_ssbos.writebacks,
             &ssbo_readbacks,
@@ -4190,6 +4493,11 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             snapshot.is_ampere_shader,
             bus,
         )?;
+        self.perf.wb_ns = self
+            .perf
+            .wb_ns
+            .saturating_add(u64::try_from(t_wb.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        self.perf.dispatches = self.perf.dispatches.saturating_add(1);
         self.dispatches_executed = self.dispatches_executed.saturating_add(1);
         Ok(())
     }

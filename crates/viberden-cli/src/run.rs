@@ -1523,6 +1523,13 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         Some(primary.host().region_write_epoch_for_ranges(&phys_ranges))
     }
 
+    fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.guards
+            .first()?
+            .host()
+            .physical_region_write_epoch(region_idx)
+    }
+
     fn validate_gpu_page_epochs_for_range(
         &self,
         gpu_va: GpuVAddr,
@@ -1792,6 +1799,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
         self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
     }
 
+    fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.inner.physical_region_write_epoch(region_idx)
+    }
+
     fn validate_gpu_page_epochs_for_range(
         &self,
         gpu_va: GpuVAddr,
@@ -1926,9 +1937,30 @@ impl CliPerfTiming {
         )
     }
 
+    fn format_compute_line(c: &viberden_gpu_vk::ComputePerfSnapshot) -> String {
+        format!(
+            "cp_ms: n={} sh={:.1} cb={:.1} ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M)",
+            c.dispatches,
+            Self::ns_to_ms(c.shader_ns),
+            Self::ns_to_ms(c.cbuf_ns),
+            Self::ns_to_ms(c.ssbo_ns),
+            c.ssbo_ro_bytes as f64 / (1024.0 * 1024.0),
+            c.ssbo_rw_bytes as f64 / (1024.0 * 1024.0),
+            Self::ns_to_ms(c.simg_ns),
+            c.simg_bytes as f64 / (1024.0 * 1024.0),
+            Self::ns_to_ms(c.tex_ns),
+            c.tex_bytes as f64 / (1024.0 * 1024.0),
+            Self::ns_to_ms(c.alias_ns),
+            Self::ns_to_ms(c.wk_ns),
+            Self::ns_to_ms(c.wb_ns),
+            c.wb_ssbo_bytes as f64 / (1024.0 * 1024.0),
+            c.wb_img_bytes as f64 / (1024.0 * 1024.0),
+        )
+    }
+
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={})",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={}) | wk_ms: draw={:.1} (tex={:.1} surf={:.1} ov={} fb={:.1} n={} pipe={:.1} desc={:.1}[vb={:.1}/{:.1}M cb={:.1} ss={:.1} si={:.1} ds={:.1}] rec={:.1} ret={:.1}) blit={:.1} pres={:.1} retire={:.1}",
             Self::ns_to_ms(p.draw_ns),
             Self::ns_to_ms(p.draw_pre_ns),
             Self::ns_to_ms(p.draw_sh_ns),
@@ -1982,6 +2014,25 @@ impl CliPerfTiming {
             p.land_rblit_calls,
             p.land_bus_calls,
             p.land_host_calls,
+            Self::ns_to_ms(p.wk_draw_ns),
+            Self::ns_to_ms(p.wk_tex_ns),
+            Self::ns_to_ms(p.wk_surf_ns),
+            p.wk_overlap_evicts,
+            Self::ns_to_ms(p.wk_fb_ns),
+            p.wk_fb_copies,
+            Self::ns_to_ms(p.wk_pipe_ns),
+            Self::ns_to_ms(p.wk_desc_ns),
+            Self::ns_to_ms(p.wk_vb_ns),
+            p.wk_vb_bytes as f64 / (1024.0 * 1024.0),
+            Self::ns_to_ms(p.wk_cb_ns),
+            Self::ns_to_ms(p.wk_ssbo_ns),
+            Self::ns_to_ms(p.wk_simg_ns),
+            Self::ns_to_ms(p.wk_dset_ns),
+            Self::ns_to_ms(p.wk_rec_ns),
+            Self::ns_to_ms(p.wk_retain_ns),
+            Self::ns_to_ms(p.wk_blit_ns),
+            Self::ns_to_ms(p.wk_pres_ns),
+            Self::ns_to_ms(p.wk_retire_ns),
         )
     }
 }
@@ -2050,6 +2101,7 @@ struct CliGpuExecDiagnostics {
     perf_timing: CliPerfTiming,
     /// Cumulative `VkMaxwell3dSink` and Vulkan worker timing breakdown.
     vk3d_perf: viberden_gpu_vk::Vk3dPerfSnapshot,
+    compute_perf: viberden_gpu_vk::ComputePerfSnapshot,
 }
 
 /// Host `--romfs-dir` backing-file I/O and LRU cache diagnostics (`#160 D-W15-2`, `#161 [D1]`).
@@ -2124,6 +2176,7 @@ impl CliGpuExecDiagnostics {
         self.rt_verify_mismatches = sink_3d.rt_verify_mismatches();
         self.rt_verify_skipped = sink_3d.rt_verify_skipped();
         self.vk3d_perf = sink_3d.perf_snapshot();
+        self.compute_perf = sink_compute.perf_snapshot();
     }
 
     fn record_ok(&mut self, stats: SubmitStats) {
@@ -2496,6 +2549,7 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
 
 struct FlushBeforeComputeSink<'a> {
     skipped: &'a SkippedGpuOps<'a>,
+    sink_3d: &'a RefCell<&'a mut VkMaxwell3dSink>,
     inner: &'a mut VkKeplerComputeSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
 }
@@ -2507,10 +2561,17 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t0 = Instant::now();
-        // Every memory read/write inside `VkKeplerComputeSink` goes through `bus.read_gpu` /
-        // `bus.write_gpu`, which lands only dirty resident surfaces overlapping the accessed ranges.
         let _ = self.land_handle;
-        let res = self.inner.dispatch(snapshot, bus);
+        let handled = self
+            .sink_3d
+            .try_borrow_mut()
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
+            .try_resident_compute_dispatch(snapshot, self.inner, bus)?;
+        let res = if handled {
+            Ok(())
+        } else {
+            self.inner.dispatch(snapshot, bus)
+        };
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Ok(mut d) = self.skipped.diag.lock() {
             d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(ns);
@@ -2919,6 +2980,7 @@ impl CliMaxwellGpuBackend {
         };
         let mut sink_compute = FlushBeforeComputeSink {
             skipped: &skipped,
+            sink_3d: &sink_3d_cell,
             inner: &mut self.sink_compute,
             land_handle: self.land_handle.as_ref(),
         };
@@ -10360,6 +10422,14 @@ impl PeriodicStatsState {
             ) {
                 writer.record_deferred_error(err);
             }
+            if let Err(err) = writer.emit_stats_line(
+                viberden_policy::LogGroup::Perf,
+                viberden_policy::StatsLevel::Medium,
+                false,
+                &CliPerfTiming::format_compute_line(&diag.compute_perf),
+            ) {
+                writer.record_deferred_error(err);
+            }
         }
         self.last_emit = now;
         true
@@ -11286,6 +11356,20 @@ fn finish_run_session_artifacts(
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
             write_unclean_crash_diagnostics(&mut writer, summary)?;
         }
+        let _ = writer.emit_stats_line(
+            viberden_policy::LogGroup::Perf,
+            viberden_policy::StatsLevel::Basic,
+            false,
+            &format!(
+                "blits_2d_cpu_fallback={} first_2d_cpu_fallback={}",
+                summary.gpu_exec_diag.blits_2d_cpu_fallback,
+                summary
+                    .gpu_exec_diag
+                    .first_2d_cpu_fallback
+                    .as_deref()
+                    .unwrap_or("none")
+            ),
+        );
         let duration_ms = summary.elapsed_s * 1000.0;
         let _ = writer.emit_stats_line(
             viberden_policy::LogGroup::Perf,

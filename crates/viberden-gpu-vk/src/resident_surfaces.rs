@@ -87,6 +87,7 @@ pub(crate) struct ResidentSurfaceKey {
     pub(crate) phys_ranges: Arc<[(u64, u64)]>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) array_layers: u32,
     pub(crate) bpp_bytes: u32,
     pub(crate) layout: ResidentSurfaceLayout,
     pub(crate) sample_count: Maxwell3dSampleCount,
@@ -110,6 +111,18 @@ pub(crate) enum ResidentSurfacePackingMeta {
     Fermi2d {
         surface: Fermi2dSurface,
         bpp_bytes: u32,
+    },
+    StorageImage {
+        width: u32,
+        height: u32,
+        array_layers: u32,
+        bpp_bytes: u32,
+        is_pitch: bool,
+        pitch_bytes: u32,
+        block_height_log2: u8,
+        block_depth_log2: u8,
+        /// Per-layer physical `(start, len)` ranges in exact guest layer order.
+        layer_phys_ranges: Vec<Vec<(u64, u64)>>,
     },
 }
 
@@ -281,6 +294,7 @@ pub(crate) struct ResidentSurfaceEntry {
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) base_format: vk::Format,
+    pub(crate) supports_storage: bool,
     pub(crate) current_layout: vk::ImageLayout,
     pub(crate) views: HashMap<ResidentSurfaceViewKey, vk::ImageView>,
     pub(crate) dirty_on_gpu: bool,
@@ -319,7 +333,7 @@ impl ResidentSurfaceEntry {
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: self.key.array_layers.max(1),
             });
         // SAFETY: `dev` and `self.image` are live, and `vk_format`/`aspect` match image creation.
         let view = unsafe { dev.create_image_view(&view_info, None) }
@@ -507,6 +521,7 @@ impl ResidentSurfaceTable {
         }
         let eligible = |key: &ResidentSurfaceKey, entry: &ResidentSurfaceEntry| -> bool {
             !key.is_depth_stencil
+                && key.array_layers == 1
                 && key.sample_count == Maxwell3dSampleCount::S1
                 && key.width == width
                 && key.height == height
@@ -613,6 +628,35 @@ impl ResidentSurfaceTable {
         removed
     }
 
+    /// Removes and returns any dirty entries whose physical ranges are fully covered by
+    /// `key.phys_ranges` with a different key. Safe only when the upcoming GPU operation
+    /// unconditionally overwrites 100% of `key` (full-surface clear or full-surface blit dst).
+    pub(crate) fn remove_covered_dirty_overlapping(
+        &mut self,
+        key: &ResidentSurfaceKey,
+    ) -> Vec<ResidentSurfaceEntry> {
+        let keys: Vec<ResidentSurfaceKey> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                e.dirty_on_gpu && *k != key && ranges_cover(&key.phys_ranges, &k.phys_ranges)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
+                removed.push(entry);
+            }
+        }
+        if !removed.is_empty() {
+            self.mark_topology_changed();
+            self.mark_snapshot_changed();
+        }
+        removed
+    }
+
     /// Evicts the specified clean entries by key (used for 75% high-watermark trim `[D1]`).
     pub(crate) fn evict_by_keys(
         &mut self,
@@ -681,6 +725,7 @@ mod tests {
             phys_ranges: Arc::from([(phys_start, len)]),
             width: 64,
             height: 64,
+            array_layers: 1,
             bpp_bytes: 4,
             layout: ResidentSurfaceLayout::Linear { pitch_bytes: 256 },
             sample_count: Maxwell3dSampleCount::S1,
@@ -711,6 +756,7 @@ mod tests {
             } else {
                 vk::Format::R8G8B8A8_UNORM
             },
+            supports_storage: !is_depth_stencil,
             current_layout: vk::ImageLayout::UNDEFINED,
             views: HashMap::new(),
             dirty_on_gpu,

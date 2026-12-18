@@ -1377,6 +1377,15 @@ impl<T, L> HostMemory<T, L> {
         self.write_epoch.load(Ordering::Acquire)
     }
 
+    /// Returns the monotonic write-epoch counter for 2 MiB physical region `region_idx`,
+    /// or `None` if `region_idx` is out of bounds.
+    #[must_use]
+    pub fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
+        self.region_write_epochs
+            .get(region_idx)
+            .map(|slot| slot.load(Ordering::Acquire))
+    }
+
     /// Returns a deterministic digest mixing the `Acquire`-loaded write epoch of each distinct
     /// 2 MiB physical DRAM region touched by `ranges` (`[O1]`) together with the coalesced
     /// `(paddr, len)` physical range identity (`#378 [D1/D2]`).

@@ -1436,7 +1436,10 @@ pub const fn map_tic_format_to_vk(
             if !srgb
                 && matches!(
                     (c0, c1),
-                    (ComponentType::Uint | ComponentType::Unorm, ComponentType::Unorm)
+                    (
+                        ComponentType::Uint | ComponentType::Unorm,
+                        ComponentType::Unorm
+                    )
                 ) =>
         {
             Ok(vk::Format::D32_SFLOAT)
@@ -1467,7 +1470,10 @@ pub const fn map_tic_format_to_vk(
             if !srgb
                 && matches!(
                     (c0, c1),
-                    (ComponentType::Unorm, ComponentType::Uint | ComponentType::Unorm)
+                    (
+                        ComponentType::Unorm,
+                        ComponentType::Uint | ComponentType::Unorm
+                    )
                 ) =>
         {
             Ok(vk::Format::D32_SFLOAT)
@@ -1596,9 +1602,7 @@ pub const fn is_bc_vk_format(format: vk::Format) -> bool {
 #[must_use]
 pub const fn tic_format_aspect(format: TextureFormat) -> vk::ImageAspectFlags {
     match format.raw() {
-        0x05 | 0x0D | 0x0E | 0x29 | 0x2A | 0x2B | 0x2F | 0x30 | 0x3A => {
-            vk::ImageAspectFlags::DEPTH
-        }
+        0x05 | 0x0D | 0x0E | 0x29 | 0x2A | 0x2B | 0x2F | 0x30 | 0x3A => vk::ImageAspectFlags::DEPTH,
         _ => vk::ImageAspectFlags::COLOR,
     }
 }
@@ -5693,9 +5697,7 @@ fn validate_storage_image_feature_gates(
             "Vulkan 1.0 shaderStorageImageWriteWithoutFormat required for formatless storage image write",
         ));
     }
-    if bindings
-        .iter()
-        .any(|s| s.format.needs_extended_formats())
+    if bindings.iter().any(|s| s.format.needs_extended_formats())
         && !limits.storage_image_extended_formats
     {
         return Err(E::MissingBaselineFeature(
@@ -12943,31 +12945,46 @@ impl Maxwell3dVkSession {
         {
             return Ok(None);
         }
-        if self
+        let src_resident = self
             .resident_surfaces
             .get(&req.src_key)
-            .is_some_and(|e| e.base_format != req.src_vk_format)
-            || self
-                .resident_surfaces
-                .get(&req.dst_key)
-                .is_some_and(|e| e.base_format != req.dst_vk_format)
-        {
+            .map(|e| e.base_format);
+        let dst_resident = self
+            .resident_surfaces
+            .get(&req.dst_key)
+            .map(|e| e.base_format);
+        let mismatch = src_resident.is_some_and(|f| f != req.src_vk_format)
+            || dst_resident.is_some_and(|f| f != req.dst_vk_format);
+        let raw_copy = mismatch
+            && resident_blit_is_raw_alias_copy(
+                &req.src_offsets,
+                &req.dst_offsets,
+                [
+                    (req.src_vk_format, src_resident),
+                    (req.dst_vk_format, dst_resident),
+                ],
+            );
+        let self_overlap = ranges_overlap(&req.src_key.phys_ranges, &req.dst_key.phys_ranges);
+        if mismatch && (!raw_copy || self_overlap) {
             return Ok(None);
         }
+        // A raw copy keeps each resident image in the format it was created with.
+        let src_format = src_resident.unwrap_or(req.src_vk_format);
+        let dst_format = dst_resident.unwrap_or(req.dst_vk_format);
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
         let protected_keys = [req.src_key.clone(), req.dst_key.clone()];
 
         self.ensure_resident_color_entry(
             &req.src_key,
-            req.src_vk_format,
+            src_format,
             req.src_packing_meta.clone(),
             req.initial_src.is_some(),
             &protected_keys,
         )?;
         self.ensure_resident_color_entry(
             &req.dst_key,
-            req.dst_vk_format,
+            dst_format,
             req.dst_packing_meta.clone(),
             req.initial_dst.is_some(),
             &protected_keys,
@@ -12999,7 +13016,6 @@ impl Maxwell3dVkSession {
             None
         };
 
-        let self_overlap = ranges_overlap(&req.src_key.phys_ranges, &req.dst_key.phys_ranges);
         let overlap_copy_img = if self_overlap {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let compat = compatible_formats_for(req.src_vk_format);
@@ -13171,6 +13187,33 @@ impl Maxwell3dVkSession {
             );
             dst_entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
 
+            if raw_copy {
+                let [s0, s1] = req.src_offsets;
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(COLOR_LAYERS)
+                    .src_offset(s0)
+                    .dst_subresource(COLOR_LAYERS)
+                    .dst_offset(req.dst_offsets[0])
+                    .extent(vk::Extent3D {
+                        width: s1.x.abs_diff(s0.x),
+                        height: s1.y.abs_diff(s0.y),
+                        depth: 1,
+                    })];
+                // SAFETY: `blit_src` is `TRANSFER_SRC_OPTIMAL`, `dst_entry.image` is
+                // `TRANSFER_DST_OPTIMAL`, both formats share one texel size (sRGB/UNORM aliases)
+                // and the region lies inside both images (same extent as the checked blit).
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        blit_src,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        dst_entry.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                return Ok(());
+            }
             let blit_region = [vk::ImageBlit::default()
                 .src_subresource(COLOR_LAYERS)
                 .src_offsets(req.src_offsets)
@@ -13632,6 +13675,30 @@ impl Drop for Maxwell3dVkSession {
             }
         }
     }
+}
+
+/// Whether a resident 2D blit whose resident images hold other formats of the same bit layout
+/// (sRGB/UNORM aliases) can run as a raw image copy. The 2D engine moves the bytes of a 1:1,
+/// unmirrored copy unchanged; a Vulkan blit would decode and re-encode sRGB instead.
+pub(crate) fn resident_blit_is_raw_alias_copy(
+    src_offsets: &[vk::Offset3D; 2],
+    dst_offsets: &[vk::Offset3D; 2],
+    formats: [(vk::Format, Option<vk::Format>); 2],
+) -> bool {
+    let [s0, s1] = src_offsets;
+    let [d0, d1] = dst_offsets;
+    let forward = s1.x > s0.x && s1.y > s0.y && d1.x > d0.x && d1.y > d0.y;
+    let same_extent =
+        s1.x.abs_diff(s0.x) == d1.x.abs_diff(d0.x) && s1.y.abs_diff(s0.y) == d1.y.abs_diff(d0.y);
+    let aliases = formats.iter().all(|&(requested, resident)| {
+        resident.is_none_or(|r| r == requested || compatible_formats_for(r).contains(&requested))
+    });
+    let (src_fmt, dst_fmt) = (
+        formats[0].1.unwrap_or(formats[0].0),
+        formats[1].1.unwrap_or(formats[1].0),
+    );
+    let one_texel_size = src_fmt == dst_fmt || compatible_formats_for(src_fmt).contains(&dst_fmt);
+    forward && same_extent && aliases && one_texel_size
 }
 
 #[cfg(test)]
@@ -21888,7 +21955,8 @@ mod tests {
 
         let mut ext_fmt = fs_b;
         ext_fmt.format = StorageImageFormat::R8ui;
-        let ext_specs = merge_storage_image_bindings(&[(ShaderStage::Fragment, &[ext_fmt])]).unwrap();
+        let ext_specs =
+            merge_storage_image_bindings(&[(ShaderStage::Fragment, &[ext_fmt])]).unwrap();
         let mut lim_no_ext = test_device_limits();
         lim_no_ext.storage_image_extended_formats = false;
         assert!(validate_storage_image_feature_gates(&ext_specs, &lim_no_ext).is_err());

@@ -6689,10 +6689,21 @@ impl VkMaxwell3dSink {
         let mut snapshots = self.query_resident_surfaces(&target)?;
         let distinct_overlap =
             src_key != dst_key && ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges);
-        let format_mismatch = snapshots.iter().any(|s| {
-            (s.key == src_key && s.base_format != src_vk_format)
-                || (s.key == dst_key && s.base_format != dst_vk_format)
-        });
+        let resident_format = |key: &ResidentSurfaceKey| {
+            snapshots
+                .iter()
+                .find(|s| &s.key == key)
+                .map(|s| s.base_format)
+        };
+        let (src_resident, dst_resident) = (resident_format(&src_key), resident_format(&dst_key));
+        // A 1:1 copy between sRGB/UNORM aliases stays resident as a raw image copy.
+        let format_mismatch = (src_resident.is_some_and(|f| f != src_vk_format)
+            || dst_resident.is_some_and(|f| f != dst_vk_format))
+            && !crate::maxwell_3d::resident_blit_is_raw_alias_copy(
+                &src_offsets,
+                &dst_offsets,
+                [(src_vk_format, src_resident), (dst_vk_format, dst_resident)],
+            );
         if distinct_overlap || format_mismatch {
             let mut overlap_phys = Vec::with_capacity(
                 src_key
@@ -29844,7 +29855,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_blit_2d_srgb_unorm_format_mismatch_preserves_exact_bytes() {
+    fn resident_blit_2d_srgb_unorm_alias_copy_stays_on_gpu_with_exact_bytes() {
         use viberden_gpu_core::maxwell::{
             Fermi2dFilter, Fermi2dOperation, Fermi2dOrigin, Fermi2dRect, Fermi2dSurface,
             Fermi2dSurfaceLayout, Maxwell2dBlitOp,
@@ -29916,8 +29927,8 @@ mod tests {
             residency_mode: viberden_policy::GpuResidencyMode::Resident,
             ..VkMaxwell3dSinkConfig::default()
         });
-        // Direction 1: sRGB RT (0xD6) -> UNORM 2D blit (0xD5) must fall back so vkCmdBlitImage does
-        // not apply sRGB->linear conversion.
+        // Direction 1: sRGB RT (0xD6) read by a 1:1 UNORM 2D copy (0xD5): the 2D engine moves the
+        // bytes, so the resident path copies the image raw instead of a converting vkCmdBlitImage.
         sink.clear(&make_clear(rt_srgb_va, 0xD6, true), &mut bus)
             .unwrap();
         let blit_srgb_to_unorm = Maxwell2dBlitOp {
@@ -29939,12 +29950,11 @@ mod tests {
             dv_dy: 1 << 32,
         };
         assert!(
-            !sink
-                .try_resident_blit_2d(&blit_srgb_to_unorm, &mut bus)
+            sink.try_resident_blit_2d(&blit_srgb_to_unorm, &mut bus)
                 .unwrap()
         );
 
-        // Direction 2: UNORM RT (0xD5) -> sRGB 2D blit (0xD6) must also fall back.
+        // Direction 2: UNORM RT (0xD5) read by a 1:1 sRGB 2D copy (0xD6).
         sink.clear(&make_clear(rt_unorm_va, 0xD5, false), &mut bus)
             .unwrap();
         let blit_unorm_to_srgb = Maxwell2dBlitOp {
@@ -29953,19 +29963,31 @@ mod tests {
             ..blit_srgb_to_unorm
         };
         assert!(
-            !sink
-                .try_resident_blit_2d(&blit_unorm_to_srgb, &mut bus)
+            sink.try_resident_blit_2d(&blit_unorm_to_srgb, &mut bus)
                 .unwrap()
         );
-        assert_eq!(sink.resident_2d_blits(), 0);
-        let mut srgb_landed = [0u8; 4];
-        let mut unorm_landed = [0u8; 4];
-        bus.read_gpu(GpuVAddr::new(rt_srgb_va), &mut srgb_landed)
+        assert_eq!(sink.resident_2d_blits(), 2);
+        sink.land_handle()
+            .land_all_dirty_surfaces(&mut bus)
             .unwrap();
-        bus.read_gpu(GpuVAddr::new(rt_unorm_va), &mut unorm_landed)
+        let mut srgb_rt = [0u8; 4];
+        let mut unorm_copy = [0u8; 4];
+        let mut unorm_rt = [0u8; 4];
+        let mut srgb_copy = [0u8; 4];
+        bus.read_gpu(GpuVAddr::new(rt_srgb_va), &mut srgb_rt)
             .unwrap();
-        assert!(srgb_landed[0] > 170);
-        assert_eq!(unorm_landed[0], 128);
+        bus.read_gpu(GpuVAddr::new(dst_unorm_va), &mut unorm_copy)
+            .unwrap();
+        bus.read_gpu(GpuVAddr::new(rt_unorm_va), &mut unorm_rt)
+            .unwrap();
+        bus.read_gpu(GpuVAddr::new(dst_srgb_va), &mut srgb_copy)
+            .unwrap();
+        // sRGB-encoded 0.5 is 188; a converting blit would store 128 in the UNORM copy.
+        assert!(srgb_rt[0] > 170);
+        assert_eq!(unorm_copy, srgb_rt);
+        // UNORM8 of 0.5 may round either way (Vulkan conversion precision).
+        assert!((127..=128).contains(&unorm_rt[0]));
+        assert_eq!(srgb_copy, unorm_rt);
         assert_eq!(sink.finish().unwrap().error_count, 0);
     }
 

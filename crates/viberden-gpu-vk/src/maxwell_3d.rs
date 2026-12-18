@@ -1718,7 +1718,7 @@ impl PipelineCacheIdentity {
 const PIPELINE_CACHE_DISK_MAGIC: [u8; 8] = *b"VBPCA001";
 const PIPELINE_CACHE_DISK_HEADER_LEN: usize = 48;
 /// Maximum persisted `VkPipelineCache` driver payload size accepted from disk (`64 MiB`, `#322 [B2]`).
-pub const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PIPELINE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Deterministic 64-bit FNV-1a content hash used for disk cache checksums and GPU decode caches.
 #[must_use]
@@ -5933,12 +5933,14 @@ pub(crate) enum ResidentTexSource {
         aspect: vk::ImageAspectFlags,
         swizzle: [vk::ComponentSwizzle; 4],
     },
-    /// Bound as an active write target of this draw: copy GPU-to-GPU via `vkCmdCopyImage` first.
+    /// Bound as an active write target of this draw (or cropped to logical GOB-unaligned width):
+    /// copy GPU-to-GPU via `vkCmdCopyImage` first.
     FeedbackCopy {
         surface_key: ResidentSurfaceKey,
         vk_format: vk::Format,
         aspect: vk::ImageAspectFlags,
         swizzle: [vk::ComponentSwizzle; 4],
+        copy_extent: Option<(u32, u32)>,
     },
 }
 
@@ -6074,6 +6076,8 @@ pub(crate) struct HeapDrawInput<'a> {
     pub(crate) resident_bindings: Vec<ResidentTexBinding>,
     /// Samplers by TSC index.
     pub(crate) samplers: &'a [(u32, Maxwell3dSamplerConfig)],
+    /// When true, only `resident_bindings` are patched on top of the existing heap state.
+    pub(crate) resident_only: bool,
 }
 
 impl HeapDrawInput<'_> {
@@ -6368,7 +6372,7 @@ const fn finished_err() -> E {
     vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
 }
 
-const MAX_RESIDENT_SAMPLERS: usize = 512;
+const MAX_RESIDENT_SAMPLERS: usize = 3500;
 
 struct SamplerCacheEntry {
     sampler: vk::Sampler,
@@ -6380,6 +6384,7 @@ enum LastPresentedSource {
     None,
     Resident {
         key: ResidentSurfaceKey,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
     },
     CpuFallback {
@@ -6422,6 +6427,19 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) vk_bindless_flushes: AtomicU64,
     pub(crate) vk_land_ns: AtomicU64,
     pub(crate) vk_land_calls: AtomicU64,
+    pub(crate) heap_hits: AtomicU64,
+    pub(crate) heap_res_hits: AtomicU64,
+    pub(crate) heap_misses_mirror: AtomicU64,
+    pub(crate) heap_misses_tic: AtomicU64,
+    pub(crate) heap_misses_watch: AtomicU64,
+    pub(crate) heap_misses_other: AtomicU64,
+    pub(crate) ssbo_ro_hits: AtomicU64,
+    pub(crate) ssbo_ro_misses: AtomicU64,
+    pub(crate) ssbo_rw_count: AtomicU64,
+    pub(crate) land_pre_calls: AtomicU64,
+    pub(crate) land_tic_calls: AtomicU64,
+    pub(crate) land_rblit_calls: AtomicU64,
+    pub(crate) land_bus_calls: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -6463,6 +6481,19 @@ impl Vk3dPerfAtomics {
             vk_bindless_flushes: self.vk_bindless_flushes.load(Ordering::Relaxed),
             vk_land_ns: self.vk_land_ns.load(Ordering::Relaxed),
             vk_land_calls: self.vk_land_calls.load(Ordering::Relaxed),
+            heap_hits: self.heap_hits.load(Ordering::Relaxed),
+            heap_res_hits: self.heap_res_hits.load(Ordering::Relaxed),
+            heap_misses_mirror: self.heap_misses_mirror.load(Ordering::Relaxed),
+            heap_misses_tic: self.heap_misses_tic.load(Ordering::Relaxed),
+            heap_misses_watch: self.heap_misses_watch.load(Ordering::Relaxed),
+            heap_misses_other: self.heap_misses_other.load(Ordering::Relaxed),
+            ssbo_ro_hits: self.ssbo_ro_hits.load(Ordering::Relaxed),
+            ssbo_ro_misses: self.ssbo_ro_misses.load(Ordering::Relaxed),
+            ssbo_rw_count: self.ssbo_rw_count.load(Ordering::Relaxed),
+            land_pre_calls: self.land_pre_calls.load(Ordering::Relaxed),
+            land_tic_calls: self.land_tic_calls.load(Ordering::Relaxed),
+            land_rblit_calls: self.land_rblit_calls.load(Ordering::Relaxed),
+            land_bus_calls: self.land_bus_calls.load(Ordering::Relaxed),
         }
     }
 }
@@ -6501,6 +6532,19 @@ pub struct Vk3dPerfSnapshot {
     pub vk_bindless_flushes: u64,
     pub vk_land_ns: u64,
     pub vk_land_calls: u64,
+    pub heap_hits: u64,
+    pub heap_res_hits: u64,
+    pub heap_misses_mirror: u64,
+    pub heap_misses_tic: u64,
+    pub heap_misses_watch: u64,
+    pub heap_misses_other: u64,
+    pub ssbo_ro_hits: u64,
+    pub ssbo_ro_misses: u64,
+    pub ssbo_rw_count: u64,
+    pub land_pre_calls: u64,
+    pub land_tic_calls: u64,
+    pub land_rblit_calls: u64,
+    pub land_bus_calls: u64,
 }
 
 pub struct Maxwell3dVkSession {
@@ -6758,6 +6802,9 @@ impl Maxwell3dVkSession {
         );
         let mut format_blend_cache = HashMap::new();
         format_blend_cache.insert(target.vk_format, target.supports_blend);
+        let device_local_bytes = context
+            .handles()
+            .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties));
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -6782,7 +6829,7 @@ impl Maxwell3dVkSession {
             resident_ssbos: ResidentSsboBuffers::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
-            resident_surfaces: ResidentSurfaceTable::default(),
+            resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             format_blend_cache,
             unkeyed_texture_seq: 0,
             sampler_cache: HashMap::new(),
@@ -7753,45 +7800,78 @@ impl Maxwell3dVkSession {
         let t0 = Instant::now();
         self.ensure_bindless_heap()?;
         if let Some(input) = input {
-            let mut images = Vec::with_capacity(
-                input
-                    .textures
-                    .len()
-                    .saturating_add(input.resident_bindings.len()),
-            );
-            for &(tic, binding) in &input.bindings() {
-                if let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, tic)) {
-                    images.push(HeapImageSlot {
-                        tic,
-                        binding,
-                        view: b.view,
-                        layout: b.layout,
-                    });
+            if input.resident_only {
+                let mut updates = Vec::with_capacity(input.resident_bindings.len());
+                for r in &input.resident_bindings {
+                    if let Some(binding) =
+                        crate::bindless_heap::heap_binding_for_view_type(r.view_type)
+                        && let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, r.slot))
+                    {
+                        updates.push(HeapImageSlot {
+                            tic: r.slot,
+                            binding,
+                            view: b.view,
+                            layout: b.layout,
+                        });
+                    }
                 }
+                let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
+                let diff = heap.diff_patch_images(&updates);
+                if !diff.is_empty() && heap.used_in_pending {
+                    self.flush_pending_batch()?;
+                    self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
+                    self.perf
+                        .vk_bindless_flushes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.bindless_heap_writes = self
+                    .bindless_heap_writes
+                    .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                heap.apply_patch_images(dev, &diff, &updates);
+            } else {
+                let mut images = Vec::with_capacity(
+                    input
+                        .textures
+                        .len()
+                        .saturating_add(input.resident_bindings.len()),
+                );
+                for &(tic, binding) in &input.bindings() {
+                    if let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, tic)) {
+                        images.push(HeapImageSlot {
+                            tic,
+                            binding,
+                            view: b.view,
+                            layout: b.layout,
+                        });
+                    }
+                }
+                let mut samplers = Vec::with_capacity(input.samplers.len());
+                for &(tsc, cfg) in input.samplers {
+                    let sampler = self.get_or_create_sampler(cfg)?;
+                    self.heap_sampler_pins.insert(sampler);
+                    samplers.push((tsc, sampler));
+                }
+                let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
+                let diff = heap.diff(&images, &samplers);
+                if !diff.is_empty() && heap.used_in_pending {
+                    self.flush_pending_batch()?;
+                    self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
+                    self.perf
+                        .vk_bindless_flushes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                self.bindless_heap_writes = self
+                    .bindless_heap_writes
+                    .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                heap.apply(dev, &diff, &images, &samplers);
+                self.heap_sampler_pins = samplers.iter().map(|&(_, s)| s).collect();
             }
-            let mut samplers = Vec::with_capacity(input.samplers.len());
-            for &(tsc, cfg) in input.samplers {
-                let sampler = self.get_or_create_sampler(cfg)?;
-                self.heap_sampler_pins.insert(sampler);
-                samplers.push((tsc, sampler));
-            }
-            let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
-            let diff = heap.diff(&images, &samplers);
-            if !diff.is_empty() && heap.used_in_pending {
-                self.flush_pending_batch()?;
-                self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
-                self.perf
-                    .vk_bindless_flushes
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            self.bindless_heap_writes = self
-                .bindless_heap_writes
-                .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-            heap.apply(dev, &diff, &images, &samplers);
-            self.heap_sampler_pins = samplers.iter().map(|&(_, s)| s).collect();
         }
         let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
         heap.used_in_pending = true;
@@ -10026,7 +10106,9 @@ impl Maxwell3dVkSession {
     ) -> Res<Vec<FusedTexUpload>> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut uploads = Vec::new();
-        if let Some(heap) = heap {
+        if let Some(heap) = heap
+            && !heap.resident_only
+        {
             self.retain_heap_bound_textures(heap);
         }
         // Heap textures validate like a fragment slot and bind under `(HEAP_BIND_STAGE, tic)`.
@@ -11413,6 +11495,7 @@ impl Maxwell3dVkSession {
     fn present_resident_by_key(
         &mut self,
         key: &ResidentSurfaceKey,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
         params_override: Option<WindowSwapchainParams>,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
@@ -11455,6 +11538,7 @@ impl Maxwell3dVkSession {
                 &mut layout,
                 w,
                 h,
+                crop,
                 flip_v,
                 screenshot_out,
             )
@@ -11466,6 +11550,7 @@ impl Maxwell3dVkSession {
                 &mut layout,
                 w,
                 h,
+                crop,
                 flip_v,
                 screenshot_out,
             )
@@ -11485,6 +11570,7 @@ impl Maxwell3dVkSession {
         phys_ranges: &[(u64, u64)],
         width: u32,
         height: u32,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
     ) -> Res<bool> {
         if self.swapchain.is_none() {
@@ -11497,9 +11583,9 @@ impl Maxwell3dVkSession {
         else {
             return Ok(false);
         };
-        let presented = self.present_resident_by_key(&key, flip_v, None, None)?;
+        let presented = self.present_resident_by_key(&key, crop, flip_v, None, None)?;
         if presented {
-            self.last_presented = LastPresentedSource::Resident { key, flip_v };
+            self.last_presented = LastPresentedSource::Resident { key, crop, flip_v };
         }
         Ok(presented)
     }
@@ -11529,7 +11615,7 @@ impl Maxwell3dVkSession {
         }
         match self.last_presented.clone() {
             LastPresentedSource::None => Ok(false),
-            LastPresentedSource::Resident { key, flip_v } => {
+            LastPresentedSource::Resident { key, crop, flip_v } => {
                 if self.resident_surfaces.get(&key).is_some() {
                     let params = {
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -11542,7 +11628,7 @@ impl Maxwell3dVkSession {
                     let Some(params) = params else {
                         return Ok(false);
                     };
-                    return self.present_resident_by_key(&key, flip_v, Some(params), None);
+                    return self.present_resident_by_key(&key, crop, flip_v, Some(params), None);
                 }
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let sc = self
@@ -11574,7 +11660,7 @@ impl Maxwell3dVkSession {
                     "no_presented_frame_for_screenshot",
                 ));
             }
-            LastPresentedSource::Resident { key, flip_v } => {
+            LastPresentedSource::Resident { key, crop, flip_v } => {
                 if self.resident_surfaces.get(&key).is_some() {
                     let params = {
                         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -11587,6 +11673,7 @@ impl Maxwell3dVkSession {
                     if let Some(params) = params {
                         let _ = self.present_resident_by_key(
                             &key,
+                            crop,
                             flip_v,
                             Some(params),
                             Some(&mut shot),
@@ -12527,6 +12614,7 @@ impl Maxwell3dVkSession {
                     vk_format,
                     aspect,
                     swizzle,
+                    copy_extent,
                 } => {
                     let (src_w, src_h, base_format, sample_count, aspect_all) = {
                         let entry = self
@@ -12542,9 +12630,12 @@ impl Maxwell3dVkSession {
                         } else {
                             vk::ImageAspectFlags::COLOR
                         };
+                        let (cw, ch) = copy_extent.map_or((entry.key.width, entry.key.height), |(w, h)| {
+                            (w.min(entry.key.width).max(1), h.min(entry.key.height).max(1))
+                        });
                         (
-                            entry.key.width,
-                            entry.key.height,
+                            cw,
+                            ch,
                             entry.base_format,
                             entry.key.sample_count.to_vk(),
                             a,
@@ -13254,26 +13345,87 @@ impl Maxwell3dVkSession {
             return Ok(None);
         }
         // A raw copy keeps each resident image in the format it was created with.
+        let is_depth_copy = req.src_key.is_depth_stencil && req.dst_key.is_depth_stencil;
+        let is_depth_to_r32_copy = req.src_key.is_depth_stencil
+            && !req.dst_key.is_depth_stencil
+            && req.dst_vk_format == vk::Format::R32_SFLOAT;
         let src_format = src_resident.unwrap_or(req.src_vk_format);
         let dst_format = dst_resident.unwrap_or(req.dst_vk_format);
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
         let protected_keys = [req.src_key.clone(), req.dst_key.clone()];
 
-        self.ensure_resident_color_entry(
-            &req.src_key,
-            src_format,
-            req.src_packing_meta.clone(),
-            req.initial_src.is_some(),
-            &protected_keys,
-        )?;
-        self.ensure_resident_color_entry(
-            &req.dst_key,
-            dst_format,
-            req.dst_packing_meta.clone(),
-            req.initial_dst.is_some(),
-            &protected_keys,
-        )?;
+        if is_depth_copy {
+            let depth_fmt = MaxwellDepthFormat::D32SfloatS8Uint;
+            self.ensure_resident_zeta_entry(
+                &req.src_key,
+                depth_fmt,
+                req.src_packing_meta.clone(),
+                req.initial_src.is_some(),
+                &protected_keys,
+            )?;
+            self.ensure_resident_zeta_entry(
+                &req.dst_key,
+                depth_fmt,
+                req.dst_packing_meta.clone(),
+                req.initial_dst.is_some(),
+                &protected_keys,
+            )?;
+        } else if is_depth_to_r32_copy {
+            let depth_fmt = MaxwellDepthFormat::D32SfloatS8Uint;
+            self.ensure_resident_zeta_entry(
+                &req.src_key,
+                depth_fmt,
+                req.src_packing_meta.clone(),
+                req.initial_src.is_some(),
+                &protected_keys,
+            )?;
+            self.ensure_resident_color_entry(
+                &req.dst_key,
+                dst_format,
+                req.dst_packing_meta.clone(),
+                req.initial_dst.is_some(),
+                &protected_keys,
+            )?;
+        } else {
+            self.ensure_resident_color_entry(
+                &req.src_key,
+                src_format,
+                req.src_packing_meta.clone(),
+                req.initial_src.is_some(),
+                &protected_keys,
+            )?;
+            self.ensure_resident_color_entry(
+                &req.dst_key,
+                dst_format,
+                req.dst_packing_meta.clone(),
+                req.initial_dst.is_some(),
+                &protected_keys,
+            )?;
+        }
+
+        let depth_to_r32_buf = if is_depth_to_r32_copy {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let [s0, s1] = req.src_offsets;
+            let copy_w = s1.x.abs_diff(s0.x);
+            let copy_h = s1.y.abs_diff(s0.y);
+            let buf_bytes = u64::from(copy_w)
+                .saturating_mul(u64::from(copy_h))
+                .saturating_mul(4)
+                .max(4);
+            let buf = VkBufferEntry::create(
+                ctx,
+                buf_bytes,
+                BufUse::TRANSFER_DST.bitor(BufUse::TRANSFER_SRC),
+                Mpf::DEVICE_LOCAL,
+                false,
+            )?;
+            let vk_buf = buf.buffer;
+            transient.owned_buffers.push(buf);
+            Some(vk_buf)
+        } else {
+            None
+        };
 
         let src_upload_buf = if let Some(pixels) = req.initial_src {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -13301,7 +13453,7 @@ impl Maxwell3dVkSession {
             None
         };
 
-        let overlap_copy_img = if self_overlap {
+        let overlap_copy_img = if self_overlap && !is_depth_copy && !is_depth_to_r32_copy {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let compat = compatible_formats_for(req.src_vk_format);
             let (img, mem) = create_2d_image_mutable_with_formats(
@@ -13325,6 +13477,161 @@ impl Maxwell3dVkSession {
         let rec_res = (|| -> Res<()> {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
+
+            if is_depth_copy {
+                let src_aspect_all = if src_format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                };
+                let src_img = {
+                    let src_entry = self
+                        .resident_surfaces
+                        .get_mut(&req.src_key)
+                        .ok_or_else(finished_err)?;
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        src_entry.image,
+                        src_aspect_all,
+                        src_entry.current_layout,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                    );
+                    src_entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                    src_entry.image
+                };
+                let dst_entry = self
+                    .resident_surfaces
+                    .get_mut(&req.dst_key)
+                    .ok_or_else(finished_err)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    dst_entry.image,
+                    src_aspect_all,
+                    dst_entry.current_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                dst_entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+                let depth_layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let [s0, s1] = req.src_offsets;
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(depth_layers)
+                    .src_offset(s0)
+                    .dst_subresource(depth_layers)
+                    .dst_offset(req.dst_offsets[0])
+                    .extent(vk::Extent3D {
+                        width: s1.x.abs_diff(s0.x),
+                        height: s1.y.abs_diff(s0.y),
+                        depth: 1,
+                    })];
+                // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL`, `dst_entry.image` is
+                // `TRANSFER_DST_OPTIMAL`, both share the same depth format and 1:1 extent.
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        src_img,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        dst_entry.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                return Ok(());
+            }
+
+            if let Some(scratch_buf) = depth_to_r32_buf {
+                let src_aspect_all = if src_format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                };
+                let src_img = {
+                    let src_entry = self
+                        .resident_surfaces
+                        .get_mut(&req.src_key)
+                        .ok_or_else(finished_err)?;
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        src_entry.image,
+                        src_aspect_all,
+                        src_entry.current_layout,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                    );
+                    src_entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                    src_entry.image
+                };
+                let dst_entry = self
+                    .resident_surfaces
+                    .get_mut(&req.dst_key)
+                    .ok_or_else(finished_err)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    dst_entry.image,
+                    vk::ImageAspectFlags::COLOR,
+                    dst_entry.current_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                dst_entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
+                let [s0, s1] = req.src_offsets;
+                let extent = vk::Extent3D {
+                    width: s1.x.abs_diff(s0.x),
+                    height: s1.y.abs_diff(s0.y),
+                    depth: 1,
+                };
+                let depth_layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let to_buf = [vk::BufferImageCopy::default()
+                    .image_subresource(depth_layers)
+                    .image_offset(s0)
+                    .image_extent(extent)];
+                let from_buf = [vk::BufferImageCopy::default()
+                    .image_subresource(COLOR_LAYERS)
+                    .image_offset(req.dst_offsets[0])
+                    .image_extent(extent)];
+                let xfer_barrier = vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                // SAFETY: `src_img` is `TRANSFER_SRC_OPTIMAL`, `dst_entry.image` is
+                // `TRANSFER_DST_OPTIMAL`, and `scratch_buf` holds `width * height * 4` bytes.
+                unsafe {
+                    dev.cmd_copy_image_to_buffer(
+                        cb,
+                        src_img,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        scratch_buf,
+                        &to_buf,
+                    );
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&xfer_barrier),
+                        &[],
+                        &[],
+                    );
+                    dev.cmd_copy_buffer_to_image(
+                        cb,
+                        scratch_buf,
+                        dst_entry.image,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &from_buf,
+                    );
+                }
+                return Ok(());
+            }
 
             if let Some(buf) = src_upload_buf {
                 let entry = self

@@ -52,7 +52,7 @@ const MAX_BLOCK_LOG2: u8 = 5;
 /// Default maximum pushbuffer words fetched for a single GPFIFO entry (`256 KiB`).
 pub const DEFAULT_MAX_GPFIFO_ENTRY_WORDS: usize = 65_536;
 /// Default maximum working buffer size in bytes for a single surface/transfer (`32 MiB`).
-pub const DEFAULT_MAX_SURFACE_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Error returned by [`MaxwellChannelExecutor`] on malformed guest input, unmapped GPU VA,
 /// unsupported operation, or exceeded resource ceiling.
@@ -384,6 +384,16 @@ pub trait GpuMemoryBus {
         stamps: &[(PageIndex, ContentEpoch)],
     ) -> bool {
         self.validate_gpu_page_epochs(stamps)
+    }
+
+    /// Populates `out_dirty_pages` with any physical pages in `stamps` whose epoch or producer
+    /// state changed. Returns `false` when unsupported (caller must fall back to full refresh).
+    fn find_dirty_gpu_pages(
+        &self,
+        _stamps: &[(PageIndex, ContentEpoch)],
+        _out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        false
     }
 
     /// Resolves `[gpu_va, gpu_va + len)` into ordered non-empty physical `(paddr, len)` intervals.

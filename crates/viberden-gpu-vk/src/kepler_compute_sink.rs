@@ -40,13 +40,13 @@ use crate::maxwell_3d::{
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
-    ShaderDumpTarget, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc, TicDecodedData,
-    build_sampler_from_tsc, check_surface_limit, compute_block_linear_mip_layout,
+    ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc,
+    TicDecodedData, build_sampler_from_tsc, check_surface_limit, compute_block_linear_mip_layout,
     decode_tic_metadata_only, fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles,
-    fetch_stage_ssbos, find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
-    format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
-    record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
-    trim_overcap_ssbo_cluster_tails,
+    fetch_stage_ssbos_with_cache, find_overlapping_writable_alias_pair, fnv1a64,
+    for_each_changed_byte_span, format_tic_unmapped_diagnostic,
+    read_tic_texture_data_with_gob_swap_diag, record_ssbo_alias_reject, retarget_decoded_texture,
+    span_to_gpu_range, tic_format_info, trim_overcap_ssbo_cluster_tails,
 };
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
@@ -57,7 +57,7 @@ use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
 use crate::shaders::validate_spirv_words;
 
 const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
-const MAX_CACHED_COMPUTE_PIPELINES: usize = 256;
+const MAX_CACHED_COMPUTE_PIPELINES: usize = 4096;
 
 // Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
 // HOST_VISIBLE (0x2) | HOST_COHERENT (0x4) = 0x6
@@ -2435,11 +2435,12 @@ impl ComputeWorker {
         if let Some(entry) = self.pipelines.get(&key) {
             return Ok((entry.set_layout, entry.pipeline_layout, entry.pipeline));
         }
-        if self.pipelines.len() >= MAX_CACHED_COMPUTE_PIPELINES {
+        if self.pipelines.len() >= MAX_CACHED_COMPUTE_PIPELINES
+            && let Some(evict_key) = self.pipelines.keys().next().cloned()
+            && let Some(entry) = self.pipelines.remove(&evict_key)
+        {
             let (_, dev) = dev_handles(&self.ctx)?;
-            for (_, entry) in self.pipelines.drain() {
-                entry.destroy(dev);
-            }
+            entry.destroy(dev);
         }
         let created = create_compute_pipeline(&self.ctx, spirv, bindings)?;
         let out = (
@@ -3141,7 +3142,7 @@ impl ComputeWorker {
     }
 }
 
-const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 256;
+const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ComputeTranslateCacheKey {
@@ -3191,6 +3192,7 @@ pub struct VkKeplerComputeSink {
     dispatches_executed: u64,
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
+    ssbo_content_cache: SsboContentCache,
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     translation_cache:
@@ -3252,6 +3254,7 @@ impl VkKeplerComputeSink {
             dispatches_executed: 0,
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
+            ssbo_content_cache: SsboContentCache::default(),
             null_texture_bindings: 0,
             zero_cbuf_bindings: 0,
             translation_cache: HashMap::new(),
@@ -3775,13 +3778,14 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .translate_config
             .device_caps
             .effective_ssbo_offset_align();
-        let ssbo_fetch_res = fetch_stage_ssbos(
+        let ssbo_fetch_res = fetch_stage_ssbos_with_cache(
             ShaderStage::Compute,
             &tr.resources.ssbos,
             &cbufs,
             align,
             bus,
             &mut ssbo_acc,
+            &mut self.ssbo_content_cache,
         );
         self.ssbo_probed_bytes = self.ssbo_probed_bytes.saturating_add(ssbo_acc.probed_bytes);
         ssbo_fetch_res?;

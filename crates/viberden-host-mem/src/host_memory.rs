@@ -1488,6 +1488,29 @@ impl<T, L> HostMemory<T, L> {
         })
     }
 
+    /// Appends every `(page, expected_epoch)` in `stamps` whose current epoch or producer state
+    /// no longer matches into `out_dirty_pages`. Returns `false` if the gate is poisoned.
+    pub fn find_dirty_physical_pages(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        let Ok(state) = self.lock_gate() else {
+            return false;
+        };
+        for &(page, expected_epoch) in stamps {
+            let clean = state.ledger.page_snapshot(page).is_ok_and(|snap| {
+                snap.content_epoch == expected_epoch
+                    && !snap.has_any_producer()
+                    && !snap.protection_state.is_producer_or_landing()
+            });
+            if !clean {
+                out_dirty_pages.push(page);
+            }
+        }
+        true
+    }
+
     /// Returns a lock-free snapshot of all [`HostMemoryCounters`].
     #[must_use]
     pub fn counters(&self) -> HostMemoryCounters {

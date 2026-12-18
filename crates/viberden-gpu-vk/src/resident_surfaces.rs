@@ -22,10 +22,10 @@ use crate::maxwell_3d_state::Maxwell3dSampleCount;
 
 type Res<T> = Result<T, E>;
 
-/// Maximum resident surface memory budget (256 MiB).
-pub(crate) const RESIDENT_SURFACE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Default resident surface memory budget when device VRAM size is unknown (1 GiB).
+pub(crate) const RESIDENT_SURFACE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 /// Maximum number of resident surfaces tracked simultaneously.
-pub(crate) const RESIDENT_SURFACE_MAX_ENTRIES: usize = 128;
+pub(crate) const RESIDENT_SURFACE_MAX_ENTRIES: usize = 2048;
 
 /// Guest memory layout metadata for a resident surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -216,6 +216,8 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct DirtySurfaceIndex {
     count: AtomicU64,
+    min_start: AtomicU64,
+    max_end: AtomicU64,
     /// Sorted and disjoint, see [`normalize_phys_ranges`].
     ranges: Mutex<Vec<(u64, u64)>>,
 }
@@ -234,6 +236,12 @@ impl DirtySurfaceIndex {
             guard.extend_from_slice(&key.phys_ranges);
         }
         normalize_phys_ranges(&mut guard);
+        let (min_s, max_e) = match (guard.first(), guard.last()) {
+            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+            _ => (u64::MAX, 0),
+        };
+        self.min_start.store(min_s, Ordering::Release);
+        self.max_end.store(max_e, Ordering::Release);
         self.count.store(count, Ordering::Release);
     }
 
@@ -243,6 +251,14 @@ impl DirtySurfaceIndex {
 
     pub(crate) fn overlaps(&self, ranges: &[(u64, u64)]) -> bool {
         if self.count() == 0 {
+            return false;
+        }
+        let min_s = self.min_start.load(Ordering::Acquire);
+        let max_e = self.max_end.load(Ordering::Acquire);
+        let any_in_bbox = ranges.iter().any(|&(start, len)| {
+            len > 0 && start < max_e && start.saturating_add(len) > min_s
+        });
+        if !any_in_bbox {
             return false;
         }
         let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
@@ -347,6 +363,13 @@ impl Default for ResidentSurfaceTable {
 }
 
 impl ResidentSurfaceTable {
+    #[must_use]
+    pub(crate) fn from_device_local(device_local_bytes: u64) -> Self {
+        let budget = crate::cache_budget::CacheBudget::from_device_local(device_local_bytes);
+        let max_bytes = usize::try_from(budget.expected).unwrap_or(RESIDENT_SURFACE_MAX_BYTES);
+        Self::with_limits(max_bytes, RESIDENT_SURFACE_MAX_ENTRIES)
+    }
+
     #[must_use]
     pub(crate) fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
         Self {

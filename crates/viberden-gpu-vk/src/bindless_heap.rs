@@ -344,6 +344,76 @@ impl BindlessHeap {
         self.samplers.extend_from_slice(samplers);
     }
 
+    /// Descriptor writes patching only the image slots in `updates` (keeping all other image
+    /// and sampler slots intact).
+    pub(crate) fn diff_patch_images(&self, updates: &[HeapImageSlot]) -> HeapDiff {
+        let mut out = HeapDiff::default();
+        for &u in updates {
+            match self.images.binary_search_by_key(&u.tic, |s| s.tic) {
+                Ok(idx) => {
+                    if let Some(&c) = self.images.get(idx)
+                        && c != u
+                    {
+                        if c.binding != u.binding {
+                            out.images.push(self.cleared(&c));
+                        }
+                        out.images.push(u);
+                    }
+                }
+                Err(_) => {
+                    out.images.push(u);
+                }
+            }
+        }
+        out
+    }
+
+    /// Writes `diff` and patches `updates` into the tracked image table.
+    pub(crate) fn apply_patch_images(
+        &mut self,
+        dev: &ash::Device,
+        diff: &HeapDiff,
+        updates: &[HeapImageSlot],
+    ) {
+        if !diff.is_empty() {
+            let infos: Vec<vk::DescriptorImageInfo> = diff
+                .images
+                .iter()
+                .map(|s| {
+                    vk::DescriptorImageInfo::default()
+                        .image_view(s.view)
+                        .image_layout(s.layout)
+                })
+                .collect();
+            let mut writes = Vec::with_capacity(infos.len());
+            for (slot, info) in diff.images.iter().zip(&infos) {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(slot.binding)
+                        .dst_array_element(slot.tic)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            // SAFETY: no pending command buffer bound the set (caller flushed); every view in
+            // `diff` is live.
+            unsafe { dev.update_descriptor_sets(&writes, &[]) };
+        }
+        for &u in updates {
+            match self.images.binary_search_by_key(&u.tic, |s| s.tic) {
+                Ok(idx) => {
+                    if let Some(slot) = self.images.get_mut(idx) {
+                        *slot = u;
+                    }
+                }
+                Err(idx) => {
+                    self.images.insert(idx, u);
+                }
+            }
+        }
+    }
+
     /// Destroys the set's pool and layout; the null views/sampler belong to the caller.
     pub(crate) fn destroy(&self, dev: &ash::Device) {
         // SAFETY: the caller waited for the device; nothing references the pool or layout.

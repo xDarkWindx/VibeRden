@@ -1089,10 +1089,11 @@ impl CliGpuMemoryBus<'_> {
         gpu_va: GpuVAddr,
         len: usize,
     ) -> Result<(), GpuExecError> {
-        let Some(handle) = self.land_handle.clone() else {
-            return Ok(());
-        };
-        if len == 0 || handle.dirty_surface_count() == 0 {
+        let has_dirty = self
+            .land_handle
+            .as_ref()
+            .is_some_and(|h| len > 0 && h.dirty_surface_count() > 0);
+        if !has_dirty {
             return Ok(());
         }
         let Ok(len_u64) = u64::try_from(len) else {
@@ -1106,8 +1107,15 @@ impl CliGpuMemoryBus<'_> {
             .resolve_backing_ranges(gpu_va, len_u64, &mut phys_ranges)
             .is_ok()
             && !phys_ranges.is_empty()
+            && self
+                .land_handle
+                .as_ref()
+                .is_some_and(|h| h.overlaps_dirty_phys_ranges(&phys_ranges))
+            && let Some(handle) = self.land_handle.clone()
         {
-            let _ = handle.land_overlapping_phys_ranges(&phys_ranges, self)?;
+            if handle.land_overlapping_phys_ranges(&phys_ranges, self)? > 0 {
+                handle.record_bus_land_call();
+            }
         }
         Ok(())
     }
@@ -1465,6 +1473,19 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         primary.host().validate_physical_page_epochs(stamps)
     }
 
+    fn find_dirty_gpu_pages(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        primary
+            .host()
+            .find_dirty_physical_pages(stamps, out_dirty_pages)
+    }
+
     fn resolve_gpu_physical_ranges(
         &self,
         gpu_va: GpuVAddr,
@@ -1682,6 +1703,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
             .validate_gpu_page_epochs_for_range(gpu_va, len, stamps)
     }
 
+    fn find_dirty_gpu_pages(
+        &self,
+        stamps: &[(PageIndex, ContentEpoch)],
+        out_dirty_pages: &mut Vec<PageIndex>,
+    ) -> bool {
+        self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
     fn resolve_gpu_physical_ranges(
         &self,
         gpu_va: GpuVAddr,
@@ -1782,7 +1811,7 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} ssbo={:.1} pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={})",
+            "vk3d_ms: draw={:.1} clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={})",
             Self::ns_to_ms(p.draw_ns),
             Self::ns_to_ms(p.clear_ns),
             Self::ns_to_ms(p.rblit_ns),
@@ -1792,7 +1821,16 @@ impl CliPerfTiming {
             p.shader_tr_evicts,
             Self::ns_to_ms(p.tex_fetch_ns),
             Self::ns_to_ms(p.bindless_heap_ns),
+            p.heap_hits,
+            p.heap_res_hits,
+            p.heap_misses_mirror,
+            p.heap_misses_tic,
+            p.heap_misses_watch,
+            p.heap_misses_other,
             Self::ns_to_ms(p.ssbo_fetch_ns),
+            p.ssbo_ro_hits,
+            p.ssbo_ro_misses,
+            p.ssbo_rw_count,
             Self::ns_to_ms(p.phys_range_ns),
             p.phys_range_hits,
             p.phys_range_misses,
@@ -1814,6 +1852,10 @@ impl CliPerfTiming {
             p.vk_bindless_flushes,
             Self::ns_to_ms(p.vk_land_ns),
             p.vk_land_calls,
+            p.land_pre_calls,
+            p.land_tic_calls,
+            p.land_rblit_calls,
+            p.land_bus_calls,
         )
     }
 }
@@ -2296,19 +2338,13 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t0 = Instant::now();
-        let mut land_ns = 0u64;
-        if let Some(handle) = self.land_handle
-            && handle.dirty_surface_count() > 0
-        {
-            let tl = Instant::now();
-            let _ = handle.land_all_dirty_surfaces(bus)?;
-            land_ns = u64::try_from(tl.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        }
+        // Every memory read/write inside `VkKeplerComputeSink` goes through `bus.read_gpu` /
+        // `bus.write_gpu`, which lands only dirty resident surfaces overlapping the accessed ranges.
+        let _ = self.land_handle;
         let res = self.inner.dispatch(snapshot, bus);
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         if let Ok(mut d) = self.skipped.diag.lock() {
             d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(ns);
-            d.perf_timing.compute_land_ns = d.perf_timing.compute_land_ns.saturating_add(land_ns);
         }
         res
     }
@@ -10468,6 +10504,23 @@ fn resolve_presented_phys_ranges(
     Some((guest_va, tiled_size, phys_ranges))
 }
 
+fn resolve_direct_crop(info: viberden_hos::PresentedFrameInfo) -> Option<(Option<[u32; 4]>, u32, u32)> {
+    if is_full_frame_crop(info) {
+        return Some((None, info.width, info.height));
+    }
+    let [left, top, right, bottom] = info.crop;
+    let x = u32::try_from(left).ok()?;
+    let y = u32::try_from(top).ok()?;
+    let r = u32::try_from(right).ok()?;
+    let b = u32::try_from(bottom).ok()?;
+    if r <= x || b <= y || r > info.width || b > info.height {
+        return None;
+    }
+    let cw = r.checked_sub(x)?;
+    let ch = b.checked_sub(y)?;
+    Some((Some([x, y, cw, ch]), cw, ch))
+}
+
 fn present_frame_direct_swapchain(
     present_handle: &VkMaxwell3dPresentHandle,
     host: &CliHostMemory,
@@ -10480,50 +10533,58 @@ fn present_frame_direct_swapchain(
     let t_total = Instant::now();
     let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
     let supported_direct_transform = (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
-    let full_crop = is_full_frame_crop(info);
+    let direct_crop = resolve_direct_crop(info);
     let mut fb_crop = 0u64;
     let mut fb_xform = 0u64;
     let mut fb_phys = 0u64;
     let mut fb_vram = 0u64;
     if !supported_direct_transform {
         fb_xform = 1;
-    } else if !full_crop {
-        fb_crop = 1;
-    } else if let Some((_guest_va, _tiled_size, phys_ranges)) =
-        resolve_presented_phys_ranges(host, nvdrv_state, info)
-    {
-        let t_vram = Instant::now();
-        match present_handle.try_present_resident(phys_ranges, info.width, info.height, flip_v) {
-            Ok(true) => {
-                let vram_ns = u64::try_from(t_vram.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                let tot_ns = u64::try_from(t_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                if let Ok(mut d) = diag_cb.lock() {
-                    d.perf_timing.present_total_ns =
-                        d.perf_timing.present_total_ns.saturating_add(tot_ns);
-                    d.perf_timing.present_vram_ns =
-                        d.perf_timing.present_vram_ns.saturating_add(vram_ns);
+    } else if let Some((crop_opt, out_w, out_h)) = direct_crop {
+        if let Some((_guest_va, _tiled_size, phys_ranges)) =
+            resolve_presented_phys_ranges(host, nvdrv_state, info)
+        {
+            let t_vram = Instant::now();
+            match present_handle.try_present_resident_cropped(
+                phys_ranges,
+                info.width,
+                info.height,
+                crop_opt,
+                flip_v,
+            ) {
+                Ok(true) => {
+                    let vram_ns = u64::try_from(t_vram.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let tot_ns = u64::try_from(t_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    if let Ok(mut d) = diag_cb.lock() {
+                        d.perf_timing.present_total_ns =
+                            d.perf_timing.present_total_ns.saturating_add(tot_ns);
+                        d.perf_timing.present_vram_ns =
+                            d.perf_timing.present_vram_ns.saturating_add(vram_ns);
+                    }
+                    return DirectPresentOutcome {
+                        telemetry_dims: Some((out_w, out_h)),
+                        undecodable: None,
+                        present_error: None,
+                    };
                 }
-                return DirectPresentOutcome {
-                    telemetry_dims: Some((info.width, info.height)),
-                    undecodable: None,
-                    present_error: None,
-                };
+                Err(err) => {
+                    return DirectPresentOutcome {
+                        telemetry_dims: None,
+                        undecodable: None,
+                        present_error: Some(format!("direct swapchain present failed: {err}")),
+                    };
+                }
+                Ok(false) => {
+                    fb_vram = 1;
+                    // Frame is not resident in GPU VRAM (e.g. `exact` mode or CPU-rendered surface):
+                    // fall through to guest DRAM readback + decode + RGBA8 fallback on the same device.
+                }
             }
-            Err(err) => {
-                return DirectPresentOutcome {
-                    telemetry_dims: None,
-                    undecodable: None,
-                    present_error: Some(format!("direct swapchain present failed: {err}")),
-                };
-            }
-            Ok(false) => {
-                fb_vram = 1;
-                // Frame is not resident in GPU VRAM (e.g. `exact` mode or CPU-rendered surface):
-                // fall through to guest DRAM readback + decode + RGBA8 fallback on the same device.
-            }
+        } else {
+            fb_phys = 1;
         }
     } else {
-        fb_phys = 1;
+        fb_crop = 1;
     }
 
     let mut read_ns = 0u64;

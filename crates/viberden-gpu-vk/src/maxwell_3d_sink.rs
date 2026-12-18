@@ -93,7 +93,7 @@ use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
 /// Maximum Maxwell SASS code bytes fetched after the 80-byte SPH header (`64 KiB`).
-pub const MAX_SHADER_CODE_BYTES: u32 = 0x0001_0000;
+pub const MAX_SHADER_CODE_BYTES: u32 = 0x0004_0000;
 
 /// Maximum RGBA8 pre-decoded ASTC 2D surface budget (`128 MiB`, accommodating 4K RGBA8 = `64 MiB`
 /// with mip chain while bounding host RAM against OOM, `#292 [D1]`).
@@ -2289,7 +2289,7 @@ struct TextureDecodeCacheEntry {
     decoded: TicDecodedData,
     write_epoch: Option<u64>,
     gmmu_mapping_gen: Option<u64>,
-    page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
@@ -2416,6 +2416,7 @@ struct TextureDecodeCache {
     residency_mode: GpuResidencyMode,
     turing_gob_swap: bool,
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
+    content_stamps: HashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>,
     total_bytes: usize,
     budget: CacheBudget,
     seq: u64,
@@ -2451,6 +2452,7 @@ impl TextureDecodeCache {
             residency_mode,
             turing_gob_swap,
             entries: HashMap::new(),
+            content_stamps: HashMap::new(),
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
             seq: 0,
@@ -2467,6 +2469,13 @@ impl TextureDecodeCache {
     /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
     fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
         self.budget = CacheBudget::from_device_local(device_local_bytes);
+    }
+
+    fn page_stamps_for_content_id(&self, content_id: u64) -> Arc<[(PageIndex, ContentEpoch)]> {
+        self.content_stamps
+            .get(&content_id)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     fn read_and_hash_guest_bytes(
@@ -2507,6 +2516,7 @@ impl TextureDecodeCache {
         }
         if let Some(prev) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.decoded.pixels.len());
+            self.content_stamps.remove(&prev.decoded.content_id);
         }
         let victims = collect_lru(
             self.budget,
@@ -2525,6 +2535,7 @@ impl TextureDecodeCache {
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(removed.decoded.pixels.len());
+                self.content_stamps.remove(&removed.decoded.content_id);
             }
         }
         self.next_content_id = self.next_content_id.wrapping_add(1);
@@ -2532,6 +2543,11 @@ impl TextureDecodeCache {
             self.next_content_id = 1;
         }
         decoded.content_id = self.next_content_id;
+        let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(page_stamps);
+        if !stamps_arc.is_empty() {
+            self.content_stamps
+                .insert(decoded.content_id, Arc::clone(&stamps_arc));
+        }
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             key,
@@ -2542,7 +2558,7 @@ impl TextureDecodeCache {
                 decoded: decoded.clone(),
                 write_epoch,
                 gmmu_mapping_gen,
-                page_stamps,
+                page_stamps: stamps_arc,
                 cpu_invalidation_count,
                 unchanged_hits: 0,
                 volatile,
@@ -2617,7 +2633,8 @@ impl TextureDecodeCache {
                     entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
                     entry.write_epoch = None;
                     entry.gmmu_mapping_gen = None;
-                    entry.page_stamps.clear();
+                    entry.page_stamps = Arc::from([]);
+                    self.content_stamps.remove(&entry.decoded.content_id);
                     if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
                         entry.volatile = true;
                         self.volatile_promotions = self.volatile_promotions.saturating_add(1);
@@ -2672,7 +2689,12 @@ impl TextureDecodeCache {
                         if let (Some(stamps), Some(epoch), Some(gmmu_gen)) =
                             (armed_stamps, armed_epoch, armed_gmmu_gen)
                         {
-                            entry.page_stamps = stamps;
+                            let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(stamps);
+                            if !stamps_arc.is_empty() {
+                                self.content_stamps
+                                    .insert(entry.decoded.content_id, Arc::clone(&stamps_arc));
+                            }
+                            entry.page_stamps = stamps_arc;
                             entry.write_epoch = Some(epoch);
                             entry.gmmu_mapping_gen = Some(gmmu_gen);
                         }
@@ -2987,8 +3009,10 @@ fn try_resolve_resident_tex_binding(
         TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
         _ => return Ok(false),
     };
-    if tic.texture_type != TextureType::Texture2D
-        || tic.msaa_mode != MsaaMode::Msaa1x1
+    if !matches!(
+        tic.texture_type,
+        TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::Texture2DArray
+    ) || tic.msaa_mode != MsaaMode::Msaa1x1
         || tic.res_min_mip_level != 0
         || tic.max_mip_level != 0
         || tic.depth != 1
@@ -3011,7 +3035,24 @@ fn try_resolve_resident_tex_binding(
         if snap.key.phys_ranges.as_ref() != phys_ranges.as_ref() {
             continue;
         }
-        if snap.key.width != tic.width || snap.key.height != tic.height {
+        if snap.key.height != tic.height {
+            continue;
+        }
+        let width_matches = if snap.key.width == tic.width {
+            true
+        } else if tic.width < snap.key.width
+            && tic.header_version == TicHeaderVersion::BlockLinear
+            && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
+        {
+            // Block-linear render targets on Tegra pad their width to a 64-byte GOB multiple
+            // while TIC descriptors carry the logical unpadded width (`tic.width < snap.key.width`).
+            let tic_row = u64::from(tic.width).saturating_mul(u64::from(snap.key.bpp_bytes));
+            let snap_row = u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
+            tic_row.div_ceil(64) == snap_row.div_ceil(64)
+        } else {
+            false
+        };
+        if !width_matches {
             continue;
         }
         let layout_matches = match (tic.header_version, snap.key.layout) {
@@ -3033,6 +3074,10 @@ fn try_resolve_resident_tex_binding(
         if !layout_matches {
             continue;
         }
+        let r32_as_d32_alias = !snap.key.is_depth_stencil
+            && snap.base_format == vk::Format::R32_SFLOAT
+            && vk_format == vk::Format::D32_SFLOAT
+            && sampler.compare_op.is_none();
         if snap.key.is_depth_stencil {
             let depth_compatible = tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH
                 || matches!(
@@ -3047,7 +3092,7 @@ fn try_resolve_resident_tex_binding(
             if !depth_compatible {
                 continue;
             }
-        } else if !vk_formats_alias_compatible(snap.base_format, vk_format) {
+        } else if !r32_as_d32_alias && !vk_formats_alias_compatible(snap.base_format, vk_format) {
             continue;
         }
         if !snap.dirty_on_gpu {
@@ -3069,23 +3114,27 @@ fn try_resolve_resident_tex_binding(
         }
         let aspect = if snap.key.is_depth_stencil {
             vk::ImageAspectFlags::DEPTH
+        } else if r32_as_d32_alias {
+            vk::ImageAspectFlags::COLOR
         } else {
             tic_format_aspect(tic.format)
         };
-        let eff_vk_format = if snap.key.is_depth_stencil {
+        let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
             snap.base_format
         } else {
             vk_format
         };
         let swizzle = tic_host_swizzle(tic)?;
+        let needs_crop_copy = tic.width < snap.key.width;
         let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
-        let source = if is_feedback {
+        let source = if is_feedback || needs_crop_copy {
             ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
             ResidentTexSource::FeedbackCopy {
                 surface_key: snap.key.clone(),
                 vk_format: eff_vk_format,
                 aspect,
                 swizzle,
+                copy_extent: needs_crop_copy.then_some((tic.width, tic.height)),
             }
         } else {
             ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
@@ -3151,27 +3200,24 @@ fn fetch_maxwell_textures_2d_with_cache(
 /// `TextureDecodeCache`'s epoch fast-path.
 fn tic_dirty_overlap_phys_ranges(
     tic: &TicDescriptor,
-    resident_ctx: Option<&ResidentTexLookupCtx<'_>>,
+    resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
     bus: &dyn GpuMemoryBus,
 ) -> Option<Vec<(u64, u64)>> {
     let res_ctx = resident_ctx?;
-    if !res_ctx.snapshots.iter().any(|s| s.dirty_on_gpu) {
+    if res_ctx.land_handle.dirty_surface_count() == 0 {
         return None;
     }
     let footprint = compute_tic_cache_footprint(tic)?;
-    let mut tic_phys = Vec::new();
-    if bus
-        .resolve_gpu_physical_ranges(tic.address, ByteLen::new(footprint), &mut tic_phys)
-        .is_err()
-    {
+    let Ok(tic_phys) = res_ctx
+        .phys_range_cache
+        .resolve(tic.address, ByteLen::new(footprint), bus)
+    else {
         return Some(Vec::new());
-    }
-    normalize_phys_ranges(&mut tic_phys);
+    };
     res_ctx
-        .snapshots
-        .iter()
-        .any(|s| s.dirty_on_gpu && ranges_overlap(&s.key.phys_ranges, &tic_phys))
-        .then_some(tic_phys)
+        .land_handle
+        .overlaps_dirty_phys_ranges(&tic_phys)
+        .then(|| tic_phys.to_vec())
 }
 
 #[expect(
@@ -3306,8 +3352,10 @@ fn fetch_maxwell_textures_2d_inner_diag(
             tex.binding,
             header_pool,
             header_id,
+            None,
             sampler,
             turing_gob_swap,
+            false,
             bus,
             cache.as_deref_mut(),
             null_tex_counter,
@@ -3333,6 +3381,8 @@ pub(crate) struct BindlessHeapFetch {
     pub(crate) samplers: Vec<(u32, Maxwell3dSamplerConfig)>,
     /// Populated TICs left null (unsupported format, integer view, decode error, uncacheable).
     pub(crate) skipped: u64,
+    /// When true, only `resident` slots should be patched on the worker's existing heap.
+    pub(crate) resident_only: bool,
 }
 
 /// Upload views of the heap's decoded textures, keyed by TIC index.
@@ -3451,8 +3501,10 @@ fn fetch_bindless_heap(
                 index,
                 header_pool,
                 index,
+                Some(words),
                 Maxwell3dSamplerConfig::default(),
                 turing_gob_swap,
+                true,
                 bus,
                 cache.as_deref_mut(),
                 None,
@@ -3522,8 +3574,10 @@ fn resolve_tic_texture(
     diag_binding: u32,
     header_pool: Maxwell3dDescriptorPool,
     header_id: u32,
+    pre_read_header: Option<[u32; 8]>,
     sampler: Maxwell3dSamplerConfig,
     turing_gob_swap: bool,
+    speculative_heap: bool,
     bus: &mut dyn GpuMemoryBus,
     cache: Option<&mut TextureDecodeCache>,
     null_tex_counter: Option<&AtomicU64>,
@@ -3541,7 +3595,10 @@ fn resolve_tic_texture(
             stage, slot, target, sampler,
         )));
     }
-    let header_words = read_descriptor_words(header_pool, header_id, bus)?;
+    let header_words = match pre_read_header {
+        Some(words) => words,
+        None => read_descriptor_words(header_pool, header_id, bus)?,
+    };
     if TicDescriptor::is_null_header(&header_words) {
         if let Some(c) = null_tex_counter {
             c.fetch_add(1, Ordering::Relaxed);
@@ -3607,14 +3664,35 @@ fn resolve_tic_texture(
     // land those dirty physical ranges first and bypass the `TextureDecodeCache` epoch
     // fast-path so `bus.read_gpu` sees fresh pixels on both CLI and standalone buses.
     let overlaps_dirty_resident = if let Some(overlap_phys) =
-        tic_dirty_overlap_phys_ranges(&tic, resident_ctx.as_deref(), bus)
+        tic_dirty_overlap_phys_ranges(&tic, resident_ctx.as_deref_mut(), bus)
     {
         if !overlap_phys.is_empty()
             && let Some(res_ctx) = resident_ctx.as_deref()
         {
-            let _ = res_ctx
+            // During speculative bindless heap walks, a stale TIC pointing into a transient
+            // render-graph pool currently occupied by active dirty RTs with different physical
+            // extents (e.g. a sub-allocation or multi-RT overlap) is a dead alias; skip it
+            // instead of landing live render targets to CPU RAM.
+            if speculative_heap {
+                let is_mismatched_transient_alias = res_ctx.snapshots.iter().any(|s| {
+                    s.dirty_on_gpu
+                        && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
+                        && s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
+                });
+                if is_mismatched_transient_alias {
+                    return Err(GpuExecError::InvalidSurface("bindless_heap_transient_alias"));
+                }
+            }
+            let landed = res_ctx
                 .land_handle
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+            if landed > 0 {
+                res_ctx
+                    .land_handle
+                    .perf
+                    .land_tic_calls
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         true
     } else {
@@ -4849,6 +4927,7 @@ enum WorkerMsg {
         phys_ranges: Vec<(u64, u64)>,
         width: u32,
         height: u32,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
         reply: SyncSender<Result<bool, VkBackendError>>,
     },
@@ -5227,6 +5306,7 @@ impl WorkerState {
             textures: &heap_textures,
             resident_bindings: heap_resident,
             samplers: &h.samplers,
+            resident_only: h.resident_only,
         });
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
@@ -5447,6 +5527,7 @@ impl WorkerState {
             textures: &heap_textures,
             resident_bindings: heap_resident,
             samplers: &h.samplers,
+            resident_only: h.resident_only,
         });
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
@@ -5584,12 +5665,13 @@ impl WorkerState {
         phys_ranges: &[(u64, u64)],
         width: u32,
         height: u32,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
     ) -> Result<bool, VkBackendError> {
         let Some(session) = self.session.as_mut() else {
             return Ok(false);
         };
-        let res = session.try_present_resident(phys_ranges, width, height, flip_v);
+        let res = session.try_present_resident(phys_ranges, width, height, crop, flip_v);
         self.sync_resident_batch_flushes();
         self.sync_swapchain_stats();
         res
@@ -5814,6 +5896,7 @@ impl WorkerState {
                 phys_ranges,
                 width,
                 height,
+                crop,
                 flip_v,
                 reply,
             } => {
@@ -5821,6 +5904,7 @@ impl WorkerState {
                     &phys_ranges,
                     width,
                     height,
+                    crop,
                     flip_v,
                 ));
             }
@@ -5960,9 +6044,203 @@ pub struct VkMaxwell3dSink {
     cached_mirror_epoch: u64,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
+    resident_write_seq: u64,
+    cached_bindless_heap: Option<CachedBindlessHeapState>,
 }
 
-const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 512;
+struct CachedHeapResidentSlot {
+    slot: u32,
+    surface_key: ResidentSurfaceKey,
+    vk_format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    swizzle: [vk::ComponentSwizzle; 4],
+    view_type: vk::ImageViewType,
+    sampler: Maxwell3dSamplerConfig,
+    copy_extent: Option<(u32, u32)>,
+}
+
+enum HeapMissReason {
+    Mirror,
+    TicTsc,
+    Watch,
+    Other,
+}
+
+enum HeapCacheOutcome {
+    HitNone,
+    HitResidentOnly(Vec<ResidentTexBinding>),
+    Miss(HeapMissReason),
+}
+
+/// Validates that the worker's currently-synced bindless heap still matches the guest TIC/TSC
+/// pools and texture backing epochs so subsequent bindless draws skip re-walking all TIC slots.
+struct CachedBindlessHeapState {
+    header_pool: Maxwell3dDescriptorPool,
+    sampler_pool: Maxwell3dDescriptorPool,
+    via_header_index: bool,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    mirror_epoch: u64,
+    tic_epoch: u64,
+    tic_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    tsc_epoch: u64,
+    tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    global_write_epoch: Option<u64>,
+    /// Deduplicated `(gpu_va, len, region_epoch, page_stamps)` covering resolved static textures.
+    watched_ranges: Vec<(GpuVAddr, ByteLen, u64, Arc<[(PageIndex, ContentEpoch)]>)>,
+    /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
+    resident_slots: Vec<CachedHeapResidentSlot>,
+    texture_count: u64,
+    skipped: u64,
+}
+
+impl CachedBindlessHeapState {
+    fn check_cache(
+        &mut self,
+        header_pool: Maxwell3dDescriptorPool,
+        sampler_pool: Maxwell3dDescriptorPool,
+        via_header_index: bool,
+        mirror_epoch: u64,
+        active_write_ranges: &[(u64, u64)],
+        bus: &dyn GpuMemoryBus,
+    ) -> HeapCacheOutcome {
+        if self.header_pool != header_pool
+            || self.sampler_pool != sampler_pool
+            || self.via_header_index != via_header_index
+            || bus.gmmu_mapping_generation() != Some(self.gmmu_gen)
+            || bus.host_mapping_epoch() != self.host_epoch
+        {
+            return HeapCacheOutcome::Miss(HeapMissReason::Other);
+        }
+        if self.mirror_epoch != mirror_epoch {
+            return HeapCacheOutcome::Miss(HeapMissReason::Mirror);
+        }
+        let cur_global = bus.global_write_epoch();
+        let static_unchanged = if self.global_write_epoch.is_some()
+            && cur_global == self.global_write_epoch
+        {
+            true
+        } else {
+            let tic_bytes = u64::from(
+                header_pool
+                    .limit
+                    .saturating_add(1)
+                    .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
+            )
+            .saturating_mul(32);
+            if header_pool.address.get() != 0 {
+                let cur_tic = bus.region_write_epoch_for_gpu_range(
+                    header_pool.address,
+                    ByteLen::new(tic_bytes),
+                );
+                if cur_tic != Some(self.tic_epoch) {
+                    if !self.tic_page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(
+                            header_pool.address,
+                            ByteLen::new(tic_bytes),
+                            &self.tic_page_stamps,
+                        )
+                    {
+                        if let Some(ep) = cur_tic {
+                            self.tic_epoch = ep;
+                        }
+                    } else {
+                        return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                    }
+                }
+            }
+            let sampler_limit = if via_header_index {
+                header_pool.limit
+            } else {
+                sampler_pool.limit
+            };
+            let tsc_bytes = u64::from(
+                sampler_limit
+                    .saturating_add(1)
+                    .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
+            )
+            .saturating_mul(32);
+            if sampler_pool.address.get() != 0 {
+                let cur_tsc = bus.region_write_epoch_for_gpu_range(
+                    sampler_pool.address,
+                    ByteLen::new(tsc_bytes),
+                );
+                if cur_tsc != Some(self.tsc_epoch) {
+                    if !self.tsc_page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(
+                            sampler_pool.address,
+                            ByteLen::new(tsc_bytes),
+                            &self.tsc_page_stamps,
+                        )
+                    {
+                        if let Some(ep) = cur_tsc {
+                            self.tsc_epoch = ep;
+                        }
+                    } else {
+                        return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                    }
+                }
+            }
+            for &mut (va, len, ref mut expected_epoch, ref page_stamps) in &mut self.watched_ranges
+            {
+                let cur_ep = bus.region_write_epoch_for_gpu_range(va, len);
+                if cur_ep != Some(*expected_epoch) {
+                    if !page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(va, len, page_stamps)
+                    {
+                        if let Some(ep) = cur_ep {
+                            *expected_epoch = ep;
+                        }
+                    } else {
+                        return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+                    }
+                }
+            }
+            self.global_write_epoch = cur_global;
+            true
+        };
+        if !static_unchanged {
+            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+        }
+        if self.resident_slots.is_empty() {
+            return HeapCacheOutcome::HitNone;
+        }
+        let bindings = self
+            .resident_slots
+            .iter()
+            .map(|r| {
+                let is_feedback =
+                    ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges);
+                let source = if is_feedback || r.copy_extent.is_some() {
+                    ResidentTexSource::FeedbackCopy {
+                        surface_key: r.surface_key.clone(),
+                        vk_format: r.vk_format,
+                        aspect: r.aspect,
+                        swizzle: r.swizzle,
+                        copy_extent: r.copy_extent,
+                    }
+                } else {
+                    ResidentTexSource::Direct {
+                        surface_key: r.surface_key.clone(),
+                        vk_format: r.vk_format,
+                        aspect: r.aspect,
+                        swizzle: r.swizzle,
+                    }
+                };
+                ResidentTexBinding {
+                    stage: ShaderStage::Fragment,
+                    slot: r.slot,
+                    sampler: r.sampler,
+                    source,
+                    view_type: r.view_type,
+                }
+            })
+            .collect();
+        HeapCacheOutcome::HitResidentOnly(bindings)
+    }
+}
+
+const MAX_PHYS_RANGE_CACHE_ENTRIES: usize = 16_384;
 
 type PhysRangeList = Arc<[(u64, u64)]>;
 
@@ -6063,9 +6341,22 @@ impl VkMaxwell3dPresentHandle {
     /// to CPU upload via [`Self::present_rgba8_fallback`].
     pub fn try_present_resident(
         &self,
+        phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        flip_v: bool,
+    ) -> Result<bool, VkBackendError> {
+        self.try_present_resident_cropped(phys_ranges, width, height, None, flip_v)
+    }
+
+    /// Attempts to present a live resident Color RT covering `phys_ranges` (`width x height`),
+    /// optionally cropped to `[x, y, crop_w, crop_h]` in GPU VRAM before present passes.
+    pub fn try_present_resident_cropped(
+        &self,
         mut phys_ranges: Vec<(u64, u64)>,
         width: u32,
         height: u32,
+        crop: Option<[u32; 4]>,
         flip_v: bool,
     ) -> Result<bool, VkBackendError> {
         normalize_phys_ranges(&mut phys_ranges);
@@ -6080,6 +6371,7 @@ impl VkMaxwell3dPresentHandle {
             phys_ranges,
             width,
             height,
+            crop,
             flip_v,
             reply: reply_tx,
         })
@@ -6174,6 +6466,17 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn dirty_surface_count(&self) -> u64 {
         self.dirty_surfaces.count()
+    }
+
+    /// Returns `true` if any dirty resident surface overlaps `phys_ranges` (fast bbox pre-check).
+    #[must_use]
+    pub fn overlaps_dirty_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
+        self.dirty_surfaces.overlaps(phys_ranges)
+    }
+
+    /// Records a bus-initiated dirty-surface landing for perf diagnostics.
+    pub fn record_bus_land_call(&self) {
+        self.perf.land_bus_calls.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
@@ -6670,6 +6973,8 @@ impl VkMaxwell3dSink {
             cached_mirror_epoch: 0,
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             perf,
+            resident_write_seq: 0,
+            cached_bindless_heap: None,
         };
         if has_window_present {
             // Spawn the worker immediately so CPU-fallback presents and screenshots work even
@@ -6745,16 +7050,16 @@ impl VkMaxwell3dSink {
         let Some((src_offsets, dst_offsets)) = compute_fermi2d_blit_regions(op)? else {
             return Ok(true);
         };
-        let (src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
-        let (dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
-        let (src_key, src_footprint) = build_fermi2d_resident_key(
+        let (mut src_vk_format, src_bpp) = map_fermi2d_format_to_vk(op.src.format)?;
+        let (mut dst_vk_format, dst_bpp) = map_fermi2d_format_to_vk(op.dst.format)?;
+        let (mut src_key, src_footprint) = build_fermi2d_resident_key(
             &op.src,
             src_vk_format,
             src_bpp,
             &mut self.phys_range_cache,
             bus,
         )?;
-        let (dst_key, dst_footprint) = build_fermi2d_resident_key(
+        let (mut dst_key, dst_footprint) = build_fermi2d_resident_key(
             &op.dst,
             dst_vk_format,
             dst_bpp,
@@ -6770,6 +7075,57 @@ impl VkMaxwell3dSink {
             sample_count: Maxwell3dSampleCount::S1,
         };
         let mut snapshots = self.query_resident_surfaces(&target)?;
+        let is_verify_blit = self.config.residency_mode == GpuResidencyMode::Verify;
+        let dst_full_overwrite = dst_offsets[0].x == 0
+            && dst_offsets[0].y == 0
+            && dst_offsets[1].x == i32::try_from(op.dst.width).unwrap_or(-1)
+            && dst_offsets[1].y == i32::try_from(op.dst.height).unwrap_or(-1);
+        let forward_1to1 = src_offsets[1].x > src_offsets[0].x
+            && src_offsets[1].y > src_offsets[0].y
+            && dst_offsets[1].x > dst_offsets[0].x
+            && dst_offsets[1].y > dst_offsets[0].y
+            && src_offsets[1].x.abs_diff(src_offsets[0].x)
+                == dst_offsets[1].x.abs_diff(dst_offsets[0].x)
+            && src_offsets[1].y.abs_diff(src_offsets[0].y)
+                == dst_offsets[1].y.abs_diff(dst_offsets[0].y);
+        // Keep 1:1 Fermi 2D copies of resident `Z32_FLOAT` (`0x0A`, 4 bpp) depth buffers encoded
+        // as `R32_SFLOAT` entirely on GPU:
+        // - If `dst` is already resident as `R32_SFLOAT` color, copy `DEPTH -> scratch buffer -> COLOR`
+        //   so `dst` never ping-pongs `D32 <-> R32`.
+        // - Otherwise keep `dst` as `D32_SFLOAT_S8_UINT` via `vkCmdCopyImage` on `DEPTH`.
+        let mut src_is_depth_copy = false;
+        let mut dst_is_depth_copy = false;
+        if !is_verify_blit
+            && dst_full_overwrite
+            && forward_1to1
+            && src_vk_format == vk::Format::R32_SFLOAT
+            && dst_vk_format == vk::Format::R32_SFLOAT
+            && !ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges)
+            && let Some(depth_snap) = snapshots.iter().find(|s| {
+                s.dirty_on_gpu
+                    && s.key.is_depth_stencil
+                    && s.key.bpp_bytes == 4
+                    && s.key.zeta_guest_format == Some(0x0A)
+                    && s.key.width == src_key.width
+                    && s.key.height == src_key.height
+                    && s.key.layout == src_key.layout
+                    && s.key.phys_ranges == src_key.phys_ranges
+            })
+        {
+            let dst_already_r32_color = snapshots
+                .iter()
+                .any(|s| s.key == dst_key && !s.key.is_depth_stencil);
+            src_key = depth_snap.key.clone();
+            src_vk_format = depth_snap.base_format;
+            src_is_depth_copy = true;
+            if !dst_already_r32_color {
+                dst_vk_format = depth_snap.base_format;
+                dst_key.is_depth_stencil = true;
+                dst_key.canonical_format = depth_snap.key.canonical_format;
+                dst_key.zeta_guest_format = Some(0x0A);
+                dst_is_depth_copy = true;
+            }
+        }
         let distinct_overlap =
             src_key != dst_key && ranges_overlap(&src_key.phys_ranges, &dst_key.phys_ranges);
         let resident_format = |key: &ResidentSurfaceKey| {
@@ -6797,9 +7153,12 @@ impl VkMaxwell3dSink {
             overlap_phys.extend_from_slice(&src_key.phys_ranges);
             overlap_phys.extend_from_slice(&dst_key.phys_ranges);
             normalize_phys_ranges(&mut overlap_phys);
-            let _ = self
+            let landed = self
                 .land_handle()
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+            if landed > 0 {
+                self.perf.land_rblit_calls.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(false);
         }
         let target_keys = [&src_key, &dst_key];
@@ -6870,12 +7229,16 @@ impl VkMaxwell3dSink {
             {
                 dst_page_stamps = Arc::from(stamps);
             }
-            Some(read_fermi2d_surface_layer_with_gob_swap(
-                &op.dst,
-                dst_bpp,
-                self.config.turing_gob_swap,
-                bus,
-            )?)
+            if dst_full_overwrite && !is_verify_blit {
+                None
+            } else {
+                Some(read_fermi2d_surface_layer_with_gob_swap(
+                    &op.dst,
+                    dst_bpp,
+                    self.config.turing_gob_swap,
+                    bus,
+                )?)
+            }
         };
         let dst_region_write_epoch = if dst_hit {
             None
@@ -6909,24 +7272,66 @@ impl VkMaxwell3dSink {
         let src_phys = Arc::clone(&src_key.phys_ranges);
         let dst_phys = Arc::clone(&dst_key.phys_ranges);
         let dst_key_verify = dst_key.clone();
+        let fermi2d_to_z32_meta = |surf: &Fermi2dSurface, footprint: u64| {
+            let layout = match surf.layout {
+                Fermi2dSurfaceLayout::Linear { .. } => Maxwell3dSurfaceLayout::Linear,
+                Fermi2dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                } => Maxwell3dSurfaceLayout::BlockLinear {
+                    block_height_log2,
+                    block_depth_log2,
+                },
+            };
+            let range = viberden_gpu_core::GpuVAddrRange::new(
+                surf.address,
+                ByteLen::new(footprint.max(1)),
+            )
+            .unwrap_or_else(|_| {
+                viberden_gpu_core::GpuVAddrRange::new(GpuVAddr::new(1), ByteLen::new(1))
+                    .expect("static valid range")
+            });
+            ResidentSurfacePackingMeta::DepthStencil {
+                zeta: viberden_gpu_core::Maxwell3dZetaTarget {
+                    address: surf.address,
+                    width: surf.width,
+                    height: surf.height,
+                    depth: 1,
+                    format: 0x0A,
+                    layout,
+                    enabled: true,
+                    range,
+                },
+            }
+        };
+        let src_packing_meta = if src_is_depth_copy {
+            fermi2d_to_z32_meta(&op.src, src_footprint)
+        } else {
+            ResidentSurfacePackingMeta::Fermi2d {
+                surface: op.src,
+                bpp_bytes: src_bpp,
+            }
+        };
+        let dst_packing_meta = if dst_is_depth_copy {
+            fermi2d_to_z32_meta(&op.dst, dst_footprint)
+        } else {
+            ResidentSurfacePackingMeta::Fermi2d {
+                surface: op.dst,
+                bpp_bytes: dst_bpp,
+            }
+        };
         let req = Box::new(WorkerResidentBlit2dReq {
             target,
             src_key,
             src_vk_format,
             initial_src,
-            src_packing_meta: ResidentSurfacePackingMeta::Fermi2d {
-                surface: op.src,
-                bpp_bytes: src_bpp,
-            },
+            src_packing_meta,
             src_region_write_epoch,
             src_page_stamps,
             dst_key,
             dst_vk_format,
             initial_dst,
-            dst_packing_meta: ResidentSurfacePackingMeta::Fermi2d {
-                surface: op.dst,
-                bpp_bytes: dst_bpp,
-            },
+            dst_packing_meta,
             dst_region_write_epoch,
             dst_page_stamps,
             src_offsets,
@@ -6953,12 +7358,16 @@ impl VkMaxwell3dSink {
             overlap_phys.extend_from_slice(&src_phys);
             overlap_phys.extend_from_slice(&dst_phys);
             normalize_phys_ranges(&mut overlap_phys);
-            let _ = self
+            let landed = self
                 .land_handle()
                 .land_overlapping_phys_ranges(&overlap_phys, bus)?;
+            if landed > 0 {
+                self.perf.land_rblit_calls.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(false);
         };
         self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+        self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
@@ -7199,6 +7608,7 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
         self.cached_snapshots = Arc::from([]);
+        self.cached_bindless_heap = None;
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
         }
@@ -7324,6 +7734,8 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_alias_rejects,
             Some(&mut self.last_vk_error),
             Some(&mut self.ssbo_content_cache),
+            Some(&self.dirty_surfaces),
+            Some(&self.perf),
         );
         Vk3dPerfAtomics::add_ns(&self.perf.ssbo_fetch_ns, t_ssbo);
         res
@@ -7513,7 +7925,7 @@ impl VkMaxwell3dSink {
         let arc_bytecode: Arc<[u8]> = Arc::from(bytecode);
         if let Some(key) = cache_key {
             if !self.shader_translation_cache.contains_key(&key) {
-                while self.shader_translation_cache.len() >= 4096 {
+                while self.shader_translation_cache.len() >= 16_384 {
                     let Some(oldest) = self.shader_translation_fifo.pop_front() else {
                         break;
                     };
@@ -7857,6 +8269,7 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
         self.cached_snapshots = Arc::from([]);
+        self.cached_bindless_heap = None;
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
         }
@@ -8074,10 +8487,10 @@ fn record_ssbo_bind_range_cap_hit(cap_hit: bool, count: &mut u64, logs: &mut Vec
 /// probes up to [`MAX_SSBO_BIND_RANGE`] of guest memory; a game rebinding the same few pointers
 /// read that much per draw. An entry is reused while the guest wrote nothing in the range and the
 /// GMMU mapping is unchanged (the same epoch checks as [`TextureDecodeCache`]).
-struct SsboContentCache {
-    entries: HashMap<(u64, u64), SsboContentEntry>,
+pub(crate) struct SsboContentCache {
+    entries: HashMap<u64, SsboContentEntry>,
     total_bytes: u64,
-    budget: CacheBudget,
+    pub(crate) budget: CacheBudget,
     seq: u64,
     next_content_id: u64,
     hits: u64,
@@ -8085,11 +8498,12 @@ struct SsboContentCache {
 }
 
 struct SsboContentEntry {
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     cap_hit: bool,
     content_id: u64,
     write_epoch: u64,
     gmmu_mapping_gen: u64,
+    host_mapping_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
     last_used: u64,
 }
@@ -8115,59 +8529,219 @@ impl SsboContentCache {
         &mut self,
         aligned_base: u64,
         min_bytes: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        perf: Option<&Vk3dPerfAtomics>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(SsboBytes, bool), GpuExecError> {
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        let key = (aligned_base, min_bytes);
+        let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let base = GpuVAddr::new(aligned_base);
-        if let Some(entry) = self.entries.get_mut(&key) {
-            let len = ByteLen::new(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX));
+        if let Some(entry) = self.entries.get_mut(&aligned_base)
+            && u64::try_from(entry.bytes.len()).unwrap_or(0) >= min_aligned
+        {
+            let entry_len_u64 = u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX);
+            let len = ByteLen::new(entry_len_u64);
             let cur_epoch = bus
                 .region_write_epoch_for_gpu_range(base, len)
                 .or_else(|| bus.global_write_epoch());
-            let unchanged = bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
-                && (cur_epoch == Some(entry.write_epoch)
-                    || (!entry.page_stamps.is_empty()
-                        && bus.validate_gpu_page_epochs_for_range(base, len, &entry.page_stamps)));
-            if unchanged {
-                if let Some(epoch) = cur_epoch {
-                    entry.write_epoch = epoch;
-                }
+            let same_gmmu = bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen);
+            let same_host = bus.host_mapping_epoch() == entry.host_mapping_epoch;
+            if same_gmmu && cur_epoch == Some(entry.write_epoch) {
                 entry.last_used = seq;
                 self.hits = self.hits.saturating_add(1);
+                if let Some(p) = perf {
+                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                }
                 return Ok((
                     SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
                     entry.cap_hit,
                 ));
             }
+            if same_gmmu && same_host && !entry.page_stamps.is_empty() {
+                let mut dirty_pages = Vec::new();
+                if bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages) {
+                    if dirty_pages.is_empty() {
+                        if let Some(epoch) = cur_epoch {
+                            entry.write_epoch = epoch;
+                        }
+                        entry.last_used = seq;
+                        self.hits = self.hits.saturating_add(1);
+                        if let Some(p) = perf {
+                            p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Ok((
+                            SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                            entry.cap_hit,
+                        ));
+                    }
+                    // Incremental dirty-page refresh: when only a fraction of pages in a large
+                    // SSBO window changed, re-arm and re-read ONLY those 4 KiB pages instead of
+                    // copying and write-protecting the full 16 MiB range.
+                    if dirty_pages.len().saturating_mul(8) <= entry.page_stamps.len() {
+                        let mut phys_runs = Vec::new();
+                        if bus
+                            .resolve_gpu_physical_ranges(base, len, &mut phys_runs)
+                            .is_ok()
+                            && !phys_runs.is_empty()
+                        {
+                            dirty_pages.sort_unstable();
+                            let mut spans: Vec<(usize, usize)> = Vec::new();
+                            let mut va_off: u64 = 0;
+                            for (paddr, run_len) in phys_runs {
+                                let mut rem = run_len;
+                                let mut cur_pa = paddr;
+                                while rem > 0 {
+                                    let page_end_rem = 0x1000u64.wrapping_sub(cur_pa & 0xFFF);
+                                    let step = rem.min(page_end_rem);
+                                    let page = PageIndex::new(cur_pa >> 12);
+                                    if dirty_pages.binary_search(&page).is_ok()
+                                        && let (Ok(s), Ok(e)) = (
+                                            usize::try_from(va_off),
+                                            usize::try_from(va_off.saturating_add(step)),
+                                        )
+                                    {
+                                        if let Some(last) = spans.last_mut()
+                                            && last.1 == s
+                                        {
+                                            last.1 = e;
+                                        } else {
+                                            spans.push((s, e));
+                                        }
+                                    }
+                                    va_off = va_off.saturating_add(step);
+                                    cur_pa = cur_pa.saturating_add(step);
+                                    rem = rem.saturating_sub(step);
+                                }
+                            }
+                            if !spans.is_empty() {
+                                let mut ok = true;
+                                let mut new_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::new();
+                                for &(s, e) in &spans {
+                                    let span_va = GpuVAddr::new(aligned_base.saturating_add(s as u64));
+                                    let span_len = ByteLen::new((e - s) as u64);
+                                    match bus.arm_ro_gpu_range(span_va, span_len) {
+                                        Ok(Some(st)) => new_stamps.extend_from_slice(&st),
+                                        _ => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    let buf = Arc::make_mut(&mut entry.bytes);
+                                    for &(s, e) in &spans {
+                                        let span_va =
+                                            GpuVAddr::new(aligned_base.saturating_add(s as u64));
+                                        if let Some(slice) = buf.get_mut(s..e)
+                                            && bus.read_gpu(span_va, slice).is_err()
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    for (pg, ep) in new_stamps {
+                                        if let Ok(idx) = entry
+                                            .page_stamps
+                                            .binary_search_by_key(&pg, |&(p, _)| p)
+                                        {
+                                            entry.page_stamps[idx] = (pg, ep);
+                                        }
+                                    }
+                                    if let Some(ep) = bus
+                                        .region_write_epoch_for_gpu_range(base, len)
+                                        .or_else(|| bus.global_write_epoch())
+                                    {
+                                        entry.write_epoch = ep;
+                                    }
+                                    self.next_content_id =
+                                        self.next_content_id.wrapping_add(1).max(1);
+                                    entry.content_id = self.next_content_id;
+                                    entry.last_used = seq;
+                                    self.hits = self.hits.saturating_add(1);
+                                    if let Some(p) = perf {
+                                        p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    return Ok((
+                                        SsboBytes::shared(
+                                            Arc::clone(&entry.bytes),
+                                            entry.content_id,
+                                        ),
+                                        entry.cap_hit,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                } else if bus.validate_gpu_page_epochs_for_range(base, len, &entry.page_stamps) {
+                    if let Some(epoch) = cur_epoch {
+                        entry.write_epoch = epoch;
+                    }
+                    entry.last_used = seq;
+                    self.hits = self.hits.saturating_add(1);
+                    if let Some(p) = perf {
+                        p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok((
+                        SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                        entry.cap_hit,
+                    ));
+                }
+            }
         }
         self.misses = self.misses.saturating_add(1);
-        // The probe finds the mapped extent; epochs and stamps are then taken before the bytes that
-        // are kept are read, so a write racing the read invalidates the entry (`[D3]`).
-        let (probed, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
-        let len_u64 = u64::try_from(probed.len())
-            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        if let Some(p) = perf {
+            p.ssbo_ro_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        // Discover the mapped extent without copying guest bytes when the bus exposes GMMU ranges,
+        // then snapshot epochs/stamps before the single `bus.read_gpu` (`[D3]`).
+        let (len_u64, cap_hit, fallback_bytes) =
+            match probe_contiguous_mapped_len(aligned_base, min_bytes, dirty_surfaces, bus)? {
+                Some((len_u64, cap_hit)) => (len_u64, cap_hit, None),
+                None => {
+                    let (probed, cap_hit) =
+                        probe_contiguous_mapped_ssbo_fallback(aligned_base, min_bytes, bus)?;
+                    let len_u64 = u64::try_from(probed.len())
+                        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+                    (len_u64, cap_hit, Some(probed))
+                }
+            };
         let len = ByteLen::new(len_u64);
         let pre_epoch = bus
             .region_write_epoch_for_gpu_range(base, len)
             .or_else(|| bus.global_write_epoch());
         let pre_gen = bus.gmmu_mapping_generation();
+        let pre_host_epoch = bus.host_mapping_epoch();
         let stamps = match bus.arm_ro_gpu_range(base, len) {
             Ok(stamps) => stamps,
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
             Err(err) => return Err(err),
         };
+        let total_usize = usize::try_from(len_u64)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
             (pre_epoch, pre_gen, stamps)
         else {
-            self.entries.remove(&key);
-            return Ok((SsboBytes::from(probed), cap_hit));
+            self.entries.remove(&aligned_base);
+            let buf = match fallback_bytes {
+                Some(b) => b,
+                None => {
+                    let mut b = vec![0u8; total_usize];
+                    bus.read_gpu(base, &mut b)?;
+                    b
+                }
+            };
+            return Ok((SsboBytes::from(buf), cap_hit));
         };
-        let mut kept = probed;
+        let mut kept = match fallback_bytes {
+            Some(b) => b,
+            None => vec![0u8; total_usize],
+        };
         bus.read_gpu(base, &mut kept)?;
-        let bytes: Arc<[u8]> = Arc::from(kept);
-        if let Some(prev) = self.entries.remove(&key) {
+        let bytes: Arc<Vec<u8>> = Arc::new(kept);
+        if let Some(prev) = self.entries.remove(&aligned_base) {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
@@ -8190,13 +8764,14 @@ impl SsboContentCache {
         let content_id = self.next_content_id;
         self.total_bytes = self.total_bytes.saturating_add(len_u64);
         self.entries.insert(
-            key,
+            aligned_base,
             SsboContentEntry {
                 bytes: Arc::clone(&bytes),
                 cap_hit,
                 content_id,
                 write_epoch,
                 gmmu_mapping_gen,
+                host_mapping_epoch: pre_host_epoch,
                 page_stamps,
                 last_used: seq,
             },
@@ -8205,7 +8780,170 @@ impl SsboContentCache {
     }
 }
 
+/// Discovers the contiguous mapped SSBO span `[aligned_base, aligned_base + lo)` using only GMMU
+/// physical-range lookups (zero RAM reads, zero dirty-surface landings). Returns `Ok(None)` when
+/// `bus` does not implement `resolve_gpu_physical_ranges` (standalone/unit-test buses).
+fn probe_contiguous_mapped_len(
+    aligned_base: u64,
+    min_bytes: u64,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    bus: &dyn GpuMemoryBus,
+) -> Result<Option<(u64, bool)>, GpuExecError> {
+    if min_bytes > MAX_SSBO_BIND_RANGE {
+        return Err(GpuExecError::UnsupportedOp {
+            op: "maxwell3d_ssbo_exceeds_16mib_cap",
+        });
+    }
+    if aligned_base == 0 || min_bytes == 0 {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va: GpuVAddr::new(aligned_base),
+            len: ByteLen::new(min_bytes.max(4)),
+        });
+    }
+    let min_aligned = (min_bytes.saturating_add(3)) & !3;
+    let mut tmp = Vec::new();
+    bus.resolve_gpu_physical_ranges(GpuVAddr::new(aligned_base), ByteLen::new(min_aligned), &mut tmp)?;
+    if tmp.is_empty() {
+        return Ok(None);
+    }
+
+    let mut lo = min_aligned;
+    let mut step = 4096u64.max(min_aligned);
+    let mut hi_unmapped: Option<u64> = None;
+    while lo < MAX_SSBO_BIND_RANGE {
+        let candidate = lo.saturating_add(step).min(MAX_SSBO_BIND_RANGE) & !3;
+        if candidate <= lo {
+            break;
+        }
+        tmp.clear();
+        let mapped = aligned_base
+            .checked_add(lo)
+            .is_some_and(|va| {
+                bus.resolve_gpu_physical_ranges(
+                    GpuVAddr::new(va),
+                    ByteLen::new(candidate.saturating_sub(lo)),
+                    &mut tmp,
+                )
+                .is_ok()
+                    && !tmp.is_empty()
+            });
+        if mapped {
+            lo = candidate;
+            step = step.saturating_mul(2);
+            continue;
+        }
+        hi_unmapped = Some(candidate);
+        break;
+    }
+
+    if let Some(mut hi) = hi_unmapped {
+        while hi.saturating_sub(lo) > 4 {
+            let mid = lo.saturating_add(hi.saturating_sub(lo) >> 1) & !3;
+            if mid <= lo {
+                break;
+            }
+            tmp.clear();
+            let mapped = aligned_base
+                .checked_add(lo)
+                .is_some_and(|va| {
+                    bus.resolve_gpu_physical_ranges(
+                        GpuVAddr::new(va),
+                        ByteLen::new(mid.saturating_sub(lo)),
+                        &mut tmp,
+                    )
+                    .is_ok()
+                        && !tmp.is_empty()
+                });
+            if mapped {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+
+    let cap_hit = lo == MAX_SSBO_BIND_RANGE
+        && aligned_base.checked_add(MAX_SSBO_BIND_RANGE).is_some_and(|beyond| {
+            tmp.clear();
+            bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
+                .is_ok()
+                && !tmp.is_empty()
+        });
+
+    // Stop the speculative greedy tail `[min_aligned..lo)` before any dirty resident surface so
+    // probing a buffer inside a shared GPU heap never forces unrelated dirty RTs to land to RAM.
+    if lo > min_aligned
+        && let Some(dirty) = dirty_surfaces
+        && dirty.count() > 0
+        && let Some(tail_va) = aligned_base.checked_add(min_aligned)
+    {
+        tmp.clear();
+        if bus
+            .resolve_gpu_physical_ranges(
+                GpuVAddr::new(tail_va),
+                ByteLen::new(lo.saturating_sub(min_aligned)),
+                &mut tmp,
+            )
+            .is_ok()
+            && dirty.overlaps(&tmp)
+        {
+            let mut safe_lo = min_aligned;
+            let mut dirty_hi = lo;
+            while dirty_hi.saturating_sub(safe_lo) > 4096 {
+                let mid = safe_lo.saturating_add(dirty_hi.saturating_sub(safe_lo) >> 1) & !0xFFF;
+                if mid <= safe_lo {
+                    break;
+                }
+                tmp.clear();
+                let tail_overlaps = bus
+                    .resolve_gpu_physical_ranges(
+                        GpuVAddr::new(tail_va),
+                        ByteLen::new(mid.saturating_sub(min_aligned)),
+                        &mut tmp,
+                    )
+                    .is_ok()
+                    && dirty.overlaps(&tmp);
+                if tail_overlaps {
+                    dirty_hi = mid;
+                } else {
+                    safe_lo = mid;
+                }
+            }
+            lo = safe_lo;
+        }
+    }
+
+    Ok(Some((lo, cap_hit)))
+}
+
+#[cfg(test)]
 fn probe_contiguous_mapped_ssbo(
+    aligned_base: u64,
+    min_bytes: u64,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(Vec<u8>, bool), GpuExecError> {
+    probe_contiguous_mapped_ssbo_with_dirty(aligned_base, min_bytes, None, bus)
+}
+
+fn probe_contiguous_mapped_ssbo_with_dirty(
+    aligned_base: u64,
+    min_bytes: u64,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(Vec<u8>, bool), GpuExecError> {
+    if let Some((lo, cap_hit)) =
+        probe_contiguous_mapped_len(aligned_base, min_bytes, dirty_surfaces, bus)?
+    {
+        let total_usize = usize::try_from(lo)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        let mut full = vec![0u8; total_usize];
+        bus.read_gpu(GpuVAddr::new(aligned_base), &mut full)?;
+        return Ok((full, cap_hit));
+    }
+    probe_contiguous_mapped_ssbo_fallback(aligned_base, min_bytes, bus)
+}
+
+fn probe_contiguous_mapped_ssbo_fallback(
     aligned_base: u64,
     min_bytes: u64,
     bus: &mut dyn GpuMemoryBus,
@@ -8297,13 +9035,13 @@ fn probe_contiguous_mapped_ssbo(
 /// for the worker's resident buffers. Trimming lowers `len` and never touches the shared bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsboBytes {
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     len: usize,
     pub(crate) content_id: u64,
 }
 
 impl SsboBytes {
-    pub(crate) fn shared(data: Arc<[u8]>, content_id: u64) -> Self {
+    pub(crate) fn shared(data: Arc<Vec<u8>>, content_id: u64) -> Self {
         Self {
             len: data.len(),
             data,
@@ -8318,7 +9056,7 @@ impl SsboBytes {
 
 impl From<Vec<u8>> for SsboBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self::shared(Arc::from(bytes), 0)
+        Self::shared(Arc::new(bytes), 0)
     }
 }
 
@@ -8353,6 +9091,7 @@ pub(crate) struct StageSsboAcc {
     pub(crate) probed_bytes: u64,
 }
 
+#[cfg(test)]
 pub(crate) fn fetch_stage_ssbos(
     stage: ShaderStage,
     ssbos: &[SsboBinding],
@@ -8361,9 +9100,47 @@ pub(crate) fn fetch_stage_ssbos(
     bus: &mut dyn GpuMemoryBus,
     acc: &mut StageSsboAcc,
 ) -> Result<(), GpuExecError> {
-    fetch_stage_ssbos_with_root_tables(stage, ssbos, cbufs, None, effective_align, bus, acc, None)
+    fetch_stage_ssbos_with_root_tables(
+        stage,
+        ssbos,
+        cbufs,
+        None,
+        effective_align,
+        bus,
+        acc,
+        None,
+        None,
+        None,
+    )
 }
 
+pub(crate) fn fetch_stage_ssbos_with_cache(
+    stage: ShaderStage,
+    ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+    acc: &mut StageSsboAcc,
+    content_cache: &mut SsboContentCache,
+) -> Result<(), GpuExecError> {
+    fetch_stage_ssbos_with_root_tables(
+        stage,
+        ssbos,
+        cbufs,
+        None,
+        effective_align,
+        bus,
+        acc,
+        Some(content_cache),
+        None,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fetches per-stage SSBOs with optional root tables, RO content cache, dirty-surface guard, and perf atomics"
+)]
 fn fetch_stage_ssbos_with_root_tables(
     stage: ShaderStage,
     ssbos: &[SsboBinding],
@@ -8373,6 +9150,8 @@ fn fetch_stage_ssbos_with_root_tables(
     bus: &mut dyn GpuMemoryBus,
     acc: &mut StageSsboAcc,
     mut content_cache: Option<&mut SsboContentCache>,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    perf: Option<&Vk3dPerfAtomics>,
 ) -> Result<(), GpuExecError> {
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
@@ -8449,9 +9228,21 @@ fn fetch_stage_ssbos_with_root_tables(
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         let (bytes, cap_hit) = match content_cache.as_deref_mut() {
-            Some(cache) if !ssbo.writable => cache.get_or_probe(aligned_base, min_bytes, bus)?,
+            Some(cache) if !ssbo.writable => {
+                cache.get_or_probe(aligned_base, min_bytes, dirty_surfaces, perf, bus)?
+            }
             _ => {
-                let (bytes, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+                if ssbo.writable
+                    && let Some(p) = perf
+                {
+                    p.ssbo_rw_count.fetch_add(1, Ordering::Relaxed);
+                }
+                let (bytes, cap_hit) = probe_contiguous_mapped_ssbo_with_dirty(
+                    aligned_base,
+                    min_bytes,
+                    dirty_surfaces,
+                    bus,
+                )?;
                 (SsboBytes::from(bytes), cap_hit)
             }
         };
@@ -8606,18 +9397,34 @@ pub(crate) fn for_each_changed_byte_span(
     if before.len() != after.len() {
         return Err(GpuExecError::InvalidSurface("maxwell3d_ssbo_writeback_oob"));
     }
+    const CHUNK: usize = 4096;
     let mut cur_start: Option<usize> = None;
-    for (idx, (&b, &a)) in before.iter().zip(after.iter()).enumerate() {
-        if b != a {
-            if cur_start.is_none() {
-                cur_start = Some(idx);
+    let mut base = 0usize;
+    let total = before.len();
+    while base < total {
+        let end = base.saturating_add(CHUNK).min(total);
+        let bc = &before[base..end];
+        let ac = &after[base..end];
+        if bc == ac {
+            if let Some(start) = cur_start.take() {
+                f(start..base)?;
             }
-        } else if let Some(start) = cur_start.take() {
-            f(start..idx)?;
+        } else {
+            for (rel, (&b, &a)) in bc.iter().zip(ac.iter()).enumerate() {
+                let idx = base.saturating_add(rel);
+                if b != a {
+                    if cur_start.is_none() {
+                        cur_start = Some(idx);
+                    }
+                } else if let Some(start) = cur_start.take() {
+                    f(start..idx)?;
+                }
+            }
         }
+        base = end;
     }
     if let Some(start) = cur_start {
-        f(start..before.len())?;
+        f(start..total)?;
     }
     Ok(())
 }
@@ -8936,6 +9743,8 @@ fn fetch_all_draw_ssbos_recorded(
     alias_rejects: &mut u64,
     mut last_err: Option<&mut Option<String>>,
     mut content_cache: Option<&mut SsboContentCache>,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    perf: Option<&Vk3dPerfAtomics>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut acc = StageSsboAcc::default();
     let fetch_res = fetch_stage_ssbos_with_root_tables(
@@ -8947,6 +9756,8 @@ fn fetch_all_draw_ssbos_recorded(
         bus,
         &mut acc,
         content_cache.as_deref_mut(),
+        dirty_surfaces,
+        perf,
     )
     .and_then(|()| {
         fetch_stage_ssbos_with_root_tables(
@@ -8958,6 +9769,8 @@ fn fetch_all_draw_ssbos_recorded(
             bus,
             &mut acc,
             content_cache,
+            dirty_surfaces,
+            perf,
         )
     });
     // #286 [D2]: Always account for bytes already probed from guest memory, even if a later
@@ -10604,7 +11417,7 @@ fn validate_draw_preconditions(
 /// e.g. rasterizer discard or SSBO/storage-image-only VS/FS draws on Tegra/Switch hardware).
 /// Returns `None` only when rasterization is enabled and all clip/viewport/scissor rects are empty.
 fn resolve_targetless_draw_dims(cmd: &Maxwell3dDrawSnapshot) -> Option<(u32, u32)> {
-    const MAX_TARGETLESS_DIM: u32 = 4096;
+    const MAX_TARGETLESS_DIM: u32 = 16_384;
     if cmd.surface_clip.width > 0 && cmd.surface_clip.height > 0 {
         let w = u32::from(cmd.surface_clip.x)
             .saturating_add(u32::from(cmd.surface_clip.width))
@@ -10743,6 +11556,7 @@ impl VkMaxwell3dSink {
             if has_dirty_alias
                 && land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0
             {
+                self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
                 landed_any = true;
             }
         }
@@ -10751,7 +11565,11 @@ impl VkMaxwell3dSink {
             .iter()
             .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
             .sum();
-        if rem_count >= 120 || rem_bytes >= 240 * 1024 * 1024 {
+        let budget =
+            CacheBudget::from_device_local(self.device_local_bytes.load(Ordering::Acquire));
+        let high_count = crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
+        let low_count = high_count / 4 * 3;
+        if rem_count >= high_count || rem_bytes >= budget.expected {
             let mut candidates: Vec<&ResidentSurfaceSnapshot> = snapshots
                 .iter()
                 .filter(|s| !target_keys.contains(&&s.key))
@@ -10760,7 +11578,7 @@ impl VkMaxwell3dSink {
             let mut victim_keys = Vec::new();
             let mut dirty_victim_phys = Vec::new();
             for s in candidates {
-                if rem_count <= 96 && rem_bytes <= 192 * 1024 * 1024 {
+                if rem_count <= low_count && rem_bytes <= budget.minimum {
                     break;
                 }
                 victim_keys.push(s.key.clone());
@@ -10809,7 +11627,10 @@ impl VkMaxwell3dSink {
         target: &ActiveSessionKey,
     ) -> Result<Arc<[ResidentSurfaceSnapshot]>, GpuExecError> {
         let cur_epoch = self.mirror_epoch.load(Ordering::Acquire);
-        if self.cached_mirror_epoch == cur_epoch && self.cached_snapshots.len() < 120 {
+        if self.cached_mirror_epoch == cur_epoch
+            && self.cached_snapshots.len()
+                < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+        {
             return Ok(Arc::clone(&self.cached_snapshots));
         }
         let t_q = Instant::now();
@@ -11136,6 +11957,7 @@ impl VkMaxwell3dSink {
         }
         let t_rclear_w = Instant::now();
         let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
+        self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns(&self.perf.clear_ns, t_rclear);
 
@@ -11457,31 +12279,234 @@ impl VkMaxwell3dSink {
         )?;
         normal_textures.append(&mut fs_normal_textures);
         Vk3dPerfAtomics::add_ns(&self.perf.tex_fetch_ns, t_tex);
+        let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
         let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
             | fs_tr.resources.bindless_heap_bindings)
             != 0
         {
             let t_heap = Instant::now();
-            let fetch = fetch_bindless_heap(
-                cmd.tic_pool,
-                cmd.tsc_pool,
-                ctx.via_header_index,
-                self.config.turing_gob_swap,
-                bus,
-                Some(&mut self.texture_cache),
-                Some(&mut self.scratch_buffers),
-                Some(&mut res_tex_ctx),
-            )?;
-            Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
-            self.bindless_heap_null_slots
-                .fetch_add(fetch.skipped, Ordering::Relaxed);
-            self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
-            self.bindless_heap_textures.fetch_add(
-                u64::try_from(fetch.textures.len().saturating_add(fetch.resident.len()))
-                    .unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-            Some(fetch)
+            let outcome = match self.cached_bindless_heap.as_mut() {
+                Some(cached) => cached.check_cache(
+                    cmd.tic_pool,
+                    cmd.tsc_pool,
+                    ctx.via_header_index,
+                    cur_mirror_epoch,
+                    &active_write_ranges,
+                    bus,
+                ),
+                None => HeapCacheOutcome::Miss(HeapMissReason::Other),
+            };
+            match outcome {
+                HeapCacheOutcome::HitNone => {
+                    self.perf.heap_hits.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref cached) = self.cached_bindless_heap {
+                        self.bindless_heap_null_slots
+                            .fetch_add(cached.skipped, Ordering::Relaxed);
+                        self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+                        self.bindless_heap_textures
+                            .fetch_add(cached.texture_count, Ordering::Relaxed);
+                    }
+                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    None
+                }
+                HeapCacheOutcome::HitResidentOnly(resident) => {
+                    self.perf.heap_res_hits.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref cached) = self.cached_bindless_heap {
+                        self.bindless_heap_null_slots
+                            .fetch_add(cached.skipped, Ordering::Relaxed);
+                        self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+                        self.bindless_heap_textures
+                            .fetch_add(cached.texture_count, Ordering::Relaxed);
+                    }
+                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    Some(BindlessHeapFetch {
+                        textures: Vec::new(),
+                        resident,
+                        samplers: Vec::new(),
+                        skipped: 0,
+                        resident_only: true,
+                    })
+                }
+                HeapCacheOutcome::Miss(reason) => {
+                    match reason {
+                        HeapMissReason::Mirror => {
+                            self.perf.heap_misses_mirror.fetch_add(1, Ordering::Relaxed);
+                        }
+                        HeapMissReason::TicTsc => {
+                            self.perf.heap_misses_tic.fetch_add(1, Ordering::Relaxed);
+                        }
+                        HeapMissReason::Watch => {
+                            self.perf.heap_misses_watch.fetch_add(1, Ordering::Relaxed);
+                        }
+                        HeapMissReason::Other => {
+                            self.perf.heap_misses_other.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let tic_bytes = u64::from(
+                        cmd.tic_pool
+                            .limit
+                            .saturating_add(1)
+                            .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
+                    )
+                    .saturating_mul(32);
+                    let sampler_limit = if ctx.via_header_index {
+                        cmd.tic_pool.limit
+                    } else {
+                        cmd.tsc_pool.limit
+                    };
+                    let tsc_bytes = u64::from(
+                        sampler_limit
+                            .saturating_add(1)
+                            .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
+                    )
+                    .saturating_mul(32);
+                    let pre_gmmu = bus.gmmu_mapping_generation();
+                    let pre_host = bus.host_mapping_epoch();
+                    let pre_global = bus.global_write_epoch();
+                    let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
+                        let ep = bus.region_write_epoch_for_gpu_range(
+                            cmd.tic_pool.address,
+                            ByteLen::new(tic_bytes),
+                        );
+                        let stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
+                            .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
+                            .ok()
+                            .flatten()
+                            .map_or_else(|| Arc::from([]), Arc::from);
+                        (ep, stamps)
+                    } else {
+                        (Some(0), Arc::from([]))
+                    };
+                    let (pre_tsc_ep, tsc_page_stamps) = if cmd.tsc_pool.address.get() != 0 {
+                        let ep = bus.region_write_epoch_for_gpu_range(
+                            cmd.tsc_pool.address,
+                            ByteLen::new(tsc_bytes),
+                        );
+                        let stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
+                            .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
+                            .ok()
+                            .flatten()
+                            .map_or_else(|| Arc::from([]), Arc::from);
+                        (ep, stamps)
+                    } else {
+                        (Some(0), Arc::from([]))
+                    };
+                    let fetch = fetch_bindless_heap(
+                        cmd.tic_pool,
+                        cmd.tsc_pool,
+                        ctx.via_header_index,
+                        self.config.turing_gob_swap,
+                        bus,
+                        Some(&mut self.texture_cache),
+                        Some(&mut self.scratch_buffers),
+                        Some(&mut res_tex_ctx),
+                    )?;
+                    let tex_count = u64::try_from(
+                        fetch.textures.len().saturating_add(fetch.resident.len()),
+                    )
+                    .unwrap_or(u64::MAX);
+                    self.bindless_heap_null_slots
+                        .fetch_add(fetch.skipped, Ordering::Relaxed);
+                    self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+                    self.bindless_heap_textures
+                        .fetch_add(tex_count, Ordering::Relaxed);
+                    if let (Some(gmmu_gen), Some(tic_epoch), Some(tsc_epoch)) =
+                        (pre_gmmu, pre_tic_ep, pre_tsc_ep)
+                    {
+                        let mut seen = std::collections::HashSet::new();
+                        let mut watched_ranges = Vec::new();
+                        let mut all_trackable = true;
+                        for tex in &fetch.textures {
+                            if let Some(r) = tex.guest_range {
+                                if !seen.insert((r.gpu_va(), r.len())) {
+                                    continue;
+                                }
+                                if let Some(ep) =
+                                    bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
+                                {
+                                    let stamps = self
+                                        .texture_cache
+                                        .page_stamps_for_content_id(tex.content_id);
+                                    watched_ranges.push((r.gpu_va(), r.len(), ep, stamps));
+                                } else {
+                                    all_trackable = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_trackable {
+                            let resident_slots = fetch
+                                .resident
+                                .iter()
+                                .map(|r| {
+                                    let (surface_key, vk_format, aspect, swizzle, copy_extent) =
+                                        match &r.source {
+                                            ResidentTexSource::Direct {
+                                                surface_key,
+                                                vk_format,
+                                                aspect,
+                                                swizzle,
+                                            } => (
+                                                surface_key.clone(),
+                                                *vk_format,
+                                                *aspect,
+                                                *swizzle,
+                                                None,
+                                            ),
+                                            ResidentTexSource::FeedbackCopy {
+                                                surface_key,
+                                                vk_format,
+                                                aspect,
+                                                swizzle,
+                                                copy_extent,
+                                            } => (
+                                                surface_key.clone(),
+                                                *vk_format,
+                                                *aspect,
+                                                *swizzle,
+                                                *copy_extent,
+                                            ),
+                                        };
+                                    CachedHeapResidentSlot {
+                                        slot: r.slot,
+                                        surface_key,
+                                        vk_format,
+                                        aspect,
+                                        swizzle,
+                                        view_type: r.view_type,
+                                        sampler: r.sampler,
+                                        copy_extent,
+                                    }
+                                })
+                                .collect();
+                            let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+                            self.cached_bindless_heap = Some(CachedBindlessHeapState {
+                                header_pool: cmd.tic_pool,
+                                sampler_pool: cmd.tsc_pool,
+                                via_header_index: ctx.via_header_index,
+                                gmmu_gen,
+                                host_epoch: pre_host,
+                                mirror_epoch: post_mirror_epoch,
+                                tic_epoch,
+                                tic_page_stamps,
+                                tsc_epoch,
+                                tsc_page_stamps,
+                                global_write_epoch: pre_global,
+                                watched_ranges,
+                                resident_slots,
+                                texture_count: tex_count,
+                                skipped: fetch.skipped,
+                            });
+                        } else {
+                            self.cached_bindless_heap = None;
+                        }
+                    } else {
+                        self.cached_bindless_heap = None;
+                    }
+                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    Some(fetch)
+                }
+            }
         } else {
             None
         };
@@ -11804,7 +12829,17 @@ impl VkMaxwell3dSink {
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
         let t_rdraw_w = Instant::now();
-        let out = self.finish_worker_reply(reply_rx.recv())?;
+        let out = self.finish_worker_reply(reply_rx.recv());
+        let out = match out {
+            Ok(v) => v,
+            Err(err) => {
+                self.cached_bindless_heap = None;
+                return Err(err);
+            }
+        };
+        if !rt_keys.is_empty() || zeta_key_info.is_some() {
+            self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+        }
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rdraw_w);
         Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
 
@@ -11904,6 +12939,7 @@ impl VkMaxwell3dSink {
                     vk_format,
                     aspect,
                     swizzle,
+                    ..
                 } => (surface_key, *vk_format, *aspect, *swizzle),
             };
             let (eff_vk_fmt, eff_aspect) = if surface_key.is_depth_stencil {

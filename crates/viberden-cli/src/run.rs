@@ -6198,6 +6198,7 @@ struct LiveInputHub {
     control_hold_needs_release: bool,
     frame_decode_errors: u64,
     disconnect_logged: bool,
+    speed_limit_percent: Option<u16>,
 }
 
 impl LiveInputHub {
@@ -6268,6 +6269,14 @@ impl LiveInputHub {
         } else {
             crate::gamepad::XInputPoller::open()
         };
+        let speed_limit_percent = if (has_present_hwnd || log_args.frame_tcp.is_some())
+            && log_args.display.speed_limiter.enabled
+            && log_args.display.speed_limiter.limit_percent > 0
+        {
+            Some(log_args.display.speed_limiter.limit_percent)
+        } else {
+            None
+        };
         Ok(Some(Self {
             gamepad,
             layout: log_args.gamepad_layout,
@@ -6285,7 +6294,12 @@ impl LiveInputHub {
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             disconnect_logged: false,
+            speed_limit_percent,
         }))
+    }
+
+    const fn speed_limit_percent(&self) -> Option<u16> {
+        self.speed_limit_percent
     }
 
     #[cfg(test)]
@@ -6708,6 +6722,90 @@ fn vi_max_frames_reached(
     })
 }
 
+/// Real-time wall-clock pacer for interactive sessions: holds guest `CNTVCT_EL0` (`total_ticks`)
+/// to `speed_limit_percent` of wall-clock time so fast hosts do not fast-forward through display
+/// VSync waits, while re-anchoring after stalls (>100 ms behind) to avoid catch-up bursts.
+struct GuestClockPacer {
+    ticks_per_sec: u128,
+    anchor_ticks: u64,
+    anchor_wall: Instant,
+    last_checked_ticks: u64,
+    initialized: bool,
+}
+
+impl GuestClockPacer {
+    fn from_live_input(
+        live_input: Option<&Arc<Mutex<LiveInputHub>>>,
+        cntfrq_hz: u32,
+    ) -> Option<Self> {
+        let limit_percent = live_input
+            .and_then(|arc| arc.lock().ok().and_then(|hub| hub.speed_limit_percent()))?;
+        let ticks_per_sec = u128::from(cntfrq_hz)
+            .saturating_mul(u128::from(limit_percent))
+            .checked_div(100)
+            .unwrap_or(1)
+            .max(1);
+        Some(Self {
+            ticks_per_sec,
+            anchor_ticks: 0,
+            anchor_wall: Instant::now(),
+            last_checked_ticks: 0,
+            initialized: false,
+        })
+    }
+
+    fn pace(&mut self, now_ticks: u64, quit: Option<&Arc<AtomicBool>>) {
+        // Check wall clock at most ~1.2 kHz (every ~0.83 ms of guest time at 19.2 MHz).
+        const MIN_CHECK_TICKS: u64 = 16_000;
+        const REANCHOR_LAG_NS: u128 = 100_000_000;
+        const SLEEP_THRESHOLD_NS: u128 = 2_500_000;
+        const SLEEP_MARGIN_NS: u128 = 1_500_000;
+        const MAX_SLEEP_CHUNK_NS: u128 = 10_000_000;
+        const YIELD_THRESHOLD_NS: u128 = 200_000;
+
+        if !self.initialized {
+            self.anchor_ticks = now_ticks;
+            self.anchor_wall = Instant::now();
+            self.last_checked_ticks = now_ticks;
+            self.initialized = true;
+            return;
+        }
+        if now_ticks.saturating_sub(self.last_checked_ticks) < MIN_CHECK_TICKS {
+            return;
+        }
+        self.last_checked_ticks = now_ticks;
+
+        let guest_ticks = u128::from(now_ticks.saturating_sub(self.anchor_ticks));
+        let target_ns = guest_ticks
+            .saturating_mul(1_000_000_000)
+            .checked_div(self.ticks_per_sec)
+            .unwrap_or(0);
+        let actual_ns = self.anchor_wall.elapsed().as_nanos();
+        if actual_ns > target_ns.saturating_add(REANCHOR_LAG_NS) {
+            self.anchor_ticks = now_ticks;
+            self.anchor_wall = Instant::now();
+            return;
+        }
+        while self.anchor_wall.elapsed().as_nanos() < target_ns {
+            if quit.is_some_and(|q| q.load(Ordering::Acquire)) {
+                break;
+            }
+            let rem_ns = target_ns.saturating_sub(self.anchor_wall.elapsed().as_nanos());
+            if rem_ns >= SLEEP_THRESHOLD_NS {
+                let chunk_ns = rem_ns
+                    .saturating_sub(SLEEP_MARGIN_NS)
+                    .min(MAX_SLEEP_CHUNK_NS);
+                let chunk_u64 = u64::try_from(chunk_ns).unwrap_or(10_000_000);
+                std::thread::sleep(std::time::Duration::from_nanos(chunk_u64));
+            } else if rem_ns >= YIELD_THRESHOLD_NS {
+                std::thread::yield_now();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
 impl SingleCpuRuntimeOptions<'_> {
     fn live_control(&self) -> Option<Arc<LiveControlMetrics>> {
         self.control.map(|(live, _)| Arc::clone(live))
@@ -6940,6 +7038,10 @@ where
             .as_ref()
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+        let mut clock_pacer = GuestClockPacer::from_live_input(
+            opts.live_input.as_ref(),
+            platform_facts.cntfrq_hz,
+        );
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
         let report = run_single_cpu_with_hid_sync(
@@ -6976,7 +7078,13 @@ where
                 } else {
                     false
                 };
-                max_frames_reached || quit_requested
+                if max_frames_reached || quit_requested {
+                    return true;
+                }
+                if let Some(pacer) = clock_pacer.as_mut() {
+                    pacer.pace(progress.total_ticks, opts.control.map(|(_, q)| q));
+                }
+                false
             },
         )?;
         (report, watch)
@@ -7141,6 +7249,10 @@ where
             .as_ref()
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+        let mut clock_pacer = GuestClockPacer::from_live_input(
+            opts.live_input.as_ref(),
+            platform_facts.cntfrq_hz,
+        );
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
         let report = run_single_cpu_with_hid_sync(
@@ -7177,7 +7289,13 @@ where
                 } else {
                     false
                 };
-                max_frames_reached || quit_requested
+                if max_frames_reached || quit_requested {
+                    return true;
+                }
+                if let Some(pacer) = clock_pacer.as_mut() {
+                    pacer.pace(progress.total_ticks, opts.control.map(|(_, q)| q));
+                }
+                false
             },
         )?;
         (report, watch)
@@ -9628,7 +9746,9 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
             display.vsync
         ));
     }
-    if args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100 {
+    if args.log.present_hwnd.is_none()
+        && (args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100)
+    {
         return Err(String::from(
             "`--speed-limit` is not yet wired to `frame_pacer` in headless CLI execution",
         ));

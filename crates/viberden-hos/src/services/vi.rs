@@ -1187,6 +1187,28 @@ impl std::fmt::Debug for FramePresentInfoHook {
     }
 }
 
+/// Periodic VSync/display-release listener driven by [`ViState`] periodic ticks (used by Switch 2
+/// `am::IVi2Session` buffer retirement).
+pub trait ViPeriodicHook: Send + Sync {
+    /// Returns the earliest pending release tick strictly after `now_tick`, if any.
+    fn next_release_tick(&self, now_tick: u64) -> Option<u64>;
+
+    /// Retires buffers whose release deadline has arrived (`<= now_tick`) and signals their guest
+    /// notification event on `kernel`. Returns `false` once the owning session has been dropped.
+    fn advance_releases(&self, now_tick: u64, kernel: &mut KernelState) -> bool;
+}
+
+#[derive(Default)]
+struct ViPeriodicHooks(Vec<Arc<dyn ViPeriodicHook>>);
+
+impl std::fmt::Debug for ViPeriodicHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ViPeriodicHooks")
+            .field(&self.0.len())
+            .finish()
+    }
+}
+
 /// Per-session mutable state shared across `vi:u`/`vi:s`/`vi:m`, `IHOSBinderDriver`, and
 /// `am::ISelfController::CreateManagedDisplayLayer`.
 #[derive(Debug)]
@@ -1199,6 +1221,8 @@ pub struct ViState {
     total_queued_frames: u64,
     vsync_events: BTreeSet<KernelObjectHandle>,
     next_vsync_deadline: Option<u64>,
+    vsync_interval_ticks: u64,
+    periodic_hooks: ViPeriodicHooks,
     frame_present_hook: Option<FramePresentHook>,
     frame_present_info_hook: Option<FramePresentInfoHook>,
     last_native_frame: Option<PresentedFrameInfo>,
@@ -1234,10 +1258,29 @@ impl ViState {
             total_queued_frames: 0,
             vsync_events: BTreeSet::new(),
             next_vsync_deadline: None,
+            vsync_interval_ticks: VSYNC_INTERVAL_TICKS,
+            periodic_hooks: ViPeriodicHooks::default(),
             frame_present_hook: None,
             frame_present_info_hook: None,
             last_native_frame: None,
         }
+    }
+
+    /// Registers a periodic VSync/display-release listener (e.g. Switch 2 `IVi2Session`).
+    pub fn register_periodic_hook(&mut self, hook: Arc<dyn ViPeriodicHook>) {
+        self.periodic_hooks.0.push(hook);
+    }
+
+    /// Clones currently registered periodic hooks so callers can invoke them without holding the
+    /// `ViState` mutex.
+    #[must_use]
+    pub fn periodic_hooks_snapshot(&self) -> Vec<Arc<dyn ViPeriodicHook>> {
+        self.periodic_hooks.0.clone()
+    }
+
+    /// Drops periodic hooks whose owning session has been closed.
+    pub fn retain_periodic_hooks(&mut self, mut keep: impl FnMut(&Arc<dyn ViPeriodicHook>) -> bool) {
+        self.periodic_hooks.0.retain(|h| keep(h));
     }
 
     /// Registers (or clears) a host callback invoked with the monotonic presented frame count
@@ -1531,12 +1574,28 @@ impl ViState {
     }
 
     /// Registers a display `VSync` event handle for periodic 60 Hz signaling, arming the first
-    /// deadline at `now_tick + VSYNC_INTERVAL_TICKS` if no deadline is currently pending.
+    /// deadline at `now_tick + vsync_interval_ticks` if no deadline is currently pending.
     pub fn register_vsync_event(&mut self, handle: KernelObjectHandle, now_tick: u64) {
         self.vsync_events.insert(handle);
         if self.next_vsync_deadline.is_none() {
-            self.next_vsync_deadline = Some(now_tick.saturating_add(VSYNC_INTERVAL_TICKS));
+            self.next_vsync_deadline = Some(now_tick.saturating_add(self.vsync_interval_ticks));
         }
+    }
+
+    /// Registers a display `VSync` event handle using the platform generic timer frequency
+    /// (`CNTFRQ_EL0`) so 60 Hz pacing matches both Switch 1 (`19.2 MHz`) and Switch 2 (`31.25 MHz`).
+    pub fn register_vsync_event_with_cntfrq(
+        &mut self,
+        handle: KernelObjectHandle,
+        now_tick: u64,
+        cntfrq_hz: u32,
+    ) {
+        let interval = u64::from(cntfrq_hz)
+            .checked_div(60)
+            .unwrap_or(VSYNC_INTERVAL_TICKS)
+            .max(1);
+        self.vsync_interval_ticks = interval;
+        self.register_vsync_event(handle, now_tick);
     }
 
     /// Unregisters a display `VSync` event handle and clears the pending deadline if none remain.
@@ -1555,20 +1614,25 @@ impl ViState {
         }
         Some(
             self.next_vsync_deadline
-                .unwrap_or_else(|| now_tick.saturating_add(VSYNC_INTERVAL_TICKS)),
+                .unwrap_or_else(|| now_tick.saturating_add(self.vsync_interval_ticks)),
         )
     }
 
     /// Signals all registered `VSync` events whenever `now_tick` reaches or passes the next `VSync`
     /// deadline, advancing the deadline to the next 60 Hz boundary strictly after `now_tick`.
     pub fn signal_due_vsync_events(&mut self, now_tick: u64, kernel: &mut KernelState) -> usize {
+        let interval = u64::from(kernel.platform().cntfrq_hz)
+            .checked_div(60)
+            .unwrap_or(VSYNC_INTERVAL_TICKS)
+            .max(1);
+        self.vsync_interval_ticks = interval;
         if self.vsync_events.is_empty() {
             self.next_vsync_deadline = None;
             return 0;
         }
         let deadline = self
             .next_vsync_deadline
-            .unwrap_or_else(|| now_tick.saturating_add(VSYNC_INTERVAL_TICKS));
+            .unwrap_or_else(|| now_tick.saturating_add(interval));
         if now_tick < deadline {
             self.next_vsync_deadline = Some(deadline);
             return 0;
@@ -1580,9 +1644,8 @@ impl ViState {
             }
         }
         let elapsed = now_tick.saturating_sub(deadline);
-        let steps = (elapsed / VSYNC_INTERVAL_TICKS).saturating_add(1);
-        self.next_vsync_deadline =
-            Some(deadline.saturating_add(steps.saturating_mul(VSYNC_INTERVAL_TICKS)));
+        let steps = (elapsed / interval).saturating_add(1);
+        self.next_vsync_deadline = Some(deadline.saturating_add(steps.saturating_mul(interval)));
         signaled
     }
 

@@ -3393,11 +3393,20 @@ impl IpcBridge for IpcRouter {
     }
 
     fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
-        let vsync = self.vi_state.as_ref().and_then(|st| {
-            st.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .next_vsync_tick(now_tick)
+        let (mut vsync, hooks) = self.vi_state.as_ref().map_or((None, Vec::new()), |st| {
+            let guard = st
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.next_vsync_tick(now_tick),
+                guard.periodic_hooks_snapshot(),
+            )
         });
+        for hook in &hooks {
+            if let Some(tick) = hook.next_release_tick(now_tick) {
+                vsync = Some(vsync.map_or(tick, |cur| cur.min(tick)));
+            }
+        }
         let audio = self.audio_state.as_ref().and_then(|st| {
             st.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3411,10 +3420,25 @@ impl IpcBridge for IpcRouter {
 
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
         if let Some(st) = &self.vi_state {
-            let _ = st
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .signal_due_vsync_events(now_tick, kernel);
+            let hooks = {
+                let mut guard = st
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = guard.signal_due_vsync_events(now_tick, kernel);
+                guard.periodic_hooks_snapshot()
+            };
+            let mut dead_hooks = Vec::new();
+            for hook in &hooks {
+                if !hook.advance_releases(now_tick, kernel) {
+                    dead_hooks.push(Arc::clone(hook));
+                }
+            }
+            if !dead_hooks.is_empty() {
+                let mut guard = st
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.retain_periodic_hooks(|h| !dead_hooks.iter().any(|d| Arc::ptr_eq(h, d)));
+            }
         }
         if let Some(st) = &self.audio_state {
             st.lock()

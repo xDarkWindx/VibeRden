@@ -27,13 +27,14 @@ use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
     ServiceHandler,
 };
+use crate::KernelState;
 use crate::result::{ErrorModule, ResultCode};
 use crate::services::applet::{AppletState, OperationMode};
 use crate::services::nvdrv::{
     MAX_NATIVE_REMAP_ENTRIES, NativeSparseRemapEntry, NvDrvService, NvDrvState, NvResult,
     decode_native_sparse_remap, select_native_memory_kind,
 };
-use crate::services::vi::{PresentedFrameInfo, ViState};
+use crate::services::vi::{PresentedFrameInfo, VSYNC_INTERVAL_TICKS, ViPeriodicHook, ViState};
 
 /// Android/HOS `PixelFormat::Rgba8888` (`1`).
 const PIXEL_FORMAT_RGBA8888: u32 = 1;
@@ -2929,6 +2930,9 @@ impl ServiceHandler for SyncpointSupervisor {
 #[derive(Debug, Clone, Copy)]
 struct QueuedVi2Slot {
     fence: Option<(u32, u32)>,
+    /// Earliest guest tick at which this buffer leaves the display (after its `swap_interval`
+    /// completes) and may be retired back to the client.
+    release_tick: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -2944,6 +2948,7 @@ struct Vi2ClientState {
     output_levels: [f32; 3],
     output_levels_set: bool,
     queued: [Option<QueuedVi2Slot>; MAX_VI2_BUFFER_SLOTS],
+    next_display_tick: u64,
     player_display: Option<usize>,
 }
 
@@ -2961,6 +2966,7 @@ impl Default for Vi2ClientState {
             output_levels: [0.0; 3],
             output_levels_set: false,
             queued: [None; MAX_VI2_BUFFER_SLOTS],
+            next_display_tick: 0,
             player_display: None,
         }
     }
@@ -2987,81 +2993,57 @@ impl Vi2ClientState {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Vi2DisplayMonitor {
-    display: u64,
-    kind: u32,
-}
-
-/// Switch 2 TIPC `am::IVi2Session` bridging Switch 2 native display/present/VSync into [`ViState`].
 #[derive(Debug)]
-pub struct Vi2Session {
-    aruid: u64,
-    applet_state: Arc<Mutex<AppletState>>,
-    vi_state: Arc<Mutex<ViState>>,
-    nvdrv_state: Arc<Mutex<NvDrvState>>,
-    images: Arc<Mutex<NativeImageRegistry>>,
+struct Vi2SharedState {
     client_states: Vec<Vi2ClientState>,
-    client_slots: u32,
-    default_display: Option<u64>,
-    display_references: u32,
-    display_notification: u32,
-    player_display_references: [u32; 3],
-    player_display_notifications: [u32; 3],
-    request_group_events: [Option<KernelObjectHandle>; MAX_VI2_REQUEST_GROUPS],
-    request_group_monitors: [Option<Vi2DisplayMonitor>; MAX_VI2_REQUEST_GROUPS],
-    request_groups_initialized: bool,
-    request_group_limit: u32,
-    default_endpoint: Option<u64>,
     notifications: [u32; 32],
     notification_event: Option<KernelObjectHandle>,
-    recorded_ticks: [Option<u64>; 15],
 }
 
-impl Vi2Session {
-    fn new(
-        aruid: u64,
-        applet_state: Arc<Mutex<AppletState>>,
-        vi_state: Arc<Mutex<ViState>>,
-        nvdrv_state: Arc<Mutex<NvDrvState>>,
-        images: Arc<Mutex<NativeImageRegistry>>,
-    ) -> Self {
+impl Vi2SharedState {
+    fn new() -> Self {
         Self {
-            aruid,
-            applet_state,
-            vi_state,
-            nvdrv_state,
-            images,
             client_states: vec![Vi2ClientState::default(); MAX_VI2_CLIENT_STATES],
-            client_slots: 0,
-            default_display: None,
-            display_references: 0,
-            display_notification: 0,
-            player_display_references: [0; 3],
-            player_display_notifications: [0; 3],
-            request_group_events: [None; MAX_VI2_REQUEST_GROUPS],
-            request_group_monitors: [None; MAX_VI2_REQUEST_GROUPS],
-            request_groups_initialized: false,
-            request_group_limit: 0,
-            default_endpoint: None,
             notifications: [0; 32],
             notification_event: None,
-            recorded_ticks: [None; 15],
         }
     }
 
-    fn set_notification_bit(&mut self, ctx: &mut IpcContext<'_>, bit: u32) {
+    fn set_notification_bit_raw(&mut self, bit: u32) -> Option<KernelObjectHandle> {
         let word_idx = usize::try_from(bit / 32).unwrap_or(usize::MAX);
         let shift = bit % 32;
         if let Some(word) = self.notifications.get_mut(word_idx) {
             *word |= 1u32 << shift;
-            if let Some(ev) = self.notification_event {
-                let _ = ctx.signal_event(ev);
-            }
+            return self.notification_event;
         }
+        None
     }
 
-    fn refresh_released_buffers(&mut self, ctx: &mut IpcContext<'_>) {
+    fn next_release_tick(&self, now_tick: u64) -> Option<u64> {
+        let mut earliest: Option<u64> = None;
+        for state in &self.client_states {
+            if state.token == 0 {
+                continue;
+            }
+            for queued in state.queued.iter().flatten() {
+                if queued.release_tick > now_tick {
+                    earliest = Some(
+                        earliest.map_or(queued.release_tick, |cur| cur.min(queued.release_tick)),
+                    );
+                }
+            }
+        }
+        earliest
+    }
+
+    /// Retires queued slots whose `release_tick <= now_tick` and GPU fence is satisfied, setting
+    /// the client's `available_notification` bit and returning the notification event handle to
+    /// signal if any slot retired.
+    fn refresh_released_buffers_at(
+        &mut self,
+        now_tick: u64,
+        nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    ) -> Option<KernelObjectHandle> {
         let mut notify_bits = Vec::new();
         for state in &mut self.client_states {
             if state.token == 0 {
@@ -3072,10 +3054,12 @@ impl Vi2Session {
                 let Some(queued) = *entry else {
                     continue;
                 };
+                if now_tick < queued.release_tick {
+                    continue;
+                }
                 let complete = match queued.fence {
                     None => true,
-                    Some((sp_id, sp_val)) => self
-                        .nvdrv_state
+                    Some((sp_id, sp_val)) => nvdrv_state
                         .lock()
                         .ok()
                         .and_then(|nv| nv.syncpoints().read_allocated(sp_id))
@@ -3094,8 +3078,129 @@ impl Vi2Session {
                 notify_bits.push(state.available_notification);
             }
         }
+        let mut signal_ev = None;
         for bit in notify_bits {
-            self.set_notification_bit(ctx, bit);
+            if let Some(ev) = self.set_notification_bit_raw(bit) {
+                signal_ev = Some(ev);
+            }
+        }
+        signal_ev
+    }
+}
+
+struct Vi2PeriodicReleaseHook {
+    shared: Weak<Mutex<Vi2SharedState>>,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
+}
+
+impl ViPeriodicHook for Vi2PeriodicReleaseHook {
+    fn next_release_tick(&self, now_tick: u64) -> Option<u64> {
+        let shared = self.shared.upgrade()?;
+        let guard = shared.lock().ok()?;
+        guard.next_release_tick(now_tick)
+    }
+
+    fn advance_releases(&self, now_tick: u64, kernel: &mut KernelState) -> bool {
+        let Some(shared) = self.shared.upgrade() else {
+            return false;
+        };
+        let signal_ev = shared
+            .lock()
+            .ok()
+            .and_then(|mut g| g.refresh_released_buffers_at(now_tick, &self.nvdrv_state));
+        if let Some(ev) = signal_ev {
+            let _ = kernel.signal_event_object(ev);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Vi2DisplayMonitor {
+    display: u64,
+    kind: u32,
+}
+
+/// Switch 2 TIPC `am::IVi2Session` bridging Switch 2 native display/present/VSync into [`ViState`].
+#[derive(Debug)]
+pub struct Vi2Session {
+    aruid: u64,
+    applet_state: Arc<Mutex<AppletState>>,
+    vi_state: Arc<Mutex<ViState>>,
+    nvdrv_state: Arc<Mutex<NvDrvState>>,
+    images: Arc<Mutex<NativeImageRegistry>>,
+    shared: Arc<Mutex<Vi2SharedState>>,
+    client_slots: u32,
+    default_display: Option<u64>,
+    display_references: u32,
+    display_notification: u32,
+    player_display_references: [u32; 3],
+    player_display_notifications: [u32; 3],
+    request_group_events: [Option<KernelObjectHandle>; MAX_VI2_REQUEST_GROUPS],
+    request_group_monitors: [Option<Vi2DisplayMonitor>; MAX_VI2_REQUEST_GROUPS],
+    request_groups_initialized: bool,
+    request_group_limit: u32,
+    default_endpoint: Option<u64>,
+    recorded_ticks: [Option<u64>; 15],
+}
+
+impl Vi2Session {
+    fn new(
+        aruid: u64,
+        applet_state: Arc<Mutex<AppletState>>,
+        vi_state: Arc<Mutex<ViState>>,
+        nvdrv_state: Arc<Mutex<NvDrvState>>,
+        images: Arc<Mutex<NativeImageRegistry>>,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(Vi2SharedState::new()));
+        if let Ok(mut vi) = vi_state.lock() {
+            vi.register_periodic_hook(Arc::new(Vi2PeriodicReleaseHook {
+                shared: Arc::downgrade(&shared),
+                nvdrv_state: Arc::clone(&nvdrv_state),
+            }));
+        }
+        Self {
+            aruid,
+            applet_state,
+            vi_state,
+            nvdrv_state,
+            images,
+            shared,
+            client_slots: 0,
+            default_display: None,
+            display_references: 0,
+            display_notification: 0,
+            player_display_references: [0; 3],
+            player_display_notifications: [0; 3],
+            request_group_events: [None; MAX_VI2_REQUEST_GROUPS],
+            request_group_monitors: [None; MAX_VI2_REQUEST_GROUPS],
+            request_groups_initialized: false,
+            request_group_limit: 0,
+            default_endpoint: None,
+            recorded_ticks: [None; 15],
+        }
+    }
+
+    fn set_notification_bit(&mut self, ctx: &mut IpcContext<'_>, bit: u32) {
+        let ev = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut s| s.set_notification_bit_raw(bit));
+        if let Some(ev) = ev {
+            let _ = ctx.signal_event(ev);
+        }
+    }
+
+    fn refresh_released_buffers(&mut self, ctx: &mut IpcContext<'_>) {
+        let now_tick = ctx.system_tick();
+        let ev = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|mut s| s.refresh_released_buffers_at(now_tick, &self.nvdrv_state));
+        if let Some(ev) = ev {
+            let _ = ctx.signal_event(ev);
         }
     }
 
@@ -3106,7 +3211,7 @@ impl Vi2Session {
         let name = read_u64_le(req.raw_in, 0).unwrap_or(0);
         let flags = read_u32_le(req.raw_in, 8).unwrap_or(0);
         if let Some(player) = player_display_index(name) {
-            let max_bits = u32::try_from(self.notifications.len().saturating_mul(32)).unwrap_or(0);
+            let max_bits = 32u32.saturating_mul(32);
             if flags >= max_bits {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
             }
@@ -3271,6 +3376,12 @@ impl Vi2Session {
             let offset = read_u32_le(req.raw_in, 16).unwrap_or(0);
             let dims = read_u32_le(req.raw_in, 20).unwrap_or(0);
             let layout = read_u32_le(req.raw_in, 24).unwrap_or(0);
+            // Word 12 of the TIPC packet (`raw_in[40..44]`) is `(swap_interval << 16) | refresh_rate`
+            // (e.g. `0x1003c` for 60 Hz, `0x2003c` for 30 Hz).
+            let word12 = read_u32_le(req.raw_in, 40).unwrap_or(0);
+            let swap_interval = u64::from((word12 >> 16).clamp(1, 4));
+            let raw_hz = word12 & 0xFFFF;
+            let refresh_hz = u64::from(if raw_hz == 0 { 60 } else { raw_hz.clamp(30, 120) });
             let recorder = read_u32_le(req.raw_in, 64).unwrap_or(0) & 0xF;
             let inv_fence_id = read_u32_le(req.raw_in, 80).unwrap_or(0);
             let fence_hi_zero = read_u32_le(req.raw_in, 84).unwrap_or(0);
@@ -3279,7 +3390,10 @@ impl Vi2Session {
             let fence_id = !inv_fence_id;
 
             let state_idx = if token != 0 {
-                self.client_states.iter().position(|s| s.token == token)
+                self.shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.client_states.iter().position(|st| st.token == token))
             } else {
                 None
             };
@@ -3292,6 +3406,8 @@ impl Vi2Session {
                     offset,
                     dims,
                     layout,
+                    swap_interval,
+                    refresh_hz,
                     recorder,
                     fence_id,
                     fence_hi_zero,
@@ -3299,9 +3415,11 @@ impl Vi2Session {
                     fence_tail_zero,
                 );
                 available = self
-                    .client_states
-                    .get(idx)
-                    .map_or(0, Vi2ClientState::reported_availability);
+                    .shared
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.client_states.get(idx).map(Vi2ClientState::reported_availability))
+                    .unwrap_or(0);
             } else {
                 rc = ResultCode::KERNEL_NOT_FOUND;
             }
@@ -3327,26 +3445,33 @@ impl Vi2Session {
         offset: u32,
         dims: u32,
         layout: u32,
+        swap_interval: u64,
+        refresh_hz: u64,
         recorder: u32,
         fence_id: u32,
         fence_hi_zero: u32,
         fence_value: u32,
         fence_tail_zero: u32,
     ) -> ResultCode {
-        let Some(state) = self.client_states.get(state_idx) else {
-            return ResultCode::KERNEL_NOT_FOUND;
+        let output_encoding = {
+            let Ok(shared) = self.shared.lock() else {
+                return ResultCode::KERNEL_INVALID_STATE;
+            };
+            let Some(state) = shared.client_states.get(state_idx) else {
+                return ResultCode::KERNEL_NOT_FOUND;
+            };
+            if state.player_display.is_some() {
+                return ResultCode::KERNEL_NOT_IMPLEMENTED;
+            }
+            if state.layer.is_none()
+                || state.display.is_none()
+                || slot >= MAX_VI2_BUFFER_SLOTS
+                || state.queued.get(slot).is_none_or(Option::is_some)
+            {
+                return ResultCode::KERNEL_INVALID_STATE;
+            }
+            state.output_encoding
         };
-        if state.player_display.is_some() {
-            return ResultCode::KERNEL_NOT_IMPLEMENTED;
-        }
-        if state.layer.is_none()
-            || state.display.is_none()
-            || slot >= MAX_VI2_BUFFER_SLOTS
-            || state.queued.get(slot).is_none_or(Option::is_some)
-        {
-            return ResultCode::KERNEL_INVALID_STATE;
-        }
-        let output_encoding = state.output_encoding;
         let (img_pref, img_mem_id, backing_opt) = {
             let Ok(reg) = self.images.lock() else {
                 return ResultCode::KERNEL_INVALID_STATE;
@@ -3425,9 +3550,27 @@ impl Vi2Session {
             let _ = vi.present_native_frame(info);
         }
         let fence_opt = (fence_id != u32::MAX).then_some((fence_id, fence_value));
-        if let Some(state_mut) = self.client_states.get_mut(state_idx) {
+        let now_tick = ctx.system_tick();
+        let vsync_ticks = u64::from(ctx.cntfrq_hz())
+            .checked_div(refresh_hz)
+            .unwrap_or(VSYNC_INTERVAL_TICKS)
+            .max(1);
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(state_mut) = shared.client_states.get_mut(state_idx)
+        {
+            // Pace buffer retirement on display refresh boundaries (using platform CNTFRQ_EL0:
+            // 31.25 MHz on Switch 2 -> 520,833 ticks/60Hz) scaled by `swap_interval`.
+            let display_tick = now_tick
+                .next_multiple_of(vsync_ticks)
+                .max(state_mut.next_display_tick);
+            let release_tick =
+                display_tick.saturating_add(swap_interval.saturating_mul(vsync_ticks));
+            state_mut.next_display_tick = release_tick;
             if let Some(qslot) = state_mut.queued.get_mut(slot) {
-                *qslot = Some(QueuedVi2Slot { fence: fence_opt });
+                *qslot = Some(QueuedVi2Slot {
+                    fence: fence_opt,
+                    release_tick,
+                });
             }
             state_mut.available &= !(1u64 << slot);
         }
@@ -3480,13 +3623,16 @@ impl ServiceHandler for Vi2Session {
                         None,
                     );
                 }
-                let ev = if let Some(existing) = self.notification_event {
+                let Ok(mut shared) = self.shared.lock() else {
+                    return tipc_result_with_move_handle(ResultCode::KERNEL_INVALID_STATE, None);
+                };
+                let signaled = shared.notifications.iter().any(|&w| w != 0);
+                let ev = if let Some(existing) = shared.notification_event {
                     existing
                 } else {
-                    let signaled = self.notifications.iter().any(|&w| w != 0);
                     match ctx.create_owned_event(signaled) {
                         Ok(h) => {
-                            self.notification_event = Some(h);
+                            shared.notification_event = Some(h);
                             h
                         }
                         Err(_) => {
@@ -3497,7 +3643,8 @@ impl ServiceHandler for Vi2Session {
                         }
                     }
                 };
-                if self.notifications.iter().any(|&w| w != 0) {
+                drop(shared);
+                if signaled {
                     let _ = ctx.signal_event(ev);
                 }
                 tipc_result_with_move_handle(ResultCode::SUCCESS, Some(ev))
@@ -3510,17 +3657,23 @@ impl ServiceHandler for Vi2Session {
                 }
             }
             21 => {
-                let needed = self.notifications.len().saturating_mul(4);
+                self.refresh_released_buffers(ctx);
+                let Ok(mut shared) = self.shared.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let needed = shared.notifications.len().saturating_mul(4);
                 let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
                 if out_cap < needed {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_SIZE);
                 }
                 let mut bytes = Vec::with_capacity(needed);
-                for &w in &self.notifications {
+                for &w in &shared.notifications {
                     bytes.extend_from_slice(&w.to_le_bytes());
                 }
-                self.notifications.fill(0);
-                if let Some(ev) = self.notification_event {
+                shared.notifications.fill(0);
+                let ev = shared.notification_event;
+                drop(shared);
+                if let Some(ev) = ev {
                     let _ = ctx.clear_event(ev);
                 }
                 IpcResponse {
@@ -3705,8 +3858,12 @@ impl ServiceHandler for Vi2Session {
                 let matched = token != 0
                     && name == DEFAULT_DISPLAY_NAME_U64
                     && display_name == name
-                    && self.client_states.iter().any(|s| {
-                        s.token == token && s.display.is_some() && s.display == self.default_display
+                    && self.shared.lock().is_ok_and(|shared| {
+                        shared.client_states.iter().any(|s| {
+                            s.token == token
+                                && s.display.is_some()
+                                && s.display == self.default_display
+                        })
                     });
                 if !matched {
                     IpcResponse::err(ResultCode::KERNEL_NOT_FOUND)
@@ -3742,12 +3899,15 @@ impl ServiceHandler for Vi2Session {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
                 }
                 let slots_mask = (1u32 << first) | (1u32 << second);
-                if self.client_states.iter().any(|s| s.token == token)
+                let Ok(mut shared) = self.shared.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                if shared.client_states.iter().any(|s| s.token == token)
                     || (self.client_slots & slots_mask) != 0
                 {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 }
-                let Some(free) = self.client_states.iter_mut().find(|s| s.token == 0) else {
+                let Some(free) = shared.client_states.iter_mut().find(|s| s.token == 0) else {
                     return IpcResponse::err(ResultCode::KERNEL_OUT_OF_RESOURCE);
                 };
                 *free = Vi2ClientState {
@@ -3757,6 +3917,7 @@ impl ServiceHandler for Vi2Session {
                     available_notification: second,
                     ..Vi2ClientState::default()
                 };
+                drop(shared);
                 self.client_slots |= slots_mask;
                 IpcResponse::ok()
             }
@@ -3768,20 +3929,26 @@ impl ServiceHandler for Vi2Session {
                 if token == 0 {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
                 }
-                let Some(pos) = self.client_states.iter().position(|s| s.token == token) else {
-                    return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+                let (layer, retire_notif, slots_mask) = {
+                    let Ok(mut shared) = self.shared.lock() else {
+                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    };
+                    let Some(pos) = shared.client_states.iter().position(|s| s.token == token)
+                    else {
+                        return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+                    };
+                    match shared.client_states.get_mut(pos) {
+                        Some(st) => {
+                            let out = (st.layer, st.retire_notification, st.slots_mask);
+                            *st = Vi2ClientState::default();
+                            out
+                        }
+                        None => return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND),
+                    }
                 };
                 if self.default_endpoint == Some(token) {
                     self.default_endpoint = None;
                 }
-                let (layer, retire_notif, slots_mask) = match self.client_states.get_mut(pos) {
-                    Some(st) => {
-                        let out = (st.layer, st.retire_notification, st.slots_mask);
-                        *st = Vi2ClientState::default();
-                        out
-                    }
-                    None => return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND),
-                };
                 if let Some(layer_id) = layer
                     && let Ok(mut vi) = self.vi_state.lock()
                 {
@@ -3799,25 +3966,48 @@ impl ServiceHandler for Vi2Session {
                     let token = read_u64_le(req.raw_in, 0).unwrap_or(0);
                     if token != 0 {
                         rc = ResultCode::KERNEL_NOT_FOUND;
-                        if let Some(disp_id) = self.default_display
-                            && let Some(st) =
-                                self.client_states.iter_mut().find(|s| s.token == token)
-                        {
-                            if st.player_display.is_some() || st.layer.is_some() {
-                                rc = ResultCode::SUCCESS;
-                            } else if let Ok(mut vi) = self.vi_state.lock() {
-                                match vi.create_managed_layer(disp_id, self.aruid) {
-                                    Ok(lid) => {
-                                        st.layer = Some(lid);
-                                        rc = ResultCode::SUCCESS;
+                        if let Some(disp_id) = self.default_display {
+                            let needs_layer = self.shared.lock().ok().and_then(|shared| {
+                                shared
+                                    .client_states
+                                    .iter()
+                                    .position(|s| s.token == token)
+                                    .map(|idx| {
+                                        let st = &shared.client_states[idx];
+                                        (idx, st.player_display.is_none() && st.layer.is_none())
+                                    })
+                            });
+                            if let Some((idx, create_layer)) = needs_layer {
+                                let new_layer = if create_layer {
+                                    match self.vi_state.lock() {
+                                        Ok(mut vi) => match vi.create_managed_layer(disp_id, self.aruid) {
+                                            Ok(lid) => {
+                                                rc = ResultCode::SUCCESS;
+                                                Some(lid)
+                                            }
+                                            Err(err) => {
+                                                rc = err;
+                                                None
+                                            }
+                                        },
+                                        Err(_) => {
+                                            rc = ResultCode::KERNEL_INVALID_STATE;
+                                            None
+                                        }
                                     }
-                                    Err(err) => rc = err,
+                                } else {
+                                    rc = ResultCode::SUCCESS;
+                                    None
+                                };
+                                if rc.is_success()
+                                    && let Ok(mut shared) = self.shared.lock()
+                                    && let Some(st) = shared.client_states.get_mut(idx)
+                                {
+                                    if let Some(lid) = new_layer {
+                                        st.layer = Some(lid);
+                                    }
+                                    available = st.reported_availability();
                                 }
-                            } else {
-                                rc = ResultCode::KERNEL_INVALID_STATE;
-                            }
-                            if rc.is_success() {
-                                available = st.reported_availability();
                             }
                         }
                     }
@@ -3832,8 +4022,11 @@ impl ServiceHandler for Vi2Session {
                     let slot = usize::from(*req.raw_in.get(8).unwrap_or(&255));
                     if slot < MAX_VI2_BUFFER_SLOTS {
                         if token != 0
-                            && let Some(st) =
-                                self.client_states.iter_mut().find(|s| s.token == token)
+                            && let Ok(mut shared) = self.shared.lock()
+                            && let Some(st) = shared
+                                .client_states
+                                .iter_mut()
+                                .find(|s| s.token == token)
                         {
                             if let Some(q) = st.queued.get_mut(slot) {
                                 *q = None;
@@ -3860,52 +4053,64 @@ impl ServiceHandler for Vi2Session {
                 }
                 let token = read_u64_le(req.raw_in, 0).unwrap_or(0);
                 let name = read_u64_le(req.raw_in, 8).unwrap_or(0);
-                let Some(st) = self
-                    .client_states
-                    .iter_mut()
-                    .find(|s| token != 0 && s.token == token)
-                else {
-                    return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
-                };
-                if let Some(player) = player_display_index(name) {
-                    if self
-                        .player_display_references
-                        .get(player)
-                        .copied()
-                        .unwrap_or(0)
-                        == 0
-                        || st.display.is_some()
-                    {
+                let mut layer_to_destroy = None;
+                let resp = {
+                    let Ok(mut shared) = self.shared.lock() else {
                         return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-                    }
-                    if let Some(lid) = st.layer.take()
-                        && let Ok(mut vi) = self.vi_state.lock()
+                    };
+                    let Some(st) = shared
+                        .client_states
+                        .iter_mut()
+                        .find(|s| token != 0 && s.token == token)
+                    else {
+                        return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
+                    };
+                    if let Some(player) = player_display_index(name) {
+                        if self
+                            .player_display_references
+                            .get(player)
+                            .copied()
+                            .unwrap_or(0)
+                            == 0
+                            || st.display.is_some()
+                        {
+                            IpcResponse::err(ResultCode::KERNEL_INVALID_STATE)
+                        } else {
+                            layer_to_destroy = st.layer.take();
+                            st.display = Some(name);
+                            st.player_display = Some(player);
+                            IpcResponse::ok()
+                        }
+                    } else if name == DEFAULT_DISPLAY_NAME_U64
+                        && self.default_display.is_some()
+                        && self.display_references > 0
                     {
-                        let _ = vi.destroy_managed_layer(lid);
-                    }
-                    st.display = Some(name);
-                    st.player_display = Some(player);
-                    IpcResponse::ok()
-                } else if name == DEFAULT_DISPLAY_NAME_U64
-                    && self.default_display.is_some()
-                    && self.display_references > 0
-                {
-                    if st.display.is_some() {
-                        IpcResponse::err(ResultCode::KERNEL_INVALID_STATE)
+                        if st.display.is_some() {
+                            IpcResponse::err(ResultCode::KERNEL_INVALID_STATE)
+                        } else {
+                            st.display = self.default_display;
+                            IpcResponse::ok()
+                        }
                     } else {
-                        st.display = self.default_display;
-                        IpcResponse::ok()
+                        IpcResponse::err(ResultCode::KERNEL_NOT_FOUND)
                     }
-                } else {
-                    IpcResponse::err(ResultCode::KERNEL_NOT_FOUND)
+                };
+                if let Some(lid) = layer_to_destroy
+                    && let Ok(mut vi) = self.vi_state.lock()
+                {
+                    let _ = vi.destroy_managed_layer(lid);
                 }
+                resp
             }
             252 => {
                 if req.raw_in.len() != 8 {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
                 }
                 let token = read_u64_le(req.raw_in, 0).unwrap_or(0);
-                let Some(st) = self
+                let Ok(mut shared) = self.shared.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(st) = shared
                     .client_states
                     .iter_mut()
                     .find(|s| token != 0 && s.token == token && s.display.is_some())
@@ -3950,8 +4155,9 @@ impl ServiceHandler for Vi2Session {
                 }
                 if kind == 0 {
                     let now = ctx.system_tick();
+                    let cntfrq = ctx.cntfrq_hz();
                     if let Ok(mut vi) = self.vi_state.lock() {
-                        vi.register_vsync_event(ev, now);
+                        vi.register_vsync_event_with_cntfrq(ev, now, cntfrq);
                     }
                 } else {
                     let _ = ctx.signal_event(ev);
@@ -4008,7 +4214,10 @@ impl ServiceHandler for Vi2Session {
                 }
                 let token = read_u64_le(req.raw_in, 0).unwrap_or(0);
                 let encoding = read_u64_le(req.raw_in, 8).unwrap_or(0);
-                let Some(st) = self
+                let Ok(mut shared) = self.shared.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(st) = shared
                     .client_states
                     .iter_mut()
                     .find(|s| token != 0 && s.token == token)
@@ -4034,7 +4243,10 @@ impl ServiceHandler for Vi2Session {
                 ) else {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_COMBINATION);
                 };
-                let Some(st) = self
+                let Ok(mut shared) = self.shared.lock() else {
+                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                };
+                let Some(st) = shared
                     .client_states
                     .iter_mut()
                     .find(|s| token != 0 && s.token == token)
@@ -4057,11 +4269,18 @@ impl ServiceHandler for Vi2Session {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
-        if let Ok(mut vi) = self.vi_state.lock() {
-            for st in &mut self.client_states {
+        let (layers, notif_ev) = self.shared.lock().ok().map_or((Vec::new(), None), |mut s| {
+            let mut layers = Vec::new();
+            for st in &mut s.client_states {
                 if let Some(lid) = st.layer.take() {
-                    let _ = vi.destroy_managed_layer(lid);
+                    layers.push(lid);
                 }
+            }
+            (layers, s.notification_event.take())
+        });
+        if let Ok(mut vi) = self.vi_state.lock() {
+            for lid in layers {
+                let _ = vi.destroy_managed_layer(lid);
             }
             if let Some(disp_id) = self.default_display.take() {
                 let _ = vi.close_display(disp_id);
@@ -4070,7 +4289,7 @@ impl ServiceHandler for Vi2Session {
                 vi.unregister_vsync_event(*ev);
             }
         }
-        if let Some(ev) = self.notification_event.take() {
+        if let Some(ev) = notif_ev {
             let _ = ctx.release_service_ref(ev);
         }
         for slot in &mut self.request_group_events {

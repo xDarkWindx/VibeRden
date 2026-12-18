@@ -854,6 +854,8 @@ pub(crate) fn fetch_maxwell_sass_bundles(
     let mut saw_exit = false;
     let mut saw_brx = false;
     let mut reached_final_exit = false;
+    let mut page_buf = [0u8; 4096];
+    let step_usize = usize::try_from(SASS_BUNDLE_BYTES).unwrap_or(32);
 
     while code_off < MAX_SHADER_CODE_BYTES {
         let bundle_va =
@@ -864,61 +866,85 @@ pub(crate) fn fetch_maxwell_sass_bundles(
                     gpu_va: code_va,
                     len: ByteLen::new(u64::from(SASS_BUNDLE_BYTES)),
                 })?;
-        let mut bundle = [0u8; 32];
-        match bus.read_gpu(GpuVAddr::new(bundle_va), &mut bundle) {
-            Ok(()) => {}
-            Err(GpuExecError::UnmappedGpuVa { .. }) if saw_exit => break,
-            Err(e) => return Err(e),
-        }
-        out.extend_from_slice(&bundle);
+        let max_rem = usize::try_from(MAX_SHADER_CODE_BYTES.saturating_sub(code_off)).unwrap_or(0);
+        let page_rem = 4096usize.saturating_sub(usize::try_from(bundle_va & 4095).unwrap_or(0));
+        let aligned_chunk = (page_rem.min(max_rem) / step_usize).saturating_mul(step_usize);
+        let desired_len = aligned_chunk.max(step_usize).min(max_rem).min(page_buf.len());
+        let read_len = if let Some(chunk_slice) = page_buf.get_mut(..desired_len)
+            && bus.read_gpu(GpuVAddr::new(bundle_va), chunk_slice).is_ok()
+        {
+            desired_len
+        } else {
+            let Some(single) = page_buf.get_mut(..step_usize) else {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"));
+            };
+            match bus.read_gpu(GpuVAddr::new(bundle_va), single) {
+                Ok(()) => step_usize,
+                Err(GpuExecError::UnmappedGpuVa { .. }) if saw_exit => break,
+                Err(e) => return Err(e),
+            }
+        };
 
-        for slot_idx in 0u32..3u32 {
-            let slot_byte = slot_idx.saturating_add(1).saturating_mul(8);
-            let word_off = code_off.saturating_add(slot_byte);
-            let start = usize::try_from(slot_byte).unwrap_or(8);
-            let end = start.saturating_add(8);
-            let word_slice = bundle
-                .get(start..end)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
-            let raw_arr: [u8; 8] = word_slice
-                .try_into()
-                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
-            let raw = u64::from_le_bytes(raw_arr);
-            if let Ok(insn) = decode_instruction(word_off, raw) {
-                if matches!(
-                    insn.opcode,
-                    MaxwellOpcode::Bra
-                        | MaxwellOpcode::Pbk
-                        | MaxwellOpcode::Ssy
-                        | MaxwellOpcode::Pcnt
-                        | MaxwellOpcode::Pret
-                ) && !insn.pred.is_always_false()
-                    && let Some(target) = forward_branch_target(word_off, raw)
-                {
-                    max_branch_target = max_branch_target.max(target);
-                }
-                saw_brx |= insn.opcode == MaxwellOpcode::Brx;
-                // Where `BRX` goes is not known yet, so only the branch to itself that compilers put
-                // after the last instruction ends such a program.
-                if saw_brx && raw & SELF_BRANCH_MASK == SELF_BRANCH {
-                    reached_final_exit = saw_exit;
-                }
-                if insn.opcode == MaxwellOpcode::Exit
-                    && insn.pred.is_always_true()
-                    && (raw & 0x1F) == 0x0F
-                {
-                    saw_exit = true;
-                    if word_off >= max_branch_target && !saw_brx {
-                        reached_final_exit = true;
+        let mut local_off = 0usize;
+        while local_off.saturating_add(step_usize) <= read_len {
+            let Some(bundle) = page_buf.get(local_off..local_off.saturating_add(step_usize)) else {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"));
+            };
+            out.extend_from_slice(bundle);
+
+            for slot_idx in 0u32..3u32 {
+                let slot_byte = slot_idx.saturating_add(1).saturating_mul(8);
+                let word_off = code_off.saturating_add(slot_byte);
+                let start = usize::try_from(slot_byte).unwrap_or(8);
+                let end = start.saturating_add(8);
+                let word_slice = bundle
+                    .get(start..end)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
+                let raw_arr: [u8; 8] = word_slice
+                    .try_into()
+                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"))?;
+                let raw = u64::from_le_bytes(raw_arr);
+                if let Ok(insn) = decode_instruction(word_off, raw) {
+                    if matches!(
+                        insn.opcode,
+                        MaxwellOpcode::Bra
+                            | MaxwellOpcode::Pbk
+                            | MaxwellOpcode::Ssy
+                            | MaxwellOpcode::Pcnt
+                            | MaxwellOpcode::Pret
+                    ) && !insn.pred.is_always_false()
+                        && let Some(target) = forward_branch_target(word_off, raw)
+                    {
+                        max_branch_target = max_branch_target.max(target);
+                    }
+                    saw_brx |= insn.opcode == MaxwellOpcode::Brx;
+                    // Where `BRX` goes is not known yet, so only the branch to itself that compilers put
+                    // after the last instruction ends such a program.
+                    if saw_brx && raw & SELF_BRANCH_MASK == SELF_BRANCH {
+                        reached_final_exit = saw_exit;
+                    }
+                    if insn.opcode == MaxwellOpcode::Exit
+                        && insn.pred.is_always_true()
+                        && (raw & 0x1F) == 0x0F
+                    {
+                        saw_exit = true;
+                        if word_off >= max_branch_target && !saw_brx {
+                            reached_final_exit = true;
+                        }
                     }
                 }
+            }
+
+            code_off = code_off.saturating_add(SASS_BUNDLE_BYTES);
+            local_off = local_off.saturating_add(step_usize);
+            if reached_final_exit {
+                break;
             }
         }
 
         if reached_final_exit {
             break;
         }
-        code_off = code_off.saturating_add(SASS_BUNDLE_BYTES);
     }
 
     if !saw_exit {
@@ -989,6 +1015,7 @@ pub(crate) fn fetch_ampere_sass_instructions(
     let mut saw_exit = false;
     let mut saw_brx = false;
     let mut reached_final_exit = false;
+    let mut page_buf = [0u8; 4096];
 
     while code_off < MAX_SHADER_CODE_BYTES {
         let insn_va =
@@ -999,60 +1026,91 @@ pub(crate) fn fetch_ampere_sass_instructions(
                     gpu_va: code_va,
                     len: ByteLen::new(u64::from(insn_bytes_u32)),
                 })?;
-        let mut raw = [0u8; AMPERE_INSN_BYTES];
-        match bus.read_gpu(GpuVAddr::new(insn_va), &mut raw) {
-            Ok(()) => {}
-            Err(GpuExecError::UnmappedGpuVa { .. }) if saw_exit => break,
-            Err(e) => return Err(e),
-        }
-        out.extend_from_slice(&raw);
-
-        let w0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let w1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-        let w2 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-        let w3 = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-        let insn = AmpereInsn {
-            offset: code_off,
-            words: [w0, w1, w2, w3],
+        let max_rem = usize::try_from(MAX_SHADER_CODE_BYTES.saturating_sub(code_off)).unwrap_or(0);
+        let page_rem = 4096usize.saturating_sub(usize::try_from(insn_va & 4095).unwrap_or(0));
+        let aligned_chunk = (page_rem.min(max_rem) / AMPERE_INSN_BYTES)
+            .saturating_mul(AMPERE_INSN_BYTES);
+        let desired_len = aligned_chunk
+            .max(AMPERE_INSN_BYTES)
+            .min(max_rem)
+            .min(page_buf.len());
+        let read_len = if let Some(chunk_slice) = page_buf.get_mut(..desired_len)
+            && bus.read_gpu(GpuVAddr::new(insn_va), chunk_slice).is_ok()
+        {
+            desired_len
+        } else {
+            let Some(single) = page_buf.get_mut(..AMPERE_INSN_BYTES) else {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"));
+            };
+            match bus.read_gpu(GpuVAddr::new(insn_va), single) {
+                Ok(()) => AMPERE_INSN_BYTES,
+                Err(GpuExecError::UnmappedGpuVa { .. }) if saw_exit => break,
+                Err(e) => return Err(e),
+            }
         };
-        let guard = insn.guard();
-        if !guard.is_always_false() {
-            let info = classify_ampere(insn.op12());
-            match info.kind {
-                AmpereOpKind::Bra | AmpereOpKind::Bssy | AmpereOpKind::Call => {
-                    if let Some(target_idx) = insn.branch_target(insn_idx) {
-                        if info.kind == AmpereOpKind::Bra
-                            && saw_brx
-                            && target_idx == insn_idx
-                            && guard.is_always_true()
-                            && insn.second_pred().is_always_true()
-                        {
-                            reached_final_exit = saw_exit;
-                        } else if target_idx > insn_idx {
-                            max_branch_target_idx = max_branch_target_idx.max(target_idx);
+
+        let mut local_off = 0usize;
+        while local_off.saturating_add(AMPERE_INSN_BYTES) <= read_len {
+            let Some(raw) = page_buf
+                .get(local_off..local_off.saturating_add(AMPERE_INSN_BYTES))
+                .and_then(|s| <[u8; AMPERE_INSN_BYTES]>::try_from(s).ok())
+            else {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_sass_bundle_bounds"));
+            };
+            out.extend_from_slice(&raw);
+
+            let w0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+            let w1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+            let w2 = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let w3 = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+            let insn = AmpereInsn {
+                offset: code_off,
+                words: [w0, w1, w2, w3],
+            };
+            let guard = insn.guard();
+            if !guard.is_always_false() {
+                let info = classify_ampere(insn.op12());
+                match info.kind {
+                    AmpereOpKind::Bra | AmpereOpKind::Bssy | AmpereOpKind::Call => {
+                        if let Some(target_idx) = insn.branch_target(insn_idx) {
+                            if info.kind == AmpereOpKind::Bra
+                                && saw_brx
+                                && target_idx == insn_idx
+                                && guard.is_always_true()
+                                && insn.second_pred().is_always_true()
+                            {
+                                reached_final_exit = saw_exit;
+                            } else if target_idx > insn_idx {
+                                max_branch_target_idx = max_branch_target_idx.max(target_idx);
+                            }
                         }
                     }
-                }
-                AmpereOpKind::Brx => {
-                    saw_brx = true;
-                }
-                AmpereOpKind::Exit
-                    if guard.is_always_true() && insn.second_pred().is_always_true() =>
-                {
-                    saw_exit = true;
-                    if insn_idx >= max_branch_target_idx && !saw_brx {
-                        reached_final_exit = true;
+                    AmpereOpKind::Brx => {
+                        saw_brx = true;
                     }
+                    AmpereOpKind::Exit
+                        if guard.is_always_true() && insn.second_pred().is_always_true() =>
+                    {
+                        saw_exit = true;
+                        if insn_idx >= max_branch_target_idx && !saw_brx {
+                            reached_final_exit = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+
+            code_off = code_off.saturating_add(insn_bytes_u32);
+            insn_idx = insn_idx.saturating_add(1);
+            local_off = local_off.saturating_add(AMPERE_INSN_BYTES);
+            if reached_final_exit {
+                break;
             }
         }
 
         if reached_final_exit {
             break;
         }
-        code_off = code_off.saturating_add(insn_bytes_u32);
-        insn_idx = insn_idx.saturating_add(1);
     }
 
     if !saw_exit {
@@ -1100,6 +1158,217 @@ pub fn fetch_ampere_shader_bytecode(
     out.extend_from_slice(&header_bytes);
     out.extend_from_slice(&code);
     Ok(out)
+}
+
+const MAX_SHADER_BYTECODE_CACHE_ENTRIES: usize = 16_384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ShaderBytecodeCacheKey {
+    gpu_va: u64,
+    /// `0..=4` graphics stages (`ShaderStage`), `255` raw compute SASS without SPH header.
+    stage_tag: u8,
+    is_ampere: bool,
+}
+
+struct CachedShaderBytecode {
+    bytecode: Arc<[u8]>,
+    guest_byte_len: u64,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    global_write_epoch: Option<u64>,
+    region_write_epoch: u64,
+    page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    has_brx: bool,
+}
+
+fn ampere_code_has_brx(code: &[u8]) -> bool {
+    code.as_chunks::<AMPERE_INSN_BYTES>().0.iter().any(|chunk| {
+        let op12 = u32::from(u16::from_le_bytes([chunk[0], chunk[1]]) & 0x0FFF);
+        matches!(op12, 0x949 | 0x958)
+    })
+}
+
+fn maxwell_code_has_brx(code: &[u8]) -> bool {
+    let mut off = 0u32;
+    for bundle in code.as_chunks::<32>().0 {
+        for slot_idx in 0u32..3u32 {
+            let slot_byte = slot_idx.saturating_add(1).saturating_mul(8);
+            let start = usize::try_from(slot_byte).unwrap_or(8);
+            if let Some(raw_arr) = bundle
+                .get(start..start.saturating_add(8))
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                && let Ok(insn) =
+                    decode_instruction(off.saturating_add(slot_byte), u64::from_le_bytes(raw_arr))
+                && insn.opcode == MaxwellOpcode::Brx
+            {
+                return true;
+            }
+        }
+        off = off.saturating_add(SASS_BUNDLE_BYTES);
+    }
+    false
+}
+
+/// Epoch-validated cache of raw shader bytecode fetched from guest GPU memory.
+#[derive(Default)]
+pub(crate) struct ShaderBytecodeCache {
+    entries: HashMap<ShaderBytecodeCacheKey, CachedShaderBytecode>,
+}
+
+impl ShaderBytecodeCache {
+    fn stage_tag(stage: ShaderStage) -> u8 {
+        match stage {
+            ShaderStage::Vertex => 0,
+            ShaderStage::TessControl => 1,
+            ShaderStage::TessEval => 2,
+            ShaderStage::Geometry => 3,
+            ShaderStage::Fragment => 4,
+            ShaderStage::Compute => 5,
+            ShaderStage::Task => 6,
+            ShaderStage::Mesh => 7,
+        }
+    }
+
+    fn lookup_valid(
+        &mut self,
+        key: ShaderBytecodeCacheKey,
+        gpu_va: GpuVAddr,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(Arc<[u8]>, bool)> {
+        let gmmu_gen = bus.gmmu_mapping_generation()?;
+        let host_epoch = bus.host_mapping_epoch();
+        let cur_global = bus.global_write_epoch();
+        let entry = self.entries.get_mut(&key)?;
+        if entry.gmmu_gen != gmmu_gen || entry.host_epoch != host_epoch {
+            return None;
+        }
+        if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+        }
+        let len = ByteLen::new(entry.guest_byte_len);
+        let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
+        if cur_region == Some(entry.region_write_epoch) {
+            entry.global_write_epoch = cur_global;
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+        }
+        if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
+            if let Some(ep) = cur_region {
+                entry.region_write_epoch = ep;
+            }
+            entry.global_write_epoch = cur_global;
+            return Some((Arc::clone(&entry.bytecode), entry.has_brx));
+        }
+        None
+    }
+
+    fn store(
+        &mut self,
+        key: ShaderBytecodeCacheKey,
+        gpu_va: GpuVAddr,
+        guest_byte_len: u64,
+        bytecode: Arc<[u8]>,
+        has_brx: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) {
+        let Some(gmmu_gen) = bus.gmmu_mapping_generation() else {
+            return;
+        };
+        let len = ByteLen::new(guest_byte_len);
+        let Some(region_write_epoch) = bus.region_write_epoch_for_gpu_range(gpu_va, len) else {
+            return;
+        };
+        let host_epoch = bus.host_mapping_epoch();
+        let global_write_epoch = bus.global_write_epoch();
+        let page_stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
+            .arm_ro_gpu_range(gpu_va, len)
+            .ok()
+            .flatten()
+            .map_or_else(|| Arc::from([]), Arc::from);
+        if self.entries.len() >= MAX_SHADER_BYTECODE_CACHE_ENTRIES && !self.entries.contains_key(&key)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(
+            key,
+            CachedShaderBytecode {
+                bytecode,
+                guest_byte_len,
+                gmmu_gen,
+                host_epoch,
+                global_write_epoch,
+                region_write_epoch,
+                page_stamps,
+                has_brx,
+            },
+        );
+    }
+
+    pub(crate) fn fetch_graphics(
+        &mut self,
+        gpu_va: GpuVAddr,
+        expected_stage: ShaderStage,
+        is_ampere: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(Arc<[u8]>, bool), GpuExecError> {
+        let key = ShaderBytecodeCacheKey {
+            gpu_va: gpu_va.get(),
+            stage_tag: Self::stage_tag(expected_stage),
+            is_ampere,
+        };
+        if let Some(hit) = self.lookup_valid(key, gpu_va, bus) {
+            return Ok(hit);
+        }
+        let raw = if is_ampere {
+            fetch_ampere_shader_bytecode(gpu_va, expected_stage, bus)?
+        } else {
+            fetch_maxwell_shader_bytecode(gpu_va, expected_stage, bus)?
+        };
+        let code_slice = raw.get(MAXWELL_HEADER_BYTES..).unwrap_or_default();
+        let has_brx = if is_ampere {
+            ampere_code_has_brx(code_slice)
+        } else {
+            maxwell_code_has_brx(code_slice)
+        };
+        let code_len_u64 = u64::try_from(code_slice.len()).unwrap_or(0);
+        let guest_byte_len = if is_ampere {
+            AMPERE_SPH_HEADER_BYTES_U64.saturating_add(code_len_u64)
+        } else {
+            SPH_HEADER_BYTES_U64.saturating_add(code_len_u64)
+        };
+        let arc: Arc<[u8]> = Arc::from(raw);
+        self.store(key, gpu_va, guest_byte_len, Arc::clone(&arc), has_brx, bus);
+        Ok((arc, has_brx))
+    }
+
+    pub(crate) fn fetch_compute(
+        &mut self,
+        program_va: GpuVAddr,
+        is_ampere: bool,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(Arc<[u8]>, bool), GpuExecError> {
+        let key = ShaderBytecodeCacheKey {
+            gpu_va: program_va.get(),
+            stage_tag: 255,
+            is_ampere,
+        };
+        if let Some(hit) = self.lookup_valid(key, program_va, bus) {
+            return Ok(hit);
+        }
+        let raw = if is_ampere {
+            fetch_ampere_sass_instructions(program_va, bus)?
+        } else {
+            fetch_maxwell_sass_bundles(program_va, bus)?
+        };
+        let has_brx = if is_ampere {
+            ampere_code_has_brx(&raw)
+        } else {
+            maxwell_code_has_brx(&raw)
+        };
+        let guest_byte_len = u64::try_from(raw.len()).unwrap_or(0);
+        let arc: Arc<[u8]> = Arc::from(raw);
+        self.store(key, program_va, guest_byte_len, Arc::clone(&arc), has_brx, bus);
+        Ok((arc, has_brx))
+    }
 }
 
 fn map_tsc_filter(filter: TextureFilter) -> Maxwell3dFilter {
@@ -2929,6 +3198,17 @@ struct ResidentTexLookupCtx<'a> {
     out_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     as_tex_hits: &'a AtomicU64,
     feedback_copies: &'a AtomicU64,
+    skipped_stale_resident: bool,
+    out_heap_candidates: Vec<CachedHeapCandidateSlot>,
+}
+
+struct CachedHeapCandidateSlot {
+    slot: u32,
+    tic: TicDescriptor,
+    vk_format: vk::Format,
+    swizzle: [vk::ComponentSwizzle; 4],
+    view_type: vk::ImageViewType,
+    phys_ranges: PhysRangeList,
 }
 
 /// Component swizzle of `tic` on its host format. Depth-stencil formats are bound by their depth half,
@@ -3106,6 +3386,7 @@ fn try_resolve_resident_tex_binding(
                         &snap.page_stamps,
                     ));
             if !clean_valid {
+                ctx.skipped_stale_resident = true;
                 continue;
             }
         }
@@ -3381,7 +3662,11 @@ pub(crate) struct BindlessHeapFetch {
     pub(crate) samplers: Vec<(u32, Maxwell3dSamplerConfig)>,
     /// Populated TICs left null (unsupported format, integer view, decode error, uncacheable).
     pub(crate) skipped: u64,
-    /// When true, only `resident` slots should be patched on the worker's existing heap.
+    /// Raw TIC words captured during the full heap walk for incremental diff patching.
+    pub(crate) tic_words: Vec<[u32; 8]>,
+    /// Raw TSC words captured during the full heap walk for incremental diff patching.
+    pub(crate) tsc_words: Vec<[u32; 8]>,
+    /// When true, only `resident` / changed `textures` / `samplers` are patched on the existing heap.
     pub(crate) resident_only: bool,
 }
 
@@ -3481,18 +3766,58 @@ fn fetch_bindless_heap(
             .saturating_add(1)
             .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
         let headers = read_descriptor_pool(header_pool, count, bus)?;
+        out.tic_words.clone_from(&headers);
         for (index, words) in (0u32..).zip(headers) {
             if TicDescriptor::is_null_header(&words) {
                 continue;
             }
-            let Some(target) = TicDescriptor::decode(words)
-                .ok()
-                .as_ref()
-                .and_then(heap_tic_target)
-            else {
+            let Ok(decoded_tic) = TicDescriptor::decode(words) else {
                 out.skipped = out.skipped.saturating_add(1);
                 continue;
             };
+            let Some(target) = heap_tic_target(&decoded_tic) else {
+                out.skipped = out.skipped.saturating_add(1);
+                continue;
+            };
+            if let Some(res_ctx) = resident_ctx.as_deref_mut()
+                && matches!(target, TexTarget::Color2D | TexTarget::ColorArray2D)
+                && matches!(
+                    decoded_tic.texture_type,
+                    TextureType::Texture2D
+                        | TextureType::Texture2DNoMipmap
+                        | TextureType::Texture2DArray
+                )
+                && decoded_tic.msaa_mode == MsaaMode::Msaa1x1
+                && decoded_tic.res_min_mip_level == 0
+                && decoded_tic.max_mip_level == 0
+                && decoded_tic.depth == 1
+                && let Some(footprint) = compute_tic_cache_footprint(&decoded_tic)
+                && let Ok(vk_format) = map_tic_format_to_vk(
+                    decoded_tic.format,
+                    decoded_tic.component_types,
+                    decoded_tic.srgb,
+                )
+                && let Ok(swizzle) = tic_host_swizzle(&decoded_tic)
+                && let Ok(phys_ranges) = res_ctx.phys_range_cache.resolve(
+                    decoded_tic.address,
+                    ByteLen::new(footprint),
+                    bus,
+                )
+                && !phys_ranges.is_empty()
+            {
+                let view_type = match target {
+                    TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
+                    _ => vk::ImageViewType::TYPE_2D_ARRAY,
+                };
+                res_ctx.out_heap_candidates.push(CachedHeapCandidateSlot {
+                    slot: index,
+                    tic: decoded_tic,
+                    vk_format,
+                    swizzle,
+                    view_type,
+                    phys_ranges,
+                });
+            }
             let resolved = resolve_tic_texture(
                 ShaderStage::Fragment,
                 index,
@@ -3543,6 +3868,7 @@ fn fetch_bindless_heap(
             .saturating_add(1)
             .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
         let samplers = read_descriptor_pool(sampler_pool, count, bus)?;
+        out.tsc_words.clone_from(&samplers);
         for (index, words) in (0u32..).zip(samplers) {
             if words == [0u32; 8] {
                 continue;
@@ -4897,6 +5223,17 @@ enum WorkerMsg {
         req: Box<WorkerResidentBlit2dReq>,
         reply: SyncSender<Result<Option<ResidentBlit2dResult>, VkBackendError>>,
     },
+    ResidentClearAsync {
+        target: ActiveSessionKey,
+        color: Option<Box<WorkerResidentClearColorReq>>,
+        zeta: Option<Box<WorkerResidentClearZetaReq>>,
+    },
+    ResidentDrawAsync {
+        req: Box<WorkerResidentDrawReq>,
+    },
+    ResidentBlit2dAsync {
+        req: Box<WorkerResidentBlit2dReq>,
+    },
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -4994,9 +5331,11 @@ struct WorkerState {
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     resident_batch_flushes: Arc<AtomicU64>,
     mirror_epoch: Arc<AtomicU64>,
+    topology_epoch: Arc<AtomicU64>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
+    async_error: Arc<Mutex<Option<String>>>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -5099,6 +5438,7 @@ impl WorkerState {
                 let _ = old.finish()?;
             }
             self.mirror_epoch.fetch_add(1, Ordering::Release);
+            self.topology_epoch.fetch_add(1, Ordering::Release);
             self.publish_dirty_surfaces();
         }
         if self.config.resolution_scale != ResolutionScale::Native {
@@ -5605,10 +5945,26 @@ impl WorkerState {
             .map(|s| s.resident_surfaces().snapshot_revision())
     }
 
-    fn finish_resident_op(&self, before_rev: Option<u64>, before_epoch: u64, is_err: bool) {
+    fn current_topology_rev(&self) -> Option<u64> {
+        self.session
+            .as_ref()
+            .map(|s| s.resident_surfaces().topology_revision())
+    }
+
+    fn finish_resident_op(
+        &self,
+        before_rev: Option<u64>,
+        before_topo_rev: Option<u64>,
+        before_epoch: u64,
+        is_err: bool,
+    ) {
         self.sync_resident_batch_flushes();
         let after_rev = self.current_snapshot_rev();
+        let after_topo_rev = self.current_topology_rev();
         let session_recreated = self.mirror_epoch.load(Ordering::Relaxed) != before_epoch;
+        if should_publish_resident_snapshot(is_err, session_recreated, before_topo_rev, after_topo_rev) {
+            self.topology_epoch.fetch_add(1, Ordering::Release);
+        }
         if should_publish_resident_snapshot(is_err, session_recreated, before_rev, after_rev) {
             self.mirror_epoch.fetch_add(1, Ordering::Release);
             self.publish_dirty_surfaces();
@@ -5741,17 +6097,19 @@ impl WorkerState {
             None => Ok(ValidationReport::default()),
         };
         self.mirror_epoch.fetch_add(1, Ordering::Release);
+        self.topology_epoch.fetch_add(1, Ordering::Release);
         res
     }
 
     fn handle_flush_pending_batch(&mut self) -> Result<(), VkBackendError> {
         let before_rev = self.current_snapshot_rev();
+        let before_topo_rev = self.current_topology_rev();
         let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
         let res = match self.session.as_mut() {
             Some(s) => s.flush_pending_batch(),
             None => Ok(()),
         };
-        self.finish_resident_op(before_rev, before_epoch, res.is_err());
+        self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
         res
     }
 
@@ -5776,6 +6134,7 @@ impl WorkerState {
             0
         };
         self.mirror_epoch.fetch_add(1, Ordering::Release);
+        self.topology_epoch.fetch_add(1, Ordering::Release);
         self.publish_dirty_surfaces();
         dirty_count
     }
@@ -5825,6 +6184,7 @@ impl WorkerState {
                 reply,
             } => {
                 let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_clear(
                     &target,
@@ -5832,7 +6192,7 @@ impl WorkerState {
                     zeta.as_deref(),
                     force_flush,
                 );
-                self.finish_resident_op(before_rev, before_epoch, res.is_err());
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentDraw {
@@ -5841,17 +6201,79 @@ impl WorkerState {
                 reply,
             } => {
                 let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
-                self.finish_resident_op(before_rev, before_epoch, res.is_err());
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
                 let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_blit_2d(*req);
-                self.finish_resident_op(before_rev, before_epoch, res.is_err());
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
+            }
+            WorkerMsg::ResidentClearAsync {
+                target,
+                color,
+                zeta,
+            } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self.handle_resident_clear(
+                    &target,
+                    color.as_deref(),
+                    zeta.as_deref(),
+                    false,
+                );
+                let is_err = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+            }
+            WorkerMsg::ResidentDrawAsync { mut req } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self.handle_resident_draw(&mut req, false);
+                let is_err = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+            }
+            WorkerMsg::ResidentBlit2dAsync { req } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self.handle_resident_blit_2d(*req);
+                let is_err = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
             }
             WorkerMsg::FlushPendingBatch { reply } => {
                 let _ = reply.send(self.handle_flush_pending_batch());
@@ -6001,6 +6423,7 @@ pub struct VkMaxwell3dSink {
     texture_cache: TextureDecodeCache,
     ssbo_content_cache: SsboContentCache,
     scratch_buffers: DrawScratchBuffers,
+    shader_bytecode_cache: ShaderBytecodeCache,
     shader_translation_cache: HashMap<ShaderCacheKey, CachedShaderTranslation>,
     shader_translation_fifo: VecDeque<ShaderCacheKey>,
     null_texture_bindings: Arc<AtomicU64>,
@@ -6040,10 +6463,12 @@ pub struct VkMaxwell3dSink {
     verify_blit_sink: Option<Box<crate::fermi_2d_sink::VkFermi2dSink>>,
     phys_range_cache: PhysRangeCache,
     mirror_epoch: Arc<AtomicU64>,
+    topology_epoch: Arc<AtomicU64>,
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_mirror_epoch: u64,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
+    async_error: Arc<Mutex<Option<String>>>,
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
 }
@@ -6060,15 +6485,28 @@ struct CachedHeapResidentSlot {
 }
 
 enum HeapMissReason {
-    Mirror,
+    MirrorTopo,
+    MirrorClean,
     TicTsc,
     Watch,
     Other,
 }
 
+struct HeapIncrementalPatch {
+    changed_tics: Vec<(u32, [u32; 8])>,
+    changed_tscs: Vec<(u32, [u32; 8])>,
+    new_tic_words: Option<Vec<[u32; 8]>>,
+    new_tsc_words: Option<Vec<[u32; 8]>>,
+    new_tic_epoch: Option<u64>,
+    new_tsc_epoch: Option<u64>,
+    new_global_epoch: Option<u64>,
+    resident: Vec<ResidentTexBinding>,
+}
+
 enum HeapCacheOutcome {
     HitNone,
     HitResidentOnly(Vec<ResidentTexBinding>),
+    IncrementalPatch(HeapIncrementalPatch),
     Miss(HeapMissReason),
 }
 
@@ -6081,17 +6519,121 @@ struct CachedBindlessHeapState {
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     mirror_epoch: u64,
+    topology_epoch: u64,
+    skipped_stale_resident: bool,
     tic_epoch: u64,
     tic_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     tsc_epoch: u64,
     tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     global_write_epoch: Option<u64>,
-    /// Deduplicated `(gpu_va, len, region_epoch, page_stamps)` covering resolved static textures.
-    watched_ranges: Vec<(GpuVAddr, ByteLen, u64, Arc<[(PageIndex, ContentEpoch)]>)>,
+    /// `(slot, gpu_va, len, region_epoch, page_stamps)` covering resolved static textures.
+    watched_ranges: Vec<(u32, GpuVAddr, ByteLen, u64, Arc<[(PageIndex, ContentEpoch)]>)>,
     /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
     resident_slots: Vec<CachedHeapResidentSlot>,
+    /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
+    resident_candidates: Vec<CachedHeapCandidateSlot>,
+    candidates_by_first_phys: HashMap<u64, Vec<usize>>,
+    tic_words: Vec<[u32; 8]>,
+    tsc_words: Vec<[u32; 8]>,
     texture_count: u64,
     skipped: u64,
+}
+
+fn match_candidate_against_snapshot(
+    c: &CachedHeapCandidateSlot,
+    snap: &ResidentSurfaceSnapshot,
+    bus: &dyn GpuMemoryBus,
+) -> Option<Option<CachedHeapResidentSlot>> {
+    if snap.key.phys_ranges.as_ref() != c.phys_ranges.as_ref() || snap.key.height != c.tic.height {
+        return None;
+    }
+    let width_matches = if snap.key.width == c.tic.width {
+        true
+    } else if c.tic.width < snap.key.width
+        && c.tic.header_version == TicHeaderVersion::BlockLinear
+        && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
+    {
+        let tic_row = u64::from(c.tic.width).saturating_mul(u64::from(snap.key.bpp_bytes));
+        let snap_row = u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
+        tic_row.div_ceil(64) == snap_row.div_ceil(64)
+    } else {
+        false
+    };
+    if !width_matches {
+        return None;
+    }
+    let layout_matches = match (c.tic.header_version, snap.key.layout) {
+        (TicHeaderVersion::Pitch, ResidentSurfaceLayout::Linear { pitch_bytes }) => {
+            c.tic.pitch_bytes == pitch_bytes
+        }
+        (
+            TicHeaderVersion::BlockLinear,
+            ResidentSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            },
+        ) => {
+            c.tic.block_size_log2[1] == block_height_log2
+                && c.tic.block_size_log2[2] == block_depth_log2
+        }
+        _ => false,
+    };
+    if !layout_matches {
+        return None;
+    }
+    let sampler = Maxwell3dSamplerConfig::default();
+    let r32_as_d32_alias = !snap.key.is_depth_stencil
+        && snap.base_format == vk::Format::R32_SFLOAT
+        && c.vk_format == vk::Format::D32_SFLOAT
+        && sampler.compare_op.is_none();
+    if snap.key.is_depth_stencil {
+        let depth_compatible = tic_format_aspect(c.tic.format) == vk::ImageAspectFlags::DEPTH
+            || matches!(
+                c.vk_format,
+                vk::Format::D32_SFLOAT
+                    | vk::Format::D24_UNORM_S8_UINT
+                    | vk::Format::D32_SFLOAT_S8_UINT
+                    | vk::Format::R32_SFLOAT
+                    | vk::Format::R32_UINT
+                    | vk::Format::X8_D24_UNORM_PACK32
+            );
+        if !depth_compatible {
+            return None;
+        }
+    } else if !r32_as_d32_alias && !vk_formats_alias_compatible(snap.base_format, c.vk_format) {
+        return None;
+    }
+    if !snap.dirty_on_gpu {
+        let clean_valid =
+            !snap.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&snap.page_stamps);
+        if !clean_valid {
+            // Matched candidate, but surface is stale in guest RAM.
+            return Some(None);
+        }
+    }
+    let aspect = if snap.key.is_depth_stencil {
+        vk::ImageAspectFlags::DEPTH
+    } else if r32_as_d32_alias {
+        vk::ImageAspectFlags::COLOR
+    } else {
+        tic_format_aspect(c.tic.format)
+    };
+    let eff_vk_format = if snap.key.is_depth_stencil || r32_as_d32_alias {
+        snap.base_format
+    } else {
+        c.vk_format
+    };
+    let copy_extent = (c.tic.width < snap.key.width).then_some((c.tic.width, c.tic.height));
+    Some(Some(CachedHeapResidentSlot {
+        slot: c.slot,
+        surface_key: snap.key.clone(),
+        vk_format: eff_vk_format,
+        aspect,
+        swizzle: c.swizzle,
+        view_type: c.view_type,
+        sampler,
+        copy_extent,
+    }))
 }
 
 impl CachedBindlessHeapState {
@@ -6101,8 +6643,10 @@ impl CachedBindlessHeapState {
         sampler_pool: Maxwell3dDescriptorPool,
         via_header_index: bool,
         mirror_epoch: u64,
+        topology_epoch: u64,
+        snapshots: &[ResidentSurfaceSnapshot],
         active_write_ranges: &[(u64, u64)],
-        bus: &dyn GpuMemoryBus,
+        bus: &mut dyn GpuMemoryBus,
     ) -> HeapCacheOutcome {
         if self.header_pool != header_pool
             || self.sampler_pool != sampler_pool
@@ -6112,22 +6656,23 @@ impl CachedBindlessHeapState {
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        if self.mirror_epoch != mirror_epoch {
-            return HeapCacheOutcome::Miss(HeapMissReason::Mirror);
-        }
         let cur_global = bus.global_write_epoch();
+        let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
+        let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
+        let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
+        let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
+        let mut new_tic_epoch: Option<u64> = None;
+        let mut new_tsc_epoch: Option<u64> = None;
         let static_unchanged = if self.global_write_epoch.is_some()
             && cur_global == self.global_write_epoch
         {
             true
         } else {
-            let tic_bytes = u64::from(
-                header_pool
-                    .limit
-                    .saturating_add(1)
-                    .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
-            )
-            .saturating_mul(32);
+            let tic_count = header_pool
+                .limit
+                .saturating_add(1)
+                .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
+            let tic_bytes = u64::from(tic_count).saturating_mul(32);
             if header_pool.address.get() != 0 {
                 let cur_tic = bus.region_write_epoch_for_gpu_range(
                     header_pool.address,
@@ -6144,6 +6689,34 @@ impl CachedBindlessHeapState {
                         if let Some(ep) = cur_tic {
                             self.tic_epoch = ep;
                         }
+                    } else if let Ok(headers) = read_descriptor_pool(header_pool, tic_count, bus)
+                        && headers.len() == self.tic_words.len()
+                    {
+                        let mut can_patch = true;
+                        for (idx, (&old_w, &new_w)) in
+                            self.tic_words.iter().zip(headers.iter()).enumerate()
+                        {
+                            if old_w != new_w {
+                                if TicDescriptor::is_null_header(&new_w)
+                                    && !TicDescriptor::is_null_header(&old_w)
+                                {
+                                    can_patch = false;
+                                    break;
+                                }
+                                if let Ok(slot) = u32::try_from(idx) {
+                                    changed_tics.push((slot, new_w));
+                                }
+                                if changed_tics.len() > 64 {
+                                    can_patch = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !can_patch {
+                            return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                        }
+                        new_tic_words = Some(headers);
+                        new_tic_epoch = cur_tic;
                     } else {
                         return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                     }
@@ -6154,12 +6727,10 @@ impl CachedBindlessHeapState {
             } else {
                 sampler_pool.limit
             };
-            let tsc_bytes = u64::from(
-                sampler_limit
-                    .saturating_add(1)
-                    .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
-            )
-            .saturating_mul(32);
+            let tsc_count = sampler_limit
+                .saturating_add(1)
+                .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
+            let tsc_bytes = u64::from(tsc_count).saturating_mul(32);
             if sampler_pool.address.get() != 0 {
                 let cur_tsc = bus.region_write_epoch_for_gpu_range(
                     sampler_pool.address,
@@ -6176,36 +6747,134 @@ impl CachedBindlessHeapState {
                         if let Some(ep) = cur_tsc {
                             self.tsc_epoch = ep;
                         }
+                    } else if let Ok(samplers) = read_descriptor_pool(sampler_pool, tsc_count, bus)
+                        && samplers.len() == self.tsc_words.len()
+                    {
+                        let mut can_patch = true;
+                        for (idx, (&old_w, &new_w)) in
+                            self.tsc_words.iter().zip(samplers.iter()).enumerate()
+                        {
+                            if old_w != new_w {
+                                if new_w == [0u32; 8] && old_w != [0u32; 8] {
+                                    can_patch = false;
+                                    break;
+                                }
+                                if let Ok(slot) = u32::try_from(idx) {
+                                    changed_tscs.push((slot, new_w));
+                                }
+                                if changed_tscs.len() > 64 {
+                                    can_patch = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !can_patch {
+                            return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
+                        }
+                        new_tsc_words = Some(samplers);
+                        new_tsc_epoch = cur_tsc;
                     } else {
                         return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                     }
                 }
             }
-            for &mut (va, len, ref mut expected_epoch, ref page_stamps) in &mut self.watched_ranges
-            {
-                let cur_ep = bus.region_write_epoch_for_gpu_range(va, len);
+            let mut watch_idx = 0usize;
+            while watch_idx < self.watched_ranges.len() {
+                let (slot, va, len, expected_epoch, page_stamps) = &mut self.watched_ranges[watch_idx];
+                let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
                 if cur_ep != Some(*expected_epoch) {
                     if !page_stamps.is_empty()
-                        && bus.validate_gpu_page_epochs_for_range(va, len, page_stamps)
+                        && bus.validate_gpu_page_epochs_for_range(*va, *len, page_stamps)
                     {
                         if let Some(ep) = cur_ep {
                             *expected_epoch = ep;
                         }
+                    } else if let Some(&words) = new_tic_words
+                        .as_ref()
+                        .unwrap_or(&self.tic_words)
+                        .get(usize::try_from(*slot).unwrap_or(usize::MAX))
+                    {
+                        let s = *slot;
+                        if !changed_tics.iter().any(|&(cs, _)| cs == s) {
+                            changed_tics.push((s, words));
+                        }
+                        if changed_tics.len() > 64 {
+                            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+                        }
+                        self.watched_ranges.swap_remove(watch_idx);
+                        continue;
                     } else {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     }
                 }
+                watch_idx = watch_idx.saturating_add(1);
             }
-            self.global_write_epoch = cur_global;
+            if changed_tics.is_empty() && changed_tscs.is_empty() {
+                self.global_write_epoch = cur_global;
+                if let Some(ep) = new_tic_epoch {
+                    self.tic_epoch = ep;
+                }
+                if let Some(ep) = new_tsc_epoch {
+                    self.tsc_epoch = ep;
+                }
+            }
             true
         };
         if !static_unchanged {
             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
         }
-        if self.resident_slots.is_empty() {
-            return HeapCacheOutcome::HitNone;
+        if self.topology_epoch != topology_epoch || self.mirror_epoch != mirror_epoch {
+            // Static TIC/TSC entries and watched textures are unchanged; re-resolve ONLY the
+            // resident surface slots in O(resident_surfaces) instead of walking the full TIC pool.
+            let mut new_resident_slots: Vec<CachedHeapResidentSlot> =
+                Vec::with_capacity(self.resident_slots.len());
+            let mut resolved_slot_ids = std::collections::HashSet::new();
+            let mut new_skipped_stale = false;
+            for snap in snapshots {
+                let Some(&(first_phys, _)) = snap.key.phys_ranges.first() else {
+                    continue;
+                };
+                let Some(indices) = self.candidates_by_first_phys.get(&first_phys) else {
+                    continue;
+                };
+                for &cand_idx in indices {
+                    let Some(cand) = self.resident_candidates.get(cand_idx) else {
+                        continue;
+                    };
+                    if resolved_slot_ids.contains(&cand.slot) {
+                        continue;
+                    }
+                    match match_candidate_against_snapshot(cand, snap, bus) {
+                        Some(Some(res_slot)) => {
+                            resolved_slot_ids.insert(res_slot.slot);
+                            new_resident_slots.push(res_slot);
+                        }
+                        Some(None) => {
+                            new_skipped_stale = true;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            // If any previously-resident heap slot is no longer resident (evicted or stale),
+            // fall back to a full heap rebuild so its static texture descriptor is restored.
+            let any_evicted = self
+                .resident_slots
+                .iter()
+                .any(|old| !resolved_slot_ids.contains(&old.slot));
+            if any_evicted {
+                return HeapCacheOutcome::Miss(if self.topology_epoch != topology_epoch {
+                    HeapMissReason::MirrorTopo
+                } else {
+                    HeapMissReason::MirrorClean
+                });
+            }
+            self.resident_slots = new_resident_slots;
+            self.topology_epoch = topology_epoch;
+            self.mirror_epoch = mirror_epoch;
+            self.skipped_stale_resident = new_skipped_stale;
         }
-        let bindings = self
+        let bindings: Vec<ResidentTexBinding> = self
             .resident_slots
             .iter()
             .map(|r| {
@@ -6236,6 +6905,21 @@ impl CachedBindlessHeapState {
                 }
             })
             .collect();
+        if !changed_tics.is_empty() || !changed_tscs.is_empty() {
+            return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
+                changed_tics,
+                changed_tscs,
+                new_tic_words,
+                new_tsc_words,
+                new_tic_epoch,
+                new_tsc_epoch,
+                new_global_epoch: cur_global,
+                resident: bindings,
+            });
+        }
+        if bindings.is_empty() {
+            return HeapCacheOutcome::HitNone;
+        }
         HeapCacheOutcome::HitResidentOnly(bindings)
     }
 }
@@ -6479,6 +7163,10 @@ impl VkMaxwell3dLandHandle {
         self.perf.land_bus_calls.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_host_land_call(&self) {
+        self.perf.land_host_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Lands all dirty resident surfaces whose physical backing overlaps `phys_ranges`,
     /// committing guest writes via `commit(image_id, writes, still_current)`.
     pub fn land_overlapping_phys_ranges_with(
@@ -6500,7 +7188,7 @@ impl VkMaxwell3dLandHandle {
         commit: &mut ResidentLandCommitFn<'_>,
         rearm: &mut ResidentRearmFn<'_>,
     ) -> Result<u64, GpuExecError> {
-        if phys_ranges.is_empty() || self.dirty_surface_count() == 0 {
+        if phys_ranges.is_empty() || !self.dirty_surfaces.overlaps(phys_ranges) {
             return Ok(0);
         }
         self.land_filtered_with(Some(phys_ranges.to_vec()), commit, Some(rearm))
@@ -6934,6 +7622,7 @@ impl VkMaxwell3dSink {
                 turing_gob_swap,
             ),
             scratch_buffers: DrawScratchBuffers::default(),
+            shader_bytecode_cache: ShaderBytecodeCache::default(),
             shader_translation_cache: HashMap::new(),
             shader_translation_fifo: VecDeque::new(),
             null_texture_bindings: Arc::new(AtomicU64::new(0)),
@@ -6969,10 +7658,12 @@ impl VkMaxwell3dSink {
             verify_blit_sink: None,
             phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
+            topology_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Arc::from([]),
             cached_mirror_epoch: 0,
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             perf,
+            async_error: Arc::new(Mutex::new(None)),
             resident_write_seq: 0,
             cached_bindless_heap: None,
         };
@@ -7339,6 +8030,21 @@ impl VkMaxwell3dSink {
             filter,
             force_flush: is_verify,
         });
+        let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
+        if !is_verify && dst_already_dirty {
+            self.check_async_error()?;
+            let send_res = self
+                .ensure_worker()?
+                .send(WorkerMsg::ResidentBlit2dAsync { req });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
+            self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
+            return Ok(true);
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentBlit2d {
             req,
@@ -8019,9 +8725,23 @@ impl VkMaxwell3dSink {
         }
     }
 
+    fn check_async_error(&mut self) -> Result<(), GpuExecError> {
+        let err = self
+            .async_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(msg) = err {
+            self.last_vk_error = Some(msg);
+            self.cached_bindless_heap = None;
+            return Err(GpuExecError::InvalidSurface("vk_worker_async_error"));
+        }
+        Ok(())
+    }
+
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
-            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(1);
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(128);
             let cfg = self.config.clone();
             #[cfg(test)]
             let allow_d24_unorm_s8 = self.allow_d24_unorm_s8;
@@ -8047,9 +8767,11 @@ impl VkMaxwell3dSink {
             let worker_synced_caps = Arc::clone(&self.synced_device_caps);
             let worker_resident_batch_flushes = Arc::clone(&self.resident_batch_flushes);
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
+            let worker_topology_epoch = Arc::clone(&self.topology_epoch);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_perf = Arc::clone(&self.perf);
+            let worker_async_error = Arc::clone(&self.async_error);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -8078,9 +8800,11 @@ impl VkMaxwell3dSink {
                         synced_device_caps: worker_synced_caps,
                         resident_batch_flushes: worker_resident_batch_flushes,
                         mirror_epoch: worker_mirror_epoch,
+                        topology_epoch: worker_topology_epoch,
                         dirty_surfaces: worker_dirty_surfaces,
                         swapchain_stats: worker_swapchain_stats,
                         perf: worker_perf,
+                        async_error: worker_async_error,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -11943,6 +12667,31 @@ impl VkMaxwell3dSink {
         let zeta_phys = zeta_req.as_ref().map(|z| z.key.phys_ranges.clone());
 
         let force_flush = self.config.residency_mode == GpuResidencyMode::Verify;
+        let color_already_dirty = color_req.as_ref().is_none_or(|c| {
+            snapshots
+                .iter()
+                .any(|s| s.key == c.key && s.dirty_on_gpu)
+        });
+        let zeta_already_dirty = zeta_req.as_ref().is_none_or(|z| {
+            snapshots
+                .iter()
+                .any(|s| s.key == z.key && s.dirty_on_gpu)
+        });
+        if !force_flush && color_already_dirty && zeta_already_dirty {
+            self.check_async_error()?;
+            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClearAsync {
+                target: target.clone(),
+                color: color_req,
+                zeta: zeta_req,
+            });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            Vk3dPerfAtomics::add_ns(&self.perf.clear_ns, t_rclear);
+            return Ok(());
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClear {
             target: target.clone(),
@@ -12240,6 +12989,8 @@ impl VkMaxwell3dSink {
             out_guest_ranges: Vec::new(),
             as_tex_hits: &self.resident_rt_as_tex_hits,
             feedback_copies: &self.resident_rt_feedback_copies,
+            skipped_stale_resident: false,
+            out_heap_candidates: Vec::new(),
         };
         let t_tex = Instant::now();
         let root_tables = cmd.native_root_tables.as_deref();
@@ -12280,6 +13031,7 @@ impl VkMaxwell3dSink {
         normal_textures.append(&mut fs_normal_textures);
         Vk3dPerfAtomics::add_ns(&self.perf.tex_fetch_ns, t_tex);
         let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
         let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
             | fs_tr.resources.bindless_heap_bindings)
             != 0
@@ -12291,6 +13043,8 @@ impl VkMaxwell3dSink {
                     cmd.tsc_pool,
                     ctx.via_header_index,
                     cur_mirror_epoch,
+                    cur_topology_epoch,
+                    &snapshots,
                     &active_write_ranges,
                     bus,
                 ),
@@ -12324,13 +13078,289 @@ impl VkMaxwell3dSink {
                         resident,
                         samplers: Vec::new(),
                         skipped: 0,
+                        tic_words: Vec::new(),
+                        tsc_words: Vec::new(),
                         resident_only: true,
                     })
                 }
+                HeapCacheOutcome::IncrementalPatch(patch) => {
+                    let mut patch_textures = Vec::with_capacity(patch.changed_tics.len());
+                    let mut patch_resident = patch.resident;
+                    let mut patch_samplers = Vec::with_capacity(patch.changed_tscs.len());
+                    let mut patch_ok = true;
+                    let res_base = res_tex_ctx.out_bindings.len();
+                    let mut new_candidates: Vec<CachedHeapCandidateSlot> = Vec::new();
+                    for &(slot, words) in &patch.changed_tics {
+                        if TicDescriptor::is_null_header(&words) {
+                            continue;
+                        }
+                        let Ok(decoded_tic) = TicDescriptor::decode(words) else {
+                            patch_ok = false;
+                            break;
+                        };
+                        let Some(target) = heap_tic_target(&decoded_tic) else {
+                            patch_ok = false;
+                            break;
+                        };
+                        if matches!(target, TexTarget::Color2D | TexTarget::ColorArray2D)
+                            && matches!(
+                                decoded_tic.texture_type,
+                                TextureType::Texture2D
+                                    | TextureType::Texture2DNoMipmap
+                                    | TextureType::Texture2DArray
+                            )
+                            && decoded_tic.msaa_mode == MsaaMode::Msaa1x1
+                            && decoded_tic.res_min_mip_level == 0
+                            && decoded_tic.max_mip_level == 0
+                            && decoded_tic.depth == 1
+                            && let Some(footprint) = compute_tic_cache_footprint(&decoded_tic)
+                            && let Ok(vk_format) = map_tic_format_to_vk(
+                                decoded_tic.format,
+                                decoded_tic.component_types,
+                                decoded_tic.srgb,
+                            )
+                            && let Ok(swizzle) = tic_host_swizzle(&decoded_tic)
+                            && let Ok(phys_ranges) = res_tex_ctx.phys_range_cache.resolve(
+                                decoded_tic.address,
+                                ByteLen::new(footprint),
+                                bus,
+                            )
+                            && !phys_ranges.is_empty()
+                        {
+                            let view_type = match target {
+                                TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
+                                _ => vk::ImageViewType::TYPE_2D_ARRAY,
+                            };
+                            new_candidates.push(CachedHeapCandidateSlot {
+                                slot,
+                                tic: decoded_tic,
+                                vk_format,
+                                swizzle,
+                                view_type,
+                                phys_ranges,
+                            });
+                        }
+                        let resolved = resolve_tic_texture(
+                            ShaderStage::Fragment,
+                            slot,
+                            target,
+                            false,
+                            slot,
+                            cmd.tic_pool,
+                            slot,
+                            Some(words),
+                            Maxwell3dSamplerConfig::default(),
+                            self.config.turing_gob_swap,
+                            true,
+                            bus,
+                            Some(&mut self.texture_cache),
+                            None,
+                            Some(&mut self.scratch_buffers),
+                            Some(&mut res_tex_ctx),
+                            None,
+                        );
+                        match resolved {
+                            Ok(Some(tex))
+                                if tex.content_id != 0
+                                    && !is_uint_vk_format(tex.vk_format)
+                                    && !is_sint_vk_format(tex.vk_format) =>
+                            {
+                                patch_textures.push(tex);
+                            }
+                            Ok(None) => {}
+                            Ok(Some(_)) | Err(_) => {
+                                patch_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    for &(slot, words) in &patch.changed_tscs {
+                        if words == [0u32; 8] {
+                            continue;
+                        }
+                        if let Some(cfg) = TscDescriptor::decode(words)
+                            .ok()
+                            .and_then(|tsc| build_sampler_from_tsc(&tsc).ok())
+                        {
+                            patch_samplers.push((slot, cfg));
+                        } else {
+                            patch_ok = false;
+                            break;
+                        }
+                    }
+                    let newly_bound_res: Vec<ResidentTexBinding> = res_tex_ctx
+                        .out_bindings
+                        .split_off(res_base)
+                        .into_iter()
+                        .map(|(b, _)| b)
+                        .collect();
+                    if patch_ok && let Some(ref mut cached) = self.cached_bindless_heap {
+                        let changed_slot_set: std::collections::HashSet<u32> =
+                            patch.changed_tics.iter().map(|&(s, _)| s).collect();
+                        // Remove stale resident entries for slots that were overwritten.
+                        patch_resident.retain(|r| !changed_slot_set.contains(&r.slot));
+                        cached.resident_slots.retain(|r| !changed_slot_set.contains(&r.slot));
+                        for r in &newly_bound_res {
+                            let (surface_key, vk_format, aspect, swizzle, copy_extent) =
+                                match &r.source {
+                                    ResidentTexSource::Direct {
+                                        surface_key,
+                                        vk_format,
+                                        aspect,
+                                        swizzle,
+                                    } => (
+                                        surface_key.clone(),
+                                        *vk_format,
+                                        *aspect,
+                                        *swizzle,
+                                        None,
+                                    ),
+                                    ResidentTexSource::FeedbackCopy {
+                                        surface_key,
+                                        vk_format,
+                                        aspect,
+                                        swizzle,
+                                        copy_extent,
+                                    } => (
+                                        surface_key.clone(),
+                                        *vk_format,
+                                        *aspect,
+                                        *swizzle,
+                                        *copy_extent,
+                                    ),
+                                };
+                            cached.resident_slots.push(CachedHeapResidentSlot {
+                                slot: r.slot,
+                                surface_key,
+                                vk_format,
+                                aspect,
+                                swizzle,
+                                view_type: r.view_type,
+                                sampler: r.sampler,
+                                copy_extent,
+                            });
+                        }
+                        patch_resident.extend(newly_bound_res);
+                        for cand in new_candidates {
+                            let idx = cached.resident_candidates.len();
+                            if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
+                                cached
+                                    .candidates_by_first_phys
+                                    .entry(first_phys)
+                                    .or_default()
+                                    .push(idx);
+                            }
+                            cached.resident_candidates.push(cand);
+                        }
+                        cached
+                            .watched_ranges
+                            .retain(|&(slot, ..)| !changed_slot_set.contains(&slot));
+                        for tex in &patch_textures {
+                            if let Some(r) = tex.guest_range
+                                && let Some(ep) =
+                                    bus.region_write_epoch_for_gpu_range(r.gpu_va(), r.len())
+                            {
+                                let stamps = self
+                                    .texture_cache
+                                    .page_stamps_for_content_id(tex.content_id);
+                                cached
+                                    .watched_ranges
+                                    .push((tex.slot, r.gpu_va(), r.len(), ep, stamps));
+                            }
+                        }
+                        if let Some(tw) = patch.new_tic_words {
+                            cached.tic_words = tw;
+                            let tic_bytes = u64::from(
+                                cmd.tic_pool
+                                    .limit
+                                    .saturating_add(1)
+                                    .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT),
+                            )
+                            .saturating_mul(32);
+                            if let Some(ep) = patch.new_tic_epoch {
+                                cached.tic_epoch = ep;
+                            }
+                            cached.tic_page_stamps = bus
+                                .arm_ro_gpu_range(cmd.tic_pool.address, ByteLen::new(tic_bytes))
+                                .ok()
+                                .flatten()
+                                .map_or_else(|| Arc::from([]), Arc::from);
+                        }
+                        if let Some(sw) = patch.new_tsc_words {
+                            cached.tsc_words = sw;
+                            let sampler_limit = if ctx.via_header_index {
+                                cmd.tic_pool.limit
+                            } else {
+                                cmd.tsc_pool.limit
+                            };
+                            let tsc_bytes = u64::from(
+                                sampler_limit
+                                    .saturating_add(1)
+                                    .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
+                            )
+                            .saturating_mul(32);
+                            if let Some(ep) = patch.new_tsc_epoch {
+                                cached.tsc_epoch = ep;
+                            }
+                            cached.tsc_page_stamps = bus
+                                .arm_ro_gpu_range(cmd.tsc_pool.address, ByteLen::new(tsc_bytes))
+                                .ok()
+                                .flatten()
+                                .map_or_else(|| Arc::from([]), Arc::from);
+                        }
+                        cached.global_write_epoch = patch.new_global_epoch;
+                        self.perf.heap_res_hits.fetch_add(1, Ordering::Relaxed);
+                        self.bindless_heap_null_slots
+                            .fetch_add(cached.skipped, Ordering::Relaxed);
+                        self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+                        self.bindless_heap_textures
+                            .fetch_add(cached.texture_count, Ordering::Relaxed);
+                        Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                        Some(BindlessHeapFetch {
+                            textures: patch_textures,
+                            resident: patch_resident,
+                            samplers: patch_samplers,
+                            skipped: 0,
+                            tic_words: Vec::new(),
+                            tsc_words: Vec::new(),
+                            resident_only: true,
+                        })
+                    } else {
+                        // Fall back to full bindless heap rebuild.
+                        self.cached_bindless_heap = None;
+                        self.perf.heap_misses_tic.fetch_add(1, Ordering::Relaxed);
+                        let fetch = fetch_bindless_heap(
+                            cmd.tic_pool,
+                            cmd.tsc_pool,
+                            ctx.via_header_index,
+                            self.config.turing_gob_swap,
+                            bus,
+                            Some(&mut self.texture_cache),
+                            Some(&mut self.scratch_buffers),
+                            Some(&mut res_tex_ctx),
+                        )?;
+                        let tex_count = u64::try_from(
+                            fetch.textures.len().saturating_add(fetch.resident.len()),
+                        )
+                        .unwrap_or(u64::MAX);
+                        self.bindless_heap_null_slots
+                            .fetch_add(fetch.skipped, Ordering::Relaxed);
+                        self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
+                        self.bindless_heap_textures
+                            .fetch_add(tex_count, Ordering::Relaxed);
+                        Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                        Some(fetch)
+                    }
+                }
                 HeapCacheOutcome::Miss(reason) => {
                     match reason {
-                        HeapMissReason::Mirror => {
+                        HeapMissReason::MirrorTopo => {
                             self.perf.heap_misses_mirror.fetch_add(1, Ordering::Relaxed);
+                            self.perf.heap_mir_topo.fetch_add(1, Ordering::Relaxed);
+                        }
+                        HeapMissReason::MirrorClean => {
+                            self.perf.heap_misses_mirror.fetch_add(1, Ordering::Relaxed);
+                            self.perf.heap_mir_clean.fetch_add(1, Ordering::Relaxed);
                         }
                         HeapMissReason::TicTsc => {
                             self.perf.heap_misses_tic.fetch_add(1, Ordering::Relaxed);
@@ -12418,7 +13448,7 @@ impl VkMaxwell3dSink {
                         let mut all_trackable = true;
                         for tex in &fetch.textures {
                             if let Some(r) = tex.guest_range {
-                                if !seen.insert((r.gpu_va(), r.len())) {
+                                if !seen.insert((tex.slot, r.gpu_va(), r.len())) {
                                     continue;
                                 }
                                 if let Some(ep) =
@@ -12427,7 +13457,7 @@ impl VkMaxwell3dSink {
                                     let stamps = self
                                         .texture_cache
                                         .page_stamps_for_content_id(tex.content_id);
-                                    watched_ranges.push((r.gpu_va(), r.len(), ep, stamps));
+                                    watched_ranges.push((tex.slot, r.gpu_va(), r.len(), ep, stamps));
                                 } else {
                                     all_trackable = false;
                                     break;
@@ -12479,7 +13509,20 @@ impl VkMaxwell3dSink {
                                     }
                                 })
                                 .collect();
+                            let resident_candidates =
+                                std::mem::take(&mut res_tex_ctx.out_heap_candidates);
+                            let mut candidates_by_first_phys: HashMap<u64, Vec<usize>> =
+                                HashMap::new();
+                            for (idx, c) in resident_candidates.iter().enumerate() {
+                                if let Some(&(first_phys, _)) = c.phys_ranges.first() {
+                                    candidates_by_first_phys
+                                        .entry(first_phys)
+                                        .or_default()
+                                        .push(idx);
+                                }
+                            }
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+                            let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             self.cached_bindless_heap = Some(CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
@@ -12487,6 +13530,8 @@ impl VkMaxwell3dSink {
                                 gmmu_gen,
                                 host_epoch: pre_host,
                                 mirror_epoch: post_mirror_epoch,
+                                topology_epoch: post_topology_epoch,
+                                skipped_stale_resident: res_tex_ctx.skipped_stale_resident,
                                 tic_epoch,
                                 tic_page_stamps,
                                 tsc_epoch,
@@ -12494,6 +13539,10 @@ impl VkMaxwell3dSink {
                                 global_write_epoch: pre_global,
                                 watched_ranges,
                                 resident_slots,
+                                resident_candidates,
+                                candidates_by_first_phys,
+                                tic_words: fetch.tic_words.clone(),
+                                tsc_words: fetch.tsc_words.clone(),
                                 texture_count: tex_count,
                                 skipped: fetch.skipped,
                             });
@@ -12818,6 +13867,32 @@ impl VkMaxwell3dSink {
             kind,
         });
 
+        let all_rts_already_dirty = rt_keys
+            .iter()
+            .all(|(k, ..)| snapshots.iter().any(|s| s.key == *k && s.dirty_on_gpu));
+        let zeta_already_dirty = zeta_key_info
+            .as_ref()
+            .is_none_or(|(zk, ..)| snapshots.iter().any(|s| s.key == *zk && s.dirty_on_gpu));
+        if !is_verify
+            && fetched_ssbos.writebacks.is_empty()
+            && storage_img_writebacks.is_empty()
+            && all_rts_already_dirty
+            && zeta_already_dirty
+        {
+            self.check_async_error()?;
+            let send_res = self
+                .ensure_worker()?
+                .send(WorkerMsg::ResidentDrawAsync { req });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            if !rt_keys.is_empty() || zeta_key_info.is_some() {
+                self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            }
+            Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
+            return Ok(());
+        }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
             req,
@@ -12842,6 +13917,7 @@ impl VkMaxwell3dSink {
         }
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rdraw_w);
         Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
+        let t_post = Instant::now();
 
         let work_seq = self.next_work_seq();
         for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
@@ -12879,6 +13955,7 @@ impl VkMaxwell3dSink {
             self.config.turing_gob_swap,
             bus,
         )?;
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_post_ns, t_post);
 
         if let Some(v_req) = verify_req {
             let (v_tx, v_rx) = mpsc::sync_channel(1);
@@ -13153,6 +14230,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        let t_draw_entry = Instant::now();
         self.step_rdc_capture();
         let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
         self.texture_cache.set_device_local_bytes(device_local_bytes);
@@ -13178,45 +14256,58 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             map_draw_blend_states(cmd, ctx.rts.len())?
         };
 
-        let (vs_bytecode, fs_bytecode) = if cmd.is_ampere_shader {
-            let mut vs =
-                fetch_ampere_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
-            attach_ampere_stage_jump_tables(
-                &mut vs,
-                &cmd.const_buffers[0],
-                cmd.native_root_tables.as_deref(),
+        let t_sh = Instant::now();
+        let (vs_bytecode, fs_bytecode): (Arc<[u8]>, Arc<[u8]>) = {
+            let (vs_arc, vs_has_brx) = self.shader_bytecode_cache.fetch_graphics(
+                cmd.vertex_program.gpu_va,
+                ShaderStage::Vertex,
+                cmd.is_ampere_shader,
                 bus,
             )?;
-            let mut fs = if cmd.fragment_program.enabled {
-                fetch_ampere_shader_bytecode(
+            let vs = if vs_has_brx {
+                let mut buf = vs_arc.to_vec();
+                if cmd.is_ampere_shader {
+                    attach_ampere_stage_jump_tables(
+                        &mut buf,
+                        &cmd.const_buffers[0],
+                        cmd.native_root_tables.as_deref(),
+                        bus,
+                    )?;
+                } else {
+                    attach_stage_jump_tables(&mut buf, &cmd.const_buffers[0], bus)?;
+                }
+                Arc::from(buf)
+            } else {
+                vs_arc
+            };
+            let fs = if cmd.fragment_program.enabled {
+                let (fs_arc, fs_has_brx) = self.shader_bytecode_cache.fetch_graphics(
                     cmd.fragment_program.gpu_va,
                     ShaderStage::Fragment,
+                    cmd.is_ampere_shader,
                     bus,
-                )?
+                )?;
+                if fs_has_brx {
+                    let mut buf = fs_arc.to_vec();
+                    if cmd.is_ampere_shader {
+                        attach_ampere_stage_jump_tables(
+                            &mut buf,
+                            &cmd.const_buffers[4],
+                            cmd.native_root_tables.as_deref(),
+                            bus,
+                        )?;
+                    } else {
+                        attach_stage_jump_tables(&mut buf, &cmd.const_buffers[4], bus)?;
+                    }
+                    Arc::from(buf)
+                } else {
+                    fs_arc
+                }
+            } else if cmd.is_ampere_shader {
+                Arc::from(empty_ampere_fragment_shader())
             } else {
-                empty_ampere_fragment_shader()
+                Arc::from(empty_fragment_shader())
             };
-            attach_ampere_stage_jump_tables(
-                &mut fs,
-                &cmd.const_buffers[4],
-                cmd.native_root_tables.as_deref(),
-                bus,
-            )?;
-            (vs, fs)
-        } else {
-            let mut vs =
-                fetch_maxwell_shader_bytecode(cmd.vertex_program.gpu_va, ShaderStage::Vertex, bus)?;
-            attach_stage_jump_tables(&mut vs, &cmd.const_buffers[0], bus)?;
-            let mut fs = if cmd.fragment_program.enabled {
-                fetch_maxwell_shader_bytecode(
-                    cmd.fragment_program.gpu_va,
-                    ShaderStage::Fragment,
-                    bus,
-                )?
-            } else {
-                empty_fragment_shader()
-            };
-            attach_stage_jump_tables(&mut fs, &cmd.const_buffers[4], bus)?;
             (vs, fs)
         };
 
@@ -13235,6 +14326,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 alpha_test,
                 wants_dual_src,
             )?;
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_sh_ns, t_sh);
         let vertex_layout = map_maxwell_vertex_layout_for_inputs(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,
@@ -13248,7 +14340,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fixed_point_size_bits =
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
+        let t_cbuf = Instant::now();
         let cbufs = fetch_all_draw_cbufs(&vs_tr, &fs_tr, cmd, bus, &self.zero_cbuf_bindings)?;
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_cbuf_ns, t_cbuf);
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
@@ -13264,6 +14358,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let ext_si_formats = self
             .storage_image_extended_formats_supported
             .load(Ordering::Acquire);
+        let t_simg = Instant::now();
         let (storage_images, storage_img_writebacks, storage_img_ranges) =
             fetch_all_draw_storage_images_with_gob_swap(
                 &vs_tr.resources.storage_images,
@@ -13274,6 +14369,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 bus,
                 Some(&mut self.last_vk_error),
             )?;
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_simg_ns, t_simg);
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_pre_ns, t_draw_entry);
         if cmd.msaa_mode != viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1 {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_sink_msaa_draw",

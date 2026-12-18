@@ -5197,7 +5197,7 @@ fn prepare_ssbo_descriptors(
     Ok(ssbo_infos)
 }
 
-const UPLOAD_RING_BYTES: u64 = 16 * 1024 * 1024;
+const UPLOAD_RING_BYTES: u64 = 64 * 1024 * 1024;
 const UBO_RING_ALIGN: u64 = 256;
 const VERTEX_INDEX_RING_ALIGN: u64 = 16;
 
@@ -5241,19 +5241,19 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(512),
+            .descriptor_count(16_384),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(256),
+            .descriptor_count(8192),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(512),
+            .descriptor_count(16_384),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(128),
+            .descriptor_count(2048),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(64)
+        .max_sets(2048)
         .pool_sizes(&pool_sizes);
     // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
     unsafe { dev.create_descriptor_pool(&pool_info, None) }
@@ -5955,7 +5955,22 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) view_type: vk::ImageViewType,
 }
 
-const MAX_BATCHED_RESIDENT_OPS: u32 = 64;
+const MAX_BATCHED_RESIDENT_OPS: u32 = 2048;
+const MAX_IN_FLIGHT_BATCHES: usize = 3;
+
+struct InFlightBatch {
+    cb: vk::CommandBuffer,
+    desc_pool: vk::DescriptorPool,
+    upload_ring: Option<VkUploadStreamRing>,
+    transient: DrawTransient,
+    fence: GpuFenceSeq,
+}
+
+struct FreeBatchSlot {
+    cb: vk::CommandBuffer,
+    desc_pool: vk::DescriptorPool,
+    upload_ring: Option<VkUploadStreamRing>,
+}
 const MIN_BATCH_RING_HEADROOM_BYTES: u64 = 2 * 1024 * 1024;
 
 type PendingCoherenceCommit = (
@@ -6430,6 +6445,9 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) heap_hits: AtomicU64,
     pub(crate) heap_res_hits: AtomicU64,
     pub(crate) heap_misses_mirror: AtomicU64,
+    pub(crate) heap_mir_topo: AtomicU64,
+    pub(crate) heap_mir_stale: AtomicU64,
+    pub(crate) heap_mir_clean: AtomicU64,
     pub(crate) heap_misses_tic: AtomicU64,
     pub(crate) heap_misses_watch: AtomicU64,
     pub(crate) heap_misses_other: AtomicU64,
@@ -6440,6 +6458,12 @@ pub(crate) struct Vk3dPerfAtomics {
     pub(crate) land_tic_calls: AtomicU64,
     pub(crate) land_rblit_calls: AtomicU64,
     pub(crate) land_bus_calls: AtomicU64,
+    pub(crate) land_host_calls: AtomicU64,
+    pub(crate) draw_pre_ns: AtomicU64,
+    pub(crate) draw_sh_ns: AtomicU64,
+    pub(crate) draw_cbuf_ns: AtomicU64,
+    pub(crate) draw_simg_ns: AtomicU64,
+    pub(crate) draw_post_ns: AtomicU64,
 }
 
 impl Vk3dPerfAtomics {
@@ -6484,6 +6508,9 @@ impl Vk3dPerfAtomics {
             heap_hits: self.heap_hits.load(Ordering::Relaxed),
             heap_res_hits: self.heap_res_hits.load(Ordering::Relaxed),
             heap_misses_mirror: self.heap_misses_mirror.load(Ordering::Relaxed),
+            heap_mir_topo: self.heap_mir_topo.load(Ordering::Relaxed),
+            heap_mir_stale: self.heap_mir_stale.load(Ordering::Relaxed),
+            heap_mir_clean: self.heap_mir_clean.load(Ordering::Relaxed),
             heap_misses_tic: self.heap_misses_tic.load(Ordering::Relaxed),
             heap_misses_watch: self.heap_misses_watch.load(Ordering::Relaxed),
             heap_misses_other: self.heap_misses_other.load(Ordering::Relaxed),
@@ -6494,6 +6521,12 @@ impl Vk3dPerfAtomics {
             land_tic_calls: self.land_tic_calls.load(Ordering::Relaxed),
             land_rblit_calls: self.land_rblit_calls.load(Ordering::Relaxed),
             land_bus_calls: self.land_bus_calls.load(Ordering::Relaxed),
+            land_host_calls: self.land_host_calls.load(Ordering::Relaxed),
+            draw_pre_ns: self.draw_pre_ns.load(Ordering::Relaxed),
+            draw_sh_ns: self.draw_sh_ns.load(Ordering::Relaxed),
+            draw_cbuf_ns: self.draw_cbuf_ns.load(Ordering::Relaxed),
+            draw_simg_ns: self.draw_simg_ns.load(Ordering::Relaxed),
+            draw_post_ns: self.draw_post_ns.load(Ordering::Relaxed),
         }
     }
 }
@@ -6535,6 +6568,9 @@ pub struct Vk3dPerfSnapshot {
     pub heap_hits: u64,
     pub heap_res_hits: u64,
     pub heap_misses_mirror: u64,
+    pub heap_mir_topo: u64,
+    pub heap_mir_stale: u64,
+    pub heap_mir_clean: u64,
     pub heap_misses_tic: u64,
     pub heap_misses_watch: u64,
     pub heap_misses_other: u64,
@@ -6545,6 +6581,12 @@ pub struct Vk3dPerfSnapshot {
     pub land_tic_calls: u64,
     pub land_rblit_calls: u64,
     pub land_bus_calls: u64,
+    pub land_host_calls: u64,
+    pub draw_pre_ns: u64,
+    pub draw_sh_ns: u64,
+    pub draw_cbuf_ns: u64,
+    pub draw_simg_ns: u64,
+    pub draw_post_ns: u64,
 }
 
 pub struct Maxwell3dVkSession {
@@ -6589,9 +6631,12 @@ pub struct Maxwell3dVkSession {
     stencil_readback_staging: Option<VkBufferEntry>,
     upload_ring: Option<VkUploadStreamRing>,
     reusable_desc_pool: vk::DescriptorPool,
+    active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
     pending_transient: DrawTransient,
     pending_ops: u32,
+    in_flight_batches: std::collections::VecDeque<InFlightBatch>,
+    free_batch_slots: Vec<FreeBatchSlot>,
     resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
     pool: PipelineCompilePool,
@@ -6842,9 +6887,12 @@ impl Maxwell3dVkSession {
             stencil_readback_staging: None,
             upload_ring: None,
             reusable_desc_pool,
+            active_batch_cb: None,
             pending_cb: None,
             pending_transient: DrawTransient::empty(),
             pending_ops: 0,
+            in_flight_batches: std::collections::VecDeque::new(),
+            free_batch_slots: Vec::new(),
             resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
             pool,
@@ -7801,7 +7849,24 @@ impl Maxwell3dVkSession {
         self.ensure_bindless_heap()?;
         if let Some(input) = input {
             if input.resident_only {
-                let mut updates = Vec::with_capacity(input.resident_bindings.len());
+                let mut updates = Vec::with_capacity(
+                    input
+                        .textures
+                        .len()
+                        .saturating_add(input.resident_bindings.len()),
+                );
+                for (tic, upload, _) in input.textures {
+                    if let Some(binding) = upload.target.heap_binding()
+                        && let Some(b) = self.bound_textures.get(&(HEAP_BIND_STAGE, *tic))
+                    {
+                        updates.push(HeapImageSlot {
+                            tic: *tic,
+                            binding,
+                            view: b.view,
+                            layout: b.layout,
+                        });
+                    }
+                }
                 for r in &input.resident_bindings {
                     if let Some(binding) =
                         crate::bindless_heap::heap_binding_for_view_type(r.view_type)
@@ -7815,9 +7880,15 @@ impl Maxwell3dVkSession {
                         });
                     }
                 }
+                let mut samplers = Vec::with_capacity(input.samplers.len());
+                for &(tsc, cfg) in input.samplers {
+                    let sampler = self.get_or_create_sampler(cfg)?;
+                    self.heap_sampler_pins.insert(sampler);
+                    samplers.push((tsc, sampler));
+                }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
-                let diff = heap.diff_patch_images(&updates);
-                if !diff.is_empty() && heap.used_in_pending {
+                let diff = heap.diff_patch(&updates, &samplers);
+                if !diff.is_empty() && (heap.used_in_pending || !self.in_flight_batches.is_empty()) {
                     self.flush_pending_batch()?;
                     self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
                     self.perf
@@ -7830,7 +7901,7 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
                 let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-                heap.apply_patch_images(dev, &diff, &updates);
+                heap.apply_patch(dev, &diff, &updates, &samplers);
             } else {
                 let mut images = Vec::with_capacity(
                     input
@@ -7856,7 +7927,7 @@ impl Maxwell3dVkSession {
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
                 let diff = heap.diff(&images, &samplers);
-                if !diff.is_empty() && heap.used_in_pending {
+                if !diff.is_empty() && (heap.used_in_pending || !self.in_flight_batches.is_empty()) {
                     self.flush_pending_batch()?;
                     self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
                     self.perf
@@ -8122,14 +8193,44 @@ impl Maxwell3dVkSession {
         self.begin_command_buffer_raw()
     }
 
+    fn alloc_primary_command_buffer(&self) -> Res<vk::CommandBuffer> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(h.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `h.command_pool` belongs to `dev` and is single-owner on this thread.
+        let cbs = unsafe { dev.allocate_command_buffers(&info) }
+            .map_err(|e| vk_err("vkAllocateCommandBuffers", e))?;
+        cbs.first()
+            .copied()
+            .ok_or(E::RecorderStateViolation("empty_command_buffer_alloc"))
+    }
+
     fn acquire_batched_command_buffer(&mut self) -> Res<vk::CommandBuffer> {
         if let Some(cb) = self.pending_cb {
-            Ok(cb)
-        } else {
-            let cb = self.begin_command_buffer_raw()?;
-            self.pending_cb = Some(cb);
-            Ok(cb)
+            return Ok(cb);
         }
+        let cb = if let Some(cb) = self.active_batch_cb {
+            cb
+        } else {
+            let cb = self.alloc_primary_command_buffer()?;
+            self.active_batch_cb = Some(cb);
+            cb
+        };
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (_, dev) = dev_handles(ctx)?;
+        // SAFETY: `cb` is not in-flight (recycled only after its timeline semaphore signaled).
+        unsafe { dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }
+            .map_err(|e| vk_err("vkResetCommandBuffer", e))?;
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cb` was reset above and belongs to `dev`.
+        unsafe { dev.begin_command_buffer(cb, &begin_info) }
+            .map_err(|e| vk_err("vkBeginCommandBuffer", e))?;
+        self.pending_cb = Some(cb);
+        Ok(cb)
     }
 
     fn apply_coherence_with_rollback(
@@ -8183,28 +8284,153 @@ impl Maxwell3dVkSession {
         }
     }
 
-    pub(crate) fn flush_pending_batch(&mut self) -> Res<()> {
+    fn recycle_completed_in_flight_batches(&mut self, wait_oldest: bool) -> Res<()> {
+        if self.in_flight_batches.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `h.timeline_semaphore` belongs to `dev`.
+        let mut completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+            .map_err(|e| vk_err("vkGetSemaphoreCounterValue", e))?;
+        if wait_oldest
+            && let Some(front) = self.in_flight_batches.front()
+            && completed < front.fence.get()
+        {
+            let t0 = Instant::now();
+            wait_timeline_semaphore_raw(dev, h.timeline_semaphore, front.fence)
+                .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+            Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+            completed = front.fence.get();
+        }
+        while let Some(front) = self.in_flight_batches.front() {
+            if front.fence.get() > completed {
+                break;
+            }
+            if let Some(mut batch) = self.in_flight_batches.pop_front() {
+                batch.transient.destroy(ctx);
+                if let Some(ring) = batch.upload_ring.as_mut() {
+                    ring.reset_idle();
+                }
+                if batch.desc_pool != vk::DescriptorPool::null() {
+                    // SAFETY: `batch.fence` completed, so no GPU work references `batch.desc_pool`.
+                    let _ = unsafe {
+                        dev.reset_descriptor_pool(
+                            batch.desc_pool,
+                            vk::DescriptorPoolResetFlags::empty(),
+                        )
+                    };
+                }
+                self.free_batch_slots.push(FreeBatchSlot {
+                    cb: batch.cb,
+                    desc_pool: batch.desc_pool,
+                    upload_ring: batch.upload_ring,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_all_in_flight_batches(&mut self) -> Res<()> {
+        if self.in_flight_batches.is_empty() {
+            return Ok(());
+        }
+        let target_fence = self
+            .in_flight_batches
+            .back()
+            .map(|b| b.fence)
+            .unwrap_or(self.fence_seq);
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        let t0 = Instant::now();
+        wait_timeline_semaphore_raw(dev, h.timeline_semaphore, target_fence)
+            .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+        Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        while let Some(mut batch) = self.in_flight_batches.pop_front() {
+            batch.transient.destroy(ctx);
+            if let Some(ring) = batch.upload_ring.as_mut() {
+                ring.reset_idle();
+            }
+            if batch.desc_pool != vk::DescriptorPool::null() {
+                // SAFETY: `target_fence >= batch.fence` completed above.
+                let _ = unsafe {
+                    dev.reset_descriptor_pool(batch.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                };
+            }
+            self.free_batch_slots.push(FreeBatchSlot {
+                cb: batch.cb,
+                desc_pool: batch.desc_pool,
+                upload_ring: batch.upload_ring,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
         let Some(cb) = self.pending_cb.take() else {
             return Ok(());
         };
+        let _ = self.active_batch_cb.take();
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.used_in_pending = false;
         }
-        let submit_res = self.submit_and_wait(cb);
-        if submit_res.is_ok() {
-            self.pending_coherence_commits.clear();
-        } else {
-            self.rollback_pending_coherence();
-        }
-        let transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
-        if let Some(ctx) = self.context.as_ref() {
-            transient.destroy(ctx);
-        }
-        self.reset_transient_draw_pools();
+        let submit_res = self.submit_async(cb);
+        let next_fence = match submit_res {
+            Ok(f) => {
+                self.pending_coherence_commits.clear();
+                f
+            }
+            Err(err) => {
+                self.rollback_pending_coherence();
+                self.active_batch_cb = Some(cb);
+                let transient =
+                    std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
+                if let Some(ctx) = self.context.as_ref() {
+                    transient.destroy(ctx);
+                }
+                self.reset_transient_draw_pools();
+                self.pending_ops = 0;
+                return Err(err);
+            }
+        };
+        let old_desc_pool =
+            std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
+        let old_ring = self.upload_ring.take();
+        let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         self.pending_ops = 0;
-        submit_res
+        self.in_flight_batches.push_back(InFlightBatch {
+            cb,
+            desc_pool: old_desc_pool,
+            upload_ring: old_ring,
+            transient: old_transient,
+            fence: next_fence,
+        });
+        let must_wait =
+            self.free_batch_slots.is_empty() && self.in_flight_batches.len() > MAX_IN_FLIGHT_BATCHES;
+        self.recycle_completed_in_flight_batches(must_wait)?;
+        if let Some(slot) = self.free_batch_slots.pop() {
+            self.active_batch_cb = Some(slot.cb);
+            self.reusable_desc_pool = slot.desc_pool;
+            self.upload_ring = slot.upload_ring;
+        } else {
+            let new_cb = self.alloc_primary_command_buffer()?;
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let new_pool = create_reusable_descriptor_pool(dev)?;
+            self.active_batch_cb = Some(new_cb);
+            self.reusable_desc_pool = new_pool;
+            self.upload_ring = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flush_pending_batch(&mut self) -> Res<()> {
+        if self.pending_cb.is_some() {
+            self.submit_pending_batch_async()?;
+        }
+        self.wait_all_in_flight_batches()
     }
 
     fn can_defer_current_op(
@@ -8248,6 +8474,33 @@ impl Maxwell3dVkSession {
             return false;
         }
         true
+    }
+
+    fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {
+        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+        let (h, dev) = dev_handles(ctx)?;
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
+        let next_val = self
+            .fence_seq
+            .get()
+            .checked_add(1)
+            .ok_or(E::FenceExhausted)?;
+        let next_fence = GpuFenceSeq::new(next_val);
+        let vals = [next_fence.get()];
+        let sems = [h.timeline_semaphore];
+        let cbs = [cb];
+        let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
+        let sub = vk::SubmitInfo::default()
+            .command_buffers(&cbs)
+            .signal_semaphores(&sems)
+            .push_next(&mut tl);
+        // SAFETY: `cb` is executable and `h.timeline_semaphore` belongs to `dev`.
+        unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
+            .map_err(|e| vk_err("vkQueueSubmit", e))?;
+        self.fence_seq = next_fence;
+        self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
+        Ok(next_fence)
     }
 
     fn submit_and_wait(&mut self, cb: vk::CommandBuffer) -> Res<()> {
@@ -11500,7 +11753,11 @@ impl Maxwell3dVkSession {
         params_override: Option<WindowSwapchainParams>,
         screenshot_out: Option<&mut Option<PresentedScreenshot>>,
     ) -> Res<bool> {
-        self.flush_pending_batch()?;
+        if screenshot_out.is_some() {
+            self.flush_pending_batch()?;
+        } else {
+            self.submit_pending_batch_async()?;
+        }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
         let (image, view, mut layout, w, h) = {
@@ -12342,7 +12599,11 @@ impl Maxwell3dVkSession {
         self.pending_transient.merge_from(transient);
         self.pending_ops = self.pending_ops.saturating_add(1);
         if !can_defer {
-            self.flush_pending_batch()?;
+            if force_flush {
+                self.flush_pending_batch()?;
+            } else {
+                self.submit_pending_batch_async()?;
+            }
         }
 
         let mut any_newly_dirty = false;
@@ -13219,13 +13480,15 @@ impl Maxwell3dVkSession {
             || transient.storage_images.iter().any(|s| s.writable);
         let can_defer =
             self.can_defer_current_op(force_flush, has_writable_resources, transient.desc_pool);
-        if !can_defer {
-            self.flush_pending_batch()?;
-        }
         let taken = std::mem::replace(transient, DrawTransient::empty());
         let (ssbo_readbacks, storage_image_readbacks) = if can_defer {
             self.pending_transient.merge_from(taken);
             self.pending_ops = self.pending_ops.saturating_add(1);
+            (Vec::new(), Vec::new())
+        } else if !has_writable_resources && !force_flush {
+            self.pending_transient.merge_from(taken);
+            self.pending_ops = self.pending_ops.saturating_add(1);
+            self.submit_pending_batch_async()?;
             (Vec::new(), Vec::new())
         } else {
             let submit_res = if let Some(cb) = self.pending_cb.take() {
@@ -13236,6 +13499,7 @@ impl Maxwell3dVkSession {
             };
             if submit_res.is_ok() {
                 self.pending_coherence_commits.clear();
+                let _ = self.wait_all_in_flight_batches();
             } else {
                 self.rollback_pending_coherence();
             }
@@ -13849,7 +14113,11 @@ impl Maxwell3dVkSession {
         self.pending_transient.merge_from(transient);
         self.pending_ops = self.pending_ops.saturating_add(1);
         if !can_defer {
-            self.flush_pending_batch()?;
+            if force_flush {
+                self.flush_pending_batch()?;
+            } else {
+                self.submit_pending_batch_async()?;
+            }
         }
 
         let dst_entry = self
@@ -14161,6 +14429,25 @@ impl Maxwell3dVkSession {
         }
         if let Some(ring) = self.upload_ring.take() {
             ring.destroy(ctx);
+        }
+        for batch in self.in_flight_batches.drain(..) {
+            batch.transient.destroy(ctx);
+            if batch.desc_pool != vk::DescriptorPool::null() {
+                // SAFETY: Device is idle.
+                unsafe { dev.destroy_descriptor_pool(batch.desc_pool, None) };
+            }
+            if let Some(ring) = batch.upload_ring {
+                ring.destroy(ctx);
+            }
+        }
+        for slot in self.free_batch_slots.drain(..) {
+            if slot.desc_pool != vk::DescriptorPool::null() {
+                // SAFETY: Device is idle.
+                unsafe { dev.destroy_descriptor_pool(slot.desc_pool, None) };
+            }
+            if let Some(ring) = slot.upload_ring {
+                ring.destroy(ctx);
+            }
         }
         if self.vk_pipeline_cache != vk::PipelineCache::null() {
             let cache = std::mem::replace(&mut self.vk_pipeline_cache, vk::PipelineCache::null());

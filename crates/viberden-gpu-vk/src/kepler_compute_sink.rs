@@ -40,14 +40,16 @@ use crate::maxwell_3d::{
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
-    ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry, StageSsboAcc,
-    TicDecodedData, build_sampler_from_tsc, check_surface_limit, compute_block_linear_mip_layout,
-    decode_tic_metadata_only, fetch_ampere_sass_instructions, fetch_maxwell_sass_bundles,
-    fetch_stage_ssbos_with_cache, find_overlapping_writable_alias_pair, fnv1a64,
-    for_each_changed_byte_span, format_tic_unmapped_diagnostic,
-    read_tic_texture_data_with_gob_swap_diag, record_ssbo_alias_reject, retarget_decoded_texture,
-    span_to_gpu_range, tic_format_info, trim_overcap_ssbo_cluster_tails,
+    ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry,
+    StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
+    compute_block_linear_mip_layout, decode_tic_metadata_only, fetch_stage_ssbos_with_cache,
+    find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
+    format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
+    record_ssbo_alias_reject, retarget_decoded_texture, span_to_gpu_range, tic_format_info,
+    trim_overcap_ssbo_cluster_tails,
 };
+#[cfg(test)]
+use crate::maxwell_3d_sink::fetch_maxwell_sass_bundles;
 #[cfg(test)]
 use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos_diag;
 use crate::maxwell_3d_state::{
@@ -2021,6 +2023,51 @@ struct ComputeWorker {
     timeline_value: u64,
     pipelines: HashMap<ComputePipelineKey, CachedComputePipeline>,
     pipelines_cached: Arc<AtomicU64>,
+    ubo_pool: Vec<VkBufferEntry>,
+    ssbo_upload_pool: Vec<VkBufferEntry>,
+    ssbo_readback_pool: Vec<VkBufferEntry>,
+    image_pool: Vec<(PooledComputeImageKey, PooledComputeImage)>,
+    img_upload_staging_pool: Vec<VkBufferEntry>,
+    img_readback_staging_pool: Vec<VkBufferEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PooledComputeImageKey {
+    target: TexTarget,
+    vk_format: i32,
+    aspect: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_layers: u32,
+    mip_levels: u32,
+    usage: u32,
+    swizzle: [i32; 4],
+    sampler_cfg: Option<Maxwell3dSamplerConfig>,
+}
+
+struct PooledComputeImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    sampler: Option<vk::Sampler>,
+}
+
+impl PooledComputeImage {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx) {
+            if let Some(s) = self.sampler {
+                // SAFETY: GPU work completed before teardown; sampler belongs to `dev`.
+                unsafe { dev.destroy_sampler(s, None) };
+            }
+            // SAFETY: GPU work completed; `view` belongs to `dev`.
+            unsafe { dev.destroy_image_view(self.view, None) };
+            // SAFETY: `view` destroyed; `image` belongs to `dev`.
+            unsafe { dev.destroy_image(self.image, None) };
+            // SAFETY: `image` destroyed; `memory` belongs to `dev`.
+            unsafe { dev.free_memory(self.memory, None) };
+        }
+    }
 }
 
 fn create_compute_pipeline(
@@ -2108,6 +2155,7 @@ fn create_compute_pipeline(
 }
 
 struct TransientImage {
+    pool_key: Option<PooledComputeImageKey>,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -2228,67 +2276,109 @@ fn create_general_image_and_mem(
     Ok((image, memory, view_type))
 }
 
+#[cfg(test)]
 fn create_transient_image(
     ctx: &VkHeadlessContext,
     desc: &TransientImageDesc<'_>,
 ) -> Result<TransientImage, E> {
+    create_transient_image_pooled(ctx, desc, None, None, None)
+}
+
+fn create_transient_image_pooled(
+    ctx: &VkHeadlessContext,
+    desc: &TransientImageDesc<'_>,
+    image_pool: Option<&mut Vec<(PooledComputeImageKey, PooledComputeImage)>>,
+    upload_staging_pool: Option<&mut Vec<VkBufferEntry>>,
+    readback_staging_pool: Option<&mut Vec<VkBufferEntry>>,
+) -> Result<TransientImage, E> {
     let (_, dev) = dev_handles(ctx)?;
-    let (image, memory, view_type) = create_general_image_and_mem(ctx, desc)?;
+    let width = desc.width.max(1);
+    let height = desc.height.max(1);
+    let depth = desc.depth.max(1);
     let mip_levels = desc.mip_levels.max(1);
     let array_layers = desc.array_layers.max(1);
-    let view_info = vk::ImageViewCreateInfo::default()
-        .image(image)
-        .view_type(view_type)
-        .format(desc.vk_format)
-        .components(vk::ComponentMapping {
-            r: desc.swizzle[0],
-            g: desc.swizzle[1],
-            b: desc.swizzle[2],
-            a: desc.swizzle[3],
-        })
-        .subresource_range(vk::ImageSubresourceRange {
-            aspect_mask: desc.aspect,
-            base_mip_level: 0,
-            level_count: mip_levels,
-            base_array_layer: 0,
-            layer_count: array_layers,
-        });
-    // SAFETY: `dev` and `image` are valid handles.
-    let view = match unsafe { dev.create_image_view(&view_info, None) } {
-        Ok(v) => v,
-        Err(e) => {
-            // SAFETY: Roll back image and memory on error.
-            unsafe { dev.destroy_image(image, None) };
-            // SAFETY: Image was just destroyed.
-            unsafe { dev.free_memory(memory, None) };
-            return Err(vk_err("vkCreateImageView", e));
-        }
+    let pool_key = PooledComputeImageKey {
+        target: desc.target,
+        vk_format: desc.vk_format.as_raw(),
+        aspect: desc.aspect.as_raw(),
+        width,
+        height,
+        depth,
+        array_layers,
+        mip_levels,
+        usage: desc.usage.as_raw(),
+        swizzle: desc.swizzle.map(vk::ComponentSwizzle::as_raw),
+        sampler_cfg: desc.sampler_cfg,
     };
-    let sampler = if let Some(sc) = desc.sampler_cfg {
-        let info = sc
-            .for_view_format(desc.vk_format)
-            .to_vk_create_info(false, 1.0, 0.0);
-        // SAFETY: `dev` is live and `info` has no dangling pointers.
-        match unsafe { dev.create_sampler(&info, None) } {
-            Ok(s) => Some(s),
+    let (image, memory, view, sampler) = if let Some(pool) = image_pool
+        && let Some(pos) = pool.iter().position(|(k, _)| *k == pool_key)
+    {
+        let (_, handles) = pool.swap_remove(pos);
+        (handles.image, handles.memory, handles.view, handles.sampler)
+    } else {
+        let (image, memory, view_type) = create_general_image_and_mem(ctx, desc)?;
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(view_type)
+            .format(desc.vk_format)
+            .components(vk::ComponentMapping {
+                r: desc.swizzle[0],
+                g: desc.swizzle[1],
+                b: desc.swizzle[2],
+                a: desc.swizzle[3],
+            })
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: desc.aspect,
+                base_mip_level: 0,
+                level_count: mip_levels,
+                base_array_layer: 0,
+                layer_count: array_layers,
+            });
+        // SAFETY: `dev` and `image` are valid handles.
+        let view = match unsafe { dev.create_image_view(&view_info, None) } {
+            Ok(v) => v,
             Err(e) => {
-                // SAFETY: Roll back view, image, memory on error.
-                unsafe { dev.destroy_image_view(view, None) };
-                // SAFETY: View was just destroyed.
+                // SAFETY: Roll back image and memory on error.
                 unsafe { dev.destroy_image(image, None) };
                 // SAFETY: Image was just destroyed.
                 unsafe { dev.free_memory(memory, None) };
-                return Err(vk_err("vkCreateSampler", e));
+                return Err(vk_err("vkCreateImageView", e));
             }
-        }
-    } else {
-        None
+        };
+        let sampler = if let Some(sc) = desc.sampler_cfg {
+            let info = sc
+                .for_view_format(desc.vk_format)
+                .to_vk_create_info(false, 1.0, 0.0);
+            // SAFETY: `dev` is live and `info` has no dangling pointers.
+            match unsafe { dev.create_sampler(&info, None) } {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    // SAFETY: Roll back view, image, memory on error.
+                    unsafe { dev.destroy_image_view(view, None) };
+                    // SAFETY: View was just destroyed.
+                    unsafe { dev.destroy_image(image, None) };
+                    // SAFETY: Image was just destroyed.
+                    unsafe { dev.free_memory(memory, None) };
+                    return Err(vk_err("vkCreateSampler", e));
+                }
+            }
+        } else {
+            None
+        };
+        (image, memory, view, sampler)
     };
     let staging = if desc.metadata_only {
         None
     } else {
         let staging_len = u64::try_from(desc.pixels.len().max(4)).unwrap_or(4);
-        match if desc.writable {
+        let pooled = if desc.writable {
+            readback_staging_pool.and_then(|p| take_pooled_buffer(p, staging_len))
+        } else {
+            upload_staging_pool.and_then(|p| take_pooled_buffer(p, staging_len))
+        };
+        match if let Some(b) = pooled {
+            Ok(b)
+        } else if desc.writable {
             VkBufferEntry::create_readback(ctx, staging_len, STAGING_BUF_USAGE)
         } else {
             VkBufferEntry::create(
@@ -2316,15 +2406,16 @@ fn create_transient_image(
         }
     };
     let ti = TransientImage {
+        pool_key: Some(pool_key),
         image,
         memory,
         view,
         sampler,
         staging,
         aspect: desc.aspect,
-        width: desc.width.max(1),
-        height: desc.height.max(1),
-        depth: desc.depth.max(1),
+        width,
+        height,
+        depth,
         array_layers,
         mip_levels,
         mip_regions: desc.mip_regions.to_vec(),
@@ -2420,6 +2511,86 @@ impl TransientDispatchState {
             img.destroy(ctx);
         }
     }
+
+    fn recycle_into(
+        mut self,
+        ctx: &VkHeadlessContext,
+        ubo_pool: &mut Vec<VkBufferEntry>,
+        ssbo_upload_pool: &mut Vec<VkBufferEntry>,
+        ssbo_readback_pool: &mut Vec<VkBufferEntry>,
+        image_pool: &mut Vec<(PooledComputeImageKey, PooledComputeImage)>,
+        img_upload_staging_pool: &mut Vec<VkBufferEntry>,
+        img_readback_staging_pool: &mut Vec<VkBufferEntry>,
+    ) {
+        const MAX_POOL: usize = 8;
+        const MAX_IMG_POOL: usize = 16;
+        if let Ok((_, dev)) = dev_handles(ctx)
+            && self.pool != vk::DescriptorPool::null()
+        {
+            // SAFETY: GPU work completed before teardown; `pool` belongs to `dev`.
+            unsafe { dev.destroy_descriptor_pool(self.pool, None) };
+            self.pool = vk::DescriptorPool::null();
+        }
+        for (_, b) in self.ubo_bufs.drain(..) {
+            if ubo_pool.len() < MAX_POOL {
+                ubo_pool.push(b);
+            } else {
+                b.destroy(ctx);
+            }
+        }
+        for (_, b, _, writable) in self.ssbo_bufs.drain(..) {
+            let pool = if writable {
+                &mut *ssbo_readback_pool
+            } else {
+                &mut *ssbo_upload_pool
+            };
+            if pool.len() < MAX_POOL {
+                pool.push(b);
+            } else {
+                b.destroy(ctx);
+            }
+        }
+        for mut img in self.storage_imgs.drain(..).chain(self.sampled_imgs.drain(..)) {
+            if let Some(staging) = img.staging.take() {
+                let pool = if img.writable {
+                    &mut *img_readback_staging_pool
+                } else {
+                    &mut *img_upload_staging_pool
+                };
+                if pool.len() < MAX_POOL {
+                    pool.push(staging);
+                } else {
+                    staging.destroy(ctx);
+                }
+            }
+            if let Some(key) = img.pool_key.take()
+                && image_pool.len() < MAX_IMG_POOL
+            {
+                image_pool.push((
+                    key,
+                    PooledComputeImage {
+                        image: img.image,
+                        memory: img.memory,
+                        view: img.view,
+                        sampler: img.sampler,
+                    },
+                ));
+            } else {
+                img.destroy(ctx);
+            }
+        }
+    }
+}
+
+fn take_pooled_buffer(pool: &mut Vec<VkBufferEntry>, min_size: u64) -> Option<VkBufferEntry> {
+    let max_size = min_size.saturating_mul(4).max(65_536);
+    let best_idx = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.size_bytes >= min_size && b.size_bytes <= max_size)
+        .min_by_key(|(_, b)| b.size_bytes)
+        .map(|(i, _)| i)?;
+    Some(pool.swap_remove(best_idx))
 }
 
 impl ComputeWorker {
@@ -2813,25 +2984,36 @@ impl ComputeWorker {
                 }
             }
         }
-        state.destroy(&self.ctx);
+        state.recycle_into(
+            &self.ctx,
+            &mut self.ubo_pool,
+            &mut self.ssbo_upload_pool,
+            &mut self.ssbo_readback_pool,
+            &mut self.image_pool,
+            &mut self.img_upload_staging_pool,
+            &mut self.img_readback_staging_pool,
+        );
         Ok((ssbo_out, img_out))
     }
 
     fn populate_dispatch_resources(
-        &self,
+        &mut self,
         req: &WorkerDispatchReq,
         set_layout: vk::DescriptorSetLayout,
         state: &mut TransientDispatchState,
     ) -> Result<vk::DescriptorSet, E> {
         for (binding, data) in &req.ubos {
             let size = u64::try_from(data.len().max(16)).unwrap_or(16);
-            let buf = VkBufferEntry::create(
-                &self.ctx,
-                size,
-                vk::BufferUsageFlags::UNIFORM_BUFFER,
-                HOST_VISIBLE_COHERENT,
-                true,
-            )?;
+            let buf = match take_pooled_buffer(&mut self.ubo_pool, size) {
+                Some(b) => b,
+                None => VkBufferEntry::create(
+                    &self.ctx,
+                    size,
+                    vk::BufferUsageFlags::UNIFORM_BUFFER,
+                    HOST_VISIBLE_COHERENT,
+                    true,
+                )?,
+            };
             let idx = state.ubo_bufs.len();
             state.ubo_bufs.push((*binding, buf));
             if let Some((_, entry)) = state.ubo_bufs.get(idx) {
@@ -2841,19 +3023,25 @@ impl ComputeWorker {
         for (binding, data, writable) in &req.ssbos {
             let size = u64::try_from(data.len().max(4)).unwrap_or(4);
             let buf = if *writable {
-                VkBufferEntry::create_readback(
-                    &self.ctx,
-                    size,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                )?
+                match take_pooled_buffer(&mut self.ssbo_readback_pool, size) {
+                    Some(b) => b,
+                    None => VkBufferEntry::create_readback(
+                        &self.ctx,
+                        size,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                }
             } else {
-                VkBufferEntry::create(
-                    &self.ctx,
-                    size,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                    HOST_VISIBLE_COHERENT,
-                    true,
-                )?
+                match take_pooled_buffer(&mut self.ssbo_upload_pool, size) {
+                    Some(b) => b,
+                    None => VkBufferEntry::create(
+                        &self.ctx,
+                        size,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        HOST_VISIBLE_COHERENT,
+                        true,
+                    )?,
+                }
             };
             let vk_buf = buf.buffer;
             let idx = state.ssbo_bufs.len();
@@ -2861,7 +3049,7 @@ impl ComputeWorker {
             if let Some((_, entry, _, _)) = state.ssbo_bufs.get(idx) {
                 entry.write_host(&self.ctx, data)?;
             }
-            state.ssbo_descs.push((*binding, vk_buf, 0, vk::WHOLE_SIZE));
+            state.ssbo_descs.push((*binding, vk_buf, 0, size));
         }
         for group in &req.shared_ssbos {
             let group_len = u64::try_from(group.bytes.len())
@@ -2872,19 +3060,25 @@ impl ComputeWorker {
                 self.min_ssbo_offset_align,
             )?;
             let buf = if group.writable {
-                VkBufferEntry::create_readback(
-                    &self.ctx,
-                    group_len,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                )?
+                match take_pooled_buffer(&mut self.ssbo_readback_pool, group_len) {
+                    Some(b) => b,
+                    None => VkBufferEntry::create_readback(
+                        &self.ctx,
+                        group_len,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                    )?,
+                }
             } else {
-                VkBufferEntry::create(
-                    &self.ctx,
-                    group_len,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                    HOST_VISIBLE_COHERENT,
-                    true,
-                )?
+                match take_pooled_buffer(&mut self.ssbo_upload_pool, group_len) {
+                    Some(b) => b,
+                    None => VkBufferEntry::create(
+                        &self.ctx,
+                        group_len,
+                        vk::BufferUsageFlags::STORAGE_BUFFER,
+                        HOST_VISIBLE_COHERENT,
+                        true,
+                    )?,
+                }
             };
             let vk_buf = buf.buffer;
             let idx = state.ssbo_bufs.len();
@@ -2911,7 +3105,7 @@ impl ComputeWorker {
             vk::ComponentSwizzle::IDENTITY,
         ];
         for img in &req.storage_images {
-            let ti = create_transient_image(
+            let ti = create_transient_image_pooled(
                 &self.ctx,
                 &TransientImageDesc {
                     target: img.target,
@@ -2931,11 +3125,14 @@ impl ComputeWorker {
                     writable: img.writable,
                     metadata_only: false,
                 },
+                Some(&mut self.image_pool),
+                Some(&mut self.img_upload_staging_pool),
+                Some(&mut self.img_readback_staging_pool),
             )?;
             state.storage_imgs.push(ti);
         }
         for tex in &req.sampled_textures {
-            let ti = create_transient_image(
+            let ti = create_transient_image_pooled(
                 &self.ctx,
                 &TransientImageDesc {
                     target: tex.target,
@@ -2955,6 +3152,9 @@ impl ComputeWorker {
                     writable: false,
                     metadata_only: tex.metadata_only,
                 },
+                Some(&mut self.image_pool),
+                Some(&mut self.img_upload_staging_pool),
+                Some(&mut self.img_readback_staging_pool),
             )?;
             state.sampled_imgs.push(ti);
         }
@@ -3123,6 +3323,19 @@ impl ComputeWorker {
                     let _ = reply.send(res);
                 }
                 ComputeWorkerMsg::Finish { reply } => {
+                    for b in self
+                        .ubo_pool
+                        .drain(..)
+                        .chain(self.ssbo_upload_pool.drain(..))
+                        .chain(self.ssbo_readback_pool.drain(..))
+                        .chain(self.img_upload_staging_pool.drain(..))
+                        .chain(self.img_readback_staging_pool.drain(..))
+                    {
+                        b.destroy(&self.ctx);
+                    }
+                    for (_, img) in self.image_pool.drain(..) {
+                        img.destroy(&self.ctx);
+                    }
                     if let Ok((_, dev)) = dev_handles(&self.ctx) {
                         for (_, entry) in self.pipelines.drain() {
                             entry.destroy(dev);
@@ -3132,6 +3345,19 @@ impl ComputeWorker {
                     return;
                 }
             }
+        }
+        for b in self
+            .ubo_pool
+            .drain(..)
+            .chain(self.ssbo_upload_pool.drain(..))
+            .chain(self.ssbo_readback_pool.drain(..))
+            .chain(self.img_upload_staging_pool.drain(..))
+            .chain(self.img_readback_staging_pool.drain(..))
+        {
+            b.destroy(&self.ctx);
+        }
+        for (_, img) in self.image_pool.drain(..) {
+            img.destroy(&self.ctx);
         }
         if let Ok((_, dev)) = dev_handles(&self.ctx) {
             for (_, entry) in self.pipelines.drain() {
@@ -3193,6 +3419,7 @@ pub struct VkKeplerComputeSink {
     ssbo_alias_rejects: u64,
     ssbo_probed_bytes: u64,
     ssbo_content_cache: SsboContentCache,
+    shader_bytecode_cache: ShaderBytecodeCache,
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     translation_cache:
@@ -3255,6 +3482,7 @@ impl VkKeplerComputeSink {
             ssbo_alias_rejects: 0,
             ssbo_probed_bytes: 0,
             ssbo_content_cache: SsboContentCache::default(),
+            shader_bytecode_cache: ShaderBytecodeCache::default(),
             null_texture_bindings: 0,
             zero_cbuf_bindings: 0,
             translation_cache: HashMap::new(),
@@ -3639,6 +3867,12 @@ error={err_msg}
                         timeline_value: 0,
                         pipelines: HashMap::new(),
                         pipelines_cached,
+                        ubo_pool: Vec::new(),
+                        ssbo_upload_pool: Vec::new(),
+                        ssbo_readback_pool: Vec::new(),
+                        image_pool: Vec::new(),
+                        img_upload_staging_pool: Vec::new(),
+                        img_readback_staging_pool: Vec::new(),
                     };
                     worker.run(&rx);
                     alive_worker.store(false, Ordering::Release);
@@ -3734,9 +3968,14 @@ impl KeplerComputeSink for VkKeplerComputeSink {
         } else {
             ShaderIsa::Maxwell
         };
-        let code = if snapshot.is_ampere_shader {
-            let mut code = fetch_ampere_sass_instructions(snapshot.program_address, bus)?;
-            viberden_shader::attach_ampere_jump_tables(&mut code, 0, |bank, offset| {
+        let (code_arc, has_brx) = self.shader_bytecode_cache.fetch_compute(
+            snapshot.program_address,
+            snapshot.is_ampere_shader,
+            bus,
+        )?;
+        let code_owned: Option<Vec<u8>> = if snapshot.is_ampere_shader && has_brx {
+            let mut buf = code_arc.to_vec();
+            viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
                 let cb = usize::try_from(bank)
                     .ok()
                     .and_then(|b| snapshot.qmd.constant_buffers.get(b).copied())
@@ -3759,11 +3998,12 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
                 Ok(u32::from_le_bytes(buf))
             })?;
-            code
+            Some(buf)
         } else {
-            fetch_maxwell_sass_bundles(snapshot.program_address, bus)?
+            None
         };
-        let tr = self.translate_compute_cached(&snapshot.qmd, &code, isa)?;
+        let code: &[u8] = code_owned.as_deref().unwrap_or(&code_arc);
+        let tr = self.translate_compute_cached(&snapshot.qmd, code, isa)?;
 
         let cbufs = fetch_compute_cbufs_with_counter(
             &tr.resources,

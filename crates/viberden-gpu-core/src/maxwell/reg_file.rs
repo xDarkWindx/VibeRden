@@ -94,6 +94,19 @@ impl<const WORDS: usize> DirtyMask<WORDS> {
         }
     }
 
+    /// Sets or clears the dirty bit at `index` if within bitset capacity (`WORDS * 64`).
+    pub fn set_bit(&mut self, index: usize, dirty: bool) {
+        let word_idx = index.wrapping_shr(6);
+        if let Some(word) = self.words.get_mut(word_idx) {
+            let mask = bit_mask_u64(index);
+            if dirty {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        }
+    }
+
     /// Returns `true` iff `index` is within capacity and currently marked dirty.
     #[must_use]
     pub fn is_dirty(&self, index: usize) -> bool {
@@ -138,6 +151,15 @@ impl<const WORDS: usize> DirtyMask<WORDS> {
 fn bit_mask_u64(index: usize) -> u64 {
     let [low_byte, ..] = index.to_le_bytes();
     1_u64.wrapping_shl(u32::from(low_byte))
+}
+
+/// Single saved register slot for lightweight atomic macro rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegUndoEntry {
+    pub(crate) idx: usize,
+    pub(crate) reg: u32,
+    pub(crate) shadow: u32,
+    pub(crate) was_dirty: bool,
 }
 
 /// Pure Maxwell engine register bank with shadow RAM, dirty bitmask, and change generation.
@@ -188,6 +210,41 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn shadow_control(&self) -> ShadowRamControl {
         self.shadow_control
+    }
+
+    /// Captures the current `(reg, shadow, dirty)` state of `method` for lightweight rollback.
+    #[must_use]
+    pub fn save_undo(&self, method: u16) -> Option<RegUndoEntry> {
+        let idx = usize::from(method);
+        let reg = *self.regs.get(idx)?;
+        let shadow = *self.shadow.get(idx)?;
+        Some(RegUndoEntry {
+            idx,
+            reg,
+            shadow,
+            was_dirty: self.dirty.is_dirty(idx),
+        })
+    }
+
+    /// Restores entries previously saved via [`Self::save_undo`] in reverse order alongside
+    /// `shadow_control` and `generation`.
+    pub fn restore_undo(
+        &mut self,
+        entries: &[RegUndoEntry],
+        shadow_control: ShadowRamControl,
+        generation: u64,
+    ) {
+        for entry in entries.iter().rev() {
+            if let Some(r) = self.regs.get_mut(entry.idx) {
+                *r = entry.reg;
+            }
+            if let Some(s) = self.shadow.get_mut(entry.idx) {
+                *s = entry.shadow;
+            }
+            self.dirty.set_bit(entry.idx, entry.was_dirty);
+        }
+        self.shadow_control = shadow_control;
+        self.generation = generation;
     }
 
     /// Updates the active [`ShadowRamControl`] mode.

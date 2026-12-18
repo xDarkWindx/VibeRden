@@ -344,9 +344,13 @@ impl BindlessHeap {
         self.samplers.extend_from_slice(samplers);
     }
 
-    /// Descriptor writes patching only the image slots in `updates` (keeping all other image
-    /// and sampler slots intact).
-    pub(crate) fn diff_patch_images(&self, updates: &[HeapImageSlot]) -> HeapDiff {
+    /// Descriptor writes patching only the image/sampler slots in `updates` (keeping all other
+    /// slots intact).
+    pub(crate) fn diff_patch(
+        &self,
+        updates: &[HeapImageSlot],
+        sampler_updates: &[(u32, vk::Sampler)],
+    ) -> HeapDiff {
         let mut out = HeapDiff::default();
         for &u in updates {
             match self.images.binary_search_by_key(&u.tic, |s| s.tic) {
@@ -365,15 +369,30 @@ impl BindlessHeap {
                 }
             }
         }
+        for &(tsc, sampler) in sampler_updates {
+            match self.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
+                Ok(idx) => {
+                    if let Some(&(_, cur)) = self.samplers.get(idx)
+                        && cur != sampler
+                    {
+                        out.samplers.push((tsc, sampler));
+                    }
+                }
+                Err(_) => {
+                    out.samplers.push((tsc, sampler));
+                }
+            }
+        }
         out
     }
 
-    /// Writes `diff` and patches `updates` into the tracked image table.
-    pub(crate) fn apply_patch_images(
+    /// Writes `diff` and patches `updates` / `sampler_updates` into the tracked tables.
+    pub(crate) fn apply_patch(
         &mut self,
         dev: &ash::Device,
         diff: &HeapDiff,
         updates: &[HeapImageSlot],
+        sampler_updates: &[(u32, vk::Sampler)],
     ) {
         if !diff.is_empty() {
             let infos: Vec<vk::DescriptorImageInfo> = diff
@@ -384,6 +403,11 @@ impl BindlessHeap {
                         .image_view(s.view)
                         .image_layout(s.layout)
                 })
+                .chain(
+                    diff.samplers
+                        .iter()
+                        .map(|&(_, s)| vk::DescriptorImageInfo::default().sampler(s)),
+                )
                 .collect();
             let mut writes = Vec::with_capacity(infos.len());
             for (slot, info) in diff.images.iter().zip(&infos) {
@@ -396,8 +420,22 @@ impl BindlessHeap {
                         .image_info(std::slice::from_ref(info)),
                 );
             }
-            // SAFETY: no pending command buffer bound the set (caller flushed); every view in
-            // `diff` is live.
+            for (&(index, _), info) in diff
+                .samplers
+                .iter()
+                .zip(infos.iter().skip(diff.images.len()))
+            {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.set)
+                        .dst_binding(BINDLESS_HEAP_SAMPLER_BINDING)
+                        .dst_array_element(index)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(info)),
+                );
+            }
+            // SAFETY: no pending command buffer bound the set (caller flushed); every view and
+            // sampler in `diff` is live.
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         for &u in updates {
@@ -409,6 +447,18 @@ impl BindlessHeap {
                 }
                 Err(idx) => {
                     self.images.insert(idx, u);
+                }
+            }
+        }
+        for &(tsc, sampler) in sampler_updates {
+            match self.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
+                Ok(idx) => {
+                    if let Some(slot) = self.samplers.get_mut(idx) {
+                        *slot = (tsc, sampler);
+                    }
+                }
+                Err(idx) => {
+                    self.samplers.insert(idx, (tsc, sampler));
                 }
             }
         }

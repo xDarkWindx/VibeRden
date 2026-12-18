@@ -352,6 +352,7 @@ pub(crate) struct ResidentSurfaceTable {
     seq: u64,
     next_image_id: u64,
     snapshot_revision: u64,
+    topology_revision: u64,
     max_bytes: usize,
     max_entries: usize,
 }
@@ -378,6 +379,7 @@ impl ResidentSurfaceTable {
             seq: 0,
             next_image_id: 1,
             snapshot_revision: 0,
+            topology_revision: 0,
             max_bytes,
             max_entries,
         }
@@ -389,9 +391,20 @@ impl ResidentSurfaceTable {
         self.snapshot_revision
     }
 
+    /// Monotonic revision bumped ONLY when table membership changes (insert, replace, evict,
+    /// destroy) — NOT when `dirty_on_gpu` flips on an existing resident surface.
+    #[must_use]
+    pub(crate) const fn topology_revision(&self) -> u64 {
+        self.topology_revision
+    }
+
     /// Marks snapshot-visible surface metadata as changed so sink-side caches refresh.
     pub(crate) fn mark_snapshot_changed(&mut self) {
         self.snapshot_revision = self.snapshot_revision.wrapping_add(1);
+    }
+
+    fn mark_topology_changed(&mut self) {
+        self.topology_revision = self.topology_revision.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -567,6 +580,7 @@ impl ResidentSurfaceTable {
             }
         }
         if !evicted.is_empty() {
+            self.mark_topology_changed();
             self.mark_snapshot_changed();
         }
         evicted
@@ -593,6 +607,7 @@ impl ResidentSurfaceTable {
             }
         }
         if !removed.is_empty() {
+            self.mark_topology_changed();
             self.mark_snapshot_changed();
         }
         removed
@@ -613,6 +628,7 @@ impl ResidentSurfaceTable {
             }
         }
         if !evicted.is_empty() {
+            self.mark_topology_changed();
             self.mark_snapshot_changed();
         }
         evicted
@@ -634,6 +650,7 @@ impl ResidentSurfaceTable {
         entry.last_used_seq = self.next_seq();
         self.total_bytes = self.total_bytes.saturating_add(entry.footprint_bytes);
         self.entries.insert(entry.key.clone(), entry);
+        self.mark_topology_changed();
         self.mark_snapshot_changed();
         retired
     }
@@ -646,6 +663,7 @@ impl ResidentSurfaceTable {
         }
         self.total_bytes = 0;
         if had_entries {
+            self.mark_topology_changed();
             self.mark_snapshot_changed();
         }
     }

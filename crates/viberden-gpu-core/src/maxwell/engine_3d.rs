@@ -1478,6 +1478,8 @@ pub struct Maxwell3dEngine {
     max_upload_bytes: usize,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
+    macro_emitted_scratch: Vec<MmeEmittedMethod>,
+    macro_reg_undo_scratch: Vec<super::reg_file::RegUndoEntry>,
     draw_indexed: bool,
     draw_instance_offset: u32,
     const_buffers:
@@ -1577,6 +1579,8 @@ impl Maxwell3dEngine {
             max_upload_bytes,
             pending_macro: None,
             macro_params: Vec::new(),
+            macro_emitted_scratch: Vec::new(),
+            macro_reg_undo_scratch: Vec::new(),
             draw_indexed: false,
             draw_instance_offset: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
@@ -1768,62 +1772,128 @@ impl Maxwell3dEngine {
         let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
-        let mut emitted: Vec<MmeEmittedMethod> = Vec::new();
-        if self.ampere_mode {
+        let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
+        emitted.clear();
+        let exec_res = if self.ampere_mode {
             let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
             let ctx = self.turing_shared.lock().map_err(|_| {
                 MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
             })?;
-            let _ = self.turing_mme.execute_macro(
+            let r = self.turing_mme.execute_macro(
                 ctx.graphics(),
                 macro_index,
                 &params,
                 &mut provisional_view,
                 bus,
                 &mut emitted,
-            )?;
+            );
             drop(ctx);
+            r.map(|_| ()).map_err(MaxwellFrontError::from)
         } else {
             let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
-            self.mme.execute_macro_with_registers(
-                macro_index,
-                &params,
-                &mut provisional_view,
-                &mut emitted,
-            )?;
+            self.mme
+                .execute_macro_with_registers(
+                    macro_index,
+                    &params,
+                    &mut provisional_view,
+                    &mut emitted,
+                )
+                .map_err(MaxwellFrontError::from)
+        };
+        if let Err(err) = exec_res {
+            self.macro_emitted_scratch = emitted;
+            return Err(err);
         }
 
-        let regs_snapshot = Box::new(self.regs.clone());
+        let mut touches_mme = false;
+        let mut touches_upload = false;
+        let mut touches_cb = false;
+        let mut touches_rt = false;
+        let mut reg_undo = std::mem::take(&mut self.macro_reg_undo_scratch);
+        reg_undo.clear();
+        for item in &emitted {
+            let m = item.method;
+            if usize::from(m) >= MAXWELL_3D_REG_COUNT {
+                continue;
+            }
+            if let Some(entry) = self.regs.save_undo(m) {
+                reg_undo.push(entry);
+            }
+            match m {
+                maxwell3d_reg::FALCON_FIRMWARE_CALL4 => {
+                    if let Some(entry) = self.regs.save_undo(maxwell3d_reg::SHADOW_SCRATCH_BASE) {
+                        reg_undo.push(entry);
+                    }
+                }
+                maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST => {
+                    if let Some(entry) = self.regs.save_undo(maxwell3d_reg::CONST_BUFFER_OFFSET) {
+                        reg_undo.push(entry);
+                    }
+                }
+                0x0904 | 0x090C | 0x0914 | 0x091C | 0x0924 => {
+                    touches_cb = true;
+                }
+                maxwell3d_reg::SET_ROOT_TABLE_SELECTOR | maxwell3d_reg::SET_ROOT_TABLE_DATA => {
+                    if self.ampere_mode {
+                        touches_rt = true;
+                    }
+                }
+                LOAD_MME_INSTRUCTION_RAM_POINTER
+                | LOAD_MME_INSTRUCTION_RAM
+                | LOAD_MME_START_ADDRESS_RAM_POINTER
+                | LOAD_MME_START_ADDRESS_RAM => {
+                    touches_mme = !self.ampere_mode;
+                    if let Some(entry) = self.regs.save_undo(LOAD_MME_INSTRUCTION_RAM_POINTER) {
+                        reg_undo.push(entry);
+                    }
+                    if let Some(entry) = self.regs.save_undo(LOAD_MME_START_ADDRESS_RAM_POINTER) {
+                        reg_undo.push(entry);
+                    }
+                }
+                i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA => {
+                    touches_upload = true;
+                }
+                _ => {}
+            }
+        }
+        let prev_shadow_ctrl = self.regs.shadow_control();
+        let prev_gen = self.regs.generation();
         let draw_indexed_snapshot = self.draw_indexed;
         let draw_instance_offset_snapshot = self.draw_instance_offset;
-        let mme_snapshot = Box::new(self.mme.clone());
-        let upload_snapshot = Box::new(self.upload.clone());
-        let const_buffers_snapshot = Box::new(self.const_buffers);
-        let root_tables_snapshot = if self.ampere_mode {
-            Some(Box::new(self.native_root_tables.clone()))
-        } else {
-            None
-        };
+        let mme_snapshot = touches_mme.then(|| Box::new(self.mme.clone()));
+        let upload_snapshot = touches_upload.then(|| Box::new(self.upload.clone()));
+        let const_buffers_snapshot = touches_cb.then(|| Box::new(self.const_buffers));
+        let root_tables_snapshot = touches_rt.then(|| Box::new(self.native_root_tables.clone()));
         let start_out = out.len();
-        for item in emitted {
+        for &item in &emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
                 continue;
             }
             if let Err(err) = self.apply_non_macro_method(pos, channel, item.method, item.arg, out)
             {
-                self.regs = *regs_snapshot;
+                self.regs.restore_undo(&reg_undo, prev_shadow_ctrl, prev_gen);
                 self.draw_indexed = draw_indexed_snapshot;
                 self.draw_instance_offset = draw_instance_offset_snapshot;
-                self.mme = *mme_snapshot;
-                self.upload = *upload_snapshot;
-                self.const_buffers = *const_buffers_snapshot;
+                if let Some(mme) = mme_snapshot {
+                    self.mme = *mme;
+                }
+                if let Some(upload) = upload_snapshot {
+                    self.upload = *upload;
+                }
+                if let Some(cb) = const_buffers_snapshot {
+                    self.const_buffers = *cb;
+                }
                 if let Some(rt) = root_tables_snapshot {
                     self.native_root_tables = *rt;
                 }
                 out.truncate(start_out);
+                self.macro_emitted_scratch = emitted;
+                self.macro_reg_undo_scratch = reg_undo;
                 return Err(err);
             }
         }
+        self.macro_emitted_scratch = emitted;
+        self.macro_reg_undo_scratch = reg_undo;
         Ok(())
     }
 

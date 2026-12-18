@@ -271,7 +271,12 @@ impl DynamicGpuProducerLander {
                     },
                     &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
                 ) {
-                    Ok(_) => Ok(LandOutcome::Landed),
+                    Ok(n) => {
+                        if n > 0 {
+                            cb_handle.record_host_land_call();
+                        }
+                        Ok(LandOutcome::Landed)
+                    }
                     Err(_) => Err(CoherenceFaultKind::ReadbackFailed),
                 }
             }));
@@ -1073,6 +1078,13 @@ const fn map_guest_access_error(
     }
 }
 
+#[derive(Default)]
+struct CliBusScratch {
+    phys_ranges: Vec<(u64, u64)>,
+    phys_segs: Vec<GuestMappedSegment>,
+    epoch_ranges: Vec<(GuestPAddr, ByteLen)>,
+}
+
 /// Stack-local [`GpuMemoryBus`] bridging [`OwnedNvGpuAsView`] GPU VA translations and
 /// [`SyncpointTable`] to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
 struct CliGpuMemoryBus<'a> {
@@ -1081,6 +1093,78 @@ struct CliGpuMemoryBus<'a> {
     syncpoints: &'a mut SyncpointTable,
     gpu_time_ns: u64,
     land_handle: Option<VkMaxwell3dLandHandle>,
+    scratch: RefCell<CliBusScratch>,
+}
+
+fn resolve_backing_ranges_into(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    as_space: &OwnedNvGpuAsView,
+    gpu_va: GpuVAddr,
+    len: u64,
+    phys_segs: &mut Vec<GuestMappedSegment>,
+    out: &mut Vec<(u64, u64)>,
+) -> Result<(), GpuExecError> {
+    let Some(primary) = guards.first() else {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(len),
+        });
+    };
+    if len == 0 || gpu_va.get().checked_add(len).is_none() {
+        return Err(GpuExecError::UnmappedGpuVa {
+            gpu_va,
+            len: ByteLen::new(len),
+        });
+    }
+    let mut cur_gpu_va = gpu_va.get();
+    let mut rem = len;
+    while rem > 0 {
+        let Some((guest_va, chunk_u64)) = as_space.translate_gpu_va(cur_gpu_va, rem) else {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(cur_gpu_va),
+                len: ByteLen::new(rem),
+            });
+        };
+        if chunk_u64 == 0 {
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(cur_gpu_va),
+                len: ByteLen::new(rem),
+            });
+        }
+        let next_rem = rem
+            .checked_sub(chunk_u64)
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(cur_gpu_va),
+                len: ByteLen::new(rem),
+            })?;
+        phys_segs.clear();
+        primary
+            .translate_guest_range(guest_va, ByteLen::new(chunk_u64), phys_segs)
+            .map_err(|_| GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(cur_gpu_va),
+                len: ByteLen::new(chunk_u64),
+            })?;
+        for seg in phys_segs.iter() {
+            let seg_start = seg.paddr.get();
+            let seg_len = seg.len.get();
+            if let Some((prev_start, prev_len)) = out.last_mut()
+                && prev_start.checked_add(*prev_len) == Some(seg_start)
+                && let Some(merged) = prev_len.checked_add(seg_len)
+            {
+                *prev_len = merged;
+            } else {
+                out.push((seg_start, seg_len));
+            }
+        }
+        cur_gpu_va = cur_gpu_va
+            .checked_add(chunk_u64)
+            .ok_or(GpuExecError::UnmappedGpuVa {
+                gpu_va: GpuVAddr::new(cur_gpu_va),
+                len: ByteLen::new(rem),
+            })?;
+        rem = next_rem;
+    }
+    Ok(())
 }
 
 impl CliGpuMemoryBus<'_> {
@@ -1102,18 +1186,52 @@ impl CliGpuMemoryBus<'_> {
                 len: ByteLen::new(u64::MAX),
             });
         };
-        let mut phys_ranges = Vec::new();
-        if self
-            .resolve_backing_ranges(gpu_va, len_u64, &mut phys_ranges)
+        let to_land: Option<Vec<(u64, u64)>> = {
+            let scratch = self.scratch.get_mut();
+            scratch.phys_ranges.clear();
+            if resolve_backing_ranges_into(
+                &self.guards,
+                self.as_space,
+                gpu_va,
+                len_u64,
+                &mut scratch.phys_segs,
+                &mut scratch.phys_ranges,
+            )
             .is_ok()
-            && !phys_ranges.is_empty()
-            && self
-                .land_handle
-                .as_ref()
-                .is_some_and(|h| h.overlaps_dirty_phys_ranges(&phys_ranges))
-            && let Some(handle) = self.land_handle.clone()
-        {
-            if handle.land_overlapping_phys_ranges(&phys_ranges, self)? > 0 {
+                && !scratch.phys_ranges.is_empty()
+                && self
+                    .land_handle
+                    .as_ref()
+                    .is_some_and(|h| h.overlaps_dirty_phys_ranges(&scratch.phys_ranges))
+            {
+                Some(scratch.phys_ranges.clone())
+            } else {
+                None
+            }
+        };
+        if let (Some(phys_ranges), Some(handle)) = (to_land, self.land_handle.clone()) {
+            let landed = if let Some(primary) = self.guards.first() {
+                let primary_host = primary.host();
+                handle.land_overlapping_phys_ranges_with_rearm(
+                    &phys_ranges,
+                    &mut |image_id, writes, still_current| {
+                        let mut all_committed = true;
+                        for guard in &self.guards {
+                            all_committed &= commit_image_landing_to_host(
+                                guard.host(),
+                                image_id,
+                                writes,
+                                still_current,
+                            )?;
+                        }
+                        Ok(all_committed)
+                    },
+                    &mut |ranges| rearm_landed_phys_ranges(primary_host, ranges),
+                )?
+            } else {
+                handle.land_overlapping_phys_ranges(&phys_ranges, self)?
+            };
+            if landed > 0 {
                 handle.record_bus_land_call();
             }
         }
@@ -1295,69 +1413,26 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         len: u64,
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), GpuExecError> {
-        let Some(primary) = self.guards.first() else {
-            return Err(GpuExecError::UnmappedGpuVa {
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            resolve_backing_ranges_into(
+                &self.guards,
+                self.as_space,
                 gpu_va,
-                len: ByteLen::new(len),
-            });
-        };
-        if len == 0 || gpu_va.get().checked_add(len).is_none() {
-            return Err(GpuExecError::UnmappedGpuVa {
+                len,
+                &mut scratch.phys_segs,
+                out,
+            )
+        } else {
+            let mut phys_segs = Vec::new();
+            resolve_backing_ranges_into(
+                &self.guards,
+                self.as_space,
                 gpu_va,
-                len: ByteLen::new(len),
-            });
+                len,
+                &mut phys_segs,
+                out,
+            )
         }
-        let mut cur_gpu_va = gpu_va.get();
-        let mut rem = len;
-        let mut phys_segs = Vec::new();
-        while rem > 0 {
-            let Some((guest_va, chunk_u64)) = self.as_space.translate_gpu_va(cur_gpu_va, rem)
-            else {
-                return Err(GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(rem),
-                });
-            };
-            if chunk_u64 == 0 {
-                return Err(GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(rem),
-                });
-            }
-            let next_rem = rem
-                .checked_sub(chunk_u64)
-                .ok_or(GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(rem),
-                })?;
-            phys_segs.clear();
-            primary
-                .translate_guest_range(guest_va, ByteLen::new(chunk_u64), &mut phys_segs)
-                .map_err(|_| GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(chunk_u64),
-                })?;
-            for seg in &phys_segs {
-                let seg_start = seg.paddr.get();
-                let seg_len = seg.len.get();
-                if let Some((prev_start, prev_len)) = out.last_mut()
-                    && prev_start.checked_add(*prev_len) == Some(seg_start)
-                    && let Some(merged) = prev_len.checked_add(seg_len)
-                {
-                    *prev_len = merged;
-                } else {
-                    out.push((seg_start, seg_len));
-                }
-            }
-            cur_gpu_va = cur_gpu_va
-                .checked_add(chunk_u64)
-                .ok_or(GpuExecError::UnmappedGpuVa {
-                    gpu_va: GpuVAddr::new(cur_gpu_va),
-                    len: ByteLen::new(rem),
-                })?;
-            rem = next_rem;
-        }
-        Ok(())
     }
 
     fn global_write_epoch(&self) -> Option<u64> {
@@ -1413,6 +1488,30 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         let primary = self.guards.first()?;
         if len.is_zero() {
             return Some(0);
+        }
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let CliBusScratch {
+                phys_ranges,
+                phys_segs,
+                epoch_ranges,
+            } = &mut *scratch;
+            phys_ranges.clear();
+            resolve_backing_ranges_into(
+                &self.guards,
+                self.as_space,
+                gpu_va,
+                len.get(),
+                phys_segs,
+                phys_ranges,
+            )
+            .ok()?;
+            epoch_ranges.clear();
+            epoch_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len))),
+            );
+            return Some(primary.host().region_write_epoch_for_ranges(epoch_ranges));
         }
         let mut raw_ranges = Vec::new();
         self.resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
@@ -1770,6 +1869,15 @@ impl Eq for LiveSessionLogWeak {}
 struct CliPerfTiming {
     gpfifo_ns: u64,
     gpfifo_calls: u64,
+    gpfifo_pb_words: u64,
+    gpfifo_cbuf_updates: u64,
+    gpfifo_i2m_uploads: u64,
+    core_fetch_ns: u64,
+    core_3d_front_ns: u64,
+    core_3d_op_ns: u64,
+    core_2d_ns: u64,
+    core_comp_ns: u64,
+    sink3d_ns: u64,
     compute_ns: u64,
     compute_land_ns: u64,
     blit2d_ns: u64,
@@ -1791,9 +1899,18 @@ impl CliPerfTiming {
 
     fn format_cli_line(&self) -> String {
         format!(
-            "timing_ms: gpfifo={:.1} (calls={}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
+            "timing_ms: gpfifo={:.1} (calls={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/2d:{:.1}/cp:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
             Self::ns_to_ms(self.gpfifo_ns),
             self.gpfifo_calls,
+            self.gpfifo_pb_words,
+            self.gpfifo_cbuf_updates,
+            self.gpfifo_i2m_uploads,
+            Self::ns_to_ms(self.sink3d_ns),
+            Self::ns_to_ms(self.core_fetch_ns),
+            Self::ns_to_ms(self.core_3d_front_ns),
+            Self::ns_to_ms(self.core_3d_op_ns),
+            Self::ns_to_ms(self.core_2d_ns),
+            Self::ns_to_ms(self.core_comp_ns),
             Self::ns_to_ms(self.compute_ns),
             Self::ns_to_ms(self.compute_land_ns),
             Self::ns_to_ms(self.blit2d_ns),
@@ -1811,8 +1928,13 @@ impl CliPerfTiming {
 
     fn format_vk3d_line(p: &viberden_gpu_vk::Vk3dPerfSnapshot) -> String {
         format!(
-            "vk3d_ms: draw={:.1} clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={})",
+            "vk3d_ms: draw={:.1} (pre={:.1} sh={:.1} cb={:.1} si={:.1} post={:.1}) clear={:.1} rblit={:.1} sh_tr={:.1} (hit={} miss={} ev={}) tex={:.1} heap={:.1} (h={} rh={} m=mir:{}(t:{}/s:{}/c:{})/tic:{}/wat:{}/oth:{}) ssbo={:.1} (ro={}/{} rw={}) pr={:.1} (hit={} miss={} clr={}) qres={:.1} (rt={}) pland={:.1} (ev={}) wwait={:.1} vk_wait={:.1} (sub={} flush={} rej=cap:{}/ring:{}/pool:{}/wr:{}/frc:{}) vk_heap={:.1} (fl={}) vk_land={:.1} (n={} pre={} tic={} rbl={} bus={} host={})",
             Self::ns_to_ms(p.draw_ns),
+            Self::ns_to_ms(p.draw_pre_ns),
+            Self::ns_to_ms(p.draw_sh_ns),
+            Self::ns_to_ms(p.draw_cbuf_ns),
+            Self::ns_to_ms(p.draw_simg_ns),
+            Self::ns_to_ms(p.draw_post_ns),
             Self::ns_to_ms(p.clear_ns),
             Self::ns_to_ms(p.rblit_ns),
             Self::ns_to_ms(p.shader_tr_ns),
@@ -1824,6 +1946,9 @@ impl CliPerfTiming {
             p.heap_hits,
             p.heap_res_hits,
             p.heap_misses_mirror,
+            p.heap_mir_topo,
+            p.heap_mir_stale,
+            p.heap_mir_clean,
             p.heap_misses_tic,
             p.heap_misses_watch,
             p.heap_misses_other,
@@ -1856,6 +1981,7 @@ impl CliPerfTiming {
             p.land_tic_calls,
             p.land_rblit_calls,
             p.land_bus_calls,
+            p.land_host_calls,
         )
     }
 }
@@ -2013,6 +2139,35 @@ impl CliGpuExecDiagnostics {
             .dma_ops
             .saturating_add(stats.dma_copies.saturating_add(stats.dma_clears));
         self.i2m_uploads = self.i2m_uploads.saturating_add(stats.i2m_uploads);
+        self.perf_timing.gpfifo_pb_words = self
+            .perf_timing
+            .gpfifo_pb_words
+            .saturating_add(stats.pushbuffer_words);
+        self.perf_timing.gpfifo_cbuf_updates = self
+            .perf_timing
+            .gpfifo_cbuf_updates
+            .saturating_add(stats.cbuf_updates);
+        self.perf_timing.gpfifo_i2m_uploads = self
+            .perf_timing
+            .gpfifo_i2m_uploads
+            .saturating_add(stats.i2m_uploads);
+        self.perf_timing.core_fetch_ns = self
+            .perf_timing
+            .core_fetch_ns
+            .saturating_add(stats.fetch_ns);
+        self.perf_timing.core_3d_front_ns = self
+            .perf_timing
+            .core_3d_front_ns
+            .saturating_add(stats.m3d_front_ns);
+        self.perf_timing.core_3d_op_ns = self
+            .perf_timing
+            .core_3d_op_ns
+            .saturating_add(stats.m3d_op_ns);
+        self.perf_timing.core_2d_ns = self.perf_timing.core_2d_ns.saturating_add(stats.m2d_ns);
+        self.perf_timing.core_comp_ns = self
+            .perf_timing
+            .core_comp_ns
+            .saturating_add(stats.mcomp_ns);
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
@@ -2193,10 +2348,17 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        self.sink
+        let t0 = Instant::now();
+        let res = self
+            .sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
-            .clear(cmd, bus)
+            .clear(cmd, bus);
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Ok(mut d) = self.skipped.diag.lock() {
+            d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(ns);
+        }
+        res
     }
 
     fn draw(
@@ -2204,10 +2366,17 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        self.sink
+        let t0 = Instant::now();
+        let res = self
+            .sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
-            .draw(cmd, bus)
+            .draw(cmd, bus);
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Ok(mut d) = self.skipped.diag.lock() {
+            d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(ns);
+        }
+        res
     }
 
     fn skip_failed(&mut self, err: &GpuExecError) -> bool {
@@ -2735,6 +2904,7 @@ impl CliMaxwellGpuBackend {
                 syncpoints,
                 gpu_time_ns,
                 land_handle: self.land_handle.clone(),
+                scratch: RefCell::new(CliBusScratch::default()),
             },
             recorder: self.trace_recorder.as_ref(),
         };
@@ -18337,6 +18507,7 @@ mod tests {
             syncpoints: &mut sp,
             gpu_time_ns: 0,
             land_handle: None,
+            scratch: RefCell::new(CliBusScratch::default()),
         };
         let mut out = Vec::new();
         assert!(matches!(
@@ -18350,6 +18521,7 @@ mod tests {
             syncpoints: &mut sp,
             gpu_time_ns: 0,
             land_handle: None,
+            scratch: RefCell::new(CliBusScratch::default()),
         };
         assert!(matches!(
             live_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 0, &mut out),
@@ -24111,6 +24283,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
+                scratch: RefCell::new(CliBusScratch::default()),
             },
             recorder: Some(&recorder),
         };
@@ -24135,6 +24308,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
+                scratch: RefCell::new(CliBusScratch::default()),
             },
             recorder: Some(&recorder),
         };
@@ -27650,6 +27824,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
+                scratch: RefCell::new(CliBusScratch::default()),
             };
             assert!(!empty_bus.validate_gpu_page_epochs_for_range(
                 GpuVAddr::new(0x1000),
@@ -27669,6 +27844,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
+                scratch: RefCell::new(CliBusScratch::default()),
             },
             recorder: None,
         };

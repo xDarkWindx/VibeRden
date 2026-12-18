@@ -268,6 +268,16 @@ estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → de
 desabilita a leitura de arquivos (usado pela GUI filha e por testes herméticos). Sem config nem `--sd-dir`,
 a CLI headless usa `MemorySdFs` em memória.
 
+**Jogo rodado para validar imagem ou velocidade usa a configuração do jogador:**
+- Sem `--no-config`. Na linha de comando vai só o necessário para o teste (jogo, `--keys`, saídas,
+  `--control-pipe`) e o que estiver sendo testado.
+- Opção do `viberden-runtime.cfg` que a CLI não lê sozinha é passada como a GUI passa
+  (`crates/viberden-gui/src/runner.rs`). Exemplo: `present_filter=scaleforce` → `--present-filter scaleforce`.
+- O caminho de apresentação da GUI é `--present-hwnd`, com a imagem residente apresentada direto da GPU.
+  O `--frame-tcp` do `tools/windows/run_games.py` lê os quadros de volta pela CPU e pode mostrar imagem
+  onde a janela da GUI fica preta.
+- Rode o executável no próprio caminho de build: cópia em caminho novo pode travar sob o `run_games`.
+
 ### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
 
 - **Arquivo de modo (`sdmc:/amberlith/mode`):** crie `<sd_dir>\amberlith\mode` (**sem extensão

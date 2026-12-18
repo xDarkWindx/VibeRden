@@ -20,7 +20,7 @@ impl VideoBackend for NativeBackend {
             Codec::Hevc => crate::Codec::Hevc,
         };
         let decoder =
-            Decoder::open(codec, 1).map_err(|e| BackendError::Unavailable(e.to_string()))?;
+            Decoder::open(codec, 0).map_err(|e| BackendError::Unavailable(e.to_string()))?;
         if !extra.is_empty() && !extra.starts_with(&[0, 0, 1]) && !extra.starts_with(&[0, 0, 0, 1])
         {
             return Err(BackendError::Unsupported(

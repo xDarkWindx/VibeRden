@@ -11,6 +11,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
 
 #include "video_dec_bridge.h"
@@ -50,6 +51,15 @@ int32_t vr_dec_open(const char* codec_name, int32_t threads, struct vr_dec** out
         return AVERROR(ENOMEM);
     }
     dec->ctx->thread_count = threads;
+    if (threads != 1) {
+        // Enable multi-core slice/tile decoding (including libdav1d AV1 tiles) without adding
+        // multi-frame reordering latency that stalls single-frame guest decoder pumps.
+        dec->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        dec->ctx->thread_type &= ~FF_THREAD_FRAME;
+        if (strcmp(codec_name, "libdav1d") == 0) {
+            av_opt_set_int(dec->ctx->priv_data, "max_frame_delay", 1, 0);
+        }
+    }
     int err = avcodec_open2(dec->ctx, codec, NULL);
     if (err < 0) {
         vr_dec_close(dec);

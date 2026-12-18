@@ -94,12 +94,64 @@ impl Yuv709Table {
     }
 }
 
+/// Fixed-point (`Q16.16`) BT.709 YUV->RGB lookup table for fast per-frame conversion.
+#[derive(Debug)]
+struct FastYuv709Table {
+    full_range: bool,
+    /// `round(luma * 65536) + 32768` (pre-biased for half-up rounding).
+    luma_biased: [i32; 256],
+    r_cr: [i32; 256],
+    g_cb: [i32; 256],
+    g_cr: [i32; 256],
+    b_cb: [i32; 256],
+}
+
+impl FastYuv709Table {
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        reason = "Q16.16 BT.709 coefficients fit comfortably in i32"
+    )]
+    fn new(full_range: bool) -> Self {
+        let base = Yuv709Table::new(full_range);
+        let scale = 65_536.0_f64;
+        let to_q16 = |v: f32| (f64::from(v) * scale).round() as i32;
+        let mut t = Self {
+            full_range,
+            luma_biased: [0; 256],
+            r_cr: [0; 256],
+            g_cb: [0; 256],
+            g_cr: [0; 256],
+            b_cb: [0; 256],
+        };
+        for i in 0..256_usize {
+            t.luma_biased[i] = to_q16(base.luma[i]).saturating_add(32_768);
+            t.r_cr[i] = to_q16(base.r_cr[i]);
+            t.g_cb[i] = to_q16(base.g_cb[i]);
+            t.g_cr[i] = to_q16(base.g_cr[i]);
+            t.b_cb[i] = to_q16(base.b_cb[i]);
+        }
+        t
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 0..=255 before cast to u8"
+    )]
+    fn clamp_u8(q16: i32) -> u8 {
+        (q16 >> 16).clamp(0, 255) as u8
+    }
+}
+
 /// Reusable scratch for [`write_picture`] (kept between frames: no large per-frame zeroing of
 /// the RGBA staging buffer).
 #[derive(Debug, Default)]
 pub struct ConvertScratch {
     rgba: Vec<u8>,
     shape: (u32, u32),
+    yuv_table: Option<FastYuv709Table>,
 }
 
 /// Renders `picture` into a fresh image-sized buffer in `layout`'s format; bytes outside the
@@ -179,7 +231,10 @@ pub fn write_picture(
                 scratch.rgba.fill(0);
                 scratch.shape = (picture.width, picture.height);
             }
-            let table = Yuv709Table::new(picture.full_range);
+            let table = match &scratch.yuv_table {
+                Some(t) if t.full_range == picture.full_range => t,
+                _ => scratch.yuv_table.insert(FastYuv709Table::new(picture.full_range)),
+            };
 
             let (luma, chroma_rows): (&[u8], Vec<RowPair<'_>>) = match &picture.planes {
                 PicturePlanes::Yuv420 { y, u, v } => (
@@ -196,6 +251,7 @@ pub fn write_picture(
                         .collect(),
                 ),
             };
+            let pair_count = (w / 2).min(cw);
             for ((out_row, y_row), row) in scratch
                 .rgba
                 .chunks_exact_mut(pitch.max(1))
@@ -205,24 +261,82 @@ pub fn write_picture(
                 let Some(&(cb_row, red_row, interleaved)) = chroma_rows.get(row / 2) else {
                     continue;
                 };
-                for (x, (px, &yv)) in out_row
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(y_row)
-                    .enumerate()
-                {
+                let Some(out_pairs) = out_row.get_mut(..pair_count * 8) else {
+                    continue;
+                };
+                if interleaved {
+                    for ((dst8, y2), uv2) in out_pairs
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(y_row.as_chunks::<2>().0)
+                        .zip(cb_row.as_chunks::<2>().0)
+                    {
+                        let u = usize::from(uv2[0]);
+                        let v = usize::from(uv2[1]);
+                        let r_d = table.r_cr[v];
+                        let g_d = table.g_cb[u] + table.g_cr[v];
+                        let b_d = table.b_cb[u];
+                        let l0 = table.luma_biased[usize::from(y2[0])];
+                        let l1 = table.luma_biased[usize::from(y2[1])];
+                        dst8[0] = FastYuv709Table::clamp_u8(l0 + r_d);
+                        dst8[1] = FastYuv709Table::clamp_u8(l0 - g_d);
+                        dst8[2] = FastYuv709Table::clamp_u8(l0 + b_d);
+                        dst8[3] = 255;
+                        dst8[4] = FastYuv709Table::clamp_u8(l1 + r_d);
+                        dst8[5] = FastYuv709Table::clamp_u8(l1 - g_d);
+                        dst8[6] = FastYuv709Table::clamp_u8(l1 + b_d);
+                        dst8[7] = 255;
+                    }
+                } else {
+                    for (((dst8, y2), &cb), &cr) in out_pairs
+                        .as_chunks_mut::<8>()
+                        .0
+                        .iter_mut()
+                        .zip(y_row.as_chunks::<2>().0)
+                        .zip(cb_row)
+                        .zip(red_row)
+                    {
+                        let u = usize::from(cb);
+                        let v = usize::from(cr);
+                        let r_d = table.r_cr[v];
+                        let g_d = table.g_cb[u] + table.g_cr[v];
+                        let b_d = table.b_cb[u];
+                        let l0 = table.luma_biased[usize::from(y2[0])];
+                        let l1 = table.luma_biased[usize::from(y2[1])];
+                        dst8[0] = FastYuv709Table::clamp_u8(l0 + r_d);
+                        dst8[1] = FastYuv709Table::clamp_u8(l0 - g_d);
+                        dst8[2] = FastYuv709Table::clamp_u8(l0 + b_d);
+                        dst8[3] = 255;
+                        dst8[4] = FastYuv709Table::clamp_u8(l1 + r_d);
+                        dst8[5] = FastYuv709Table::clamp_u8(l1 - g_d);
+                        dst8[6] = FastYuv709Table::clamp_u8(l1 + b_d);
+                        dst8[7] = 255;
+                    }
+                }
+                // Trailing pixels when width is odd or exceeds `2 * cw`.
+                for x in (pair_count * 2)..w {
                     let c = x / 2;
                     let (cb, cr) = if interleaved {
-                        (cb_row.get(c * 2), red_row.get(c * 2 + 1))
+                        (
+                            cb_row.get(c * 2).copied().unwrap_or(128),
+                            red_row.get(c * 2 + 1).copied().unwrap_or(128),
+                        )
                     } else {
-                        (cb_row.get(c), red_row.get(c))
+                        (
+                            cb_row.get(c).copied().unwrap_or(128),
+                            red_row.get(c).copied().unwrap_or(128),
+                        )
                     };
-                    px.copy_from_slice(&table.convert(
-                        yv,
-                        cb.copied().unwrap_or(128),
-                        cr.copied().unwrap_or(128),
-                    ));
+                    let u = usize::from(cb);
+                    let v = usize::from(cr);
+                    let l = table.luma_biased[usize::from(y_row[x])];
+                    if let Some(px) = out_row.get_mut(x * 4..x * 4 + 4) {
+                        px[0] = FastYuv709Table::clamp_u8(l + table.r_cr[v]);
+                        px[1] = FastYuv709Table::clamp_u8(l - table.g_cb[u] - table.g_cr[v]);
+                        px[2] = FastYuv709Table::clamp_u8(l + table.b_cb[u]);
+                        px[3] = 255;
+                    }
                 }
             }
             let rect = BlockLinearSubrect {

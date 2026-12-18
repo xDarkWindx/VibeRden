@@ -374,6 +374,7 @@ def build(tr, target, top, min_pct, max_depth, grain, per_thread, tol, symbolize
     if tr.lives is None: tr.index()
     procs = [p for v in tr.plives.values() for p in v[1]]
     if target is None: match = [p for p in procs if p['pid'] not in SYSTEM_PIDS]
+    elif target.isdigit(): match = [p for p in procs if p['pid'] == int(target)]
     else: match = [p for p in procs if target.lower() in p['name'].lower()]
     if not match: raise SystemExit('process %r not found; have: %s' % (target, sorted({p['name'] for p in procs})))
     by_proc = collections.Counter(); owner = []       # per sample: (thread, process) alive at that time
@@ -834,7 +835,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('input', help='.diagsession or .etl')
     ap.add_argument('-o', '--output', help='default: <input>.json next to the input')
-    ap.add_argument('--process', help='substring of the process name; default: the process with the most samples')
+    ap.add_argument('--process', help='substring of the process name, or a pid; default: the process with the most samples')
     ap.add_argument('--top', type=int, default=40, help='length of the top lists')
     ap.add_argument('--from-s', type=float, help='profile only samples from this second of the capture')
     ap.add_argument('--to-s', type=float, help='profile only samples up to this second of the capture')

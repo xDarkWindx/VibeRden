@@ -7,7 +7,7 @@
 //! This module contains zero `unsafe` code; all Vulkan FFI stays isolated on the dedicated owner
 //! thread inside [`Maxwell3dVkSession`].
 
-use crate::texture_budget::{TextureBudget, collect_lru};
+use crate::cache_budget::{CacheBudget, collect_lru};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -98,7 +98,7 @@ pub const MAX_SHADER_CODE_BYTES: u32 = 0x0001_0000;
 /// with mip chain while bounding host RAM against OOM, `#292 [D1]`).
 pub const MAX_ASTC_DECODED_SURFACE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Largest single texture the decode cache keeps; the cache total follows [`TextureBudget`].
+/// Largest single texture the decode cache keeps; the cache total follows [`CacheBudget`].
 const MAX_CACHEABLE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maxwell 3D `BIND_GROUPS` index for the Vertex stage.
@@ -2416,7 +2416,7 @@ struct TextureDecodeCache {
     turing_gob_swap: bool,
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     total_bytes: usize,
-    budget: TextureBudget,
+    budget: CacheBudget,
     seq: u64,
     next_content_id: u64,
     hits: u64,
@@ -2451,7 +2451,7 @@ impl TextureDecodeCache {
             turing_gob_swap,
             entries: HashMap::new(),
             total_bytes: 0,
-            budget: TextureBudget::from_device_local(0),
+            budget: CacheBudget::from_device_local(0),
             seq: 0,
             next_content_id: 0,
             hits: 0,
@@ -2465,7 +2465,7 @@ impl TextureDecodeCache {
 
     /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
     fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
-        self.budget = TextureBudget::from_device_local(device_local_bytes);
+        self.budget = CacheBudget::from_device_local(device_local_bytes);
     }
 
     fn read_and_hash_guest_bytes(
@@ -4677,7 +4677,7 @@ struct WorkerDrawReq {
     vertex_layout: Maxwell3dVertexLayout,
     vertex_buffers: Vec<(u32, Vec<u8>)>,
     cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
-    ssbos: Vec<(ShaderStage, u32, Vec<u8>)>,
+    ssbos: Vec<(ShaderStage, u32, SsboBytes)>,
     shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
     storage_images: Vec<WorkerStorageImage>,
     textures_2d: Vec<DecodedTexture2d>,
@@ -4755,7 +4755,7 @@ struct WorkerResidentDrawReq {
     vertex_layout: Maxwell3dVertexLayout,
     vertex_buffers: Vec<(u32, Vec<u8>)>,
     cbufs: Vec<(ShaderStage, u32, Vec<u8>)>,
-    ssbos: Vec<(ShaderStage, u32, Vec<u8>)>,
+    ssbos: Vec<(ShaderStage, u32, SsboBytes)>,
     shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
     storage_images: Vec<WorkerStorageImage>,
     viewport: Maxwell3dViewport,
@@ -5203,8 +5203,14 @@ impl WorkerState {
         let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = req
             .ssbos
             .iter()
-            .map(|(stage, binding, bytes)| (*stage, *binding, bytes.as_slice()))
+            .map(|(stage, binding, bytes)| (*stage, *binding, &bytes[..]))
             .collect();
+        session.resident_ssbos.note_draw_contents(
+            req.ssbos
+                .iter()
+                .filter(|(_, _, bytes)| bytes.content_id != 0)
+                .map(|(_, _, bytes)| (bytes.as_ptr() as usize, bytes.len(), bytes.content_id)),
+        );
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
         let tess = worker_tess_stages(req.tcs_bytecode.as_deref(), req.tes_bytecode.as_deref());
@@ -5414,8 +5420,14 @@ impl WorkerState {
         let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = req
             .ssbos
             .iter()
-            .map(|(stage, binding, bytes)| (*stage, *binding, bytes.as_slice()))
+            .map(|(stage, binding, bytes)| (*stage, *binding, &bytes[..]))
             .collect();
+        session.resident_ssbos.note_draw_contents(
+            req.ssbos
+                .iter()
+                .filter(|(_, _, bytes)| bytes.content_id != 0)
+                .map(|(_, _, bytes)| (bytes.as_ptr() as usize, bytes.len(), bytes.content_id)),
+        );
         let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
         let si_refs = map_worker_storage_images(&req.storage_images);
         let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
@@ -5900,6 +5912,7 @@ pub struct VkMaxwell3dSink {
     ssbo_bind_range_cap_hits: u64,
     ssbo_cap_logs: Vec<String>,
     texture_cache: TextureDecodeCache,
+    ssbo_content_cache: SsboContentCache,
     scratch_buffers: DrawScratchBuffers,
     shader_translation_cache: HashMap<ShaderCacheKey, CachedShaderTranslation>,
     shader_translation_fifo: VecDeque<ShaderCacheKey>,
@@ -6567,6 +6580,7 @@ impl VkMaxwell3dSink {
             ssbo_alias_rejects: 0,
             ssbo_bind_range_cap_hits: 0,
             ssbo_cap_logs: Vec::new(),
+            ssbo_content_cache: SsboContentCache::default(),
             texture_cache: TextureDecodeCache::with_residency_and_gob_swap(
                 residency_mode,
                 turing_gob_swap,
@@ -7250,6 +7264,7 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_probed_bytes,
             &mut self.ssbo_alias_rejects,
             Some(&mut self.last_vk_error),
+            Some(&mut self.ssbo_content_cache),
         )
     }
 
@@ -7987,6 +8002,141 @@ fn record_ssbo_bind_range_cap_hit(cap_hit: bool, count: &mut u64, logs: &mut Vec
 /// clamped to [`MAX_SSBO_BIND_RANGE`]), failing closed if `aligned_base` is null/unmapped or if
 /// `min_bytes` exceeds [`MAX_SSBO_BIND_RANGE`]. Returns `(bytes, cap_hit)` where `cap_hit` is true
 /// when mapped guest memory continues past the 16 MiB cap (`#249 [B1]`).
+/// Read-only SSBO ranges kept across draws. Ampere storage pointers carry no size, so every bind
+/// probes up to [`MAX_SSBO_BIND_RANGE`] of guest memory; a game rebinding the same few pointers
+/// read that much per draw. An entry is reused while the guest wrote nothing in the range and the
+/// GMMU mapping is unchanged (the same epoch checks as [`TextureDecodeCache`]).
+struct SsboContentCache {
+    entries: HashMap<(u64, u64), SsboContentEntry>,
+    total_bytes: u64,
+    budget: CacheBudget,
+    seq: u64,
+    next_content_id: u64,
+    hits: u64,
+    misses: u64,
+}
+
+struct SsboContentEntry {
+    bytes: Arc<[u8]>,
+    cap_hit: bool,
+    content_id: u64,
+    write_epoch: u64,
+    gmmu_mapping_gen: u64,
+    page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    last_used: u64,
+}
+
+impl Default for SsboContentCache {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            budget: CacheBudget::buffers_from_device_local(0),
+            seq: 0,
+            next_content_id: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+impl SsboContentCache {
+    /// Bytes bound at `aligned_base` for a binding that needs `min_bytes`, and whether the probe
+    /// hit the bind-range cap.
+    fn get_or_probe(
+        &mut self,
+        aligned_base: u64,
+        min_bytes: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(SsboBytes, bool), GpuExecError> {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let key = (aligned_base, min_bytes);
+        let base = GpuVAddr::new(aligned_base);
+        if let Some(entry) = self.entries.get_mut(&key) {
+            let len = ByteLen::new(u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX));
+            let cur_epoch = bus
+                .region_write_epoch_for_gpu_range(base, len)
+                .or_else(|| bus.global_write_epoch());
+            let unchanged = bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
+                && (cur_epoch == Some(entry.write_epoch)
+                    || (!entry.page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs_for_range(base, len, &entry.page_stamps)));
+            if unchanged {
+                if let Some(epoch) = cur_epoch {
+                    entry.write_epoch = epoch;
+                }
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                return Ok((
+                    SsboBytes::shared(Arc::clone(&entry.bytes), entry.content_id),
+                    entry.cap_hit,
+                ));
+            }
+        }
+        self.misses = self.misses.saturating_add(1);
+        // The probe finds the mapped extent; epochs and stamps are then taken before the bytes that
+        // are kept are read, so a write racing the read invalidates the entry (`[D3]`).
+        let (probed, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+        let len_u64 = u64::try_from(probed.len())
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+        let len = ByteLen::new(len_u64);
+        let pre_epoch = bus
+            .region_write_epoch_for_gpu_range(base, len)
+            .or_else(|| bus.global_write_epoch());
+        let pre_gen = bus.gmmu_mapping_generation();
+        let stamps = match bus.arm_ro_gpu_range(base, len) {
+            Ok(stamps) => stamps,
+            Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+            Err(err) => return Err(err),
+        };
+        let (Some(write_epoch), Some(gmmu_mapping_gen), Some(page_stamps)) =
+            (pre_epoch, pre_gen, stamps)
+        else {
+            self.entries.remove(&key);
+            return Ok((SsboBytes::from(probed), cap_hit));
+        };
+        let mut kept = probed;
+        bus.read_gpu(base, &mut kept)?;
+        let bytes: Arc<[u8]> = Arc::from(kept);
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
+        }
+        for victim in collect_lru(
+            self.budget,
+            self.total_bytes,
+            len_u64,
+            self.entries
+                .iter()
+                .map(|(k, e)| (*k, e.last_used, u64::try_from(e.bytes.len()).unwrap_or(u64::MAX))),
+        ) {
+            if let Some(removed) = self.entries.remove(&victim) {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX));
+            }
+        }
+        self.next_content_id = self.next_content_id.wrapping_add(1).max(1);
+        let content_id = self.next_content_id;
+        self.total_bytes = self.total_bytes.saturating_add(len_u64);
+        self.entries.insert(
+            key,
+            SsboContentEntry {
+                bytes: Arc::clone(&bytes),
+                cap_hit,
+                content_id,
+                write_epoch,
+                gmmu_mapping_gen,
+                page_stamps,
+                last_used: seq,
+            },
+        );
+        Ok((SsboBytes::shared(bytes, content_id), cap_hit))
+    }
+}
+
 fn probe_contiguous_mapped_ssbo(
     aligned_base: u64,
     min_bytes: u64,
@@ -8074,6 +8224,43 @@ fn probe_contiguous_mapped_ssbo(
     Ok((full, cap_hit))
 }
 
+/// Guest bytes bound to one SSBO. Shared, so a cached read-only range reaches the worker without a
+/// copy per draw; `content_id` (non-zero only for [`SsboContentCache`] entries) names that content
+/// for the worker's resident buffers. Trimming lowers `len` and never touches the shared bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SsboBytes {
+    data: Arc<[u8]>,
+    len: usize,
+    pub(crate) content_id: u64,
+}
+
+impl SsboBytes {
+    pub(crate) fn shared(data: Arc<[u8]>, content_id: u64) -> Self {
+        Self {
+            len: data.len(),
+            data,
+            content_id,
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl From<Vec<u8>> for SsboBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::shared(Arc::from(bytes), 0)
+    }
+}
+
+impl std::ops::Deref for SsboBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.data.get(..self.len).unwrap_or(&[])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsboWritebackEntry {
     pub(crate) binding: u32,
@@ -8084,7 +8271,7 @@ pub(crate) struct SsboWritebackEntry {
 
 #[derive(Default)]
 pub(crate) struct StageSsboAcc {
-    pub(crate) slices: Vec<(ShaderStage, u32, Vec<u8>)>,
+    pub(crate) slices: Vec<(ShaderStage, u32, SsboBytes)>,
     pub(crate) writebacks: Vec<SsboWritebackEntry>,
     pub(crate) ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
     /// Minimum required guest end VA (`aligned_base + min_aligned`) per slice for safe greedy-tail
@@ -8093,7 +8280,7 @@ pub(crate) struct StageSsboAcc {
     /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers. They name no guest memory,
     /// so they stay out of `slices`/`ranges`/`min_ends` (which are index-parallel), never cluster
     /// or write back, and are still bound so the pipeline layout covers every shader SSBO.
-    pub(crate) null_slices: Vec<(ShaderStage, u32, Vec<u8>)>,
+    pub(crate) null_slices: Vec<(ShaderStage, u32, SsboBytes)>,
     pub(crate) any_cap_hit: bool,
     pub(crate) probed_bytes: u64,
 }
@@ -8106,7 +8293,7 @@ pub(crate) fn fetch_stage_ssbos(
     bus: &mut dyn GpuMemoryBus,
     acc: &mut StageSsboAcc,
 ) -> Result<(), GpuExecError> {
-    fetch_stage_ssbos_with_root_tables(stage, ssbos, cbufs, None, effective_align, bus, acc)
+    fetch_stage_ssbos_with_root_tables(stage, ssbos, cbufs, None, effective_align, bus, acc, None)
 }
 
 fn fetch_stage_ssbos_with_root_tables(
@@ -8117,6 +8304,7 @@ fn fetch_stage_ssbos_with_root_tables(
     effective_align: u32,
     bus: &mut dyn GpuMemoryBus,
     acc: &mut StageSsboAcc,
+    mut content_cache: Option<&mut SsboContentCache>,
 ) -> Result<(), GpuExecError> {
     let align_u64 = u64::from(effective_align.max(16));
     let align_mask = align_u64.saturating_sub(1);
@@ -8182,7 +8370,7 @@ fn fetch_stage_ssbos_with_root_tables(
                 usize::try_from(u64::from(ssbo.min_byte_range).clamp(4, 4096)).unwrap_or(64);
             let dummy_len = (dummy_len.saturating_add(3)) & !3;
             acc.null_slices
-                .push((stage, ssbo.binding, vec![0u8; dummy_len]));
+                .push((stage, ssbo.binding, vec![0u8; dummy_len].into()));
             continue;
         }
         let aligned_base = guest_va & !align_mask;
@@ -8192,7 +8380,13 @@ fn fetch_stage_ssbos_with_root_tables(
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
             .max(4);
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
-        let (bytes, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+        let (bytes, cap_hit) = match content_cache.as_deref_mut() {
+            Some(cache) if !ssbo.writable => cache.get_or_probe(aligned_base, min_bytes, bus)?,
+            _ => {
+                let (bytes, cap_hit) = probe_contiguous_mapped_ssbo(aligned_base, min_bytes, bus)?;
+                (SsboBytes::from(bytes), cap_hit)
+            }
+        };
         acc.any_cap_hit |= cap_hit;
         let phys_len = u64::try_from(bytes.len())
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
@@ -8404,7 +8598,7 @@ pub(crate) enum SsboRangeOwner {
 
 #[derive(Debug, PartialEq)]
 struct FetchedDrawSsbos {
-    slices: Vec<(ShaderStage, u32, Vec<u8>)>,
+    slices: Vec<(ShaderStage, u32, SsboBytes)>,
     shared_groups: Vec<OwnedSharedSsboGroup>,
     writebacks: Vec<SsboWritebackEntry>,
     ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
@@ -8476,7 +8670,7 @@ fn coalesce_overlapping_va_ssbos(
         .into_iter()
         .map(|wb| (wb.binding, wb))
         .collect();
-    let mut slices_opt: Vec<Option<(ShaderStage, u32, Vec<u8>)>> =
+    let mut slices_opt: Vec<Option<(ShaderStage, u32, SsboBytes)>> =
         acc.slices.into_iter().map(Some).collect();
     let mut out_slices = Vec::new();
     let mut shared_groups = Vec::new();
@@ -8673,6 +8867,7 @@ fn fetch_all_draw_ssbos_recorded(
     probed_bytes: &mut u64,
     alias_rejects: &mut u64,
     mut last_err: Option<&mut Option<String>>,
+    mut content_cache: Option<&mut SsboContentCache>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
     let mut acc = StageSsboAcc::default();
     let fetch_res = fetch_stage_ssbos_with_root_tables(
@@ -8683,6 +8878,7 @@ fn fetch_all_draw_ssbos_recorded(
         effective_align,
         bus,
         &mut acc,
+        content_cache.as_deref_mut(),
     )
     .and_then(|()| {
         fetch_stage_ssbos_with_root_tables(
@@ -8693,6 +8889,7 @@ fn fetch_all_draw_ssbos_recorded(
             effective_align,
             bus,
             &mut acc,
+            content_cache,
         )
     });
     // #286 [D2]: Always account for bytes already probed from guest memory, even if a later
@@ -8738,9 +8935,10 @@ fn fetch_all_draw_ssbos(
         &mut probed,
         &mut rejects,
         None,
+        None,
     )?;
     Ok((
-        res.slices,
+        res.slices.into_iter().map(|(st, b, bytes)| (st, b, bytes.to_vec())).collect(),
         res.writebacks,
         res.any_cap_hit,
         res.probed_bytes,
@@ -11829,8 +12027,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.step_rdc_capture();
-        self.texture_cache
-            .set_device_local_bytes(self.device_local_bytes.load(Ordering::Acquire));
+        let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
+        self.texture_cache.set_device_local_bytes(device_local_bytes);
+        self.ssbo_content_cache.budget = CacheBudget::buffers_from_device_local(device_local_bytes);
         let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
@@ -24711,8 +24910,8 @@ mod tests {
         assert_eq!(probed, 96);
         assert_eq!(sink.ssbo_alias_rejects(), 2);
         assert_eq!(sink.ssbo_probed_bytes(), 736);
-        let mut rb0 = slices[0].2.clone();
-        let mut rb1 = slices[1].2.clone();
+        let mut rb0 = slices[0].2.to_vec();
+        let mut rb1 = slices[1].2.to_vec();
         rb0[0..4].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         rb1[0..4].copy_from_slice(&0x5566_7788u32.to_le_bytes());
         let mut scratch = super::DrawScratchBuffers::default();
@@ -25000,8 +25199,8 @@ mod tests {
         let adj_acc = super::StageSsboAcc {
             null_slices: Vec::new(),
             slices: vec![
-                (ShaderStage::Fragment, 10, vec![0u8; 16]),
-                (ShaderStage::Fragment, 11, vec![0u8; 16]),
+                (ShaderStage::Fragment, 10, vec![0u8; 16].into()),
+                (ShaderStage::Fragment, 11, vec![0u8; 16].into()),
             ],
             writebacks: vec![
                 super::SsboWritebackEntry {
@@ -25034,8 +25233,8 @@ mod tests {
         let ro_rw_acc = super::StageSsboAcc {
             null_slices: Vec::new(),
             slices: vec![
-                (ShaderStage::Fragment, 10, vec![0u8; 32]),
-                (ShaderStage::Fragment, 11, vec![0u8; 32]),
+                (ShaderStage::Fragment, 10, vec![0u8; 32].into()),
+                (ShaderStage::Fragment, 11, vec![0u8; 32].into()),
             ],
             writebacks: vec![super::SsboWritebackEntry {
                 binding: 11,
@@ -25065,8 +25264,8 @@ mod tests {
         let dual_writable_acc = super::StageSsboAcc {
             null_slices: Vec::new(),
             slices: vec![
-                (ShaderStage::Fragment, 10, vec![0u8; 32]),
-                (ShaderStage::Fragment, 11, vec![0u8; 32]),
+                (ShaderStage::Fragment, 10, vec![0u8; 32].into()),
+                (ShaderStage::Fragment, 11, vec![0u8; 32].into()),
             ],
             writebacks: vec![
                 super::SsboWritebackEntry {
@@ -30941,6 +31140,7 @@ mod tests {
             16,
             &mut bus,
             &mut ssbo_acc,
+            None,
         )
         .unwrap();
         assert_eq!(ssbo_acc.slices.len(), 1);
@@ -31542,8 +31742,8 @@ mod tests {
         let acc = super::StageSsboAcc {
             null_slices: Vec::new(),
             slices: vec![
-                (ShaderStage::Fragment, 40, vec![0u8; 16 * 1024 * 1024]),
-                (ShaderStage::Fragment, 41, vec![0u8; 16 * 1024 * 1024]),
+                (ShaderStage::Fragment, 40, vec![0u8; 16 * 1024 * 1024].into()),
+                (ShaderStage::Fragment, 41, vec![0u8; 16 * 1024 * 1024].into()),
             ],
             writebacks: vec![
                 super::SsboWritebackEntry {

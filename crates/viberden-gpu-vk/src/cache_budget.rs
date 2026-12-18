@@ -1,7 +1,8 @@
-//! Texture cache budget derived from device-local VRAM, and its batched LRU collector.
+//! Texture and buffer cache budgets derived from device-local VRAM, and their batched LRU
+//! collector.
 //!
-//! Thresholds follow Vibeden `texture_cache.h` (`expected` from `device_local_memory`,
-//! `minimum = expected * 3 / 4`). A cache that crosses `expected` collects least-recently-used
+//! Thresholds follow Vibeden `texture_cache.h` / `buffer_cache.h` (`expected` from
+//! `device_local_memory`, floored per cache; `minimum = expected * 3 / 4`). A cache that crosses `expected` collects least-recently-used
 //! entries in one sorted pass until it is back under `minimum`, so a bindless heap that keeps
 //! thousands of textures alive costs one sort per collection instead of a scan per insertion.
 
@@ -9,21 +10,34 @@ const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 /// Vibeden `TARGET_THRESHOLD` (non-legacy build).
 const TARGET_THRESHOLD: u64 = 4 * GIB;
-/// Vibeden `DEFAULT_EXPECTED_MEMORY`: floor, and the budget when the device size is unknown.
+/// Vibeden texture cache `DEFAULT_EXPECTED_MEMORY`: floor, and the budget for an unknown device.
 const DEFAULT_EXPECTED: u64 = GIB + 125 * MIB;
+/// Vibeden buffer cache `DEFAULT_EXPECTED_MEMORY`.
+const DEFAULT_EXPECTED_BUFFERS: u64 = 512 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TextureBudget {
+pub(crate) struct CacheBudget {
     /// Collection starts when the cache would grow past this many bytes.
     pub(crate) expected: u64,
     /// Collection stops once the cache is at or under this many bytes.
     pub(crate) minimum: u64,
 }
 
-impl TextureBudget {
-    /// Budget for a device with `device_local_bytes` of `DEVICE_LOCAL` heap (`0` = unknown).
+impl CacheBudget {
+    /// Texture budget for a device with `device_local_bytes` of `DEVICE_LOCAL` heap (`0` =
+    /// unknown).
     #[must_use]
     pub(crate) const fn from_device_local(device_local_bytes: u64) -> Self {
+        Self::with_floor(device_local_bytes, DEFAULT_EXPECTED)
+    }
+
+    /// Buffer budget (guest storage buffers kept on the device) for the same device.
+    #[must_use]
+    pub(crate) const fn buffers_from_device_local(device_local_bytes: u64) -> Self {
+        Self::with_floor(device_local_bytes, DEFAULT_EXPECTED_BUFFERS)
+    }
+
+    const fn with_floor(device_local_bytes: u64, floor: u64) -> Self {
         let threshold = if device_local_bytes < TARGET_THRESHOLD {
             device_local_bytes
         } else {
@@ -36,11 +50,7 @@ impl TextureBudget {
         } else {
             by_spacing
         };
-        let expected = if fit > DEFAULT_EXPECTED {
-            fit
-        } else {
-            DEFAULT_EXPECTED
-        };
+        let expected = if fit > floor { fit } else { floor };
         Self {
             expected,
             minimum: expected / 4 * 3,
@@ -60,7 +70,7 @@ impl TextureBudget {
 /// caller, so the result can stop short of `minimum` when everything else is in use.
 #[must_use]
 pub(crate) fn collect_lru<K>(
-    budget: TextureBudget,
+    budget: CacheBudget,
     total: u64,
     incoming: u64,
     candidates: impl Iterator<Item = (K, u64, u64)>,
@@ -84,32 +94,36 @@ pub(crate) fn collect_lru<K>(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_EXPECTED, GIB, MIB, TextureBudget, collect_lru};
+    use super::{DEFAULT_EXPECTED, DEFAULT_EXPECTED_BUFFERS, GIB, MIB, CacheBudget, collect_lru};
 
     #[test]
     fn budget_follows_device_local_memory() {
         // 16 GiB: threshold 4 GiB, vacancy 2.4 GiB beats the 1 GiB spacing.
-        let b16 = TextureBudget::from_device_local(16 * GIB);
+        let b16 = CacheBudget::from_device_local(16 * GIB);
         assert_eq!(b16.expected, 16 * GIB - 4 * GIB / 10 * 6);
         assert_eq!(b16.minimum, b16.expected / 4 * 3);
         // 2 GiB: threshold is the device itself; vacancy 1.2 GiB leaves less than the floor.
         assert_eq!(
-            TextureBudget::from_device_local(2 * GIB).expected,
+            CacheBudget::from_device_local(2 * GIB).expected,
             DEFAULT_EXPECTED
         );
         // 3 GiB: vacancy leaves 1.2 GiB, under the 2 GiB spacing, above the floor.
         assert_eq!(
-            TextureBudget::from_device_local(3 * GIB).expected,
+            CacheBudget::from_device_local(3 * GIB).expected,
             3 * GIB - 3 * GIB / 10 * 6
         );
-        // Unknown device size falls back to the Vibeden default.
-        assert_eq!(TextureBudget::from_device_local(0).expected, DEFAULT_EXPECTED);
+        // Unknown device size falls back to the Vibeden defaults.
+        assert_eq!(CacheBudget::from_device_local(0).expected, DEFAULT_EXPECTED);
+        assert_eq!(
+            CacheBudget::buffers_from_device_local(0).expected,
+            DEFAULT_EXPECTED_BUFFERS
+        );
         assert!(DEFAULT_EXPECTED > GIB + 124 * MIB);
     }
 
     #[test]
     fn collection_starts_past_expected_and_stops_at_minimum() {
-        let budget = TextureBudget {
+        let budget = CacheBudget {
             expected: 100,
             minimum: 75,
         };

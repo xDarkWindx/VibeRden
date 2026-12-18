@@ -5,7 +5,7 @@
 //! All `ash::vk::*` handles remain private or `pub(crate)`; every `unsafe` block holds at most
 //! one Vulkan operation with an explicit `// SAFETY:` invariant.
 
-use crate::texture_budget::{TextureBudget, collect_lru};
+use crate::cache_budget::{CacheBudget, collect_lru};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -5117,6 +5117,7 @@ fn prepare_ssbo_descriptors(
     min_ssbo_offset_align: u64,
     host_flags: Mpf,
     transient: &mut DrawTransient,
+    resident_ssbos: &mut ResidentSsboBuffers,
 ) -> Res<Vec<(u32, vk::DescriptorBufferInfo)>> {
     let mut shared_member_map: BTreeMap<(u8, u32), vk::DescriptorBufferInfo> = BTreeMap::new();
     for group in shared_ssbos {
@@ -5161,6 +5162,16 @@ fn prepare_ssbo_descriptors(
         }
         let (data, len_u64) =
             validate_ssbo_upload_slice(ssbos, spec.stage, spec.descriptor_binding)?;
+        if !spec.writable
+            && let Some(buffer) = resident_ssbos.buffer_for(ctx, data, host_flags, transient)?
+        {
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(len_u64);
+            ssbo_infos.push((spec.descriptor_binding, info));
+            continue;
+        }
         let sb = if spec.writable {
             VkBufferEntry::create_readback(ctx, len_u64, BufUse::STORAGE_BUFFER)?
         } else {
@@ -5179,6 +5190,8 @@ fn prepare_ssbo_descriptors(
             .push((spec.descriptor_binding, spec.writable, data.len(), sb));
         ssbo_infos.push((spec.descriptor_binding, info));
     }
+    // The addresses name this draw's request only; a later allocation may reuse them.
+    resident_ssbos.draw_contents.clear();
     Ok(ssbo_infos)
 }
 
@@ -5263,6 +5276,7 @@ fn prepare_descriptors(
     ring: &mut VkUploadStreamRing,
     reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
+    resident_ssbos: &mut ResidentSsboBuffers,
 ) -> Res<Option<vk::DescriptorSet>> {
     let provided = validate_and_index_cbufs(cbufs)?;
     if pipe.cbuf_bindings.is_empty()
@@ -5309,6 +5323,7 @@ fn prepare_descriptors(
         min_ssbo_offset_align,
         host_flags,
         transient,
+        resident_ssbos,
     )?;
 
     let mut image_infos = Vec::with_capacity(pipe.tex2d_bindings.len());
@@ -6118,6 +6133,97 @@ pub(crate) struct DirtySurfaceReadback {
     pub(crate) stencil_bytes: Option<Vec<u8>>,
 }
 
+/// Read-only guest storage buffers kept on the device by content, so a range the guest did not
+/// write is uploaded once instead of once per draw (`SsboBytes::content_id`).
+#[derive(Default)]
+pub(crate) struct ResidentSsboBuffers {
+    /// This draw's slices that name cached content, by `(data address, len)`. The request owning
+    /// those bytes outlives the draw; the map is set before the draw and cleared once its
+    /// descriptors are prepared.
+    draw_contents: HashMap<(usize, usize), u64>,
+    buffers: HashMap<(u64, usize), ResidentSsboBuffer>,
+    total_bytes: u64,
+    seq: u64,
+}
+
+struct ResidentSsboBuffer {
+    entry: VkBufferEntry,
+    last_used: u64,
+}
+
+impl ResidentSsboBuffers {
+    pub(crate) fn note_draw_contents(&mut self, contents: impl IntoIterator<Item = (usize, usize, u64)>) {
+        self.seq = self.seq.saturating_add(1);
+        self.draw_contents.clear();
+        self.draw_contents
+            .extend(contents.into_iter().map(|(addr, len, id)| ((addr, len), id)));
+    }
+
+    /// The device buffer holding `data` when it names cached content, uploading it on first use.
+    /// Buffers collected to make room are destroyed with this draw's transient resources, after
+    /// the GPU work that may still read them.
+    fn buffer_for(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        data: &[u8],
+        host_flags: Mpf,
+        transient: &mut DrawTransient,
+    ) -> Res<Option<vk::Buffer>> {
+        let Some(&content_id) = self.draw_contents.get(&(data.as_ptr() as usize, data.len())) else {
+            return Ok(None);
+        };
+        let key = (content_id, data.len());
+        let seq = self.seq;
+        if let Some(buf) = self.buffers.get_mut(&key) {
+            buf.last_used = seq;
+            return Ok(Some(buf.entry.buffer));
+        }
+        let len = u64::try_from(data.len())
+            .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
+        let budget = CacheBudget::buffers_from_device_local(
+            ctx.handles()
+                .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties)),
+        );
+        for victim in collect_lru(
+            budget,
+            self.total_bytes,
+            len,
+            self.buffers
+                .iter()
+                .filter(|(_, b)| b.last_used != seq)
+                .map(|(k, b)| (*k, b.last_used, b.entry.size_bytes)),
+        ) {
+            if let Some(removed) = self.buffers.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.entry.size_bytes);
+                transient.owned_buffers.push(removed.entry);
+            }
+        }
+        let entry = VkBufferEntry::create(ctx, len, BufUse::STORAGE_BUFFER, host_flags, false)?;
+        if let Err(e) = entry.write_host(ctx, data) {
+            entry.destroy(ctx);
+            return Err(e);
+        }
+        let buffer = entry.buffer;
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.buffers.insert(
+            key,
+            ResidentSsboBuffer {
+                entry,
+                last_used: seq,
+            },
+        );
+        Ok(Some(buffer))
+    }
+
+    fn destroy(&mut self, ctx: &VkHeadlessContext) {
+        for (_, buf) in self.buffers.drain() {
+            buf.entry.destroy(ctx);
+        }
+        self.draw_contents.clear();
+        self.total_bytes = 0;
+    }
+}
+
 struct ResidentTextureEntry {
     image: ResidentTextureImage,
     last_used: u64,
@@ -6306,6 +6412,7 @@ pub struct Maxwell3dVkSession {
     bindless_heap_writes: u64,
     bindless_heap_flushes: u64,
     resident_textures: HashMap<ResidentTextureKey, ResidentTextureEntry>,
+    pub(crate) resident_ssbos: ResidentSsboBuffers,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_surfaces: ResidentSurfaceTable,
@@ -6554,6 +6661,7 @@ impl Maxwell3dVkSession {
             bindless_heap_writes: 0,
             bindless_heap_flushes: 0,
             resident_textures: HashMap::new(),
+            resident_ssbos: ResidentSsboBuffers::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_surfaces: ResidentSurfaceTable::default(),
@@ -7217,7 +7325,7 @@ impl Maxwell3dVkSession {
         // The budget follows the device's DEVICE_LOCAL heaps (Vibeden texture cache thresholds):
         // a bindless heap keeps thousands of textures alive, and a fixed cap below that set makes
         // every frame re-upload all of them.
-        let budget = TextureBudget::from_device_local(self.device_local_bytes());
+        let budget = CacheBudget::from_device_local(self.device_local_bytes());
         let total = u64::try_from(self.resident_texture_bytes).unwrap_or(u64::MAX);
         let incoming = u64::try_from(incoming_bytes).unwrap_or(u64::MAX);
         if !budget.needs_collection(total, incoming) {
@@ -9357,6 +9465,7 @@ impl Maxwell3dVkSession {
             ring,
             reusable_pool,
             transient,
+            &mut self.resident_ssbos,
         )
     }
 
@@ -10046,6 +10155,7 @@ impl Maxwell3dVkSession {
             ring,
             reusable_pool,
             transient,
+            &mut self.resident_ssbos,
         )
     }
 
@@ -12456,6 +12566,7 @@ impl Maxwell3dVkSession {
                 ring,
                 reusable_pool,
                 transient,
+                &mut self.resident_ssbos,
             )?
         } else {
             None
@@ -13605,6 +13716,7 @@ impl Maxwell3dVkSession {
         for (_, entry) in std::mem::take(&mut self.resident_textures) {
             entry.image.destroy(dev);
         }
+        self.resident_ssbos.destroy(ctx);
         self.resident_texture_bytes = 0;
         self.resident_surfaces.destroy(dev);
         for (_, entry) in std::mem::take(&mut self.sampler_cache) {

@@ -5,6 +5,7 @@
 //! cached `VkPipeline`s, and writes back modified SSBO byte spans and writable 2D storage images
 //! to guest GPU memory with fail-closed validation.
 
+use crate::maxwell_3d_sink::SsboBytes;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1721,7 +1722,7 @@ struct ComputeSharedSsboGroup {
 
 #[derive(Debug, PartialEq)]
 struct FetchedComputeSsbos {
-    ssbos: Vec<(u32, Vec<u8>, bool)>,
+    ssbos: Vec<(u32, SsboBytes, bool)>,
     shared_groups: Vec<ComputeSharedSsboGroup>,
     writebacks: Vec<SsboWritebackEntry>,
     ranges: Vec<(GpuVAddrRange, bool)>,
@@ -1797,7 +1798,7 @@ fn coalesce_overlapping_compute_ssbos_diag(
         .into_iter()
         .map(|wb| (wb.binding, wb))
         .collect();
-    let mut slices_opt: Vec<Option<(ShaderStage, u32, Vec<u8>)>> =
+    let mut slices_opt: Vec<Option<(ShaderStage, u32, SsboBytes)>> =
         acc.slices.into_iter().map(Some).collect();
     let mut out_ssbos = Vec::new();
     let mut shared_groups = Vec::new();
@@ -1981,7 +1982,7 @@ struct WorkerDispatchReq {
     spirv: Vec<u32>,
     grid: [u32; 3],
     ubos: Vec<(u32, Vec<u8>)>,
-    ssbos: Vec<(u32, Vec<u8>, bool)>,
+    ssbos: Vec<(u32, SsboBytes, bool)>,
     shared_ssbos: Vec<ComputeSharedSsboGroup>,
     storage_images: Vec<ComputeStorageImageReq>,
     sampled_textures: Vec<ComputeSampledTextureReq>,
@@ -5996,7 +5997,7 @@ mod tests {
         // 1) Overlapping RW (binding 11 at +256) + RO (binding 10 at +0) + RW (binding 14 at +320)
         //    -> coalesced into 1 shared group, `readback_binding = 11` (first writable, NOT 14!).
         let mut acc = StageSsboAcc::default();
-        acc.slices.push((ShaderStage::Compute, 11, vec![0xAA; 256]));
+        acc.slices.push((ShaderStage::Compute, 11, vec![0xAA; 256].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(base_va + 256), ByteLen::new(256)).unwrap(),
             true,
@@ -6007,12 +6008,12 @@ mod tests {
             sub_offset: 4,
             upload_logical: vec![0xAA; 252],
         });
-        acc.slices.push((ShaderStage::Compute, 10, vec![0xAA; 320]));
+        acc.slices.push((ShaderStage::Compute, 10, vec![0xAA; 320].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(base_va), ByteLen::new(320)).unwrap(),
             false,
         ));
-        acc.slices.push((ShaderStage::Compute, 14, vec![0xAA; 192]));
+        acc.slices.push((ShaderStage::Compute, 14, vec![0xAA; 192].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(base_va + 320), ByteLen::new(192)).unwrap(),
             true,
@@ -6024,18 +6025,18 @@ mod tests {
             upload_logical: vec![0xAA; 192],
         });
         // 2) Two overlapping RO-only SSBOs at `ro_va` -> NOT coalesced (stay individual).
-        acc.slices.push((ShaderStage::Compute, 12, vec![0; 256]));
+        acc.slices.push((ShaderStage::Compute, 12, vec![0; 256].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(ro_va), ByteLen::new(256)).unwrap(),
             false,
         ));
-        acc.slices.push((ShaderStage::Compute, 13, vec![0; 128]));
+        acc.slices.push((ShaderStage::Compute, 13, vec![0; 128].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(ro_va + 64), ByteLen::new(128)).unwrap(),
             false,
         ));
         // 3) Two adjacent non-overlapping writable SSBOs (`start == last.end`) -> NOT coalesced!
-        acc.slices.push((ShaderStage::Compute, 15, vec![0; 256]));
+        acc.slices.push((ShaderStage::Compute, 15, vec![0; 256].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(adj_va), ByteLen::new(256)).unwrap(),
             true,
@@ -6046,7 +6047,7 @@ mod tests {
             sub_offset: 0,
             upload_logical: vec![0; 256],
         });
-        acc.slices.push((ShaderStage::Compute, 16, vec![0; 256]));
+        acc.slices.push((ShaderStage::Compute, 16, vec![0; 256].into()));
         acc.ranges.push((
             GpuVAddrRange::new(GpuVAddr::new(adj_va + 256), ByteLen::new(256)).unwrap(),
             true,
@@ -6563,8 +6564,8 @@ mod tests {
         let acc = StageSsboAcc {
             null_slices: Vec::new(),
             slices: vec![
-                (ShaderStage::Compute, 32, vec![0u8; 16 * 1024 * 1024]),
-                (ShaderStage::Compute, 33, vec![0u8; 16 * 1024 * 1024]),
+                (ShaderStage::Compute, 32, vec![0u8; 16 * 1024 * 1024].into()),
+                (ShaderStage::Compute, 33, vec![0u8; 16 * 1024 * 1024].into()),
             ],
             writebacks: vec![
                 SsboWritebackEntry {

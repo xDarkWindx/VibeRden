@@ -25,7 +25,7 @@ pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
 pub(crate) mod swapchain;
-pub(crate) mod texture_budget;
+pub(crate) mod cache_budget;
 #[cfg(windows)]
 pub(crate) mod win32_headless;
 pub mod window_presenter;

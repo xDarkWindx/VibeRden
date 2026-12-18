@@ -8268,12 +8268,12 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
     }
 }
 
-const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
+const fn stop_exit_marker(reason: StopReason) -> ExitMarker {
     match reason {
-        StopReason::ProcessExited
-        | StopReason::AllThreadsExited
-        | StopReason::QuitRequested
-        | StopReason::AppletExit => ExitCode::SUCCESS,
+        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::AppletExit => {
+            ExitMarker::Clean
+        }
+        StopReason::QuitRequested => ExitMarker::QuitRequested,
         StopReason::StepLimitReached
         | StopReason::GuestBreak(_)
         | StopReason::UnimplementedSvc { .. }
@@ -8284,7 +8284,7 @@ const fn stop_reason_exit_code(reason: StopReason) -> ExitCode {
         | StopReason::UnsupportedInstruction { .. }
         | StopReason::InternalFault(_)
         | StopReason::Interrupted(_)
-        | StopReason::GuestFatal { .. } => ExitCode::FAILURE,
+        | StopReason::GuestFatal { .. } => ExitMarker::Unclean,
     }
 }
 
@@ -9805,10 +9805,7 @@ fn compute_run_health_summary(
     selection: viberden_policy::LogSelection,
     build_benchmark_clean: bool,
 ) -> HealthSummary {
-    let clean_exit = matches!(
-        report.stop_reason,
-        StopReason::ProcessExited | StopReason::AllThreadsExited | StopReason::AppletExit
-    );
+    let marker = stop_exit_marker(report.stop_reason);
     let unmapped_faults = u64::from(matches!(report.stop_reason, StopReason::MemoryFault { .. }));
     let gpu_device_errors: u64 = gpu_exec_diag
         .exec_errors
@@ -9818,7 +9815,9 @@ fn compute_run_health_summary(
     let svc_breaks = u64::try_from(report.break_events.len()).unwrap_or(u64::MAX);
     let benchmark_valid = build_benchmark_clean
         && !gpu_exec_diag.vk_validation
-        && clean_exit
+        && marker != ExitMarker::Unclean
+        && gpu_exec_diag.texture_verify_mismatches == 0
+        && gpu_exec_diag.rt_verify_mismatches == 0
         && svc_breaks == 0
         && unmapped_faults == 0
         && gpu_device_errors == 0
@@ -9832,13 +9831,7 @@ fn compute_run_health_summary(
             .texture_verify_mismatches
             .saturating_add(gpu_exec_diag.rt_verify_mismatches),
         benchmark_valid,
-        exit_marker: Some(if matches!(report.stop_reason, StopReason::QuitRequested) {
-            ExitMarker::QuitRequested
-        } else if clean_exit {
-            ExitMarker::Clean
-        } else {
-            ExitMarker::Unclean
-        }),
+        exit_marker: Some(marker),
     }
 }
 
@@ -10878,7 +10871,7 @@ fn finish_run_session_artifacts(
             summary.build_benchmark_clean,
         );
         apply_frame_stream_benchmark_gate(&mut health, args.log.frame_tcp.is_some());
-        if health.exit_marker != Some(ExitMarker::Clean) {
+        if health.exit_marker == Some(ExitMarker::Unclean) {
             writer.record_critical_error("stop", &stop_reason_label(summary.report.stop_reason))?;
             write_unclean_crash_diagnostics(&mut writer, summary)?;
         }
@@ -11696,6 +11689,9 @@ fn run_guest_image_with_meta(
         sd_fs,
     );
 
+    // A control request (e.g. RenderDoc) can invalidate an otherwise clean run.
+    // Read after shutdown so even the last accepted request is accounted for.
+    let live_health = control_ctx.as_ref().map(|ctrl| Arc::clone(&ctrl.live));
     let control_err = shutdown_control_and_log_error(control_ctx, session_log.as_ref());
     let swapchain_summary = if args.log.present_hwnd.is_some()
         && let Some(input_arc) = live_input_summary.as_ref()
@@ -11733,14 +11729,19 @@ fn run_guest_image_with_meta(
             report: &report,
             gpu_exec_diag: &gpu_exec_diag,
             elapsed_s: run_started.elapsed().as_secs_f64(),
-            build_benchmark_clean: build_info.is_benchmark_clean(),
+            build_benchmark_clean: build_info.is_benchmark_clean()
+                && control_err.is_none()
+                && live_health.is_none_or(|live| live.benchmark_valid.load(Ordering::Acquire)),
             swapchain_present: swapchain_summary.as_ref().map(|(s, d)| (s, *d)),
         },
     )?;
     if let Some(ctrl_msg) = control_err {
         return Err(ctrl_msg);
     }
-    let exit_code = stop_reason_exit_code(report.stop_reason);
+    let exit_code = match stop_exit_marker(report.stop_reason) {
+        ExitMarker::Clean | ExitMarker::QuitRequested => ExitCode::SUCCESS,
+        ExitMarker::Unclean => ExitCode::FAILURE,
+    };
     let text = format_final_run_output(
         args,
         resolved,
@@ -19121,6 +19122,19 @@ mod tests {
         let mismatch_health =
             super::compute_run_health_summary(&clean_report, &mismatch_diag, ok_sel, true);
         assert_eq!(mismatch_health.verify_mismatches, 3);
+        assert!(!mismatch_health.benchmark_valid);
+        let mut quit = clean_report.clone();
+        quit.stop_reason = StopReason::QuitRequested;
+        let requested = super::compute_run_health_summary(&quit, &clean_diag, ok_sel, true);
+        assert_eq!(
+            requested.exit_marker,
+            Some(super::ExitMarker::QuitRequested)
+        );
+        assert!(requested.benchmark_valid);
+        assert!(!super::compute_run_health_summary(&quit, &err_diag, ok_sel, true).benchmark_valid);
+        assert!(
+            !super::compute_run_health_summary(&quit, &clean_diag, ok_sel, false).benchmark_valid
+        );
 
         let full_sel = viberden_policy::parse_stats_spec("full").unwrap();
         assert!(

@@ -1924,6 +1924,15 @@ Um present não certifica imagem correta. Relacionar a primeira diferença aos r
 
 O núcleo não sabe que existe Qt nem `winit`. Toda interação externa passa por `viberden-control`:
 
+**Partida do jogador no Windows.** O clique e `viberden-gui --run` selecionam a mesma entrada
+da biblioteca e passam por `VibeRdenApp::launch_game_at` (update, perfil e mods). A GUI transmite
+`GuiSettings` e `RuntimeSettings` por valor ao processo filho (`run --config-stdin`, dois registros
+KV UTF-8 terminados em NUL, limitados individualmente a 64 KiB, EOF depois do segundo).
+`apply_persisted_config_to_run` aplica tanto esse estado como os arquivos da CLI direta, preservando
+opções explícitas. A GUI fornece o destino, a entrada e as saídas de diagnóstico. O FPS exibido
+vem de `LiveTelemetry` e a imagem visível da janela Vulkan. Headless recicla buffers sem apresentar.
+`--frame-tcp` lê pixels de volta. Nenhum dos dois valida FPS ou imagem da janela.
+
 ### 11.1 Superfície de controle (`viberden-control`)
 Exposta como API Rust limpa, com ponte C opcional (para acoplar in-process ao launcher Qt) e
 servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):

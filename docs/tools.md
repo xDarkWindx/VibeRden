@@ -265,7 +265,7 @@ na ordem `VIBERDEN_USER_DIR` → `<exe_dir>/user` (modo portátil, se existir) �
 (Windows) / `$XDG_DATA_HOME/viberden` ou `$HOME/.local/share/viberden` (Unix). `viberden-cli run` lê
 `viberden-gui.cfg` e `viberden-runtime.cfg` (além de `<user_root>/sdmc`, se existir) com precedência
 estrita `CLI / VIBERDEN_POLICY / VIBERDEN_STATS` → arquivos persistidos → defaults; `--no-config`
-desabilita a leitura de arquivos (usado pela GUI filha e por testes herméticos). Sem config nem `--sd-dir`,
+ignora a configuração persistida para testes herméticos. A GUI envia o estado da partida por `--config-stdin`. Sem config nem `--sd-dir`,
 a CLI headless usa `MemorySdFs` em memória.
 
 ### 8.1 Como rodar o `amberlith` (`amberlith.nro`)
@@ -338,6 +338,25 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   O `.rdc` cobre só o motor 3D: 2D e compute usam dispositivos Vulkan próprios e ficam de fora.
   O RenderDoc abre a porta TCP 38920 em todas as interfaces; uma regra de firewall que bloqueie a entrada
   em 38920-38927 evita o aviso do Windows a cada execução e não afeta a captura.
+- [`tools/windows/run_games.py`](../tools/windows/run_games.py) abre a mesma entrada da biblioteca
+  que o jogador, com update, perfil, mods e janela Vulkan. Use a mesma pasta de build, raiz de usuário
+  e ambiente. Para um par controlado na raiz do repositório, execute em ordem
+
+  ```powershell
+  .\tools\windows\viberden.ps1 gui -NoLaunch
+  python -I tools/windows/run_games.py --gui target/release/viberden-gui.exe --out E:/Temp/vr-runs "nome=<caminho da entrada>"
+  ```
+
+  A captura padrão usa Pillow e exige desktop Windows interativo, viewport desobstruído em primeiro
+  plano. Para medir use `--fps-only` (sem screenshots). `gui.out` contém amostras do FPS instantâneo
+  da interface e o pipe para `python -I tools/debug-server/ctl.py --pipe <pipe> status`, entrada,
+  captura e demais comandos. `--present-only` solicita uma recaptura que pode reapresentar o quadro.
+  Esse PNG não comprova o que o jogador viu. Ambas as opções dispensam Pillow.
+  Confira no `run.log` build, políticas, display, update, mods e `present_path=win32-swapchain`.
+  Altere só a opção em teste (por exemplo `--policy gpu_residency=verify`). O lote para na primeira
+  falha. Argumentos após \`--\` seguem para a CLI da partida, por exemplo \`-- --vsync fifo\` ou
+  \`-- --allow-read-mem\` para inspeção explícita. Para investigar com instrumentação que invalida medições, use diretamente
+  `viberden-gui --run <entrada> --run-log <log>` e o pipe anunciado em stdout.
 - [`tools/diagsession-json/`](../tools/diagsession-json/README.md): perfil de CPU (`.etl` ou
   `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
 - [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das

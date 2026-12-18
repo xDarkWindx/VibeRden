@@ -1,7 +1,7 @@
 # Image bugs of the remaining title-screen games (handoff)
 
-Captures: `python -I tools/windows/run_games.py --cli <abs viberden-cli.exe> --keys <prod.keys> --out <dir> ...`;
-RenderDoc: run the CLI with `ENABLE_VULKAN_RENDERDOC_CAPTURE=1 --control-pipe \\.\pipe\<name>`, then
+Captures: `python -I tools/windows/run_games.py --gui <abs viberden-gui.exe> --out <dir> "name=<library-entry-path>"`;
+RenderDoc: launch the GUI with `ENABLE_VULKAN_RENDERDOC_CAPTURE=1`, `--run <entry> --run-log <log>` and use the printed pipe with
 `tools/renderdoc/rdc.py capture|actions|draw|history|script`.
 
 ## Broforce (`010060A00B53C000`) — resolved

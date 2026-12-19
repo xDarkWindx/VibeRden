@@ -164,8 +164,18 @@ def cmd_walk(replay, job, result):
                 break
             vp = info['viewport']
             src = replay.texture(info['reads'][0]['resource'])
-            x = int((x - vp[0]) / vp[2] * src.width)
-            y = int((y - vp[1]) / vp[3] * src.height)
+            # A negative viewport height (y-flip) still maps through the same ratio; a point the
+            # viewport does not cover has no source texel, so stop instead of passing it on.
+            if vp[2] == 0 or vp[3] == 0:
+                chain[-1]['stop'] = 'empty viewport'
+                break
+            fx = (x - vp[0]) / vp[2]
+            fy = (y - vp[1]) / vp[3]
+            if not (0 <= fx < 1 and 0 <= fy < 1):
+                chain[-1]['stop'] = 'point outside the viewport (%.3f, %.3f)' % (fx, fy)
+                break
+            x = int(fx * src.width)
+            y = int(fy * src.height)
             name = info['reads'][0]['resource']
         chains['%d,%d' % (x0, y0)] = chain
     result['walk'] = chains

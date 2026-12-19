@@ -7670,6 +7670,14 @@ pub struct Maxwell3dVkSession {
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
+    gpu_prof_pool: vk::QueryPool,
+    gpu_prof_period_ns: f64,
+    gpu_prof_next: u32,
+    gpu_prof_entries: Vec<(u32, String)>,
+    cp_dirty_surfaces: HashSet<ResidentSurfaceKey>,
+    cp_dirty_ssbos: HashSet<u64>,
+    cp_dirty_any_inline: bool,
+    gfx_wrote_general_surface: bool,
     pool: PipelineCompilePool,
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
@@ -7933,6 +7941,14 @@ impl Maxwell3dVkSession {
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
+            gpu_prof_pool: vk::QueryPool::null(),
+            gpu_prof_period_ns: 0.0,
+            gpu_prof_next: 0,
+            gpu_prof_entries: Vec::new(),
+            cp_dirty_surfaces: HashSet::new(),
+            cp_dirty_ssbos: HashSet::new(),
+            cp_dirty_any_inline: false,
+            gfx_wrote_general_surface: false,
             pool,
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
@@ -9561,7 +9577,59 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(u64::MAX);
         }
+        self.flush_gpu_prof_timestamps();
         Ok(())
+    }
+
+    fn flush_gpu_prof_timestamps(&mut self) {
+        if self.gpu_prof_entries.is_empty() || self.gpu_prof_pool == vk::QueryPool::null() {
+            return;
+        }
+        let Some(ctx) = self.context.as_ref() else {
+            self.gpu_prof_entries.clear();
+            self.gpu_prof_next = 0;
+            return;
+        };
+        let Ok((_, dev)) = dev_handles(ctx) else {
+            self.gpu_prof_entries.clear();
+            self.gpu_prof_next = 0;
+            return;
+        };
+        let count = self.gpu_prof_next as usize;
+        let mut results = vec![0u64; count];
+        // SAFETY: Caller waited for GPU completion; `count <= 2048`.
+        let ok = unsafe {
+            dev.get_query_pool_results(
+                self.gpu_prof_pool,
+                0,
+                &mut results,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        };
+        let log_path = std::env::var_os("VIBERDEN_GPU_PROFILE_LOG")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("viberden_gpu_profile.log"));
+        if ok.is_ok()
+            && let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+        {
+            use std::io::Write as _;
+            let period = self.gpu_prof_period_ns;
+            let sub_n = self.perf.vk_submits.load(Ordering::Relaxed);
+            for (q, label) in self.gpu_prof_entries.drain(..) {
+                let qi = q as usize;
+                if qi + 1 < results.len() {
+                    let dt_ms =
+                        (results[qi + 1].saturating_sub(results[qi]) as f64 * period) / 1_000_000.0;
+                    let _ = writeln!(f, "sub={sub_n} gpu={dt_ms:.3}ms {label}");
+                }
+            }
+        } else {
+            self.gpu_prof_entries.clear();
+        }
+        self.gpu_prof_next = 0;
     }
 
     pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
@@ -9677,9 +9745,70 @@ impl Maxwell3dVkSession {
         true
     }
 
+    fn flush_pending_cp_barriers(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        dst_stage: Stg,
+        dst_access: Acc,
+    ) {
+        let has_cp = !self.cp_dirty_surfaces.is_empty()
+            || !self.cp_dirty_ssbos.is_empty()
+            || self.cp_dirty_any_inline;
+        if !has_cp && !self.gfx_wrote_general_surface {
+            return;
+        }
+        let mut src_stage = Stg::empty();
+        if has_cp {
+            src_stage = src_stage.bitor(Stg::COMPUTE_SHADER);
+        }
+        if self.gfx_wrote_general_surface {
+            src_stage = src_stage.bitor(Stg::ALL_GRAPHICS);
+        }
+        let mem_bar = vk::MemoryBarrier::default()
+            .src_access_mask(Acc::SHADER_WRITE)
+            .dst_access_mask(dst_access);
+        // SAFETY: `cb` is recording outside any render pass.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&mem_bar),
+                &[],
+                &[],
+            );
+        }
+        self.cp_dirty_surfaces.clear();
+        self.cp_dirty_ssbos.clear();
+        self.cp_dirty_any_inline = false;
+        self.gfx_wrote_general_surface = false;
+    }
+
+    fn flush_pending_cp_barriers_all(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        let dst_access = Acc::HOST_READ
+            .bitor(Acc::TRANSFER_READ)
+            .bitor(Acc::TRANSFER_WRITE)
+            .bitor(Acc::SHADER_READ)
+            .bitor(Acc::SHADER_WRITE)
+            .bitor(Acc::VERTEX_ATTRIBUTE_READ)
+            .bitor(Acc::INDEX_READ)
+            .bitor(Acc::UNIFORM_READ)
+            .bitor(Acc::COLOR_ATTACHMENT_READ)
+            .bitor(Acc::COLOR_ATTACHMENT_WRITE)
+            .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_READ)
+            .bitor(Acc::DEPTH_STENCIL_ATTACHMENT_WRITE);
+        self.flush_pending_cp_barriers(dev, cb, Stg::ALL_COMMANDS, dst_access);
+    }
+
     fn submit_async(&mut self, cb: vk::CommandBuffer) -> Res<GpuFenceSeq> {
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
+        let dev = dev.clone();
+        let queue = h.queue;
+        let timeline_semaphore = h.timeline_semaphore;
+        self.flush_pending_cp_barriers_all(&dev, cb);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let next_val = self
@@ -9689,15 +9818,15 @@ impl Maxwell3dVkSession {
             .ok_or(E::FenceExhausted)?;
         let next_fence = GpuFenceSeq::new(next_val);
         let vals = [next_fence.get()];
-        let sems = [h.timeline_semaphore];
+        let sems = [timeline_semaphore];
         let cbs = [cb];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
         let sub = vk::SubmitInfo::default()
             .command_buffers(&cbs)
             .signal_semaphores(&sems)
             .push_next(&mut tl);
-        // SAFETY: `cb` is executable and `h.timeline_semaphore` belongs to `dev`.
-        unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
+        // SAFETY: `cb` is executable and `timeline_semaphore` belongs to `dev`.
+        unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
@@ -9708,6 +9837,10 @@ impl Maxwell3dVkSession {
         let t0 = Instant::now();
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (h, dev) = dev_handles(ctx)?;
+        let dev = dev.clone();
+        let queue = h.queue;
+        let timeline_semaphore = h.timeline_semaphore;
+        self.flush_pending_cp_barriers_all(&dev, cb);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let next_val = self
@@ -9717,21 +9850,24 @@ impl Maxwell3dVkSession {
             .ok_or(E::FenceExhausted)?;
         let next_fence = GpuFenceSeq::new(next_val);
         let vals = [next_fence.get()];
-        let sems = [h.timeline_semaphore];
+        let sems = [timeline_semaphore];
         let cbs = [cb];
         let mut tl = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
         let sub = vk::SubmitInfo::default()
             .command_buffers(&cbs)
             .signal_semaphores(&sems)
             .push_next(&mut tl);
-        // SAFETY: `cb` is executable and `h.timeline_semaphore` belongs to `dev`.
-        unsafe { dev.queue_submit(h.queue, &[sub], vk::Fence::null()) }
+        // SAFETY: `cb` is executable and `timeline_semaphore` belongs to `dev`.
+        unsafe { dev.queue_submit(queue, &[sub], vk::Fence::null()) }
             .map_err(|e| vk_err("vkQueueSubmit", e))?;
         self.fence_seq = next_fence;
-        let res = wait_timeline_semaphore_raw(dev, h.timeline_semaphore, next_fence)
+        let res = wait_timeline_semaphore_raw(&dev, timeline_semaphore, next_fence)
             .map_err(|e| vk_err("vkWaitSemaphores", e));
         self.perf.vk_submits.fetch_add(1, Ordering::Relaxed);
         Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+        if res.is_ok() {
+            self.flush_gpu_prof_timestamps();
+        }
         res
     }
 
@@ -13361,25 +13497,34 @@ impl Maxwell3dVkSession {
                 .saturating_mul(u64::from(key.bpp_bytes)),
         )
         .unwrap_or(usize::MAX);
-        let supports_storage = self.cached_format_supports_storage(vk_format)?;
+        let storage_alias_fmt =
+            crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format);
+        let supports_storage = self.cached_format_supports_storage(storage_alias_fmt)?;
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
             .bitor(vk::ImageUsageFlags::TRANSFER_DST)
             .bitor(vk::ImageUsageFlags::SAMPLED);
+        let mut extra_flags = vk::ImageCreateFlags::empty();
         if supports_storage {
             usage = usage.bitor(vk::ImageUsageFlags::STORAGE);
+            if storage_alias_fmt != vk_format {
+                extra_flags = extra_flags.bitor(vk::ImageCreateFlags::EXTENDED_USAGE);
+            }
         }
         let compat = compatible_formats_for(vk_format);
         let (image, memory) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            create_2d_image_mutable_with_formats(
+            crate::resources::create_2d_mip_array_image_mutable_with_flags(
                 ctx,
                 key.width,
                 key.height,
+                1,
+                key.array_layers.max(1),
                 vk_format,
                 compat,
                 key.sample_count.to_vk(),
                 usage,
+                extra_flags,
             )?
         };
         let image_id = self.resident_surfaces.allocate_image_id();
@@ -13698,6 +13843,12 @@ impl Maxwell3dVkSession {
         };
 
         let cb = self.acquire_batched_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let dev = dev.clone();
+            self.flush_pending_cp_barriers_all(&dev, cb);
+        }
         let rec_res = (|| -> Res<()> {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
@@ -14754,6 +14905,12 @@ impl Maxwell3dVkSession {
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
+            let dev = dev.clone();
+            self.flush_pending_cp_barriers_all(&dev, cb);
+        }
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
 
             // 0. Apply incremental GPU-timeline SSBO buffer patches before any draw reads them.
             if !ssbo_patch_copies.is_empty() {
@@ -14978,6 +15135,7 @@ impl Maxwell3dVkSession {
                     Lay::GENERAL,
                 );
                 entry.current_layout = Lay::GENERAL;
+                self.gfx_wrote_general_surface = true;
             }
 
             // 2. Upload normal textures.
@@ -15762,6 +15920,12 @@ impl Maxwell3dVkSession {
         };
 
         let cb = self.acquire_batched_command_buffer()?;
+        {
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let (_, dev) = dev_handles(ctx)?;
+            let dev = dev.clone();
+            self.flush_pending_cp_barriers_all(&dev, cb);
+        }
         let rec_res = (|| -> Res<()> {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
@@ -16500,6 +16664,16 @@ impl Maxwell3dVkSession {
             bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
             uses_bindless_heap: req.uses_bindless_heap,
         };
+        let pipe_hash_u64 = u64::from_le_bytes([
+            pipe_key.spirv_hash[0],
+            pipe_key.spirv_hash[1],
+            pipe_key.spirv_hash[2],
+            pipe_key.spirv_hash[3],
+            pipe_key.spirv_hash[4],
+            pipe_key.spirv_hash[5],
+            pipe_key.spirv_hash[6],
+            pipe_key.spirv_hash[7],
+        ]);
         let (set_layout, pipeline_layout, pipeline) =
             if let Some(entry) = self.compute_state.pipelines.get(&pipe_key) {
                 (entry.set_layout, entry.pipeline_layout, entry.pipeline)
@@ -17322,6 +17496,49 @@ impl Maxwell3dVkSession {
 
         let cb = self.acquire_batched_command_buffer()?;
         {
+            // Hazard-tracked compute barrier: emit COMPUTE->COMPUTE|TRANSFER only when this
+            // dispatch reads or writes a surface/SSBO dirtied by an earlier compute dispatch
+            // (or binds the bindless heap while a compute-written surface is pending).
+            let cp_hazard = self.cp_dirty_any_inline
+                || self.gfx_wrote_general_surface
+                || (heap_set.is_some() && !self.cp_dirty_surfaces.is_empty())
+                || (!self.cp_dirty_surfaces.is_empty()
+                    && (resident_storage_views
+                        .iter()
+                        .any(|(_, k, _, _)| self.cp_dirty_surfaces.contains(k))
+                        || resident_sampled_views
+                            .iter()
+                            .any(|(_, k, _, _, _, _)| self.cp_dirty_surfaces.contains(k))
+                        || cp_mip_chain_copies
+                            .iter()
+                            .any(|(k, ..)| self.cp_dirty_surfaces.contains(k))))
+                || (!self.cp_dirty_ssbos.is_empty()
+                    && (req.ssbos.iter().any(|(_, s, _)| {
+                        matches!(
+                            s,
+                            ResidentComputeSsboSlice::Resident { content_id, .. }
+                                if self.cp_dirty_ssbos.contains(content_id)
+                        )
+                    }) || req.shared_ssbos.iter().any(|g| {
+                        g.resident
+                            .is_some_and(|m| self.cp_dirty_ssbos.contains(&m.content_id))
+                    })));
+            if cp_hazard {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                let dev = dev.clone();
+                self.flush_pending_cp_barriers(
+                    &dev,
+                    cb,
+                    Stg::COMPUTE_SHADER.bitor(Stg::TRANSFER),
+                    Acc::SHADER_READ
+                        .bitor(Acc::SHADER_WRITE)
+                        .bitor(Acc::TRANSFER_READ)
+                        .bitor(Acc::TRANSFER_WRITE),
+                );
+            }
+        }
+        {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
 
@@ -17437,22 +17654,25 @@ impl Maxwell3dVkSession {
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
 
-            // Transition resident VRAM storage images into `GENERAL` (synchronizing prior 3D/transfer writes).
+            // Transition resident VRAM storage images into `GENERAL` only on layout change;
+            // same-layout compute-to-compute hazards are handled by `cp_dirty_surfaces` above.
             for (_, surface_key, _, _) in &resident_storage_views {
                 let entry = self
                     .resident_surfaces
                     .get_mut(surface_key)
                     .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier_layers(
-                    dev,
-                    cb,
-                    entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    entry.key.array_layers.max(1),
-                    entry.current_layout,
-                    Lay::GENERAL,
-                );
-                entry.current_layout = Lay::GENERAL;
+                if entry.current_layout != Lay::GENERAL {
+                    cmd_resident_surface_barrier_layers(
+                        dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.key.array_layers.max(1),
+                        entry.current_layout,
+                        Lay::GENERAL,
+                    );
+                    entry.current_layout = Lay::GENERAL;
+                }
             }
 
             // Assemble any multi-mip 2D / 6-face cubemap resident sampled textures GPU-to-GPU.
@@ -17703,36 +17923,95 @@ impl Maxwell3dVkSession {
                     heap.mark_pending_used();
                 }
             }
+            // Optional hardware GPU timestamp profiling (`VIBERDEN_GPU_PROFILE=1`, 2-frame window).
+            static GPU_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let sub_now = self.perf.vk_submits.load(Ordering::Relaxed);
+            let prof_q: Option<u32> = if *GPU_PROF_ON
+                .get_or_init(|| std::env::var_os("VIBERDEN_GPU_PROFILE").is_some())
+                && (1285..1315).contains(&sub_now)
+                && self.gpu_prof_next + 2 <= 2048
+            {
+                if self.gpu_prof_pool == vk::QueryPool::null() {
+                    let qp_info = vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(2048);
+                    // SAFETY: `dev` is live.
+                    if let Ok(qp) = unsafe { dev.create_query_pool(&qp_info, None) } {
+                        self.gpu_prof_pool = qp;
+                        let (h, _) = dev_handles(ctx)?;
+                        // SAFETY: `h.instance` and `h.physical_device` are live.
+                        let props = unsafe {
+                            h.instance.get_physical_device_properties(h.physical_device)
+                        };
+                        self.gpu_prof_period_ns = f64::from(props.limits.timestamp_period);
+                    }
+                }
+                if self.gpu_prof_pool != vk::QueryPool::null() {
+                    let q = self.gpu_prof_next;
+                    self.gpu_prof_next += 2;
+                    // SAFETY: `cb` is recording outside any render pass and `q + 2 <= 2048`.
+                    unsafe {
+                        dev.cmd_reset_query_pool(cb, self.gpu_prof_pool, q, 2);
+                        dev.cmd_write_timestamp(
+                            cb,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            self.gpu_prof_pool,
+                            q,
+                        );
+                    }
+                    let simg_info = if let Some(im) = inline_storage_imgs.first() {
+                        format!(
+                            "inline_simg={}x{}x{}x{} bytes={} wr={}",
+                            im.width, im.height, im.depth, im.array_layers, im.byte_len, im.writable
+                        )
+                    } else {
+                        String::new()
+                    };
+                    self.gpu_prof_entries.push((
+                        q,
+                        format!(
+                            "CP hash={pipe_hash_u64:#018x} grid={:?} spv_w={} ssbo={} rsimg={} {simg_info}",
+                            req.grid,
+                            req.spirv.len(),
+                            ssbo_descs.len(),
+                            resident_storage_views.len(),
+                        ),
+                    ));
+                    Some(q)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             // SAFETY: Grid dimensions were validated against compute limits.
             unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };
 
-            // Make compute shader writes visible to host readbacks, transfers, and subsequent 3D/compute stages.
-            let mem_bar = vk::MemoryBarrier::default()
-                .src_access_mask(Acc::SHADER_WRITE)
-                .dst_access_mask(
-                    Acc::HOST_READ
-                        .bitor(Acc::TRANSFER_READ)
-                        .bitor(Acc::SHADER_READ)
-                        .bitor(Acc::SHADER_WRITE)
-                        .bitor(Acc::COLOR_ATTACHMENT_READ)
-                        .bitor(Acc::COLOR_ATTACHMENT_WRITE),
-                );
-            // SAFETY: `cb` is recording outside any render pass.
-            unsafe {
-                dev.cmd_pipeline_barrier(
-                    cb,
-                    Stg::COMPUTE_SHADER,
-                    Stg::HOST
-                        .bitor(Stg::TRANSFER)
-                        .bitor(Stg::VERTEX_SHADER)
-                        .bitor(Stg::FRAGMENT_SHADER)
-                        .bitor(Stg::COMPUTE_SHADER)
-                        .bitor(Stg::COLOR_ATTACHMENT_OUTPUT),
-                    vk::DependencyFlags::empty(),
-                    std::slice::from_ref(&mem_bar),
-                    &[],
-                    &[],
-                );
+            if let Some(q) = prof_q {
+                // SAFETY: `cb` is recording outside any render pass and `q + 1 < 2048`.
+                unsafe {
+                    dev.cmd_write_timestamp(
+                        cb,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        self.gpu_prof_pool,
+                        q + 1,
+                    );
+                }
+            }
+
+            // Record compute writes for hazard-tracked barriers instead of unconditionally
+            // stalling every subsequent independent compute dispatch.
+            for (_, surface_key, _, writable) in &resident_storage_views {
+                if *writable {
+                    self.cp_dirty_surfaces.insert(surface_key.clone());
+                }
+            }
+            for &(_, content_id, _, _, _) in &resident_writable_ssbos {
+                self.cp_dirty_ssbos.insert(content_id);
+            }
+            if inline_ssbo_bufs.iter().any(|(_, _, _, w)| *w) {
+                self.cp_dirty_any_inline = true;
             }
 
             // Copy writable inline storage images to readback staging.
@@ -18425,6 +18704,11 @@ impl Maxwell3dVkSession {
         self.heap_sampler_pins.clear();
         for (_, entry) in std::mem::take(&mut self.resident_textures) {
             entry.image.destroy(dev);
+        }
+        if self.gpu_prof_pool != vk::QueryPool::null() {
+            // SAFETY: All GPU work completed above before session teardown.
+            unsafe { dev.destroy_query_pool(self.gpu_prof_pool, None) };
+            self.gpu_prof_pool = vk::QueryPool::null();
         }
         self.resident_ssbos.destroy(ctx);
         self.compute_state.destroy(ctx, dev);

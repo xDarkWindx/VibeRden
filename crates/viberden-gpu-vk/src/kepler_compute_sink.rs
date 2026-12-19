@@ -1371,7 +1371,9 @@ fn make_null_compute_storage_image(
         height: 1,
         depth: 1,
         array_layers: 1,
-        writable: img.writable,
+        // Null TIC has no backing guest memory and no writeback entry; keep read-only so
+        // compute dispatches binding a null storage slot don't trigger synchronous readback waits.
+        writable: false,
         pixels: vec![0u8; bpp],
         resident_surface: None,
         promote: None,

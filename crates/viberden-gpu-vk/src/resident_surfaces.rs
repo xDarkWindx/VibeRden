@@ -318,7 +318,16 @@ impl ResidentSurfaceEntry {
             return Ok(view);
         }
         let (vk_format, aspect, swizzle, view_type) = view_key;
-        let view_info = vk::ImageViewCreateInfo::default()
+        let mut srgb_usage_info = vk::ImageViewUsageCreateInfo::default().usage(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
+        );
+        let needs_srgb_usage_strip = self.supports_storage
+            && !self.key.is_depth_stencil
+            && crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format) != vk_format;
+        let mut view_info = vk::ImageViewCreateInfo::default()
             .image(self.image)
             .view_type(view_type)
             .format(vk_format)
@@ -335,6 +344,9 @@ impl ResidentSurfaceEntry {
                 base_array_layer: 0,
                 layer_count: self.key.array_layers.max(1),
             });
+        if needs_srgb_usage_strip {
+            view_info = view_info.push_next(&mut srgb_usage_info);
+        }
         // SAFETY: `dev` and `self.image` are live, and `vk_format`/`aspect` match image creation.
         let view = unsafe { dev.create_image_view(&view_info, None) }
             .map_err(|e| vk_err("vkCreateImageView", e))?;

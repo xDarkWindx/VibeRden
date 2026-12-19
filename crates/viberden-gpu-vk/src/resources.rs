@@ -542,7 +542,7 @@ pub(crate) fn create_2d_array_image_mutable_with_formats(
 /// `MUTABLE_FORMAT` + `VkImageFormatListCreateInfo` when `compatible_formats.len() > 1`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirrors VkImageCreateInfo parameters for resident multi-mip 2D/Array2D surfaces"
+    reason = "mirrors VkImageCreateInfo parameters for resident multi-mip 2D/Array2D/Cube surfaces"
 )]
 pub(crate) fn create_2d_mip_array_image_mutable_with_formats(
     ctx: &VkHeadlessContext,
@@ -555,6 +555,36 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_formats(
     sample_count: vk::SampleCountFlags,
     usage: vk::ImageUsageFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    create_2d_mip_array_image_mutable_with_flags(
+        ctx,
+        width,
+        height,
+        mip_levels,
+        array_layers,
+        vk_format,
+        compatible_formats,
+        sample_count,
+        usage,
+        vk::ImageCreateFlags::empty(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors VkImageCreateInfo parameters for resident multi-mip 2D/Array2D/Cube surfaces"
+)]
+pub(crate) fn create_2d_mip_array_image_mutable_with_flags(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    vk_format: vk::Format,
+    compatible_formats: &[vk::Format],
+    sample_count: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+    extra_flags: vk::ImageCreateFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
     let layers = array_layers.max(1);
     let mips = mip_levels.max(1);
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
@@ -562,7 +592,12 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_formats(
     }
     let (h, dev) = dev_handles(ctx)?;
     let mut format_list = vk::ImageFormatListCreateInfo::default().view_formats(compatible_formats);
+    let mut flags = extra_flags;
+    if compatible_formats.len() > 1 {
+        flags = flags.bitor(vk::ImageCreateFlags::MUTABLE_FORMAT);
+    }
     let mut img_info = vk::ImageCreateInfo::default()
+        .flags(flags)
         .image_type(vk::ImageType::TYPE_2D)
         .format(vk_format)
         .extent(vk::Extent3D {
@@ -578,9 +613,7 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_formats(
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     if compatible_formats.len() > 1 {
-        img_info = img_info
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .push_next(&mut format_list);
+        img_info = img_info.push_next(&mut format_list);
     }
     // SAFETY: `dev` is live and extent/format/usage satisfy Vulkan 1.3 image creation rules.
     let image =

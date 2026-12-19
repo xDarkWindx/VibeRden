@@ -827,6 +827,16 @@ fn read_pool_descriptor_words(
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ResidentStorageImagePromote {
+    pub(crate) key: crate::resident_surfaces::ResidentSurfaceKey,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) packing_meta: crate::resident_surfaces::ResidentSurfacePackingMeta,
+    pub(crate) initial_pixels: Option<Vec<u8>>,
+    pub(crate) region_write_epoch: Option<u64>,
+    pub(crate) page_stamps: Arc<[(viberden_types::PageIndex, viberden_types::ContentEpoch)]>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ComputeStorageImageReq {
     pub(crate) binding: u32,
     pub(crate) target: TexTarget,
@@ -838,6 +848,7 @@ pub(crate) struct ComputeStorageImageReq {
     pub(crate) writable: bool,
     pub(crate) pixels: Vec<u8>,
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
+    pub(crate) promote: Option<ResidentStorageImagePromote>,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +868,17 @@ pub(crate) struct StorageImageWriteback {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct ComputeMipAssembleReq {
+    /// `(surface_key, dst_layer, dst_mip, width, height)` for each face/mip slice.
+    pub(crate) slices: Vec<(crate::resident_surfaces::ResidentSurfaceKey, u32, u32, u32, u32)>,
+    pub(crate) mip_levels: u32,
+    pub(crate) array_layers: u32,
+    pub(crate) cube_compatible: bool,
+    pub(crate) vk_format: vk::Format,
+    pub(crate) aspect: vk::ImageAspectFlags,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ComputeSampledTextureReq {
     pub(crate) binding: u32,
     pub(crate) target: TexTarget,
@@ -869,11 +891,15 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) mip_levels: u32,
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
     pub(crate) mip_regions: Vec<Maxwell3dMipCopyRegion>,
-    pub(crate) pixels: Vec<u8>,
+    pub(crate) pixels: Arc<[u8]>,
     pub(crate) metadata_only: bool,
     pub(crate) sampler: Maxwell3dSamplerConfig,
     /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
+    /// When set, assembles a multi-mip 2D or 6-face cubemap GPU-to-GPU from resident surfaces.
+    pub(crate) resident_assemble: Option<ComputeMipAssembleReq>,
+    /// Non-zero content ID from `TextureCache` so static read-only textures stay VRAM-resident.
+    pub(crate) content_id: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -977,15 +1003,25 @@ fn fetch_compute_storage_images_diag(
     )
 }
 
+pub(crate) enum ResidentStorageMatch {
+    Existing(crate::resident_surfaces::ResidentSurfaceKey),
+    Promote {
+        key: crate::resident_surfaces::ResidentSurfaceKey,
+        packing_meta: crate::resident_surfaces::ResidentSurfacePackingMeta,
+        need_initial_pixels: bool,
+        region_write_epoch: Option<u64>,
+        page_stamps: Arc<[(viberden_types::PageIndex, viberden_types::ContentEpoch)]>,
+    },
+}
+
 pub(crate) type ResidentStorageMatcher<'a> = dyn FnMut(
         &TicDescriptor,
-        GpuVAddr,
-        u64,
-        u32,
+        &ResolvedStorageImageSlice,
         u32,
         vk::Format,
+        bool,
         &mut dyn GpuMemoryBus,
-    ) -> Result<Option<crate::resident_surfaces::ResidentSurfaceKey>, GpuExecError>
+    ) -> Result<Option<ResidentStorageMatch>, GpuExecError>
     + 'a;
 
 fn fetch_compute_storage_images_inner(
@@ -1082,8 +1118,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
         // Note: `tic.address` already points to the view's first layer (`base_layer` locates that
         // layer inside the parent resource and does not offset `tic.address`), so do not reject
         // non-zero `tic.base_layer` here.
-        if img.dim == StorageImageDim::Dim2D
-            && tic.res_min_mip_level == 0
+        if matches!(img.dim, StorageImageDim::Dim2D | StorageImageDim::Array2D)
             && let Some(matcher) = resident_matcher.as_deref_mut()
             && let Ok(meta) = decode_tic_metadata_with_format(&slice_tic)
             && validate_storage_image_tic_view(img.dim, &tic, &meta).is_ok()
@@ -1095,17 +1130,64 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
             )
             && let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp)
             && layout.depth == 1
-            && layout.array_layers == 1
-            && let Some(surface_key) = matcher(
-                &tic,
-                layout.guest_va,
-                layout.slice_footprint,
-                layout.width,
-                layout.height,
-                storage_vk_format,
-                bus,
-            )?
+            && layout.array_layers >= 1
+            && let Some(matched) =
+                matcher(&tic, &layout, bpp, storage_vk_format, img.writable, bus)?
         {
+            let (surface_key, promote) = match matched {
+                ResidentStorageMatch::Existing(key) => (key, None),
+                ResidentStorageMatch::Promote {
+                    key,
+                    packing_meta,
+                    need_initial_pixels,
+                    region_write_epoch,
+                    page_stamps,
+                } => {
+                    let initial_pixels = if need_initial_pixels {
+                        let decoded = match read_tic_texture_data_with_gob_swap_diag(
+                            &slice_tic,
+                            snapshot.is_ampere_shader,
+                            bus,
+                            last_err.as_deref_mut(),
+                        ) {
+                            Ok(d) => d,
+                            Err(err) => {
+                                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                                    && let Some(slot) = last_err.as_deref_mut()
+                                {
+                                    *slot = Some(format_tic_unmapped_diagnostic(
+                                        "storage_image",
+                                        img.binding,
+                                        &tic,
+                                        gpu_va,
+                                        len,
+                                    ));
+                                }
+                                return Err(err);
+                            }
+                        };
+                        let slice_pixels = decoded
+                            .pixels
+                            .get(..layout.slice_byte_len)
+                            .ok_or(GpuExecError::InvalidSurface(
+                                "kepler_compute_storage_image_overflow",
+                            ))?
+                            .to_vec();
+                        Some(slice_pixels)
+                    } else {
+                        None
+                    };
+                    let promo = ResidentStorageImagePromote {
+                        key: key.clone(),
+                        vk_format: storage_vk_format,
+                        packing_meta,
+                        initial_pixels,
+                        region_write_epoch,
+                        page_stamps,
+                    };
+                    (key, Some(promo))
+                }
+            };
             for (layer_idx, &slice_range) in layout.slice_ranges.iter().enumerate() {
                 ranges.push((slice_range, img.writable));
                 if let Some(orig) = origins.as_deref_mut() {
@@ -1133,6 +1215,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
                 writable: img.writable,
                 pixels: Vec::new(),
                 resident_surface: Some(surface_key),
+                promote,
             });
             continue;
         }
@@ -1241,6 +1324,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
             writable: img.writable,
             pixels: slice_pixels,
             resident_surface: None,
+            promote: None,
         });
     }
     Ok((reqs, writebacks, ranges))
@@ -1290,6 +1374,7 @@ fn make_null_compute_storage_image(
         writable: img.writable,
         pixels: vec![0u8; bpp],
         resident_surface: None,
+        promote: None,
     })
 }
 
@@ -1302,7 +1387,7 @@ fn make_null_compute_texture(
         TexTarget::ColorCube | TexTarget::ColorArrayCube => 6,
         _ => 1,
     };
-    let pixels = vec![0u8; usize::try_from(array_layers).unwrap_or(1).saturating_mul(4)];
+    let pixels: Arc<[u8]> = Arc::from(vec![0u8; usize::try_from(array_layers).unwrap_or(1).saturating_mul(4)]);
     ComputeSampledTextureReq {
         binding,
         target,
@@ -1327,6 +1412,8 @@ fn make_null_compute_texture(
         metadata_only: false,
         sampler,
         resident_surface: None,
+        resident_assemble: None,
+        content_id: 0,
     }
 }
 
@@ -1382,11 +1469,12 @@ fn fetch_compute_textures_2d_with_counter(
 
 pub(crate) type ComputeResidentTexMatcher<'a> = &'a mut dyn FnMut(
     &TicDescriptor,
-    GpuVAddr,
-    u64,
+    &[GpuVAddrRange],
     u32,
     u32,
     u32,
+    u8,
+    u8,
     vk::Format,
     vk::ImageAspectFlags,
     bool,
@@ -1399,6 +1487,12 @@ pub(crate) type ComputeResidentTexMatcher<'a> = &'a mut dyn FnMut(
     )>,
     GpuExecError,
 >;
+
+pub(crate) type ComputeStaticTexLookup<'a> = &'a mut dyn FnMut(
+    &TicDescriptor,
+    [u32; 8],
+    &mut dyn GpuMemoryBus,
+) -> Result<TicDecodedData, GpuExecError>;
 
 #[expect(
     clippy::too_many_arguments,
@@ -1425,6 +1519,7 @@ pub(crate) fn fetch_compute_textures_2d_inner(
         last_err,
         origins,
         None,
+        None,
     )
 }
 
@@ -1443,6 +1538,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
     mut last_err: Option<&mut Option<String>>,
     mut origins: Option<&mut Vec<ComputeRangeOrigin>>,
     mut resident_matcher: Option<ComputeResidentTexMatcher<'_>>,
+    mut static_tex_lookup: Option<ComputeStaticTexLookup<'_>>,
 ) -> Result<ComputeSampledTextureFetchResult, GpuExecError> {
     let mut reqs = Vec::with_capacity(bindings.len());
     let mut ranges = Vec::with_capacity(bindings.len());
@@ -1571,10 +1667,12 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
                 mip_levels: decoded.mip_levels,
                 swizzle: decoded.swizzle,
                 mip_regions: Vec::new(),
-                pixels: Vec::new(),
+                pixels: Arc::from([]),
                 metadata_only: true,
                 sampler,
                 resident_surface: None,
+                resident_assemble: None,
+                content_id: 0,
             });
             continue;
         }
@@ -1588,8 +1686,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
         }
-        // Fast path: match a single-mip-0 2D/2DArray resident VRAM surface directly (zero landing,
-        // zero CPU detile, zero staging upload).
+        // Fast path: match a single-mip (mip 0 or res_min == eff_max) 2D/2DArray resident VRAM
+        // surface directly (zero landing, zero CPU detile, zero staging upload).
         let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
             0
         } else if tic.res_max_mip_level >= tic.res_min_mip_level {
@@ -1597,96 +1695,309 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
         } else {
             tic.max_mip_level
         };
+        let eff_min_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
+            0
+        } else {
+            tic.res_min_mip_level.min(tic.max_mip_level)
+        };
         if matches!(tex.target, TexTarget::Color2D | TexTarget::ColorArray2D)
             && matches!(
                 tic.texture_type,
                 TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::Texture2DArray
             )
             && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
-            && tic.res_min_mip_level == 0
-            && eff_max_mip == 0
+            && eff_min_mip == eff_max_mip
             && let Some(matcher) = resident_matcher.as_deref_mut()
         {
-            let mut mip0_tic = tic;
-            mip0_tic.max_mip_level = 0;
-            mip0_tic.res_max_mip_level = 0;
-            if let Ok(meta) = decode_tic_metadata_with_format(&mip0_tic)
+            let mut single_mip_tic = tic;
+            single_mip_tic.res_min_mip_level = eff_min_mip;
+            single_mip_tic.res_max_mip_level = eff_min_mip;
+            if eff_min_mip == 0 && tex.target == TexTarget::Color2D {
+                single_mip_tic.max_mip_level = 0;
+            }
+            if let Ok(meta) = decode_tic_metadata_with_format(&single_mip_tic)
                 && validate_compute_tic_view(&tic, &meta).is_ok()
                 && let Some(retargeted) = retarget_decoded_texture(meta, tex.target)
-                && let Some((surface_key, eff_vk_format, eff_aspect)) = matcher(
-                    &mip0_tic,
-                    tic.address,
-                    retargeted.guest_footprint.max(1),
-                    retargeted.width,
-                    retargeted.height,
-                    retargeted.array_layers,
-                    retargeted.vk_format,
-                    retargeted.aspect,
-                    sampler.compare_op.is_some(),
-                    bus,
-                )?
             {
-                let range = GpuVAddrRange::new(
-                    tic.address,
-                    ByteLen::new(retargeted.guest_footprint.max(1)),
-                )
-                .map_err(|_| {
-                    GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
-                })?;
-                ranges.push((range, false));
-                if let Some(orig) = origins.as_deref_mut() {
-                    orig.push(ComputeRangeOrigin::SampledTex {
+                let single_slice_info: Option<(Vec<GpuVAddrRange>, u32, u32, u8, u8)> =
+                    if eff_min_mip == 0 && retargeted.array_layers == 1 {
+                        GpuVAddrRange::new(
+                            tic.address,
+                            ByteLen::new(retargeted.guest_footprint.max(1)),
+                        )
+                        .ok()
+                        .map(|r| {
+                            (
+                                vec![r],
+                                retargeted.width,
+                                retargeted.height,
+                                tic.block_size_log2[1],
+                                tic.block_size_log2[2],
+                            )
+                        })
+                    } else if tic.header_version == TicHeaderVersion::BlockLinear
+                        && let Some(fmt_info) = tic_format_info(tic.format)
+                    {
+                        let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
+                        compute_block_linear_mip_layout(
+                            tic.width,
+                            tic.height,
+                            1,
+                            u32::from(fmt_info.block_w),
+                            u32::from(fmt_info.block_h),
+                            fmt_info.bytes_per_block,
+                            tic.block_size_log2[1],
+                            tic.block_size_log2[2],
+                            false,
+                            false,
+                            total_mips,
+                        )
+                        .ok()
+                        .and_then(|(mips, layer_stride)| {
+                            let mip = *mips.get(usize::from(eff_min_mip))?;
+                            let mip_base = tic.address.checked_add(ByteLen::new(mip.offset))?;
+                            let mut slice_ranges = Vec::with_capacity(
+                                usize::try_from(retargeted.array_layers).unwrap_or(1),
+                            );
+                            for layer in 0..retargeted.array_layers {
+                                let loff = u64::from(layer).checked_mul(layer_stride)?;
+                                let lva = mip_base.checked_add(ByteLen::new(loff))?;
+                                slice_ranges.push(
+                                    GpuVAddrRange::new(lva, ByteLen::new(mip.footprint.max(1)))
+                                        .ok()?,
+                                );
+                            }
+                            Some((
+                                slice_ranges,
+                                mip.width,
+                                mip.height,
+                                mip.height_log2,
+                                mip.depth_log2,
+                            ))
+                        })
+                    } else {
+                        None
+                    };
+                if let Some((slice_ranges, mw, mh, bh, bd)) = single_slice_info
+                    && let Some((surface_key, eff_vk_format, eff_aspect)) = matcher(
+                        &single_mip_tic,
+                        &slice_ranges,
+                        mw,
+                        mh,
+                        retargeted.array_layers,
+                        bh,
+                        bd,
+                        retargeted.vk_format,
+                        retargeted.aspect,
+                        sampler.compare_op.is_some(),
+                        bus,
+                    )?
+                {
+                    for (layer_idx, &range) in slice_ranges.iter().enumerate() {
+                        ranges.push((range, false));
+                        if let Some(orig) = origins.as_deref_mut() {
+                            orig.push(ComputeRangeOrigin::SampledTex {
+                                binding: tex.binding,
+                                tic_va: tic.address.get(),
+                                res_min_mip: tic.res_min_mip_level,
+                                res_max_mip: tic.res_max_mip_level,
+                                max_mip: tic.max_mip_level,
+                                base_layer: tic.base_layer,
+                                layer: layer_idx,
+                                cbuf_slot: cb_slot,
+                                cbuf_off: tex.cbuf_byte_offset,
+                            });
+                        }
+                    }
+                    reqs.push(ComputeSampledTextureReq {
                         binding: tex.binding,
-                        tic_va: tic.address.get(),
-                        res_min_mip: tic.res_min_mip_level,
-                        res_max_mip: tic.res_max_mip_level,
-                        max_mip: tic.max_mip_level,
-                        base_layer: tic.base_layer,
-                        layer: 0,
-                        cbuf_slot: cb_slot,
-                        cbuf_off: tex.cbuf_byte_offset,
+                        target: retargeted.target,
+                        vk_format: eff_vk_format,
+                        aspect: eff_aspect,
+                        width: mw,
+                        height: mh,
+                        depth: retargeted.depth,
+                        array_layers: retargeted.array_layers,
+                        mip_levels: 1,
+                        swizzle: retargeted.swizzle,
+                        mip_regions: Vec::new(),
+                        pixels: Arc::from([]),
+                        metadata_only: false,
+                        sampler,
+                        resident_surface: Some(surface_key),
+                        resident_assemble: None,
+                        content_id: 0,
                     });
+                    continue;
                 }
-                reqs.push(ComputeSampledTextureReq {
-                    binding: tex.binding,
-                    target: retargeted.target,
-                    vk_format: eff_vk_format,
-                    aspect: eff_aspect,
-                    width: retargeted.width,
-                    height: retargeted.height,
-                    depth: retargeted.depth,
-                    array_layers: retargeted.array_layers,
-                    mip_levels: 1,
-                    swizzle: retargeted.swizzle,
-                    mip_regions: Vec::new(),
-                    pixels: Vec::new(),
-                    metadata_only: false,
-                    sampler,
-                    resident_surface: Some(surface_key),
-                });
-                continue;
             }
         }
-        let decoded = match read_tic_texture_data_with_gob_swap_diag(
-            &tic,
-            snapshot.is_ampere_shader,
-            bus,
-            last_err.as_deref_mut(),
-        ) {
-            Ok(d) => d,
-            Err(err) => {
-                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
-                    && let Some(slot) = last_err.as_deref_mut()
-                {
-                    *slot = Some(format_tic_unmapped_diagnostic(
-                        "sampled_texture",
-                        tex.binding,
-                        &tic,
-                        gpu_va,
-                        len,
-                    ));
+        // Fast path 2: GPU-to-GPU assembly for multi-mip Color2D or 6-face ColorCube whose
+        // individual face/mip slices are resident in `ResidentSurfaceTable` (zero landing!).
+        if matches!(tex.target, TexTarget::Color2D | TexTarget::ColorCube)
+            && matches!(
+                tic.texture_type,
+                TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::TextureCubemap
+            )
+            && tic.header_version == TicHeaderVersion::BlockLinear
+            && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
+            && eff_min_mip == 0
+            && eff_max_mip <= 12
+            && (tex.target == TexTarget::ColorCube || eff_max_mip > 0)
+            && let Some(matcher) = resident_matcher.as_deref_mut()
+            && let Some(fmt_info) = tic_format_info(tic.format)
+            && let Ok(meta) = decode_tic_metadata_with_format(&tic)
+            && validate_compute_tic_view(&tic, &meta).is_ok()
+            && let Some(retargeted) = retarget_decoded_texture(meta, tex.target)
+        {
+            let expected_layers: u32 = if tex.target == TexTarget::ColorCube { 6 } else { 1 };
+            let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
+            let mip_count = u32::from(eff_max_mip).saturating_add(1);
+            if retargeted.array_layers == expected_layers
+                && let Ok((mips, layer_stride)) = compute_block_linear_mip_layout(
+                    tic.width,
+                    tic.height,
+                    1,
+                    u32::from(fmt_info.block_w),
+                    u32::from(fmt_info.block_h),
+                    fmt_info.bytes_per_block,
+                    tic.block_size_log2[1],
+                    tic.block_size_log2[2],
+                    false,
+                    false,
+                    total_mips,
+                )
+            {
+                let total_slices = usize::try_from(expected_layers)
+                    .unwrap_or(1)
+                    .saturating_mul(usize::try_from(mip_count).unwrap_or(1));
+                let mut asm_slices = Vec::with_capacity(total_slices);
+                let mut asm_ranges = Vec::with_capacity(total_slices);
+                let mut eff_fmt = retargeted.vk_format;
+                let mut eff_asp = retargeted.aspect;
+                let mut all_ok = true;
+                'layer_loop: for layer in 0..expected_layers {
+                    let Some(loff) = u64::from(layer).checked_mul(layer_stride) else {
+                        all_ok = false;
+                        break;
+                    };
+                    for m in 0..=eff_max_mip {
+                        let Some(&mip) = mips.get(usize::from(m)) else {
+                            all_ok = false;
+                            break 'layer_loop;
+                        };
+                        let Some(slice_va) = tic
+                            .address
+                            .checked_add(ByteLen::new(loff.saturating_add(mip.offset)))
+                        else {
+                            all_ok = false;
+                            break 'layer_loop;
+                        };
+                        let Ok(range) =
+                            GpuVAddrRange::new(slice_va, ByteLen::new(mip.footprint.max(1)))
+                        else {
+                            all_ok = false;
+                            break 'layer_loop;
+                        };
+                        let Some((skey, m_fmt, m_asp)) = matcher(
+                            &tic,
+                            std::slice::from_ref(&range),
+                            mip.width,
+                            mip.height,
+                            1,
+                            mip.height_log2,
+                            mip.depth_log2,
+                            retargeted.vk_format,
+                            retargeted.aspect,
+                            sampler.compare_op.is_some(),
+                            bus,
+                        )?
+                        else {
+                            all_ok = false;
+                            break 'layer_loop;
+                        };
+                        if asm_slices.is_empty() {
+                            eff_fmt = m_fmt;
+                            eff_asp = m_asp;
+                        }
+                        asm_slices.push((skey, layer, u32::from(m), mip.width, mip.height));
+                        asm_ranges.push((range, layer));
+                    }
                 }
-                return Err(err);
+                if all_ok && asm_slices.len() == total_slices {
+                    for (range, layer) in asm_ranges {
+                        ranges.push((range, false));
+                        if let Some(orig) = origins.as_deref_mut() {
+                            orig.push(ComputeRangeOrigin::SampledTex {
+                                binding: tex.binding,
+                                tic_va: tic.address.get(),
+                                res_min_mip: tic.res_min_mip_level,
+                                res_max_mip: tic.res_max_mip_level,
+                                max_mip: tic.max_mip_level,
+                                base_layer: tic.base_layer,
+                                layer: usize::try_from(layer).unwrap_or(0),
+                                cbuf_slot: cb_slot,
+                                cbuf_off: tex.cbuf_byte_offset,
+                            });
+                        }
+                    }
+                    reqs.push(ComputeSampledTextureReq {
+                        binding: tex.binding,
+                        target: retargeted.target,
+                        vk_format: eff_fmt,
+                        aspect: eff_asp,
+                        width: retargeted.width,
+                        height: retargeted.height,
+                        depth: 1,
+                        array_layers: expected_layers,
+                        mip_levels: mip_count,
+                        swizzle: retargeted.swizzle,
+                        mip_regions: Vec::new(),
+                        pixels: Arc::from([]),
+                        metadata_only: false,
+                        sampler,
+                        resident_surface: None,
+                        resident_assemble: Some(ComputeMipAssembleReq {
+                            slices: asm_slices,
+                            mip_levels: mip_count,
+                            array_layers: expected_layers,
+                            cube_compatible: tex.target == TexTarget::ColorCube,
+                            vk_format: eff_fmt,
+                            aspect: eff_asp,
+                        }),
+                        content_id: 0,
+                    });
+                    continue;
+                }
+            }
+        }
+        let decoded = {
+            let dec_res = if let Some(lookup) = static_tex_lookup.as_deref_mut() {
+                lookup(&tic, tic_words, bus)
+            } else {
+                read_tic_texture_data_with_gob_swap_diag(
+                    &tic,
+                    snapshot.is_ampere_shader,
+                    bus,
+                    last_err.as_deref_mut(),
+                )
+            };
+            match dec_res {
+                Ok(d) => d,
+                Err(err) => {
+                    if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                        && let Some(slot) = last_err.as_deref_mut()
+                    {
+                        *slot = Some(format_tic_unmapped_diagnostic(
+                            "sampled_texture",
+                            tex.binding,
+                            &tic,
+                            gpu_va,
+                            len,
+                        ));
+                    }
+                    return Err(err);
+                }
             }
         };
         if let Err(err) = validate_compute_tic_view(&tic, &decoded) {
@@ -1756,10 +2067,12 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
             mip_levels: decoded.mip_levels,
             swizzle: decoded.swizzle,
             mip_regions: decoded.mip_regions,
-            pixels: decoded.pixels.to_vec(),
+            pixels: decoded.pixels,
             metadata_only: false,
             sampler,
             resident_surface: None,
+            resident_assemble: None,
+            content_id: decoded.content_id,
         });
     }
     Ok((reqs, ranges))
@@ -1951,11 +2264,21 @@ impl CachedComputePipeline {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResidentSharedSsboMeta {
+    pub(crate) content_id: u64,
+    pub(crate) entry_base: u64,
+    pub(crate) buf_offset: u64,
+    pub(crate) span_len: usize,
+    pub(crate) sub_offset: usize,
+}
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct ComputeSharedSsboGroup {
     pub(crate) readback_binding: u32,
     pub(crate) writable: bool,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) resident: Option<ResidentSharedSsboMeta>,
     pub(crate) members: Vec<(ShaderStage, u32, u64, u64)>,
 }
 
@@ -2015,8 +2338,24 @@ fn coalesce_overlapping_compute_ssbos(
 /// GPU VAs aliasing the same physical page are NOT merged and remain rejected fail-closed by
 /// `reject_overlapping_writable_ssbos`.
 pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
+    acc: StageSsboAcc,
+    bus: &mut dyn GpuMemoryBus,
+    last_err: Option<&mut Option<String>>,
+) -> Result<FetchedComputeSsbos, GpuExecError> {
+    coalesce_overlapping_compute_ssbos_resident(acc, bus, None, 16, None, None, last_err)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coalesces overlapping compute SSBO clusters using optional resident host-cached SSBO backing"
+)]
+pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     mut acc: StageSsboAcc,
     bus: &mut dyn GpuMemoryBus,
+    mut content_cache: Option<&mut SsboContentCache>,
+    min_offset_align: u64,
+    dirty_surfaces: Option<&crate::resident_surfaces::DirtySurfaceIndex>,
+    perf: Option<&crate::maxwell_3d::Vk3dPerfAtomics>,
     mut last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedComputeSsbos, GpuExecError> {
     let mut clusters = build_compute_ssbo_clusters(&acc);
@@ -2061,8 +2400,6 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
                     return Err(err);
                 }
             };
-            let mut group_bytes = vec![0u8; span_usize];
-            bus.read_gpu(GpuVAddr::new(start), &mut group_bytes)?;
             let mut group_members = Vec::with_capacity(members_idx.len());
             let mut readback_binding = None;
             let mut min_logical_va: Option<u64> = None;
@@ -2091,10 +2428,46 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
             let wb_va = min_logical_va.unwrap_or(start).max(start);
             let wb_sub_offset = usize::try_from(wb_va.saturating_sub(start))
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
-            let upload_logical = group_bytes
-                .get(wb_sub_offset..)
-                .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
-                .to_vec();
+            let resident_sb = if let Some(cache) = content_cache.as_deref_mut() {
+                let (sb, _) = cache.get_or_probe_for_access(
+                    start,
+                    span_len,
+                    min_offset_align,
+                    true,
+                    dirty_surfaces,
+                    perf,
+                    bus,
+                )?;
+                if sb.content_id != 0 && sb.len() >= span_usize {
+                    Some(sb)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (group_bytes, resident_meta, upload_logical) = if let Some(sb) = resident_sb {
+                let entry_base = start.saturating_sub(sb.offset as u64);
+                (
+                    Vec::new(),
+                    Some(ResidentSharedSsboMeta {
+                        content_id: sb.content_id,
+                        entry_base,
+                        buf_offset: sb.offset as u64,
+                        span_len: span_usize,
+                        sub_offset: wb_sub_offset,
+                    }),
+                    Vec::new(),
+                )
+            } else {
+                let mut bytes = vec![0u8; span_usize];
+                bus.read_gpu(GpuVAddr::new(start), &mut bytes)?;
+                let upload_logical = bytes
+                    .get(wb_sub_offset..)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?
+                    .to_vec();
+                (bytes, None, upload_logical)
+            };
             let group_range = GpuVAddrRange::new(GpuVAddr::new(start), ByteLen::new(span_len))
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
             let group_idx = shared_groups.len();
@@ -2111,6 +2484,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
                 readback_binding: rb_binding,
                 writable: true,
                 bytes: group_bytes,
+                resident: resident_meta,
                 members: group_members,
             });
         } else {
@@ -2199,6 +2573,9 @@ pub(crate) fn trim_greedy_compute_ssbos_against_non_ssbos(
             Some(SsboRangeOwner::SharedGroup(g_idx)) => {
                 if let Some(group) = ssbos.shared_groups.get_mut(g_idx) {
                     group.bytes.truncate(new_len_usize);
+                    if let Some(ref mut meta) = group.resident {
+                        meta.span_len = meta.span_len.min(new_len_usize);
+                    }
                     for &mut (_, _, offset, ref mut member_len) in &mut group.members {
                         let max_member = new_len.saturating_sub(offset);
                         if *member_len > max_member {
@@ -2312,6 +2689,7 @@ pub(crate) fn create_compute_pipeline(
     spirv: &[u32],
     bindings: &[(u32, vk::DescriptorType)],
     uses_bindless_heap: bool,
+    pipeline_cache: vk::PipelineCache,
 ) -> Result<CachedComputePipeline, E> {
     validate_spirv_words(spirv)?;
     let (_, dev) = dev_handles(ctx)?;
@@ -2387,7 +2765,7 @@ pub(crate) fn create_compute_pipeline(
         .layout(pipeline_layout);
     // SAFETY: `dev`, `module`, and `pipeline_layout` are valid handles.
     let create_res =
-        unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
+        unsafe { dev.create_compute_pipelines(pipeline_cache, &[cp_info], None) };
     // SAFETY: Shader module is no longer needed after `vkCreateComputePipelines` returns.
     unsafe { dev.destroy_shader_module(module, None) };
     match create_res {
@@ -2877,7 +3255,13 @@ impl ComputeWorker {
             let (_, dev) = dev_handles(&self.ctx)?;
             entry.destroy(dev);
         }
-        let created = create_compute_pipeline(&self.ctx, spirv, bindings, false)?;
+        let created = create_compute_pipeline(
+            &self.ctx,
+            spirv,
+            bindings,
+            false,
+            vk::PipelineCache::null(),
+        )?;
         let out = (
             created.set_layout,
             created.pipeline_layout,
@@ -3689,6 +4073,12 @@ pub struct ComputePerfSnapshot {
     pub wb_ns: u64,
     pub wb_ssbo_bytes: u64,
     pub wb_img_bytes: u64,
+    pub deferred_dispatches: u64,
+    pub sync_wr_ssbo_dispatches: u64,
+    pub sync_wr_simg_dispatches: u64,
+    pub sync_other_dispatches: u64,
+    pub bus_ssbo_lands: u64,
+    pub host_ssbo_lands: u64,
 }
 
 pub struct VkKeplerComputeSink {
@@ -3928,6 +4318,12 @@ error={err_msg}
 
     pub(crate) fn perf_mut(&mut self) -> &mut ComputePerfSnapshot {
         &mut self.perf
+    }
+
+    /// Adds deferred GPU-dirty SSBO flush bytes and wall time into the compute writeback metrics.
+    pub fn record_deferred_ssbo_writeback(&mut self, wb_bytes: u64, wb_ns: u64) {
+        self.perf.wb_ssbo_bytes = self.perf.wb_ssbo_bytes.saturating_add(wb_bytes);
+        self.perf.wb_ns = self.perf.wb_ns.saturating_add(wb_ns);
     }
 
     pub(crate) fn compute_limits(&self) -> &ComputeDeviceLimits {

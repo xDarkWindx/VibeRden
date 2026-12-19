@@ -2196,6 +2196,164 @@ impl<T, L> HostMemory<T, L> {
         Ok(true)
     }
 
+    /// Atomically lands sparse GPU-modified spans of a resident SSBO producer into guest DRAM and
+    /// disarms `ProducerOwner::Image(image_handle)` across all `full_phys_ranges` (including pages
+    /// whose contents did not change), restoring shared fastmem protections.
+    pub fn commit_ssbo_producer_landing_bytes(
+        &self,
+        image_handle: ImageHandle,
+        full_phys_ranges: &[(GuestPAddr, ByteLen)],
+        changed_writes: &[(GuestPAddr, &[u8])],
+        fence_seq: GpuFenceSeq,
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter_landing() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+
+        let mut validated_writes: Vec<(GuestPAddr, ByteLen, &[u8])> =
+            Vec::with_capacity(changed_writes.len());
+        let mut affected_pages: Vec<PageIndex> = Vec::new();
+        for &(paddr, bytes) in changed_writes {
+            let raw_len =
+                u64::try_from(bytes.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(u64::MAX),
+                })?;
+            let byte_len = ByteLen::new(raw_len);
+            if byte_len.is_zero() {
+                continue;
+            }
+            let _ = self
+                .device_memory
+                .validate_physical_range(paddr, byte_len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: byte_len,
+                },
+            )?;
+            for page_idx in start_page..end_page {
+                affected_pages.push(PageIndex::new(page_idx));
+            }
+            validated_writes.push((paddr, byte_len, bytes));
+        }
+
+        let mut validated_full: Vec<(GuestPAddr, ByteLen)> =
+            Vec::with_capacity(full_phys_ranges.len());
+        for &(paddr, byte_len) in full_phys_ranges {
+            if byte_len.is_zero() {
+                continue;
+            }
+            let _ = self
+                .device_memory
+                .validate_physical_range(paddr, byte_len)?;
+            let (start_page, end_page) = page_span_for_range(paddr, byte_len).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: byte_len,
+                },
+            )?;
+            for page_idx in start_page..end_page {
+                affected_pages.push(PageIndex::new(page_idx));
+            }
+            validated_full.push((paddr, byte_len));
+        }
+
+        if validated_writes.is_empty() && validated_full.is_empty() {
+            return Ok(());
+        }
+        let non_empty_u64 = u64::try_from(validated_writes.len()).unwrap_or(u64::MAX);
+        if non_empty_u64 > 0
+            && !has_content_epoch_headroom(state.ledger.current_content_epoch(), non_empty_u64)
+        {
+            return Err(HostMemoryError::CoherenceFault(
+                CoherenceFaultKind::LedgerError,
+            ));
+        }
+
+        let frame_id = state.current_frame_id;
+        let owner = ProducerOwner::Image(image_handle);
+        let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        let mut cleared_pages: Vec<PageIndex> = Vec::new();
+
+        for (paddr, byte_len, bytes) in validated_writes {
+            self.device_memory.write_physical(paddr, bytes)?;
+            self.bump_region_write_epochs(paddr, byte_len);
+            let invalidated = self
+                .exclusive_monitor
+                .invalidate_physical_range_returning_cleared(paddr, byte_len);
+            for page in invalidated {
+                if !cleared_pages.contains(&page) {
+                    cleared_pages.push(page);
+                }
+            }
+            let _ = state.ledger.record_guest_ram_write(
+                paddr,
+                byte_len,
+                EmulatorWriteKind::ReadbackLanding,
+                frame_id,
+            )?;
+        }
+
+        for (paddr, byte_len) in validated_full {
+            let extents =
+                state
+                    .ledger
+                    .owner_extents_in_range_at(owner, paddr, byte_len, max_write_pos)?;
+            for ext in extents {
+                state
+                    .ledger
+                    .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
+                if let Some((start_page, end_page)) = page_span_for_range(ext.paddr, ext.len) {
+                    for page_idx in start_page..end_page {
+                        let token = ProducerArmToken {
+                            page: PageIndex::new(page_idx),
+                            owner,
+                            arm_gen: ext.arm_gen,
+                            write_pos: ext.write_pos,
+                            fence_seq: ext.fence_seq,
+                        };
+                        if matches!(
+                            state.ledger.disarm_gpu_producer_ranges_at(
+                                token,
+                                &[(ext.paddr, ext.len)],
+                                ext.write_pos,
+                                fence_seq,
+                            )?,
+                            DisarmOutcome::StaleSuperseded { .. }
+                        ) {
+                            return Err(HostMemoryError::CoherenceFault(
+                                CoherenceFaultKind::LedgerError,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        affected_pages.extend(cleared_pages);
+        affected_pages.sort_unstable();
+        affected_pages.dedup();
+        if let Some(binding) = &self.fastmem {
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &affected_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
+        if non_empty_u64 > 0 {
+            self.write_epoch.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Reads exact raw bytes from physical guest DRAM `[paddr, paddr + dst.len())`.
     ///
     /// Acquires an [`AdmissionGate`] operation guard (failing closed with
@@ -2631,7 +2789,16 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         dst: &mut [u8],
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
-        self.read_bytes_internal(addr, dst, true, false, None, segments)
+        self.read_bytes_internal(addr, dst, true, false, None, false, segments)
+    }
+
+    fn read_bytes_skip_producer_land_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<(), GuestAccessError> {
+        self.read_bytes_internal(addr, dst, true, false, None, true, segments)
     }
 
     pub(crate) fn read_code_with_scratch(
@@ -2646,7 +2813,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 required_align: 4,
             });
         }
-        self.read_bytes_internal(addr, dst, false, true, None, segments)
+        self.read_bytes_internal(addr, dst, false, true, None, false, segments)
     }
 
     pub(crate) fn read_exclusive_with_scratch(
@@ -2657,9 +2824,13 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
         let _ = validate_exclusive_access(addr, dst.len())?;
-        self.read_bytes_internal(addr, dst, true, false, Some(core_id), segments)
+        self.read_bytes_internal(addr, dst, true, false, Some(core_id), false, segments)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal shared guest-read path with explicit permission, exclusive-monitor, and producer-land controls"
+    )]
     fn read_bytes_internal(
         &self,
         addr: GuestVAddr,
@@ -2667,6 +2838,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         require_read: bool,
         require_execute: bool,
         mark_exclusive_core: Option<u32>,
+        skip_producer_land: bool,
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(), GuestAccessError> {
         if dst.is_empty() {
@@ -2695,9 +2867,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             let epoch = self.translator.translate_range(addr, len, segments)?;
             self.validate_segments(addr, len, segments, require_read, false, require_execute)?;
 
-            let (land_req, shadow_verify) =
+            let (land_req, shadow_verify) = if skip_producer_land {
+                (None, false)
+            } else {
                 scan_read_producers(&state.ledger, state.read_trap_mode, segments)
-                    .map_err(|kind| fault(addr, len, kind))?;
+                    .map_err(|kind| fault(addr, len, kind))?
+            };
             if let Some(req) = land_req {
                 drop(state);
                 self.wait_and_land_outside_gate(req, &mut retries)
@@ -3163,6 +3338,25 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
         if let Some(slot) = self.slot.as_mut() {
             slot.pod_scratch = scratch;
         }
+        res
+    }
+
+    /// Reads guest bytes after the caller has already landed any exact byte-overlapping GPU
+    /// producers (`DirtySurfaceIndex`), skipping the 4 KiB page-granular producer trap so disjoint
+    /// sub-page resident surfaces (e.g. small mip levels sharing one 4 KiB page) do not falsely
+    /// land each other.
+    pub fn read_bytes_gpu_coherent(
+        &mut self,
+        addr: GuestVAddr,
+        dst: &mut [u8],
+    ) -> Result<(), GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self.host.read_bytes_skip_producer_land_with_scratch(
+            addr,
+            dst,
+            &mut slot.segment_scratch,
+        );
+        self.slot = Some(slot);
         res
     }
 

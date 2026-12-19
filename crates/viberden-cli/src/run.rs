@@ -255,6 +255,56 @@ fn rearm_landed_phys_ranges(
     (stamps, epoch)
 }
 
+fn commit_ssbo_landing_to_host(
+    host: &CliHostMemory,
+    producer_id: u64,
+    full_phys_ranges: &[(u64, u64)],
+    spans: &[(usize, Vec<u8>)],
+) -> Result<(), GpuExecError> {
+    let handle = image_handle_from_id(producer_id)
+        .ok_or(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"))?;
+    let full: Vec<(GuestPAddr, ByteLen)> = full_phys_ranges
+        .iter()
+        .map(|&(paddr, len)| (GuestPAddr::new(paddr), ByteLen::new(len)))
+        .collect();
+    let mut paddr_writes: Vec<(GuestPAddr, &[u8])> = Vec::with_capacity(spans.len());
+    for (span_off, data) in spans {
+        if data.is_empty() {
+            continue;
+        }
+        let mut cur_off = *span_off as u64;
+        let mut rem: &[u8] = data.as_slice();
+        let mut seg_start = 0u64;
+        for &(seg_paddr, seg_len) in full_phys_ranges {
+            let seg_end = seg_start.saturating_add(seg_len);
+            if cur_off < seg_end && !rem.is_empty() {
+                let in_seg = cur_off.saturating_sub(seg_start);
+                let avail = usize::try_from(seg_len.saturating_sub(in_seg)).unwrap_or(usize::MAX);
+                let take = avail.min(rem.len());
+                if take > 0 {
+                    paddr_writes.push((
+                        GuestPAddr::new(seg_paddr.saturating_add(in_seg)),
+                        &rem[..take],
+                    ));
+                    cur_off = cur_off.saturating_add(take as u64);
+                    rem = &rem[take..];
+                }
+            }
+            seg_start = seg_end;
+            if rem.is_empty() {
+                break;
+            }
+        }
+    }
+    host.commit_ssbo_producer_landing_bytes(
+        handle,
+        &full,
+        &paddr_writes,
+        GpuFenceSeq::new(u64::MAX),
+    )
+    .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_bytes_failed"))
+}
+
 impl DynamicGpuProducerLander {
     fn attach_land_handle(
         &self,
@@ -270,21 +320,32 @@ impl DynamicGpuProducerLander {
                 let Some(paddr) = req.page.base_paddr() else {
                     return Err(CoherenceFaultKind::ReadbackFailed);
                 };
-                match cb_handle.land_overlapping_phys_ranges_with_rearm(
-                    &[(paddr.get(), GUEST_PAGE_SIZE)],
-                    &mut |image_id, writes, still_current| {
-                        commit_image_landing_to_host(&host, image_id, writes, still_current)
-                    },
-                    &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
-                ) {
-                    Ok(n) => {
-                        if n > 0 {
-                            cb_handle.record_host_land_call();
-                        }
-                        Ok(LandOutcome::Landed)
-                    }
-                    Err(_) => Err(CoherenceFaultKind::ReadbackFailed),
+                let page_range = [(paddr.get(), GUEST_PAGE_SIZE)];
+                let surf_n = cb_handle
+                    .land_overlapping_phys_ranges_with_rearm(
+                        &page_range,
+                        &mut |image_id, writes, still_current| {
+                            commit_image_landing_to_host(&host, image_id, writes, still_current)
+                        },
+                        &mut |ranges| rearm_landed_phys_ranges(&host, ranges),
+                    )
+                    .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                if surf_n > 0 {
+                    cb_handle.record_host_land_call();
                 }
+                if cb_handle.dirty_ssbo_count() > 0
+                    && cb_handle.overlaps_dirty_ssbo_phys_ranges(&page_range)
+                {
+                    let landed_ssbos = cb_handle
+                        .readback_overlapping_dirty_ssbos(&page_range, true)
+                        .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                    for (producer_id, entry_base, ssbo_phys, spans) in landed_ssbos {
+                        commit_ssbo_landing_to_host(&host, producer_id, &ssbo_phys, &spans)
+                            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
+                        cb_handle.record_landed_ssbo_sync(entry_base, spans);
+                    }
+                }
+                Ok(LandOutcome::Landed)
             }));
         }
         if let Ok(mut guard) = self.land_handle.lock() {
@@ -1179,10 +1240,9 @@ impl CliGpuMemoryBus<'_> {
         gpu_va: GpuVAddr,
         len: usize,
     ) -> Result<(), GpuExecError> {
-        let has_dirty = self
-            .land_handle
-            .as_ref()
-            .is_some_and(|h| len > 0 && h.dirty_surface_count() > 0);
+        let has_dirty = self.land_handle.as_ref().is_some_and(|h| {
+            len > 0 && (h.dirty_surface_count() > 0 || h.dirty_ssbo_count() > 0)
+        });
         if !has_dirty {
             return Ok(());
         }
@@ -1192,7 +1252,7 @@ impl CliGpuMemoryBus<'_> {
                 len: ByteLen::new(u64::MAX),
             });
         };
-        let to_land: Option<Vec<(u64, u64)>> = {
+        let to_land: Option<(Vec<(u64, u64)>, bool, bool)> = {
             let scratch = self.scratch.get_mut();
             scratch.phys_ranges.clear();
             if resolve_backing_ranges_into(
@@ -1205,40 +1265,72 @@ impl CliGpuMemoryBus<'_> {
             )
             .is_ok()
                 && !scratch.phys_ranges.is_empty()
-                && self
-                    .land_handle
-                    .as_ref()
-                    .is_some_and(|h| h.overlaps_dirty_phys_ranges(&scratch.phys_ranges))
+                && let Some(h) = self.land_handle.as_ref()
             {
-                Some(scratch.phys_ranges.clone())
+                let land_surfaces = h.dirty_surface_count() > 0
+                    && h.overlaps_dirty_phys_ranges(&scratch.phys_ranges);
+                let land_ssbos = h.dirty_ssbo_count() > 0
+                    && h.overlaps_dirty_ssbo_phys_ranges(&scratch.phys_ranges);
+                if land_surfaces || land_ssbos {
+                    Some((scratch.phys_ranges.clone(), land_surfaces, land_ssbos))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
-        if let (Some(phys_ranges), Some(handle)) = (to_land, self.land_handle.clone()) {
-            let landed = if let Some(primary) = self.guards.first() {
-                let primary_host = primary.host();
-                handle.land_overlapping_phys_ranges_with_rearm(
-                    &phys_ranges,
-                    &mut |image_id, writes, still_current| {
-                        let mut all_committed = true;
+        if let (Some((phys_ranges, land_surfaces, land_ssbos)), Some(handle)) =
+            (to_land, self.land_handle.clone())
+        {
+            if land_surfaces {
+                let landed = if let Some(primary) = self.guards.first() {
+                    let primary_host = primary.host();
+                    handle.land_overlapping_phys_ranges_with_rearm(
+                        &phys_ranges,
+                        &mut |image_id, writes, still_current| {
+                            let mut all_committed = true;
+                            for guard in &self.guards {
+                                all_committed &= commit_image_landing_to_host(
+                                    guard.host(),
+                                    image_id,
+                                    writes,
+                                    still_current,
+                                )?;
+                            }
+                            Ok(all_committed)
+                        },
+                        &mut |ranges| rearm_landed_phys_ranges(primary_host, ranges),
+                    )?
+                } else {
+                    handle.land_overlapping_phys_ranges(&phys_ranges, self)?
+                };
+                if landed > 0 {
+                    handle.record_bus_land_call();
+                }
+            }
+            if land_ssbos {
+                let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
+                for (producer_id, entry_base, ssbo_phys, spans) in landed_ssbos {
+                    if !self.guards.is_empty() {
                         for guard in &self.guards {
-                            all_committed &= commit_image_landing_to_host(
+                            commit_ssbo_landing_to_host(
                                 guard.host(),
-                                image_id,
-                                writes,
-                                still_current,
+                                producer_id,
+                                &ssbo_phys,
+                                &spans,
                             )?;
                         }
-                        Ok(all_committed)
-                    },
-                    &mut |ranges| rearm_landed_phys_ranges(primary_host, ranges),
-                )?
-            } else {
-                handle.land_overlapping_phys_ranges(&phys_ranges, self)?
-            };
-            if landed > 0 {
-                handle.record_bus_land_call();
+                    } else {
+                        for (off, data) in &spans {
+                            if !data.is_empty() {
+                                let va = GpuVAddr::new(entry_base.saturating_add(*off as u64));
+                                self.write_gpu(va, data)?;
+                            }
+                        }
+                    }
+                    handle.record_landed_ssbo_sync(entry_base, spans);
+                }
             }
         }
         Ok(())
@@ -1313,7 +1405,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     len: ByteLen::new(rem_u64),
                 });
             }
-            primary.read_bytes(guest_va, head).map_err(|err| {
+            primary.read_bytes_gpu_coherent(guest_va, head).map_err(|err| {
                 map_guest_access_error(err, GpuVAddr::new(cur_gpu_va), ByteLen::new(chunk_u64))
             })?;
             cur_gpu_va = cur_gpu_va
@@ -1963,7 +2055,7 @@ impl CliPerfTiming {
 
     fn format_compute_line(c: &viberden_gpu_vk::ComputePerfSnapshot) -> String {
         format!(
-            "cp_ms: n={} sh={:.1} cb={:.1} ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M)",
+            "cp_ms: n={} sh={:.1} cb={:.1} ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M) def={}/s={}/{}/{} bl={}/hl={}",
             c.dispatches,
             Self::ns_to_ms(c.shader_ns),
             Self::ns_to_ms(c.cbuf_ns),
@@ -1979,6 +2071,12 @@ impl CliPerfTiming {
             Self::ns_to_ms(c.wb_ns),
             c.wb_ssbo_bytes as f64 / (1024.0 * 1024.0),
             c.wb_img_bytes as f64 / (1024.0 * 1024.0),
+            c.deferred_dispatches,
+            c.sync_wr_ssbo_dispatches,
+            c.sync_wr_simg_dispatches,
+            c.sync_other_dispatches,
+            c.bus_ssbo_lands,
+            c.host_ssbo_lands,
         )
     }
 
@@ -2997,46 +3095,45 @@ impl CliMaxwellGpuBackend {
             diag: &self.diag,
             live: self.live_control.as_deref(),
         };
-        let sink_3d_cell = RefCell::new(&mut self.sink_3d);
-        let mut sink_3d = SharedMaxwell3dSink {
-            sink: &sink_3d_cell,
-            skipped: &skipped,
-        };
-        let mut sink_compute = FlushBeforeComputeSink {
-            skipped: &skipped,
-            sink_3d: &sink_3d_cell,
-            inner: &mut self.sink_compute,
-            land_handle: self.land_handle.as_ref(),
-        };
-        let mut sink_2d = UnifiedFermi2dSink {
-            skipped: &skipped,
-            sink_3d: &sink_3d_cell,
-            sink_2d: &mut self.sink_2d,
-            land_handle: self.land_handle.as_ref(),
-        };
         let t_gpfifo = Instant::now();
-        let outcome = match what {
-            ChannelRun::Submit(work_seq, entries) => executor
-                .submit_gpfifo_with_all_sinks(
-                    work_seq,
-                    entries,
+        let outcome = {
+            let sink_3d_cell = RefCell::new(&mut self.sink_3d);
+            let mut sink_3d = SharedMaxwell3dSink {
+                sink: &sink_3d_cell,
+                skipped: &skipped,
+            };
+            let mut sink_compute = FlushBeforeComputeSink {
+                skipped: &skipped,
+                sink_3d: &sink_3d_cell,
+                inner: &mut self.sink_compute,
+                land_handle: self.land_handle.as_ref(),
+            };
+            let mut sink_2d = UnifiedFermi2dSink {
+                skipped: &skipped,
+                sink_3d: &sink_3d_cell,
+                sink_2d: &mut self.sink_2d,
+                land_handle: self.land_handle.as_ref(),
+            };
+            match what {
+                ChannelRun::Submit(work_seq, entries) => executor
+                    .submit_gpfifo_with_all_sinks(
+                        work_seq,
+                        entries,
+                        &mut bus,
+                        &mut sink_3d,
+                        &mut sink_compute,
+                        &mut sink_2d,
+                    )
+                    // The submit counts as done only when the channel did not park inside it.
+                    .map(|stats| (stats, usize::from(!executor.is_parked()))),
+                ChannelRun::Resume => executor.resume_with_all_sinks(
                     &mut bus,
                     &mut sink_3d,
                     &mut sink_compute,
                     &mut sink_2d,
-                )
-                // The submit counts as done only when the channel did not park inside it.
-                .map(|stats| (stats, usize::from(!executor.is_parked()))),
-            ChannelRun::Resume => executor.resume_with_all_sinks(
-                &mut bus,
-                &mut sink_3d,
-                &mut sink_compute,
-                &mut sink_2d,
-            ),
+                ),
+            }
         };
-        drop(sink_2d);
-        drop(sink_compute);
-        drop(sink_3d);
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
         match outcome {
             Ok((stats, completed)) => {

@@ -298,6 +298,10 @@ por cima. Abra `$saida\sheet.png` e os originais em `$saida\imagem\frame-*.png`.
 esperada, por exemplo o menu com texto legível. Um único pixel não preto já pode produzir
 `first-visible.png`. Saída zero sozinha não prova que o jogo chegou à cena ou que a imagem está correta.
 
+**Investigação de imagem com árvore suja.** `--diagnostic` aceita build `-dirty` ou sem
+`benchmark_valid`; com `--present-only` grava `swapchain-NNNN.png` a cada `--interval` pelo pipe
+de controle. A rodada sai marcada como diagnóstica e nunca vale como prova de FPS ou aceitação.
+
 **FPS.** Rode separadamente, sem capturas. O segundo comando abaixo exemplifica uma troca
 temporária de VSync. Omita-o se essa não for a variável em teste. Use nomes novos em cada
 repetição porque o script reutiliza os arquivos do mesmo nome.

@@ -153,13 +153,21 @@ def run_title(desktop, args, name, game):
                     status = query_status(pipe)
                     if status is not None:
                         checked = True
-                        if status.get("dirty") is not False or status.get("benchmark_valid") is not True or status.get("svc_breaks") != 0:
+                        clean = status.get("dirty") is False and status.get("benchmark_valid") is True
+                        if (not clean and not args.diagnostic) or status.get("svc_breaks") != 0:
                             errors.append(f"invalid session: {status}")
                             break
                     elif checked:
                         errors.append("lost live control connection")
                         break
             frame = None
+            if (args.present_only and args.diagnostic and checked and pipe
+                    and time.monotonic() >= next_capture):
+                # Diagnostic timeline of swapchain repaints; never used for acceptance.
+                next_capture = time.monotonic() + args.interval
+                capture_count += 1
+                control(pipe, destination, "shot", "--out",
+                        destination / f"swapchain-{capture_count:04d}.png")
             if desktop is not None and time.monotonic() >= next_capture:
                 next_capture = time.monotonic() + args.interval
                 parent, viewport = desktop.game_window(process.pid)
@@ -208,7 +216,8 @@ def run_title(desktop, args, name, game):
         errors.append("missing live health check or matching GUI build")
     if not any(line.startswith(f"VibeRden build={args.build} ") for line in log_lines):
         errors.append("unexpected CLI build in run.log")
-    if not any(line.startswith("[Health] ") and "benchmark_valid=true" in line for line in log_lines):
+    health_ok = "" if args.diagnostic else "benchmark_valid=true"
+    if not any(line.startswith("[Health] ") and health_ok in line for line in log_lines):
         errors.append("missing or invalid final health")
     telemetry = [line for line in output.splitlines() if line.startswith("[GUI] frame=")]
     if not telemetry:
@@ -313,6 +322,9 @@ def main():
                       help="sample GUI telemetry without screenshots or GPU readback")
     mode.add_argument("--present-only", action="store_true",
                         help="capture the GUI swapchain repaint without desktop capture")
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="accept a dirty or unconfirmed build for image investigation; results "
+                             "are marked diagnostic and are never valid FPS or acceptance evidence")
     parser.add_argument("titles", nargs="+", metavar="name=library-entry-path")
     argv = sys.argv[1:]
     split = argv.index("--") if "--" in argv else len(argv)
@@ -332,11 +344,21 @@ def main():
     if not cli.is_file() or (args.cli and args.cli.resolve() != cli):
         parser.error(f"expected sibling CLI: {cli}")
     info = subprocess.run([cli, "build-info"], capture_output=True, text=True, check=True).stdout
-    identity = re.search(r"VibeRden build=([0-9a-f]+) ", info)
-    if not identity or "benchmark_clean=true" not in info:
-        parser.error(f"requires a confirmed clean release (cargo xtask build-cli --release): {info}")
+    identity = re.search(r"VibeRden build=([0-9a-f]+(?:-dirty)?) ", info)
+    if not identity:
+        parser.error(f"cannot read the build identity: {info}")
+    if "benchmark_clean=true" not in info:
+        if not args.diagnostic:
+            parser.error(f"requires a confirmed clean release (cargo xtask build-cli --release), "
+                         f"or --diagnostic for image investigation: {info}")
+        print(f"[run_games] DIAGNOSTIC run on an unconfirmed build: {identity[1]}", file=sys.stderr)
     args.build = identity[1]
     args.out = args.out.resolve()
+    if args.diagnostic and "benchmark_clean=true" not in info:
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "DIAGNOSTIC.txt").write_text(
+            "Unconfirmed build: image investigation only, never FPS or acceptance evidence.\n"
+            + info, encoding="utf-8")
     games = {}
     for spec in args.titles:
         name, separator, path = spec.partition("=")

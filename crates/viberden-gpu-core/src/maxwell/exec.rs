@@ -49,8 +49,8 @@ const GOB_SIZE_SHIFT: u32 = 9;
 /// Maximum hardware log2 block height/depth (`5` => `32` GOBs/slices).
 const MAX_BLOCK_LOG2: u8 = 5;
 
-/// Default maximum pushbuffer words fetched for a single GPFIFO entry (`256 KiB`).
-pub const DEFAULT_MAX_GPFIFO_ENTRY_WORDS: usize = 65_536;
+/// Default maximum pushbuffer words fetched for a single GPFIFO entry (21-bit Tegra hardware limit, `8 MiB`).
+pub const DEFAULT_MAX_GPFIFO_ENTRY_WORDS: usize = 2_097_151;
 /// Default maximum working buffer size in bytes for a single surface/transfer (`32 MiB`).
 pub const DEFAULT_MAX_SURFACE_BYTES: usize = 256 * 1024 * 1024;
 

@@ -9,7 +9,7 @@ use crate::ir::{ResourceInfo, WatchdogReport};
 /// Monotonic shader translator revision included in every [`ShaderCacheKey`] and golden corpus.
 ///
 /// Bump whenever emitted SPIR-V changes for any input; the golden corpus test enforces this.
-pub const TRANSLATOR_REVISION: u32 = 26;
+pub const TRANSLATOR_REVISION: u32 = 27;
 
 /// `DescriptorSet` 0 binding stride separating each [`ShaderStage`] so Vertex, Fragment, Compute,
 /// etc. never collide on `Binding` indices within a shared graphics/compute pipeline (§8.3.1).
@@ -864,6 +864,10 @@ pub struct TranslateConfig {
     /// Compute workgroup local size `[X, Y, Z]` emitted via `OpExecutionMode %main LocalSize`.
     /// Default `[1, 1, 1]`.
     pub compute_local_size: [u32; 3],
+    /// Compute shared memory size in bytes declared by the launch (QMD `SHARED_MEMORY_SIZE`).
+    /// Register-indexed `LDS`/`STS`/`ATOMS` offsets are invisible to the static scan, so this is
+    /// the only bound that covers them; `0` (default) sizes the array from static offsets alone.
+    pub compute_shared_memory_bytes: u32,
     /// When `true` on a Fragment shader, `Inst::Discard` emits `OpDemoteToHelperInvocation`
     /// (`SPV_EXT_demote_to_helper_invocation`) without terminating the block, and
     /// `SysVal::HelperInvocation` emits `OpIsHelperInvocationEXT`. Default `false`.
@@ -912,6 +916,7 @@ impl Default for TranslateConfig {
             user_clip_enable: 0,
             tessellation: TessellationConfig::default(),
             compute_local_size: [1, 1, 1],
+            compute_shared_memory_bytes: 0,
             demote_to_helper_invocation: false,
             dual_source_blend: false,
             vertex_input_types: [VertexInputType::Float; 32],
@@ -1190,6 +1195,12 @@ impl ShaderCacheKey {
                     hasher.write_u64(u64::from(config.compute_local_size[0]));
                     hasher.write_u64(u64::from(config.compute_local_size[1]));
                     hasher.write_u64(u64::from(config.compute_local_size[2]));
+                }
+                // Hashed only when declared so keys of launches without shared memory stay stable.
+                if config.compute_shared_memory_bytes != 0 {
+                    const SHARED_TAG: u64 = 0x5644_5348_4D45_4D01;
+                    hasher.write_u64(SHARED_TAG);
+                    hasher.write_u64(u64::from(config.compute_shared_memory_bytes));
                 }
             }
             ShaderStage::Task | ShaderStage::Mesh => hasher.write_u64(0),

@@ -804,6 +804,36 @@ fn ampere_compute_ldg_stg_atomg_lds_sts_ldl_stl_surface_and_loop_validates_with_
 }
 
 #[test]
+fn ampere_compute_register_indexed_shared_memory_spans_declared_launch_size() {
+    // STS/LDS [R2] with R2 = TID.X << 2: the static scan sees no offset, so only the launch's
+    // declared shared size can cover these accesses (the FE upscaler stages ~10 KiB this way).
+    let code = pack_instructions(&[
+        enc_s2r(0, 33),
+        enc_shf_l_imm(2, 0, 2, 255, false),
+        enc_sts(2, 0, 0),
+        enc_lds(6, 2, 0),
+        enc_exit(),
+    ]);
+    let declared = TranslateConfig {
+        compute_local_size: [256, 1, 1],
+        compute_shared_memory_bytes: 0x2A00,
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 0, &declared).expect("declared shared CS");
+    assert_eq!(res.resources.shared_mem_words, 0x2A00 / 4);
+    assert_spirv_val_passes("ampere_compute_declared_shared", &res.spirv);
+
+    let undeclared = TranslateConfig {
+        compute_shared_memory_bytes: 0,
+        ..declared
+    };
+    let res_floor =
+        translate_ampere_compute_to_spirv(&code, 0, &undeclared).expect("undeclared shared CS");
+    assert_eq!(res_floor.resources.shared_mem_words, 256);
+    assert_ne!(res.cache_key, res_floor.cache_key);
+}
+
+#[test]
 fn ampere_call_ret_subroutine_geometry_out_and_tld_validate_with_spirv_val() {
     // 1. Subroutine CALL + RET in Fragment shader + bindless TLD
     let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);

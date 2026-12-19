@@ -3746,6 +3746,7 @@ fn build_compute_translate_config(
         u32::from(cta_y).max(1),
         u32::from(cta_z).max(1),
     ];
+    cfg.compute_shared_memory_bytes = qmd.shared_memory_size;
     cfg
 }
 
@@ -6913,6 +6914,26 @@ mod tests {
             idx = idx.saturating_add(wc);
         }
         assert_eq!(found_local_size, Some([8, 4, 2]));
+    }
+
+    #[test]
+    fn compute_translate_config_sizes_shared_memory_from_qmd() {
+        let base = TranslateConfig::default();
+        let qmd = sample_qmd([1, 1, 1], [64, 1, 1], 0x2A00);
+        assert_eq!(
+            build_compute_translate_config(&base, &qmd).compute_shared_memory_bytes,
+            0x2A00
+        );
+
+        // STS [R0], R2: the register-indexed offset is invisible to the static scan, so only the
+        // QMD size can make the array span the bytes the launch allocated.
+        let sts_r0 = (0xEF58u64 << 48) | (4u64 << 48) | (7u64 << 16) | 2;
+        let code = pack_bundles(&[enc_mov32i(2, 1), sts_r0, enc_exit()]);
+        let mut sink = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig::default());
+        let tr = sink
+            .translate_compute_cached(&qmd, &code, ShaderIsa::Maxwell)
+            .unwrap();
+        assert_eq!(tr.resources.shared_mem_words, 0x2A00 / 4);
     }
 
     #[test]

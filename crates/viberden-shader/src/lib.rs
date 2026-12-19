@@ -92,6 +92,18 @@ pub fn translate_ampere_to_spirv(
     translate_ampere_parts(&header, code, config)
 }
 
+/// Declares the launch's compute shared memory size before resource collection.
+///
+/// Register-indexed shared accesses are invisible to the static offset scan in
+/// [`collect_resources`], so without the QMD size the array falls back to its static floor and
+/// every access past it reads `0` and drops its store. `collect_resources` keeps the larger of
+/// this size and the highest statically known offset.
+fn seed_compute_shared_memory(program: &mut ir::IrProgram, config: &TranslateConfig) {
+    if program.stage == ShaderStage::Compute {
+        program.resources.shared_mem_words = config.compute_shared_memory_bytes.div_ceil(4);
+    }
+}
+
 /// Translates raw 128-bit Ampere `SM_86`/`SM_87` compute bytecode (without an 80-byte SPH header) to SPIR-V 1.3.
 pub fn translate_ampere_compute_to_spirv(
     code: &[u8],
@@ -155,6 +167,7 @@ pub fn translate_ampere_parts(
 
     let t_res = Instant::now();
     let mut budget = IrPassBudget::new(ampere_cfg.ir_visit_budget);
+    seed_compute_shared_memory(&mut lowered.program, &ampere_cfg);
     collect_resources(&mut lowered.program, &mut budget)?;
     let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {
@@ -225,6 +238,7 @@ pub fn translate_maxwell_parts(
 
     let t_res = Instant::now();
     let mut budget = IrPassBudget::new(config.ir_visit_budget);
+    seed_compute_shared_memory(&mut lowered.program, config);
     collect_resources(&mut lowered.program, &mut budget)?;
     let res_ms = u64::try_from(t_res.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(report) = watchdog.check(cache_key, "collect_resources", res_ms, ir_nodes) {

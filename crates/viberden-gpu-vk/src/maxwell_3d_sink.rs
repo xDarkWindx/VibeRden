@@ -8525,7 +8525,7 @@ impl VkMaxwell3dSink {
         let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
         let mut storage_img_origins = Vec::new();
         let mut phys_cache = std::mem::take(&mut self.phys_range_cache);
-        let mut matcher = |_tic: &TicDescriptor,
+        let mut matcher = |tic: &TicDescriptor,
                            guest_va: GpuVAddr,
                            footprint: u64,
                            width: u32,
@@ -8544,9 +8544,26 @@ impl VkMaxwell3dSink {
                 if !snap.supports_storage
                     || snap.key.is_depth_stencil
                     || snap.key.array_layers != 1
-                    || snap.key.width != width
                     || snap.key.height != height
                 {
+                    continue;
+                }
+                let width_ok = if snap.key.width == width {
+                    true
+                } else if width < snap.key.width
+                    && tic.header_version == TicHeaderVersion::BlockLinear
+                    && matches!(snap.key.layout, ResidentSurfaceLayout::BlockLinear { .. })
+                {
+                    // Block-linear render targets on Tegra pad width to a 64-byte GOB multiple
+                    // while TIC descriptors carry the logical unpadded width (`width < snap.key.width`).
+                    let tic_row = u64::from(width).saturating_mul(u64::from(snap.key.bpp_bytes));
+                    let snap_row =
+                        u64::from(snap.key.width).saturating_mul(u64::from(snap.key.bpp_bytes));
+                    tic_row.div_ceil(64) == snap_row.div_ceil(64)
+                } else {
+                    false
+                };
+                if !width_ok {
                     continue;
                 }
                 let fmt_ok = snap.base_format == storage_vk_format
@@ -8885,6 +8902,12 @@ impl VkMaxwell3dSink {
         }
         if any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+        }
+        if !out.newly_dirty_surfaces.is_empty() {
+            let work_seq = self.next_work_seq();
+            for (img_id, phys) in &out.newly_dirty_surfaces {
+                bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)?;
+            }
         }
 
         let t_wb = Instant::now();

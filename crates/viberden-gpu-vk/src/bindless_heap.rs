@@ -26,6 +26,8 @@ type Res<T> = Result<T, E>;
 pub(crate) const HEAP_BIND_STAGE: u8 = u8::MAX;
 
 const IMAGE_BINDINGS: usize = BINDLESS_HEAP_TARGETS.len();
+/// Number of independent descriptor sets in the heap ring (must exceed `MAX_IN_FLIGHT_BATCHES`).
+const HEAP_RING_LEN: usize = 4;
 
 /// One populated image slot: the heap binding of its view type, its view and layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +94,19 @@ pub(crate) fn create_heap_set_layout(dev: &ash::Device) -> Res<vk::DescriptorSet
         .map_err(|e| vk_err("vkCreateDescriptorSetLayout", e))
 }
 
-/// The heap set and the content currently written to it.
+struct HeapRingSlot {
+    set: vk::DescriptorSet,
+    /// Populated image slots, sorted by TIC index.
+    images: Vec<HeapImageSlot>,
+    /// Populated sampler slots, sorted by TSC index.
+    samplers: Vec<(u32, vk::Sampler)>,
+    /// True while the currently open (not yet submitted) command buffer bound this set.
+    used_in_pending: bool,
+    /// Fence seq of the most recent submitted batch that bound this set (`0` when idle).
+    last_fence_seq: u64,
+}
+
+/// The ringed heap descriptor sets and the content currently written to each set.
 pub(crate) struct BindlessHeap {
     layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
@@ -100,35 +114,35 @@ pub(crate) struct BindlessHeap {
     /// Zero 1x1 view per image binding (`binding - 1`).
     null_views: [vk::ImageView; IMAGE_BINDINGS],
     null_sampler: vk::Sampler,
-    /// Populated image slots, sorted by TIC index.
-    images: Vec<HeapImageSlot>,
-    /// Populated sampler slots, sorted by TSC index.
-    samplers: Vec<(u32, vk::Sampler)>,
-    /// True while a recorded, not yet submitted command buffer bound the set.
+    slots: Vec<HeapRingSlot>,
+    active: usize,
+    /// True while a recorded, not yet submitted command buffer bound any set in the ring.
     pub(crate) used_in_pending: bool,
 }
 
 impl BindlessHeap {
-    /// Creates the set and writes every slot with the zero view / `null_sampler`.
+    /// Creates `HEAP_RING_LEN` sets and writes every slot with the zero view / `null_sampler`.
     pub(crate) fn create(
         dev: &ash::Device,
         null_views: [vk::ImageView; IMAGE_BINDINGS],
         null_sampler: vk::Sampler,
     ) -> Res<Self> {
         let layout = create_heap_set_layout(dev)?;
-        let image_count =
-            BINDLESS_HEAP_TEXTURE_COUNT.saturating_mul(u32::try_from(IMAGE_BINDINGS).unwrap_or(0));
+        let ring_u32 = u32::try_from(HEAP_RING_LEN).unwrap_or(1);
+        let image_count = BINDLESS_HEAP_TEXTURE_COUNT
+            .saturating_mul(u32::try_from(IMAGE_BINDINGS).unwrap_or(0))
+            .saturating_mul(ring_u32);
         let sizes = [
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLER)
-                .descriptor_count(BINDLESS_HEAP_SAMPLER_COUNT),
+                .descriptor_count(BINDLESS_HEAP_SAMPLER_COUNT.saturating_mul(ring_u32)),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(image_count),
         ];
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
-            .max_sets(1)
+            .max_sets(ring_u32)
             .pool_sizes(&sizes);
         // SAFETY: `dev` is live and `sizes` outlives the call.
         let pool = match unsafe { dev.create_descriptor_pool(&pool_info, None) } {
@@ -139,43 +153,146 @@ impl BindlessHeap {
                 return Err(vk_err("vkCreateDescriptorPool", e));
             }
         };
-        let layouts = [layout];
+        let layouts = [layout; HEAP_RING_LEN];
         let alloc = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(pool)
             .set_layouts(&layouts);
         // SAFETY: `pool` and `layout` belong to `dev`.
-        let set = match unsafe { dev.allocate_descriptor_sets(&alloc) } {
-            Ok(sets) => sets.first().copied(),
+        let sets = match unsafe { dev.allocate_descriptor_sets(&alloc) } {
+            Ok(sets) => sets,
             Err(e) => {
                 // SAFETY: `pool` and `layout` are unreferenced.
                 unsafe { dev.destroy_descriptor_pool(pool, None) };
-                // SAFETY: the only set of `layout` failed to allocate.
+                // SAFETY: the sets of `layout` failed to allocate.
                 unsafe { dev.destroy_descriptor_set_layout(layout, None) };
                 return Err(vk_err("vkAllocateDescriptorSets", e));
             }
         };
-        let heap = Self {
-            layout,
-            pool,
-            set: set.unwrap_or(vk::DescriptorSet::null()),
-            null_views,
-            null_sampler,
-            images: Vec::new(),
-            samplers: Vec::new(),
-            used_in_pending: false,
-        };
-        if heap.set == vk::DescriptorSet::null() {
-            heap.destroy(dev);
+        if sets.len() != HEAP_RING_LEN || sets.iter().any(|&s| s == vk::DescriptorSet::null()) {
+            // SAFETY: `pool` and `layout` are unreferenced.
+            unsafe { dev.destroy_descriptor_pool(pool, None) };
+            // SAFETY: `pool` (and its sets) are destroyed.
+            unsafe { dev.destroy_descriptor_set_layout(layout, None) };
             return Err(vk_err(
                 "vkAllocateDescriptorSets",
                 vk::Result::ERROR_INITIALIZATION_FAILED,
             ));
         }
-        heap.write_all_null(dev);
+        let first_set = sets.first().copied().unwrap_or(vk::DescriptorSet::null());
+        let slots: Vec<HeapRingSlot> = sets
+            .into_iter()
+            .map(|set| HeapRingSlot {
+                set,
+                images: Vec::new(),
+                samplers: Vec::new(),
+                used_in_pending: false,
+                last_fence_seq: 0,
+            })
+            .collect();
+        let heap = Self {
+            layout,
+            pool,
+            set: first_set,
+            null_views,
+            null_sampler,
+            slots,
+            active: 0,
+            used_in_pending: false,
+        };
+        for s in &heap.slots {
+            heap.write_all_null_set(dev, s.set);
+        }
         Ok(heap)
     }
 
-    fn write_all_null(&self, dev: &ash::Device) {
+    pub(crate) fn mark_pending_used(&mut self) {
+        if let Some(slot) = self.slots.get_mut(self.active) {
+            slot.used_in_pending = true;
+        }
+        self.used_in_pending = true;
+    }
+
+    pub(crate) fn on_batch_submitted(&mut self, fence_seq: u64) {
+        for slot in &mut self.slots {
+            if slot.used_in_pending {
+                slot.used_in_pending = false;
+                if fence_seq > slot.last_fence_seq {
+                    slot.last_fence_seq = fence_seq;
+                }
+            }
+        }
+        self.used_in_pending = false;
+    }
+
+    pub(crate) fn on_fence_completed(&mut self, completed_seq: u64) {
+        for slot in &mut self.slots {
+            if slot.last_fence_seq != 0 && slot.last_fence_seq <= completed_seq {
+                slot.last_fence_seq = 0;
+            }
+        }
+    }
+
+    pub(crate) fn active_is_idle(&self) -> bool {
+        self.slots
+            .get(self.active)
+            .is_some_and(|s| !s.used_in_pending && s.last_fence_seq == 0)
+    }
+
+    pub(crate) fn find_idle_slot(&self) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|s| !s.used_in_pending && s.last_fence_seq == 0)
+    }
+
+    pub(crate) fn switch_to_slot(&mut self, idx: usize) {
+        if let Some(slot) = self.slots.get(idx) {
+            self.active = idx;
+            self.set = slot.set;
+        }
+    }
+
+    /// Computes the full sorted `(images, samplers)` state obtained by applying an incremental
+    /// patch on top of the currently active slot (used when rotating to another idle ring slot).
+    pub(crate) fn build_patched_target(
+        &self,
+        updates: &[HeapImageSlot],
+        cleared_tics: &[u32],
+        sampler_updates: &[(u32, vk::Sampler)],
+    ) -> (Vec<HeapImageSlot>, Vec<(u32, vk::Sampler)>) {
+        let Some(cur) = self.slots.get(self.active) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut images = cur.images.clone();
+        let mut samplers = cur.samplers.clone();
+        for &u in updates {
+            match images.binary_search_by_key(&u.tic, |s| s.tic) {
+                Ok(idx) => {
+                    if let Some(slot) = images.get_mut(idx) {
+                        *slot = u;
+                    }
+                }
+                Err(idx) => images.insert(idx, u),
+            }
+        }
+        for &tic in cleared_tics {
+            if let Ok(idx) = images.binary_search_by_key(&tic, |s| s.tic) {
+                images.remove(idx);
+            }
+        }
+        for &(tsc, sampler) in sampler_updates {
+            match samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
+                Ok(idx) => {
+                    if let Some(slot) = samplers.get_mut(idx) {
+                        *slot = (tsc, sampler);
+                    }
+                }
+                Err(idx) => samplers.insert(idx, (tsc, sampler)),
+            }
+        }
+        (images, samplers)
+    }
+
+    fn write_all_null_set(&self, dev: &ash::Device, set: vk::DescriptorSet) {
         let samplers = vec![
             vk::DescriptorImageInfo::default().sampler(self.null_sampler);
             BINDLESS_HEAP_SAMPLER_COUNT as usize
@@ -195,7 +312,7 @@ impl BindlessHeap {
         let mut writes = Vec::with_capacity(IMAGE_BINDINGS.saturating_add(1));
         writes.push(
             vk::WriteDescriptorSet::default()
-                .dst_set(self.set)
+                .dst_set(set)
                 .dst_binding(BINDLESS_HEAP_SAMPLER_BINDING)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&samplers),
@@ -203,7 +320,7 @@ impl BindlessHeap {
         for (binding, infos) in (1u32..).zip(&image_infos) {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
+                    .dst_set(set)
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(infos),
@@ -229,7 +346,11 @@ impl BindlessHeap {
         samplers: &[(u32, vk::Sampler)],
     ) -> HeapDiff {
         let mut out = HeapDiff::default();
-        let (mut cur, mut new) = (self.images.iter().peekable(), images.iter().peekable());
+        let (cur_images, cur_samplers) = self
+            .slots
+            .get(self.active)
+            .map_or((&[][..], &[][..]), |s| (s.images.as_slice(), s.samplers.as_slice()));
+        let (mut cur, mut new) = (cur_images.iter().peekable(), images.iter().peekable());
         loop {
             match (cur.peek().copied(), new.peek().copied()) {
                 (Some(c), n) if n.is_none_or(|n| c.tic < n.tic) => {
@@ -253,7 +374,7 @@ impl BindlessHeap {
                 (None, None) | (_, _) => break,
             }
         }
-        let (mut cur, mut new) = (self.samplers.iter().peekable(), samplers.iter().peekable());
+        let (mut cur, mut new) = (cur_samplers.iter().peekable(), samplers.iter().peekable());
         loop {
             match (cur.peek().copied(), new.peek().copied()) {
                 (Some(&(ci, _)), n) if n.is_none_or(|&(ni, _)| ci < ni) => {
@@ -338,10 +459,12 @@ impl BindlessHeap {
             // sampler in `diff` is live.
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
-        self.images.clear();
-        self.images.extend_from_slice(images);
-        self.samplers.clear();
-        self.samplers.extend_from_slice(samplers);
+        if let Some(slot) = self.slots.get_mut(self.active) {
+            slot.images.clear();
+            slot.images.extend_from_slice(images);
+            slot.samplers.clear();
+            slot.samplers.extend_from_slice(samplers);
+        }
     }
 
     /// Descriptor writes patching only the image/sampler slots in `updates` (keeping all other
@@ -353,10 +476,14 @@ impl BindlessHeap {
         sampler_updates: &[(u32, vk::Sampler)],
     ) -> HeapDiff {
         let mut out = HeapDiff::default();
+        let (cur_images, cur_samplers) = self
+            .slots
+            .get(self.active)
+            .map_or((&[][..], &[][..]), |s| (s.images.as_slice(), s.samplers.as_slice()));
         for &u in updates {
-            match self.images.binary_search_by_key(&u.tic, |s| s.tic) {
+            match cur_images.binary_search_by_key(&u.tic, |s| s.tic) {
                 Ok(idx) => {
-                    if let Some(&c) = self.images.get(idx)
+                    if let Some(&c) = cur_images.get(idx)
                         && c != u
                     {
                         if c.binding != u.binding {
@@ -371,16 +498,16 @@ impl BindlessHeap {
             }
         }
         for &tic in cleared_tics {
-            if let Ok(idx) = self.images.binary_search_by_key(&tic, |s| s.tic)
-                && let Some(&c) = self.images.get(idx)
+            if let Ok(idx) = cur_images.binary_search_by_key(&tic, |s| s.tic)
+                && let Some(&c) = cur_images.get(idx)
             {
                 out.images.push(self.cleared(&c));
             }
         }
         for &(tsc, sampler) in sampler_updates {
-            match self.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
+            match cur_samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
                 Ok(idx) => {
-                    if let Some(&(_, cur)) = self.samplers.get(idx)
+                    if let Some(&(_, cur)) = cur_samplers.get(idx)
                         && cur != sampler
                     {
                         out.samplers.push((tsc, sampler));
@@ -448,32 +575,34 @@ impl BindlessHeap {
             // sampler in `diff` is live.
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
-        for &u in updates {
-            match self.images.binary_search_by_key(&u.tic, |s| s.tic) {
-                Ok(idx) => {
-                    if let Some(slot) = self.images.get_mut(idx) {
-                        *slot = u;
+        if let Some(cur) = self.slots.get_mut(self.active) {
+            for &u in updates {
+                match cur.images.binary_search_by_key(&u.tic, |s| s.tic) {
+                    Ok(idx) => {
+                        if let Some(slot) = cur.images.get_mut(idx) {
+                            *slot = u;
+                        }
+                    }
+                    Err(idx) => {
+                        cur.images.insert(idx, u);
                     }
                 }
-                Err(idx) => {
-                    self.images.insert(idx, u);
+            }
+            for &tic in cleared_tics {
+                if let Ok(idx) = cur.images.binary_search_by_key(&tic, |s| s.tic) {
+                    cur.images.remove(idx);
                 }
             }
-        }
-        for &tic in cleared_tics {
-            if let Ok(idx) = self.images.binary_search_by_key(&tic, |s| s.tic) {
-                self.images.remove(idx);
-            }
-        }
-        for &(tsc, sampler) in sampler_updates {
-            match self.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
-                Ok(idx) => {
-                    if let Some(slot) = self.samplers.get_mut(idx) {
-                        *slot = (tsc, sampler);
+            for &(tsc, sampler) in sampler_updates {
+                match cur.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
+                    Ok(idx) => {
+                        if let Some(slot) = cur.samplers.get_mut(idx) {
+                            *slot = (tsc, sampler);
+                        }
                     }
-                }
-                Err(idx) => {
-                    self.samplers.insert(idx, (tsc, sampler));
+                    Err(idx) => {
+                        cur.samplers.insert(idx, (tsc, sampler));
+                    }
                 }
             }
         }
@@ -517,8 +646,14 @@ mod tests {
                 vk::ImageView::from_raw(1000_u64.wrapping_add(i as u64))
             }),
             null_sampler: vk::Sampler::from_raw(999),
-            images,
-            samplers,
+            slots: vec![HeapRingSlot {
+                set: vk::DescriptorSet::null(),
+                images,
+                samplers,
+                used_in_pending: false,
+                last_fence_seq: 0,
+            }],
+            active: 0,
             used_in_pending: false,
         }
     }

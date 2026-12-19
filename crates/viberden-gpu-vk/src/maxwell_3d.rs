@@ -2732,6 +2732,7 @@ struct DrawTransient {
     retained_pipelines: Vec<Arc<Maxwell3dVkPipeline>>,
     retired_samplers: Vec<vk::Sampler>,
     desc_pool: vk::DescriptorPool,
+    extra_desc_pools: Vec<vk::DescriptorPool>,
 }
 
 impl DrawTransient {
@@ -2753,6 +2754,7 @@ impl DrawTransient {
             retained_pipelines: Vec::new(),
             retired_samplers: Vec::new(),
             desc_pool: vk::DescriptorPool::null(),
+            extra_desc_pools: Vec::new(),
         }
     }
 
@@ -2775,6 +2777,7 @@ impl DrawTransient {
         self.retained_pipelines
             .append(&mut other.retained_pipelines);
         self.retired_samplers.append(&mut other.retired_samplers);
+        self.extra_desc_pools.append(&mut other.extra_desc_pools);
     }
 
     fn destroy(self, ctx: &VkHeadlessContext) {
@@ -2782,6 +2785,12 @@ impl DrawTransient {
             if self.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: Caller ensures GPU work referencing descriptor sets in `self.desc_pool` has completed.
                 unsafe { dev.destroy_descriptor_pool(self.desc_pool, None) };
+            }
+            for pool in self.extra_desc_pools {
+                if pool != vk::DescriptorPool::null() {
+                    // SAFETY: Caller ensures GPU work referencing descriptor sets in `pool` has completed.
+                    unsafe { dev.destroy_descriptor_pool(pool, None) };
+                }
             }
             for sampler in self.retired_samplers {
                 if sampler != vk::Sampler::null() {
@@ -5476,19 +5485,19 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(16_384),
+            .descriptor_count(65_536),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(8192),
+            .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(16_384),
+            .descriptor_count(65_536),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(2048),
+            .descriptor_count(8192),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .max_sets(2048)
+        .max_sets(8192)
         .pool_sizes(&pool_sizes);
     // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
     unsafe { dev.create_descriptor_pool(&pool_info, None) }
@@ -6275,7 +6284,7 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) view_type: vk::ImageViewType,
 }
 
-const MAX_BATCHED_RESIDENT_OPS: u32 = 2048;
+const MAX_BATCHED_RESIDENT_OPS: u32 = 8192;
 const MAX_IN_FLIGHT_BATCHES: usize = 3;
 
 struct InFlightBatch {
@@ -6584,10 +6593,12 @@ pub(crate) struct ResidentComputeReq {
 }
 
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
+#[derive(Default)]
 pub(crate) struct ResidentComputeOutput {
     pub(crate) resident_ssbo_diffs: Vec<ResidentComputeSsboDiff>,
     pub(crate) inline_ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) image_readbacks: Vec<(u32, Vec<u8>)>,
+    pub(crate) newly_dirty_surfaces: Vec<(u64, Arc<[(u64, u64)]>)>,
 }
 
 #[derive(Default)]
@@ -8742,20 +8753,54 @@ impl Maxwell3dVkSession {
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
                 let diff = heap.diff_patch(&updates, input.cleared_tics, &samplers);
-                if !diff.is_empty() && (heap.used_in_pending || !self.in_flight_batches.is_empty()) {
-                    self.flush_pending_batch()?;
-                    self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
-                    self.perf
-                        .vk_bindless_flushes
-                        .fetch_add(1, Ordering::Relaxed);
+                if !diff.is_empty() {
+                    let active_idle = heap.active_is_idle();
+                    if active_idle {
+                        self.bindless_heap_writes = self
+                            .bindless_heap_writes
+                            .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                        heap.apply_patch(dev, &diff, &updates, input.cleared_tics, &samplers);
+                    } else {
+                        self.recycle_completed_in_flight_batches(false)?;
+                        let idle_slot = self
+                            .bindless_heap
+                            .as_ref()
+                            .and_then(BindlessHeap::find_idle_slot);
+                        if let Some(next_idx) = idle_slot {
+                            let (target_images, target_samplers) = self
+                                .bindless_heap
+                                .as_ref()
+                                .ok_or_else(finished_err)?
+                                .build_patched_target(&updates, input.cleared_tics, &samplers);
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let (_, dev) = dev_handles(ctx)?;
+                            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                            heap.switch_to_slot(next_idx);
+                            let ring_diff = heap.diff(&target_images, &target_samplers);
+                            self.bindless_heap_writes = self.bindless_heap_writes.saturating_add(
+                                u64::try_from(ring_diff.len()).unwrap_or(u64::MAX),
+                            );
+                            heap.apply(dev, &ring_diff, &target_images, &target_samplers);
+                        } else {
+                            self.flush_pending_batch()?;
+                            self.bindless_heap_flushes =
+                                self.bindless_heap_flushes.saturating_add(1);
+                            self.perf
+                                .vk_bindless_flushes
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.bindless_heap_writes = self.bindless_heap_writes.saturating_add(
+                                u64::try_from(diff.len()).unwrap_or(u64::MAX),
+                            );
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let (_, dev) = dev_handles(ctx)?;
+                            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                            heap.apply_patch(dev, &diff, &updates, input.cleared_tics, &samplers);
+                        }
+                    }
                 }
-                self.bindless_heap_writes = self
-                    .bindless_heap_writes
-                    .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-                heap.apply_patch(dev, &diff, &updates, input.cleared_tics, &samplers);
             } else {
                 let mut images = Vec::with_capacity(
                     input
@@ -8781,25 +8826,39 @@ impl Maxwell3dVkSession {
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
                 let diff = heap.diff(&images, &samplers);
-                if !diff.is_empty() && (heap.used_in_pending || !self.in_flight_batches.is_empty()) {
-                    self.flush_pending_batch()?;
-                    self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
-                    self.perf
-                        .vk_bindless_flushes
-                        .fetch_add(1, Ordering::Relaxed);
+                if !diff.is_empty() {
+                    if !heap.active_is_idle() {
+                        self.recycle_completed_in_flight_batches(false)?;
+                        let idle_slot = self
+                            .bindless_heap
+                            .as_ref()
+                            .and_then(BindlessHeap::find_idle_slot);
+                        if let Some(next_idx) = idle_slot {
+                            let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                            heap.switch_to_slot(next_idx);
+                        } else {
+                            self.flush_pending_batch()?;
+                            self.bindless_heap_flushes =
+                                self.bindless_heap_flushes.saturating_add(1);
+                            self.perf
+                                .vk_bindless_flushes
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
+                    let eff_diff = heap.diff(&images, &samplers);
+                    self.bindless_heap_writes = self
+                        .bindless_heap_writes
+                        .saturating_add(u64::try_from(eff_diff.len()).unwrap_or(u64::MAX));
+                    heap.apply(dev, &eff_diff, &images, &samplers);
                 }
-                self.bindless_heap_writes = self
-                    .bindless_heap_writes
-                    .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
-                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                let (_, dev) = dev_handles(ctx)?;
-                let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-                heap.apply(dev, &diff, &images, &samplers);
                 self.heap_sampler_pins = samplers.iter().map(|&(_, s)| s).collect();
             }
         }
         let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-        heap.used_in_pending = true;
+        heap.mark_pending_used();
         Vk3dPerfAtomics::add_ns(&self.perf.vk_bindless_ns, t0);
         Ok(heap.set)
     }
@@ -9189,6 +9248,9 @@ impl Maxwell3dVkSession {
                 });
             }
         }
+        if let Some(heap) = self.bindless_heap.as_mut() {
+            heap.on_fence_completed(completed);
+        }
         Ok(())
     }
 
@@ -9257,6 +9319,9 @@ impl Maxwell3dVkSession {
                 upload_ring: batch.upload_ring,
             });
         }
+        if let Some(heap) = self.bindless_heap.as_mut() {
+            heap.on_fence_completed(u64::MAX);
+        }
         Ok(())
     }
 
@@ -9267,16 +9332,19 @@ impl Maxwell3dVkSession {
         let _ = self.active_batch_cb.take();
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
         self.perf.vk_batch_flushes.fetch_add(1, Ordering::Relaxed);
-        if let Some(heap) = self.bindless_heap.as_mut() {
-            heap.used_in_pending = false;
-        }
         let submit_res = self.submit_async(cb);
         let next_fence = match submit_res {
             Ok(f) => {
+                if let Some(heap) = self.bindless_heap.as_mut() {
+                    heap.on_batch_submitted(f.get());
+                }
                 self.pending_coherence_commits.clear();
                 f
             }
             Err(err) => {
+                if let Some(heap) = self.bindless_heap.as_mut() {
+                    heap.on_batch_submitted(0);
+                }
                 self.rollback_pending_coherence();
                 self.active_batch_cb = Some(cb);
                 let transient =
@@ -16714,7 +16782,7 @@ impl Maxwell3dVkSession {
                     );
                 }
                 if let Some(heap) = self.bindless_heap.as_mut() {
-                    heap.used_in_pending = true;
+                    heap.mark_pending_used();
                 }
             }
             // SAFETY: Grid dimensions were validated against compute limits.
@@ -16810,7 +16878,51 @@ impl Maxwell3dVkSession {
             }
         }
 
-        // 5. Submit & wait so host readbacks and pooled compute resources are immediately reusable.
+        // 5. Defer into the active pending batch when no CPU readbacks or inline transient images
+        //    exist (pure GPU resident compute dispatch -> zero `vkWaitSemaphores` stall!).
+        let can_defer_compute = resident_writable_ssbos.is_empty()
+            && inline_ssbo_bufs.iter().all(|(_, _, _, w)| !*w)
+            && inline_storage_imgs.is_empty()
+            && inline_sampled_imgs.is_empty()
+            && self.pending_cb.is_some()
+            && self.pending_ops < MAX_BATCHED_RESIDENT_OPS;
+        if can_defer_compute {
+            let mut any_newly_dirty = false;
+            let mut newly_dirty_surfaces = Vec::new();
+            for (_, surface_key, _, writable) in &resident_storage_views {
+                if *writable
+                    && let Some(entry) = self.resident_surfaces.get_mut(surface_key)
+                {
+                    let newly = !entry.dirty_on_gpu;
+                    entry.dirty_on_gpu = true;
+                    entry.producer_gen = entry.producer_gen.saturating_add(1);
+                    if newly {
+                        any_newly_dirty = true;
+                        newly_dirty_surfaces.push((entry.image_id, entry.key.phys_ranges.clone()));
+                    }
+                }
+            }
+            if any_newly_dirty {
+                self.resident_surfaces.mark_snapshot_changed();
+            }
+            for (_, b) in ubo_bufs {
+                self.pending_transient.owned_buffers.push(b);
+            }
+            for (_, b, _, _) in inline_ssbo_bufs {
+                self.pending_transient.owned_buffers.push(b);
+            }
+            if desc_pool != vk::DescriptorPool::null() {
+                self.pending_transient.extra_desc_pools.push(desc_pool);
+            }
+            self.pending_transient.merge_from(transient);
+            self.pending_ops = self.pending_ops.saturating_add(1);
+            return Ok(ResidentComputeOutput {
+                newly_dirty_surfaces,
+                ..ResidentComputeOutput::default()
+            });
+        }
+
+        // Submit & wait so host readbacks and pooled compute resources are immediately reusable.
         let submit_res = if let Some(cb_done) = self.pending_cb.take() {
             self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
             self.submit_and_wait(cb_done)
@@ -16873,10 +16985,12 @@ impl Maxwell3dVkSession {
                 resident_ssbo_diffs,
                 inline_ssbo_readbacks,
                 image_readbacks,
+                newly_dirty_surfaces: Vec::new(),
             })
         });
 
         // Mark any writable resident storage images dirty on GPU.
+        let mut newly_dirty_surfaces = Vec::new();
         if output_res.is_ok() {
             let mut any_newly_dirty = false;
             for (_, surface_key, _, writable) in &resident_storage_views {
@@ -16886,13 +17000,20 @@ impl Maxwell3dVkSession {
                     let newly = !entry.dirty_on_gpu;
                     entry.dirty_on_gpu = true;
                     entry.producer_gen = entry.producer_gen.saturating_add(1);
-                    any_newly_dirty |= newly;
+                    if newly {
+                        any_newly_dirty = true;
+                        newly_dirty_surfaces.push((entry.image_id, entry.key.phys_ranges.clone()));
+                    }
                 }
             }
             if any_newly_dirty {
                 self.resident_surfaces.mark_snapshot_changed();
             }
         }
+        let output_res = output_res.map(|mut out| {
+            out.newly_dirty_surfaces = newly_dirty_surfaces;
+            out
+        });
 
         // Recycle pooled compute resources & destroy temporary descriptor pool.
         if let Some(ctx) = self.context.as_ref() {

@@ -1628,6 +1628,20 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         Ok(())
     }
 
+    fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
+        let handle = image_handle_from_id(image_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        for guard in &self.guards {
+            guard
+                .host()
+                .discard_image_producer_for_overwrite(handle)
+                .map_err(|_| {
+                    GpuExecError::InvalidSurface("discard_image_producer_for_overwrite_failed")
+                })?;
+        }
+        Ok(())
+    }
+
     fn land_gpu_image_producer_ranges(
         &mut self,
         image_id: u64,
@@ -1838,6 +1852,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
     ) -> Result<(), GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
+        self.inner.discard_gpu_image_producer(image_id)
     }
 
     fn land_gpu_image_producer_ranges(

@@ -67,7 +67,8 @@ use crate::resident_surfaces::{
 use crate::resources::{
     VkBufferEntry, VkTransferImage, VkUploadStreamRing, compatible_formats_for,
     create_2d_array_image_mutable_with_formats, create_2d_image_and_mem,
-    create_2d_image_and_mem_with_samples, create_2d_image_mutable_with_formats, dev_handles,
+    create_2d_image_and_mem_with_samples, create_2d_image_mutable_with_formats,
+    create_2d_mip_array_image_mutable_with_formats, dev_handles,
 };
 use crate::shaders::validate_spirv_words;
 use crate::swapchain::WindowSwapchainParams;
@@ -2609,6 +2610,7 @@ impl TransientGraphicsStorageImage {
 struct PooledFeedbackImage {
     width: u32,
     height: u32,
+    mip_levels: u32,
     base_format: vk::Format,
     sample_count: vk::SampleCountFlags,
     image: vk::Image,
@@ -2624,6 +2626,15 @@ struct CachedFeedbackImage {
     source_image_id: u64,
     source_producer_gen: u64,
     current_layout: vk::ImageLayout,
+    last_used: u64,
+}
+
+/// Persistent cached multi-mip image assembled GPU-to-GPU from per-mip resident surfaces.
+/// Only mips whose `(source_image_id, source_producer_gen)` changed are copied per draw.
+struct CachedMipChainImage {
+    fb: PooledFeedbackImage,
+    mip_sources: Vec<(u64, u64)>,
+    mip_layouts: Vec<vk::ImageLayout>,
     last_used: u64,
 }
 
@@ -2650,7 +2661,7 @@ impl PooledFeedbackImage {
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
-                level_count: 1,
+                level_count: self.mip_levels.max(1),
                 base_array_layer: 0,
                 layer_count: 1,
             });
@@ -6106,6 +6117,39 @@ fn cmd_resident_surface_barrier(
     cmd_resident_surface_barrier_layers(dev, cb, image, aspect_mask, 1, old_layout, new_layout);
 }
 
+fn cmd_resident_surface_barrier_mip(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    image: vk::Image,
+    aspect_mask: vk::ImageAspectFlags,
+    base_mip_level: u32,
+    old_layout: Lay,
+    new_layout: Lay,
+) {
+    let (src_stage, src_access) = resident_layout_sync(old_layout);
+    let (dst_stage, dst_access) = resident_layout_sync(new_layout);
+    let img_barrier = [vk::ImageMemoryBarrier2::default()
+        .src_stage_mask(src_stage)
+        .src_access_mask(src_access)
+        .dst_stage_mask(dst_stage)
+        .dst_access_mask(dst_access)
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask,
+            base_mip_level,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        })];
+    let dep_info = vk::DependencyInfo::default().image_memory_barriers(&img_barrier);
+    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
+    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
+}
+
 fn cmd_resident_surface_barrier_layers(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -6209,6 +6253,15 @@ pub(crate) enum ResidentTexSource {
         swizzle: [vk::ComponentSwizzle; 4],
         copy_extent: Option<(u32, u32)>,
     },
+    /// Multi-mip view whose levels are individually resident render targets: assemble GPU-to-GPU
+    /// via per-mip `vkCmdCopyImage` into a cached multi-mip `VkImage`.
+    MipChainAssemble {
+        /// Ordered `(surface_key, mip_width, mip_height)` for mip `0..mips.len()`.
+        mips: Vec<(ResidentSurfaceKey, u32, u32)>,
+        vk_format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        swizzle: [vk::ComponentSwizzle; 4],
+    },
 }
 
 /// Resident RT/ZETA bound as a texture slot in a draw (`Lote 3C-1`).
@@ -6250,6 +6303,7 @@ type PendingCoherenceCommit = (
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentSurfaceSnapshot {
     pub(crate) key: ResidentSurfaceKey,
+    pub(crate) image_id: u64,
     pub(crate) base_format: vk::Format,
     pub(crate) supports_storage: bool,
     pub(crate) dirty_on_gpu: bool,
@@ -6357,9 +6411,12 @@ pub(crate) struct HeapDrawInput<'a> {
     pub(crate) textures: &'a [(u32, Maxwell3dTextureUpload<'a>, u64)],
     /// Resident render targets sampled through the heap (`slot` is the TIC index).
     pub(crate) resident_bindings: Vec<ResidentTexBinding>,
+    /// TIC indices cleared back to null during an incremental patch (`resident_only == true`).
+    pub(crate) cleared_tics: &'a [u32],
     /// Samplers by TSC index.
     pub(crate) samplers: &'a [(u32, Maxwell3dSamplerConfig)],
-    /// When true, only `resident_bindings` are patched on top of the existing heap state.
+    /// When true, only `textures`, `resident_bindings`, `cleared_tics`, and `samplers` are
+    /// patched on top of the existing heap state.
     pub(crate) resident_only: bool,
 }
 
@@ -7377,6 +7434,7 @@ pub struct Maxwell3dVkSession {
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
     feedback_copy_cache: HashMap<(ResidentSurfaceKey, u32, u32), CachedFeedbackImage>,
+    mip_chain_cache: HashMap<(ResidentSurfaceKey, u32, vk::Format), CachedMipChainImage>,
     feedback_copy_seq: u64,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
@@ -7639,6 +7697,7 @@ impl Maxwell3dVkSession {
             free_batch_slots: Vec::new(),
             feedback_image_pool: Vec::new(),
             feedback_copy_cache: HashMap::new(),
+            mip_chain_cache: HashMap::new(),
             feedback_copy_seq: 0,
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
@@ -8672,6 +8731,9 @@ impl Maxwell3dVkSession {
                         });
                     }
                 }
+                for &tic in input.cleared_tics {
+                    self.bound_textures.remove(&(HEAP_BIND_STAGE, tic));
+                }
                 let mut samplers = Vec::with_capacity(input.samplers.len());
                 for &(tsc, cfg) in input.samplers {
                     let sampler = self.get_or_create_sampler(cfg)?;
@@ -8679,7 +8741,7 @@ impl Maxwell3dVkSession {
                     samplers.push((tsc, sampler));
                 }
                 let heap = self.bindless_heap.as_ref().ok_or_else(finished_err)?;
-                let diff = heap.diff_patch(&updates, &samplers);
+                let diff = heap.diff_patch(&updates, input.cleared_tics, &samplers);
                 if !diff.is_empty() && (heap.used_in_pending || !self.in_flight_batches.is_empty()) {
                     self.flush_pending_batch()?;
                     self.bindless_heap_flushes = self.bindless_heap_flushes.saturating_add(1);
@@ -8693,7 +8755,7 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
                 let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
-                heap.apply_patch(dev, &diff, &updates, &samplers);
+                heap.apply_patch(dev, &diff, &updates, input.cleared_tics, &samplers);
             } else {
                 let mut images = Vec::with_capacity(
                     input
@@ -12501,6 +12563,7 @@ impl Maxwell3dVkSession {
             .values()
             .map(|e| ResidentSurfaceSnapshot {
                 key: e.key.clone(),
+                image_id: e.image_id,
                 base_format: e.base_format,
                 supports_storage: e.supports_storage,
                 dirty_on_gpu: e.dirty_on_gpu,
@@ -13679,6 +13742,11 @@ impl Maxwell3dVkSession {
                 | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
                     protected_keys.push(surface_key.clone());
                 }
+                ResidentTexSource::MipChainAssemble { mips, .. } => {
+                    for (mip_key, _, _) in mips {
+                        protected_keys.push(mip_key.clone());
+                    }
+                }
             }
         }
         for rsi in &req.resident_storage_images {
@@ -13763,6 +13831,16 @@ impl Maxwell3dVkSession {
             ResidentSurfaceKey,
             vk::Image,
             vk::ImageAspectFlags,
+            u32,
+            u32,
+            vk::ImageLayout,
+            vk::ImageLayout,
+        )> = Vec::new();
+        let mut mip_chain_copies: Vec<(
+            ResidentSurfaceKey,
+            vk::Image,
+            vk::ImageAspectFlags,
+            u32,
             u32,
             u32,
             vk::ImageLayout,
@@ -13888,6 +13966,7 @@ impl Maxwell3dVkSession {
                             self.feedback_image_pool.iter().position(|p| {
                                 p.width == src_w
                                     && p.height == src_h
+                                    && p.mip_levels == 1
                                     && p.base_format == base_format
                                     && p.sample_count == sample_count
                             }) {
@@ -13909,6 +13988,7 @@ impl Maxwell3dVkSession {
                             PooledFeedbackImage {
                                 width: src_w,
                                 height: src_h,
+                                mip_levels: 1,
                                 base_format,
                                 sample_count,
                                 image: fb_img,
@@ -13964,6 +14044,164 @@ impl Maxwell3dVkSession {
                         BoundTextureSlot {
                             image: fb_img,
                             view: fb_view,
+                            sampler,
+                            layout: tex_layout,
+                        },
+                    );
+                }
+                ResidentTexSource::MipChainAssemble {
+                    mips,
+                    vk_format,
+                    aspect,
+                    swizzle,
+                } => {
+                    let Some((mip0_key, mip0_w, mip0_h)) = mips.first() else {
+                        return Err(finished_err());
+                    };
+                    let mip_levels = u32::try_from(mips.len()).unwrap_or(1).max(1);
+                    let (base_format, aspect_all) = {
+                        let entry = self
+                            .resident_surfaces
+                            .get(mip0_key)
+                            .ok_or_else(finished_err)?;
+                        let a = if entry.key.is_depth_stencil {
+                            if entry.base_format == vk::Format::D32_SFLOAT {
+                                vk::ImageAspectFlags::DEPTH
+                            } else {
+                                vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                            }
+                        } else {
+                            vk::ImageAspectFlags::COLOR
+                        };
+                        (entry.base_format, a)
+                    };
+                    self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
+                    let fb_seq = self.feedback_copy_seq;
+                    let cache_key = (mip0_key.clone(), mip_levels, base_format);
+                    let extent_mismatch = self
+                        .mip_chain_cache
+                        .get(&cache_key)
+                        .is_some_and(|c| c.fb.width != *mip0_w || c.fb.height != *mip0_h);
+                    if extent_mismatch
+                        && let Some(old) = self.mip_chain_cache.remove(&cache_key)
+                    {
+                        transient.pooled_feedback_images.push(old.fb);
+                    }
+                    if !self.mip_chain_cache.contains_key(&cache_key) {
+                        const MAX_CACHED_MIP_CHAINS: usize = 64;
+                        if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS
+                            && let Some(victim_key) = self
+                                .mip_chain_cache
+                                .iter()
+                                .filter(|(_, v)| v.last_used != fb_seq)
+                                .min_by_key(|(_, v)| v.last_used)
+                                .map(|(k, _)| k.clone())
+                            && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
+                        {
+                            transient.pooled_feedback_images.push(evicted.fb);
+                        }
+                        let fb = if let Some(pos) =
+                            self.feedback_image_pool.iter().position(|p| {
+                                p.width == *mip0_w
+                                    && p.height == *mip0_h
+                                    && p.mip_levels == mip_levels
+                                    && p.base_format == base_format
+                                    && p.sample_count == vk::SampleCountFlags::TYPE_1
+                            }) {
+                            self.feedback_image_pool.swap_remove(pos)
+                        } else {
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let compat = compatible_formats_for(base_format);
+                            let (mc_img, mc_mem) =
+                                create_2d_mip_array_image_mutable_with_formats(
+                                    ctx,
+                                    *mip0_w,
+                                    *mip0_h,
+                                    mip_levels,
+                                    1,
+                                    base_format,
+                                    compat,
+                                    vk::SampleCountFlags::TYPE_1,
+                                    vk::ImageUsageFlags::TRANSFER_DST
+                                        .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+                                        .bitor(vk::ImageUsageFlags::SAMPLED),
+                                )?;
+                            PooledFeedbackImage {
+                                width: *mip0_w,
+                                height: *mip0_h,
+                                mip_levels,
+                                base_format,
+                                sample_count: vk::SampleCountFlags::TYPE_1,
+                                image: mc_img,
+                                memory: mc_mem,
+                                views: HashMap::new(),
+                            }
+                        };
+                        self.mip_chain_cache.insert(
+                            cache_key.clone(),
+                            CachedMipChainImage {
+                                fb,
+                                mip_sources: vec![(0, u64::MAX); mips.len()],
+                                mip_layouts: vec![Lay::UNDEFINED; mips.len()],
+                                last_used: fb_seq,
+                            },
+                        );
+                    }
+                    let mut src_gens: Vec<(u64, u64)> = Vec::with_capacity(mips.len());
+                    for (mip_key, _, _) in mips {
+                        let entry = self
+                            .resident_surfaces
+                            .get(mip_key)
+                            .ok_or_else(finished_err)?;
+                        src_gens.push((entry.image_id, entry.producer_gen));
+                    }
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    let cached = self
+                        .mip_chain_cache
+                        .get_mut(&cache_key)
+                        .ok_or_else(finished_err)?;
+                    cached.last_used = fb_seq;
+                    let mc_view = cached.fb.get_or_create_view(
+                        dev,
+                        (*vk_format, *aspect, *swizzle, rtex.view_type),
+                    )?;
+                    let mc_img = cached.fb.image;
+                    let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
+                    for (mip_idx, ((mip_key, mw, mh), &(src_id, src_gen))) in
+                        mips.iter().zip(src_gens.iter()).enumerate()
+                    {
+                        if cached.mip_sources.get(mip_idx) != Some(&(src_id, src_gen)) {
+                            let old_lay = cached
+                                .mip_layouts
+                                .get(mip_idx)
+                                .copied()
+                                .unwrap_or(Lay::UNDEFINED);
+                            if let Some(slot) = cached.mip_sources.get_mut(mip_idx) {
+                                *slot = (src_id, src_gen);
+                            }
+                            if let Some(slot) = cached.mip_layouts.get_mut(mip_idx) {
+                                *slot = tex_layout;
+                            }
+                            self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                            mip_chain_copies.push((
+                                mip_key.clone(),
+                                mc_img,
+                                aspect_all,
+                                u32::try_from(mip_idx).unwrap_or(0),
+                                *mw,
+                                *mh,
+                                old_lay,
+                                tex_layout,
+                            ));
+                        }
+                    }
+                    transient_bound_keys.push(map_key);
+                    self.bound_textures.insert(
+                        map_key,
+                        BoundTextureSlot {
+                            image: mc_img,
+                            view: mc_view,
                             sampler,
                             layout: tex_layout,
                         },
@@ -14465,6 +14703,73 @@ impl Maxwell3dVkSession {
                     cb,
                     *fb_img,
                     *aspect_all,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                    *target_layout,
+                );
+            }
+            for (src_key, dst_img, aspect_all, dst_mip, w, h, old_dst_layout, target_layout) in
+                &mip_chain_copies
+            {
+                let entry = self
+                    .resident_surfaces
+                    .get_mut(src_key)
+                    .ok_or_else(finished_err)?;
+                cmd_resident_surface_barrier(
+                    dev,
+                    cb,
+                    entry.image,
+                    *aspect_all,
+                    entry.current_layout,
+                    Lay::TRANSFER_SRC_OPTIMAL,
+                );
+                entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                cmd_resident_surface_barrier_mip(
+                    dev,
+                    cb,
+                    *dst_img,
+                    *aspect_all,
+                    *dst_mip,
+                    *old_dst_layout,
+                    Lay::TRANSFER_DST_OPTIMAL,
+                );
+                let src_sub = vk::ImageSubresourceLayers {
+                    aspect_mask: *aspect_all,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let dst_sub = vk::ImageSubresourceLayers {
+                    aspect_mask: *aspect_all,
+                    mip_level: *dst_mip,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let region = [vk::ImageCopy::default()
+                    .src_subresource(src_sub)
+                    .dst_subresource(dst_sub)
+                    .extent(vk::Extent3D {
+                        width: *w,
+                        height: *h,
+                        depth: 1,
+                    })];
+                // SAFETY: `entry.image` (mip 0) is `TRANSFER_SRC_OPTIMAL`, `dst_img` (mip `dst_mip`)
+                // is `TRANSFER_DST_OPTIMAL`, matching format and mip extent.
+                unsafe {
+                    dev.cmd_copy_image(
+                        cb,
+                        entry.image,
+                        Lay::TRANSFER_SRC_OPTIMAL,
+                        *dst_img,
+                        Lay::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                cmd_resident_surface_barrier_mip(
+                    dev,
+                    cb,
+                    *dst_img,
+                    *aspect_all,
+                    *dst_mip,
                     Lay::TRANSFER_DST_OPTIMAL,
                     *target_layout,
                 );
@@ -15024,6 +15329,7 @@ impl Maxwell3dVkSession {
             let pooled = if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
                 p.width == w
                     && p.height == h
+                    && p.mip_levels == 1
                     && p.base_format == vk::Format::R32_SFLOAT
                     && p.sample_count == vk::SampleCountFlags::TYPE_1
             }) {
@@ -15044,6 +15350,7 @@ impl Maxwell3dVkSession {
                 PooledFeedbackImage {
                     width: w,
                     height: h,
+                    mip_levels: 1,
                     base_format: vk::Format::R32_SFLOAT,
                     sample_count: vk::SampleCountFlags::TYPE_1,
                     image: img,
@@ -16995,6 +17302,9 @@ impl Maxwell3dVkSession {
         self.resident_ssbos.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for (_, cached) in std::mem::take(&mut self.feedback_copy_cache) {
+            cached.fb.destroy(dev);
+        }
+        for (_, cached) in std::mem::take(&mut self.mip_chain_cache) {
             cached.fb.destroy(dev);
         }
         for fb in std::mem::take(&mut self.feedback_image_pool) {

@@ -11,7 +11,8 @@ use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
     CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome, DrainStats,
     EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind,
-    PageLedger, PageLedgerError, PageProtectionState, ProducerArmToken, ProducerOwner,
+    PageLedger, PageLedgerError, PageProtectionState, ProducerArmToken, ProducerDiscardReason,
+    ProducerOwner,
     ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, ResourceOwner,
     WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
     decide_cpu_write,
@@ -2008,6 +2009,47 @@ impl<T, L> HostMemory<T, L> {
             );
         }
         self.write_epoch.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Discards unlanded producer extents for an image that was completely overwritten on the GPU
+    /// (typically called right after the superseding image has already armed the same pages).
+    pub fn discard_image_producer_for_overwrite(
+        &self,
+        image_handle: ImageHandle,
+    ) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        let outcome = state.ledger.discard_producer_owner_for_recovery(
+            ProducerOwner::Image(image_handle),
+            ProducerDiscardReason::PolicyEvictionRecovery,
+        );
+        if !outcome.protection_batch.transitions().is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+            let mut affected_pages = Vec::new();
+            for tr in outcome.protection_batch.transitions() {
+                let start = tr.start_host_page.get().saturating_mul(guest_per_host);
+                let count = tr.host_page_count.saturating_mul(guest_per_host);
+                for idx in start..start.saturating_add(count) {
+                    affected_pages.push(PageIndex::new(idx));
+                }
+            }
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &affected_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            )?;
+        }
         Ok(())
     }
 

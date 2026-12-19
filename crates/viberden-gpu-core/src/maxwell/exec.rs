@@ -422,6 +422,12 @@ pub trait GpuMemoryBus {
         Ok(())
     }
 
+    /// Retires an unlanded GPU producer `image_id` whose backing pages were completely
+    /// overwritten and discarded on the GPU, preventing zombie producer accumulation.
+    fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {
+        Ok(())
+    }
+
     /// Commits landed producer bytes for `image_id` back to host memory when `still_current` holds.
     fn land_gpu_image_producer_ranges(
         &mut self,

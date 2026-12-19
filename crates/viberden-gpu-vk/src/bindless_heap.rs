@@ -345,10 +345,11 @@ impl BindlessHeap {
     }
 
     /// Descriptor writes patching only the image/sampler slots in `updates` (keeping all other
-    /// slots intact).
+    /// slots intact) and clearing any slots listed in `cleared_tics` back to their null view.
     pub(crate) fn diff_patch(
         &self,
         updates: &[HeapImageSlot],
+        cleared_tics: &[u32],
         sampler_updates: &[(u32, vk::Sampler)],
     ) -> HeapDiff {
         let mut out = HeapDiff::default();
@@ -369,6 +370,13 @@ impl BindlessHeap {
                 }
             }
         }
+        for &tic in cleared_tics {
+            if let Ok(idx) = self.images.binary_search_by_key(&tic, |s| s.tic)
+                && let Some(&c) = self.images.get(idx)
+            {
+                out.images.push(self.cleared(&c));
+            }
+        }
         for &(tsc, sampler) in sampler_updates {
             match self.samplers.binary_search_by_key(&tsc, |&(i, _)| i) {
                 Ok(idx) => {
@@ -386,12 +394,14 @@ impl BindlessHeap {
         out
     }
 
-    /// Writes `diff` and patches `updates` / `sampler_updates` into the tracked tables.
+    /// Writes `diff` and patches `updates` / `cleared_tics` / `sampler_updates` into the tracked
+    /// tables.
     pub(crate) fn apply_patch(
         &mut self,
         dev: &ash::Device,
         diff: &HeapDiff,
         updates: &[HeapImageSlot],
+        cleared_tics: &[u32],
         sampler_updates: &[(u32, vk::Sampler)],
     ) {
         if !diff.is_empty() {
@@ -448,6 +458,11 @@ impl BindlessHeap {
                 Err(idx) => {
                     self.images.insert(idx, u);
                 }
+            }
+        }
+        for &tic in cleared_tics {
+            if let Ok(idx) = self.images.binary_search_by_key(&tic, |s| s.tic) {
+                self.images.remove(idx);
             }
         }
         for &(tsc, sampler) in sampler_updates {

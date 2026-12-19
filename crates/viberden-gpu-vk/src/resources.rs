@@ -525,7 +525,38 @@ pub(crate) fn create_2d_array_image_mutable_with_formats(
     sample_count: vk::SampleCountFlags,
     usage: vk::ImageUsageFlags,
 ) -> Res<(vk::Image, vk::DeviceMemory)> {
+    create_2d_mip_array_image_mutable_with_formats(
+        ctx,
+        width,
+        height,
+        1,
+        array_layers,
+        vk_format,
+        compatible_formats,
+        sample_count,
+        usage,
+    )
+}
+
+/// Creates a 2D or 2D-array `DEVICE_LOCAL` image with explicit `mip_levels` and optional
+/// `MUTABLE_FORMAT` + `VkImageFormatListCreateInfo` when `compatible_formats.len() > 1`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors VkImageCreateInfo parameters for resident multi-mip 2D/Array2D surfaces"
+)]
+pub(crate) fn create_2d_mip_array_image_mutable_with_formats(
+    ctx: &VkHeadlessContext,
+    width: u32,
+    height: u32,
+    mip_levels: u32,
+    array_layers: u32,
+    vk_format: vk::Format,
+    compatible_formats: &[vk::Format],
+    sample_count: vk::SampleCountFlags,
+    usage: vk::ImageUsageFlags,
+) -> Res<(vk::Image, vk::DeviceMemory)> {
     let layers = array_layers.max(1);
+    let mips = mip_levels.max(1);
     if !valid_image_extent(width, height, ctx.policy().caps.max_image_dimension_2d) {
         return Err(E::RecorderStateViolation("create_image_invalid_extent"));
     }
@@ -539,7 +570,7 @@ pub(crate) fn create_2d_array_image_mutable_with_formats(
             height,
             depth: 1,
         })
-        .mip_levels(1)
+        .mip_levels(mips)
         .array_layers(layers)
         .samples(sample_count)
         .tiling(vk::ImageTiling::OPTIMAL)

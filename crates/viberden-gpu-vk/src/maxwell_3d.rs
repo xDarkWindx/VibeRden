@@ -2868,13 +2868,13 @@ impl DrawTransient {
                 }
             }
             for tex in self.retired_textures {
-                tex.destroy(dev);
+                tex.destroy(ctx);
             }
             for (_, tex) in self.pending_textures {
-                tex.destroy(dev);
+                tex.destroy(ctx);
             }
             for tex in self.transient_textures {
-                tex.destroy(dev);
+                tex.destroy(ctx);
             }
             for fb in self.pooled_feedback_images {
                 fb.destroy(dev);
@@ -5047,29 +5047,19 @@ fn create_graphics_storage_image_and_mem(
         unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
     // SAFETY: `image` belongs to `dev`.
     let reqs = unsafe { dev.get_image_memory_requirements(image) };
-    let mem_idx = match crate::resources::find_memory_type(
-        &h.memory_properties,
-        reqs.memory_type_bits,
+    let (memory, _) = match crate::resources::alloc_mem_preferred(
+        h,
+        dev,
+        reqs,
+        Mpf::DEVICE_LOCAL,
         Mpf::DEVICE_LOCAL,
         true,
     ) {
-        Ok(i) => i,
-        Err(e) => {
-            // SAFETY: Memory selection failed; `image` is unreferenced.
-            unsafe { dev.destroy_image(image, None) };
-            return Err(e);
-        }
-    };
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(reqs.size)
-        .memory_type_index(mem_idx);
-    // SAFETY: `mem_idx` is valid for `reqs` on `dev`.
-    let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
-        Ok(m) => m,
+        Ok(pair) => pair,
         Err(e) => {
             // SAFETY: Allocation failed; `image` is unreferenced.
             unsafe { dev.destroy_image(image, None) };
-            return Err(vk_err("vkAllocateMemory", e));
+            return Err(e);
         }
     };
     // SAFETY: `image` and `memory` belong to `dev` with matching requirements.
@@ -5563,16 +5553,16 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
     let pool_sizes = [
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(65_536),
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(16_384),
+        vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(65_536),
+            .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
-            .descriptor_count(8192),
+            .descriptor_count(4096),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(8192)
@@ -6555,6 +6545,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) fallback_render_extent: (u32, u32),
     pub(crate) resident_textures: Vec<ResidentTexBinding>,
     pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
+    pub(crate) evict_texture_content_ids: &'a [u64],
     /// Bindless heap content when a stage reads the heap.
     pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
@@ -6681,6 +6672,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) shared_ssbos: Vec<crate::kepler_compute_sink::ComputeSharedSsboGroup>,
     pub(crate) storage_images: Vec<crate::kepler_compute_sink::ComputeStorageImageReq>,
     pub(crate) sampled_textures: Vec<crate::kepler_compute_sink::ComputeSampledTextureReq>,
+    pub(crate) evict_texture_content_ids: Vec<u64>,
 }
 
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
@@ -7150,7 +7142,7 @@ impl ResidentSsboBuffers {
         } else {
             len
         };
-        let budget = CacheBudget::buffers_from_device_local(
+        let budget = CacheBudget::ssbos_from_device_local(
             ctx.handles()
                 .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties)),
         );
@@ -7162,6 +7154,7 @@ impl ResidentSsboBuffers {
                 .iter()
                 .filter(|(id, b)| {
                     **id != NULL_SSBO_CONTENT_ID
+                        && (**id & (1u64 << 62)) == 0
                         && b.last_used != seq
                         && b.dirty_min >= b.dirty_max
                 })
@@ -7239,7 +7232,7 @@ struct FusedDsUpload {
 
 struct FusedTexUpload {
     image: vk::Image,
-    staging_idx: Option<usize>,
+    staging: Option<(vk::Buffer, u64)>,
     aspect: vk::ImageAspectFlags,
     mip_levels: u32,
     array_layers: u32,
@@ -8532,7 +8525,6 @@ impl Maxwell3dVkSession {
                 | ShaderStage::Geometry
                 | ShaderStage::Fragment
         ) || slot >= MAX_TEXTURE_2D_SLOTS
-            || (upload.data.is_empty() != upload.mip_regions.is_empty())
         {
             return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
         }
@@ -8642,16 +8634,21 @@ impl Maxwell3dVkSession {
         incoming_bytes: usize,
         retired: &mut Vec<ResidentTextureImage>,
     ) {
-        // The budget follows the device's DEVICE_LOCAL heaps (Vibeden texture cache thresholds):
-        // a bindless heap keeps thousands of textures alive, and a fixed cap below that set makes
-        // every frame re-upload all of them.
-        let budget = CacheBudget::from_device_local(self.device_local_bytes());
+        // Safety ceiling sits +1 GiB above main-thread `TextureDecodeCache` so explicit FIFO
+        // evictions fire first and the worker never silently evicts a texture whose host pixels
+        // were already dropped.
+        let budget =
+            CacheBudget::textures_worker_safety_from_device_local(self.device_local_bytes());
         let total = u64::try_from(self.resident_texture_bytes).unwrap_or(u64::MAX);
         let incoming = u64::try_from(incoming_bytes).unwrap_or(u64::MAX);
         if !budget.needs_collection(total, incoming) {
             return;
         }
-        // Bound images (draw slots and bindless heap slots) are never evicted.
+        // Bound images (draw slots and bindless heap slots) and main-thread-managed cached textures
+        // (`0 < content_id < (1 << 63)`, whose lifecycle is governed in exact FIFO order by
+        // `TextureDecodeCache` via `evict_resident_textures_by_content_ids`) are never evicted
+        // behind the main thread's back, so elided host-RAM pixels can never miss `resident_textures`.
+        const UNKEYED_ID_BIT: u64 = 1_u64 << 63;
         let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
         let victims = collect_lru(
             budget,
@@ -8659,7 +8656,10 @@ impl Maxwell3dVkSession {
             incoming,
             self.resident_textures
                 .iter()
-                .filter(|(_, e)| !bound.contains(&e.image.image))
+                .filter(|(k, e)| {
+                    (k.content_id == 0 || (k.content_id & UNKEYED_ID_BIT) != 0)
+                        && !bound.contains(&e.image.image)
+                })
                 .map(|(k, e)| {
                     (
                         *k,
@@ -8676,6 +8676,192 @@ impl Maxwell3dVkSession {
                 retired.push(removed.image);
             }
         }
+    }
+
+    pub(crate) fn evict_resident_textures_by_content_ids(
+        &mut self,
+        content_ids: &[u64],
+        retired: &mut Vec<ResidentTextureImage>,
+    ) {
+        if content_ids.is_empty() || self.resident_textures.is_empty() {
+            return;
+        }
+        let id_set: HashSet<u64> = content_ids.iter().copied().collect();
+        let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
+        let keys: Vec<ResidentTextureKey> = self
+            .resident_textures
+            .iter()
+            .filter(|(k, e)| id_set.contains(&k.content_id) && !bound.contains(&e.image.image))
+            .map(|(k, _)| *k)
+            .collect();
+        for key in keys {
+            if let Some(removed) = self.resident_textures.remove(&key) {
+                self.resident_texture_bytes = self
+                    .resident_texture_bytes
+                    .saturating_sub(removed.image.byte_size);
+                retired.push(removed.image);
+            }
+        }
+    }
+
+    /// Streams newly-decoded resident textures directly into `self.resident_textures` via the
+    /// upload ring and async batching without modifying `self.bound_textures`. Used to overlap
+    /// bindless heap ASTC decoding on the main thread with GPU uploads while keeping host RAM flat.
+    pub(crate) fn preload_resident_textures(
+        &mut self,
+        items: &[(Maxwell3dTextureUpload<'_>, u64)],
+        evict_content_ids: &[u64],
+        clear_heap_bindings: bool,
+    ) -> Res<()> {
+        const PRELOAD_RING_ALIGN: u64 = 256;
+        const PRELOAD_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
+        let t_tex = Instant::now();
+        let mut transient = DrawTransient::empty();
+        if clear_heap_bindings {
+            self.bound_textures.retain(|&(stage, _), _| stage != HEAP_BIND_STAGE);
+        }
+        if !evict_content_ids.is_empty() {
+            self.evict_resident_textures_by_content_ids(
+                evict_content_ids,
+                &mut transient.retired_textures,
+            );
+        }
+        let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+        let mut uploads: Vec<FusedTexUpload> = Vec::new();
+        let mut chunk_bytes: u64 = 0;
+
+        let res: Res<()> = (|| {
+            for (upload, content_id) in items {
+                let content_id = *content_id;
+                if content_id == 0 {
+                    continue;
+                }
+                let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
+                if self.resident_textures.contains_key(&res_key)
+                    || transient.pending_textures.iter().any(|(k, _)| *k == res_key)
+                {
+                    continue;
+                }
+                let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
+                if upload.data.is_empty() && !metadata_only {
+                    continue;
+                }
+                let data_len = u64::try_from(upload.data.len())
+                    .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
+                let ring_low = !metadata_only
+                    && data_len <= 16 * 1024 * 1024
+                    && self.upload_ring.as_ref().is_some_and(|r| {
+                        r.remaining_before_wrap() < data_len.saturating_add(PRELOAD_RING_ALIGN)
+                    });
+                if !uploads.is_empty()
+                    && (chunk_bytes.saturating_add(data_len) > PRELOAD_CHUNK_MAX_BYTES || ring_low)
+                {
+                    let cb = self.acquire_batched_command_buffer()?;
+                    {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        Self::record_fused_tex_uploads(dev, cb, &uploads, &mut transient)?;
+                    }
+                    uploads.clear();
+                    chunk_bytes = 0;
+                    let pending_now = std::mem::take(&mut transient.pending_textures);
+                    for (k, img) in pending_now {
+                        self.insert_resident_texture(k, img, &mut transient.retired_textures);
+                    }
+                    self.pending_transient
+                        .tex_stagings
+                        .append(&mut transient.tex_stagings);
+                    self.pending_transient
+                        .retired_textures
+                        .append(&mut transient.retired_textures);
+                    self.submit_pending_batch_async()?;
+                }
+                let (tex, staging_pair, owned_staging) = {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let tex = ResidentTextureImage::create_general(ctx, upload)?;
+                    if metadata_only {
+                        (tex, None, None)
+                    } else {
+                        let ring_alloc = if data_len <= 16 * 1024 * 1024 {
+                            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+                            ring.try_alloc(upload.data, PRELOAD_RING_ALIGN, 1, 0)
+                        } else {
+                            None
+                        };
+                        if let Some((buf, off)) = ring_alloc {
+                            (tex, Some((buf, off)), None)
+                        } else {
+                            let buf = match VkBufferEntry::create(
+                                ctx,
+                                data_len,
+                                BufUse::TRANSFER_SRC,
+                                host_flags,
+                                false,
+                            ) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    tex.destroy(ctx);
+                                    return Err(e);
+                                }
+                            };
+                            if let Err(e) = buf.write_host(ctx, upload.data) {
+                                buf.destroy(ctx);
+                                tex.destroy(ctx);
+                                return Err(e);
+                            }
+                            let vk_buf = buf.buffer;
+                            (tex, Some((vk_buf, 0)), Some(buf))
+                        }
+                    }
+                };
+                let image = tex.image;
+                if let Some(buf) = owned_staging {
+                    transient.tex_stagings.push(buf);
+                }
+                chunk_bytes = chunk_bytes.saturating_add(data_len);
+                transient.pending_textures.push((res_key, tex));
+                uploads.push(FusedTexUpload {
+                    image,
+                    staging: staging_pair,
+                    aspect: upload.aspect,
+                    mip_levels: upload.mip_levels,
+                    array_layers: upload.array_layers,
+                    mip_regions: upload.mip_regions.clone(),
+                });
+            }
+            if !uploads.is_empty() {
+                let cb = self.acquire_batched_command_buffer()?;
+                {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    Self::record_fused_tex_uploads(dev, cb, &uploads, &mut transient)?;
+                }
+                let pending_now = std::mem::take(&mut transient.pending_textures);
+                for (k, img) in pending_now {
+                    self.insert_resident_texture(k, img, &mut transient.retired_textures);
+                }
+                self.pending_transient
+                    .tex_stagings
+                    .append(&mut transient.tex_stagings);
+                self.pending_transient
+                    .retired_textures
+                    .append(&mut transient.retired_textures);
+                self.submit_pending_batch_async()?;
+            } else if !transient.retired_textures.is_empty() {
+                self.pending_transient
+                    .retired_textures
+                    .append(&mut transient.retired_textures);
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = self.flush_pending_batch();
+            if let Some(ctx) = self.context.as_ref() {
+                transient.destroy(ctx);
+            }
+        }
+        Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);
+        res
     }
 
     fn insert_resident_texture(
@@ -8751,6 +8937,9 @@ impl Maxwell3dVkSession {
             }
         }
 
+        if upload.data.is_empty() != upload.mip_regions.is_empty() {
+            return Err(E::RecorderStateViolation("invalid_maxwell_texture_upload"));
+        }
         let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
         let data_len = u64::try_from(upload.data.len())
             .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
@@ -8762,7 +8951,7 @@ impl Maxwell3dVkSession {
             let view = match tex.get_or_create_view(dev, view_key) {
                 Ok(v) => v,
                 Err(e) => {
-                    tex.destroy(dev);
+                    tex.destroy(ctx);
                     return Err(e);
                 }
             };
@@ -8778,13 +8967,13 @@ impl Maxwell3dVkSession {
                 ) {
                     Ok(buf) => buf,
                     Err(e) => {
-                        tex.destroy(dev);
+                        tex.destroy(ctx);
                         return Err(e);
                     }
                 };
                 if let Err(e) = buf.write_host(ctx, upload.data) {
                     buf.destroy(ctx);
-                    tex.destroy(dev);
+                    tex.destroy(ctx);
                     return Err(e);
                 }
                 Some(buf)
@@ -8803,10 +8992,8 @@ impl Maxwell3dVkSession {
             staging.destroy(ctx);
         }
         if let Err(e) = copy_res {
-            if let Some(ctx) = self.context.as_ref()
-                && let Ok((_, dev)) = dev_handles(ctx)
-            {
-                tex.destroy(dev);
+            if let Some(ctx) = self.context.as_ref() {
+                tex.destroy(ctx);
             }
             return Err(e);
         }
@@ -8824,10 +9011,9 @@ impl Maxwell3dVkSession {
         );
         if !retired.is_empty()
             && let Some(ctx) = self.context.as_ref()
-            && let Ok((_, dev)) = dev_handles(ctx)
         {
             for old in retired {
-                old.destroy(dev);
+                old.destroy(ctx);
             }
         }
         Ok(())
@@ -9232,7 +9418,7 @@ impl Maxwell3dVkSession {
             let view = match tex.get_or_create_view(dev, view_key) {
                 Ok(v) => v,
                 Err(e) => {
-                    tex.destroy(dev);
+                    tex.destroy(ctx);
                     return Err(e);
                 }
             };
@@ -9245,13 +9431,13 @@ impl Maxwell3dVkSession {
             ) {
                 Ok(buf) => buf,
                 Err(e) => {
-                    tex.destroy(dev);
+                    tex.destroy(ctx);
                     return Err(e);
                 }
             };
             if let Err(e) = staging.write_host(ctx, upload.pixels) {
                 staging.destroy(ctx);
-                tex.destroy(dev);
+                tex.destroy(ctx);
                 return Err(e);
             }
             (tex, view, staging)
@@ -9263,10 +9449,8 @@ impl Maxwell3dVkSession {
             staging.destroy(ctx);
         }
         if let Err(e) = copy_res {
-            if let Some(ctx) = self.context.as_ref()
-                && let Ok((_, dev)) = dev_handles(ctx)
-            {
-                tex.destroy(dev);
+            if let Some(ctx) = self.context.as_ref() {
+                tex.destroy(ctx);
             }
             return Err(e);
         }
@@ -9300,10 +9484,9 @@ impl Maxwell3dVkSession {
         );
         if !retired.is_empty()
             && let Some(ctx) = self.context.as_ref()
-            && let Ok((_, dev)) = dev_handles(ctx)
         {
             for old in retired {
-                old.destroy(dev);
+                old.destroy(ctx);
             }
         }
         Ok(())
@@ -11558,6 +11741,7 @@ impl Maxwell3dVkSession {
             req.heap.as_ref(),
             transient,
             None,
+            false,
         )?;
         let depth_initialized = ds_upload.depth_uploaded;
         let stencil_initialized = ds_upload.stencil_uploaded;
@@ -11820,9 +12004,15 @@ impl Maxwell3dVkSession {
         heap: Option<&HeapDrawInput<'_>>,
         transient: &mut DrawTransient,
         mut transient_bound_keys: Option<&mut Vec<(u8, u32)>>,
+        allow_chunked_flush: bool,
     ) -> Res<Vec<FusedTexUpload>> {
+        const TEX_CHUNK_MAX_COUNT: usize = 128;
+        const TEX_CHUNK_MAX_BYTES: u64 = 48 * 1024 * 1024;
+        const TEX_RING_ALIGN: u64 = 256;
+
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let mut uploads = Vec::new();
+        let mut uploads: Vec<FusedTexUpload> = Vec::new();
+        let mut chunk_bytes: u64 = 0;
         if let Some(heap) = heap
             && !heap.resident_only
         {
@@ -11899,51 +12089,107 @@ impl Maxwell3dVkSession {
                 );
                 continue;
             }
+            if upload.data.is_empty() != upload.mip_regions.is_empty() {
+                return Err(E::ReadbackError(format!(
+                    "invalid_maxwell_texture_upload: cid={content_id} data_len={} mips={} dims={}x{}x{} layers={} fmt={:?} target={:?} res_cnt={} res_mib={}",
+                    upload.data.len(),
+                    upload.mip_regions.len(),
+                    upload.width,
+                    upload.height,
+                    upload.depth,
+                    upload.array_layers,
+                    upload.vk_format,
+                    upload.target,
+                    self.resident_textures.len(),
+                    self.resident_texture_bytes / (1024 * 1024),
+                )));
+            }
             let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
             let data_len = u64::try_from(upload.data.len())
                 .map_err(|_| E::RecorderStateViolation("invalid_maxwell_texture_upload"))?;
-            let (tex, view, staging) = {
+            let ring_low = allow_chunked_flush
+                && !metadata_only
+                && data_len <= 16 * 1024 * 1024
+                && self.upload_ring.as_ref().is_some_and(|r| {
+                    r.remaining_before_wrap() < data_len.saturating_add(TEX_RING_ALIGN)
+                });
+            if allow_chunked_flush
+                && !uploads.is_empty()
+                && (uploads.len() >= TEX_CHUNK_MAX_COUNT
+                    || chunk_bytes.saturating_add(data_len) > TEX_CHUNK_MAX_BYTES
+                    || ring_low)
+            {
+                let cb = self.acquire_batched_command_buffer()?;
+                {
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    let (_, dev) = dev_handles(ctx)?;
+                    Self::record_fused_tex_uploads(dev, cb, &uploads, transient)?;
+                }
+                uploads.clear();
+                chunk_bytes = 0;
+                let pending_now = std::mem::take(&mut transient.pending_textures);
+                for (k, img) in pending_now {
+                    self.insert_resident_texture(k, img, &mut transient.retired_textures);
+                }
+                self.pending_transient
+                    .tex_stagings
+                    .append(&mut transient.tex_stagings);
+                self.pending_transient
+                    .retired_textures
+                    .append(&mut transient.retired_textures);
+                self.submit_pending_batch_async()?;
+            }
+            let (tex, view, staging_pair, owned_staging) = {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let mut tex = ResidentTextureImage::create_general(ctx, upload)?;
                 let (_, dev) = dev_handles(ctx)?;
                 let view = match tex.get_or_create_view(dev, view_key) {
                     Ok(v) => v,
                     Err(e) => {
-                        tex.destroy(dev);
+                        tex.destroy(ctx);
                         return Err(e);
                     }
                 };
-                let staging = if metadata_only {
-                    None
+                if metadata_only {
+                    (tex, view, None, None)
                 } else {
-                    let buf = match VkBufferEntry::create(
-                        ctx,
-                        data_len,
-                        BufUse::TRANSFER_SRC,
-                        host_flags,
-                        false,
-                    ) {
-                        Ok(buf) => buf,
-                        Err(e) => {
-                            tex.destroy(dev);
+                    let ring_alloc = if allow_chunked_flush && data_len <= 16 * 1024 * 1024 {
+                        let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+                        ring.try_alloc(upload.data, TEX_RING_ALIGN, 1, 0)
+                    } else {
+                        None
+                    };
+                    if let Some((buf, off)) = ring_alloc {
+                        (tex, view, Some((buf, off)), None)
+                    } else {
+                        let buf = match VkBufferEntry::create(
+                            ctx,
+                            data_len,
+                            BufUse::TRANSFER_SRC,
+                            host_flags,
+                            false,
+                        ) {
+                            Ok(buf) => buf,
+                            Err(e) => {
+                                tex.destroy(ctx);
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) = buf.write_host(ctx, upload.data) {
+                            buf.destroy(ctx);
+                            tex.destroy(ctx);
                             return Err(e);
                         }
-                    };
-                    if let Err(e) = buf.write_host(ctx, upload.data) {
-                        buf.destroy(ctx);
-                        tex.destroy(dev);
-                        return Err(e);
+                        let vk_buf = buf.buffer;
+                        (tex, view, Some((vk_buf, 0)), Some(buf))
                     }
-                    Some(buf)
-                };
-                (tex, view, staging)
+                }
             };
             let image = tex.image;
-            let staging_idx = staging.map(|buf| {
-                let idx = transient.tex_stagings.len();
+            if let Some(buf) = owned_staging {
                 transient.tex_stagings.push(buf);
-                idx
-            });
+            }
+            chunk_bytes = chunk_bytes.saturating_add(data_len);
             if content_id != 0 {
                 transient.pending_textures.push((res_key, tex));
             } else {
@@ -11963,7 +12209,7 @@ impl Maxwell3dVkSession {
             );
             uploads.push(FusedTexUpload {
                 image,
-                staging_idx,
+                staging: staging_pair,
                 aspect: upload.aspect,
                 mip_levels: upload.mip_levels,
                 array_layers: upload.array_layers,
@@ -12254,7 +12500,7 @@ impl Maxwell3dVkSession {
                 base_array_layer: 0,
                 layer_count: up.array_layers,
             };
-            let Some(staging_idx) = up.staging_idx else {
+            let Some((staging_buf, staging_off)) = up.staging else {
                 // Metadata-only (`TXQ` query-only) image: transition directly without staging copy.
                 cmd_image_barrier_range(
                     dev,
@@ -12266,10 +12512,7 @@ impl Maxwell3dVkSession {
                 );
                 continue;
             };
-            let staging = transient
-                .tex_stagings
-                .get(staging_idx)
-                .ok_or_else(finished_err)?;
+            let _ = transient;
             cmd_image_barrier_range(
                 dev,
                 cb,
@@ -12283,7 +12526,7 @@ impl Maxwell3dVkSession {
                 .iter()
                 .map(|r| {
                     vk::BufferImageCopy::default()
-                        .buffer_offset(r.buffer_offset)
+                        .buffer_offset(staging_off.saturating_add(r.buffer_offset))
                         .buffer_row_length(r.buffer_row_length)
                         .buffer_image_height(r.buffer_image_height)
                         .image_subresource(vk::ImageSubresourceLayers {
@@ -12299,11 +12542,11 @@ impl Maxwell3dVkSession {
                         })
                 })
                 .collect();
-            // SAFETY: `staging.buffer` holds all mip regions and `up.image` is in `TRANSFER_DST_OPTIMAL`.
+            // SAFETY: `staging_buf` holds all mip regions at `staging_off` and `up.image` is `TRANSFER_DST_OPTIMAL`.
             unsafe {
                 dev.cmd_copy_buffer_to_image(
                     cb,
-                    staging.buffer,
+                    staging_buf,
                     up.image,
                     Lay::TRANSFER_DST_OPTIMAL,
                     &copies,
@@ -14307,11 +14550,18 @@ impl Maxwell3dVkSession {
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let t_tex = Instant::now();
+        if !req.evict_texture_content_ids.is_empty() {
+            self.evict_resident_textures_by_content_ids(
+                req.evict_texture_content_ids,
+                &mut transient.retired_textures,
+            );
+        }
         let tex_uploads = self.prepare_fused_texture_uploads(
             req.normal_textures,
             req.heap.as_ref(),
             transient,
             Some(transient_bound_keys),
+            true,
         )?;
         Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);
 
@@ -16639,6 +16889,12 @@ impl Maxwell3dVkSession {
 
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
+        if !req.evict_texture_content_ids.is_empty() {
+            self.evict_resident_textures_by_content_ids(
+                &req.evict_texture_content_ids,
+                &mut transient.retired_textures,
+            );
+        }
 
         // 1. Apply any pending SSBO uploads/patches/evictions before binding descriptors.
         let ssbo_patch_copies = if !req.ssbo_updates.is_empty() {
@@ -16909,7 +17165,7 @@ impl Maxwell3dVkSession {
                     let view = match img.get_or_create_view(dev, view_key) {
                         Ok(v) => v,
                         Err(e) => {
-                            img.destroy(dev);
+                            img.destroy(ctx);
                             return Err(e);
                         }
                     };
@@ -16923,13 +17179,13 @@ impl Maxwell3dVkSession {
                         ) {
                             Ok(b) => b,
                             Err(e) => {
-                                img.destroy(dev);
+                                img.destroy(ctx);
                                 return Err(e);
                             }
                         };
                         if let Err(e) = st.write_host(ctx, &tex.pixels) {
                             st.destroy(ctx);
-                            img.destroy(dev);
+                            img.destroy(ctx);
                             return Err(e);
                         }
                         Some(st)
@@ -16939,15 +17195,15 @@ impl Maxwell3dVkSession {
                     (img, view, staging_opt)
                 };
                 let vk_img = img.image;
-                let staging_idx = if let Some(st) = staging_opt {
-                    let idx = transient.tex_stagings.len();
+                let staging_pair = if let Some(st) = staging_opt {
+                    let vk_buf = st.buffer;
                     transient.tex_stagings.push(st);
-                    Some(idx)
+                    Some((vk_buf, 0))
                 } else {
                     None
                 };
                 let mut mip_regions = tex.mip_regions.clone();
-                if mip_regions.is_empty() && staging_idx.is_some() {
+                if mip_regions.is_empty() && staging_pair.is_some() {
                     mip_regions.push(Maxwell3dMipCopyRegion {
                         mip_level: 0,
                         width: tex.width,
@@ -16960,7 +17216,7 @@ impl Maxwell3dVkSession {
                 }
                 cp_static_tex_uploads.push(FusedTexUpload {
                     image: vk_img,
-                    staging_idx,
+                    staging: staging_pair,
                     aspect: tex.aspect,
                     mip_levels: tex.mip_levels,
                     array_layers: tex.array_layers,
@@ -18720,7 +18976,7 @@ impl Maxwell3dVkSession {
             heap.destroy(dev);
         }
         for tex in std::mem::take(&mut self.heap_null_textures) {
-            tex.destroy(dev);
+            tex.destroy(ctx);
         }
         if self.heap_null_sampler != vk::Sampler::null() {
             // SAFETY: Device is idle and the heap that referenced the sampler is destroyed.
@@ -18729,7 +18985,7 @@ impl Maxwell3dVkSession {
         }
         self.heap_sampler_pins.clear();
         for (_, entry) in std::mem::take(&mut self.resident_textures) {
-            entry.image.destroy(dev);
+            entry.image.destroy(ctx);
         }
         if self.gpu_prof_pool != vk::QueryPool::null() {
             // SAFETY: All GPU work completed above before session teardown.

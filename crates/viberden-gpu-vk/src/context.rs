@@ -81,6 +81,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
     pub(crate) timeline_semaphore: vk::Semaphore,
+    pub(crate) memory_pool: Mutex<crate::resources::VkMemoryPool>,
 }
 
 impl VkContextHandles {
@@ -152,6 +153,10 @@ impl VkContextHandles {
                 // SAFETY: Device is idle (or lost); destroying `command_pool` frees `command_buffer`.
                 unsafe { dev.destroy_command_pool(self.command_pool, None) };
             }
+            self.memory_pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .destroy_all(&dev);
             // SAFETY: All child handles created on `dev` have been destroyed and device is idle (or lost).
             unsafe { dev.destroy_device(None) };
         }
@@ -319,6 +324,7 @@ fn create_instance_and_surface(
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
         timeline_semaphore: vk::Semaphore::null(),
+        memory_pool: Mutex::new(crate::resources::VkMemoryPool::default()),
     }));
     let h = guard.0.as_mut().ok_or_else(destroyed_err)?;
     if val {

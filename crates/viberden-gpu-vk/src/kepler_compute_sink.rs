@@ -2025,6 +2025,22 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
             }
             return Err(err);
         }
+        // If the cache already dropped host pixels for the resident native target and this shader
+        // retargets the TIC to a different target/layer count, re-decode unkeyed pixels from guest.
+        let decoded =
+            if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != tex.target
+            {
+                let mut fresh = read_tic_texture_data_with_gob_swap_diag(
+                    &tic,
+                    snapshot.is_ampere_shader,
+                    bus,
+                    None,
+                )?;
+                fresh.content_id = 0;
+                fresh
+            } else {
+                decoded
+            };
         let Some(decoded) = retarget_decoded_texture(decoded, tex.target) else {
             // Incompatible TIC vs shader target: return null texture matching Vibeden & 3D sink.
             if let Some(c) = null_tex_counter.as_deref_mut() {

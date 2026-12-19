@@ -258,6 +258,7 @@ fn rearm_landed_phys_ranges(
 fn commit_ssbo_landing_to_host(
     host: &CliHostMemory,
     producer_id: u64,
+    dirty_offset: u64,
     full_phys_ranges: &[(u64, u64)],
     spans: &[(usize, Vec<u8>)],
 ) -> Result<(), GpuExecError> {
@@ -274,7 +275,7 @@ fn commit_ssbo_landing_to_host(
         }
         let mut cur_off = *span_off as u64;
         let mut rem: &[u8] = data.as_slice();
-        let mut seg_start = 0u64;
+        let mut seg_start = dirty_offset;
         for &(seg_paddr, seg_len) in full_phys_ranges {
             let seg_end = seg_start.saturating_add(seg_len);
             if cur_off < seg_end && !rem.is_empty() {
@@ -339,8 +340,8 @@ impl DynamicGpuProducerLander {
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos(&page_range, true)
                         .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
-                    for (producer_id, entry_base, ssbo_phys, spans) in landed_ssbos {
-                        commit_ssbo_landing_to_host(&host, producer_id, &ssbo_phys, &spans)
+                    for (producer_id, entry_base, dirty_offset, ssbo_phys, spans) in landed_ssbos {
+                        commit_ssbo_landing_to_host(&host, producer_id, dirty_offset, &ssbo_phys, &spans)
                             .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
                         cb_handle.record_landed_ssbo_sync(entry_base, spans);
                     }
@@ -1311,12 +1312,13 @@ impl CliGpuMemoryBus<'_> {
             }
             if land_ssbos {
                 let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
-                for (producer_id, entry_base, ssbo_phys, spans) in landed_ssbos {
+                for (producer_id, entry_base, dirty_offset, ssbo_phys, spans) in landed_ssbos {
                     if !self.guards.is_empty() {
                         for guard in &self.guards {
                             commit_ssbo_landing_to_host(
                                 guard.host(),
                                 producer_id,
+                                dirty_offset,
                                 &ssbo_phys,
                                 &spans,
                             )?;
@@ -2401,7 +2403,8 @@ fn format_gpu_exec_error_label(
         GpuExecError::InvalidSurface(
             tag @ ("maxwell3d_vk_backend_error"
             | "maxwell3d_vs_translate_failed"
-            | "maxwell3d_fs_translate_failed"),
+            | "maxwell3d_fs_translate_failed"
+            | "vk_worker_async_error"),
         ) => {
             if let Some(detail) = vk_3d_error {
                 format!("{tag}: {detail}")

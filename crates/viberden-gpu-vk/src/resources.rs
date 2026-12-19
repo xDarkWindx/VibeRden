@@ -4,8 +4,10 @@
 //! All handles (`ash::vk::*`) remain `pub(crate)`; every `unsafe` block holds at most one
 //! operation with an explicit `// SAFETY:` invariant.
 
+use std::collections::HashMap;
 use std::ops::BitOr;
 use std::ptr;
+use std::sync::PoisonError;
 
 use ash::vk::{self, MemoryPropertyFlags as Mpf};
 use viberden_gpu_core::{PixelFormat, QUAD_VERTEX_STRIDE_BYTES};
@@ -85,7 +87,33 @@ const fn valid_image_extent(width: u32, height: u32, max_dim: u32) -> bool {
     width > 0 && height > 0 && width <= max_dim && height <= max_dim
 }
 
-fn alloc_mem_preferred(
+fn scan_memory_type_excluding(
+    mem_props: &vk::PhysicalDeviceMemoryProperties,
+    type_filter: u32,
+    required: Mpf,
+    exclude_flag: Mpf,
+    exclude_idx: u32,
+) -> Option<u32> {
+    let count = usize::try_from(mem_props.memory_type_count)
+        .unwrap_or(0)
+        .min(mem_props.memory_types.len());
+    for (idx, mt) in mem_props.memory_types.iter().take(count).enumerate() {
+        let Ok(i) = u32::try_from(idx) else { break };
+        if i == exclude_idx {
+            continue;
+        }
+        let bit = 1_u32.checked_shl(i).unwrap_or(0);
+        if (type_filter & bit) != 0
+            && mt.property_flags.contains(required)
+            && (exclude_flag.is_empty() || !mt.property_flags.contains(exclude_flag))
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+pub(crate) fn alloc_mem_preferred(
     h: &VkContextHandles,
     dev: &ash::Device,
     req: vk::MemoryRequirements,
@@ -114,9 +142,46 @@ fn alloc_mem_preferred(
         .allocation_size(req.size)
         .memory_type_index(idx);
     // SAFETY: `dev` is live, `req.size > 0`, and `idx` is a valid memory type from `h.memory_properties`.
-    let memory =
-        unsafe { dev.allocate_memory(&info, None) }.map_err(|e| vk_err("vkAllocateMemory", e))?;
-    Ok((memory, allocated_flags))
+    match unsafe { dev.allocate_memory(&info, None) } {
+        Ok(memory) => Ok((memory, allocated_flags)),
+        Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if allow_fallback => {
+            // Spill to a non-DEVICE_LOCAL host-visible heap when VRAM is temporarily full.
+            let fallback_idx = scan_memory_type_excluding(
+                &h.memory_properties,
+                req.memory_type_bits,
+                Mpf::HOST_VISIBLE,
+                Mpf::DEVICE_LOCAL,
+                idx,
+            )
+            .or_else(|| {
+                scan_memory_type_excluding(
+                    &h.memory_properties,
+                    req.memory_type_bits,
+                    Mpf::HOST_VISIBLE,
+                    Mpf::empty(),
+                    idx,
+                )
+            });
+            if let Some(fb_idx) = fallback_idx {
+                let fb_flags = usize::try_from(fb_idx)
+                    .ok()
+                    .and_then(|i| h.memory_properties.memory_types.get(i))
+                    .map_or(Mpf::empty(), |mt| mt.property_flags);
+                let fb_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(fb_idx);
+                // SAFETY: `dev` is live, `req.size > 0`, and `fb_idx` is a valid memory type.
+                if let Ok(memory) = unsafe { dev.allocate_memory(&fb_info, None) } {
+                    return Ok((memory, fb_flags));
+                }
+            }
+            Err(vk_err(
+                "vkAllocateMemory",
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            ))
+        }
+        Err(e) => Err(vk_err("vkAllocateMemory", e)),
+    }
 }
 
 fn alloc_mem(
@@ -140,10 +205,372 @@ fn checked_host_map(host_coherent: bool, len: usize, cap: u64, reason: &'static 
     Ok(n)
 }
 
-/// Device buffer paired with its dedicated `VkDeviceMemory` allocation and optional persistent host mapping.
+const MEMORY_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const MEMORY_SUBALLOC_MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_EMPTY_SLABS_PER_BUCKET: usize = 1;
+
+fn align_up_u64(v: u64, align: u64) -> Option<u64> {
+    let a = align.max(1);
+    let rem = v % a;
+    if rem == 0 {
+        Some(v)
+    } else {
+        v.checked_add(a - rem)
+    }
+}
+
+/// Handle to a Vulkan memory allocation (either sub-allocated inside a 64 MiB session slab or
+/// dedicated for >32 MiB resources). Must be freed via [`free_mem_alloc`] before device teardown.
+pub(crate) struct VkMemAlloc {
+    pub(crate) memory: vk::DeviceMemory,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+    pub(crate) flags: Mpf,
+    pub(crate) mapped_ptr: Option<ptr::NonNull<u8>>,
+    mem_type: u32,
+    is_image: bool,
+    slab_id: Option<u32>,
+}
+
+struct SlabBlock {
+    id: u32,
+    memory: vk::DeviceMemory,
+    flags: Mpf,
+    mapped_base: Option<usize>,
+    free_spans: Vec<(u64, u64)>,
+    live_allocs: u32,
+}
+
+impl SlabBlock {
+    fn try_alloc(&mut self, size: u64, align: u64) -> Option<u64> {
+        for idx in 0..self.free_spans.len() {
+            let (start, len) = self.free_spans[idx];
+            let end = start.checked_add(len)?;
+            let aligned = align_up_u64(start, align)?;
+            let alloc_end = aligned.checked_add(size)?;
+            if alloc_end <= end {
+                let pre = aligned.saturating_sub(start);
+                let post = end.saturating_sub(alloc_end);
+                match (pre > 0, post > 0) {
+                    (false, false) => {
+                        self.free_spans.remove(idx);
+                    }
+                    (true, false) => {
+                        self.free_spans[idx] = (start, pre);
+                    }
+                    (false, true) => {
+                        self.free_spans[idx] = (alloc_end, post);
+                    }
+                    (true, true) => {
+                        self.free_spans[idx] = (start, pre);
+                        self.free_spans.insert(idx + 1, (alloc_end, post));
+                    }
+                }
+                self.live_allocs = self.live_allocs.saturating_add(1);
+                return Some(aligned);
+            }
+        }
+        None
+    }
+
+    fn free_span(&mut self, offset: u64, size: u64) {
+        self.live_allocs = self.live_allocs.saturating_sub(1);
+        let pos = self.free_spans.partition_point(|&(s, _)| s < offset);
+        let mut new_start = offset;
+        let mut new_end = offset.saturating_add(size);
+        let merge_next = pos < self.free_spans.len() && self.free_spans[pos].0 == new_end;
+        if merge_next {
+            new_end = self.free_spans[pos]
+                .0
+                .saturating_add(self.free_spans[pos].1);
+        }
+        let merge_prev = pos > 0
+            && self.free_spans[pos - 1]
+                .0
+                .saturating_add(self.free_spans[pos - 1].1)
+                == new_start;
+        if merge_prev {
+            new_start = self.free_spans[pos - 1].0;
+        }
+        let merged = (new_start, new_end.saturating_sub(new_start));
+        match (merge_prev, merge_next) {
+            (true, true) => {
+                self.free_spans[pos - 1] = merged;
+                self.free_spans.remove(pos);
+            }
+            (true, false) => {
+                self.free_spans[pos - 1] = merged;
+            }
+            (false, true) => {
+                self.free_spans[pos] = merged;
+            }
+            (false, false) => {
+                self.free_spans.insert(pos, merged);
+            }
+        }
+    }
+}
+
+/// Per-session Vulkan slab sub-allocator (`64 MiB` blocks separated by `(memory_type_index, is_image)`
+/// so buffers and optimal images never alias `bufferImageGranularity` pages and WDDM stays far below
+/// its live `vkAllocateMemory` handle limit).
+#[derive(Default)]
+pub(crate) struct VkMemoryPool {
+    next_slab_id: u32,
+    buckets: HashMap<(u32, bool), Vec<SlabBlock>>,
+}
+
+impl VkMemoryPool {
+    pub(crate) fn destroy_all(&mut self, dev: &ash::Device) {
+        for (_, blocks) in self.buckets.drain() {
+            for block in blocks {
+                if block.mapped_base.is_some() {
+                    // SAFETY: Session teardown after `vkDeviceWaitIdle`; slab is persistently mapped.
+                    unsafe { dev.unmap_memory(block.memory) };
+                }
+                // SAFETY: Session teardown after `vkDeviceWaitIdle`; all child objects are destroyed.
+                unsafe { dev.free_memory(block.memory, None) };
+            }
+        }
+    }
+
+    fn try_suballoc_existing(
+        &mut self,
+        mem_type: u32,
+        is_image: bool,
+        size: u64,
+        align: u64,
+    ) -> Option<VkMemAlloc> {
+        let blocks = self.buckets.get_mut(&(mem_type, is_image))?;
+        for block in blocks.iter_mut() {
+            if let Some(offset) = block.try_alloc(size, align) {
+                let mapped_ptr = block.mapped_base.and_then(|base| {
+                    let off_usize = usize::try_from(offset).ok()?;
+                    ptr::NonNull::new(base.checked_add(off_usize)? as *mut u8)
+                });
+                return Some(VkMemAlloc {
+                    memory: block.memory,
+                    offset,
+                    size,
+                    flags: block.flags,
+                    mapped_ptr,
+                    mem_type,
+                    is_image,
+                    slab_id: Some(block.id),
+                });
+            }
+        }
+        None
+    }
+
+    fn allocate_new_slab(
+        &mut self,
+        h: &VkContextHandles,
+        dev: &ash::Device,
+        mem_type: u32,
+        is_image: bool,
+        size: u64,
+        align: u64,
+    ) -> Result<VkMemAlloc, vk::Result> {
+        let flags = usize::try_from(mem_type)
+            .ok()
+            .and_then(|i| h.memory_properties.memory_types.get(i))
+            .map_or(Mpf::empty(), |mt| mt.property_flags);
+        let slab_size = MEMORY_SLAB_BYTES;
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(slab_size)
+            .memory_type_index(mem_type);
+        // SAFETY: `dev` is live, `slab_size > 0`, and `mem_type` comes from `h.memory_properties`.
+        let memory = unsafe { dev.allocate_memory(&info, None) }?;
+        let host_coherent =
+            !is_image && flags.contains(Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT));
+        let mapped_base = if host_coherent {
+            // SAFETY: `memory` was just allocated with `HOST_VISIBLE | HOST_COHERENT` and is unmapped.
+            match unsafe { dev.map_memory(memory, 0, slab_size, vk::MemoryMapFlags::empty()) } {
+                Ok(raw) => Some(raw as usize),
+                Err(e) => {
+                    // SAFETY: Mapping failed; `memory` has no bound objects.
+                    unsafe { dev.free_memory(memory, None) };
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        self.next_slab_id = self.next_slab_id.wrapping_add(1);
+        let id = self.next_slab_id;
+        let mut block = SlabBlock {
+            id,
+            memory,
+            flags,
+            mapped_base,
+            free_spans: vec![(0, slab_size)],
+            live_allocs: 0,
+        };
+        let Some(offset) = block.try_alloc(size, align) else {
+            if block.mapped_base.is_some() {
+                // SAFETY: `memory` was mapped above and has no references.
+                unsafe { dev.unmap_memory(memory) };
+            }
+            // SAFETY: `memory` has no bound objects.
+            unsafe { dev.free_memory(memory, None) };
+            return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        };
+        let mapped_ptr = block.mapped_base.and_then(|base| {
+            let off_usize = usize::try_from(offset).ok()?;
+            ptr::NonNull::new(base.checked_add(off_usize)? as *mut u8)
+        });
+        self.buckets
+            .entry((mem_type, is_image))
+            .or_default()
+            .push(block);
+        Ok(VkMemAlloc {
+            memory,
+            offset,
+            size,
+            flags,
+            mapped_ptr,
+            mem_type,
+            is_image,
+            slab_id: Some(id),
+        })
+    }
+
+    fn free_slab_alloc(&mut self, dev: &ash::Device, alloc: &VkMemAlloc, slab_id: u32) {
+        let Some(blocks) = self.buckets.get_mut(&(alloc.mem_type, alloc.is_image)) else {
+            return;
+        };
+        let Some(pos) = blocks.iter().position(|b| b.id == slab_id) else {
+            return;
+        };
+        blocks[pos].free_span(alloc.offset, alloc.size);
+        if blocks[pos].live_allocs == 0 {
+            let empty_count = blocks.iter().filter(|b| b.live_allocs == 0).count();
+            if empty_count > MAX_EMPTY_SLABS_PER_BUCKET {
+                let removed = blocks.swap_remove(pos);
+                if removed.mapped_base.is_some() {
+                    // SAFETY: `live_allocs == 0`, so no GPU or host references remain in this slab.
+                    unsafe { dev.unmap_memory(removed.memory) };
+                }
+                // SAFETY: `live_allocs == 0`, all child objects in this slab were already destroyed.
+                unsafe { dev.free_memory(removed.memory, None) };
+            }
+        }
+    }
+}
+
+pub(crate) fn alloc_pooled_mem(
+    h: &VkContextHandles,
+    dev: &ash::Device,
+    req: vk::MemoryRequirements,
+    preferred: Mpf,
+    required: Mpf,
+    allow_fallback: bool,
+    is_image: bool,
+    want_host_map: bool,
+) -> Res<VkMemAlloc> {
+    if req.size == 0 {
+        return Err(vk_err(
+            "vkAllocateMemory",
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        ));
+    }
+    let idx = find_memory_type_preferred(
+        &h.memory_properties,
+        req.memory_type_bits,
+        preferred,
+        required,
+        allow_fallback,
+    )?;
+    if req.size <= MEMORY_SUBALLOC_MAX_BYTES {
+        let align = req.alignment.max(1);
+        let mut pool = h
+            .memory_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(a) = pool.try_suballoc_existing(idx, is_image, req.size, align) {
+            return Ok(a);
+        }
+        match pool.allocate_new_slab(h, dev, idx, is_image, req.size, align) {
+            Ok(a) => return Ok(a),
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if allow_fallback => {
+                let fb_idx = scan_memory_type_excluding(
+                    &h.memory_properties,
+                    req.memory_type_bits,
+                    Mpf::HOST_VISIBLE,
+                    Mpf::DEVICE_LOCAL,
+                    idx,
+                )
+                .or_else(|| {
+                    scan_memory_type_excluding(
+                        &h.memory_properties,
+                        req.memory_type_bits,
+                        Mpf::HOST_VISIBLE,
+                        Mpf::empty(),
+                        idx,
+                    )
+                });
+                if let Some(fb) = fb_idx {
+                    if let Some(a) = pool.try_suballoc_existing(fb, is_image, req.size, align) {
+                        return Ok(a);
+                    }
+                    if let Ok(a) = pool.allocate_new_slab(h, dev, fb, is_image, req.size, align) {
+                        return Ok(a);
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        drop(pool);
+    }
+    let (memory, flags) = alloc_mem_preferred(h, dev, req, preferred, required, allow_fallback)?;
+    let mapped_ptr = if want_host_map && is_host_coherent_mapping(required, flags) {
+        // SAFETY: `memory` is a freshly allocated dedicated `HOST_VISIBLE | HOST_COHERENT` block.
+        let raw = match unsafe { dev.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) } {
+            Ok(p) => p,
+            Err(e) => {
+                // SAFETY: Mapping failed; `memory` has no bound objects.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(vk_err("vkMapMemory", e));
+            }
+        };
+        ptr::NonNull::new(raw.cast::<u8>())
+    } else {
+        None
+    };
+    Ok(VkMemAlloc {
+        memory,
+        offset: 0,
+        size: req.size,
+        flags,
+        mapped_ptr,
+        mem_type: idx,
+        is_image,
+        slab_id: None,
+    })
+}
+
+pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkMemAlloc) {
+    if let Some(slab_id) = alloc.slab_id {
+        let mut pool = h
+            .memory_pool
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.free_slab_alloc(dev, &alloc, slab_id);
+    } else {
+        if alloc.mapped_ptr.is_some() {
+            // SAFETY: Dedicated allocation was persistently mapped and has no live GPU/host users.
+            unsafe { dev.unmap_memory(alloc.memory) };
+        }
+        // SAFETY: Dedicated allocation has no bound objects remaining.
+        unsafe { dev.free_memory(alloc.memory, None) };
+    }
+}
+
+/// Device buffer paired with its pooled/dedicated `VkMemAlloc` and optional persistent host mapping.
 pub(crate) struct VkBufferEntry {
     pub(crate) buffer: vk::Buffer,
-    pub(crate) memory: vk::DeviceMemory,
+    alloc: VkMemAlloc,
     pub(crate) size_bytes: u64,
     host_coherent: bool,
     mapped_ptr: Option<ptr::NonNull<u8>>,
@@ -171,52 +598,36 @@ impl VkBufferEntry {
             unsafe { dev.create_buffer(&info, None) }.map_err(|e| vk_err("vkCreateBuffer", e))?;
         // SAFETY: `dev` and `buffer` are live handles.
         let req = unsafe { dev.get_buffer_memory_requirements(buffer) };
-        let (memory, allocated_flags) = match alloc_mem_preferred(
+        let want_host_map = required_flags.contains(Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT));
+        let alloc = match alloc_pooled_mem(
             h,
             dev,
             req,
             preferred_flags,
             required_flags,
             allow_host_fallback,
+            false,
+            want_host_map,
         ) {
-            Ok(pair) => pair,
+            Ok(a) => a,
             Err(e) => {
                 // SAFETY: `buffer` is unbound and no GPU work references it.
                 unsafe { dev.destroy_buffer(buffer, None) };
                 return Err(e);
             }
         };
-        // SAFETY: `buffer` and `memory` were allocated on `dev` with matching requirements.
-        if let Err(e) = unsafe { dev.bind_buffer_memory(buffer, memory, 0) } {
-            // SAFETY: Binding failed; `memory` is unreferenced.
-            unsafe { dev.free_memory(memory, None) };
+        // SAFETY: `buffer` and `alloc.memory` at `alloc.offset` were allocated with matching requirements.
+        if let Err(e) = unsafe { dev.bind_buffer_memory(buffer, alloc.memory, alloc.offset) } {
+            free_mem_alloc(h, dev, alloc);
             // SAFETY: Binding failed; `buffer` is unreferenced.
             unsafe { dev.destroy_buffer(buffer, None) };
             return Err(vk_err("vkBindBufferMemory", e));
         }
-        let host_coherent = is_host_coherent_mapping(required_flags, allocated_flags);
-        let mapped_ptr = if host_coherent {
-            // SAFETY: `dev` is live, `memory` is bound to `buffer` with `size_bytes > 0` and
-            // `HOST_VISIBLE | HOST_COHERENT`, and `memory` is not currently mapped.
-            let raw =
-                match unsafe { dev.map_memory(memory, 0, size_bytes, vk::MemoryMapFlags::empty()) }
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        // SAFETY: Mapping failed; `memory` is unreferenced.
-                        unsafe { dev.free_memory(memory, None) };
-                        // SAFETY: Mapping failed; `buffer` is unreferenced.
-                        unsafe { dev.destroy_buffer(buffer, None) };
-                        return Err(vk_err("vkMapMemory", e));
-                    }
-                };
-            ptr::NonNull::new(raw.cast::<u8>())
-        } else {
-            None
-        };
+        let host_coherent = is_host_coherent_mapping(required_flags, alloc.flags);
+        let mapped_ptr = if host_coherent { alloc.mapped_ptr } else { None };
         Ok(Self {
             buffer,
-            memory,
+            alloc,
             size_bytes,
             host_coherent,
             mapped_ptr,
@@ -335,15 +746,10 @@ impl VkBufferEntry {
     }
 
     pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
-        if let Ok((_, dev)) = dev_handles(ctx) {
-            if self.mapped_ptr.is_some() {
-                // SAFETY: `self.memory` is persistently mapped on `dev` and no GPU/host access remains.
-                unsafe { dev.unmap_memory(self.memory) };
-            }
+        if let Ok((h, dev)) = dev_handles(ctx) {
             // SAFETY: Caller ensures GPU work referencing `self.buffer` has completed.
             unsafe { dev.destroy_buffer(self.buffer, None) };
-            // SAFETY: `self.buffer` is destroyed, `self.memory` is unmapped, and belongs to `dev`.
-            unsafe { dev.free_memory(self.memory, None) };
+            free_mem_alloc(h, dev, self.alloc);
         }
     }
 }

@@ -395,7 +395,7 @@ impl Default for ResidentSurfaceTable {
 impl ResidentSurfaceTable {
     #[must_use]
     pub(crate) fn from_device_local(device_local_bytes: u64) -> Self {
-        let budget = crate::cache_budget::CacheBudget::from_device_local(device_local_bytes);
+        let budget = crate::cache_budget::CacheBudget::surfaces_from_device_local(device_local_bytes);
         let max_bytes = usize::try_from(budget.expected).unwrap_or(RESIDENT_SURFACE_MAX_BYTES);
         Self::with_limits(max_bytes, RESIDENT_SURFACE_MAX_ENTRIES)
     }

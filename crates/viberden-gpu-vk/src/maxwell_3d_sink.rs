@@ -2035,14 +2035,23 @@ fn decode_astc_2d_mip_chain(
     block_w: u32,
     block_h: u32,
     is_srgb: bool,
+    recompress_bc3: bool,
 ) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
     let mut total_decoded_bytes = 0usize;
     for reg in raw_regions {
-        let slice_out_bytes = usize::try_from(reg.width)
-            .ok()
-            .and_then(|w| w.checked_mul(usize::try_from(reg.height).ok()?))
-            .and_then(|px| px.checked_mul(4))
-            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let slice_out_bytes = if recompress_bc3 {
+            usize::try_from(reg.width.div_ceil(4))
+                .ok()
+                .and_then(|bx| bx.checked_mul(usize::try_from(reg.height.div_ceil(4)).ok()?))
+                .and_then(|n| n.checked_mul(16))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?
+        } else {
+            usize::try_from(reg.width)
+                .ok()
+                .and_then(|w| w.checked_mul(usize::try_from(reg.height).ok()?))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?
+        };
         let num_slices = usize::try_from(
             array_layers
                 .checked_mul(reg.depth)
@@ -2088,11 +2097,17 @@ fn decode_astc_2d_mip_chain(
             let slice_src = raw_bytes
                 .get(src_start..src_end)
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
-            let rgba = crate::astc::decode_astc_2d_surface(
-                slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
-            )
+            let out_slice = if recompress_bc3 {
+                crate::astc::decode_astc_2d_surface_to_bc3(
+                    slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
+                )
+            } else {
+                crate::astc::decode_astc_2d_surface(
+                    slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
+                )
+            }
             .map_err(GpuExecError::InvalidSurface)?;
-            decoded_bytes.extend_from_slice(&rgba);
+            decoded_bytes.extend_from_slice(&out_slice);
         }
         decoded_regions.push(Maxwell3dMipCopyRegion {
             buffer_offset: dst_buf_off,
@@ -2220,7 +2235,7 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<TicDecodedData, GpuExecError> {
-    let res = read_tic_texture_data_with_reader(tic, turing_gob_swap, &mut |va, dst| {
+    let res = read_tic_texture_data_with_reader(tic, turing_gob_swap, false, &mut |va, dst| {
         bus.read_gpu(va, dst)
     });
     if matches!(
@@ -2341,6 +2356,7 @@ pub(crate) fn decode_tic_metadata_with_format(
 fn read_tic_texture_data_with_reader(
     tic: &TicDescriptor,
     turing_gob_swap: bool,
+    recompress_astc_bc3: bool,
     read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
@@ -2463,6 +2479,7 @@ fn read_tic_texture_data_with_reader(
         0x05 | 0x30 => compact_z32_x24s8_texels_to_f32(&mut raw_pixels, &mut raw_regions),
         _ => {}
     }
+    let use_astc_bc3 = is_astc && recompress_astc_bc3 && !is_3d;
     let (pixels, mip_regions) = if is_astc {
         decode_astc_2d_mip_chain(
             &raw_pixels,
@@ -2471,13 +2488,24 @@ fn read_tic_texture_data_with_reader(
             u32::from(fmt_info.block_w),
             u32::from(fmt_info.block_h),
             tic.srgb,
+            use_astc_bc3,
         )?
     } else {
         (raw_pixels, raw_regions)
     };
+    let (final_vk_format, final_is_bc) = if use_astc_bc3 {
+        let fmt = if tic.srgb {
+            vk::Format::BC3_SRGB_BLOCK
+        } else {
+            vk::Format::BC3_UNORM_BLOCK
+        };
+        (fmt, true)
+    } else {
+        (vk_format, is_bc)
+    };
     Ok(TicDecodedData {
-        vk_format,
-        is_bc,
+        vk_format: final_vk_format,
+        is_bc: final_is_bc,
         aspect: tic_format_aspect(tic.format),
         target,
         width: view_w,
@@ -2608,8 +2636,10 @@ const TEXTURE_VOLATILE_COOLDOWN_HITS: u32 = 64;
 struct TextureDecodeCacheEntry {
     last_used: u64,
     footprint: u64,
+    decoded_bytes: usize,
     content_hash: (u64, u64),
     decoded: TicDecodedData,
+    uploaded_target: Option<TexTarget>,
     write_epoch: Option<u64>,
     gmmu_mapping_gen: Option<u64>,
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
@@ -2740,6 +2770,9 @@ struct TextureDecodeCache {
     turing_gob_swap: bool,
     dirty_ssbos: Arc<DirtySsboIndex>,
     entries: HashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
+    content_id_to_key: HashMap<u64, TextureDecodeCacheKey>,
+    pinned_content_ids: HashSet<u64>,
+    pending_evictions: Vec<u64>,
     content_stamps: HashMap<u64, Arc<[(PageIndex, ContentEpoch)]>>,
     total_bytes: usize,
     budget: CacheBudget,
@@ -2777,6 +2810,9 @@ impl TextureDecodeCache {
             turing_gob_swap,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             entries: HashMap::new(),
+            content_id_to_key: HashMap::new(),
+            pinned_content_ids: HashSet::new(),
+            pending_evictions: Vec::new(),
             content_stamps: HashMap::new(),
             total_bytes: 0,
             budget: CacheBudget::from_device_local(0),
@@ -2793,7 +2829,61 @@ impl TextureDecodeCache {
 
     /// Sizes the cache for the device the worker opened (`0` keeps the unknown-device budget).
     fn set_device_local_bytes(&mut self, device_local_bytes: u64) {
-        self.budget = CacheBudget::from_device_local(device_local_bytes);
+        self.budget = CacheBudget::textures_from_device_local(device_local_bytes);
+    }
+
+    fn take_pending_evictions(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_evictions)
+    }
+
+    fn clear_pinned_content_ids(&mut self) {
+        self.pinned_content_ids.clear();
+    }
+
+    fn pin_content_id(&mut self, content_id: u64) {
+        if content_id != 0 {
+            self.pinned_content_ids.insert(content_id);
+        }
+    }
+
+    /// Releases host-RAM decoded pixel bytes once the texture has been queued in-order to the
+    /// Vulkan worker for upload into `resident_textures`. Only active in `Resident` mode when
+    /// uploaded under its native decoded target, so `Verify`/`Exact`/retargets remain unaffected.
+    fn mark_uploaded(&mut self, content_id: u64, uploaded_target: TexTarget) {
+        if self.residency_mode != GpuResidencyMode::Resident || content_id == 0 {
+            return;
+        }
+        let Some(&key) = self.content_id_to_key.get(&content_id) else {
+            return;
+        };
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.decoded.content_id == content_id
+            && entry.decoded.target == uploaded_target
+        {
+            entry.uploaded_target = Some(uploaded_target);
+            if !entry.decoded.pixels.is_empty() {
+                entry.decoded.pixels = Arc::from([]);
+            }
+        }
+    }
+
+    /// Drops entries whose host pixels were elided when a fresh Vulkan worker starts.
+    fn on_worker_reset(&mut self) {
+        let mut stale_keys = Vec::new();
+        for (k, e) in &self.entries {
+            if e.uploaded_target.is_some() || e.decoded.pixels.is_empty() {
+                stale_keys.push(*k);
+            }
+        }
+        for k in stale_keys {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
+                self.content_id_to_key.remove(&removed.decoded.content_id);
+                self.content_stamps.remove(&removed.decoded.content_id);
+            }
+        }
+        self.pinned_content_ids.clear();
+        self.pending_evictions.clear();
     }
 
     fn page_stamps_for_content_id(&self, content_id: u64) -> Arc<[(PageIndex, ContentEpoch)]> {
@@ -2840,27 +2930,38 @@ impl TextureDecodeCache {
             return;
         }
         if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.decoded.pixels.len());
+            self.total_bytes = self.total_bytes.saturating_sub(prev.decoded_bytes);
+            self.content_id_to_key.remove(&prev.decoded.content_id);
             self.content_stamps.remove(&prev.decoded.content_id);
+            if prev.uploaded_target.is_some()
+                && !self.pinned_content_ids.contains(&prev.decoded.content_id)
+            {
+                self.pending_evictions.push(prev.decoded.content_id);
+            }
         }
         let victims = collect_lru(
             self.budget,
             u64::try_from(self.total_bytes).unwrap_or(u64::MAX),
             u64::try_from(entry_bytes).unwrap_or(u64::MAX),
-            self.entries.iter().map(|(k, e)| {
-                (
-                    *k,
-                    e.last_used,
-                    u64::try_from(e.decoded.pixels.len()).unwrap_or(u64::MAX),
-                )
-            }),
+            self.entries
+                .iter()
+                .filter(|(_, e)| !self.pinned_content_ids.contains(&e.decoded.content_id))
+                .map(|(k, e)| {
+                    (
+                        *k,
+                        e.last_used,
+                        u64::try_from(e.decoded_bytes).unwrap_or(u64::MAX),
+                    )
+                }),
         );
         for evict_key in victims {
             if let Some(removed) = self.entries.remove(&evict_key) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.decoded.pixels.len());
+                self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
+                self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
+                if removed.uploaded_target.is_some() {
+                    self.pending_evictions.push(removed.decoded.content_id);
+                }
             }
         }
         self.next_content_id = self.next_content_id.wrapping_add(1);
@@ -2873,14 +2974,17 @@ impl TextureDecodeCache {
             self.content_stamps
                 .insert(decoded.content_id, Arc::clone(&stamps_arc));
         }
+        self.content_id_to_key.insert(decoded.content_id, key);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
             key,
             TextureDecodeCacheEntry {
                 last_used: seq,
                 footprint,
+                decoded_bytes: entry_bytes,
                 content_hash,
                 decoded: decoded.clone(),
+                uploaded_target: None,
                 write_epoch,
                 gmmu_mapping_gen,
                 page_stamps: stamps_arc,
@@ -3031,9 +3135,11 @@ impl TextureDecodeCache {
                 }
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
+                let recompress_bc3 = self.residency_mode == GpuResidencyMode::Resident;
                 let mut decoded = read_tic_texture_data_with_reader(
                     tic,
                     self.turing_gob_swap,
+                    recompress_bc3,
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
@@ -3052,7 +3158,13 @@ impl TextureDecodeCache {
                 return Ok(decoded);
             }
         }
-        let decoded = read_tic_texture_data_with_gob_swap(tic, self.turing_gob_swap, bus)?;
+        let recompress_bc3 = self.residency_mode == GpuResidencyMode::Resident;
+        let decoded = read_tic_texture_data_with_reader(
+            tic,
+            self.turing_gob_swap,
+            recompress_bc3,
+            &mut |va, dst| bus.read_gpu(va, dst),
+        )?;
         self.misses = self.misses.saturating_add(1);
         Ok(decoded)
     }
@@ -3100,9 +3212,9 @@ impl TextureDecodeCache {
                         raw_header,
                     };
                     if let Some(removed) = self.entries.remove(&key) {
-                        self.total_bytes = self
-                            .total_bytes
-                            .saturating_sub(removed.decoded.pixels.len());
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.decoded_bytes);
+                        self.content_id_to_key.remove(&removed.decoded.content_id);
+                        self.content_stamps.remove(&removed.decoded.content_id);
                     }
                     return Ok(exact);
                 }
@@ -4155,6 +4267,10 @@ fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
     clippy::too_many_arguments,
     reason = "mirrors fetch_maxwell_textures_2d_inner_diag inputs for the heap"
 )]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves TIC/TSC bindless pools with optional streaming preload to Vulkan worker"
+)]
 fn fetch_bindless_heap(
     header_pool: Maxwell3dDescriptorPool,
     sampler_pool: Maxwell3dDescriptorPool,
@@ -4164,9 +4280,20 @@ fn fetch_bindless_heap(
     mut cache: Option<&mut TextureDecodeCache>,
     mut scratch: Option<&mut DrawScratchBuffers>,
     mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
+    preload_target: Option<(&SyncSender<WorkerMsg>, &ActiveSessionKey)>,
 ) -> Result<BindlessHeapFetch, GpuExecError> {
+    const PRELOAD_BATCH_COUNT: usize = 64;
+    const PRELOAD_BATCH_BYTES: usize = 48 * 1024 * 1024;
     let mut out = BindlessHeapFetch::default();
     let resident_base = resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
+    if preload_target.is_some()
+        && let Some(c) = cache.as_deref_mut()
+    {
+        c.clear_pinned_content_ids();
+    }
+    let mut preload_batch: Vec<DecodedTexture2d> = Vec::new();
+    let mut preload_bytes: usize = 0;
+    let mut clear_heap_on_first_preload = preload_target.is_some();
     if header_pool.address.get() != 0 {
         let count = header_pool
             .limit
@@ -4250,10 +4377,77 @@ fn fetch_bindless_heap(
                         && !is_uint_vk_format(tex.vk_format)
                         && !is_sint_vk_format(tex.vk_format) =>
                 {
-                    out.textures.push(tex);
+                    if let Some(c) = cache.as_deref_mut() {
+                        c.pin_content_id(tex.content_id);
+                    }
+                    if let Some((tx, target_key)) = preload_target
+                        && !tex.pixels.is_empty()
+                    {
+                        preload_bytes = preload_bytes.saturating_add(tex.pixels.len());
+                        preload_batch.push(tex.clone());
+                        if preload_batch.len() >= PRELOAD_BATCH_COUNT
+                            || preload_bytes >= PRELOAD_BATCH_BYTES
+                        {
+                            let uploaded: Vec<(u64, TexTarget)> = preload_batch
+                                .iter()
+                                .map(|t| (t.content_id, t.target))
+                                .collect();
+                            let evict_content_ids = cache
+                                .as_deref_mut()
+                                .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
+                            let clear_heap = clear_heap_on_first_preload;
+                            clear_heap_on_first_preload = false;
+                            if tx
+                                .send(WorkerMsg::PreloadTexturesAsync {
+                                    target: target_key.clone(),
+                                    textures: std::mem::take(&mut preload_batch),
+                                    evict_content_ids,
+                                    clear_heap_bindings: clear_heap,
+                                })
+                                .is_ok()
+                                && let Some(c) = cache.as_deref_mut()
+                            {
+                                for (cid, tgt) in uploaded {
+                                    c.mark_uploaded(cid, tgt);
+                                }
+                            }
+                            preload_bytes = 0;
+                        }
+                        let mut slim = tex;
+                        slim.pixels = Arc::from([]);
+                        out.textures.push(slim);
+                    } else {
+                        out.textures.push(tex);
+                    }
                 }
                 Ok(None) => {}
                 Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
+            }
+        }
+        if !preload_batch.is_empty()
+            && let Some((tx, target_key)) = preload_target
+        {
+            let uploaded: Vec<(u64, TexTarget)> = preload_batch
+                .iter()
+                .map(|t| (t.content_id, t.target))
+                .collect();
+            let evict_content_ids = cache
+                .as_deref_mut()
+                .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
+            let clear_heap = clear_heap_on_first_preload;
+            if tx
+                .send(WorkerMsg::PreloadTexturesAsync {
+                    target: target_key.clone(),
+                    textures: std::mem::take(&mut preload_batch),
+                    evict_content_ids,
+                    clear_heap_bindings: clear_heap,
+                })
+                .is_ok()
+                && let Some(c) = cache.as_deref_mut()
+            {
+                for (cid, tgt) in uploaded {
+                    c.mark_uploaded(cid, tgt);
+                }
             }
         }
     }
@@ -4356,8 +4550,8 @@ fn resolve_tic_texture(
     }
     if query_only {
         let decoded = decode_tic_metadata_only(&tic)?;
-        let Some(decoded) = retarget_decoded_texture(decoded, target) else {
-            if let Some(c) = null_tex_counter {
+                let Some(decoded) = retarget_decoded_texture(decoded, target) else {
+                if let Some(c) = null_tex_counter {
                 c.fetch_add(1, Ordering::Relaxed);
             }
             return Ok(Some(make_null_decoded_texture_2d(
@@ -4489,6 +4683,16 @@ fn resolve_tic_texture(
             }
             return Err(err);
         }
+    };
+    // If the cache already dropped host pixels for the resident native target and this shader
+    // retargets the TIC to a different target/layer count, re-decode unkeyed pixels from guest.
+    let decoded = if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != target
+    {
+        let mut fresh = read_tic_texture_data_with_gob_swap(&tic, turing_gob_swap, bus)?;
+        fresh.content_id = 0;
+        fresh
+    } else {
+        decoded
     };
     let Some(decoded) = retarget_decoded_texture(decoded, target) else {
         // The guest bound another kind of texture: the shader reads zero, as `Vibeden` does.
@@ -5584,6 +5788,7 @@ struct WorkerResidentDrawReq {
     zeta: Option<ResidentZetaAttachmentReq>,
     resident_textures: Vec<ResidentTexBinding>,
     normal_textures: Vec<DecodedTexture2d>,
+    evict_texture_content_ids: Vec<u64>,
     vs_bytecode: Arc<[u8]>,
     fs_bytecode: Arc<[u8]>,
     vs_digest: Option<ShaderBytecodeDigest>,
@@ -5677,6 +5882,16 @@ enum WorkerMsg {
         target: ActiveSessionKey,
         req: Box<ResidentComputeReq>,
         reply: SyncSender<Result<ResidentComputeOutput, VkBackendError>>,
+    },
+    ResidentComputeAsync {
+        target: ActiveSessionKey,
+        req: Box<ResidentComputeReq>,
+    },
+    PreloadTexturesAsync {
+        target: ActiveSessionKey,
+        textures: Vec<DecodedTexture2d>,
+        evict_content_ids: Vec<u64>,
+        clear_heap_bindings: bool,
     },
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
@@ -6353,6 +6568,7 @@ impl WorkerState {
                         fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                         resident_textures,
                         normal_textures: &textures,
+                        evict_texture_content_ids: &req.evict_texture_content_ids,
                         heap,
                         desc: &desc,
                         vs_digest: req.vs_digest,
@@ -6774,6 +6990,71 @@ impl WorkerState {
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
+            }
+            WorkerMsg::ResidentComputeAsync { target, req } => {
+                let before_rev = self.current_snapshot_rev();
+                let before_topo_rev = self.current_topology_rev();
+                let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
+                let res = self
+                    .ensure_session_resident(&target)
+                    .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                let is_err = res.is_err();
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+            }
+            WorkerMsg::PreloadTexturesAsync {
+                target,
+                textures,
+                evict_content_ids,
+                clear_heap_bindings,
+            } => {
+                let uploads: Vec<(Maxwell3dTextureUpload<'_>, u64)> = textures
+                    .iter()
+                    .map(|tex| {
+                        (
+                            Maxwell3dTextureUpload {
+                                vk_format: tex.vk_format,
+                                is_bc: tex.is_bc,
+                                aspect: tex.aspect,
+                                target: tex.target,
+                                width: tex.width,
+                                height: tex.height,
+                                depth: tex.depth,
+                                array_layers: tex.array_layers,
+                                mip_levels: tex.mip_levels,
+                                swizzle: tex.swizzle,
+                                mip_regions: tex.mip_regions.clone(),
+                                data: &tex.pixels,
+                                sampler: tex.sampler,
+                            },
+                            tex.content_id,
+                        )
+                    })
+                    .collect();
+                let res = self.ensure_session_resident(&target).and_then(|session| {
+                    session.preload_resident_textures(
+                        &uploads,
+                        &evict_content_ids,
+                        clear_heap_bindings,
+                    )
+                });
+                if let Err(err) = res {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
             }
             WorkerMsg::FlushPendingBatch { reply } => {
                 let _ = reply.send(self.handle_flush_pending_batch());
@@ -7704,7 +7985,8 @@ impl VkMaxwell3dPresentHandle {
 #[derive(Debug, Clone)]
 struct DirtySsboRecord {
     entry_base: u64,
-    entry_len: u64,
+    dirty_offset: u64,
+    dirty_len: u64,
     content_id: u64,
     phys_ranges: Arc<[(u64, u64)]>,
 }
@@ -7745,28 +8027,36 @@ impl DirtySsboIndex {
         self.has_pending_syncs.load(Ordering::Acquire)
     }
 
-    fn contains_content_id(&self, content_id: u64) -> bool {
+    fn get_dirty_span(&self, content_id: u64) -> Option<(u64, u64)> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return false;
+            return None;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.iter().any(|r| r.content_id == content_id)
+        guard
+            .iter()
+            .find(|r| r.content_id == content_id)
+            .map(|r| (r.dirty_offset, r.dirty_offset.saturating_add(r.dirty_len)))
     }
 
-    fn insert_or_keep(
+    fn upsert_range(
         &self,
         entry_base: u64,
-        entry_len: u64,
+        dirty_offset: u64,
+        dirty_len: u64,
         content_id: u64,
         phys_ranges: Arc<[(u64, u64)]>,
     ) {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.iter().any(|r| r.content_id == content_id) {
+        if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
+            rec.dirty_offset = dirty_offset;
+            rec.dirty_len = dirty_len;
+            rec.phys_ranges = phys_ranges;
             return;
         }
         guard.push(DirtySsboRecord {
             entry_base,
-            entry_len,
+            dirty_offset,
+            dirty_len,
             content_id,
             phys_ranges,
         });
@@ -7780,8 +8070,9 @@ impl DirtySsboIndex {
         let end = va.saturating_add(len);
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard.iter().any(|r| {
-            let r_end = r.entry_base.saturating_add(r.entry_len);
-            va < r_end && r.entry_base < end
+            let r_start = r.entry_base.saturating_add(r.dirty_offset);
+            let r_end = r_start.saturating_add(r.dirty_len);
+            va < r_end && r_start < end
         })
     }
 
@@ -7904,7 +8195,7 @@ impl VkMaxwell3dLandHandle {
         &self,
         phys_ranges: &[(u64, u64)],
         from_host: bool,
-    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
+    ) -> Result<Vec<(u64, u64, u64, Arc<[(u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
         let matched = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
         if matched.is_empty() {
             return Ok(Vec::new());
@@ -7948,6 +8239,7 @@ impl VkMaxwell3dLandHandle {
             out.push((
                 ssbo_producer_id(rec.content_id),
                 rec.entry_base,
+                rec.dirty_offset,
                 Arc::clone(&rec.phys_ranges),
                 spans,
             ));
@@ -8547,6 +8839,7 @@ impl VkMaxwell3dSink {
         let dirty_ssbos = Arc::new(DirtySsboIndex::default());
         let mut ssbo_content_cache = SsboContentCache::default();
         ssbo_content_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        ssbo_content_cache.retain_host_bytes = residency_mode != GpuResidencyMode::Resident;
         let mut geom_buffer_cache = GeomBufferCache::default();
         geom_buffer_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
         let mut cbuf_read_cache = CbufReadCache::default();
@@ -9420,24 +9713,74 @@ impl VkMaxwell3dSink {
                 .saturating_add(u64::try_from(t_alias.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
 
-        let mut dirty_rw_targets: Vec<(u64, u64)> = resident_rw_meta
-            .values()
-            .map(|&(entry_base, content_id, _)| (entry_base, content_id))
-            .collect();
+        // Collect exact writable subranges `(entry_base, content_id, dirty_off, dirty_end)` so
+        // fastmem only arms `PAGE_NOACCESS` on the actually bound writable bytes, never on the
+        // up-to-4 MiB read-only prefix `[entry_base .. buf_offset)` before the guest pointer.
+        let mut dirty_rw_targets: Vec<(u64, u64, u64, u64)> = Vec::new();
+        let mut record_rw_target =
+            |entry_base: u64, content_id: u64, buf_offset: u64, span_len: u64| {
+                let end = buf_offset.saturating_add(span_len.max(4));
+                if let Some(existing) = dirty_rw_targets
+                    .iter_mut()
+                    .find(|t| t.1 == content_id)
+                {
+                    existing.2 = existing.2.min(buf_offset);
+                    existing.3 = existing.3.max(end);
+                } else {
+                    dirty_rw_targets.push((entry_base, content_id, buf_offset, end));
+                }
+            };
+        for &(binding, ref slice, writable) in &req_ssbos {
+            if writable
+                && let ResidentComputeSsboSlice::Resident {
+                    content_id,
+                    buf_offset,
+                    len,
+                    ..
+                } = *slice
+                && let Some(&(entry_base, _, _)) = resident_rw_meta.get(&binding)
+            {
+                record_rw_target(entry_base, content_id, buf_offset, len as u64);
+            }
+        }
         for g in &fetched_ssbos.shared_groups {
             if g.writable
                 && let Some(meta) = g.resident
-                && !dirty_rw_targets
-                    .iter()
-                    .any(|&(_, cid)| cid == meta.content_id)
             {
-                dirty_rw_targets.push((meta.entry_base, meta.content_id));
+                let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
+                let wr_off = meta.buf_offset.saturating_add(sub);
+                let wr_len = (meta.span_len as u64).saturating_sub(sub);
+                record_rw_target(meta.entry_base, meta.content_id, wr_off, wr_len);
             }
         }
         let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         let any_resident_write = storage_images
             .iter()
             .any(|img| img.writable && img.resident_surface.is_some());
+        let has_inline_wr_ssbo = req_ssbos
+            .iter()
+            .any(|(_, s, w)| *w && matches!(s, ResidentComputeSsboSlice::Inline(_)))
+            || fetched_ssbos
+                .shared_groups
+                .iter()
+                .any(|g| g.writable && g.resident.is_none());
+        let all_simgs_already_dirty = storage_images.iter().all(|img| {
+            !img.writable
+                || (img.promote.is_none()
+                    && img
+                        .resident_surface
+                        .as_ref()
+                        .is_some_and(|k| snapshots.iter().any(|s| s.key == *k && s.dirty_on_gpu)))
+        });
+        let can_async = image_writebacks.is_empty()
+            && !has_inline_wr_ssbo
+            && all_simgs_already_dirty;
+        let uploaded_cp_textures: Vec<(u64, TexTarget)> = sampled_textures
+            .iter()
+            .filter(|t| t.content_id != 0 && !t.pixels.is_empty())
+            .map(|t| (t.content_id, t.target))
+            .collect();
+        let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
         let req = Box::new(ResidentComputeReq {
             spirv: tr.spirv,
             grid: snapshot.qmd.cta_raster_dim,
@@ -9448,20 +9791,40 @@ impl VkMaxwell3dSink {
             shared_ssbos: fetched_ssbos.shared_groups,
             storage_images,
             sampled_textures,
+            evict_texture_content_ids,
         });
 
         let t_wk = Instant::now();
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
-            target,
-            req,
-            reply: reply_tx,
-        });
-        if send_res.is_err() {
-            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-        }
-        let out = self.finish_worker_reply(reply_rx.recv())?;
+        let out_opt = if can_async {
+            self.check_async_error()?;
+            let send_res = self
+                .ensure_worker()?
+                .send(WorkerMsg::ResidentComputeAsync { target, req });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            for (cid, tgt) in uploaded_cp_textures {
+                self.texture_cache.mark_uploaded(cid, tgt);
+            }
+            None
+        } else {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
+                target,
+                req,
+                reply: reply_tx,
+            });
+            if send_res.is_err() {
+                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+            let out = self.finish_worker_reply(reply_rx.recv())?;
+            for (cid, tgt) in uploaded_cp_textures {
+                self.texture_cache.mark_uploaded(cid, tgt);
+            }
+            Some(out)
+        };
         {
             let cp = compute_sink.perf_mut();
             cp.wk_ns = cp
@@ -9471,7 +9834,9 @@ impl VkMaxwell3dSink {
         if any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         }
-        if !out.newly_dirty_surfaces.is_empty() {
+        if let Some(ref out) = out_opt
+            && !out.newly_dirty_surfaces.is_empty()
+        {
             for (img_id, phys) in &out.newly_dirty_surfaces {
                 let work_seq = self.next_work_seq();
                 bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)?;
@@ -9480,25 +9845,79 @@ impl VkMaxwell3dSink {
 
         let t_wb = Instant::now();
         let mut wb_ssbo_bytes = 0u64;
-        // Mark writable resident compute SSBOs GPU-dirty and arm fastmem producer ownership once
-        // on clean->dirty transition so pure-GPU SSBOs stay in DEVICE_LOCAL VRAM across submits
-        // and frames with zero per-submit readback; CPU or bus overlaps land lazily on demand.
+        // Mark writable resident compute SSBOs GPU-dirty and arm fastmem producer ownership ONLY
+        // on the page-aligned writable subrange `[off_pg..end_pg)` so pure-GPU SSBOs stay in VRAM
+        // without false-sharing faults on unrelated buffers in the read-only `[0..off_pg)` prefix.
         let mut newly_dirty_ssbos: Vec<(u64, Arc<[(u64, u64)]>)> = Vec::new();
-        for (entry_base, content_id) in dirty_rw_targets {
+        for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets {
             if let Some(entry_len) = self
                 .ssbo_content_cache
                 .mark_entry_gpu_dirty(entry_base, content_id)
-                && !self.dirty_ssbos.contains_content_id(content_id)
-                && let Ok(pr) = self.phys_range_cache.resolve(
-                    GpuVAddr::new(entry_base),
-                    ByteLen::new(entry_len.max(1)),
-                    bus,
-                )
-                && !pr.is_empty()
             {
-                self.dirty_ssbos
-                    .insert_or_keep(entry_base, entry_len, content_id, Arc::clone(&pr));
-                newly_dirty_ssbos.push((ssbo_producer_id(content_id), pr));
+                let off_pg = raw_off & !0xFFF;
+                let end_pg = raw_end.saturating_add(0xFFF).min(entry_len) & !0xFFF;
+                let end_pg = end_pg.max(off_pg.saturating_add(0x1000).min(entry_len));
+                let producer_id = ssbo_producer_id(content_id);
+                match self.dirty_ssbos.get_dirty_span(content_id) {
+                    None => {
+                        let span_len = end_pg.saturating_sub(off_pg).max(1);
+                        if let Ok(pr) = self.phys_range_cache.resolve(
+                            GpuVAddr::new(entry_base.saturating_add(off_pg)),
+                            ByteLen::new(span_len),
+                            bus,
+                        ) && !pr.is_empty()
+                        {
+                            self.dirty_ssbos.upsert_range(
+                                entry_base,
+                                off_pg,
+                                span_len,
+                                content_id,
+                                Arc::clone(&pr),
+                            );
+                            newly_dirty_ssbos.push((producer_id, pr));
+                        }
+                    }
+                    Some((old_off, old_end)) if off_pg < old_off || end_pg > old_end => {
+                        let new_off = old_off.min(off_pg);
+                        let new_end = old_end.max(end_pg);
+                        let new_len = new_end.saturating_sub(new_off).max(1);
+                        if let Ok(full_pr) = self.phys_range_cache.resolve(
+                            GpuVAddr::new(entry_base.saturating_add(new_off)),
+                            ByteLen::new(new_len),
+                            bus,
+                        ) && !full_pr.is_empty()
+                        {
+                            if new_off < old_off
+                                && let Ok(pre_pr) = self.phys_range_cache.resolve(
+                                    GpuVAddr::new(entry_base.saturating_add(new_off)),
+                                    ByteLen::new(old_off.saturating_sub(new_off)),
+                                    bus,
+                                )
+                                && !pre_pr.is_empty()
+                            {
+                                newly_dirty_ssbos.push((producer_id, pre_pr));
+                            }
+                            if new_end > old_end
+                                && let Ok(suf_pr) = self.phys_range_cache.resolve(
+                                    GpuVAddr::new(entry_base.saturating_add(old_end)),
+                                    ByteLen::new(new_end.saturating_sub(old_end)),
+                                    bus,
+                                )
+                                && !suf_pr.is_empty()
+                            {
+                                newly_dirty_ssbos.push((producer_id, suf_pr));
+                            }
+                            self.dirty_ssbos.upsert_range(
+                                entry_base,
+                                new_off,
+                                new_len,
+                                content_id,
+                                full_pr,
+                            );
+                        }
+                    }
+                    Some(_) => {}
+                }
             }
         }
         if !newly_dirty_ssbos.is_empty() {
@@ -9507,32 +9926,37 @@ impl VkMaxwell3dSink {
                 bus.mark_gpu_image_producer_ranges(*producer_id, phys, work_seq)?;
             }
         }
-        for diff in &out.resident_ssbo_diffs {
-            for (_, bytes) in &diff.spans {
-                wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
-            }
-            if let Some(&(aligned_base, _, _)) = resident_rw_meta.get(&diff.binding) {
-                self.ssbo_content_cache
-                    .apply_gpu_writeback_spans(aligned_base, &diff.spans, bus)?;
-            }
-        }
-        for (_, b) in &out.inline_ssbo_readbacks {
-            wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(b.len() as u64);
-        }
         let mut wb_img_bytes = 0u64;
-        for (_, b) in &out.image_readbacks {
-            wb_img_bytes = wb_img_bytes.saturating_add(b.len() as u64);
-        }
-        if !out.inline_ssbo_readbacks.is_empty() || !out.image_readbacks.is_empty() {
-            write_compute_readbacks_to_bus(
-                &fetched_ssbos.writebacks,
-                &out.inline_ssbo_readbacks,
-                &image_writebacks,
-                &out.image_readbacks,
-                snapshot.is_ampere_shader,
-                bus,
-            )?;
-        }
+        let defer_status = if let Some(out) = out_opt {
+            for diff in &out.resident_ssbo_diffs {
+                for (_, bytes) in &diff.spans {
+                    wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
+                }
+                if let Some(&(aligned_base, _, _)) = resident_rw_meta.get(&diff.binding) {
+                    self.ssbo_content_cache
+                        .apply_gpu_writeback_spans(aligned_base, &diff.spans, bus)?;
+                }
+            }
+            for (_, b) in &out.inline_ssbo_readbacks {
+                wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(b.len() as u64);
+            }
+            for (_, b) in &out.image_readbacks {
+                wb_img_bytes = wb_img_bytes.saturating_add(b.len() as u64);
+            }
+            if !out.inline_ssbo_readbacks.is_empty() || !out.image_readbacks.is_empty() {
+                write_compute_readbacks_to_bus(
+                    &fetched_ssbos.writebacks,
+                    &out.inline_ssbo_readbacks,
+                    &image_writebacks,
+                    &out.image_readbacks,
+                    snapshot.is_ampere_shader,
+                    bus,
+                )?;
+            }
+            out.defer_status
+        } else {
+            0
+        };
         {
             let cp = compute_sink.perf_mut();
             cp.wb_ssbo_bytes = cp.wb_ssbo_bytes.saturating_add(wb_ssbo_bytes);
@@ -9540,7 +9964,7 @@ impl VkMaxwell3dSink {
             cp.wb_ns = cp
                 .wb_ns
                 .saturating_add(u64::try_from(t_wb.elapsed().as_nanos()).unwrap_or(u64::MAX));
-            match out.defer_status {
+            match defer_status {
                 0 => cp.deferred_dispatches = cp.deferred_dispatches.saturating_add(1),
                 1 => cp.sync_wr_ssbo_dispatches = cp.sync_wr_ssbo_dispatches.saturating_add(1),
                 2 => cp.sync_wr_simg_dispatches = cp.sync_wr_simg_dispatches.saturating_add(1),
@@ -10690,6 +11114,7 @@ impl VkMaxwell3dSink {
 
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
+            self.texture_cache.on_worker_reset();
             let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(128);
             let cfg = self.config.clone();
             #[cfg(test)]
@@ -11396,7 +11821,7 @@ fn scan_max_index_slice(
 }
 
 struct GeomBufferEntry {
-    bytes: Arc<Vec<u8>>,
+    byte_len: usize,
     content_id: u64,
     global_write_epoch: u64,
     region_write_epoch: u64,
@@ -11454,7 +11879,7 @@ impl GeomBufferCache {
             if rel_off % 4 != 0 {
                 continue;
             }
-            let entry_len = u64::try_from(entry.bytes.len()).unwrap_or(0);
+            let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
             if let Some(avail) = entry_len.checked_sub(rel_off)
                 && avail >= len
             {
@@ -11478,7 +11903,7 @@ impl GeomBufferCache {
             if let Some(removed) = self.entries.remove(&victim_base) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(0));
+                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
                 self.pending_updates.push(ResidentSsboUpdate::Evict {
                     content_id: removed.content_id,
                 });
@@ -11519,7 +11944,7 @@ impl GeomBufferCache {
         let mut evict_unmapped = false;
         let mut hit_res: Option<(u64, u64, Option<Option<u32>>)> = None;
         if let Some(entry) = self.entries.get_mut(&entry_base) {
-            let entry_len_u64 = u64::try_from(entry.bytes.len()).unwrap_or(0);
+            let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             let same_map =
                 entry.gmmu_mapping_gen == cur_gmmu && entry.host_mapping_epoch == cur_host;
             let mut valid = same_map && entry.global_write_epoch == cur_global;
@@ -11567,9 +11992,8 @@ impl GeomBufferCache {
                                     .unwrap_or(new_global);
                                 self.pending_updates.push(ResidentSsboUpdate::Patch {
                                     content_id: entry.content_id,
-                                    patches: vec![(0, refreshed.clone())],
+                                    patches: vec![(0, refreshed)],
                                 });
-                                entry.bytes = Arc::new(refreshed);
                                 entry.page_stamps = new_stamps;
                                 entry.global_write_epoch = new_global;
                                 entry.region_write_epoch = new_reg;
@@ -11598,13 +12022,17 @@ impl GeomBufferCache {
                     if let Some(&cached) = entry.max_index_cache.get(&cache_key) {
                         cached
                     } else {
-                        let val = scan_max_index_slice(
-                            &entry.bytes,
-                            abs_start,
-                            slice_bytes,
-                            idx_type,
-                            restart,
-                        );
+                        let avail = entry_len_u64.saturating_sub(abs_start);
+                        let read_len = slice_bytes.min(avail);
+                        let val = if let Ok(slice_buf) = read_bounded_gpu_buffer(
+                            GpuVAddr::new(entry_base.saturating_add(abs_start)),
+                            read_len,
+                            bus,
+                        ) {
+                            scan_max_index_slice(&slice_buf, 0, read_len, idx_type, restart)
+                        } else {
+                            None
+                        };
                         if entry.max_index_cache.len() < 128 {
                             entry.max_index_cache.insert(cache_key, val);
                         }
@@ -11621,7 +12049,7 @@ impl GeomBufferCache {
             if let Some(removed) = self.entries.remove(&entry_base) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(0));
+                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
                 self.pending_updates.push(ResidentSsboUpdate::Evict {
                     content_id: removed.content_id,
                 });
@@ -11697,7 +12125,7 @@ impl GeomBufferCache {
         if let Some(old) = self.entries.remove(&gpu_va) {
             self.total_bytes = self
                 .total_bytes
-                .saturating_sub(u64::try_from(old.bytes.len()).unwrap_or(0));
+                .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
             self.pending_updates.push(ResidentSsboUpdate::Evict {
                 content_id: old.content_id,
             });
@@ -11716,17 +12144,17 @@ impl GeomBufferCache {
             max_index_cache.insert((start_byte, slice_bytes, fmt_b, restart), val);
         }
         let content_id = self.alloc_content_id();
-        let arc_bytes = Arc::new(buf);
+        let byte_len = buf.len();
         self.pending_updates.push(ResidentSsboUpdate::Upload {
             content_id,
-            bytes: Arc::clone(&arc_bytes),
+            bytes: Arc::new(buf),
             host_cached: false,
         });
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.entries.insert(
             gpu_va,
             GeomBufferEntry {
-                bytes: arc_bytes,
+                byte_len,
                 content_id,
                 global_write_epoch: cur_global,
                 region_write_epoch: cur_reg,
@@ -11766,6 +12194,9 @@ fn record_ssbo_bind_range_cap_hit(cap_hit: bool, count: &mut u64, logs: &mut Vec
 pub(crate) struct SsboContentCache {
     entries: BTreeMap<u64, SsboContentEntry>,
     dirty_ssbos: Arc<DirtySsboIndex>,
+    /// When `false` (`GpuResidencyMode::Resident`), host RAM copies are dropped immediately after
+    /// queuing `ResidentSsboUpdate::Upload` to the Vulkan worker, cutting commit charge by ~2 GiB.
+    retain_host_bytes: bool,
     total_bytes: u64,
     pub(crate) budget: CacheBudget,
     seq: u64,
@@ -11776,7 +12207,8 @@ pub(crate) struct SsboContentCache {
 }
 
 struct SsboContentEntry {
-    bytes: Arc<Vec<u8>>,
+    byte_len: usize,
+    bytes: Option<Arc<Vec<u8>>>,
     cap_hit: bool,
     content_id: u64,
     host_cached: bool,
@@ -11788,11 +12220,22 @@ struct SsboContentEntry {
     last_used: u64,
 }
 
+impl SsboContentEntry {
+    fn to_ssbo_bytes(&self, rel_off: usize, avail_len: usize) -> SsboBytes {
+        if let Some(ref arc) = self.bytes {
+            SsboBytes::shared_subrange(Arc::clone(arc), rel_off, avail_len, self.content_id)
+        } else {
+            SsboBytes::resident_only(rel_off, avail_len, self.content_id)
+        }
+    }
+}
+
 impl Default for SsboContentCache {
     fn default() -> Self {
         Self {
             entries: BTreeMap::new(),
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
+            retain_host_bytes: true,
             total_bytes: 0,
             budget: CacheBudget::buffers_from_device_local(0),
             seq: 0,
@@ -11815,7 +12258,7 @@ impl SsboContentCache {
             return None;
         }
         entry.gpu_dirty = true;
-        u64::try_from(entry.bytes.len()).ok()
+        u64::try_from(entry.byte_len).ok()
     }
 
     pub(crate) fn clear_entry_gpu_dirty(&mut self, entry_base: u64) {
@@ -11852,7 +12295,7 @@ impl SsboContentCache {
         if spans.is_empty() {
             return Ok(());
         }
-        let buf = Arc::make_mut(&mut entry.bytes);
+        let mut buf_opt = entry.bytes.as_mut().map(Arc::make_mut);
         let mut dirty_page_runs: Vec<(u64, u64)> = Vec::new();
         for (off, data) in spans {
             if data.is_empty() {
@@ -11860,7 +12303,9 @@ impl SsboContentCache {
             }
             let va = GpuVAddr::new(aligned_base.saturating_add(*off as u64));
             bus.write_gpu(va, data)?;
-            if let Some(dst) = buf.get_mut(*off..off.saturating_add(data.len())) {
+            if let Some(ref mut buf) = buf_opt
+                && let Some(dst) = buf.get_mut(*off..off.saturating_add(data.len()))
+            {
                 dst.copy_from_slice(data);
             }
             let page_va = va.get() & !0xFFF;
@@ -11891,7 +12336,7 @@ impl SsboContentCache {
                 }
             }
         }
-        let entry_len_u64 = u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX);
+        let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
         if let Some(ep) = bus
             .region_write_epoch_for_gpu_range(
                 GpuVAddr::new(aligned_base),
@@ -11918,7 +12363,7 @@ impl SsboContentCache {
             if rel_off % align != 0 {
                 continue;
             }
-            let entry_len = u64::try_from(entry.bytes.len()).unwrap_or(0);
+            let entry_len = u64::try_from(entry.byte_len).unwrap_or(0);
             let Some(avail) = entry_len.checked_sub(rel_off) else {
                 continue;
             };
@@ -11928,7 +12373,10 @@ impl SsboContentCache {
             // When the cached window hit the 16 MiB cap (mapping continues past the window),
             // require at least half the cap to remain after `aligned_base` so dynamic indexing
             // near the tail is never truncated.
-            if entry.cap_hit && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2) {
+            if entry.cap_hit
+                && entry_len >= MAX_SSBO_BIND_RANGE
+                && avail < min_aligned.max(MAX_SSBO_BIND_RANGE / 2)
+            {
                 continue;
             }
             return Some(entry_base);
@@ -11975,13 +12423,14 @@ impl SsboContentCache {
         self.sync_landed_ssbos(bus);
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
+        let retain_host_bytes = self.retain_host_bytes;
         let min_aligned = (min_bytes.saturating_add(3)) & !3;
         if let Some(entry_base) =
             self.find_covering_entry_base(aligned_base, min_aligned, min_offset_align)
             && let Some(entry) = self.entries.get_mut(&entry_base)
         {
             let rel_off = usize::try_from(aligned_base.saturating_sub(entry_base)).unwrap_or(0);
-            let avail_len = entry.bytes.len().saturating_sub(rel_off);
+            let avail_len = entry.byte_len.saturating_sub(rel_off);
             if entry.gpu_dirty && bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen) {
                 // Latest bytes live on the GPU from a deferred compute write:
                 // bind the live resident `VkBuffer` directly with zero landing or RAM refresh!
@@ -11990,18 +12439,10 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok((
-                    SsboBytes::shared_subrange(
-                        Arc::clone(&entry.bytes),
-                        rel_off,
-                        avail_len,
-                        entry.content_id,
-                    ),
-                    entry.cap_hit,
-                ));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
             }
             let base = GpuVAddr::new(entry_base);
-            let entry_len_u64 = u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX);
+            let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
             let cur_epoch = bus
                 .region_write_epoch_for_gpu_range(base, len)
@@ -12010,10 +12451,17 @@ impl SsboContentCache {
             let same_host = bus.host_mapping_epoch() == entry.host_mapping_epoch;
             if same_gmmu && cur_epoch == Some(entry.write_epoch) {
                 if need_host_cached && !entry.host_cached {
+                    let upload_bytes = if let Some(ref arc) = entry.bytes {
+                        Arc::clone(arc)
+                    } else {
+                        let mut b = vec![0u8; entry.byte_len];
+                        bus.read_gpu(base, &mut b)?;
+                        Arc::new(b)
+                    };
                     entry.host_cached = true;
                     self.pending_updates.push(ResidentSsboUpdate::Upload {
                         content_id: entry.content_id,
-                        bytes: Arc::clone(&entry.bytes),
+                        bytes: upload_bytes,
                         host_cached: true,
                     });
                 }
@@ -12022,25 +12470,24 @@ impl SsboContentCache {
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok((
-                    SsboBytes::shared_subrange(
-                        Arc::clone(&entry.bytes),
-                        rel_off,
-                        avail_len,
-                        entry.content_id,
-                    ),
-                    entry.cap_hit,
-                ));
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
             }
             if same_gmmu && same_host && !entry.page_stamps.is_empty() {
                 let mut dirty_pages = Vec::new();
                 if bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages) {
                     if dirty_pages.is_empty() {
                         if need_host_cached && !entry.host_cached {
+                            let upload_bytes = if let Some(ref arc) = entry.bytes {
+                                Arc::clone(arc)
+                            } else {
+                                let mut b = vec![0u8; entry.byte_len];
+                                bus.read_gpu(base, &mut b)?;
+                                Arc::new(b)
+                            };
                             entry.host_cached = true;
                             self.pending_updates.push(ResidentSsboUpdate::Upload {
                                 content_id: entry.content_id,
-                                bytes: Arc::clone(&entry.bytes),
+                                bytes: upload_bytes,
                                 host_cached: true,
                             });
                         }
@@ -12052,15 +12499,7 @@ impl SsboContentCache {
                         if let Some(p) = perf {
                             p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                         }
-                        return Ok((
-                            SsboBytes::shared_subrange(
-                                Arc::clone(&entry.bytes),
-                                rel_off,
-                                avail_len,
-                                entry.content_id,
-                            ),
-                            entry.cap_hit,
-                        ));
+                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
                     }
                     // Incremental dirty-page refresh: when up to half the pages in a large
                     // SSBO window changed, re-arm and re-read ONLY those 4 KiB pages instead of
@@ -12118,8 +12557,10 @@ impl SsboContentCache {
                                 let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
                                 if ok {
                                     let need_host_buf = !entry.host_cached && need_host_cached;
-                                    if need_host_buf || Arc::strong_count(&entry.bytes) == 1 {
-                                        let buf = Arc::make_mut(&mut entry.bytes);
+                                    if let Some(ref mut arc) = entry.bytes
+                                        && (need_host_buf || Arc::strong_count(arc) == 1)
+                                    {
+                                        let buf = Arc::make_mut(arc);
                                         for &(s, e) in &spans {
                                             let span_va = GpuVAddr::new(
                                                 entry_base.saturating_add(s as u64),
@@ -12162,10 +12603,17 @@ impl SsboContentCache {
                                         entry.write_epoch = ep;
                                     }
                                     if need_host_cached && !entry.host_cached {
+                                        let upload_bytes = if let Some(ref arc) = entry.bytes {
+                                            Arc::clone(arc)
+                                        } else {
+                                            let mut b = vec![0u8; entry.byte_len];
+                                            bus.read_gpu(base, &mut b)?;
+                                            Arc::new(b)
+                                        };
                                         entry.host_cached = true;
                                         self.pending_updates.push(ResidentSsboUpdate::Upload {
                                             content_id: entry.content_id,
-                                            bytes: Arc::clone(&entry.bytes),
+                                            bytes: upload_bytes,
                                             host_cached: true,
                                         });
                                     } else if !patches.is_empty() {
@@ -12180,24 +12628,68 @@ impl SsboContentCache {
                                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                                     }
                                     return Ok((
-                                        SsboBytes::shared_subrange(
-                                            Arc::clone(&entry.bytes),
-                                            rel_off,
-                                            avail_len,
-                                            entry.content_id,
-                                        ),
+                                        entry.to_ssbo_bytes(rel_off, avail_len),
                                         entry.cap_hit,
                                     ));
                                 }
                             }
                         }
+                    } else if let Ok(Some(new_stamps)) = bus.arm_ro_gpu_range(base, len) {
+                        // Bulk dirty (>50% of pages modified): refresh in-place into the existing
+                        // `content_id` (`VkBuffer`) via `Patch` instead of evicting and reallocating
+                        // a new `DEVICE_LOCAL` buffer (`vkAllocateMemory` + `vkFreeMemory` stall).
+                        let full_len = entry.byte_len;
+                        let mut full_buf = vec![0u8; full_len];
+                        if bus.read_gpu(base, &mut full_buf).is_ok() {
+                            entry.page_stamps = new_stamps;
+                            if let Some(ep) = bus
+                                .region_write_epoch_for_gpu_range(base, len)
+                                .or_else(|| bus.global_write_epoch())
+                            {
+                                entry.write_epoch = ep;
+                            }
+                            let need_upgrade = need_host_cached && !entry.host_cached;
+                            if need_upgrade {
+                                entry.host_cached = true;
+                                let arc = Arc::new(full_buf);
+                                if retain_host_bytes {
+                                    entry.bytes = Some(Arc::clone(&arc));
+                                }
+                                self.pending_updates.push(ResidentSsboUpdate::Upload {
+                                    content_id: entry.content_id,
+                                    bytes: arc,
+                                    host_cached: true,
+                                });
+                            } else {
+                                if retain_host_bytes && !entry.host_cached {
+                                    entry.bytes = Some(Arc::new(full_buf.clone()));
+                                }
+                                self.pending_updates.push(ResidentSsboUpdate::Patch {
+                                    content_id: entry.content_id,
+                                    patches: vec![(0, full_buf)],
+                                });
+                            }
+                            entry.last_used = seq;
+                            self.hits = self.hits.saturating_add(1);
+                            if let Some(p) = perf {
+                                p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                        }
                     }
                 } else if bus.validate_gpu_page_epochs_for_range(base, len, &entry.page_stamps) {
                     if need_host_cached && !entry.host_cached {
+                        let upload_bytes = if let Some(ref arc) = entry.bytes {
+                            Arc::clone(arc)
+                        } else {
+                            let mut b = vec![0u8; entry.byte_len];
+                            bus.read_gpu(base, &mut b)?;
+                            Arc::new(b)
+                        };
                         entry.host_cached = true;
                         self.pending_updates.push(ResidentSsboUpdate::Upload {
                             content_id: entry.content_id,
-                            bytes: Arc::clone(&entry.bytes),
+                            bytes: upload_bytes,
                             host_cached: true,
                         });
                     }
@@ -12209,15 +12701,7 @@ impl SsboContentCache {
                     if let Some(p) = perf {
                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                     }
-                    return Ok((
-                        SsboBytes::shared_subrange(
-                            Arc::clone(&entry.bytes),
-                            rel_off,
-                            avail_len,
-                            entry.content_id,
-                        ),
-                        entry.cap_hit,
-                    ));
+                    return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
                 }
             }
         }
@@ -12273,7 +12757,7 @@ impl SsboContentCache {
             if let Some(prev) = self.entries.remove(&probe_base) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
+                    .saturating_sub(u64::try_from(prev.byte_len).unwrap_or(u64::MAX));
                 self.pending_updates.push(ResidentSsboUpdate::Evict {
                     content_id: prev.content_id,
                 });
@@ -12297,11 +12781,12 @@ impl SsboContentCache {
         };
         bus.read_gpu(base, &mut kept)?;
         self.sync_landed_ssbos(bus);
+        let byte_len = kept.len();
         let bytes: Arc<Vec<u8>> = Arc::new(kept);
         if let Some(prev) = self.entries.remove(&probe_base) {
             self.total_bytes = self
                 .total_bytes
-                .saturating_sub(u64::try_from(prev.bytes.len()).unwrap_or(u64::MAX));
+                .saturating_sub(u64::try_from(prev.byte_len).unwrap_or(u64::MAX));
             self.pending_updates.push(ResidentSsboUpdate::Evict {
                 content_id: prev.content_id,
             });
@@ -12313,12 +12798,12 @@ impl SsboContentCache {
             self.entries
                 .iter()
                 .filter(|(_, e)| !e.gpu_dirty)
-                .map(|(k, e)| (*k, e.last_used, u64::try_from(e.bytes.len()).unwrap_or(u64::MAX))),
+                .map(|(k, e)| (*k, e.last_used, u64::try_from(e.byte_len).unwrap_or(u64::MAX))),
         ) {
             if let Some(removed) = self.entries.remove(&victim) {
                 self.total_bytes = self
                     .total_bytes
-                    .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX));
+                    .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(u64::MAX));
                 self.pending_updates.push(ResidentSsboUpdate::Evict {
                     content_id: removed.content_id,
                 });
@@ -12330,15 +12815,22 @@ impl SsboContentCache {
         }
         let content_id = self.next_content_id;
         self.total_bytes = self.total_bytes.saturating_add(len_u64);
+        let out_sb = if retain_host_bytes {
+            SsboBytes::shared_subrange(Arc::clone(&bytes), rel_off, avail_len, content_id)
+        } else {
+            SsboBytes::resident_only(rel_off, avail_len, content_id)
+        };
+        let entry_bytes = retain_host_bytes.then(|| Arc::clone(&bytes));
         self.pending_updates.push(ResidentSsboUpdate::Upload {
             content_id,
-            bytes: Arc::clone(&bytes),
+            bytes,
             host_cached: need_host_cached,
         });
         self.entries.insert(
             probe_base,
             SsboContentEntry {
-                bytes: Arc::clone(&bytes),
+                byte_len,
+                bytes: entry_bytes,
                 cap_hit,
                 content_id,
                 host_cached: need_host_cached,
@@ -12350,10 +12842,7 @@ impl SsboContentCache {
                 last_used: seq,
             },
         );
-        Ok((
-            SsboBytes::shared_subrange(bytes, rel_off, avail_len, content_id),
-            cap_hit,
-        ))
+        Ok((out_sb, cap_hit))
     }
 }
 
@@ -12508,7 +12997,7 @@ fn probe_contiguous_mapped_len(
         }
     }
 
-    let cap_hit = lo == MAX_SSBO_BIND_RANGE
+    let mut cap_hit = lo == MAX_SSBO_BIND_RANGE
         && aligned_base.checked_add(MAX_SSBO_BIND_RANGE).is_some_and(|beyond| {
             tmp.clear();
             bus.resolve_gpu_physical_ranges(GpuVAddr::new(beyond), ByteLen::new(4), &mut tmp)
@@ -12556,6 +13045,8 @@ fn probe_contiguous_mapped_len(
                 }
             }
             lo = safe_lo;
+            // Stopped at a dirty resident surface boundary rather than the 16 MiB cap.
+            cap_hit = false;
         }
     }
 
@@ -12711,6 +13202,20 @@ impl SsboBytes {
             len: clamped_len,
             content_id,
         }
+    }
+
+    pub(crate) fn resident_only(offset: usize, len: usize, content_id: u64) -> Self {
+        static EMPTY_VEC: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+        Self {
+            data: Arc::clone(EMPTY_VEC.get_or_init(|| Arc::new(Vec::new()))),
+            offset,
+            len,
+            content_id,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
@@ -15778,7 +16283,7 @@ impl VkMaxwell3dSink {
             .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
             .sum();
         let budget =
-            CacheBudget::from_device_local(self.device_local_bytes.load(Ordering::Acquire));
+            CacheBudget::surfaces_from_device_local(self.device_local_bytes.load(Ordering::Acquire));
         let high_count = crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
         let low_count = high_count / 4 * 3;
         if rem_count >= high_count || rem_bytes >= budget.expected {
@@ -16561,6 +17066,11 @@ impl VkMaxwell3dSink {
             }
         }
 
+        let heap_preload_tx = (self.config.residency_mode == GpuResidencyMode::Resident
+            && (vs_tr.resources.bindless_heap_bindings | fs_tr.resources.bindless_heap_bindings)
+                != 0)
+            .then(|| self.ensure_worker().ok().cloned())
+            .flatten();
         let land_handle = self.land_handle();
         let snapshot_first_phys = if self.cached_mirror_epoch != 0
             && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
@@ -16992,6 +17502,7 @@ impl VkMaxwell3dSink {
                             Some(&mut self.texture_cache),
                             Some(&mut self.scratch_buffers),
                             Some(&mut res_tex_ctx),
+                            heap_preload_tx.as_ref().map(|tx| (tx, &target)),
                         )?;
                         let tex_count = u64::try_from(
                             fetch.textures.len().saturating_add(fetch.resident.len()),
@@ -17084,6 +17595,7 @@ impl VkMaxwell3dSink {
                         Some(&mut self.texture_cache),
                         Some(&mut self.scratch_buffers),
                         Some(&mut res_tex_ctx),
+                        heap_preload_tx.as_ref().map(|tx| (tx, &target)),
                     )?;
                     let tex_count = u64::try_from(
                         fetch.textures.len().saturating_add(fetch.resident.len()),
@@ -17584,6 +18096,20 @@ impl VkMaxwell3dSink {
             .iter()
             .filter(|r| r.writable)
             .all(|r| snapshots.iter().any(|s| s.key == r.key && s.dirty_on_gpu));
+        let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
+        for t in &normal_textures {
+            if t.content_id != 0 && !t.pixels.is_empty() {
+                uploaded_draw_textures.push((t.content_id, t.target, false));
+            }
+        }
+        if let Some(ref h) = heap_fetch {
+            for t in &h.textures {
+                if t.content_id != 0 && !t.pixels.is_empty() {
+                    uploaded_draw_textures.push((t.content_id, t.target, true));
+                }
+            }
+        }
+        let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
         let req = Box::new(WorkerResidentDrawReq {
             heap: heap_fetch,
             target,
@@ -17591,6 +18117,7 @@ impl VkMaxwell3dSink {
             zeta: resident_zeta,
             resident_textures,
             normal_textures,
+            evict_texture_content_ids,
             vs_bytecode,
             fs_bytecode,
             vs_digest,
@@ -17645,6 +18172,12 @@ impl VkMaxwell3dSink {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
+            for (cid, tgt, is_heap) in uploaded_draw_textures {
+                self.texture_cache.mark_uploaded(cid, tgt);
+                if is_heap {
+                    self.texture_cache.pin_content_id(cid);
+                }
+            }
             if has_any_resident_write {
                 self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             }
@@ -17670,6 +18203,12 @@ impl VkMaxwell3dSink {
                 return Err(err);
             }
         };
+        for (cid, tgt, is_heap) in uploaded_draw_textures {
+            self.texture_cache.mark_uploaded(cid, tgt);
+            if is_heap {
+                self.texture_cache.pin_content_id(cid);
+            }
+        }
         if has_any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         }
@@ -18009,9 +18548,10 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         self.step_rdc_capture();
         let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
         self.texture_cache.set_device_local_bytes(device_local_bytes);
-        let buf_budget = CacheBudget::buffers_from_device_local(device_local_bytes);
-        self.ssbo_content_cache.budget = buf_budget;
-        self.geom_buffer_cache.budget = buf_budget;
+        let ssbo_budget = CacheBudget::ssbos_from_device_local(device_local_bytes);
+        let geom_budget = CacheBudget::geom_from_device_local(device_local_bytes);
+        self.ssbo_content_cache.budget = ssbo_budget;
+        self.geom_buffer_cache.budget = geom_budget;
         let ctx = validate_draw_preconditions(cmd, bus)?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
@@ -18236,6 +18776,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 bus,
                 Some(&mut self.texture_cache),
                 Some(&mut self.scratch_buffers),
+                None,
                 None,
             )?;
             self.bindless_heap_null_slots

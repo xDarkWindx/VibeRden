@@ -37,6 +37,69 @@ impl CacheBudget {
         Self::with_floor(device_local_bytes, DEFAULT_EXPECTED_BUFFERS)
     }
 
+    /// Partitioned VRAM budgets across the four independent `DEVICE_LOCAL` caches so their
+    /// combined `expected` limits stay within a safe Switch 2 / WDDM commit-charge envelope
+    /// (`<= 10.5 GiB` total: `5.5 GiB` textures, `2 GiB` surfaces, `1.5 GiB` SSBOs, `1.5 GiB` geom)
+    /// while still scaling proportionally on smaller GPUs.
+    #[must_use]
+    pub(crate) const fn textures_from_device_local(device_local_bytes: u64) -> Self {
+        Self::partition_capped(device_local_bytes, 45, DEFAULT_EXPECTED, 5 * GIB + 512 * MIB)
+    }
+
+    /// Worker-side safety ceiling for resident textures (`+1 GiB` above the main-thread
+    /// `TextureDecodeCache` budget) so main-thread explicit FIFO evictions fire first and the
+    /// worker never silently evicts a texture whose host pixels were already dropped.
+    #[must_use]
+    pub(crate) const fn textures_worker_safety_from_device_local(device_local_bytes: u64) -> Self {
+        let base = Self::textures_from_device_local(device_local_bytes);
+        let expected = base.expected.saturating_add(GIB);
+        Self {
+            expected,
+            minimum: expected / 4 * 3,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn surfaces_from_device_local(device_local_bytes: u64) -> Self {
+        Self::partition_capped(device_local_bytes, 20, DEFAULT_EXPECTED_BUFFERS, 2 * GIB)
+    }
+
+    #[must_use]
+    pub(crate) const fn ssbos_from_device_local(device_local_bytes: u64) -> Self {
+        Self::partition_capped(
+            device_local_bytes,
+            15,
+            DEFAULT_EXPECTED_BUFFERS,
+            GIB + 512 * MIB,
+        )
+    }
+
+    #[must_use]
+    pub(crate) const fn geom_from_device_local(device_local_bytes: u64) -> Self {
+        Self::partition_capped(
+            device_local_bytes,
+            15,
+            DEFAULT_EXPECTED_BUFFERS,
+            GIB + 512 * MIB,
+        )
+    }
+
+    const fn partition_capped(
+        device_local_bytes: u64,
+        percent: u64,
+        floor: u64,
+        ceiling: u64,
+    ) -> Self {
+        let total = Self::from_device_local(device_local_bytes).expected;
+        let share = total / 100 * percent;
+        let capped = if share > ceiling { ceiling } else { share };
+        let expected = if capped > floor { capped } else { floor };
+        Self {
+            expected,
+            minimum: expected / 4 * 3,
+        }
+    }
+
     const fn with_floor(device_local_bytes: u64, floor: u64) -> Self {
         let threshold = if device_local_bytes < TARGET_THRESHOLD {
             device_local_bytes

@@ -15,9 +15,7 @@ use crate::VkBackendError as E;
 use crate::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d::map_target_format;
-use crate::resources::{
-    create_2d_image_and_mem, create_2d_image_and_mem_with_samples, dev_handles,
-};
+use crate::resources::{create_2d_image_and_mem_with_samples, dev_handles};
 
 type Res<T> = Result<T, E>;
 
@@ -1488,10 +1486,10 @@ pub(crate) struct BoundTextureSlot {
     pub(crate) layout: vk::ImageLayout,
 }
 
-/// Resident GPU texture image + device memory + per-swizzle cached `VkImageView`s (`Lote 3B`).
+/// Resident GPU texture image + pooled device memory + per-swizzle cached `VkImageView`s (`Lote 3B`).
 pub(crate) struct ResidentTextureImage {
     pub(crate) image: vk::Image,
-    pub(crate) memory: vk::DeviceMemory,
+    alloc: crate::resources::VkMemAlloc,
     pub(crate) byte_size: usize,
     pub(crate) views: std::collections::HashMap<ResidentImageViewKey, vk::ImageView>,
 }
@@ -1525,43 +1523,34 @@ impl ResidentTextureImage {
             unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
         // SAFETY: `image` belongs to `dev`.
         let reqs = unsafe { dev.get_image_memory_requirements(image) };
-        let mem_idx = match crate::resources::find_memory_type(
-            &h.memory_properties,
-            reqs.memory_type_bits,
+        let alloc = match crate::resources::alloc_pooled_mem(
+            h,
+            dev,
+            reqs,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             true,
+            true,
+            false,
         ) {
-            Ok(i) => i,
+            Ok(a) => a,
             Err(e) => {
-                // SAFETY: Memory selection failed; `image` is unreferenced.
+                // SAFETY: Allocation failed; `image` is unreferenced.
                 unsafe { dev.destroy_image(image, None) };
                 return Err(e);
             }
         };
-        let alloc_info = vk::MemoryAllocateInfo::default()
-            .allocation_size(reqs.size)
-            .memory_type_index(mem_idx);
-        // SAFETY: `mem_idx` is valid for `reqs` on `dev`.
-        let memory = match unsafe { dev.allocate_memory(&alloc_info, None) } {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: Allocation failed; `image` is unreferenced.
-                unsafe { dev.destroy_image(image, None) };
-                return Err(vk_err("vkAllocateMemory", e));
-            }
-        };
-        // SAFETY: `image` and `memory` belong to `dev` with matching requirements.
-        if let Err(e) = unsafe { dev.bind_image_memory(image, memory, 0) } {
-            // SAFETY: Bind failed; destroy `image` then free `memory`.
+        // SAFETY: `image` and `alloc.memory` at `alloc.offset` satisfy `reqs` on `dev`.
+        if let Err(e) = unsafe { dev.bind_image_memory(image, alloc.memory, alloc.offset) } {
+            // SAFETY: Bind failed; destroy `image` then return `alloc`.
             unsafe { dev.destroy_image(image, None) };
-            // SAFETY: `image` is destroyed.
-            unsafe { dev.free_memory(memory, None) };
+            crate::resources::free_mem_alloc(h, dev, alloc);
             return Err(vk_err("vkBindImageMemory", e));
         }
         let byte_size = usize::try_from(reqs.size).unwrap_or(upload.data.len());
         Ok(Self {
             image,
-            memory,
+            alloc,
             byte_size,
             views: std::collections::HashMap::new(),
         })
@@ -1574,15 +1563,56 @@ impl ResidentTextureImage {
         vk_format: vk::Format,
         data_len: usize,
     ) -> Res<Self> {
+        let (h, dev) = dev_handles(ctx)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST.bitor(vk::ImageUsageFlags::SAMPLED);
-        let (image, memory) = create_2d_image_and_mem(ctx, width, height, vk_format, usage)?;
-        let (_, dev) = dev_handles(ctx)?;
+        let img_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk_format)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(Lay::UNDEFINED);
+        // SAFETY: `dev` is live and `img_info` uses validated dimensions/format.
+        let image =
+            unsafe { dev.create_image(&img_info, None) }.map_err(|e| vk_err("vkCreateImage", e))?;
         // SAFETY: `image` belongs to `dev`.
         let reqs = unsafe { dev.get_image_memory_requirements(image) };
+        let alloc = match crate::resources::alloc_pooled_mem(
+            h,
+            dev,
+            reqs,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+            true,
+            false,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                // SAFETY: Allocation failed; `image` is unreferenced.
+                unsafe { dev.destroy_image(image, None) };
+                return Err(e);
+            }
+        };
+        // SAFETY: `image` and `alloc.memory` at `alloc.offset` satisfy `reqs` on `dev`.
+        if let Err(e) = unsafe { dev.bind_image_memory(image, alloc.memory, alloc.offset) } {
+            // SAFETY: Bind failed; destroy `image` then return `alloc`.
+            unsafe { dev.destroy_image(image, None) };
+            crate::resources::free_mem_alloc(h, dev, alloc);
+            return Err(vk_err("vkBindImageMemory", e));
+        }
         let byte_size = usize::try_from(reqs.size).unwrap_or(data_len);
         Ok(Self {
             image,
-            memory,
+            alloc,
             byte_size,
             views: std::collections::HashMap::new(),
         })
@@ -1622,15 +1652,16 @@ impl ResidentTextureImage {
         Ok(view)
     }
 
-    pub(crate) fn destroy(self, dev: &ash::Device) {
-        for (_, view) in self.views {
-            // SAFETY: Caller ensures GPU work referencing `view` has completed.
-            unsafe { dev.destroy_image_view(view, None) };
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((h, dev)) = dev_handles(ctx) {
+            for (_, view) in self.views {
+                // SAFETY: Caller ensures GPU work referencing `view` has completed.
+                unsafe { dev.destroy_image_view(view, None) };
+            }
+            // SAFETY: All views are destroyed and no GPU work references `self.image`.
+            unsafe { dev.destroy_image(self.image, None) };
+            crate::resources::free_mem_alloc(h, dev, self.alloc);
         }
-        // SAFETY: All views are destroyed and no GPU work references `self.image`.
-        unsafe { dev.destroy_image(self.image, None) };
-        // SAFETY: `self.image` is destroyed and `self.memory` belongs to `dev`.
-        unsafe { dev.free_memory(self.memory, None) };
     }
 }
 

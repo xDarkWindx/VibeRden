@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::spirv::emit_alu::{emit_alu_inst, lookup_val};
+use crate::backend::spirv::emit_alu::{emit_alu_inst, emit_hmma_168_helper, lookup_val};
 use crate::backend::spirv::emit_io::{
     emit_frag_depth_unorm24_prologue, emit_load_cbuf_dynamic, emit_store_attr_inst,
     emit_store_attr_vertex_inst, emit_sysval_inst, emit_terminator_inst, emit_tex_inst,
@@ -151,6 +151,7 @@ pub(super) struct SpirvBuilder<'a> {
         BTreeMap<StorageImageHandle, (u32, u32, StorageImageDim, StorageImageFormat)>,
     pub(super) local_mem_var: Option<(u32, u32)>,
     pub(super) shared_mem_var: Option<(u32, u32)>,
+    pub(super) hmma_168_fn_id: Option<u32>,
 }
 
 impl<'a> SpirvBuilder<'a> {
@@ -203,6 +204,7 @@ impl<'a> SpirvBuilder<'a> {
             storage_image_vars: BTreeMap::new(),
             local_mem_var: None,
             shared_mem_var: None,
+            hmma_168_fn_id: None,
         };
         b.glsl_ext_id = b.alloc_id();
         b.ty_void = b.alloc_id();
@@ -2534,6 +2536,16 @@ pub fn emit_spirv_with_config(
     let mut block_labels: BTreeMap<BlockId, u32> = BTreeMap::new();
     for blk in &program.blocks {
         block_labels.insert(blk.id, b.alloc_id());
+    }
+
+    let has_hmma = program.blocks.iter().any(|blk| {
+        blk.insts
+            .iter()
+            .any(|node| matches!(node.inst, Inst::TensorMulAdd168 { .. }))
+    });
+    if has_hmma {
+        let fn_id = emit_hmma_168_helper(&mut b)?;
+        b.hmma_168_fn_id = Some(fn_id);
     }
 
     push_op(

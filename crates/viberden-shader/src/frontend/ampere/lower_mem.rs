@@ -1545,231 +1545,48 @@ impl AmpereLowerCtx<'_> {
         }
 
         // Snapshot all source registers before writing destination (D frequently aliases C).
-        let zero_f = self.const_f32(0.0f32.to_bits());
-        let mut acc = [zero_f; 4];
+        let zero_u = self.const_u32(0);
+        let mut c_vals = [zero_u; 4];
         if reg_c != REG_RZ {
-            if src_c_f32 {
-                for (i, slot) in acc.iter_mut().enumerate() {
-                    let r = reg_c.saturating_add(u8::try_from(i).unwrap_or(0));
-                    *slot = self.read_f32(r);
-                }
-            } else {
-                let c0 = self.read_u32(reg_c);
-                let c1 = self.read_u32(reg_c.saturating_add(1));
-                acc[0] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: c0,
-                        high: false,
-                    },
-                );
-                acc[1] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: c0,
-                        high: true,
-                    },
-                );
-                acc[2] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: c1,
-                        high: false,
-                    },
-                );
-                acc[3] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: c1,
-                        high: true,
-                    },
-                );
+            for (i, slot) in c_vals.iter_mut().take(usize::from(c_count)).enumerate() {
+                let r = reg_c.saturating_add(u8::try_from(i).unwrap_or(0));
+                *slot = self.read_u32(r);
             }
         }
-
-        let mut a_vals = [zero_f; 4];
+        let mut a_vals = [zero_u; 4];
         for (i, slot) in a_vals.iter_mut().take(usize::from(a_count)).enumerate() {
             let r = reg_a.saturating_add(u8::try_from(i).unwrap_or(0));
             *slot = self.read_u32(r);
         }
-        let mut b_vals = [zero_f; 2];
+        let mut b_vals = [zero_u; 2];
         for (i, slot) in b_vals.iter_mut().take(usize::from(b_count)).enumerate() {
             let r = reg_b.saturating_add(u8::try_from(i).unwrap_or(0));
             *slot = self.read_u32(r);
         }
 
-        // Precompute the 4 shared A/B source lane indices once per HMMA to keep IR compact.
-        let lane = self.emit(
-            Some(IrType::U32),
-            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        let res = self.emit(
+            Some(IrType::Vec4F32),
+            Inst::TensorMulAdd168 {
+                a: a_vals,
+                b: b_vals,
+                c: c_vals,
+                depth: u8::try_from(depth).unwrap_or(8),
+                src_c_f32,
+                dst_f32,
+            },
         );
-        let mask_row = self.const_u32(0x1C);
-        let mask_col = self.const_u32(3);
-        let row_base = self.emit(Some(IrType::U32), Inst::BitAnd(lane, mask_row));
-        let col_part = self.emit(Some(IrType::U32), Inst::BitAnd(lane, mask_col));
-        let col_base = self.emit(Some(IrType::U32), Inst::Shl(col_part, mask_col));
-
-        let mut row_lanes = [row_base; 4];
-        let mut col0_lanes = [col_base; 4];
-        let mut col1_lanes = [col_base; 4];
-        for step in 0u32..4 {
-            let idx = usize::try_from(step).unwrap_or(0);
-            let a_l = if step == 0 {
-                row_base
-            } else {
-                let s = self.const_u32(step);
-                self.emit(Some(IrType::U32), Inst::IAdd(row_base, s))
-            };
-            let b_l0 = if step == 0 {
-                col_base
-            } else {
-                let s = self.const_u32(step);
-                self.emit(Some(IrType::U32), Inst::IAdd(col_base, s))
-            };
-            let s4 = self.const_u32(step.saturating_add(4));
-            let b_l1 = self.emit(Some(IrType::U32), Inst::IAdd(col_base, s4));
-            if let Some(slot) = row_lanes.get_mut(idx) {
-                *slot = a_l;
-            }
-            if let Some(slot) = col0_lanes.get_mut(idx) {
-                *slot = b_l0;
-            }
-            if let Some(slot) = col1_lanes.get_mut(idx) {
-                *slot = b_l1;
-            }
-        }
-
-        let f16_acc = !dst_f32 && !src_c_f32;
-        let pair_count = depth / 2;
-        for pair in 0..pair_count {
-            let step = pair & 3;
-            let a_lane = row_lanes.get(step).copied().unwrap_or(row_base);
-            let b_lane0 = col0_lanes.get(step).copied().unwrap_or(col_base);
-            let b_lane1 = col1_lanes.get(step).copied().unwrap_or(col_base);
-            let a_base_idx = if pair >= 4 { 2 } else { 0 };
-            let b_idx = pair / 4;
-
-            let a_src0 = a_vals.get(a_base_idx).copied().unwrap_or(zero_f);
-            let a_src1 = a_vals
-                .get(a_base_idx.saturating_add(1))
-                .copied()
-                .unwrap_or(zero_f);
-            let b_src = b_vals.get(b_idx).copied().unwrap_or(zero_f);
-
-            let a_row0 = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: a_src0,
-                    lane_or_delta: a_lane,
-                },
-            );
-            let a_row1 = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: a_src1,
-                    lane_or_delta: a_lane,
-                },
-            );
-            let b_col0 = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: b_src,
-                    lane_or_delta: b_lane0,
-                },
-            );
-            let b_col1 = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: b_src,
-                    lane_or_delta: b_lane1,
-                },
-            );
-
-            for high in [false, true] {
-                let b0 = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: b_col0,
-                        high,
-                    },
-                );
-                let b1 = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: b_col1,
-                        high,
-                    },
-                );
-                let a0 = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: a_row0,
-                        high,
-                    },
-                );
-                let a1 = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: a_row1,
-                        high,
-                    },
-                );
-                acc[0] = self.emit(Some(IrType::F32), Inst::FFma(a0, b0, acc[0]));
-                acc[1] = self.emit(Some(IrType::F32), Inst::FFma(a0, b1, acc[1]));
-                acc[2] = self.emit(Some(IrType::F32), Inst::FFma(a1, b0, acc[2]));
-                acc[3] = self.emit(Some(IrType::F32), Inst::FFma(a1, b1, acc[3]));
-            }
-
-            // For FP16 accumulation, round intermediate sums to FP16 after each 8-product step.
-            if f16_acc && step == 3 && pair.saturating_add(1) < pair_count {
-                let p0 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[0], acc[1]));
-                let p1 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[2], acc[3]));
-                acc[0] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: p0,
-                        high: false,
-                    },
-                );
-                acc[1] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: p0,
-                        high: true,
-                    },
-                );
-                acc[2] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: p1,
-                        high: false,
-                    },
-                );
-                acc[3] = self.emit(
-                    Some(IrType::F32),
-                    Inst::UnpackHalf2x16 {
-                        packed: p1,
-                        high: true,
-                    },
-                );
-            }
-        }
 
         if dst != REG_RZ {
-            if dst_f32 {
-                for (i, &v) in acc.iter().enumerate() {
-                    let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(v));
-                    self.write_u32(dst.saturating_add(u8::try_from(i).unwrap_or(0)), bits, None);
-                }
-            } else {
-                let d0 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[0], acc[1]));
-                let d1 = self.emit(Some(IrType::U32), Inst::PackHalf2x16(acc[2], acc[3]));
-                self.write_u32(dst, d0, None);
-                self.write_u32(dst.saturating_add(1), d1, None);
+            for i in 0..dst_count {
+                let lane_f = self.emit(
+                    Some(IrType::F32),
+                    Inst::Vec4ExtractF32 {
+                        vec: res,
+                        component: i,
+                    },
+                );
+                let bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(lane_f));
+                self.write_u32(dst.saturating_add(i), bits, None);
             }
         }
         Ok(())

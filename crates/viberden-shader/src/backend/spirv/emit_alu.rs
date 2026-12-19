@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::backend::spirv::emit::SpirvBuilder;
+use crate::backend::spirv::emit::{SpirvBuilder, VarKey};
 use crate::backend::spirv::emit_io::emit_extract_u32_partition;
 use crate::backend::spirv::ops::{
     GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB, GLSL_FLOOR,
@@ -10,16 +10,19 @@ use crate::backend::spirv::ops::{
     GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
-    OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U, OP_CONVERT_S_TO_F,
-    OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
+    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER,
     OP_GROUP_NON_UNIFORM_ALL, OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY,
     OP_GROUP_NON_UNIFORM_BALLOT, OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
     OP_GROUP_NON_UNIFORM_SHUFFLE_UP, OP_GROUP_NON_UNIFORM_SHUFFLE_XOR, OP_IADD, OP_IEQUAL, OP_IMUL,
-    OP_INOT_EQUAL, OP_ISUB, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR,
-    OP_NOT, OP_SELECT, OP_SGREATER_THAN, OP_SGREATER_THAN_EQUAL, OP_SHIFT_LEFT_LOGICAL,
-    OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN, OP_SLESS_THAN_EQUAL,
-    OP_SMUL_EXTENDED, OP_UGREATER_THAN, OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL,
-    OP_UMUL_EXTENDED, SCOPE_SUBGROUP, cmp_f32_opcode, push_op,
+    OP_INOT_EQUAL, OP_ISUB, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT,
+    OP_LOGICAL_NOT_EQUAL, OP_LOGICAL_OR, OP_LOOP_MERGE, OP_NOT, OP_PHI, OP_RETURN_VALUE,
+    OP_SELECT, OP_SELECTION_MERGE, OP_SGREATER_THAN, OP_SGREATER_THAN_EQUAL,
+    OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_SLESS_THAN,
+    OP_SLESS_THAN_EQUAL, OP_SMUL_EXTENDED, OP_TYPE_FUNCTION, OP_UGREATER_THAN,
+    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_ULESS_THAN_EQUAL, OP_UMUL_EXTENDED, OP_BRANCH,
+    OP_BRANCH_CONDITIONAL, SCOPE_SUBGROUP, cmp_f32_opcode, push_op,
 };
 use crate::backend::spirv::types::SpvCapabilities;
 use crate::contract::ShaderError;
@@ -261,6 +264,14 @@ pub(super) fn emit_alu_inst(
             value,
             lane_or_delta,
         } => emit_subgroup_shuffle(b, mode, value, lane_or_delta, val_map)?,
+        Inst::TensorMulAdd168 {
+            a,
+            b: b_src,
+            c,
+            depth,
+            src_c_f32,
+            dst_f32,
+        } => emit_tensor_mul_add_168(b, a, b_src, c, depth, src_c_f32, dst_f32, val_map)?,
         _ => return Ok(None),
     };
     Ok(Some(res))
@@ -519,6 +530,14 @@ fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
     spv_bin(b, OP_BITWISE_OR, u32_ty, sign, mag)
 }
 
+fn emit_pack_half_pair_ids(b: &mut SpirvBuilder<'_>, llo: u32, lhi: u32) -> u32 {
+    let h_lo = emit_f32_to_f16_rn(b, llo);
+    let h_hi = emit_f32_to_f16_rn(b, lhi);
+    let c16 = b.const_u32(16);
+    let hi_shifted = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, b.ty_u32, h_hi, c16);
+    spv_bin(b, OP_BITWISE_OR, b.ty_u32, h_lo, hi_shifted)
+}
+
 fn emit_pack_half_2x16(
     b: &mut SpirvBuilder,
     lo: ValueId,
@@ -526,11 +545,414 @@ fn emit_pack_half_2x16(
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
     let (llo, lhi) = (lookup_val(lo, val_map)?, lookup_val(hi, val_map)?);
-    let h_lo = emit_f32_to_f16_rn(b, llo);
-    let h_hi = emit_f32_to_f16_rn(b, lhi);
-    let c16 = b.const_u32(16);
-    let hi_shifted = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, b.ty_u32, h_hi, c16);
-    Ok(spv_bin(b, OP_BITWISE_OR, b.ty_u32, h_lo, hi_shifted))
+    Ok(emit_pack_half_pair_ids(b, llo, lhi))
+}
+
+/// Emits one shared `OpFunction(DontInline)` helper implementing Ampere `HMMA.1688` / `HMMA.16816`.
+///
+/// Keeping the shuffle/unpack/FMA loop out-of-line avoids blowing out SPIR-V size, compiler time,
+/// and GPU instruction cache on DLSS / tensor compute shaders with hundreds of HMMA instructions.
+pub(super) fn emit_hmma_168_helper(b: &mut SpirvBuilder<'_>) -> Result<u32, ShaderError> {
+    b.capabilities.enable(SpvCapabilities::GROUP_NON_UNIFORM);
+    b.capabilities
+        .enable(SpvCapabilities::GROUP_NON_UNIFORM_SHUFFLE);
+    let lane_var = b.declare_io_var(VarKey::InputSubgroupLocalInvocationId)?;
+
+    let ty_u32 = b.ty_u32;
+    let ty_f32 = b.ty_f32;
+    let ty_bool = b.ty_bool;
+    let ty_v2f = b.ty_vec2_f32();
+    let ty_v4f = b.ty_vec4_f32;
+
+    let ty_hmma_fn = b.alloc_id();
+    push_op(
+        &mut b.types_consts_vars,
+        OP_TYPE_FUNCTION,
+        &[
+            ty_hmma_fn, ty_v4f, ty_u32, ty_u32, ty_u32, ty_u32, ty_u32, ty_u32, ty_u32, ty_u32,
+            ty_u32, ty_u32, ty_u32,
+        ],
+    );
+
+    let c0 = b.const_u32(0);
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let c4 = b.const_u32(4);
+    let c8 = b.const_u32(8);
+    let c_mask_warp = b.const_u32(0xFFFF_FFE0);
+    let c_mask_row = b.const_u32(0x1C);
+    let scope_sub = b.const_u32(SCOPE_SUBGROUP);
+    let zero_f = b.const_f32(0.0_f32.to_bits());
+
+    let fn_id = b.alloc_id();
+    // FunctionControlMask::DontInline (0x2).
+    push_op(&mut b.body, OP_FUNCTION, &[ty_v4f, fn_id, 2, ty_hmma_fn]);
+    let mut params = [0u32; 11];
+    for p in &mut params {
+        let id = b.alloc_id();
+        push_op(&mut b.body, OP_FUNCTION_PARAMETER, &[ty_u32, id]);
+        *p = id;
+    }
+    let [a0, a1, a2, a3, b0, b1, c0_p, c1_p, c2_p, c3_p, flags] = params;
+
+    let lbl_entry = b.alloc_id();
+    let lbl_loop_hdr = b.alloc_id();
+    let lbl_loop_body = b.alloc_id();
+    let lbl_mid_round = b.alloc_id();
+    let lbl_mid_merge = b.alloc_id();
+    let lbl_loop_cont = b.alloc_id();
+    let lbl_loop_merge = b.alloc_id();
+    let lbl_pack_dst = b.alloc_id();
+    let lbl_ret_merge = b.alloc_id();
+
+    let pair_next = b.alloc_id();
+    let m0 = b.alloc_id();
+    let m1 = b.alloc_id();
+    let m2 = b.alloc_id();
+    let m3 = b.alloc_id();
+
+    // Entry block: decode lane coordinates, flags, and initial accumulator C.
+    push_op(&mut b.body, OP_LABEL, &[lbl_entry]);
+    let lane = b.alloc_id();
+    push_op(&mut b.body, OP_LOAD, &[ty_u32, lane, lane_var]);
+    let warp_base = spv_bin(b, OP_BITWISE_AND, ty_u32, lane, c_mask_warp);
+    let row_in_warp = spv_bin(b, OP_BITWISE_AND, ty_u32, lane, c_mask_row);
+    let row_base = spv_bin(b, OP_BITWISE_OR, ty_u32, warp_base, row_in_warp);
+    let col_part = spv_bin(b, OP_BITWISE_AND, ty_u32, lane, c3);
+    let col_shifted = spv_bin(b, OP_SHIFT_LEFT_LOGICAL, ty_u32, col_part, c3);
+    let col_base = spv_bin(b, OP_BITWISE_OR, ty_u32, warp_base, col_shifted);
+
+    let deep_bit = spv_bin(b, OP_BITWISE_AND, ty_u32, flags, c1);
+    let is_deep = spv_bin(b, OP_INOT_EQUAL, ty_bool, deep_bit, c0);
+    let pair_count = spv_sel(b, ty_u32, is_deep, c8, c4);
+    let c_f32_bit = spv_bin(b, OP_BITWISE_AND, ty_u32, flags, c2);
+    let is_c_f32 = spv_bin(b, OP_INOT_EQUAL, ty_bool, c_f32_bit, c0);
+    let dst_f32_bit = spv_bin(b, OP_BITWISE_AND, ty_u32, flags, c4);
+    let is_dst_f32 = spv_bin(b, OP_INOT_EQUAL, ty_bool, dst_f32_bit, c0);
+    let f16_acc_bit = spv_bin(b, OP_BITWISE_AND, ty_u32, flags, c8);
+    let is_f16_acc = spv_bin(b, OP_INOT_EQUAL, ty_bool, f16_acc_bit, c0);
+
+    let mut c_f32 = [0u32; 4];
+    for (dst_id, src_u) in c_f32.iter_mut().zip([c0_p, c1_p, c2_p, c3_p]) {
+        let id = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[ty_f32, id, src_u]);
+        *dst_id = id;
+    }
+    let c0_v2 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[ty_v2f, c0_v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, c0_p],
+    );
+    let c1_v2 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_EXT_INST,
+        &[ty_v2f, c1_v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, c1_p],
+    );
+    let mut init_acc = [0u32; 4];
+    for (i, slot) in init_acc.iter_mut().enumerate() {
+        let vec_id = if i < 2 { c0_v2 } else { c1_v2 };
+        let comp = u32::try_from(i & 1).unwrap_or(0);
+        let h_val = b.alloc_id();
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, h_val, vec_id, comp]);
+        *slot = spv_sel(b, ty_f32, is_c_f32, c_f32[i], h_val);
+    }
+    push_op(&mut b.body, OP_BRANCH, &[lbl_loop_hdr]);
+
+    // Loop header: iterate pair in 0..pair_count (4 for HMMA.1688, 8 for HMMA.16816).
+    push_op(&mut b.body, OP_LABEL, &[lbl_loop_hdr]);
+    let pair = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_u32, pair, c0, lbl_entry, pair_next, lbl_loop_cont],
+    );
+    let acc0 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, acc0, init_acc[0], lbl_entry, m0, lbl_loop_cont],
+    );
+    let acc1 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, acc1, init_acc[1], lbl_entry, m1, lbl_loop_cont],
+    );
+    let acc2 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, acc2, init_acc[2], lbl_entry, m2, lbl_loop_cont],
+    );
+    let acc3 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, acc3, init_acc[3], lbl_entry, m3, lbl_loop_cont],
+    );
+    let loop_cond = spv_bin(b, OP_ULESS_THAN, ty_bool, pair, pair_count);
+    // LoopControlMask::DontUnroll (0x2).
+    push_op(&mut b.body, OP_LOOP_MERGE, &[lbl_loop_merge, lbl_loop_cont, 2]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[loop_cond, lbl_loop_body, lbl_loop_merge],
+    );
+
+    // Loop body: shuffle A/B pairs across the 32-lane warp and execute 8 FMAs.
+    push_op(&mut b.body, OP_LABEL, &[lbl_loop_body]);
+    let step = spv_bin(b, OP_BITWISE_AND, ty_u32, pair, c3);
+    let a_lane = spv_bin(b, OP_IADD, ty_u32, row_base, step);
+    let b_lane0 = spv_bin(b, OP_IADD, ty_u32, col_base, step);
+    let b_lane1 = spv_bin(b, OP_IADD, ty_u32, b_lane0, c4);
+    let use_hi = spv_bin(b, OP_UGREATER_THAN_EQUAL, ty_bool, pair, c4);
+    let a_src0 = spv_sel(b, ty_u32, use_hi, a2, a0);
+    let a_src1 = spv_sel(b, ty_u32, use_hi, a3, a1);
+    let b_src = spv_sel(b, ty_u32, use_hi, b1, b0);
+
+    let a_row0 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_SHUFFLE,
+        &[ty_u32, a_row0, scope_sub, a_src0, a_lane],
+    );
+    let a_row1 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_SHUFFLE,
+        &[ty_u32, a_row1, scope_sub, a_src1, a_lane],
+    );
+    let b_col0 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_SHUFFLE,
+        &[ty_u32, b_col0, scope_sub, b_src, b_lane0],
+    );
+    let b_col1 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_GROUP_NON_UNIFORM_SHUFFLE,
+        &[ty_u32, b_col1, scope_sub, b_src, b_lane1],
+    );
+
+    let mut unpack2 = |src: u32| -> (u32, u32) {
+        let v2 = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_EXT_INST,
+            &[ty_v2f, v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, src],
+        );
+        let lo = b.alloc_id();
+        let hi = b.alloc_id();
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        (lo, hi)
+    };
+    let (a0_lo, a0_hi) = unpack2(a_row0);
+    let (a1_lo, a1_hi) = unpack2(a_row1);
+    let (b0_lo, b0_hi) = unpack2(b_col0);
+    let (b1_lo, b1_hi) = unpack2(b_col1);
+
+    let mut fma = |x: u32, y: u32, z: u32| -> u32 {
+        let id = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_EXT_INST,
+            &[ty_f32, id, b.glsl_ext_id, GLSL_FMA, x, y, z],
+        );
+        id
+    };
+    let t0 = fma(a0_lo, b0_lo, acc0);
+    let t1 = fma(a0_lo, b1_lo, acc1);
+    let t2 = fma(a1_lo, b0_lo, acc2);
+    let t3 = fma(a1_lo, b1_lo, acc3);
+    let u0 = fma(a0_hi, b0_hi, t0);
+    let u1 = fma(a0_hi, b1_hi, t1);
+    let u2 = fma(a1_hi, b0_hi, t2);
+    let u3 = fma(a1_hi, b1_hi, t3);
+
+    // For FP16 accumulation on HMMA.16816, round intermediate sums after the first 8 products.
+    let is_pair3 = spv_bin(b, OP_IEQUAL, ty_bool, pair, c3);
+    let f16_deep = spv_bin(b, OP_LOGICAL_AND, ty_bool, is_f16_acc, is_deep);
+    let need_mid = spv_bin(b, OP_LOGICAL_AND, ty_bool, f16_deep, is_pair3);
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[lbl_mid_merge, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[need_mid, lbl_mid_round, lbl_mid_merge],
+    );
+
+    push_op(&mut b.body, OP_LABEL, &[lbl_mid_round]);
+    let p0_u = emit_pack_half_pair_ids(b, u0, u1);
+    let p1_u = emit_pack_half_pair_ids(b, u2, u3);
+    let (r0, r1) = {
+        let v2 = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_EXT_INST,
+            &[ty_v2f, v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, p0_u],
+        );
+        let lo = b.alloc_id();
+        let hi = b.alloc_id();
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        (lo, hi)
+    };
+    let (r2, r3) = {
+        let v2 = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_EXT_INST,
+            &[ty_v2f, v2, b.glsl_ext_id, GLSL_UNPACK_HALF_2X16, p1_u],
+        );
+        let lo = b.alloc_id();
+        let hi = b.alloc_id();
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, lo, v2, 0]);
+        push_op(&mut b.body, OP_COMPOSITE_EXTRACT, &[ty_f32, hi, v2, 1]);
+        (lo, hi)
+    };
+    push_op(&mut b.body, OP_BRANCH, &[lbl_mid_merge]);
+
+    push_op(&mut b.body, OP_LABEL, &[lbl_mid_merge]);
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, m0, u0, lbl_loop_body, r0, lbl_mid_round],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, m1, u1, lbl_loop_body, r1, lbl_mid_round],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, m2, u2, lbl_loop_body, r2, lbl_mid_round],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, m3, u3, lbl_loop_body, r3, lbl_mid_round],
+    );
+    push_op(&mut b.body, OP_BRANCH, &[lbl_loop_cont]);
+
+    push_op(&mut b.body, OP_LABEL, &[lbl_loop_cont]);
+    push_op(&mut b.body, OP_IADD, &[ty_u32, pair_next, pair, c1]);
+    push_op(&mut b.body, OP_BRANCH, &[lbl_loop_hdr]);
+
+    // Loop exit: return FP32 accumulators directly or pack to two FP16x2 words.
+    push_op(&mut b.body, OP_LABEL, &[lbl_loop_merge]);
+    push_op(&mut b.body, OP_SELECTION_MERGE, &[lbl_ret_merge, 0]);
+    push_op(
+        &mut b.body,
+        OP_BRANCH_CONDITIONAL,
+        &[is_dst_f32, lbl_ret_merge, lbl_pack_dst],
+    );
+
+    push_op(&mut b.body, OP_LABEL, &[lbl_pack_dst]);
+    let d0_u = emit_pack_half_pair_ids(b, acc0, acc1);
+    let d1_u = emit_pack_half_pair_ids(b, acc2, acc3);
+    let d0_f = b.alloc_id();
+    let d1_f = b.alloc_id();
+    push_op(&mut b.body, OP_BITCAST, &[ty_f32, d0_f, d0_u]);
+    push_op(&mut b.body, OP_BITCAST, &[ty_f32, d1_f, d1_u]);
+    push_op(&mut b.body, OP_BRANCH, &[lbl_ret_merge]);
+
+    push_op(&mut b.body, OP_LABEL, &[lbl_ret_merge]);
+    let out0 = b.alloc_id();
+    let out1 = b.alloc_id();
+    let out2 = b.alloc_id();
+    let out3 = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, out0, acc0, lbl_loop_merge, d0_f, lbl_pack_dst],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, out1, acc1, lbl_loop_merge, d1_f, lbl_pack_dst],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, out2, acc2, lbl_loop_merge, zero_f, lbl_pack_dst],
+    );
+    push_op(
+        &mut b.body,
+        OP_PHI,
+        &[ty_f32, out3, acc3, lbl_loop_merge, zero_f, lbl_pack_dst],
+    );
+    let res_vec = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_COMPOSITE_CONSTRUCT,
+        &[ty_v4f, res_vec, out0, out1, out2, out3],
+    );
+    push_op(&mut b.body, OP_RETURN_VALUE, &[res_vec]);
+    push_op(&mut b.body, OP_FUNCTION_END, &[]);
+    Ok(fn_id)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps TensorMulAdd168 operands directly onto the shared SPIR-V helper call"
+)]
+fn emit_tensor_mul_add_168(
+    b: &mut SpirvBuilder<'_>,
+    a: [ValueId; 4],
+    b_src: [ValueId; 2],
+    c: [ValueId; 4],
+    depth: u8,
+    src_c_f32: bool,
+    dst_f32: bool,
+    val_map: &BTreeMap<ValueId, u32>,
+) -> Result<u32, ShaderError> {
+    let fn_id = b.hmma_168_fn_id.ok_or(ShaderError::InvalidSpirv {
+        word_offset: 0,
+        reason: "TensorMulAdd168 helper function not declared",
+    })?;
+    let a0 = lookup_val(a[0], val_map)?;
+    let a1 = lookup_val(a[1], val_map)?;
+    let a2 = lookup_val(a[2], val_map)?;
+    let a3 = lookup_val(a[3], val_map)?;
+    let b0 = lookup_val(b_src[0], val_map)?;
+    let b1 = lookup_val(b_src[1], val_map)?;
+    let c0 = lookup_val(c[0], val_map)?;
+    let c1 = lookup_val(c[1], val_map)?;
+    let c2 = lookup_val(c[2], val_map)?;
+    let c3 = lookup_val(c[3], val_map)?;
+    let f16_acc = !dst_f32 && !src_c_f32;
+    let flags = u32::from(depth >= 16)
+        | (u32::from(src_c_f32) << 1)
+        | (u32::from(dst_f32) << 2)
+        | (u32::from(f16_acc) << 3);
+    let flags_id = b.const_u32(flags);
+    let res = b.alloc_id();
+    push_op(
+        &mut b.body,
+        OP_FUNCTION_CALL,
+        &[
+            b.ty_vec4_f32,
+            res,
+            fn_id,
+            a0,
+            a1,
+            a2,
+            a3,
+            b0,
+            b1,
+            c0,
+            c1,
+            c2,
+            c3,
+            flags_id,
+        ],
+    );
+    Ok(res)
 }
 
 fn emit_unpack_half_2x16(

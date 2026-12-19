@@ -213,6 +213,9 @@ pub fn collect_resources(
                 Inst::LoadSysVal(sv) => {
                     sys_vals.insert(sv);
                 }
+                Inst::TensorMulAdd168 { .. } => {
+                    sys_vals.insert(SysVal::SubgroupLocalInvocationId);
+                }
                 Inst::Discard => {
                     uses_discard = true;
                 }

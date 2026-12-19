@@ -595,6 +595,18 @@ pub enum Inst {
         value: ValueId,
         lane_or_delta: ValueId,
     },
+    /// Ampere warp-level `HMMA.1688` / `HMMA.16816` FP16 matrix multiply-accumulate.
+    ///
+    /// Returns `IrType::Vec4F32`: when `dst_f32` is true, holds the 4 FP32 accumulators;
+    /// when `dst_f32` is false, lanes `0..2` hold the two packed FP16x2 `u32` words bitcast to `f32`.
+    TensorMulAdd168 {
+        a: [ValueId; 4],
+        b: [ValueId; 2],
+        c: [ValueId; 4],
+        depth: u8,
+        src_c_f32: bool,
+        dst_f32: bool,
+    },
     /// Fragment discard (`KIL` -> SPIR-V `OpKill`; block terminator).
     Discard,
     /// Unconditional branch to `BlockId` (block terminator).

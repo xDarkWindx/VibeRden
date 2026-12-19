@@ -36,7 +36,9 @@ const OP_CONSTANT_FALSE: u16 = 42;
 const OP_CONSTANT: u16 = 43;
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const OP_FUNCTION: u16 = 54;
+const OP_FUNCTION_PARAMETER: u16 = 55;
 const OP_FUNCTION_END: u16 = 56;
+const OP_FUNCTION_CALL: u16 = 57;
 const OP_VARIABLE: u16 = 59;
 const OP_IMAGE_TEXEL_POINTER: u16 = 60;
 const OP_LOAD: u16 = 61;
@@ -86,6 +88,7 @@ const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
+const OP_RETURN_VALUE: u16 = 254;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
@@ -124,6 +127,8 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_CONSTANT
         | OP_CONSTANT_COMPOSITE
         | OP_FUNCTION
+        | OP_FUNCTION_PARAMETER
+        | OP_FUNCTION_CALL
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
@@ -186,7 +191,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
 fn is_terminator(opcode: u16) -> bool {
     matches!(
         opcode,
-        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN
+        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN | OP_RETURN_VALUE
     )
 }
 

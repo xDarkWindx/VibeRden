@@ -79,6 +79,28 @@ struct ArenaState {
     mapped_views: BTreeMap<u64, MappedView>,
 }
 
+/// Yields the views of `views` that overlap `[start, end)`, in VA order.
+///
+/// Views are disjoint, so only the last view starting before `start` can reach into the range
+/// from the left; everything else is a `range(start..end)` scan. Walking every view instead made
+/// each protection update cost O(views), which stalled games that map tens of thousands of views.
+fn views_overlapping(
+    views: &BTreeMap<u64, MappedView>,
+    start: u64,
+    end: u64,
+) -> impl Iterator<Item = (u64, MappedView)> + '_ {
+    // An empty or inverted range overlaps nothing (and `range(start..end)` would panic).
+    let nonempty = start < end;
+    let left = views
+        .range(..start)
+        .next_back()
+        .filter(move |(va, view)| nonempty && va.saturating_add(view.len) > start);
+    let inner = nonempty.then(|| views.range(start..end));
+    left.into_iter()
+        .chain(inner.into_iter().flatten())
+        .map(|(&va, &view)| (va, view))
+}
+
 /// Classification of a CPU fallback access against an active [`FastmemArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FastmemAccessCause {
@@ -765,14 +787,8 @@ impl FastmemArena {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let left = state
-            .mapped_views
-            .range(..va_offset)
-            .next_back()
-            .filter(|(va, view)| va.saturating_add(view.len) > va_offset);
-        left.into_iter()
-            .chain(state.mapped_views.range(va_offset..end))
-            .map(|(&view_va, view)| {
+        views_overlapping(&state.mapped_views, va_offset, end)
+            .map(|(view_va, view)| {
                 let start = view_va.max(va_offset);
                 let stop = view_va.saturating_add(view.len).min(end);
                 (
@@ -925,11 +941,8 @@ impl FastmemArena {
         #[cfg(windows)]
         if self.shares_physical_backing() {
             // Windows `VirtualProtect` cannot cross separate `MapViewOfFile3` view boundaries.
-            for (&view_va, &view) in &state.mapped_views {
+            for (view_va, view) in views_overlapping(&state.mapped_views, offset, end) {
                 let view_end = view_va.saturating_add(view.len);
-                if view_end <= offset || view_va >= end {
-                    continue;
-                }
                 let sub_start = offset.max(view_va);
                 let sub_end = end.min(view_end);
                 let sub_ptr = self.subrange_ptr(sub_start)?;
@@ -1412,6 +1425,39 @@ mod tests {
     use crate::device_memory::DeviceMemory;
     use crate::os_vm::{probe_allocation_granularity, probe_host_page_size};
     use viberden_types::ByteLen;
+
+    #[test]
+    fn views_overlapping_yields_left_reach_inner_and_skips_touching_and_empty_ranges() {
+        let view = |len, paddr_start| MappedView { len, paddr_start };
+        // A = [0x00, 0x20) touches the range only at its start; B = [0x20, 0x40) reaches in from
+        // the left; C = [0x50, 0x60) is inside; D = [0x80, 0x90) starts exactly at the end.
+        let views: BTreeMap<u64, MappedView> = [
+            (0x00, view(0x20, 0x100)),
+            (0x20, view(0x20, 0x200)),
+            (0x50, view(0x10, 0x300)),
+            (0x80, view(0x10, 0x400)),
+        ]
+        .into_iter()
+        .collect();
+        let vas = |start, end| {
+            views_overlapping(&views, start, end)
+                .map(|(va, _)| va)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(vas(0x30, 0x80), [0x20, 0x50]);
+        assert_eq!(
+            views_overlapping(&views, 0x30, 0x80).next(),
+            Some((0x20, view(0x20, 0x200)))
+        );
+        // A range starting exactly at a view's end does not include that view.
+        assert_eq!(vas(0x40, 0x81), [0x50, 0x80]);
+        // A range starting on a view's first byte includes it once, not as a left neighbour.
+        assert_eq!(vas(0x50, 0x51), [0x50]);
+        assert_eq!(vas(0x00, u64::MAX), [0x00, 0x20, 0x50, 0x80]);
+        assert_eq!(vas(0x60, 0x80), Vec::<u64>::new());
+        assert_eq!(vas(0x30, 0x30), Vec::<u64>::new());
+        assert_eq!(vas(0x58, 0x30), Vec::<u64>::new());
+    }
 
     #[test]
     fn unmap_views_range_scan_handles_left_overlap_inner_exact_end_and_empty_range() {

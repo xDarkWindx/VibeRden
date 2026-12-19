@@ -11,7 +11,8 @@ use crate::backend::spirv::ops::{
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
     OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT, OP_CONVERT_F_TO_S, OP_CONVERT_F_TO_U,
-    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE,
+    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_EXT_INST, OP_F_CONVERT, OP_FADD, OP_FDIV, OP_FMUL,
+    OP_FNEGATE,
     OP_FUNCTION, OP_FUNCTION_CALL, OP_FUNCTION_END, OP_FUNCTION_PARAMETER,
     OP_GROUP_NON_UNIFORM_ALL, OP_GROUP_NON_UNIFORM_ALL_EQUAL, OP_GROUP_NON_UNIFORM_ANY,
     OP_GROUP_NON_UNIFORM_BALLOT, OP_GROUP_NON_UNIFORM_SHUFFLE, OP_GROUP_NON_UNIFORM_SHUFFLE_DOWN,
@@ -531,6 +532,24 @@ fn emit_f32_to_f16_rn(b: &mut SpirvBuilder<'_>, f32_id: u32) -> u32 {
 }
 
 fn emit_pack_half_pair_ids(b: &mut SpirvBuilder<'_>, llo: u32, lhi: u32) -> u32 {
+    if b.device_caps.supports_float16 {
+        b.capabilities.enable(SpvCapabilities::FLOAT16);
+        let ty_f16 = b.ty_f16();
+        let ty_v2h = b.ty_vec2_f16();
+        let h_lo = b.alloc_id();
+        push_op(&mut b.body, OP_F_CONVERT, &[ty_f16, h_lo, llo]);
+        let h_hi = b.alloc_id();
+        push_op(&mut b.body, OP_F_CONVERT, &[ty_f16, h_hi, lhi]);
+        let v2h = b.alloc_id();
+        push_op(
+            &mut b.body,
+            OP_COMPOSITE_CONSTRUCT,
+            &[ty_v2h, v2h, h_lo, h_hi],
+        );
+        let res = b.alloc_id();
+        push_op(&mut b.body, OP_BITCAST, &[b.ty_u32, res, v2h]);
+        return res;
+    }
     let h_lo = emit_f32_to_f16_rn(b, llo);
     let h_hi = emit_f32_to_f16_rn(b, lhi);
     let c16 = b.const_u32(16);

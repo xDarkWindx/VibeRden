@@ -454,6 +454,18 @@ impl<'a> SpirvBuilder<'a> {
         })
     }
 
+    pub(super) fn ty_f16(&mut self) -> u32 {
+        self.intern_type(SpvTypeKey::Float { width: 16 })
+    }
+
+    pub(super) fn ty_vec2_f16(&mut self) -> u32 {
+        let f16 = self.ty_f16();
+        self.intern_type(SpvTypeKey::Vector {
+            elem: f16,
+            count: 2,
+        })
+    }
+
     pub(super) fn ty_ptr_in_vec2_f32(&mut self) -> u32 {
         let vec2 = self.ty_vec2_f32();
         self.intern_type(SpvTypeKey::Pointer {

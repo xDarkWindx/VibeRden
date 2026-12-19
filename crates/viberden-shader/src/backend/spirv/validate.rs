@@ -64,6 +64,7 @@ const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
 const OP_CONVERT_S_TO_F: u16 = 111;
 const OP_CONVERT_U_TO_F: u16 = 112;
+const OP_F_CONVERT: u16 = 115;
 const OP_BITFIELD_INSERT: u16 = 201;
 const OP_BITFIELD_S_EXTRACT: u16 = 202;
 const OP_BITFIELD_U_EXTRACT: u16 = 203;
@@ -155,6 +156,7 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
         | OP_CONVERT_F_TO_S
         | OP_CONVERT_S_TO_F
         | OP_CONVERT_U_TO_F
+        | OP_F_CONVERT
         | OP_EXT_INST
         | OP_PHI
         | 124..=200
@@ -384,6 +386,7 @@ pub fn validate_spirv_structure(words: &[u32]) -> Result<(), ShaderError> {
                     | OP_CONVERT_F_TO_S
                     | OP_CONVERT_S_TO_F
                     | OP_CONVERT_U_TO_F
+                    | OP_F_CONVERT
                     | 124
                     ..=200
                         | OP_BITFIELD_INSERT

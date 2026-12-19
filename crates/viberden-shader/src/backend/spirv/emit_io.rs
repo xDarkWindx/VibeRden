@@ -9,7 +9,8 @@ use crate::backend::spirv::ops::{
     IMAGE_OPERAND_CONST_OFFSET, IMAGE_OPERAND_CONST_OFFSETS, IMAGE_OPERAND_GRAD, IMAGE_OPERAND_LOD,
     IMAGE_OPERAND_OFFSET, IMAGE_OPERAND_SAMPLE, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
-    OP_CONVERT_U_TO_F, OP_DECORATE, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST, OP_FADD, OP_FDIV,
+    OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST,
+    OP_FADD, OP_FDIV,
     OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL,
     OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL, OP_IADD, OP_IEQUAL, OP_IMAGE,
     OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
@@ -866,6 +867,7 @@ fn emit_float_coord_vec(
     rank: u32,
     si_id: u32,
     coords: [Option<ValueId>; 4],
+    dyn_aoffi: Option<[Option<ValueId>; 3]>,
     val_map: &BTreeMap<ValueId, u32>,
 ) -> Result<u32, ShaderError> {
     let total = usize::from(target.coord_components());
@@ -877,13 +879,15 @@ fn emit_float_coord_vec(
         })?;
         *slot = lookup_val(vid, val_map)?;
     }
-    if b.is_tex_unnormalized(rank)
-        && !matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube)
-    {
+    let is_cube = matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube);
+    let is_unnorm = b.is_tex_unnormalized(rank) && !is_cube;
+    let apply_dyn_aoffi = dyn_aoffi.is_some() && !is_cube;
+    if is_unnorm || apply_dyn_aoffi {
         let lod0 = b.const_u32(0);
         let size_vec = emit_query_size_vec(b, target, rank, si_id, lod0);
         let size_comps = query_size_components(target);
         let spatial = usize::from(target.spatial_dims());
+        let ty_i32 = if apply_dyn_aoffi { b.ty_i32() } else { 0 };
         for (i, coord_slot) in ids.iter_mut().enumerate().take(spatial) {
             let dim_u = if size_comps == 1 {
                 size_vec
@@ -898,9 +902,32 @@ fn emit_float_coord_vec(
             };
             let dim_f = b.alloc_id();
             push_op(&mut b.body, OP_CONVERT_U_TO_F, &[b.ty_f32, dim_f, dim_u]);
-            let norm = b.alloc_id();
-            push_op(&mut b.body, OP_FDIV, &[b.ty_f32, norm, *coord_slot, dim_f]);
-            *coord_slot = norm;
+            if let Some(aoffi_arr) = dyn_aoffi
+                && let Some(off_vid) = aoffi_arr.get(i).copied().flatten()
+            {
+                let u_id = lookup_val(off_vid, val_map)?;
+                let s_id = b.alloc_id();
+                push_op(&mut b.body, OP_BITCAST, &[ty_i32, s_id, u_id]);
+                let off_f = b.alloc_id();
+                push_op(&mut b.body, OP_CONVERT_S_TO_F, &[b.ty_f32, off_f, s_id]);
+                if is_unnorm {
+                    let sum = b.alloc_id();
+                    push_op(&mut b.body, OP_FADD, &[b.ty_f32, sum, *coord_slot, off_f]);
+                    let norm = b.alloc_id();
+                    push_op(&mut b.body, OP_FDIV, &[b.ty_f32, norm, sum, dim_f]);
+                    *coord_slot = norm;
+                } else {
+                    let delta = b.alloc_id();
+                    push_op(&mut b.body, OP_FDIV, &[b.ty_f32, delta, off_f, dim_f]);
+                    let shifted = b.alloc_id();
+                    push_op(&mut b.body, OP_FADD, &[b.ty_f32, shifted, *coord_slot, delta]);
+                    *coord_slot = shifted;
+                }
+            } else if is_unnorm {
+                let norm = b.alloc_id();
+                push_op(&mut b.body, OP_FDIV, &[b.ty_f32, norm, *coord_slot, dim_f]);
+                *coord_slot = norm;
+            }
         }
     }
     if total == 1 {
@@ -916,16 +943,22 @@ fn emit_float_coord_vec(
     Ok(coord_id)
 }
 
+enum AoffiLowering {
+    None,
+    Operand(u32, u32),
+    DynamicCoordOffset,
+}
+
 fn emit_aoffi_operand(
     b: &mut SpirvBuilder,
     target: TexTarget,
     offset: [Option<ValueId>; 3],
     allow_runtime_offset: bool,
     val_map: &BTreeMap<ValueId, u32>,
-) -> Result<Option<(u32, u32)>, ShaderError> {
+) -> Result<AoffiLowering, ShaderError> {
     let dims = usize::from(target.spatial_dims());
     if offset.iter().take(dims).all(Option::is_none) {
-        return Ok(None);
+        return Ok(AoffiLowering::None);
     }
     let mut const_vals = [0i32; 3];
     let mut all_const = true;
@@ -959,7 +992,7 @@ fn emit_aoffi_operand(
         }
         if dims == 1 {
             let cid = b.const_i32(const_vals[0]);
-            return Ok(Some((IMAGE_OPERAND_CONST_OFFSET, cid)));
+            return Ok(AoffiLowering::Operand(IMAGE_OPERAND_CONST_OFFSET, cid));
         }
         let mut cids = Vec::with_capacity(dims);
         for &val in const_vals.iter().take(dims) {
@@ -967,13 +1000,12 @@ fn emit_aoffi_operand(
         }
         let ty = b.ty_vec_i32(u32::try_from(dims).unwrap_or(2));
         let comp_id = b.const_composite(ty, &cids);
-        return Ok(Some((IMAGE_OPERAND_CONST_OFFSET, comp_id)));
+        return Ok(AoffiLowering::Operand(IMAGE_OPERAND_CONST_OFFSET, comp_id));
     }
     if !allow_runtime_offset {
-        return Err(ShaderError::UnsupportedFeature {
-            offset: 0,
-            detail: "dynamic non-constant AOFFI offset not supported by SPIR-V OpImageSample",
-        });
+        // SPIR-V OpImageSample* does not permit dynamic Offset operands; emulate Tegra dynamic
+        // AOFFI texel offsets by shifting sample coordinates by `float(offset) / textureSize(lod=0)`.
+        return Ok(AoffiLowering::DynamicCoordOffset);
     }
     if !b.device_caps.supports_image_gather_extended {
         return Err(ShaderError::UnsupportedFeature {
@@ -1002,7 +1034,7 @@ fn emit_aoffi_operand(
     ops.push(vec_id);
     ops.extend(i32_ids.into_iter().take(dims));
     push_op(&mut b.body, OP_COMPOSITE_CONSTRUCT, &ops);
-    Ok(Some((IMAGE_OPERAND_OFFSET, vec_id)))
+    Ok(AoffiLowering::Operand(IMAGE_OPERAND_OFFSET, vec_id))
 }
 
 #[expect(
@@ -1037,7 +1069,9 @@ fn emit_sample_tex_general(
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
     let si_id = b.alloc_id();
     b.load_tex(ty_si, si_id, var_id)?;
-    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+    let aoffi = emit_aoffi_operand(b, target, offset, false, val_map)?;
+    let dyn_aoffi = matches!(aoffi, AoffiLowering::DynamicCoordOffset).then_some(offset);
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, dyn_aoffi, val_map)?;
 
     let mut img_mask = 0u32;
     let mut extra = Vec::with_capacity(3);
@@ -1052,7 +1086,7 @@ fn emit_sample_tex_general(
             extra.push(lookup_val(lod_v, val_map)?);
         }
     }
-    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, false, val_map)? {
+    if let AoffiLowering::Operand(off_bit, off_id) = aoffi {
         img_mask |= off_bit;
         extra.push(off_id);
     }
@@ -1244,7 +1278,7 @@ fn emit_gather_tex_general(
     };
     let si_id = b.alloc_id();
     b.load_tex(ty_si, si_id, var_id)?;
-    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, None, val_map)?;
 
     let mut ops = Vec::with_capacity(8);
     let raw_res_id = b.alloc_id();
@@ -1259,7 +1293,9 @@ fn emit_gather_tex_general(
         ops.push(b.const_u32(u32::from(component & 3)));
         OP_IMAGE_GATHER
     };
-    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, true, val_map)? {
+    if let AoffiLowering::Operand(off_bit, off_id) =
+        emit_aoffi_operand(b, target, offset, true, val_map)?
+    {
         ops.push(off_bit);
         ops.push(off_id);
     }
@@ -1302,7 +1338,9 @@ fn emit_sample_tex_grad_general(
     let ty_si = b.ty_sampled_image_for_rank(decl_target, rank);
     let si_id = b.alloc_id();
     b.load_tex(ty_si, si_id, var_id)?;
-    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+    let aoffi = emit_aoffi_operand(b, target, offset, false, val_map)?;
+    let dyn_aoffi = matches!(aoffi, AoffiLowering::DynamicCoordOffset).then_some(offset);
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, dyn_aoffi, val_map)?;
 
     let dims = usize::from(target.spatial_dims());
     let unnorm_size_f: Option<[u32; 3]> = if b.is_tex_unnormalized(rank)
@@ -1364,7 +1402,7 @@ fn emit_sample_tex_grad_general(
     let vert_grad = build_grad(b, ddy)?;
     let mut img_mask = IMAGE_OPERAND_GRAD;
     let mut extra = vec![horiz_grad, vert_grad];
-    if let Some((off_bit, off_id)) = emit_aoffi_operand(b, target, offset, false, val_map)? {
+    if let AoffiLowering::Operand(off_bit, off_id) = aoffi {
         img_mask |= off_bit;
         extra.push(off_id);
     }
@@ -1776,7 +1814,7 @@ fn emit_gather_tex_ptp_inst(
     };
     let si_id = b.alloc_id();
     b.load_tex(ty_si, si_id, var_id)?;
-    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, val_map)?;
+    let coord_id = emit_float_coord_vec(b, target, rank, si_id, coords, None, val_map)?;
     let ty_ivec2 = b.ty_vec_i32(2);
     let len4 = b.const_u32(4);
     let ty_arr = b.intern_type(SpvTypeKey::Array {

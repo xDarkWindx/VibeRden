@@ -572,6 +572,8 @@ pub struct Maxwell3dDeviceLimits {
     pub shader_demote_to_helper_invocation: bool,
     /// Whether the bindless texture heap descriptor-indexing features are enabled.
     pub bindless_texture_heap: bool,
+    /// Whether Vulkan 1.2 `shaderFloat16` is enabled.
+    pub shader_float16: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -732,6 +734,7 @@ impl Maxwell3dDeviceLimits {
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
             shader_demote_to_helper_invocation: false,
             bindless_texture_heap: false,
+            shader_float16: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -762,7 +765,7 @@ impl Maxwell3dDeviceLimits {
     #[must_use]
     pub const fn to_shader_device_caps(&self) -> ShaderDeviceCaps {
         ShaderDeviceCaps {
-            supports_float16: false,
+            supports_float16: self.shader_float16,
             supports_int8: false,
             supports_buffer_device_address: false,
             supports_descriptor_indexing: false,
@@ -881,6 +884,7 @@ impl Maxwell3dDeviceLimits {
         out.shader_demote_to_helper_invocation =
             context.shader_demote_to_helper_invocation_enabled();
         out.bindless_texture_heap = context.bindless_texture_heap_enabled();
+        out.shader_float16 = context.shader_float16_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,
@@ -13589,9 +13593,11 @@ impl Maxwell3dVkSession {
             self.retire_resident_surfaces(overlap_retired)?;
         }
         let layers = key.array_layers.max(1);
+        let depth = key.depth.max(1);
         let footprint_bytes = usize::try_from(
             u64::from(key.width)
                 .saturating_mul(u64::from(key.height))
+                .saturating_mul(u64::from(depth))
                 .saturating_mul(u64::from(layers))
                 .saturating_mul(u64::from(key.bpp_bytes)),
         )
@@ -13603,16 +13609,28 @@ impl Maxwell3dVkSession {
         let compat = compatible_formats_for(vk_format);
         let (image, memory) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            create_2d_array_image_mutable_with_formats(
-                ctx,
-                key.width,
-                key.height,
-                layers,
-                vk_format,
-                compat,
-                key.sample_count.to_vk(),
-                usage,
-            )?
+            if key.is_3d {
+                crate::resources::create_3d_image_mutable_with_formats(
+                    ctx,
+                    key.width,
+                    key.height,
+                    depth,
+                    vk_format,
+                    compat,
+                    usage,
+                )?
+            } else {
+                create_2d_array_image_mutable_with_formats(
+                    ctx,
+                    key.width,
+                    key.height,
+                    layers,
+                    vk_format,
+                    compat,
+                    key.sample_count.to_vk(),
+                    usage,
+                )?
+            }
         };
         let image_id = self.resident_surfaces.allocate_image_id();
         let entry = ResidentSurfaceEntry {
@@ -14746,7 +14764,8 @@ impl Maxwell3dVkSession {
         {
             self.sync_bindless_heap(req.heap.as_ref())?;
         }
-        let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32)> = Vec::new();
+        let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32, u32)> =
+            Vec::new();
         let mut resident_storage_views: Vec<(ShaderStage, u32, vk::ImageView)> =
             Vec::with_capacity(req.resident_storage_images.len());
         for rsi in &req.resident_storage_images {
@@ -14772,6 +14791,7 @@ impl Maxwell3dVkSession {
                     vk_buf,
                     rsi.key.width,
                     rsi.key.height,
+                    rsi.key.depth.max(1),
                     rsi.key.array_layers.max(1),
                 ));
             }
@@ -15082,7 +15102,7 @@ impl Maxwell3dVkSession {
             }
 
             // 1b. Upload initial resident storage image pixels for misses and transition to GENERAL.
-            for (key, buf, w, h, layers) in &rsi_upload_bufs {
+            for (key, buf, w, h, d, layers) in &rsi_upload_bufs {
                 let entry = self
                     .resident_surfaces
                     .get_mut(key)
@@ -15106,7 +15126,7 @@ impl Maxwell3dVkSession {
                     .image_extent(vk::Extent3D {
                         width: *w,
                         height: *h,
-                        depth: 1,
+                        depth: *d,
                     })];
                 // SAFETY: `buf` holds all layer bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
                 unsafe {
@@ -16749,7 +16769,8 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32)> = Vec::new();
+        let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32, u32)> =
+            Vec::new();
         for img in &req.storage_images {
             let Some(ref promo) = img.promote else {
                 continue;
@@ -16782,6 +16803,7 @@ impl Maxwell3dVkSession {
                     vk_buf,
                     promo.key.width,
                     promo.key.height,
+                    promo.key.depth.max(1),
                     promo.key.array_layers.max(1),
                 ));
             }
@@ -17116,6 +17138,7 @@ impl Maxwell3dVkSession {
             for img in &req.storage_images {
                 if let Some(ref surface_key) = img.resident_surface {
                     let view_type = match img.target {
+                        viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
                         viberden_shader::TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
                         _ => vk::ImageViewType::TYPE_2D,
                     };
@@ -17181,6 +17204,7 @@ impl Maxwell3dVkSession {
                         .and_then(|s| *s)
                         .ok_or_else(finished_err)?;
                     let view_type = match tex.target {
+                        viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
                         viberden_shader::TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
                         _ => vk::ImageViewType::TYPE_2D,
                     };
@@ -17615,7 +17639,7 @@ impl Maxwell3dVkSession {
             }
 
             // Upload initial pixels for any newly-promoted resident storage images.
-            for (key, buf, w, h, layers) in &rsi_upload_bufs {
+            for (key, buf, w, h, d, layers) in &rsi_upload_bufs {
                 let entry = self
                     .resident_surfaces
                     .get_mut(key)
@@ -17639,7 +17663,7 @@ impl Maxwell3dVkSession {
                     .image_extent(vk::Extent3D {
                         width: *w,
                         height: *h,
-                        depth: 1,
+                        depth: *d,
                     })];
                 // SAFETY: `cb` is recording outside a render pass; `buf` and `entry.image` are valid.
                 unsafe {
@@ -18443,8 +18467,10 @@ impl Maxwell3dVkSession {
             read_res?
         } else {
             let layers = key.array_layers.max(1);
+            let depth = key.depth.max(1);
             let rb_u64 = u64::from(width)
                 .checked_mul(u64::from(height))
+                .and_then(|px| px.checked_mul(u64::from(depth)))
                 .and_then(|px| px.checked_mul(u64::from(layers)))
                 .and_then(|px| px.checked_mul(u64::from(bpp)))
                 .ok_or_else(|| E::ReadbackError(String::from("readback_size_overflow")))?;
@@ -18477,7 +18503,7 @@ impl Maxwell3dVkSession {
                     .image_extent(vk::Extent3D {
                         width,
                         height,
-                        depth: 1,
+                        depth,
                     })];
                 // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging` fits `rb_u64`.
                 unsafe {

@@ -452,7 +452,8 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_DEMOTE_TO_HELPER_INVOCATION: u32 = 0x200_0000;
     const SHADER_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 0x400_0000;
     const BINDLESS_TEXTURE_HEAP: u32 = 0x800_0000;
-    const ALL: Self = Self(0xFFF_FFFF);
+    const SHADER_FLOAT16: u32 = 0x1000_0000;
+    const ALL: Self = Self(0x1FFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -654,6 +655,7 @@ struct ProbedOptionalFeatures {
     shader_viewport_index_layer: bool,
     shader_demote_to_helper_invocation: bool,
     bindless_texture_heap: bool,
+    shader_float16: bool,
 }
 
 /// Whether the device can hold the bindless texture heap: non-uniform sampled image indexing,
@@ -736,6 +738,8 @@ fn probe_optional_ssbo_atomic_features(
     let bindless_heap_ok = allow_features
         .contains(LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP)
         && bindless_texture_heap_supported(&vk12, &props12);
+    let shader_float16_ok = vk12.shader_float16 == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_FLOAT16);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -744,6 +748,7 @@ fn probe_optional_ssbo_atomic_features(
         shader_viewport_index_layer: viewport_index_layer_ok,
         shader_demote_to_helper_invocation: shader_demote_ok,
         bindless_texture_heap: bindless_heap_ok,
+        shader_float16: shader_float16_ok,
     })
 }
 
@@ -807,8 +812,12 @@ fn init_logical_device(
     if opt.bindless_texture_heap {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP;
     }
+    if opt.shader_float16 {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_FLOAT16;
+    }
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
+        .shader_float16(opt.shader_float16)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
         .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)
         .shader_output_viewport_index(opt.shader_viewport_index_layer)
@@ -1522,6 +1531,13 @@ impl VkHeadlessContext {
     pub const fn dual_src_blend_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::DUAL_SRC_BLEND)
+    }
+
+    /// Returns whether Vulkan 1.2 `shaderFloat16` was enabled.
+    #[must_use]
+    pub const fn shader_float16_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SHADER_FLOAT16)
     }
 
     /// Returns whether Vulkan 1.3 `shaderDemoteToHelperInvocation` was enabled.

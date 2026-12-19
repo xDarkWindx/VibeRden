@@ -1118,8 +1118,10 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
         // Note: `tic.address` already points to the view's first layer (`base_layer` locates that
         // layer inside the parent resource and does not offset `tic.address`), so do not reject
         // non-zero `tic.base_layer` here.
-        if matches!(img.dim, StorageImageDim::Dim2D | StorageImageDim::Array2D)
-            && let Some(matcher) = resident_matcher.as_deref_mut()
+        if matches!(
+            img.dim,
+            StorageImageDim::Dim2D | StorageImageDim::Array2D | StorageImageDim::Dim3D
+        ) && let Some(matcher) = resident_matcher.as_deref_mut()
             && let Ok(meta) = decode_tic_metadata_with_format(&slice_tic)
             && validate_storage_image_tic_view(img.dim, &tic, &meta).is_ok()
             && let storage_vk_format = storage_image_linear_vk_format(meta.vk_format)
@@ -1129,7 +1131,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident(
                 extended_formats_supported,
             )
             && let Ok(layout) = resolve_storage_image_slice_layout(img.dim, &tic, &meta, bpp)
-            && layout.depth == 1
+            && layout.depth >= 1
             && layout.array_layers >= 1
             && let Some(matched) =
                 matcher(&tic, &layout, bpp, storage_vk_format, img.writable, bus)?
@@ -1475,6 +1477,8 @@ pub(crate) type ComputeResidentTexMatcher<'a> = &'a mut dyn FnMut(
     u32,
     u32,
     u32,
+    bool,
+    u32,
     u8,
     u8,
     vk::Format,
@@ -1702,10 +1706,15 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
         } else {
             tic.res_min_mip_level.min(tic.max_mip_level)
         };
-        if matches!(tex.target, TexTarget::Color2D | TexTarget::ColorArray2D)
-            && matches!(
+        if matches!(
+            tex.target,
+            TexTarget::Color2D | TexTarget::ColorArray2D | TexTarget::Color3D
+        ) && matches!(
                 tic.texture_type,
-                TextureType::Texture2D | TextureType::Texture2DNoMipmap | TextureType::Texture2DArray
+                TextureType::Texture2D
+                    | TextureType::Texture2DNoMipmap
+                    | TextureType::Texture2DArray
+                    | TextureType::Texture3D
             )
             && tic.msaa_mode == viberden_hw_spec::maxwell::MsaaMode::Msaa1x1
             && eff_min_mip == eff_max_mip
@@ -1786,6 +1795,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
                         &slice_ranges,
                         mw,
                         mh,
+                        retargeted.depth.max(1),
+                        tex.target == TexTarget::Color3D,
                         retargeted.array_layers,
                         bh,
                         bd,
@@ -1906,6 +1917,8 @@ pub(crate) fn fetch_compute_textures_2d_with_resident(
                             std::slice::from_ref(&range),
                             mip.width,
                             mip.height,
+                            1,
+                            false,
                             1,
                             mip.height_log2,
                             mip.depth_log2,
@@ -4050,6 +4063,9 @@ fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
     }
     if caps.supports_storage_image_write_without_format {
         bits |= 1 << 4;
+    }
+    if caps.supports_float16 {
+        bits |= 1 << 5;
     }
     bits |= u64::from(caps.min_storage_buffer_offset_align) << 16;
     bits |= u64::from(caps.subgroup_size) << 40;

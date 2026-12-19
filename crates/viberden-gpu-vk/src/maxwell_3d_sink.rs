@@ -3349,8 +3349,10 @@ fn try_resolve_resident_tex_binding(
         TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
         TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
         TexTarget::ColorCube => vk::ImageViewType::CUBE,
+        TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
         _ => return Ok((false, None)),
     };
+    let is_3d = target == TexTarget::Color3D;
     let expected_layers = if target == TexTarget::ColorCube
         && tic.texture_type == TextureType::TextureCubemap
     {
@@ -3375,9 +3377,11 @@ fn try_resolve_resident_tex_binding(
             | TextureType::Texture2DNoMipmap
             | TextureType::Texture2DArray
             | TextureType::TextureCubemap
+            | TextureType::Texture3D
     ) || tic.msaa_mode != MsaaMode::Msaa1x1
         || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
-        || (expected_layers == 1 && tic.depth != 1)
+        || (is_3d != (tic.texture_type == TextureType::Texture3D))
+        || (!is_3d && expected_layers == 1 && tic.depth != 1)
     {
         return Ok((false, None));
     }
@@ -3442,7 +3446,7 @@ fn try_resolve_resident_tex_binding(
                 return Ok(None);
             }
             for snap in ctx.snapshots {
-                if snap.key.array_layers != 1 || snap.key.height != mip.height {
+                if snap.key.is_3d || snap.key.array_layers != 1 || snap.key.height != mip.height {
                     continue;
                 }
                 let phys_ok = snap.key.phys_ranges.as_ref() == phys_ranges.as_ref()
@@ -3693,8 +3697,12 @@ fn try_resolve_resident_tex_binding(
     {
         return Ok((false, exact_full_footprint.then_some(phys_ranges)));
     }
+    let expected_depth = if is_3d { tic.depth.max(1) } else { 1 };
     for snap in ctx.snapshots {
-        if snap.key.array_layers != expected_layers {
+        if snap.key.is_3d != is_3d
+            || snap.key.depth != expected_depth
+            || snap.key.array_layers != expected_layers
+        {
             continue;
         }
         let phys_ok = snap.key.phys_ranges.as_ref() == phys_ranges.as_ref()
@@ -8394,6 +8402,7 @@ fn pack_dirty_storage_image_layers(
     let ResidentSurfacePackingMeta::StorageImage {
         width,
         height,
+        depth,
         array_layers,
         bpp_bytes,
         is_pitch,
@@ -8412,8 +8421,14 @@ fn pack_dirty_storage_image_layers(
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
     let h_usize = usize::try_from(*height)
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
-    let layer_linear_bytes = row_usize
+    let d_u32 = (*depth).max(1);
+    let d_usize = usize::try_from(d_u32)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
+    let slice_linear_bytes = row_usize
         .checked_mul(h_usize)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
+    let layer_linear_bytes = slice_linear_bytes
+        .checked_mul(d_usize)
         .ok_or(GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
     let layers = usize::try_from((*array_layers).max(1))
         .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
@@ -8432,9 +8447,10 @@ fn pack_dirty_storage_image_layers(
             } else {
                 let total = pitch_usize
                     .checked_mul(h_usize)
+                    .and_then(|v| v.checked_mul(d_usize))
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
                 let mut pitched = vec![0u8; total];
-                for y in 0..h_usize {
+                for y in 0..h_usize.saturating_mul(d_usize) {
                     let s0 = y.saturating_mul(row_usize);
                     let d0 = y.saturating_mul(pitch_usize);
                     if let (Some(src), Some(dst)) = (
@@ -8450,30 +8466,38 @@ fn pack_dirty_storage_image_layers(
             let footprint = block_linear_footprint_bytes(
                 row_bytes,
                 *height,
-                1,
+                d_u32,
                 *block_height_log2,
                 *block_depth_log2,
             )?;
             let foot_usize = usize::try_from(footprint.get())
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
             let mut swizzled = vec![0u8; foot_usize];
-            let rect = BlockLinearSubrect {
-                surface: BlockLinearSurfaceDesc {
-                    width_bytes: row_bytes,
-                    height: *height,
-                    depth: 1,
-                    block_height_log2: *block_height_log2,
-                    block_depth_log2: *block_depth_log2,
-                },
-                origin_x_bytes: 0,
-                origin_y: 0,
-                origin_z: 0,
-                extent_x_bytes: row_bytes,
-                num_lines: *height,
-                pitch_linear: row_bytes,
-                reverse_linear_rows: false,
-            };
-            swizzle_subrect_with_gob_swap(&mut swizzled, linear, rect, turing_gob_swap)?;
+            for z in 0..d_u32 {
+                let z_usize = usize::try_from(z).unwrap_or(0);
+                let s0 = z_usize.saturating_mul(slice_linear_bytes);
+                let s1 = s0.saturating_add(slice_linear_bytes);
+                let slice_bytes = linear
+                    .get(s0..s1)
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_storage_image_overflow"))?;
+                let rect = BlockLinearSubrect {
+                    surface: BlockLinearSurfaceDesc {
+                        width_bytes: row_bytes,
+                        height: *height,
+                        depth: d_u32,
+                        block_height_log2: *block_height_log2,
+                        block_depth_log2: *block_depth_log2,
+                    },
+                    origin_x_bytes: 0,
+                    origin_y: 0,
+                    origin_z: z,
+                    extent_x_bytes: row_bytes,
+                    num_lines: *height,
+                    pitch_linear: row_bytes,
+                    reverse_linear_rows: false,
+                };
+                swizzle_subrect_with_gob_swap(&mut swizzled, slice_bytes, rect, turing_gob_swap)?;
+            }
             out_layers.push(swizzled);
         }
     }
@@ -8912,9 +8936,12 @@ impl VkMaxwell3dSink {
                                 )
                             })))
             };
+            let is_3d = layout.target == viberden_shader::TexTarget::Color3D;
             for snap in snapshots.iter() {
                 if !snap.supports_storage
                     || snap.key.is_depth_stencil
+                    || snap.key.is_3d != is_3d
+                    || snap.key.depth != layout.depth.max(1)
                     || snap.key.array_layers != layout.array_layers
                     || snap.key.height != layout.height
                 {
@@ -8982,6 +9009,8 @@ impl VkMaxwell3dSink {
                 phys_ranges: Arc::from(all_phys),
                 width: layout.width,
                 height: layout.height,
+                depth: layout.depth.max(1),
+                is_3d,
                 array_layers: layout.array_layers,
                 bpp_bytes: bpp,
                 layout: surf_layout,
@@ -9030,6 +9059,7 @@ impl VkMaxwell3dSink {
             let packing_meta = ResidentSurfacePackingMeta::StorageImage {
                 width: layout.width,
                 height: layout.height,
+                depth: layout.depth.max(1),
                 array_layers: layout.array_layers,
                 bpp_bytes: bpp,
                 is_pitch: tic.header_version == TicHeaderVersion::Pitch,
@@ -9082,6 +9112,8 @@ impl VkMaxwell3dSink {
                                slice_ranges: &[viberden_gpu_core::GpuVAddrRange],
                                width: u32,
                                height: u32,
+                               depth: u32,
+                               is_3d: bool,
                                array_layers: u32,
                                eff_block_height_log2: u8,
                                eff_block_depth_log2: u8,
@@ -9108,7 +9140,11 @@ impl VkMaxwell3dSink {
             }
             normalize_phys_ranges(&mut phys_ranges);
             for snap in snapshots.iter() {
-                if snap.key.array_layers != array_layers || snap.key.height != height {
+                if snap.key.is_3d != is_3d
+                    || snap.key.depth != depth.max(1)
+                    || snap.key.array_layers != array_layers
+                    || snap.key.height != height
+                {
                     continue;
                 }
                 let width_ok = if snap.key.width == width {
@@ -12081,16 +12117,32 @@ impl SsboContentCache {
                                 }
                                 let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
                                 if ok {
-                                    let buf = Arc::make_mut(&mut entry.bytes);
-                                    for &(s, e) in &spans {
-                                        let span_va =
-                                            GpuVAddr::new(entry_base.saturating_add(s as u64));
-                                        if let Some(slice) = buf.get_mut(s..e) {
-                                            if bus.read_gpu(span_va, slice).is_err() {
+                                    let need_host_buf = !entry.host_cached && need_host_cached;
+                                    if need_host_buf || Arc::strong_count(&entry.bytes) == 1 {
+                                        let buf = Arc::make_mut(&mut entry.bytes);
+                                        for &(s, e) in &spans {
+                                            let span_va = GpuVAddr::new(
+                                                entry_base.saturating_add(s as u64),
+                                            );
+                                            if let Some(slice) = buf.get_mut(s..e) {
+                                                if bus.read_gpu(span_va, slice).is_err() {
+                                                    ok = false;
+                                                    break;
+                                                }
+                                                patches.push((s as u64, slice.to_vec()));
+                                            }
+                                        }
+                                    } else {
+                                        for &(s, e) in &spans {
+                                            let span_va = GpuVAddr::new(
+                                                entry_base.saturating_add(s as u64),
+                                            );
+                                            let mut patch_buf = vec![0u8; e.saturating_sub(s)];
+                                            if bus.read_gpu(span_va, &mut patch_buf).is_err() {
                                                 ok = false;
                                                 break;
                                             }
-                                            patches.push((s as u64, slice.to_vec()));
+                                            patches.push((s as u64, patch_buf));
                                         }
                                     }
                                 }
@@ -14583,6 +14635,8 @@ fn fetch_stage_graphics_storage_images_resident(
                         phys_ranges: Arc::from(all_phys),
                         width: layout.width,
                         height: layout.height,
+                        depth: 1,
+                        is_3d: false,
                         array_layers: layout.array_layers,
                         bpp_bytes: bpp,
                         layout: surf_layout,
@@ -14650,6 +14704,7 @@ fn fetch_stage_graphics_storage_images_resident(
                     let packing_meta = ResidentSurfacePackingMeta::StorageImage {
                         width: layout.width,
                         height: layout.height,
+                        depth: 1,
                         array_layers: layout.array_layers,
                         bpp_bytes: bpp,
                         is_pitch: tic.header_version == TicHeaderVersion::Pitch,
@@ -17818,6 +17873,8 @@ fn build_rt_resident_key(
             phys_ranges,
             width: pixel_width,
             height: rt.height,
+            depth: 1,
+            is_3d: false,
             array_layers: 1,
             bpp_bytes: bpp,
             layout: ResidentSurfaceLayout::from_guest(rt.layout, rt.width),
@@ -17859,6 +17916,8 @@ fn build_zeta_resident_key(
             phys_ranges,
             width: zeta.width,
             height: zeta.height,
+            depth: 1,
+            is_3d: false,
             array_layers: 1,
             bpp_bytes: bpp,
             layout: ResidentSurfaceLayout::from_guest(zeta.layout, row_bytes),
@@ -17904,6 +17963,8 @@ fn build_fermi2d_resident_key(
             phys_ranges,
             width: surf.width,
             height: surf.height,
+            depth: 1,
+            is_3d: false,
             array_layers: 1,
             bpp_bytes: bpp,
             layout: ResidentSurfaceLayout::from_fermi2d_layout(surf.layout),

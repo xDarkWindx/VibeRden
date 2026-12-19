@@ -1382,7 +1382,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             }
             for guard in &mut self.guards {
                 guard
-                    .write_bytes(guest_va, GPU_WRITER_ID, head)
+                    .write_bytes_draining_full_log(guest_va, head)
                     .map_err(|err| {
                         map_guest_access_error(
                             err,

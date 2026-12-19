@@ -3178,6 +3178,39 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
             .translator
             .translate_range(addr, len, out_segments)
     }
+
+    /// Writes `src` as this view's writer from the `Back` stage; when the write log refuses the
+    /// write as full, drains the log and retries once.
+    ///
+    /// `Back` is the consumer of the write log (`docs/architecture.md` §7.3), while the CPU loop
+    /// drains only between quanta, so one guest GPU operation can outgrow the per-writer FIFO on
+    /// its own (a pitch DMA of 65k+ short rows queues one entry per row). The capacity check
+    /// refuses before any byte or ledger change, so the retry writes exactly once.
+    pub fn write_bytes_draining_full_log(
+        &mut self,
+        addr: GuestVAddr,
+        src: &[u8],
+    ) -> Result<(), GuestAccessError> {
+        let writer = self.writer;
+        match self.write_bytes(addr, writer, src) {
+            Err(
+                full @ GuestAccessError::CoherenceFault {
+                    kind: CoherenceFaultKind::WriteLogFull,
+                    ..
+                },
+            ) => {
+                if self
+                    .host
+                    .drain_write_log(|_| ControlFlow::Continue(()))
+                    .is_err()
+                {
+                    return Err(full);
+                }
+                self.write_bytes(addr, writer, src)
+            }
+            other => other,
+        }
+    }
 }
 
 impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess

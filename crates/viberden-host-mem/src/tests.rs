@@ -7130,3 +7130,52 @@ fn mark_image_producer_bumps_region_write_epoch_and_invalidates_ro_stamps() {
     host.begin_shutdown();
     host.drain_and_close();
 }
+
+/// `Back` drains a full write log and retries once instead of failing the GPU write
+/// (`write_bytes_draining_full_log`, FE NX2 QMD release stall).
+#[test]
+fn back_write_drains_full_write_log_and_retries_once() {
+    let host = HostMemory::new(
+        small_config(8, 4, 2, 4),
+        FlatGuestMap::new(),
+        NoopProducerLander,
+    )
+    .unwrap();
+    let writer = WriterId::HleService(1);
+    host.register_writer(writer).unwrap();
+    let v0 = GuestVAddr::new(0x10_0000);
+    let p0 = GuestPAddr::new(PAGE);
+    host.translator()
+        .map_pages(v0, p0, 1, GuestPagePerms::READ_WRITE)
+        .unwrap();
+    let mut guard = host.open_producer_view(writer).unwrap();
+    guard.write_bytes(v0, writer, &[0x01; 4]).unwrap();
+    guard
+        .write_bytes(GuestVAddr::new(0x10_0010), writer, &[0x02; 4])
+        .unwrap();
+    // The plain write is refused once the per-writer FIFO (capacity 2) is full.
+    let third = GuestVAddr::new(0x10_0020);
+    assert!(matches!(
+        guard.write_bytes(third, writer, &[0x03; 4]),
+        Err(GuestAccessError::CoherenceFault {
+            kind: CoherenceFaultKind::WriteLogFull,
+            ..
+        })
+    ));
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x20), 4),
+        vec![0; 4]
+    );
+    // The Back write drains the queued entries and lands exactly one new entry.
+    guard
+        .write_bytes_draining_full_log(third, &[0x03; 4])
+        .unwrap();
+    drop(guard);
+    assert_eq!(
+        read_phys_vec(host.device_memory(), GuestPAddr::new(PAGE + 0x20), 4),
+        vec![0x03; 4]
+    );
+    let left = drain_entries(&host);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].paddr, GuestPAddr::new(PAGE + 0x20));
+}

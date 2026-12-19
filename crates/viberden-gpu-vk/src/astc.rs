@@ -1121,52 +1121,406 @@ pub fn decode_astc_2d_surface(
         .and_then(|n| n.checked_mul(4))
         .ok_or("maxwell3d_astc_size_overflow")?;
     let mut out = vec![0u8; out_len];
-    let mut block_px = [[0u8; 4]; 144];
     let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let block_w_u = usize::try_from(block_w).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let block_h_u = usize::try_from(block_h).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let blocks_x_u = usize::try_from(blocks_x).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let blocks_y_u = usize::try_from(blocks_y).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
 
-    for by in 0..blocks_y {
-        let block_row = usize::try_from(by).unwrap_or(0);
-        for bx in 0..blocks_x {
-            let block_col = usize::try_from(bx).unwrap_or(0);
-            let src_off = block_row
-                .saturating_mul(blocks_x_u)
-                .saturating_add(block_col)
-                .saturating_mul(16);
-            let mut raw = [0u8; 16];
-            if let Some(slice) = src.get(src_off..src_off.saturating_add(16)) {
-                raw.copy_from_slice(slice);
-            }
-            decode_astc_2d_block(&raw, block_w, block_h, is_srgb, &mut block_px);
-            for ty in 0..block_h {
-                let py = by.saturating_mul(block_h).saturating_add(ty);
-                if py >= height {
-                    break;
+    let decode_strip = |by_start: usize, by_end: usize, out_strip: &mut [u8], y_base: usize| {
+        let mut block_px = [[0u8; 4]; 144];
+        for block_row in by_start..by_end {
+            let py0 = block_row.saturating_mul(block_h_u);
+            for block_col in 0..blocks_x_u {
+                let src_off = block_row
+                    .saturating_mul(blocks_x_u)
+                    .saturating_add(block_col)
+                    .saturating_mul(16);
+                let mut raw = [0u8; 16];
+                if let Some(slice) = src.get(src_off..src_off.saturating_add(16)) {
+                    raw.copy_from_slice(slice);
                 }
-                let py_u = usize::try_from(py).unwrap_or(0);
-                let ty_u = usize::try_from(ty).unwrap_or(0);
-                for tx in 0..block_w {
-                    let px = bx.saturating_mul(block_w).saturating_add(tx);
-                    if px >= width {
+                decode_astc_2d_block(&raw, block_w, block_h, is_srgb, &mut block_px);
+                let px0 = block_col.saturating_mul(block_w_u);
+                for ty_u in 0..block_h_u {
+                    let py_u = py0.saturating_add(ty_u);
+                    if py_u >= h_u {
                         break;
                     }
-                    let src_idx = ty_u
-                        .saturating_mul(block_w_u)
-                        .saturating_add(usize::try_from(tx).unwrap_or(0));
-                    let dst_off = py_u
-                        .saturating_mul(w_u)
-                        .saturating_add(usize::try_from(px).unwrap_or(0))
-                        .saturating_mul(4);
-                    if let (Some(rgba), Some(dst)) = (
-                        block_px.get(src_idx),
-                        out.get_mut(dst_off..dst_off.saturating_add(4)),
-                    ) {
-                        dst.copy_from_slice(rgba);
+                    let rel_y = py_u.saturating_sub(y_base);
+                    let row_off = rel_y.saturating_mul(w_u).saturating_add(px0).saturating_mul(4);
+                    let cols = block_w_u.min(w_u.saturating_sub(px0));
+                    let src_row = ty_u.saturating_mul(block_w_u);
+                    for tx_u in 0..cols {
+                        let dst_off = row_off.saturating_add(tx_u.saturating_mul(4));
+                        if let (Some(rgba), Some(dst)) = (
+                            block_px.get(src_row.saturating_add(tx_u)),
+                            out_strip.get_mut(dst_off..dst_off.saturating_add(4)),
+                        ) {
+                            dst.copy_from_slice(rgba);
+                        }
                     }
                 }
             }
         }
+    };
+
+    let total_blocks = blocks_x_u.saturating_mul(blocks_y_u);
+    let num_threads = if total_blocks >= 2048 && blocks_y_u >= 8 {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(blocks_y_u)
+    } else {
+        1
+    };
+
+    if num_threads <= 1 {
+        decode_strip(0, blocks_y_u, &mut out, 0);
+    } else {
+        let rows_per_chunk = blocks_y_u.div_ceil(num_threads);
+        let row_bytes = w_u.saturating_mul(4);
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut by = 0usize;
+            while by < blocks_y_u && !rem.is_empty() {
+                let by_end = by.saturating_add(rows_per_chunk).min(blocks_y_u);
+                let y_start = by.saturating_mul(block_h_u).min(h_u);
+                let y_end = by_end.saturating_mul(block_h_u).min(h_u);
+                let chunk_bytes = y_end
+                    .saturating_sub(y_start)
+                    .saturating_mul(row_bytes)
+                    .min(rem.len());
+                let (strip, rest) = rem.split_at_mut(chunk_bytes);
+                rem = rest;
+                scope.spawn(move || decode_strip(by, by_end, strip, y_start));
+                by = by_end;
+            }
+        });
+    }
+    Ok(out)
+}
+
+#[inline]
+fn pack_rgb565(r: i32, g: i32, b: i32) -> u16 {
+    let rq = ((r.clamp(0, 255) * 31 + 127) / 255) as u16;
+    let gq = ((g.clamp(0, 255) * 63 + 127) / 255) as u16;
+    let bq = ((b.clamp(0, 255) * 31 + 127) / 255) as u16;
+    (rq << 11) | (gq << 5) | bq
+}
+
+#[inline]
+fn unpack_rgb565(v: u16) -> [i32; 3] {
+    let r5 = i32::from((v >> 11) & 31);
+    let g6 = i32::from((v >> 5) & 63);
+    let b5 = i32::from(v & 31);
+    [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)]
+}
+
+/// Encodes one 4x4 RGBA8 block into a 16-byte BC3 block (8-value alpha + 4-color covariance-oriented
+/// bounding-box RGB with 1/16 inset, matching Vibeden `bc_encoder.comp`).
+#[inline]
+fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
+    // 1. Alpha half (bytes 0..8): 8-value ramp (a0 > a1) or constant (a0 == a1).
+    let mut a_lo = 255u8;
+    let mut a_hi = 0u8;
+    for px in texels {
+        if px[3] < a_lo {
+            a_lo = px[3];
+        }
+        if px[3] > a_hi {
+            a_hi = px[3];
+        }
+    }
+    let alpha_u64: u64 = if a_hi == a_lo {
+        u64::from(a_hi) | (u64::from(a_lo) << 8)
+    } else {
+        let diff = u32::from(a_hi - a_lo);
+        let half = diff >> 1;
+        let mut bits = u64::from(a_hi) | (u64::from(a_lo) << 8);
+        for (i, px) in texels.iter().enumerate() {
+            let q = ((u32::from(px[3] - a_lo) * 7 + half) / diff).min(7);
+            let idx: u64 = match q {
+                7 => 0,
+                0 => 1,
+                _ => u64::from(8 - q),
+            };
+            bits |= idx << (16 + i * 3);
+        }
+        bits
+    };
+
+    // 2. Color half (bytes 8..16): 4-color bounding box oriented along major-axis covariance.
+    let mut lo = [255i32; 3];
+    let mut hi = [0i32; 3];
+    for px in texels {
+        let r = i32::from(px[0]);
+        let g = i32::from(px[1]);
+        let b = i32::from(px[2]);
+        if r < lo[0] { lo[0] = r; }
+        if g < lo[1] { lo[1] = g; }
+        if b < lo[2] { lo[2] = b; }
+        if r > hi[0] { hi[0] = r; }
+        if g > hi[1] { hi[1] = g; }
+        if b > hi[2] { hi[2] = b; }
+    }
+    let color_u64: u64 = if lo == hi {
+        let q = pack_rgb565(lo[0], lo[1], lo[2]);
+        u64::from(q) | (u64::from(q) << 16)
+    } else {
+        let center2 = [lo[0] + hi[0], lo[1] + hi[1], lo[2] + hi[2]];
+        let ext = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+        let major = if ext[1] >= ext[0] && ext[1] >= ext[2] {
+            1
+        } else if ext[0] >= ext[2] {
+            0
+        } else {
+            2
+        };
+        let mut cov = [0i64; 3];
+        for px in texels {
+            let d = [
+                i64::from(i32::from(px[0]) * 2 - center2[0]),
+                i64::from(i32::from(px[1]) * 2 - center2[1]),
+                i64::from(i32::from(px[2]) * 2 - center2[2]),
+            ];
+            let dm = d[major];
+            cov[0] += d[0] * dm;
+            cov[1] += d[1] * dm;
+            cov[2] += d[2] * dm;
+        }
+        let mut e0 = hi;
+        let mut e1 = lo;
+        for c in 0..3 {
+            if cov[c] < 0 {
+                e0[c] = lo[c];
+                e1[c] = hi[c];
+            }
+            let inset = (e0[c] - e1[c]) / 16;
+            e0[c] -= inset;
+            e1[c] += inset;
+        }
+        let mut q0 = pack_rgb565(e0[0], e0[1], e0[2]);
+        let mut q1 = pack_rgb565(e1[0], e1[1], e1[2]);
+        if q0 < q1 {
+            std::mem::swap(&mut q0, &mut q1);
+        }
+        if q0 == q1 {
+            u64::from(q0) | (u64::from(q1) << 16)
+        } else {
+            let p0 = unpack_rgb565(q0);
+            let p1 = unpack_rgb565(q1);
+            let p2 = [
+                (2 * p0[0] + p1[0] + 1) / 3,
+                (2 * p0[1] + p1[1] + 1) / 3,
+                (2 * p0[2] + p1[2] + 1) / 3,
+            ];
+            let p3 = [
+                (p0[0] + 2 * p1[0] + 1) / 3,
+                (p0[1] + 2 * p1[1] + 1) / 3,
+                (p0[2] + 2 * p1[2] + 1) / 3,
+            ];
+            let pal = [p0, p1, p2, p3];
+            let mut indices = 0u32;
+            for (i, px) in texels.iter().enumerate() {
+                let r = i32::from(px[0]);
+                let g = i32::from(px[1]);
+                let b = i32::from(px[2]);
+                let mut best = 0u32;
+                let mut best_d = i32::MAX;
+                for (p_idx, p) in pal.iter().enumerate() {
+                    let dr = r - p[0];
+                    let dg = g - p[1];
+                    let db = b - p[2];
+                    let d = dr * dr + dg * dg + db * db;
+                    if d < best_d {
+                        best_d = d;
+                        best = p_idx as u32;
+                    }
+                }
+                indices |= best << (i * 2);
+            }
+            u64::from(q0) | (u64::from(q1) << 16) | (u64::from(indices) << 32)
+        }
+    };
+
+    let mut out = [0u8; 16];
+    out[0..8].copy_from_slice(&alpha_u64.to_le_bytes());
+    out[8..16].copy_from_slice(&color_u64.to_le_bytes());
+    out
+}
+
+/// Decodes a 2D ASTC surface and recompresses it directly to BC3 (`4x` smaller VRAM footprint than
+/// uncompressed RGBA8, matching Vibeden `AstcRecompression::Bc3`). For 4x4 ASTC footprints, each
+/// block transcodes 1-to-1 on the stack without allocating an intermediate RGBA8 surface.
+pub fn decode_astc_2d_surface_to_bc3(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+) -> Result<Vec<u8>, &'static str> {
+    if width == 0 || height == 0 || !is_valid_astc_2d_footprint(block_w, block_h) {
+        return Err("maxwell3d_astc_invalid_footprint");
+    }
+    let bc_bx = width.div_ceil(4);
+    let bc_by = height.div_ceil(4);
+    let bc_bx_u = usize::try_from(bc_bx).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let bc_by_u = usize::try_from(bc_by).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let out_len = bc_bx_u
+        .checked_mul(bc_by_u)
+        .and_then(|n| n.checked_mul(16))
+        .ok_or("maxwell3d_astc_size_overflow")?;
+
+    // Fast 1-to-1 path for 4x4 ASTC: zero intermediate RGBA8 buffer!
+    if block_w == 4 && block_h == 4 {
+        if src.len() < out_len {
+            return Err("maxwell3d_astc_truncated_input");
+        }
+        let mut out = vec![0u8; out_len];
+        let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
+        let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
+        let transcode_rows = |by_start: usize, by_end: usize, out_slice: &mut [u8]| {
+            let mut block_px = [[0u8; 4]; 144];
+            let mut bc_in = [[0u8; 4]; 16];
+            for by in by_start..by_end {
+                let rel_by = by.saturating_sub(by_start);
+                let py0 = by.saturating_mul(4);
+                for bx in 0..bc_bx_u {
+                    let blk_idx = by.saturating_mul(bc_bx_u).saturating_add(bx);
+                    let src_off = blk_idx.saturating_mul(16);
+                    let mut raw = [0u8; 16];
+                    if let Some(s) = src.get(src_off..src_off.saturating_add(16)) {
+                        raw.copy_from_slice(s);
+                    }
+                    decode_astc_2d_block(&raw, 4, 4, is_srgb, &mut block_px);
+                    let px0 = bx.saturating_mul(4);
+                    if px0.saturating_add(4) <= w_u && py0.saturating_add(4) <= h_u {
+                        bc_in.copy_from_slice(&block_px[..16]);
+                    } else {
+                        let max_x = w_u.saturating_sub(1).saturating_sub(px0).min(3);
+                        let max_y = h_u.saturating_sub(1).saturating_sub(py0).min(3);
+                        for ty in 0..4 {
+                            let sy = ty.min(max_y);
+                            for tx in 0..4 {
+                                let sx = tx.min(max_x);
+                                bc_in[ty * 4 + tx] = block_px[sy * 4 + sx];
+                            }
+                        }
+                    }
+                    let encoded = encode_bc3_block(&bc_in);
+                    let dst_off = rel_by
+                        .saturating_mul(bc_bx_u)
+                        .saturating_add(bx)
+                        .saturating_mul(16);
+                    if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
+                        dst.copy_from_slice(&encoded);
+                    }
+                }
+            }
+        };
+        let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
+        let num_threads = if total_blocks >= 2048 && bc_by_u >= 8 {
+            std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 8)
+                .min(bc_by_u)
+        } else {
+            1
+        };
+        if num_threads <= 1 {
+            transcode_rows(0, bc_by_u, &mut out);
+        } else {
+            let rows_per_chunk = bc_by_u.div_ceil(num_threads);
+            let bc_row_bytes = bc_bx_u.saturating_mul(16);
+            std::thread::scope(|scope| {
+                let mut rem = out.as_mut_slice();
+                let mut by = 0usize;
+                while by < bc_by_u && !rem.is_empty() {
+                    let by_end = by.saturating_add(rows_per_chunk).min(bc_by_u);
+                    let chunk_bytes = by_end
+                        .saturating_sub(by)
+                        .saturating_mul(bc_row_bytes)
+                        .min(rem.len());
+                    let (strip, rest) = rem.split_at_mut(chunk_bytes);
+                    rem = rest;
+                    scope.spawn(move || transcode_rows(by, by_end, strip));
+                    by = by_end;
+                }
+            });
+        }
+        return Ok(out);
+    }
+
+    // General path for non-4x4 ASTC footprints: parallel decode to RGBA8, then parallel BC3 encode.
+    let rgba = decode_astc_2d_surface(src, width, height, block_w, block_h, is_srgb)?;
+    let mut out = vec![0u8; out_len];
+    let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let rgba_ref = rgba.as_slice();
+    let encode_rows = |by_start: usize, by_end: usize, out_slice: &mut [u8]| {
+        let mut bc_in = [[0u8; 4]; 16];
+        for by in by_start..by_end {
+            let rel_by = by.saturating_sub(by_start);
+            let py0 = by.saturating_mul(4);
+            for bx in 0..bc_bx_u {
+                let px0 = bx.saturating_mul(4);
+                for ty in 0..4 {
+                    let py = py0.saturating_add(ty).min(h_u.saturating_sub(1));
+                    let row_off = py.saturating_mul(w_u);
+                    for tx in 0..4 {
+                        let px = px0.saturating_add(tx).min(w_u.saturating_sub(1));
+                        let off = row_off.saturating_add(px).saturating_mul(4);
+                        if let Some(p) = rgba_ref.get(off..off.saturating_add(4)) {
+                            bc_in[ty * 4 + tx] = [p[0], p[1], p[2], p[3]];
+                        }
+                    }
+                }
+                let encoded = encode_bc3_block(&bc_in);
+                let dst_off = rel_by
+                    .saturating_mul(bc_bx_u)
+                    .saturating_add(bx)
+                    .saturating_mul(16);
+                if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
+                    dst.copy_from_slice(&encoded);
+                }
+            }
+        }
+    };
+    let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
+    let num_threads = if total_blocks >= 2048 && bc_by_u >= 8 {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(bc_by_u)
+    } else {
+        1
+    };
+    if num_threads <= 1 {
+        encode_rows(0, bc_by_u, &mut out);
+    } else {
+        let rows_per_chunk = bc_by_u.div_ceil(num_threads);
+        let bc_row_bytes = bc_bx_u.saturating_mul(16);
+        std::thread::scope(|scope| {
+            let mut rem = out.as_mut_slice();
+            let mut by = 0usize;
+            while by < bc_by_u && !rem.is_empty() {
+                let by_end = by.saturating_add(rows_per_chunk).min(bc_by_u);
+                let chunk_bytes = by_end
+                    .saturating_sub(by)
+                    .saturating_mul(bc_row_bytes)
+                    .min(rem.len());
+                let (strip, rest) = rem.split_at_mut(chunk_bytes);
+                rem = rest;
+                scope.spawn(move || encode_rows(by, by_end, strip));
+                by = by_end;
+            }
+        });
     }
     Ok(out)
 }

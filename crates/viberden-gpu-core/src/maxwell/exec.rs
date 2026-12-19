@@ -1589,25 +1589,50 @@ impl MaxwellChannelExecutor {
         let mut decoded = Vec::new();
         let mut pending_cbuf = PendingCbufWrite::default();
         loop {
-            while let Some(op) = work.ops.pop_front() {
-                if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
-                    addr,
-                    payload,
-                    op: compare,
-                }) = &op.kind
-                {
-                    pending_cbuf.flush(bus)?;
-                    self.last_op_tag = "puller_semaphore_acquire";
-                    if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
-                        work.ops.push_front(op);
-                        stats.acquire_suspensions = stats.acquire_suspensions.saturating_add(1);
-                        self.parked = Some(work);
-                        return Ok(completed);
+            if !work.ops.is_empty() {
+                let t_batch = std::time::Instant::now();
+                let pre_sub = stats
+                    .m3d_op_ns
+                    .saturating_add(stats.m2d_ns)
+                    .saturating_add(stats.mcomp_ns);
+                while let Some(op) = work.ops.pop_front() {
+                    if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
+                        addr,
+                        payload,
+                        op: compare,
+                    }) = &op.kind
+                    {
+                        pending_cbuf.flush(bus)?;
+                        self.last_op_tag = "puller_semaphore_acquire";
+                        if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
+                            let post_sub = stats
+                                .m3d_op_ns
+                                .saturating_add(stats.m2d_ns)
+                                .saturating_add(stats.mcomp_ns);
+                            let batch_ns =
+                                u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                            );
+                            work.ops.push_front(op);
+                            stats.acquire_suspensions =
+                                stats.acquire_suspensions.saturating_add(1);
+                            self.parked = Some(work);
+                            return Ok(completed);
+                        }
                     }
+                    self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
                 }
-                self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
+                pending_cbuf.flush(bus)?;
+                let post_sub = stats
+                    .m3d_op_ns
+                    .saturating_add(stats.m2d_ns)
+                    .saturating_add(stats.mcomp_ns);
+                let batch_ns = u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                stats.m3d_front_ns = stats
+                    .m3d_front_ns
+                    .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
             }
-            pending_cbuf.flush(bus)?;
             match work.queue.pop_front() {
                 None => return Ok(completed),
                 Some(QueuedWork::SubmitEnd) => {
@@ -1767,8 +1792,8 @@ impl MaxwellChannelExecutor {
 
             MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
                 MaxwellEngineClass::Fermi2d => {
-                    let t_2d = std::time::Instant::now();
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
+                        let t_2d = std::time::Instant::now();
                         if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
                             if sink_2d.can_execute_2d_blit(&blit) {
                                 if let Err(err) = sink_2d.blit_2d(&blit, bus) {
@@ -1791,10 +1816,10 @@ impl MaxwellChannelExecutor {
                             self.execute_blit2d(&blit, bus)?;
                         }
                         stats.blits_2d = stats.blits_2d.saturating_add(1);
+                        stats.m2d_ns = stats
+                            .m2d_ns
+                            .saturating_add(u64::try_from(t_2d.elapsed().as_nanos()).unwrap_or(u64::MAX));
                     }
-                    stats.m2d_ns = stats
-                        .m2d_ns
-                        .saturating_add(u64::try_from(t_2d.elapsed().as_nanos()).unwrap_or(u64::MAX));
                     Ok(())
                 }
                 MaxwellEngineClass::Maxwell3d | MaxwellEngineClass::Ampere3d => {
@@ -1803,7 +1828,6 @@ impl MaxwellChannelExecutor {
                     }
                     self.last_op_tag = "engine_3d_method";
                     ops_3d.clear();
-                    let t_3f = std::time::Instant::now();
                     self.maxwell_3d.call_method_with_bus(
                         op.pos,
                         op.channel,
@@ -1811,11 +1835,7 @@ impl MaxwellChannelExecutor {
                         Some(bus),
                         ops_3d,
                     )?;
-                    stats.m3d_front_ns = stats
-                        .m3d_front_ns
-                        .saturating_add(u64::try_from(t_3f.elapsed().as_nanos()).unwrap_or(u64::MAX));
                     if !ops_3d.is_empty() {
-                        let t_3o = std::time::Instant::now();
                         for op_3d in ops_3d.drain(..) {
                             if let Maxwell3dOpKind::ConstBufferUpdate {
                                 base_addr,
@@ -1840,45 +1860,47 @@ impl MaxwellChannelExecutor {
                                 Maxwell3dOpKind::DrawArrays { .. } => "3d_draw_arrays",
                                 Maxwell3dOpKind::DrawIndexed { .. } => "3d_draw_indexed",
                             };
-                            self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats)?;
+                            let t_3o = std::time::Instant::now();
+                            let res = self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats);
+                            stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
+                                u64::try_from(t_3o.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                            res?;
                         }
-                        stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
-                            u64::try_from(t_3o.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
                     }
                     Ok(())
                 }
                 MaxwellEngineClass::MaxwellCompute | MaxwellEngineClass::AmpereCompute => {
-                    let t_cp = std::time::Instant::now();
                     self.last_op_tag = "compute_method";
                     if let Some(upload) = self
                         .maxwell_compute
                         .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
                     {
                         if let Some(upload) = upload {
+                            let t_cp = std::time::Instant::now();
                             self.execute_i2m_upload(&upload, bus)?;
                             stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
+                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
+                                u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
                         }
-                        stats.mcomp_ns = stats.mcomp_ns.saturating_add(
-                            u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
                         return Ok(());
                     }
-                    let res = if let Some(csink) = sinks.compute_sink.as_deref_mut() {
-                        if self
+                    if let Some(csink) = sinks.compute_sink.as_deref_mut() {
+                        let t_cp = std::time::Instant::now();
+                        let launched = self
                             .maxwell_compute
-                            .call_method_with_sink(dispatch, bus, csink)?
-                        {
+                            .call_method_with_sink(dispatch, bus, csink)?;
+                        if launched {
                             stats.compute_dispatches = stats.compute_dispatches.saturating_add(1);
+                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
+                                u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
                         }
                         Ok(())
                     } else {
                         self.maxwell_compute.call_method(dispatch)
-                    };
-                    stats.mcomp_ns = stats
-                        .mcomp_ns
-                        .saturating_add(u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                    res
+                    }
                 }
                 MaxwellEngineClass::Nv01Timer | MaxwellEngineClass::AmpereChannelGpfifo => Ok(()),
                 _ => Err(GpuExecError::UnsupportedOp {

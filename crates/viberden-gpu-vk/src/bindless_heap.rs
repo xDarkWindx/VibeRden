@@ -27,7 +27,7 @@ pub(crate) const HEAP_BIND_STAGE: u8 = u8::MAX;
 
 const IMAGE_BINDINGS: usize = BINDLESS_HEAP_TARGETS.len();
 /// Number of independent descriptor sets in the heap ring (must exceed `MAX_IN_FLIGHT_BATCHES`).
-const HEAP_RING_LEN: usize = 4;
+const HEAP_RING_LEN: usize = 16;
 
 /// One populated image slot: the heap binding of its view type, its view and layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

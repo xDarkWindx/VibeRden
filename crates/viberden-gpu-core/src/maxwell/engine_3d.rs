@@ -1768,7 +1768,7 @@ impl Maxwell3dEngine {
         }
 
         self.pending_macro = None;
-        let params = std::mem::take(&mut self.macro_params);
+        let mut params = std::mem::take(&mut self.macro_params);
         let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
@@ -1800,6 +1800,8 @@ impl Maxwell3dEngine {
                 )
                 .map_err(MaxwellFrontError::from)
         };
+        params.clear();
+        self.macro_params = params;
         if let Err(err) = exec_res {
             self.macro_emitted_scratch = emitted;
             return Err(err);
@@ -1862,8 +1864,8 @@ impl Maxwell3dEngine {
         let draw_instance_offset_snapshot = self.draw_instance_offset;
         let mme_snapshot = touches_mme.then(|| Box::new(self.mme.clone()));
         let upload_snapshot = touches_upload.then(|| Box::new(self.upload.clone()));
-        let const_buffers_snapshot = touches_cb.then(|| Box::new(self.const_buffers));
-        let root_tables_snapshot = touches_rt.then(|| Box::new(self.native_root_tables.clone()));
+        let const_buffers_snapshot = touches_cb.then_some(self.const_buffers);
+        let root_tables_snapshot = touches_rt.then(|| self.native_root_tables.clone());
         let start_out = out.len();
         for &item in &emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
@@ -1881,10 +1883,10 @@ impl Maxwell3dEngine {
                     self.upload = *upload;
                 }
                 if let Some(cb) = const_buffers_snapshot {
-                    self.const_buffers = *cb;
+                    self.const_buffers = cb;
                 }
                 if let Some(rt) = root_tables_snapshot {
-                    self.native_root_tables = *rt;
+                    self.native_root_tables = rt;
                 }
                 out.truncate(start_out);
                 self.macro_emitted_scratch = emitted;

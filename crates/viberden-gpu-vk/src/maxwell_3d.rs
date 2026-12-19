@@ -6485,6 +6485,14 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
     pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
     pub(crate) resident_storage_images: Vec<ResidentGraphicsStorageImageReq>,
+    /// GPU-resident vertex buffer bindings `(binding, content_id, offset, size_bytes)` stored in
+    /// `self.resident_ssbos`, avoiding per-draw CPU reads and upload-ring copies.
+    pub(crate) resident_vbs: &'a [(u32, u64, u64, u64)],
+    /// GPU-resident index buffer binding `(content_id, offset_at_first_index, slice_bytes)` stored
+    /// in `self.resident_ssbos`.
+    pub(crate) resident_ib: Option<(u64, u64, u64)>,
+    /// Precomputed maximum non-restart index for indexed draws so the worker skips rescanning.
+    pub(crate) cached_max_index: Option<Option<u32>>,
     pub(crate) kind: DrawKind<'a>,
 }
 
@@ -6701,7 +6709,10 @@ impl ResidentSsboBuffers {
     ) -> Res<Vec<SsboPatchCopy>> {
         let mut copies = Vec::new();
         let seq = self.seq;
-        let ssbo_usage = BufUse::STORAGE_BUFFER.bitor(BufUse::TRANSFER_DST);
+        let ssbo_usage = BufUse::STORAGE_BUFFER
+            .bitor(BufUse::TRANSFER_DST)
+            .bitor(BufUse::VERTEX_BUFFER)
+            .bitor(BufUse::INDEX_BUFFER);
         for upd in updates {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {
@@ -6816,7 +6827,10 @@ impl ResidentSsboBuffers {
         }
         if content_id == NULL_SSBO_CONTENT_ID && offset_u64 == 0 {
             let alloc_len = len_u64.max(4096);
-            let ssbo_usage = BufUse::STORAGE_BUFFER.bitor(BufUse::TRANSFER_DST);
+            let ssbo_usage = BufUse::STORAGE_BUFFER
+            .bitor(BufUse::TRANSFER_DST)
+            .bitor(BufUse::VERTEX_BUFFER)
+            .bitor(BufUse::INDEX_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -6838,6 +6852,23 @@ impl ResidentSsboBuffers {
         Ok(None)
     }
 
+    fn resident_geom_buffer(
+        &mut self,
+        content_id: u64,
+        offset: u64,
+        size_bytes: u64,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        let end = offset.checked_add(size_bytes)?;
+        let seq = self.seq;
+        let buf = self.buffers.get_mut(&content_id)?;
+        if buf.entry.size_bytes >= end {
+            buf.last_used = seq;
+            Some((buf.entry.buffer, offset, size_bytes))
+        } else {
+            None
+        }
+    }
+
     fn buffer_by_content_id(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -6854,7 +6885,10 @@ impl ResidentSsboBuffers {
         }
         if content_id == NULL_SSBO_CONTENT_ID {
             let alloc_len = len_u64.max(4096);
-            let ssbo_usage = BufUse::STORAGE_BUFFER.bitor(BufUse::TRANSFER_DST);
+            let ssbo_usage = BufUse::STORAGE_BUFFER
+            .bitor(BufUse::TRANSFER_DST)
+            .bitor(BufUse::VERTEX_BUFFER)
+            .bitor(BufUse::INDEX_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -6957,7 +6991,10 @@ impl ResidentSsboBuffers {
                 transient.owned_buffers.push(removed.entry);
             }
         }
-        let ssbo_usage = BufUse::STORAGE_BUFFER.bitor(BufUse::TRANSFER_DST);
+        let ssbo_usage = BufUse::STORAGE_BUFFER
+            .bitor(BufUse::TRANSFER_DST)
+            .bitor(BufUse::VERTEX_BUFFER)
+            .bitor(BufUse::INDEX_BUFFER);
         let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
         let write_res = if content_id == NULL_SSBO_CONTENT_ID {
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
@@ -8765,10 +8802,19 @@ impl Maxwell3dVkSession {
                         heap.apply_patch(dev, &diff, &updates, input.cleared_tics, &samplers);
                     } else {
                         self.recycle_completed_in_flight_batches(false)?;
-                        let idle_slot = self
+                        let mut idle_slot = self
                             .bindless_heap
                             .as_ref()
                             .and_then(BindlessHeap::find_idle_slot);
+                        if idle_slot.is_none() && self.pending_ops > 0 {
+                            // Prefer non-blocking async submission over stalling the GPU pipeline.
+                            self.submit_pending_batch_async()?;
+                            self.recycle_completed_in_flight_batches(false)?;
+                            idle_slot = self
+                                .bindless_heap
+                                .as_ref()
+                                .and_then(BindlessHeap::find_idle_slot);
+                        }
                         if let Some(next_idx) = idle_slot {
                             let (target_images, target_samplers) = self
                                 .bindless_heap
@@ -8829,10 +8875,18 @@ impl Maxwell3dVkSession {
                 if !diff.is_empty() {
                     if !heap.active_is_idle() {
                         self.recycle_completed_in_flight_batches(false)?;
-                        let idle_slot = self
+                        let mut idle_slot = self
                             .bindless_heap
                             .as_ref()
                             .and_then(BindlessHeap::find_idle_slot);
+                        if idle_slot.is_none() && self.pending_ops > 0 {
+                            self.submit_pending_batch_async()?;
+                            self.recycle_completed_in_flight_batches(false)?;
+                            idle_slot = self
+                                .bindless_heap
+                                .as_ref()
+                                .and_then(BindlessHeap::find_idle_slot);
+                        }
                         if let Some(next_idx) = idle_slot {
                             let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
                             heap.switch_to_slot(next_idx);
@@ -11038,6 +11092,122 @@ impl Maxwell3dVkSession {
                     self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
                 }
                 Ok((Some(ib_slice), false))
+            }
+        }
+    }
+
+    fn validate_resident_draw_kind<'a>(
+        &mut self,
+        req: &ResidentDrawRequest<'a>,
+    ) -> Res<(Option<std::borrow::Cow<'a, [u8]>>, bool)> {
+        if req.resident_vbs.is_empty()
+            && req.resident_ib.is_none()
+            && req.cached_max_index.is_none()
+        {
+            return self.validate_fused_draw_kind(req.desc, req.kind);
+        }
+        let vb_len_for = |binding: u32| -> Option<u64> {
+            if let Some(&(_, _, _, sz)) = req.resident_vbs.iter().find(|&&(b, ..)| b == binding) {
+                return Some(sz);
+            }
+            find_vertex_buffer_bytes(req.desc.vertex_buffers, binding)
+                .and_then(|b| u64::try_from(b.len()).ok())
+        };
+        let check_streams = |max_vertex_idx: Option<u64>,
+                             first_instance: u32,
+                             instance_count: u32|
+         -> Res<bool> {
+            let layout = req.desc.vertex_layout;
+            if layout.attributes.is_empty() {
+                return Ok(true);
+            }
+            let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
+            let last_i = u64::from(first_instance)
+                .checked_add(u64::from(instance_count))
+                .ok_or_else(oob)?
+                .checked_sub(1);
+            for stream in &layout.streams {
+                let Some(vb_len) = vb_len_for(stream.binding) else {
+                    return Ok(false);
+                };
+                let max_attr_end = stream_max_attr_end(layout, stream.binding).ok_or_else(oob)?;
+                if max_attr_end == 0 {
+                    continue;
+                }
+                let stride = u64::from(stream.stride);
+                let max_idx_opt = match stream.input_rate {
+                    Maxwell3dVertexInputRate::Vertex => max_vertex_idx,
+                    Maxwell3dVertexInputRate::Instance => last_i,
+                };
+                if let Some(max_idx) = max_idx_opt {
+                    let Some(end) = max_idx
+                        .checked_mul(stride)
+                        .and_then(|o| o.checked_add(max_attr_end))
+                    else {
+                        return Ok(false);
+                    };
+                    if end > vb_len {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        };
+        match req.kind {
+            DrawKind::Arrays {
+                vertex_count,
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
+                if vertex_count == 0 || instance_count == 0 {
+                    return Ok((None, true));
+                }
+                let last_v = u64::from(first_vertex)
+                    .checked_add(u64::from(vertex_count))
+                    .and_then(|v| v.checked_sub(1));
+                if !check_streams(last_v, first_instance, instance_count)? {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
+                Ok((None, false))
+            }
+            DrawKind::Indexed {
+                indices,
+                index_type,
+                index_count,
+                instance_count,
+                first_index,
+                vertex_offset,
+                first_instance,
+            } => {
+                if index_count == 0 || instance_count == 0 {
+                    return Ok((None, true));
+                }
+                let (ib_slice_opt, ib_ok) = if req.resident_ib.is_some() {
+                    (None, true)
+                } else {
+                    let (slice, ok) =
+                        slice_indexed_draw_buffer(indices, index_type, first_index, index_count)?;
+                    (Some(slice), ok)
+                };
+                let max_vertex_idx = match req.cached_max_index {
+                    Some(Some(max_idx)) => {
+                        let shifted = i64::from(max_idx).saturating_add(i64::from(vertex_offset));
+                        if shifted < 0 {
+                            self.oob_vertex_index_draws =
+                                self.oob_vertex_index_draws.saturating_add(1);
+                            return Ok((ib_slice_opt, false));
+                        }
+                        u64::try_from(shifted).ok()
+                    }
+                    Some(None) => None,
+                    None => None,
+                };
+                let vb_ok = check_streams(max_vertex_idx, first_instance, instance_count)?;
+                if !ib_ok || !vb_ok {
+                    self.oob_vertex_index_draws = self.oob_vertex_index_draws.saturating_add(1);
+                }
+                Ok((ib_slice_opt, false))
             }
         }
     }
@@ -13724,7 +13894,7 @@ impl Maxwell3dVkSession {
         req.desc
             .vertex_layout
             .validate_against(&self.device_limits)?;
-        let (prepared_ib, zero_draw) = self.validate_fused_draw_kind(req.desc, req.kind)?;
+        let (prepared_ib, zero_draw) = self.validate_resident_draw_kind(req)?;
 
         let mut transient = DrawTransient::empty();
         let mut transient_bound_keys = Vec::new();
@@ -14438,18 +14608,44 @@ impl Maxwell3dVkSession {
             let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
             let t_vb = Instant::now();
             let mut vb_ib_bytes = 0u64;
-            for &(_, b) in req.desc.vertex_buffers {
-                vb_ib_bytes = vb_ib_bytes.saturating_add(b.len() as u64);
+            if !req.desc.vertex_layout.attributes.is_empty() {
+                for stream in &req.desc.vertex_layout.streams {
+                    if let Some(&(_, cid, off, sz)) = req
+                        .resident_vbs
+                        .iter()
+                        .find(|&&(b, ..)| b == stream.binding)
+                        && let Some((buf, b_off, b_sz)) =
+                            self.resident_ssbos.resident_geom_buffer(cid, off, sz)
+                    {
+                        transient.vbs.push((stream.binding, buf, b_off, b_sz));
+                        continue;
+                    }
+                    let bytes = find_vertex_buffer_bytes(req.desc.vertex_buffers, stream.binding)
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or(&DUMMY_ZERO_VERTEX_INDEX_BYTES);
+                    vb_ib_bytes = vb_ib_bytes.saturating_add(bytes.len() as u64);
+                    let (buf, offset) = alloc_transient_buffer(
+                        ctx,
+                        ring,
+                        bytes,
+                        VERTEX_INDEX_RING_ALIGN,
+                        BufUse::VERTEX_BUFFER,
+                        host_flags,
+                        transient,
+                    )?;
+                    let size_bytes = u64::try_from(bytes.len())
+                        .map_err(|_| E::RecorderStateViolation("invalid_maxwell_vertex_buffer_size"))?;
+                    transient
+                        .vbs
+                        .push((stream.binding, buf, offset, size_bytes));
+                }
             }
-            upload_transient_vertex_buffers(
-                ctx,
-                req.desc.vertex_layout,
-                req.desc.vertex_buffers,
-                host_flags,
-                ring,
-                transient,
-            )?;
-            if let Some(ib_bytes) = prepared_ib {
+            if let Some((cid, off, sz)) = req.resident_ib
+                && let Some((buf, b_off, _)) =
+                    self.resident_ssbos.resident_geom_buffer(cid, off, sz)
+            {
+                transient.ib = Some((buf, b_off));
+            } else if let Some(ib_bytes) = prepared_ib {
                 vb_ib_bytes = vb_ib_bytes.saturating_add(ib_bytes.len() as u64);
                 let (buf, offset) = alloc_transient_buffer(
                     ctx,
@@ -14503,11 +14699,14 @@ impl Maxwell3dVkSession {
                         patched_bufs.push(c.dst_buf);
                     }
                 }
+                let read_access = Acc::SHADER_READ
+                    .bitor(Acc::VERTEX_ATTRIBUTE_READ)
+                    .bitor(Acc::INDEX_READ);
                 let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
                     .iter()
                     .map(|&buf| {
                         vk::BufferMemoryBarrier::default()
-                            .src_access_mask(Acc::SHADER_READ)
+                            .src_access_mask(read_access)
                             .dst_access_mask(Acc::TRANSFER_WRITE)
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -14516,7 +14715,9 @@ impl Maxwell3dVkSession {
                             .size(vk::WHOLE_SIZE)
                     })
                     .collect();
-                let shader_stages = Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER);
+                let shader_stages = Stg::VERTEX_INPUT
+                    .bitor(Stg::VERTEX_SHADER)
+                    .bitor(Stg::FRAGMENT_SHADER);
                 // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
                 unsafe {
                     dev.cmd_pipeline_barrier(
@@ -14543,7 +14744,7 @@ impl Maxwell3dVkSession {
                     .map(|&buf| {
                         vk::BufferMemoryBarrier::default()
                             .src_access_mask(Acc::TRANSFER_WRITE)
-                            .dst_access_mask(Acc::SHADER_READ)
+                            .dst_access_mask(read_access)
                             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .buffer(buf)

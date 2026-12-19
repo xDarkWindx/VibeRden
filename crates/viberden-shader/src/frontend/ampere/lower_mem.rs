@@ -264,7 +264,33 @@ impl AmpereLowerCtx<'_> {
             }
         };
 
-        // 1. Uniform register base (e.g. `LDG.E Rd, [UR4 + R2 + imm]` where UR4:UR5 came from ULDC.64)
+        // 1. General-purpose register base (e.g. `LDG.E Rd, [R2 + imm]` or `[R2 + UR0 + imm]`).
+        // The per-thread register is tried before the uniform operand: SM80+ code loads the
+        // global memory descriptor `c[0][0x118]` into that UR for every LDG/STG, so a UR that
+        // came from the constant buffer is not by itself the buffer's base. The UR value is still
+        // added to the offset, which keeps the address exact whichever operand holds the base.
+        if reg < REG_RZ {
+            let r_orig = self.reg_origins.get(&reg).copied();
+            let r_lo = self.read_u32(reg);
+            if let Some(orig) = r_orig {
+                let (bank, byte_offset) = orig.base();
+                let mut dyn_off = match orig {
+                    CbufOrigin::Exact { .. } => self.const_u32(0),
+                    CbufOrigin::Based { .. } | CbufOrigin::Pair { .. } => {
+                        let base_lo = self.read_cbuf_u32(bank, byte_offset, insn_offset)?;
+                        self.emit(Some(IrType::U32), Inst::ISub(r_lo, base_lo))
+                    }
+                };
+                if use_uniform && uniform_reg < UREG_URZ {
+                    let u_val = self.read_ur(uniform_reg);
+                    dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
+                }
+                let _ = reg_pair;
+                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+            }
+        }
+
+        // 2. Uniform register base (e.g. `LDG.E Rd, [UR4 + R2 + imm]` where UR4:UR5 came from ULDC.64)
         if use_uniform && uniform_reg < UREG_URZ {
             let u_orig = self.ureg_origins.get(&uniform_reg).copied();
             if let Some(orig) = u_orig {
@@ -286,26 +312,8 @@ impl AmpereLowerCtx<'_> {
             }
         }
 
-        // 2. General-purpose register base (e.g. `LDG.E Rd, [R2 + imm]` or `[R2 + UR0 + imm]`)
         if reg < REG_RZ {
-            let r_orig = self.reg_origins.get(&reg).copied();
             let r_lo = self.read_u32(reg);
-            if let Some(orig) = r_orig {
-                let (bank, byte_offset) = orig.base();
-                let mut dyn_off = match orig {
-                    CbufOrigin::Exact { .. } => self.const_u32(0),
-                    CbufOrigin::Based { .. } | CbufOrigin::Pair { .. } => {
-                        let base_lo = self.read_cbuf_u32(bank, byte_offset, insn_offset)?;
-                        self.emit(Some(IrType::U32), Inst::ISub(r_lo, base_lo))
-                    }
-                };
-                if use_uniform && uniform_reg < UREG_URZ {
-                    let u_val = self.read_ur(uniform_reg);
-                    dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
-                }
-                let _ = reg_pair;
-                return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
-            }
             // Fallback: SSA trace on r_lo (or IAdd arm of r_lo)
             if let Ok((bank, byte_offset)) = self.resolve_cbuf_handle(r_lo, None, insn_offset) {
                 let mut dyn_off = self.const_u32(0);

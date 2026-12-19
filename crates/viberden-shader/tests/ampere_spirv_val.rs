@@ -1622,3 +1622,35 @@ fn ampere_ipa_pass_returns_the_perspective_plane_value() {
     .expect("translate");
     assert_spirv_val_passes("ampere_ipa_perspective_plane", &res.spirv);
 }
+
+#[test]
+fn ampere_ldg_stg_take_register_pointer_over_memory_descriptor_ur() {
+    // SM80+ code loads the global memory descriptor `c[0][0x118]` into a UR for every LDG/STG
+    // (`[R2.64 + UR4]`); the buffer pointer is the register pair loaded from `c[0][0x160]`.
+    let ldc64_r2 = {
+        let [w0, w1, _, w3] = enc_ldc(2, 255, 0, 0x160);
+        [w0, w1, 5 << 9, w3]
+    };
+    let insns: &[[u32; 4]] = &[
+        enc_uldc(4, 0, 0x118, 5),
+        ldc64_r2,
+        enc_ldg_uniform(6, 2, 4, 0, 4),
+        enc_stg_uniform(2, 6, 4, 4, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [8, 8, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 256, &cfg).expect("Ampere CS translation");
+    let slots: Vec<(u32, u32)> = res
+        .resources
+        .ssbos
+        .iter()
+        .map(|s| (s.cbuf_binding, s.cbuf_byte_offset))
+        .collect();
+    assert!(slots.contains(&(0, 0x160)), "{slots:?}");
+    assert!(!slots.contains(&(0, 0x118)), "{slots:?}");
+    assert_spirv_val_passes("ampere_ldg_stg_register_pointer_over_descriptor", &res.spirv);
+}

@@ -418,6 +418,12 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
 - [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das
   trocas de contexto do mesmo `.etl`.
+- [`tools/windows/host_stacks.py`](../tools/windows/host_stacks.py): pilha nativa de cada thread de
+  um processo vivo (`python -I tools/windows/host_stacks.py viberden-cli.exe`), com símbolos do PDB
+  ao lado do executável e o `dbghelp.dll` do Windows SDK. É o primeiro passo em travamento do host
+  (`steps` parados no `status`, `quit` sem resposta): o snapshot `[Guest]` do log só mostra threads do
+  guest, e o perfil do `perf` não vê thread bloqueada a gravação inteira. Suspende uma thread por vez
+  só durante a leitura e não escreve na memória do alvo.
 - [`tools/windows/symbolize_pdb.py`](../tools/windows/symbolize_pdb.py): endereço de crash
   (`modulo+0x...` ou RVA) → função e `arquivo:linha`, com o PDB do mesmo build.
 - [`tools/logs-prune/logs_prune.py`](../tools/logs-prune/logs_prune.py): limpeza segura de pastas

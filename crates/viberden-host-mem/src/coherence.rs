@@ -74,6 +74,9 @@ impl HostMemoryConfig {
 pub struct HostMemoryCounters {
     /// Operations rejected because `AdmissionState` was `Closing` or `Drained`.
     pub shutdown_rejected_ops: u64,
+    /// Number of `try_arm_ro_and_snapshot_physical_pages` calls that skipped arming because a
+    /// covered page still had a live GPU producer (no landing from inside a lander callback).
+    pub arm_ro_deferred_live_producer: u64,
     /// Operations aborted because `SessionCoherenceGate` mutex was poisoned.
     pub gate_poison_errors: u64,
     /// Number of `land-first` waits executed outside `SessionCoherenceGate`.

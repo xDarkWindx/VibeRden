@@ -242,8 +242,14 @@ fn rearm_landed_phys_ranges(
         .iter()
         .map(|&(s, l)| (GuestPAddr::new(s), ByteLen::new(l)))
         .collect();
+    // Never land from here: rearm runs inside the `DynamicGpuProducerLander` callback (its mutex
+    // held), and a sibling surface still producing on a shared 4 KiB page would re-enter the
+    // lander and self-deadlock. A deferred rearm leaves empty stamps, so the surface is simply not
+    // considered fresh and is re-read from the bytes just landed in guest RAM.
     let stamps = host
-        .arm_ro_and_snapshot_physical_pages(&phys_ranges)
+        .try_arm_ro_and_snapshot_physical_pages(&phys_ranges)
+        .ok()
+        .flatten()
         .unwrap_or_default();
     let epoch = (!stamps.is_empty()).then(|| host.region_write_epoch_for_ranges(&phys_ranges));
     (stamps, epoch)

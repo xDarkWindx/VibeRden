@@ -6460,6 +6460,75 @@ fn lote3b_validate_physical_page_epochs_detects_cpu_write_and_rearms() {
     host.drain_and_close();
 }
 
+/// Rearming after a landing runs inside the lander callback: a sibling producer sharing a page must
+/// defer the rearm (counted) instead of calling the lander again (self-deadlock in FE, page shared
+/// by two dirty resident surfaces).
+#[test]
+fn try_arm_ro_defers_on_live_producer_without_landing() {
+    let land_calls = Arc::new(AtomicUsize::new(0));
+    let land_calls_cb = Arc::clone(&land_calls);
+    let lander = HookLander::new(move |_| {
+        land_calls_cb.fetch_add(1, Ordering::SeqCst);
+        Err(CoherenceFaultKind::ReadbackFailed)
+    });
+    let host = HostMemory::new(
+        HostMemoryConfig {
+            dram_bytes: ByteLen::new(64 * 1024),
+            host_page_size: host_page_4k(),
+            rewatch: PageRewatchConfig::Always,
+            read_trap_mode: ReadTrapMode::Owner,
+            write_log_max_writers: 4,
+            write_log_capacity_per_writer: 64,
+            max_land_revalidation_retries: 4,
+        },
+        FlatGuestMap::new(),
+        lander,
+    )
+    .unwrap();
+    let page_len = ByteLen::new(GUEST_PAGE_SIZE);
+    let producer_pa = GuestPAddr::new(GUEST_PAGE_SIZE);
+    let clean_pa = GuestPAddr::new(3 * GUEST_PAGE_SIZE);
+    host.mark_image_producer_physical_ranges(
+        make_image_handle(3),
+        &[(producer_pa, ByteLen::new(64))],
+        GpuFenceSeq::new(5),
+        WorkSeq::new(1),
+    )
+    .unwrap();
+
+    let deferred = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(clean_pa, page_len), (producer_pa, page_len)])
+        .unwrap();
+    assert_eq!(deferred, None);
+    assert_eq!(land_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(host.counters().arm_ro_deferred_live_producer, 1);
+    assert_eq!(
+        host.with_ledger_mut(|l| l
+            .page_snapshot(producer_pa.page_index())
+            .unwrap()
+            .protection_state)
+            .unwrap(),
+        PageProtectionState::Producer
+    );
+
+    let armed = host
+        .try_arm_ro_and_snapshot_physical_pages(&[(clean_pa, page_len)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(armed.len(), 1);
+    assert_eq!(armed[0].0, clean_pa.page_index());
+    assert_eq!(host.counters().arm_ro_deferred_live_producer, 1);
+    assert_eq!(
+        host.with_ledger_mut(|l| l
+            .page_snapshot(clean_pa.page_index())
+            .unwrap()
+            .protection_state)
+            .unwrap(),
+        PageProtectionState::Armed
+    );
+    assert_eq!(land_calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn o1_region_write_epoch_tracks_2mib_regions_independently() {
     let hp = probe_host_page_size().unwrap();

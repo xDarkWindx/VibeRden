@@ -1022,6 +1022,7 @@ pub struct HostMemory<T, L> {
     lander: L,
     max_land_revalidation_retries: u32,
     shutdown_rejected_ops: AtomicU64,
+    arm_ro_deferred_live_producer: AtomicU64,
     gate_poison_errors: AtomicU64,
     land_first_retries: AtomicU64,
     remap_revalidations: AtomicU64,
@@ -1180,6 +1181,7 @@ impl<T, L> HostMemory<T, L> {
             lander,
             max_land_revalidation_retries: config.max_land_revalidation_retries,
             shutdown_rejected_ops: AtomicU64::new(0),
+            arm_ro_deferred_live_producer: AtomicU64::new(0),
             gate_poison_errors: AtomicU64::new(0),
             land_first_retries: AtomicU64::new(0),
             remap_revalidations: AtomicU64::new(0),
@@ -1526,6 +1528,9 @@ impl<T, L> HostMemory<T, L> {
     pub fn counters(&self) -> HostMemoryCounters {
         HostMemoryCounters {
             shutdown_rejected_ops: self.shutdown_rejected_ops.load(Ordering::Relaxed),
+            arm_ro_deferred_live_producer: self
+                .arm_ro_deferred_live_producer
+                .load(Ordering::Relaxed),
             gate_poison_errors: self.gate_poison_errors.load(Ordering::Relaxed),
             land_first_retries: self.land_first_retries.load(Ordering::Relaxed),
             remap_revalidations: self.remap_revalidations.load(Ordering::Relaxed),
@@ -2259,6 +2264,27 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         &self,
         ranges: &[(GuestPAddr, ByteLen)],
     ) -> Result<Vec<(PageIndex, ContentEpoch)>, HostMemoryError> {
+        self.arm_ro_and_snapshot_physical_pages_inner(ranges, true)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// Like [`Self::arm_ro_and_snapshot_physical_pages`], but never lands: returns `Ok(None)`
+    /// (counted in `arm_ro_deferred_live_producer`) when any covered page still has a live GPU
+    /// producer. For callers that already run inside a [`ProducerLander`] callback (renewing RO
+    /// tracking right after a landing), where landing a sibling producer that shares a page would
+    /// re-enter the lander.
+    pub fn try_arm_ro_and_snapshot_physical_pages(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, HostMemoryError> {
+        self.arm_ro_and_snapshot_physical_pages_inner(ranges, false)
+    }
+
+    fn arm_ro_and_snapshot_physical_pages_inner(
+        &self,
+        ranges: &[(GuestPAddr, ByteLen)],
+        land_producers: bool,
+    ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, HostMemoryError> {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
@@ -2278,7 +2304,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             }
         }
         if unique_pages.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         unique_pages.sort_unstable();
         unique_pages.dedup();
@@ -2294,6 +2320,11 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 }
             }
             if let Some(req) = producer_req {
+                if !land_producers {
+                    self.arm_ro_deferred_live_producer
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Ok(None);
+                }
                 drop(state);
                 self.wait_and_land_outside_gate(req, &mut retries)?;
                 continue;
@@ -2357,7 +2388,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 let snap = state.ledger.page_snapshot(page)?;
                 stamps.push((page, snap.content_epoch));
             }
-            return Ok(stamps);
+            return Ok(Some(stamps));
         }
         self.max_revalidation_retries_exceeded
             .fetch_add(1, Ordering::Relaxed);

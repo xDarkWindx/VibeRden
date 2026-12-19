@@ -2293,6 +2293,7 @@ fn assemble_spirv_module(
 struct DeclaredResources {
     fixed_ps_var: Option<u32>,
     clip_init: Option<(u32, u32)>,
+    vs_vec4_output_defaults: Vec<u32>,
     frag_depth_vars: Option<(u32, u32)>,
     early_fragment_tests: bool,
 }
@@ -2310,12 +2311,21 @@ fn declare_program_resources(
         })?;
         let _ = b.declare_io_var(key)?;
     }
+    // Vertex outputs the guest never stores read as (0, 0, 0, 1) on hardware, so a VS that writes
+    // only `Position.xy` still rasterizes with `w = 1` (FE NX2 fullscreen composite).
+    let mut vs_vec4_output_defaults = Vec::new();
     for &attr in &program.resources.output_attrs {
         let (key, _) = output_var_key(program.stage, attr).ok_or(ShaderError::InvalidSpirv {
             word_offset: 0,
             reason: "invalid output attribute for stage",
         })?;
-        let _ = b.declare_io_var(key)?;
+        let var = b.declare_io_var(key)?;
+        if b.stage == ShaderStage::Vertex
+            && matches!(key, VarKey::OutputPosition | VarKey::OutputGeneric(_))
+            && !vs_vec4_output_defaults.contains(&var)
+        {
+            vs_vec4_output_defaults.push(var);
+        }
     }
     let fixed_ps_var = if fixed_ps.is_some() {
         Some(b.declare_io_var(VarKey::OutputPointSize)?)
@@ -2377,6 +2387,7 @@ fn declare_program_resources(
     Ok(DeclaredResources {
         fixed_ps_var,
         clip_init,
+        vs_vec4_output_defaults,
         frag_depth_vars,
         early_fragment_tests,
     })
@@ -2493,6 +2504,7 @@ pub fn emit_spirv_with_config(
     let DeclaredResources {
         fixed_ps_var,
         clip_init,
+        vs_vec4_output_defaults,
         frag_depth_vars,
         early_fragment_tests,
     } = declare_program_resources(&mut b, program, fixed_ps, quantize_frag_depth)?;
@@ -2554,6 +2566,15 @@ pub fn emit_spirv_with_config(
             if let (Some(ps_var), Some(bits)) = (fixed_ps_var, fixed_ps) {
                 let c = b.const_f32(bits);
                 push_op(&mut b.body, OP_STORE, &[ps_var, c]);
+            }
+            if !vs_vec4_output_defaults.is_empty() {
+                let zero = b.const_f32(0.0_f32.to_bits());
+                let one = b.const_f32(1.0_f32.to_bits());
+                let ty = b.ty_vec4_f32;
+                let default_vec4 = b.const_composite(ty, &[zero, zero, zero, one]);
+                for &var in &vs_vec4_output_defaults {
+                    push_op(&mut b.body, OP_STORE, &[var, default_vec4]);
+                }
             }
             if let Some((clip_var, active_len)) = clip_init {
                 let one = b.const_f32(1.0_f32.to_bits());
@@ -4669,6 +4690,61 @@ mod tests {
         let mut budget = IrPassBudget::new(1024);
         collect_resources(&mut fs_depth, &mut budget).unwrap();
         assert!(emit_spirv_with_config(&fs_depth, &DeviceCaps::default(), &cfg_ez).is_err());
+    }
+
+    #[test]
+    fn emit_spirv_vertex_outputs_start_as_zero_zero_zero_one() {
+        // A VS that writes only Position.xy (FE NX2 fullscreen composite) must still emit
+        // w = 1: every vec4 Position/Generic output is stored as (0, 0, 0, 1) once, up front.
+        let build = |stage: ShaderStage, attrs: &[AttrId]| {
+            let mut prog = IrProgram::new(stage);
+            let b = prog.new_block();
+            let v = prog.emit(b, Some(IrType::F32), Inst::ConstF32(0.25f32.to_bits()));
+            for &attr in attrs {
+                prog.emit(b, None, Inst::StoreAttr { attr, value: v });
+            }
+            prog.emit(b, None, Inst::Return);
+            let mut budget = IrPassBudget::new(1024);
+            collect_resources(&mut prog, &mut budget).unwrap();
+            emit_spirv_with_config(&prog, &DeviceCaps::default(), &TranslateConfig::default())
+                .unwrap()
+        };
+        let default_vec4_stores = |words: &[u32]| {
+            let insts = spv_insts(words);
+            let f32_bits: BTreeMap<u32, u32> = insts
+                .iter()
+                .filter(|(op, a)| *op == OP_CONSTANT && a.len() == 3)
+                .map(|(_, a)| (a[1], a[2]))
+                .collect();
+            let defaults: Vec<u32> = insts
+                .iter()
+                .filter(|(op, a)| {
+                    *op == OP_CONSTANT_COMPOSITE
+                        && a.len() == 6
+                        && a[2..]
+                            .iter()
+                            .map(|id| f32_bits.get(id).copied())
+                            .eq([0.0f32, 0.0, 0.0, 1.0].map(|f| Some(f.to_bits())))
+                })
+                .map(|(_, a)| a[1])
+                .collect();
+            insts
+                .iter()
+                .filter(|(op, a)| *op == OP_STORE && a.len() == 2 && defaults.contains(&a[1]))
+                .count()
+        };
+        let vs = build(
+            ShaderStage::Vertex,
+            &[
+                AttrId::Position(0),
+                AttrId::Position(1),
+                AttrId::Generic(0, 0),
+                AttrId::PointSize,
+            ],
+        );
+        assert_eq!(default_vec4_stores(&vs), 2);
+        let fs = build(ShaderStage::Fragment, &[AttrId::ColorTarget(0, 0)]);
+        assert_eq!(default_vec4_stores(&fs), 0);
     }
 
     #[test]

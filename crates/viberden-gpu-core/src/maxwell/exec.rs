@@ -393,6 +393,21 @@ pub trait GpuMemoryBus {
         self.validate_gpu_page_epochs(stamps)
     }
 
+    /// Validates whether the exact physical `PageIndex` sequence currently backing
+    /// `[gpu_va, gpu_va + len)` still matches `stamps`, ignoring content epochs.
+    ///
+    /// Allows caches (e.g. `SsboContentCache`, `GeomBufferCache`) to survive unrelated global
+    /// `gmmu_mapping_generation` or `host_mapping_epoch` bumps without evicting or re-uploading
+    /// unchanged ranges (including GPU-dirty resident buffers).
+    fn validate_gpu_page_mapping(
+        &self,
+        _gpu_va: GpuVAddr,
+        _len: ByteLen,
+        _stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        false
+    }
+
     /// Populates `out_dirty_pages` with any physical pages in `stamps` whose epoch or producer
     /// state changed. Returns `false` when unsupported (caller must fall back to full refresh).
     fn find_dirty_gpu_pages(
@@ -1335,6 +1350,8 @@ pub struct MaxwellChannelExecutor {
     decoded_scratch: Vec<MaxwellOp>,
     raw_bytes_scratch: Vec<u8>,
     words_scratch: Vec<u32>,
+    /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
+    timing_enabled: bool,
 }
 
 impl MaxwellChannelExecutor {
@@ -1374,7 +1391,13 @@ impl MaxwellChannelExecutor {
             decoded_scratch: Vec::new(),
             raw_bytes_scratch: Vec::new(),
             words_scratch: Vec::new(),
+            timing_enabled: true,
         })
+    }
+
+    /// Enables or disables per-op `Instant::now()` timing collection on this executor.
+    pub fn set_timing_enabled(&mut self, enabled: bool) {
+        self.timing_enabled = enabled;
     }
 
     /// Returns the static site tag of the most recent GPU operation attempted on this channel.
@@ -1602,7 +1625,7 @@ impl MaxwellChannelExecutor {
         let res = (|| -> Result<usize, GpuExecError> {
             loop {
                 if !work.ops.is_empty() {
-                    let t_batch = std::time::Instant::now();
+                    let t_batch = self.timing_enabled.then(std::time::Instant::now);
                     let pre_sub = stats
                         .m3d_op_ns
                         .saturating_add(stats.m2d_ns)
@@ -1617,15 +1640,17 @@ impl MaxwellChannelExecutor {
                             pending_cbuf.flush(bus)?;
                             self.last_op_tag = "puller_semaphore_acquire";
                             if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
-                                let post_sub = stats
-                                    .m3d_op_ns
-                                    .saturating_add(stats.m2d_ns)
-                                    .saturating_add(stats.mcomp_ns);
-                                let batch_ns =
-                                    u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                                stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
-                                    batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
-                                );
+                                if let Some(tb) = t_batch {
+                                    let post_sub = stats
+                                        .m3d_op_ns
+                                        .saturating_add(stats.m2d_ns)
+                                        .saturating_add(stats.mcomp_ns);
+                                    let batch_ns =
+                                        u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                    stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                        batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                    );
+                                }
                                 work.ops.push_front(op);
                                 stats.acquire_suspensions =
                                     stats.acquire_suspensions.saturating_add(1);
@@ -1636,14 +1661,16 @@ impl MaxwellChannelExecutor {
                         self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
                     }
                     pending_cbuf.flush(bus)?;
-                    let post_sub = stats
-                        .m3d_op_ns
-                        .saturating_add(stats.m2d_ns)
-                        .saturating_add(stats.mcomp_ns);
-                    let batch_ns = u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    stats.m3d_front_ns = stats
-                        .m3d_front_ns
-                        .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
+                    if let Some(tb) = t_batch {
+                        let post_sub = stats
+                            .m3d_op_ns
+                            .saturating_add(stats.m2d_ns)
+                            .saturating_add(stats.mcomp_ns);
+                        let batch_ns = u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        stats.m3d_front_ns = stats
+                            .m3d_front_ns
+                            .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
+                    }
                 }
                 match work.queue.pop_front() {
                     None => return Ok(completed),
@@ -1652,14 +1679,16 @@ impl MaxwellChannelExecutor {
                         completed = completed.saturating_add(1);
                     }
                     Some(QueuedWork::Entry(work_seq, raw_entry)) => {
-                        let t_fe = std::time::Instant::now();
+                        let t_fe = self.timing_enabled.then(std::time::Instant::now);
                         decoded.clear();
                         self.fetch_entry(work_seq, raw_entry, bus, stats, &mut decoded)?;
-                        stats.fetch_ns = stats.fetch_ns.saturating_add(
-                            u64::try_from(t_fe.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                        );
+                        if let Some(tfe) = t_fe {
+                            stats.fetch_ns = stats.fetch_ns.saturating_add(
+                                u64::try_from(tfe.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
+                        }
                         if !decoded.is_empty() {
-                            let t_batch = std::time::Instant::now();
+                            let t_batch = self.timing_enabled.then(std::time::Instant::now);
                             let pre_sub = stats
                                 .m3d_op_ns
                                 .saturating_add(stats.m2d_ns)
@@ -1676,17 +1705,19 @@ impl MaxwellChannelExecutor {
                                     self.last_op_tag = "puller_semaphore_acquire";
                                     if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)?
                                     {
-                                        let post_sub = stats
-                                            .m3d_op_ns
-                                            .saturating_add(stats.m2d_ns)
-                                            .saturating_add(stats.mcomp_ns);
-                                        let batch_ns =
-                                            u64::try_from(t_batch.elapsed().as_nanos())
-                                                .unwrap_or(u64::MAX);
-                                        stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
-                                            batch_ns
-                                                .saturating_sub(post_sub.saturating_sub(pre_sub)),
-                                        );
+                                        if let Some(tb) = t_batch {
+                                            let post_sub = stats
+                                                .m3d_op_ns
+                                                .saturating_add(stats.m2d_ns)
+                                                .saturating_add(stats.mcomp_ns);
+                                            let batch_ns =
+                                                u64::try_from(tb.elapsed().as_nanos())
+                                                    .unwrap_or(u64::MAX);
+                                            stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                                batch_ns
+                                                    .saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                            );
+                                        }
                                         work.ops.push_back(op);
                                         work.ops.extend(iter);
                                         stats.acquire_suspensions =
@@ -1706,15 +1737,17 @@ impl MaxwellChannelExecutor {
                             }
                             drop(iter);
                             pending_cbuf.flush(bus)?;
-                            let post_sub = stats
-                                .m3d_op_ns
-                                .saturating_add(stats.m2d_ns)
-                                .saturating_add(stats.mcomp_ns);
-                            let batch_ns =
-                                u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
-                                batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
-                            );
+                            if let Some(tb) = t_batch {
+                                let post_sub = stats
+                                    .m3d_op_ns
+                                    .saturating_add(stats.m2d_ns)
+                                    .saturating_add(stats.mcomp_ns);
+                                let batch_ns =
+                                    u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                    batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                );
+                            }
                         }
                     }
                 }
@@ -1866,13 +1899,15 @@ impl MaxwellChannelExecutor {
             MaxwellOpKind::EngineMethod(dispatch) => match dispatch.class {
                 MaxwellEngineClass::Fermi2d => {
                     if let Some(blit) = self.fermi_2d.call_method(op.pos, op.channel, dispatch)? {
-                        let t_2d = std::time::Instant::now();
+                        let t_2d = self.timing_enabled.then(std::time::Instant::now);
                         if let Some(sink_2d) = sinks.sink_2d.as_deref_mut() {
                             if sink_2d.can_execute_2d_blit(&blit) {
                                 if let Err(err) = sink_2d.blit_2d(&blit, bus) {
-                                    stats.m2d_ns = stats.m2d_ns.saturating_add(
-                                        u64::try_from(t_2d.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                                    );
+                                    if let Some(t) = t_2d {
+                                        stats.m2d_ns = stats.m2d_ns.saturating_add(
+                                            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                        );
+                                    }
                                     return if sink_2d.skip_failed(&err) {
                                         Ok(())
                                     } else {
@@ -1889,9 +1924,11 @@ impl MaxwellChannelExecutor {
                             self.execute_blit2d(&blit, bus)?;
                         }
                         stats.blits_2d = stats.blits_2d.saturating_add(1);
-                        stats.m2d_ns = stats
-                            .m2d_ns
-                            .saturating_add(u64::try_from(t_2d.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        if let Some(t) = t_2d {
+                            stats.m2d_ns = stats
+                                .m2d_ns
+                                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                        }
                     }
                     Ok(())
                 }
@@ -1933,11 +1970,13 @@ impl MaxwellChannelExecutor {
                                 Maxwell3dOpKind::DrawArrays { .. } => "3d_draw_arrays",
                                 Maxwell3dOpKind::DrawIndexed { .. } => "3d_draw_indexed",
                             };
-                            let t_3o = std::time::Instant::now();
+                            let t_3o = self.timing_enabled.then(std::time::Instant::now);
                             let res = self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats);
-                            stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
-                                u64::try_from(t_3o.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
+                            if let Some(t) = t_3o {
+                                stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
+                            }
                             res?;
                         }
                     }
@@ -1950,25 +1989,31 @@ impl MaxwellChannelExecutor {
                         .call_upload_method(dispatch, DEFAULT_MAX_INLINE_UPLOAD_BYTES)?
                     {
                         if let Some(upload) = upload {
-                            let t_cp = std::time::Instant::now();
+                            let t_cp = self.timing_enabled.then(std::time::Instant::now);
                             self.execute_i2m_upload(&upload, bus)?;
                             stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
-                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
-                                u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
+                            if let Some(t) = t_cp {
+                                stats.mcomp_ns = stats.mcomp_ns.saturating_add(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
+                            }
                         }
                         return Ok(());
                     }
                     if let Some(csink) = sinks.compute_sink.as_deref_mut() {
-                        let t_cp = std::time::Instant::now();
+                        let t_cp = (self.timing_enabled
+                            && MaxwellComputeEngine::method_may_dispatch(dispatch))
+                        .then(std::time::Instant::now);
                         let launched = self
                             .maxwell_compute
                             .call_method_with_sink(dispatch, bus, csink)?;
                         if launched {
                             stats.compute_dispatches = stats.compute_dispatches.saturating_add(1);
-                            stats.mcomp_ns = stats.mcomp_ns.saturating_add(
-                                u64::try_from(t_cp.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                            );
+                            if let Some(t) = t_cp {
+                                stats.mcomp_ns = stats.mcomp_ns.saturating_add(
+                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                );
+                            }
                         }
                         Ok(())
                     } else {

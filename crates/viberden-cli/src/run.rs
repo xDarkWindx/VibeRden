@@ -495,17 +495,50 @@ type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
 #[derive(Debug)]
 struct PublishedTranslator {
     table: RwLock<PublishedPageTable>,
+    /// Lock-free mirror of `table.current_epoch()`, updated under `table.write()` right after
+    /// `PublishedPageTable::apply_batch` succeeds.
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 impl PublishedTranslator {
     fn new(initial_epoch: MappingEpoch) -> Self {
         Self {
             table: RwLock::new(PublishedPageTable::new(initial_epoch)),
+            epoch: std::sync::atomic::AtomicU64::new(initial_epoch.get()),
         }
     }
 
+    #[inline]
     fn current_epoch(&self) -> Option<MappingEpoch> {
-        self.table.read().ok().map(|guard| guard.current_epoch())
+        Some(MappingEpoch::new(self.epoch.load(Ordering::Acquire)))
+    }
+
+    #[inline]
+    fn set_epoch(&self, epoch: MappingEpoch) {
+        self.epoch.store(epoch.get(), Ordering::Release);
+    }
+
+    /// Resolves the single contiguous host page-table run covering `addr`, returning
+    /// `(run_va_start, run_len, run_paddr, readable, epoch)`.
+    fn translate_single_run(&self, addr: GuestVAddr) -> Option<(u64, u64, u64, bool, MappingEpoch)> {
+        let guard = self.table.read().ok()?;
+        let epoch = guard.current_epoch();
+        let runs = guard.runs();
+        let target = addr.get();
+        let idx = runs.partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= target);
+        let run = runs.get(idx)?;
+        let va_start = run.va_start.get();
+        let len = run.len.get();
+        if target < va_start || target >= va_start.saturating_add(len) {
+            return None;
+        }
+        Some((
+            va_start,
+            len,
+            run.paddr.get(),
+            run.perms.contains(MemoryPermission::READ),
+            epoch,
+        ))
     }
 
     fn prepare_batch(
@@ -570,10 +603,9 @@ const fn memory_perm_to_guest_perms(perm: MemoryPermission) -> GuestPagePerms {
 }
 
 impl GuestAddressTranslator for PublishedTranslator {
+    #[inline]
     fn current_mapping_epoch(&self) -> MappingEpoch {
-        self.table
-            .read()
-            .map_or(MappingEpoch::ZERO, |t| t.current_epoch())
+        MappingEpoch::new(self.epoch.load(Ordering::Acquire))
     }
 
     fn translate_range(
@@ -812,9 +844,11 @@ fn publish_batch_to_host(
             &backing_updates,
             batch.new_epoch,
             |tr| tr.prepare_batch(batch),
-            |_tr, mut guard| {
+            |tr, mut guard| {
                 if let Err(err) = guard.apply_batch(batch) {
                     apply_err = Some(err);
+                } else {
+                    tr.set_epoch(guard.current_epoch());
                 }
             },
         )
@@ -824,9 +858,11 @@ fn publish_batch_to_host(
             &batch.physical_stamps,
             batch.new_epoch,
             |tr| tr.prepare_batch(batch),
-            |_tr, mut guard| {
+            |tr, mut guard| {
                 if let Err(err) = guard.apply_batch(batch) {
                     apply_err = Some(err);
+                } else {
+                    tr.set_epoch(guard.current_epoch());
                 }
             },
         )
@@ -1214,6 +1250,7 @@ const fn map_guest_access_error(
 }
 
 const CLI_BUS_TLB_ENTRIES: usize = 64;
+const CLI_BUS_SPAN_TLB_ENTRIES: usize = 32;
 
 #[derive(Clone, Copy)]
 struct CliBusTlbEntry {
@@ -1236,11 +1273,37 @@ impl Default for CliBusTlbEntry {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CliBusSpanTlbEntry {
+    gpu_start: u64,
+    gpu_end: u64,
+    phys_start: u64,
+    gmmu_gen: u64,
+    host_epoch: u64,
+    readable: bool,
+}
+
+impl Default for CliBusSpanTlbEntry {
+    fn default() -> Self {
+        Self {
+            gpu_start: 0,
+            gpu_end: 0,
+            phys_start: 0,
+            gmmu_gen: u64::MAX,
+            host_epoch: u64::MAX,
+            readable: false,
+        }
+    }
+}
+
 struct CliBusScratch {
     phys_ranges: Vec<(u64, u64)>,
     phys_segs: Vec<GuestMappedSegment>,
     epoch_ranges: Vec<(GuestPAddr, ByteLen)>,
     tlb: [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
+    span_tlb: [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
+    span_last_hit: usize,
+    span_cursor: usize,
 }
 
 impl Default for CliBusScratch {
@@ -1250,6 +1313,9 @@ impl Default for CliBusScratch {
             phys_segs: Vec::new(),
             epoch_ranges: Vec::new(),
             tlb: [CliBusTlbEntry::default(); CLI_BUS_TLB_ENTRIES],
+            span_tlb: [CliBusSpanTlbEntry::default(); CLI_BUS_SPAN_TLB_ENTRIES],
+            span_last_hit: 0,
+            span_cursor: 0,
         }
     }
 }
@@ -1262,7 +1328,108 @@ fn cli_bus_tlb_slot(gpu_va: u64, len: u64) -> usize {
     ((h ^ (h >> 32)) as usize) & (CLI_BUS_TLB_ENTRIES - 1)
 }
 
+/// Resolves `[gpu_va, gpu_va + len)` against the 32-entry contiguous GPU-to-physical span TLB,
+/// filling a new span entry from the intersection of the GMMU mapping and host page-table run
+/// on a miss. Returns `Some((phys_start, readable, host_epoch))` when the entire range lies
+/// within a single contiguous physical span.
 #[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path contiguous GPU-to-physical span TLB lookup and fill"
+)]
+fn lookup_or_fill_span_tlb(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    as_space: &OwnedNvGpuAsView,
+    gpu_va: u64,
+    len: u64,
+    span_tlb: &mut [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
+    last_hit: &mut usize,
+    cursor: &mut usize,
+) -> Option<(u64, bool, u64)> {
+    if len == 0 {
+        return None;
+    }
+    let gpu_end = gpu_va.checked_add(len)?;
+    let primary = guards.first()?;
+    let gmmu_gen = as_space.mapping_generation();
+    let host_epoch = primary.host().translator().current_epoch()?.get();
+
+    // Check MRU slot first.
+    let mru = *last_hit;
+    if mru < CLI_BUS_SPAN_TLB_ENTRIES {
+        let e = span_tlb[mru];
+        if e.gmmu_gen == gmmu_gen
+            && e.host_epoch == host_epoch
+            && gpu_va >= e.gpu_start
+            && gpu_end <= e.gpu_end
+        {
+            return Some((
+                e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
+                e.readable,
+                host_epoch,
+            ));
+        }
+    }
+    for (idx, e) in span_tlb.iter().enumerate() {
+        if e.gmmu_gen == gmmu_gen
+            && e.host_epoch == host_epoch
+            && gpu_va >= e.gpu_start
+            && gpu_end <= e.gpu_end
+        {
+            *last_hit = idx;
+            return Some((
+                e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
+                e.readable,
+                host_epoch,
+            ));
+        }
+    }
+
+    // Miss: resolve the maximal contiguous GPU->Guest->Phys span covering `gpu_va`.
+    let (map_va, map_size, map_guest_va) = as_space.translate_gpu_va_span(gpu_va)?;
+    let off_in_map = gpu_va.checked_sub(map_va)?;
+    let guest_at_va = map_guest_va.get().checked_add(off_in_map)?;
+    let map_guest_end = map_guest_va.get().checked_add(map_size)?;
+    let (run_va_start, run_len, run_paddr, readable, run_epoch) = primary
+        .host()
+        .translator()
+        .translate_single_run(GuestVAddr::new(guest_at_va))?;
+    let run_va_end = run_va_start.checked_add(run_len)?;
+    let inter_guest_start = map_guest_va.get().max(run_va_start);
+    let inter_guest_end = map_guest_end.min(run_va_end);
+    if inter_guest_end <= inter_guest_start {
+        return None;
+    }
+    let span_gpu_start = map_va.checked_add(inter_guest_start.checked_sub(map_guest_va.get())?)?;
+    let span_gpu_end = map_va.checked_add(inter_guest_end.checked_sub(map_guest_va.get())?)?;
+    let span_phys_start = run_paddr.checked_add(inter_guest_start.checked_sub(run_va_start)?)?;
+    let slot = *cursor & (CLI_BUS_SPAN_TLB_ENTRIES - 1);
+    *cursor = cursor.wrapping_add(1);
+    span_tlb[slot] = CliBusSpanTlbEntry {
+        gpu_start: span_gpu_start,
+        gpu_end: span_gpu_end,
+        phys_start: span_phys_start,
+        gmmu_gen,
+        host_epoch: run_epoch.get(),
+        readable,
+    };
+    *last_hit = slot;
+    if gpu_va >= span_gpu_start && gpu_end <= span_gpu_end {
+        Some((
+            span_phys_start.wrapping_add(gpu_va.wrapping_sub(span_gpu_start)),
+            readable,
+            run_epoch.get(),
+        ))
+    } else {
+        None
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves GPU VA range using persistent span + exact TLBs and scratch buffers"
+)]
 fn resolve_backing_ranges_cached(
     guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     as_space: &OwnedNvGpuAsView,
@@ -1270,8 +1437,23 @@ fn resolve_backing_ranges_cached(
     len: u64,
     phys_segs: &mut Vec<GuestMappedSegment>,
     tlb: &mut [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
+    span_tlb: &mut [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
+    span_last_hit: &mut usize,
+    span_cursor: &mut usize,
     out: &mut Vec<(u64, u64)>,
 ) -> Result<(), GpuExecError> {
+    if let Some((phys_start, _, _)) = lookup_or_fill_span_tlb(
+        guards,
+        as_space,
+        gpu_va.get(),
+        len,
+        span_tlb,
+        span_last_hit,
+        span_cursor,
+    ) {
+        out.push((phys_start, len));
+        return Ok(());
+    }
     let gmmu_gen = as_space.mapping_generation();
     let host_epoch = guards
         .first()
@@ -1415,6 +1597,9 @@ impl CliGpuMemoryBus<'_> {
                 len_u64,
                 &mut scratch.phys_segs,
                 &mut scratch.tlb,
+                &mut scratch.span_tlb,
+                &mut scratch.span_last_hit,
+                &mut scratch.span_cursor,
                 &mut scratch.phys_ranges,
             )
             .is_ok()
@@ -1490,6 +1675,134 @@ impl CliGpuMemoryBus<'_> {
         }
         Ok(())
     }
+
+    fn validate_gpu_page_range_inner(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+        check_epochs: bool,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        if len.is_zero() {
+            return stamps.is_empty()
+                && (!check_epochs || primary.host().validate_physical_page_epochs(stamps));
+        }
+        let check_ranges = |raw_ranges: &[(u64, u64)]| -> bool {
+            let mut stamp_idx = 0usize;
+            let mut prev_last_page: Option<u64> = None;
+            let mut monotonic = true;
+            for &(start, run_len) in raw_ranges {
+                if run_len == 0 {
+                    continue;
+                }
+                let Some(end) = start.checked_add(run_len) else {
+                    return false;
+                };
+                let Some(last_byte) = end.checked_sub(1) else {
+                    continue;
+                };
+                let start_page = start >> GUEST_PAGE_SHIFT;
+                let last_page = last_byte >> GUEST_PAGE_SHIFT;
+                let first_new_page = if let Some(prev) = prev_last_page {
+                    if start_page < prev {
+                        monotonic = false;
+                        break;
+                    }
+                    if start_page == prev {
+                        start_page.saturating_add(1)
+                    } else {
+                        start_page
+                    }
+                } else {
+                    start_page
+                };
+                if first_new_page <= last_page {
+                    for page_idx in first_new_page..=last_page {
+                        let Some(&(stamp_page, _)) = stamps.get(stamp_idx) else {
+                            return false;
+                        };
+                        if stamp_page.get() != page_idx {
+                            return false;
+                        }
+                        stamp_idx = stamp_idx.saturating_add(1);
+                    }
+                    prev_last_page = Some(last_page);
+                }
+            }
+            if monotonic {
+                return stamp_idx == stamps.len()
+                    && (!check_epochs || primary.host().validate_physical_page_epochs(stamps));
+            }
+            let mut unique_pages = Vec::new();
+            for &(start, run_len) in raw_ranges {
+                if run_len == 0 {
+                    continue;
+                }
+                let Some(end) = start.checked_add(run_len) else {
+                    return false;
+                };
+                let Some(last_byte) = end.checked_sub(1) else {
+                    continue;
+                };
+                let start_page = start >> GUEST_PAGE_SHIFT;
+                let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
+                for page_idx in start_page..end_page {
+                    unique_pages.push(PageIndex::new(page_idx));
+                }
+            }
+            unique_pages.sort_unstable();
+            unique_pages.dedup();
+            if stamps.len() != unique_pages.len()
+                || !stamps
+                    .iter()
+                    .zip(unique_pages.iter())
+                    .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
+            {
+                return false;
+            }
+            !check_epochs || primary.host().validate_physical_page_epochs(stamps)
+        };
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let CliBusScratch {
+                phys_ranges,
+                phys_segs,
+                tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
+                ..
+            } = &mut *scratch;
+            phys_ranges.clear();
+            if resolve_backing_ranges_cached(
+                &self.guards,
+                self.as_space,
+                gpu_va,
+                len.get(),
+                phys_segs,
+                tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
+                phys_ranges,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            return check_ranges(phys_ranges);
+        }
+        let mut raw_ranges = Vec::new();
+        if self
+            .resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
+            .is_err()
+        {
+            return false;
+        }
+        check_ranges(&raw_ranges)
+    }
 }
 
 impl GpuMemoryBus for CliGpuMemoryBus<'_> {
@@ -1507,6 +1820,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     }
 
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
         if dst.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
             && gpu_va.get() >= shim
@@ -1518,6 +1834,42 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             {
                 dst.copy_from_slice(&slot.min_val.to_le_bytes());
                 return Ok(());
+            }
+        }
+        // Single-translation Span TLB fast path: resolves `(gpu_va, len)` once, checks dirty
+        // surface/SSBO overlaps against that stack range without touching `Vec`s, and reads
+        // guest DRAM directly via relaxed byte atomics, re-verifying `host_epoch` lock-free.
+        if let Ok(len_u64) = u64::try_from(dst.len()) {
+            let span_hit = {
+                let scratch = self.scratch.get_mut();
+                lookup_or_fill_span_tlb(
+                    &self.guards,
+                    self.as_space,
+                    gpu_va.get(),
+                    len_u64,
+                    &mut scratch.span_tlb,
+                    &mut scratch.span_last_hit,
+                    &mut scratch.span_cursor,
+                )
+            };
+            if let Some((phys_start, true, host_epoch)) = span_hit {
+                let needs_land = self.land_handle.as_ref().is_some_and(|h| {
+                    let single = [(phys_start, len_u64)];
+                    (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                });
+                if needs_land {
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
+                }
+                if let Some(primary) = self.guards.first()
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(phys_start), dst)
+                        .is_ok()
+                    && primary.host().translator().current_epoch()
+                        == Some(MappingEpoch::new(host_epoch))
+                {
+                    return Ok(());
+                }
             }
         }
         self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
@@ -1668,7 +2020,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     ) -> Result<(), GpuExecError> {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             let CliBusScratch {
-                phys_segs, tlb, ..
+                phys_segs,
+                tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
+                ..
             } = &mut *scratch;
             resolve_backing_ranges_cached(
                 &self.guards,
@@ -1677,6 +2034,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                 len,
                 phys_segs,
                 tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
                 out,
             )
         } else {
@@ -1715,6 +2075,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             phys_segs,
             epoch_ranges,
             tlb,
+            span_tlb,
+            span_last_hit,
+            span_cursor,
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
@@ -1724,6 +2087,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             len.get(),
             phys_segs,
             tlb,
+            span_tlb,
+            span_last_hit,
+            span_cursor,
             phys_ranges,
         )?;
         epoch_ranges.clear();
@@ -1771,6 +2137,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                 phys_segs,
                 epoch_ranges,
                 tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
             } = &mut *scratch;
             phys_ranges.clear();
             resolve_backing_ranges_cached(
@@ -1780,6 +2149,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                 len.get(),
                 phys_segs,
                 tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
                 phys_ranges,
             )
             .ok()?;
@@ -1814,118 +2186,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         len: ByteLen,
         stamps: &[(PageIndex, ContentEpoch)],
     ) -> bool {
-        let Some(primary) = self.guards.first() else {
-            return false;
-        };
-        if len.is_zero() {
-            return stamps.is_empty() && primary.host().validate_physical_page_epochs(stamps);
-        }
-        let check_ranges = |raw_ranges: &[(u64, u64)]| -> bool {
-            let mut stamp_idx = 0usize;
-            let mut prev_last_page: Option<u64> = None;
-            let mut monotonic = true;
-            for &(start, run_len) in raw_ranges {
-                if run_len == 0 {
-                    continue;
-                }
-                let Some(end) = start.checked_add(run_len) else {
-                    return false;
-                };
-                let Some(last_byte) = end.checked_sub(1) else {
-                    continue;
-                };
-                let start_page = start >> GUEST_PAGE_SHIFT;
-                let last_page = last_byte >> GUEST_PAGE_SHIFT;
-                let first_new_page = if let Some(prev) = prev_last_page {
-                    if start_page < prev {
-                        monotonic = false;
-                        break;
-                    }
-                    if start_page == prev {
-                        start_page.saturating_add(1)
-                    } else {
-                        start_page
-                    }
-                } else {
-                    start_page
-                };
-                if first_new_page <= last_page {
-                    for page_idx in first_new_page..=last_page {
-                        let Some(&(stamp_page, _)) = stamps.get(stamp_idx) else {
-                            return false;
-                        };
-                        if stamp_page.get() != page_idx {
-                            return false;
-                        }
-                        stamp_idx = stamp_idx.saturating_add(1);
-                    }
-                    prev_last_page = Some(last_page);
-                }
-            }
-            if monotonic {
-                return stamp_idx == stamps.len()
-                    && primary.host().validate_physical_page_epochs(stamps);
-            }
-            let mut unique_pages = Vec::new();
-            for &(start, run_len) in raw_ranges {
-                if run_len == 0 {
-                    continue;
-                }
-                let Some(end) = start.checked_add(run_len) else {
-                    return false;
-                };
-                let Some(last_byte) = end.checked_sub(1) else {
-                    continue;
-                };
-                let start_page = start >> GUEST_PAGE_SHIFT;
-                let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
-                for page_idx in start_page..end_page {
-                    unique_pages.push(PageIndex::new(page_idx));
-                }
-            }
-            unique_pages.sort_unstable();
-            unique_pages.dedup();
-            if stamps.len() != unique_pages.len()
-                || !stamps
-                    .iter()
-                    .zip(unique_pages.iter())
-                    .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
-            {
-                return false;
-            }
-            primary.host().validate_physical_page_epochs(stamps)
-        };
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            let CliBusScratch {
-                phys_ranges,
-                phys_segs,
-                tlb,
-                ..
-            } = &mut *scratch;
-            phys_ranges.clear();
-            if resolve_backing_ranges_cached(
-                &self.guards,
-                self.as_space,
-                gpu_va,
-                len.get(),
-                phys_segs,
-                tlb,
-                phys_ranges,
-            )
-            .is_err()
-            {
-                return false;
-            }
-            return check_ranges(phys_ranges);
-        }
-        let mut raw_ranges = Vec::new();
-        if self
-            .resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
-            .is_err()
-        {
-            return false;
-        }
-        check_ranges(&raw_ranges)
+        self.validate_gpu_page_range_inner(gpu_va, len, stamps, true)
+    }
+
+    fn validate_gpu_page_mapping(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.validate_gpu_page_range_inner(gpu_va, len, stamps, false)
     }
 
     fn find_dirty_gpu_pages(
@@ -1949,7 +2219,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     ) -> Result<(), GpuExecError> {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
             let CliBusScratch {
-                phys_segs, tlb, ..
+                phys_segs,
+                tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
+                ..
             } = &mut *scratch;
             return resolve_backing_ranges_cached(
                 &self.guards,
@@ -1958,6 +2233,9 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                 len.get(),
                 phys_segs,
                 tlb,
+                span_tlb,
+                span_last_hit,
+                span_cursor,
                 out,
             );
         }
@@ -2206,6 +2484,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
     ) -> bool {
         self.inner
             .validate_gpu_page_epochs_for_range(gpu_va, len, stamps)
+    }
+
+    fn validate_gpu_page_mapping(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+        stamps: &[(PageIndex, ContentEpoch)],
+    ) -> bool {
+        self.inner.validate_gpu_page_mapping(gpu_va, len, stamps)
     }
 
     fn find_dirty_gpu_pages(
@@ -2802,6 +3089,8 @@ impl SkippedGpuOps<'_> {
 struct SharedMaxwell3dSink<'a> {
     sink: &'a RefCell<&'a mut VkMaxwell3dSink>,
     skipped: &'a SkippedGpuOps<'a>,
+    timing_enabled: bool,
+    sink3d_ns: u64,
 }
 
 impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
@@ -2810,15 +3099,15 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t0 = Instant::now();
+        let t0 = self.timing_enabled.then(Instant::now);
         let res = self
             .sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
             .clear(cmd, bus);
-        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Ok(mut d) = self.skipped.diag.lock() {
-            d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(ns);
+        if let Some(t) = t0 {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.sink3d_ns = self.sink3d_ns.saturating_add(ns);
         }
         res
     }
@@ -2828,15 +3117,15 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t0 = Instant::now();
+        let t0 = self.timing_enabled.then(Instant::now);
         let res = self
             .sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
             .draw(cmd, bus);
-        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Ok(mut d) = self.skipped.diag.lock() {
-            d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(ns);
+        if let Some(t) = t0 {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.sink3d_ns = self.sink3d_ns.saturating_add(ns);
         }
         res
     }
@@ -2874,6 +3163,8 @@ struct UnifiedFermi2dSink<'a> {
     sink_3d: &'a RefCell<&'a mut VkMaxwell3dSink>,
     sink_2d: &'a mut VkFermi2dSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
+    timing_enabled: bool,
+    blit2d_ns: u64,
 }
 
 impl UnifiedFermi2dSink<'_> {
@@ -2926,7 +3217,7 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
         op: &Maxwell2dBlitOp,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t0 = Instant::now();
+        let t0 = self.timing_enabled.then(Instant::now);
         let handled = self
             .sink_3d
             .try_borrow_mut()
@@ -2938,9 +3229,9 @@ impl Fermi2dBlitSink for UnifiedFermi2dSink<'_> {
             self.land_dirty_for_2d_blit(op, bus)?;
             self.sink_2d.blit_2d(op, bus)
         };
-        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Ok(mut d) = self.skipped.diag.lock() {
-            d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(ns);
+        if let Some(t) = t0 {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.blit2d_ns = self.blit2d_ns.saturating_add(ns);
         }
         res
     }
@@ -2961,6 +3252,8 @@ struct FlushBeforeComputeSink<'a> {
     sink_3d: &'a RefCell<&'a mut VkMaxwell3dSink>,
     inner: &'a mut VkKeplerComputeSink,
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
+    timing_enabled: bool,
+    compute_ns: u64,
 }
 
 impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
@@ -2969,7 +3262,7 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t0 = Instant::now();
+        let t0 = self.timing_enabled.then(Instant::now);
         let _ = self.land_handle;
         let handled = self
             .sink_3d
@@ -2981,9 +3274,9 @@ impl KeplerComputeSink for FlushBeforeComputeSink<'_> {
         } else {
             self.inner.dispatch(snapshot, bus)
         };
-        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        if let Ok(mut d) = self.skipped.diag.lock() {
-            d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(ns);
+        if let Some(t) = t0 {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.compute_ns = self.compute_ns.saturating_add(ns);
         }
         res
     }
@@ -3020,6 +3313,8 @@ struct CliMaxwellGpuBackend {
     trace_recorder: Option<SharedLiveTraceRecorder>,
     nvdrv_state_weak: Option<std::sync::Weak<Mutex<NvDrvState>>>,
     next_work_seq: u64,
+    perf_timing_enabled: bool,
+    bus_scratch: CliBusScratch,
 }
 
 /// Resolves `path` to `(resolved_path, containment_key)` by canonicalizing the deepest existing
@@ -3276,6 +3571,8 @@ impl CliMaxwellGpuBackend {
             trace_recorder,
             nvdrv_state_weak: None,
             next_work_seq: 0,
+            perf_timing_enabled,
+            bus_scratch: CliBusScratch::default(),
         })
     }
 
@@ -3345,7 +3642,10 @@ impl CliMaxwellGpuBackend {
             turing_ctx,
             qmd_sched,
         )
-        .map(Box::new)
+        .map(|mut exec| {
+            exec.set_timing_enabled(self.perf_timing_enabled);
+            Box::new(exec)
+        })
         .map_err(|_| NvResult::InvalidState)
     }
 }
@@ -3384,7 +3684,7 @@ impl CliMaxwellGpuBackend {
                 syncpoints,
                 gpu_time_ns,
                 land_handle: self.land_handle.clone(),
-                scratch: RefCell::new(CliBusScratch::default()),
+                scratch: RefCell::new(std::mem::take(&mut self.bus_scratch)),
             },
             recorder: self.trace_recorder.as_ref(),
         };
@@ -3392,26 +3692,33 @@ impl CliMaxwellGpuBackend {
             diag: &self.diag,
             live: self.live_control.as_deref(),
         };
+        let timing_enabled = self.perf_timing_enabled;
         let t_gpfifo = Instant::now();
-        let outcome = {
+        let (outcome, sink3d_ns, compute_ns, blit2d_ns) = {
             let sink_3d_cell = RefCell::new(&mut self.sink_3d);
             let mut sink_3d = SharedMaxwell3dSink {
                 sink: &sink_3d_cell,
                 skipped: &skipped,
+                timing_enabled,
+                sink3d_ns: 0,
             };
             let mut sink_compute = FlushBeforeComputeSink {
                 skipped: &skipped,
                 sink_3d: &sink_3d_cell,
                 inner: &mut self.sink_compute,
                 land_handle: self.land_handle.as_ref(),
+                timing_enabled,
+                compute_ns: 0,
             };
             let mut sink_2d = UnifiedFermi2dSink {
                 skipped: &skipped,
                 sink_3d: &sink_3d_cell,
                 sink_2d: &mut self.sink_2d,
                 land_handle: self.land_handle.as_ref(),
+                timing_enabled,
+                blit2d_ns: 0,
             };
-            match what {
+            let res = match what {
                 ChannelRun::Submit(work_seq, entries) => executor
                     .submit_gpfifo_with_all_sinks(
                         work_seq,
@@ -3429,8 +3736,10 @@ impl CliMaxwellGpuBackend {
                     &mut sink_compute,
                     &mut sink_2d,
                 ),
-            }
+            };
+            (res, sink_3d.sink3d_ns, sink_compute.compute_ns, sink_2d.blit2d_ns)
         };
+        self.bus_scratch = bus.inner.scratch.into_inner();
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let flush_res = self.sink_3d.flush_pending_async_msgs();
         match outcome {
@@ -3443,6 +3752,9 @@ impl CliMaxwellGpuBackend {
                         self.sink_2d.last_vk_error(),
                     );
                     if let Ok(mut d) = self.diag.lock() {
+                        d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                        d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(compute_ns);
+                        d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                         d.record_err(label);
                         d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                     }
@@ -3454,6 +3766,9 @@ impl CliMaxwellGpuBackend {
                 if let Ok(mut d) = self.diag.lock() {
                     d.perf_timing.gpfifo_ns = d.perf_timing.gpfifo_ns.saturating_add(gpfifo_ns);
                     d.perf_timing.gpfifo_calls = d.perf_timing.gpfifo_calls.saturating_add(1);
+                    d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                    d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(compute_ns);
+                    d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                     d.record_ok(stats);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }
@@ -3471,6 +3786,9 @@ impl CliMaxwellGpuBackend {
                     )
                 );
                 if let Ok(mut d) = self.diag.lock() {
+                    d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
+                    d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(compute_ns);
+                    d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                     d.record_err(label);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }

@@ -1141,6 +1141,24 @@ impl MaxwellComputeEngine {
         Ok(())
     }
 
+    /// Returns `true` when `dispatch` may trigger a compute launch (used to avoid per-register
+    /// timer syscalls on pure state writes).
+    #[inline]
+    #[must_use]
+    pub const fn method_may_dispatch(dispatch: EngineMethodDispatch) -> bool {
+        if matches!(dispatch.class, MaxwellEngineClass::AmpereCompute) {
+            dispatch.method >= maxwell_compute_reg::MACRO_REGISTERS_START
+                || matches!(
+                    dispatch.method,
+                    maxwell_compute_reg::LOAD_INLINE_QMD_DATA_LAST
+                        | maxwell_compute_reg::SEND_SIGNALING_PCAS_B
+                        | maxwell_compute_reg::SEND_SIGNALING_PCAS2_B
+                )
+        } else {
+            should_dispatch_compute(dispatch.method, dispatch.argument)
+        }
+    }
+
     /// Processes a forwarded [`EngineMethodDispatch`] for class `0xB1C0` or `0xC7C0`, decoding the
     /// 256-byte QMD from `bus` (or inline QMD `0x107` / Turing MME64 `>= 0xE00` in Ampere mode)
     /// and invoking `sink.dispatch`.

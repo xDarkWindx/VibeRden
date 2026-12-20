@@ -994,7 +994,7 @@ struct NvHostAsGpuState {
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
     mapping_generation: AtomicU64,
-    cached_view: Mutex<Option<(u64, u64, Option<u64>, Arc<BTreeMap<u64, ResolvedGpuMapping>>)>>,
+    cached_view: Mutex<Option<(u64, u64, Option<u64>, Arc<[(u64, ResolvedGpuMapping)]>)>>,
 }
 
 impl Clone for NvHostAsGpuState {
@@ -1322,7 +1322,7 @@ struct ResolvedGpuMapping {
 /// can execute GPU pushbuffers outside `KernelLock` and `Mutex<NvDrvState>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnedNvGpuAsView {
-    mappings: Option<Arc<BTreeMap<u64, ResolvedGpuMapping>>>,
+    mappings: Option<Arc<[(u64, ResolvedGpuMapping)]>>,
     mapping_generation: u64,
     syncpoint_shim_va: Option<u64>,
 }
@@ -1339,7 +1339,10 @@ impl OwnedNvGpuAsView {
         if let Some((_, n)) = self.translate_gpu_va(va, len as u64) {
             return Some((usize::try_from(n).ok()?, true));
         }
-        let next = maps.range(va..end).next().map_or(end, |(&base, _)| base);
+        let idx = maps.partition_point(|&(base, _)| base < va);
+        let next = maps
+            .get(idx)
+            .map_or(end, |&(base, _)| base.min(end));
         Some((usize::try_from(next.checked_sub(va)?).ok()?, false))
     }
 
@@ -1365,6 +1368,20 @@ impl OwnedNvGpuAsView {
         self.mapping_generation
     }
 
+    /// Resolves the full contiguous GMMU mapping entry `(map_va, map_size, map_guest_va)` covering `gpu_va`.
+    #[inline]
+    #[must_use]
+    pub fn translate_gpu_va_span(&self, gpu_va: u64) -> Option<(u64, u64, GuestVAddr)> {
+        let mappings = self.mappings.as_ref()?;
+        let idx = mappings.partition_point(|&(map_va, _)| map_va <= gpu_va);
+        let &(map_va, mapping) = mappings.get(idx.checked_sub(1)?)?;
+        let offset_in_map = gpu_va.checked_sub(map_va)?;
+        if offset_in_map >= mapping.size {
+            return None;
+        }
+        Some((map_va, mapping.size, GuestVAddr::new(mapping.guest_va)))
+    }
+
     /// Resolves a contiguous guest virtual address chunk starting at `gpu_va` (up to `len` bytes).
     ///
     /// Identical fail-closed contract to [`NvGpuAsView::translate_gpu_va`].
@@ -1374,15 +1391,11 @@ impl OwnedNvGpuAsView {
             return None;
         }
         let _ = gpu_va.checked_add(len)?;
-        let mappings = self.mappings.as_ref()?;
-        let (&map_va, mapping) = mappings.range(..=gpu_va).next_back()?;
+        let (map_va, map_size, map_guest_va) = self.translate_gpu_va_span(gpu_va)?;
         let offset_in_map = gpu_va.checked_sub(map_va)?;
-        if offset_in_map >= mapping.size {
-            return None;
-        }
-        let avail = mapping.size.checked_sub(offset_in_map)?;
+        let avail = map_size.checked_sub(offset_in_map)?;
         let chunk_len = avail.min(len);
-        let guest_addr = mapping.guest_va.checked_add(offset_in_map)?;
+        let guest_addr = map_guest_va.get().checked_add(offset_in_map)?;
         let _ = guest_addr.checked_add(chunk_len)?;
         Some((GuestVAddr::new(guest_addr), chunk_len))
     }
@@ -5272,7 +5285,9 @@ impl NvDrvState {
                 }
             }
         }
-        let arc = Arc::new(mappings);
+        let arc: Arc<[(u64, ResolvedGpuMapping)]> = Arc::from(
+            mappings.into_iter().collect::<Vec<(u64, ResolvedGpuMapping)>>(),
+        );
         if let Ok(mut guard) = as_gpu.cached_view.lock() {
             *guard = Some((global_gen, as_gen, syncpoint_shim_va, Arc::clone(&arc)));
         }

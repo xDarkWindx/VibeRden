@@ -8483,7 +8483,27 @@ struct CachedDrawPreamblePayload {
     fs_bytecode: Arc<[u8]>,
     fs_digest: Option<ShaderBytecodeDigest>,
     vertex_layout: Maxwell3dVertexLayout,
+    stream_attr_ends: [u64; 32],
     blend_states: Vec<BlendState>,
+}
+
+fn compute_stream_attr_ends(
+    vertex_layout: &Maxwell3dVertexLayout,
+) -> Result<[u64; 32], GpuExecError> {
+    let mut ends = [0u64; 32];
+    for attr in &vertex_layout.attributes {
+        let attr_end = u64::from(attr.offset)
+            .checked_add(u64::from(attr.format.byte_size()))
+            .ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_vertex_attribute_overflow",
+            ))?;
+        if let Ok(idx) = usize::try_from(attr.binding)
+            && let Some(slot) = ends.get_mut(idx)
+        {
+            *slot = (*slot).max(attr_end);
+        }
+    }
+    Ok(ends)
 }
 
 enum ResidentDrawInputs {
@@ -17639,11 +17659,65 @@ fn scan_max_index_slice(
     }
 }
 
+#[derive(Clone, Copy)]
+struct GeomEpochSnapshot {
+    cur_gmmu: Option<u64>,
+    cur_host: Option<u64>,
+    cur_global: Option<u64>,
+    cur_armed: Option<u64>,
+}
+
+impl GeomEpochSnapshot {
+    #[inline]
+    fn capture(bus: &dyn GpuMemoryBus) -> Self {
+        let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
+        Self {
+            cur_gmmu,
+            cur_host,
+            cur_global: bus.global_write_epoch(),
+            cur_armed: bus.armed_invalidation_epoch(),
+        }
+    }
+}
+
+struct VbBindMemo {
+    gpu_va: u64,
+    entry_len: u64,
+    content_id: u64,
+    rel_off: u64,
+    geom_cache_gen: u64,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    global_write_epoch: u64,
+    armed_invalidation_epoch: Option<u64>,
+    region_epochs: RegionEpochs,
+}
+
+struct IbBindMemo {
+    gpu_va: u64,
+    entry_len: u64,
+    content_id: u64,
+    rel_off: u64,
+    start_byte: u64,
+    slice_bytes: u64,
+    format_bytes: u8,
+    restart: bool,
+    max_idx: Option<u32>,
+    geom_cache_gen: u64,
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    global_write_epoch: u64,
+    armed_invalidation_epoch: Option<u64>,
+    region_epochs: RegionEpochs,
+}
+
 struct GeomBufferEntry {
     byte_len: usize,
     content_id: u64,
     global_write_epoch: u64,
+    armed_invalidation_epoch: Option<u64>,
     region_write_epoch: u64,
+    region_epochs: RegionEpochs,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
@@ -17668,6 +17742,9 @@ struct GeomBufferCache {
     budget: CacheBudget,
     seq: u64,
     next_id: u64,
+    mutation_gen: u64,
+    vb_memo: Box<[Option<VbBindMemo>; 32]>,
+    ib_memo: Option<IbBindMemo>,
     pending_updates: Vec<ResidentSsboUpdate>,
 }
 
@@ -17682,6 +17759,9 @@ impl Default for GeomBufferCache {
             budget: CacheBudget::buffers_from_device_local(0),
             seq: 0,
             next_id: 0,
+            mutation_gen: 0,
+            vb_memo: Box::new(std::array::from_fn(|_| None)),
+            ib_memo: None,
             pending_updates: Vec::new(),
         }
     }
@@ -17731,6 +17811,7 @@ impl GeomBufferCache {
                 break;
             };
             if let Some(removed) = self.entries.remove(&victim_base) {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
@@ -17741,26 +17822,120 @@ impl GeomBufferCache {
         }
     }
 
+    #[inline]
+    fn try_get_vb_memo(
+        &mut self,
+        binding: usize,
+        gpu_va: u64,
+        len: u64,
+        epochs: GeomEpochSnapshot,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.cur_gmmu, epochs.cur_global) else {
+            return None;
+        };
+        let memo = self.vb_memo.get_mut(binding)?.as_mut()?;
+        if memo.gpu_va != gpu_va
+            || memo.geom_cache_gen != self.mutation_gen
+            || memo.rel_off.saturating_add(len) > memo.entry_len
+            || memo.gmmu_gen != cur_gmmu
+            || memo.host_epoch != epochs.cur_host
+        {
+            return None;
+        }
+        let coherent = memo.global_write_epoch == cur_global
+            || (memo.armed_invalidation_epoch.is_some()
+                && memo.armed_invalidation_epoch == epochs.cur_armed)
+            || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+        if !coherent {
+            return None;
+        }
+        memo.global_write_epoch = cur_global;
+        if memo.armed_invalidation_epoch.is_some() {
+            memo.armed_invalidation_epoch = epochs.cur_armed;
+        }
+        Some((memo.content_id, memo.rel_off))
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "validates cached index buffer binding memo against current draw and epoch snapshot"
+    )]
+    fn try_get_ib_memo(
+        &mut self,
+        gpu_va: u64,
+        clamped_len: u64,
+        start_byte: u64,
+        slice_bytes: u64,
+        format_bytes: u8,
+        restart: bool,
+        epochs: GeomEpochSnapshot,
+        has_dirty_ssbos: bool,
+        bus: &dyn GpuMemoryBus,
+    ) -> Option<(u64, u64, Option<u32>)> {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.cur_gmmu, epochs.cur_global) else {
+            return None;
+        };
+        if has_dirty_ssbos && self.dirty_ssbos.overlaps_va(gpu_va, clamped_len) {
+            return None;
+        }
+        let memo = self.ib_memo.as_mut()?;
+        if memo.gpu_va != gpu_va
+            || memo.start_byte != start_byte
+            || memo.slice_bytes != slice_bytes
+            || memo.format_bytes != format_bytes
+            || memo.restart != restart
+            || memo.geom_cache_gen != self.mutation_gen
+            || memo.rel_off.saturating_add(clamped_len) > memo.entry_len
+            || memo.gmmu_gen != cur_gmmu
+            || memo.host_epoch != epochs.cur_host
+        {
+            return None;
+        }
+        let coherent = memo.global_write_epoch == cur_global
+            || (memo.armed_invalidation_epoch.is_some()
+                && memo.armed_invalidation_epoch == epochs.cur_armed)
+            || (!memo.region_epochs.is_empty() && memo.region_epochs.is_valid(bus));
+        if !coherent {
+            return None;
+        }
+        memo.global_write_epoch = cur_global;
+        if memo.armed_invalidation_epoch.is_some() {
+            memo.armed_invalidation_epoch = epochs.cur_armed;
+        }
+        Some((memo.content_id, memo.rel_off, memo.max_idx))
+    }
+
     /// Looks up `(gpu_va, len)` in already-resident GPU geometry buffers. Returns `Ok(None)` if not
     /// resident (caller reads inline and calls [`Self::observe_inline`]).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hoisted epoch snapshot, dirty-ssbo hint, and optional memo slot avoid repeated lookups per draw"
+    )]
     fn try_get_resident(
         &mut self,
         gpu_va: u64,
         len: u64,
         index_scan: Option<(u64, u64, Maxwell3dIndexType, bool)>,
+        epochs: GeomEpochSnapshot,
+        has_dirty_ssbos: bool,
+        vb_memo_slot: Option<usize>,
+        ib_memo_fmt: Option<u8>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Option<(u64, u64, Option<Option<u32>>)>, GpuExecError> {
         if gpu_va == 0
             || len == 0
             || len > GEOM_CACHE_MAX_SINGLE_BYTES
-            || self.dirty_ssbos.overlaps_va(gpu_va, len)
+            || (has_dirty_ssbos && self.dirty_ssbos.overlaps_va(gpu_va, len))
         {
             return Ok(None);
         }
-        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
-        let (Some(cur_gmmu), Some(cur_global)) = (cur_gmmu_opt, bus.global_write_epoch()) else {
+        let (Some(cur_gmmu), Some(cur_global)) = (epochs.cur_gmmu, epochs.cur_global) else {
             return Ok(None);
         };
+        let cur_host = epochs.cur_host;
+        let cur_armed = epochs.cur_armed;
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
 
@@ -17770,7 +17945,9 @@ impl GeomBufferCache {
         let rel_off = gpu_va.saturating_sub(entry_base);
         let mut evict_volatile = false;
         let mut evict_unmapped = false;
+        let mut mutated_entry = false;
         let mut hit_res: Option<(u64, u64, Option<Option<u32>>)> = None;
+        let mut memo_meta: Option<(u64, u64, Option<u64>, RegionEpochs)> = None;
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
             let mut same_map =
@@ -17787,8 +17964,16 @@ impl GeomBufferCache {
                 entry.host_mapping_epoch = cur_host;
                 same_map = true;
             }
-            let mut valid = same_map && entry.global_write_epoch == cur_global;
+            let mut valid = same_map
+                && (entry.global_write_epoch == cur_global
+                    || (entry.armed_invalidation_epoch.is_some()
+                        && entry.armed_invalidation_epoch == cur_armed)
+                    || (!entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus)));
             if valid {
+                entry.global_write_epoch = cur_global;
+                if entry.armed_invalidation_epoch.is_some() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
                 entry.volatile_strikes = 0;
             }
             if !valid && same_map {
@@ -17800,6 +17985,10 @@ impl GeomBufferCache {
                     .unwrap_or(cur_global);
                 if cur_reg == entry.region_write_epoch {
                     entry.global_write_epoch = cur_global;
+                    if entry.armed_invalidation_epoch.is_some() {
+                        entry.armed_invalidation_epoch = cur_armed;
+                    }
+                    let _ = entry.region_epochs.refresh_in_place(bus);
                     entry.volatile_strikes = 0;
                     valid = true;
                 } else if !entry.page_stamps.is_empty() {
@@ -17808,6 +17997,12 @@ impl GeomBufferCache {
                         if dirty_pages.is_empty() {
                             entry.global_write_epoch = cur_global;
                             entry.region_write_epoch = cur_reg;
+                            if entry.armed_invalidation_epoch.is_some() {
+                                entry.armed_invalidation_epoch = cur_armed;
+                            }
+                            if !entry.region_epochs.refresh_in_place(bus) {
+                                entry.region_epochs = RegionEpochs::capture(bus, &entry.page_stamps);
+                            }
                             entry.volatile_strikes = 0;
                             valid = true;
                         } else {
@@ -17868,6 +18063,7 @@ impl GeomBufferCache {
                                         }
                                         if !spans.is_empty() {
                                             let mut ok = true;
+                                            let pre_arm_armed = bus.armed_invalidation_epoch();
                                             let mut new_stamps: Vec<(PageIndex, ContentEpoch)> =
                                                 Vec::new();
                                             for &(s, e) in &spans {
@@ -17885,6 +18081,11 @@ impl GeomBufferCache {
                                                     }
                                                 }
                                             }
+                                            let pre_patch_regions = if ok {
+                                                RegionEpochs::capture(bus, &entry.page_stamps)
+                                            } else {
+                                                RegionEpochs::None
+                                            };
                                             let mut patches: Vec<(u64, Vec<u8>)> =
                                                 Vec::with_capacity(spans.len());
                                             if ok {
@@ -17928,8 +18129,11 @@ impl GeomBufferCache {
                                                     );
                                                 }
                                                 entry.global_write_epoch = new_global;
+                                                entry.armed_invalidation_epoch = pre_arm_armed;
                                                 entry.region_write_epoch = new_reg;
+                                                entry.region_epochs = pre_patch_regions;
                                                 entry.max_index_cache.clear();
+                                                mutated_entry = true;
                                                 patched = true;
                                                 valid = true;
                                             }
@@ -17937,11 +18141,13 @@ impl GeomBufferCache {
                                     }
                                 }
                                 if !patched {
+                                    let pre_arm_armed = bus.armed_invalidation_epoch();
                                     let new_stamps = bus
                                         .arm_ro_gpu_range(base, full_len_bl)
                                         .ok()
                                         .flatten()
                                         .unwrap_or_default();
+                                    let pre_read_regions = RegionEpochs::capture(bus, &new_stamps);
                                     let refreshed =
                                         read_bounded_gpu_buffer(base, entry_len_u64, bus)?;
                                     let new_global =
@@ -17953,10 +18159,14 @@ impl GeomBufferCache {
                                         content_id: entry.content_id,
                                         patches: vec![(0, refreshed)],
                                     });
+                                    entry.armed_invalidation_epoch =
+                                        (!new_stamps.is_empty()).then_some(pre_arm_armed).flatten();
                                     entry.page_stamps = new_stamps;
                                     entry.global_write_epoch = new_global;
                                     entry.region_write_epoch = new_reg;
+                                    entry.region_epochs = pre_read_regions;
                                     entry.max_index_cache.clear();
+                                    mutated_entry = true;
                                     valid = true;
                                 }
                             }
@@ -18000,13 +18210,64 @@ impl GeomBufferCache {
                     }
                 });
                 hit_res = Some((entry.content_id, rel_off, max_idx_opt));
+                if vb_memo_slot.is_some() || ib_memo_fmt.is_some() {
+                    memo_meta = Some((
+                        entry_len_u64,
+                        entry.global_write_epoch,
+                        entry.armed_invalidation_epoch,
+                        entry.region_epochs.clone(),
+                    ));
+                }
             }
         }
+        if mutated_entry {
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
+        }
         if let Some(res) = hit_res {
+            if let Some((entry_len, entry_global, entry_armed, entry_regions)) = memo_meta {
+                if let Some(slot_idx) = vb_memo_slot
+                    && let Some(slot) = self.vb_memo.get_mut(slot_idx)
+                {
+                    *slot = Some(VbBindMemo {
+                        gpu_va,
+                        entry_len,
+                        content_id: res.0,
+                        rel_off: res.1,
+                        geom_cache_gen: self.mutation_gen,
+                        gmmu_gen: cur_gmmu,
+                        host_epoch: cur_host,
+                        global_write_epoch: entry_global,
+                        armed_invalidation_epoch: entry_armed,
+                        region_epochs: entry_regions,
+                    });
+                } else if let Some(format_bytes) = ib_memo_fmt
+                    && let (Some((start_byte, slice_bytes, _, restart)), Some(max_idx)) =
+                        (index_scan, res.2)
+                {
+                    self.ib_memo = Some(IbBindMemo {
+                        gpu_va,
+                        entry_len,
+                        content_id: res.0,
+                        rel_off: res.1,
+                        start_byte,
+                        slice_bytes,
+                        format_bytes,
+                        restart,
+                        max_idx,
+                        geom_cache_gen: self.mutation_gen,
+                        gmmu_gen: cur_gmmu,
+                        host_epoch: cur_host,
+                        global_write_epoch: entry_global,
+                        armed_invalidation_epoch: entry_armed,
+                        region_epochs: entry_regions,
+                    });
+                }
+            }
             return Ok(Some(res));
         }
         if evict_volatile || evict_unmapped {
             if let Some(removed) = self.entries.remove(&entry_base) {
+                self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
@@ -18098,6 +18359,7 @@ impl GeomBufferCache {
             cur_reg
         };
         if let Some(old) = self.entries.remove(&gpu_va) {
+            self.mutation_gen = self.mutation_gen.wrapping_add(1);
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
@@ -18110,6 +18372,11 @@ impl GeomBufferCache {
             .ok()
             .flatten()
             .unwrap_or_default();
+        let region_epochs = RegionEpochs::capture(bus, &page_stamps);
+        let armed_invalidation_epoch = (!page_stamps.is_empty()
+            && bus.global_write_epoch() == Some(cur_global))
+        .then(|| bus.armed_invalidation_epoch())
+        .flatten();
         let mut max_index_cache = FxHashMap::default();
         if let Some((start_byte, slice_bytes, idx_type, restart, val)) = index_scan {
             let fmt_b = match idx_type {
@@ -18126,13 +18393,16 @@ impl GeomBufferCache {
             host_cached: false,
         });
         self.total_bytes = self.total_bytes.saturating_add(promote_len);
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
         self.entries.insert(
             gpu_va,
             GeomBufferEntry {
                 byte_len,
                 content_id,
                 global_write_epoch: cur_global,
+                armed_invalidation_epoch,
                 region_write_epoch: promote_reg,
+                region_epochs,
                 gmmu_mapping_gen: cur_gmmu,
                 host_mapping_epoch: cur_host,
                 page_stamps,
@@ -22603,12 +22873,15 @@ fn fetch_draw_vertex_buffers(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "populates recycled vertex buffer scratch vectors to eliminate per-draw heap allocs"
+    reason = "populates recycled vertex buffer scratch vectors using precomputed attr ends and per-slot bind memo"
 )]
 fn fetch_draw_vertex_buffers_cached_into(
     vertex_layout: &Maxwell3dVertexLayout,
+    precomputed_attr_ends: Option<&[u64; 32]>,
     cmd: &Maxwell3dDrawSnapshot,
     vertex_end: u64,
+    epochs: GeomEpochSnapshot,
+    has_dirty_ssbos: bool,
     geom_cache: &mut GeomBufferCache,
     ssbo_cache: &mut SsboContentCache,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
@@ -22620,17 +22893,48 @@ fn fetch_draw_vertex_buffers_cached_into(
     let instance_end = u64::from(cmd.base_instance).saturating_add(u64::from(cmd.instance_count));
     vertex_buffers.clear();
     resident_vbs.clear();
+    if vertex_layout.streams.is_empty() {
+        return Ok(());
+    }
+    let fallback_ends;
+    let attr_ends: &[u64; 32] = if let Some(ends) = precomputed_attr_ends {
+        ends
+    } else {
+        fallback_ends = compute_stream_attr_ends(vertex_layout)?;
+        &fallback_ends
+    };
+    // Build an O(1) binding -> stream index table on the stack to eliminate O(S^2) `.iter().find()`.
+    let mut stream_idx_by_binding = [u8::MAX; 32];
+    for (i, s) in cmd.vertex_streams.iter().enumerate() {
+        if let Ok(i_u8) = u8::try_from(i)
+            && let Some(slot) = stream_idx_by_binding.get_mut(usize::from(s.index))
+        {
+            *slot = i_u8;
+        }
+    }
     for stream_layout in &vertex_layout.streams {
-        let stream = cmd
-            .vertex_streams
-            .iter()
-            .find(|s| u32::from(s.index) == stream_layout.binding)
+        let binding_usize = usize::try_from(stream_layout.binding).ok();
+        let stream = binding_usize
+            .and_then(|b| stream_idx_by_binding.get(b).copied())
+            .filter(|&i| i != u8::MAX)
+            .and_then(|i| cmd.vertex_streams.get(usize::from(i)))
+            .or_else(|| {
+                cmd.vertex_streams
+                    .iter()
+                    .find(|s| u32::from(s.index) == stream_layout.binding)
+            })
             .ok_or(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_vertex_stream",
             })?;
-        let attr_end = stream_max_attr_end(vertex_layout, stream_layout.binding).ok_or(
-            GpuExecError::InvalidSurface("maxwell3d_vertex_attribute_overflow"),
-        )?;
+        let attr_end = if let Some(b) = binding_usize
+            && let Some(&end) = attr_ends.get(b)
+        {
+            end
+        } else {
+            stream_max_attr_end(vertex_layout, stream_layout.binding).ok_or(
+                GpuExecError::InvalidSurface("maxwell3d_vertex_attribute_overflow"),
+            )?
+        };
         let elements = match stream_layout.input_rate {
             Maxwell3dVertexInputRate::Vertex => vertex_end,
             Maxwell3dVertexInputRate::Instance => instance_end,
@@ -22643,18 +22947,34 @@ fn fetch_draw_vertex_buffers_cached_into(
             .max(1);
         let len = needed.min(stream.range.len().get());
         if allow_resident {
-            if let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb(
-                stream.gpu_va.get(),
-                len,
-                dirty_surfaces,
-                bus,
-            ) {
+            let stream_va = stream.gpu_va.get();
+            let may_overlap_dirty =
+                has_dirty_ssbos && geom_cache.dirty_ssbos.overlaps_va(stream_va, len);
+            if may_overlap_dirty
+                && let Some((cid, rel_off)) =
+                    ssbo_cache.try_bind_dirty_ssbo_as_vb(stream_va, len, dirty_surfaces, bus)
+            {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
-            if let Some((cid, rel_off, _)) =
-                geom_cache.try_get_resident(stream.gpu_va.get(), len, None, bus)?
+            if !may_overlap_dirty
+                && let Some(b) = binding_usize
+                && let Some((cid, rel_off)) =
+                    geom_cache.try_get_vb_memo(b, stream_va, len, epochs, bus)
             {
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                continue;
+            }
+            if let Some((cid, rel_off, _)) = geom_cache.try_get_resident(
+                stream_va,
+                len,
+                None,
+                epochs,
+                may_overlap_dirty,
+                binding_usize,
+                None,
+                bus,
+            )? {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
@@ -22678,6 +22998,8 @@ fn fetch_draw_vertex_buffers_cached_into(
 
 fn resolve_worker_draw_kind_cached(
     cmd: &Maxwell3dDrawSnapshot,
+    epochs: GeomEpochSnapshot,
+    has_dirty_ssbos: bool,
     geom_cache: &mut GeomBufferCache,
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
@@ -22719,30 +23041,56 @@ fn resolve_worker_draw_kind_cached(
             .unwrap_or(0)
         })
     };
-    if allow_resident
-        && (ib.format_bytes == 2 || ib.format_bytes == 4)
-        && ib.count > 0
-        && needed <= clamped_len
-        && let Some((cid, rel_off, Some(max_idx))) = geom_cache.try_get_resident(
+    if allow_resident && (ib.format_bytes == 2 || ib.format_bytes == 4) && ib.count > 0 && needed <= clamped_len {
+        if let Some((cid, rel_off, max_idx)) = geom_cache.try_get_ib_memo(
+            ib.gpu_va.get(),
+            clamped_len,
+            start_byte,
+            slice_bytes,
+            ib.format_bytes,
+            restart,
+            epochs,
+            has_dirty_ssbos,
+            bus,
+        ) {
+            let vertex_end = vertex_end_from_max(max_idx);
+            return Ok((
+                WorkerDrawKind::Indexed {
+                    indices: Vec::new(),
+                    index_type,
+                    index_count: ib.count,
+                    first_index: ib.first,
+                    vertex_offset: cmd.base_vertex,
+                },
+                Some((cid, rel_off.saturating_add(start_byte), slice_bytes)),
+                Some(max_idx),
+                vertex_end,
+            ));
+        }
+        if let Some((cid, rel_off, Some(max_idx))) = geom_cache.try_get_resident(
             ib.gpu_va.get(),
             clamped_len,
             Some((start_byte, slice_bytes, index_type, restart)),
+            epochs,
+            has_dirty_ssbos,
+            None,
+            Some(ib.format_bytes),
             bus,
-        )?
-    {
-        let vertex_end = vertex_end_from_max(max_idx);
-        return Ok((
-            WorkerDrawKind::Indexed {
-                indices: Vec::new(),
-                index_type,
-                index_count: ib.count,
-                first_index: ib.first,
-                vertex_offset: cmd.base_vertex,
-            },
-            Some((cid, rel_off.saturating_add(start_byte), slice_bytes)),
-            Some(max_idx),
-            vertex_end,
-        ));
+        )? {
+            let vertex_end = vertex_end_from_max(max_idx);
+            return Ok((
+                WorkerDrawKind::Indexed {
+                    indices: Vec::new(),
+                    index_type,
+                    index_count: ib.count,
+                    first_index: ib.first,
+                    vertex_offset: cmd.base_vertex,
+                },
+                Some((cid, rel_off.saturating_add(start_byte), slice_bytes)),
+                Some(max_idx),
+                vertex_end,
+            ));
+        }
     }
     // For volatile streaming index rings (or uncacheable formats), read ONLY the drawn
     // `[start_byte .. clamped_len]` slice and emit `first_index = 0` so draws deep into a
@@ -24037,25 +24385,34 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
-        let (vs_key_ref, vs_tr_ref, fs_key_ref, fs_tr_ref, vertex_layout_ref): (
+        let (vs_key_ref, vs_tr_ref, fs_key_ref, fs_tr_ref, vertex_layout_ref, precomputed_attr_ends): (
             Option<&ShaderCacheKey>,
             &TranslateResult,
             Option<&ShaderCacheKey>,
             &TranslateResult,
             &Maxwell3dVertexLayout,
+            Option<&[u64; 32]>,
         ) = match &inputs {
             ResidentDrawInputs::Owned {
                 vs: (vk, vt, _, _),
                 fs: (fk, ft, _, _),
                 vertex_layout,
                 ..
-            } => (vk.as_ref(), vt.as_ref(), fk.as_ref(), ft.as_ref(), vertex_layout),
+            } => (
+                vk.as_ref(),
+                vt.as_ref(),
+                fk.as_ref(),
+                ft.as_ref(),
+                vertex_layout,
+                None,
+            ),
             ResidentDrawInputs::Cached { payload, .. } => (
                 payload.vs_key.as_ref(),
                 payload.vs_tr.as_ref(),
                 payload.fs_key.as_ref(),
                 payload.fs_tr.as_ref(),
                 &payload.vertex_layout,
+                Some(&payload.stream_attr_ends),
             ),
         };
         let need_depth =
@@ -25864,8 +26221,12 @@ impl VkMaxwell3dSink {
 
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
+        let geom_epochs = GeomEpochSnapshot::capture(bus);
+        let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
             cmd,
+            geom_epochs,
+            has_dirty_ssbos_geom,
             &mut self.geom_buffer_cache,
             allow_resident_geom,
             bus,
@@ -25874,8 +26235,11 @@ impl VkMaxwell3dSink {
         let mut resident_vbs = std::mem::take(&mut self.scratch_resident_vbs);
         fetch_draw_vertex_buffers_cached_into(
             vertex_layout_ref,
+            precomputed_attr_ends,
             cmd,
             vertex_end,
+            geom_epochs,
+            has_dirty_ssbos_geom,
             &mut self.geom_buffer_cache,
             &mut self.ssbo_content_cache,
             Some(&self.dirty_surfaces),
@@ -27560,6 +27924,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 let sh_device_caps_synced = sh_mru.device_caps_synced;
                 let sh_demote = sh_mru.demote;
                 let sh_dual_src_supported = sh_mru.dual_src_supported;
+                let stream_attr_ends = compute_stream_attr_ends(&vertex_layout)?;
                 let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
                     && let Some(p) = Arc::get_mut(&mut arc)
                 {
@@ -27571,6 +27936,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     p.fs_tr = fs_tr;
                     p.fs_bytecode = fs_bytecode;
                     p.fs_digest = fs_digest;
+                    p.stream_attr_ends = stream_attr_ends;
                     std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
                     self.scratch_vertex_layout = vertex_layout;
                     std::mem::swap(&mut p.blend_states, &mut blend_states);
@@ -27587,6 +27953,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         fs_bytecode,
                         fs_digest,
                         vertex_layout,
+                        stream_attr_ends,
                         blend_states,
                     })
                 };

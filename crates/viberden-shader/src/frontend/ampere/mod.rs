@@ -10,6 +10,7 @@ mod lower_int;
 mod lower_io;
 mod lower_mem;
 mod lower_tex;
+mod structurize;
 
 pub use decode::{
     AMPERE_INSN_BYTES, AmpereGuard, AmpereInsn, AmpereOpInfo, AmpereOpKind, HalfOperand, Operand,

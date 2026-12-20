@@ -54,6 +54,7 @@ impl CbufOrigin {
 }
 
 /// Per-block register/uniform-register origin gen/kill summary for inter-block dataflow.
+#[derive(Default)]
 pub(super) struct BlockOriginSummary {
     pub(super) gen_regs: BTreeMap<u8, CbufOrigin>,
     pub(super) gen_uregs: BTreeMap<u8, CbufOrigin>,
@@ -357,16 +358,22 @@ impl<'a> AmpereLowerCtx<'a> {
         }
     }
 
-    pub(super) fn init_cfg_entry_locals(&mut self, pc_local: LocalId, loop_header: BlockId) {
+    pub(super) fn init_cfg_entry_locals(
+        &mut self,
+        pc_local: Option<LocalId>,
+        first_block: BlockId,
+    ) {
         let zero = self.const_u32(0);
         let f_val = self.const_bool(false);
-        self.emit(
-            None,
-            Inst::StoreLocal {
-                local: pc_local,
-                value: zero,
-            },
-        );
+        if let Some(pc_local) = pc_local {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: zero,
+                },
+            );
+        }
         for local in self.reg_locals.into_iter().flatten() {
             self.emit(None, Inst::StoreLocal { local, value: zero });
         }
@@ -391,7 +398,7 @@ impl<'a> AmpereLowerCtx<'a> {
                 },
             );
         }
-        self.emit(None, Inst::Branch(loop_header));
+        self.emit(None, Inst::Branch(first_block));
     }
 
     fn ensure_reg_local(&mut self, idx: usize) -> LocalId {

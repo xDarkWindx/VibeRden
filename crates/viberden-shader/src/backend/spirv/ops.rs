@@ -136,6 +136,7 @@ pub(super) const OP_SWITCH: u16 = 251;
 pub(super) const OP_KILL: u16 = 252;
 pub(super) const OP_RETURN: u16 = 253;
 pub(super) const OP_RETURN_VALUE: u16 = 254;
+pub(super) const OP_UNREACHABLE: u16 = 255;
 pub(super) const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 pub(super) const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 pub(super) const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;

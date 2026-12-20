@@ -12,6 +12,7 @@ use crate::frontend::ampere::jump_table::IndirectBranch;
 use crate::frontend::ampere::lower::{
     AmpereLowerCtx, AmpereLowerOutput, BlockOriginSummary, CbufOrigin,
 };
+use crate::frontend::ampere::structurize::{emit_structured_program, try_structurize_cfg};
 use crate::header::MaxwellHeader;
 use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
 
@@ -23,7 +24,7 @@ type CallStack = Vec<usize>;
 type StateKey = (usize, BarrierMap, CallStack);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CfgTerm {
+pub(super) enum CfgTerm {
     Jump(u32),
     Branch {
         guard: AmpereGuard,
@@ -49,11 +50,11 @@ enum CfgTerm {
     },
 }
 
-struct CfgBlock {
-    body: Vec<AmpereInsn>,
-    term: CfgTerm,
+pub(super) struct CfgBlock {
+    pub(super) body: Vec<AmpereInsn>,
+    pub(super) term: CfgTerm,
     indirect: Vec<(u32, u32)>,
-    control_insns: u32,
+    pub(super) control_insns: u32,
 }
 
 /// Returns `true` when `insns` requires the general structured CFG lowering path rather than the
@@ -620,7 +621,7 @@ fn build_cfg(
     Ok(out)
 }
 
-type BlockOriginSnapshot = (BTreeMap<u8, CbufOrigin>, BTreeMap<u8, CbufOrigin>);
+pub(super) type BlockOriginSnapshot = (BTreeMap<u8, CbufOrigin>, BTreeMap<u8, CbufOrigin>);
 
 fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> BlockOriginSnapshot {
     let mut out_r = entry.0.clone();
@@ -740,16 +741,24 @@ pub(super) fn lower_general_cfg(
         &mut budget,
     )?;
 
+    let structured = try_structurize_cfg(&cfg_blocks);
     let empty_origins: Vec<BlockOriginSnapshot> = vec![Default::default(); cfg_blocks.len()];
-    let (probe_out, summaries, origin_missing) =
-        emit_cfg_program(header, &cfg_blocks, config, &empty_origins, true)?;
+    let (probe_out, summaries, origin_missing) = if let Some(ref ast) = structured {
+        emit_structured_program(header, &cfg_blocks, ast, config, &empty_origins, true)?
+    } else {
+        emit_cfg_program(header, &cfg_blocks, config, &empty_origins, true)?
+    };
 
     if !origin_missing {
         return Ok(probe_out);
     }
 
     let propagated = propagate_block_origins(&cfg_blocks, &summaries);
-    let (final_out, _, _) = emit_cfg_program(header, &cfg_blocks, config, &propagated, false)?;
+    let (final_out, _, _) = if let Some(ref ast) = structured {
+        emit_structured_program(header, &cfg_blocks, ast, config, &propagated, false)?
+    } else {
+        emit_cfg_program(header, &cfg_blocks, config, &propagated, false)?
+    };
     Ok(final_out)
 }
 
@@ -863,7 +872,7 @@ fn emit_cfg_program(
 
     // Populate entry block last so only touched locals are initialized.
     ctx.cur_block = entry_block;
-    ctx.init_cfg_entry_locals(pc_local, loop_header);
+    ctx.init_cfg_entry_locals(Some(pc_local), loop_header);
 
     let origin_missing = ctx.origin_missing;
     let unknown_opcodes_mitigated = ctx.unknown_mitigated;

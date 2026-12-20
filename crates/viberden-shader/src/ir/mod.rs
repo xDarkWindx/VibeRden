@@ -625,6 +625,12 @@ pub enum Inst {
         merge_block: BlockId,
         continue_block: BlockId,
     },
+    /// Structured unconditional loop header (`OpLoopMerge` + `OpBranch`; block terminator).
+    LoopBranch {
+        body_block: BlockId,
+        merge_block: BlockId,
+        continue_block: BlockId,
+    },
     /// Structured multi-way switch (`OpSelectionMerge` + `OpSwitch`; block terminator).
     Switch {
         selector: ValueId,
@@ -634,6 +640,8 @@ pub enum Inst {
     },
     /// Function return (block terminator).
     Return,
+    /// Unreachable block terminator (`OpUnreachable`).
+    Unreachable,
     /// Global SSBO load (`LDG`, Model `(a)` resolved to cbuf base + dynamic byte offset).
     /// `access_bytes` is the real guest width (`1` for U8/S8, `2` for U16/S16, `4` for B32/lane).
     LoadGlobalU32 {
@@ -743,8 +751,10 @@ impl Inst {
                 | Self::Branch(_)
                 | Self::CondBranch { .. }
                 | Self::LoopCondBranch { .. }
+                | Self::LoopBranch { .. }
                 | Self::Switch { .. }
                 | Self::Return
+                | Self::Unreachable
         )
     }
 }

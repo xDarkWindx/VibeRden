@@ -90,6 +90,7 @@ const OP_SWITCH: u16 = 251;
 const OP_KILL: u16 = 252;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
+const OP_UNREACHABLE: u16 = 255;
 const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
 const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 const OP_GROUP_NON_UNIFORM_ALL_EQUAL: u16 = 336;
@@ -193,7 +194,13 @@ fn result_id_offset(opcode: u16) -> Option<usize> {
 fn is_terminator(opcode: u16) -> bool {
     matches!(
         opcode,
-        OP_BRANCH | OP_BRANCH_CONDITIONAL | OP_SWITCH | OP_KILL | OP_RETURN | OP_RETURN_VALUE
+        OP_BRANCH
+            | OP_BRANCH_CONDITIONAL
+            | OP_SWITCH
+            | OP_KILL
+            | OP_RETURN
+            | OP_RETURN_VALUE
+            | OP_UNREACHABLE
     )
 }
 

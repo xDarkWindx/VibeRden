@@ -19,7 +19,7 @@ use crate::backend::spirv::ops::{
     OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IS_HELPER_INVOCATION_EXT,
     OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN,
     OP_SELECT, OP_SELECTION_MERGE, OP_SHIFT_RIGHT_LOGICAL, OP_STORE, OP_SWITCH, OP_UGREATER_THAN,
-    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, push_op,
+    OP_UGREATER_THAN_EQUAL, OP_ULESS_THAN, OP_UNREACHABLE, push_op,
 };
 use crate::backend::spirv::types::{SpvCapabilities, SpvTypeKey};
 use crate::contract::{AlphaTestFunc, ColorOutputType, ShaderError, ShaderStage};
@@ -353,6 +353,9 @@ pub(super) fn emit_terminator_inst(
                 push_op(&mut b.body, OP_RETURN, &[]);
             }
         }
+        Inst::Unreachable => {
+            push_op(&mut b.body, OP_UNREACHABLE, &[]);
+        }
         Inst::Branch(target) => {
             let lbl = block_labels
                 .get(&target)
@@ -425,6 +428,35 @@ pub(super) fn emit_terminator_inst(
                     })?;
             push_op(&mut b.body, OP_LOOP_MERGE, &[ml, cl, 0]);
             push_op(&mut b.body, OP_BRANCH_CONDITIONAL, &[lc, bl, ml]);
+        }
+        Inst::LoopBranch {
+            body_block,
+            merge_block,
+            continue_block,
+        } => {
+            let bl = block_labels
+                .get(&body_block)
+                .copied()
+                .ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing loop body label",
+                })?;
+            let ml = block_labels
+                .get(&merge_block)
+                .copied()
+                .ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing loop merge label",
+                })?;
+            let cl = block_labels
+                .get(&continue_block)
+                .copied()
+                .ok_or(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "missing loop continue label",
+                })?;
+            push_op(&mut b.body, OP_LOOP_MERGE, &[ml, cl, 0]);
+            push_op(&mut b.body, OP_BRANCH, &[bl]);
         }
         _ => return emit_switch_terminator(b, inst, block_labels, val_map),
     }

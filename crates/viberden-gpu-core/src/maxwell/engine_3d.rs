@@ -2070,12 +2070,21 @@ impl Maxwell3dEngine {
                 limit: MAX_MACRO_PARAMS,
             });
         }
-        self.macro_params.extend_from_slice(words);
         if !ends_packet {
+            self.macro_params.extend_from_slice(words);
             return Ok(true);
         }
+        if out.is_empty() {
+            self.in_flight_fast_draw_count = 0;
+            self.in_flight_fast_draw = None;
+        }
         self.fast_draw_capture = true;
-        let res = self.finish_macro_dispatch(last_pos, channel, macro_method, bus, out);
+        let res = if self.macro_params.is_empty() {
+            self.finish_macro_dispatch_with_params(last_pos, channel, macro_method, words, bus, out)
+        } else {
+            self.macro_params.extend_from_slice(words);
+            self.finish_macro_dispatch(last_pos, channel, macro_method, bus, out)
+        };
         self.fast_draw_capture = false;
         res?;
         Ok(true)
@@ -2197,8 +2206,24 @@ impl Maxwell3dEngine {
         bus: Option<&mut dyn GpuMemoryBus>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
-        self.pending_macro = None;
         let mut params = std::mem::take(&mut self.macro_params);
+        let res =
+            self.finish_macro_dispatch_with_params(pos, channel, macro_method, &params, bus, out);
+        params.clear();
+        self.macro_params = params;
+        res
+    }
+
+    fn finish_macro_dispatch_with_params(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        macro_method: u16,
+        params: &[u32],
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        self.pending_macro = None;
         let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
@@ -2227,7 +2252,7 @@ impl Maxwell3dEngine {
                     .execute_snapshot(
                         snap,
                         macro_index,
-                        &params,
+                        params,
                         &mut provisional_view,
                         bus,
                         &mut emitted,
@@ -2240,19 +2265,16 @@ impl Maxwell3dEngine {
                 ))
             }
         } else {
-            let mut provisional_view =
-                FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
             self.mme
-                .execute_macro_with_registers(
+                .execute_macro_for_engine(
                     macro_index,
-                    &params,
-                    &mut provisional_view,
+                    params,
+                    &self.regs,
+                    &mut self.provisional_scratch,
                     &mut emitted,
                 )
                 .map_err(MaxwellFrontError::from)
         };
-        params.clear();
-        self.macro_params = params;
         if let Err(err) = exec_res {
             self.macro_emitted_scratch = emitted;
             return Err(err);
@@ -2299,9 +2321,6 @@ impl Maxwell3dEngine {
                 }
                 continue;
             }
-            if let Some(entry) = self.regs.save_undo(m) {
-                reg_undo.push(entry);
-            }
             match m {
                 maxwell3d_reg::FALCON_FIRMWARE_CALL4 => {
                     if let Some(entry) = self.regs.save_undo(maxwell3d_reg::SHADOW_SCRATCH_BASE) {
@@ -2335,15 +2354,30 @@ impl Maxwell3dEngine {
                 _ => {}
             }
             let prev_out_len = out.len();
-            if let Err(err) = self.apply_non_macro_method(
-                pos,
-                channel,
-                m,
-                item.arg,
-                out,
-                Some(&mut cb_undo),
-                Some(&mut rt_undo),
-            ) {
+            let step_res = (|| -> Result<(), MaxwellFrontError> {
+                let next_shadow_control = if m == MAXWELL_3D_SHADOW_RAM_CONTROL {
+                    Some(ShadowRamControl::decode(item.arg)?)
+                } else {
+                    None
+                };
+                let (entry, resolved) = self.regs.save_undo_and_write_resolved(m, item.arg)?;
+                reg_undo.push(entry);
+                if let Some(ctrl) = next_shadow_control {
+                    self.regs.set_shadow_control(ctrl);
+                    self.regs
+                        .write_shadow_direct(MAXWELL_3D_SHADOW_RAM_CONTROL, item.arg);
+                }
+                self.apply_side_effects_and_triggers(
+                    pos,
+                    channel,
+                    m,
+                    resolved,
+                    out,
+                    Some(&mut cb_undo),
+                    Some(&mut rt_undo),
+                )
+            })();
+            if let Err(err) = step_res {
                 self.regs.restore_undo_with_draw_gen(
                     &reg_undo,
                     prev_shadow_ctrl,

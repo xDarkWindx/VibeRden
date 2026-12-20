@@ -148,9 +148,9 @@ impl<const WORDS: usize> DirtyMask<WORDS> {
     }
 }
 
-fn bit_mask_u64(index: usize) -> u64 {
+const fn bit_mask_u64(index: usize) -> u64 {
     let [low_byte, ..] = index.to_le_bytes();
-    1_u64.wrapping_shl(u32::from(low_byte))
+    1_u64.wrapping_shl(low_byte as u32)
 }
 
 /// Single saved register slot for lightweight atomic macro rollback.
@@ -162,40 +162,71 @@ pub struct RegUndoEntry {
     pub(crate) was_dirty: bool,
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "const bitset builder checks word_idx < MAXWELL_3D_DIRTY_WORDS before indexing"
+)]
+const fn set_mask_bit(mask: &mut [u64; MAXWELL_3D_DIRTY_WORDS], idx: usize) {
+    let word_idx = idx >> 6;
+    if word_idx < MAXWELL_3D_DIRTY_WORDS {
+        mask[word_idx] |= bit_mask_u64(idx);
+    }
+}
+
+const fn set_mask_range(
+    mask: &mut [u64; MAXWELL_3D_DIRTY_WORDS],
+    start: usize,
+    end_inclusive: usize,
+) {
+    let mut i = start;
+    while i <= end_inclusive {
+        set_mask_bit(mask, i);
+        i = i.wrapping_add(1);
+    }
+}
+
+const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
+    let mut mask = [0_u64; MAXWELL_3D_DIRTY_WORDS];
+    set_mask_bit(&mut mask, 0x0044); // WAIT_FOR_IDLE
+    set_mask_range(&mut mask, 0x008E, 0x008F); // AMPERE_INDEX_BUFFER_SIZE_{A,B}
+    set_mask_bit(&mut mask, 0x00B2); // SYNC_INFO
+    set_mask_range(&mut mask, 0x0141, 0x0142); // SET_ROOT_TABLE_{SELECTOR,DATA}
+    set_mask_range(&mut mask, 0x035D, 0x035E); // VERTEX_BUFFER_{FIRST,COUNT}
+    set_mask_range(&mut mask, 0x0360, 0x0364); // CLEAR_COLOR[0..4], CLEAR_DEPTH
+    set_mask_bit(&mut mask, 0x0368); // CLEAR_STENCIL
+    set_mask_bit(&mut mask, 0x0378); // FRAGMENT_BARRIER
+    set_mask_bit(&mut mask, 0x03DF); // TILED_CACHE_BARRIER
+    set_mask_bit(&mut mask, 0x043E); // CLEAR_CONTROL
+    set_mask_range(&mut mask, 0x0485, 0x0486); // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
+    set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
+    set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
+    set_mask_range(&mut mask, 0x05F2, 0x05F8); // INDEX_BUFFER_*
+    set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL
+    set_mask_bit(&mut mask, 0x065C); // TOPOLOGY_OVERRIDE
+    set_mask_bit(&mut mask, 0x0674); // CLEAR_SURFACE
+    set_mask_range(&mut mask, 0x06C0, 0x06C3); // REPORT_SEMAPHORE_*
+    set_mask_bit(&mut mask, 0x08C4); // FALCON_FIRMWARE_CALL4
+    set_mask_range(&mut mask, 0x08E0, 0x08F3); // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
+    set_mask_bit(&mut mask, 0x0904); // BIND_GROUPS[0].CONSTANT_BUFFER
+    set_mask_bit(&mut mask, 0x090C); // BIND_GROUPS[1].CONSTANT_BUFFER
+    set_mask_bit(&mut mask, 0x0914); // BIND_GROUPS[2].CONSTANT_BUFFER
+    set_mask_bit(&mut mask, 0x091C); // BIND_GROUPS[3].CONSTANT_BUFFER
+    set_mask_bit(&mut mask, 0x0924); // BIND_GROUPS[4].CONSTANT_BUFFER
+    set_mask_range(&mut mask, 0x0D00, 0x0D7F); // SHADOW_SCRATCH[0..128]
+    mask
+}
+
+static DRAW_VOLATILE_MASK: [u64; MAXWELL_3D_DIRTY_WORDS] = build_draw_volatile_mask();
+
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
 /// explicitly on the draw-state cache fast path).
-#[inline]
-const fn is_draw_volatile_reg(idx: usize) -> bool {
-    matches!(
-        idx,
-        0x0044 // WAIT_FOR_IDLE
-            | 0x008E..=0x008F // AMPERE_INDEX_BUFFER_SIZE_{A,B}
-            | 0x00B2 // SYNC_INFO
-            | 0x0141..=0x0142 // SET_ROOT_TABLE_{SELECTOR,DATA}
-            | 0x035D..=0x035E // VERTEX_BUFFER_{FIRST,COUNT}
-            | 0x0360..=0x0364 // CLEAR_COLOR[0..4], CLEAR_DEPTH
-            | 0x0368 // CLEAR_STENCIL
-            | 0x0378 // FRAGMENT_BARRIER
-            | 0x03DF // TILED_CACHE_BARRIER
-            | 0x043E // CLEAR_CONTROL
-            | 0x0485..=0x0486 // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
-            | 0x050D..=0x050E // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
-            | 0x0585..=0x0586 // DRAW_{END,BEGIN}
-            | 0x05F2..=0x05F8 // INDEX_BUFFER_*
-            | 0x0652 // PRIMITIVE_TOPOLOGY_CONTROL
-            | 0x065C // TOPOLOGY_OVERRIDE
-            | 0x0674 // CLEAR_SURFACE
-            | 0x06C0..=0x06C3 // REPORT_SEMAPHORE_*
-            | 0x08C4 // FALCON_FIRMWARE_CALL4
-            | 0x08E0..=0x08F3 // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
-            | 0x0904
-            | 0x090C
-            | 0x0914
-            | 0x091C
-            | 0x0924 // BIND_GROUPS[0..5].CONSTANT_BUFFER
-            | 0x0D00..=0x0D7F // SHADOW_SCRATCH[0..128]
-    )
+#[inline(always)]
+fn is_draw_volatile_reg(idx: usize) -> bool {
+    let word_idx = idx.wrapping_shr(6);
+    DRAW_VOLATILE_MASK
+        .get(word_idx)
+        .is_some_and(|&w| (w & bit_mask_u64(idx)) != 0)
 }
 
 /// Pure Maxwell engine register bank with shadow RAM, dirty bitmask, and change generation.
@@ -385,6 +416,18 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         method: u16,
         arg: u32,
     ) -> Result<RegUndoEntry, MaxwellFrontError> {
+        let (entry, _) = self.save_undo_and_write_resolved(method, arg)?;
+        Ok(entry)
+    }
+
+    /// Saves a [`RegUndoEntry`], writes `arg` to `method`, and returns both the undo entry and
+    /// the resolved active register value in a single indexed lookup.
+    #[inline]
+    pub(crate) fn save_undo_and_write_resolved(
+        &mut self,
+        method: u16,
+        arg: u32,
+    ) -> Result<(RegUndoEntry, u32), MaxwellFrontError> {
         let idx = usize::from(method);
         let Some(shadow_slot) = self.shadow.get_mut(idx) else {
             return Err(MaxwellFrontError::InvalidEngineConfig(
@@ -415,12 +458,15 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
             }
         }
-        Ok(RegUndoEntry {
-            idx,
-            reg: prev_reg,
-            shadow: prev_shadow,
-            was_dirty,
-        })
+        Ok((
+            RegUndoEntry {
+                idx,
+                reg: prev_reg,
+                shadow: prev_shadow,
+                was_dirty,
+            },
+            resolved,
+        ))
     }
 
     /// Writes `value` directly to `regs[method]` bypassing shadow RAM control, marking dirty and
@@ -711,6 +757,8 @@ impl<'a> FastMaxwell3dProvisionalView<'a> {
 }
 
 impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
+    const PROVISIONAL_ONLY_FOR_READS: bool = true;
+
     #[inline]
     fn read_reg(&mut self, method: u16) -> u32 {
         self.scratch.read_reg(self.bank, method)

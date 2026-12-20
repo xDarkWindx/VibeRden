@@ -126,6 +126,10 @@ pub struct MmeEmittedMethod {
 
 /// Transactional Maxwell 3D register file backing MME `Read` and `Send` provisional writes.
 pub trait MmeRegisterFile {
+    /// When `true`, `write_provisional` is observable only by `read_reg` within the same macro
+    /// execution, so compiled macros containing no `Read` instructions may skip it.
+    const PROVISIONAL_ONLY_FOR_READS: bool = false;
+
     /// Reads the current 12-bit Maxwell 3D register value, observing provisional writes.
     fn read_reg(&mut self, method: u16) -> u32;
     /// Records a provisional register write (and register-visible side effects) emitted by `Send`.
@@ -134,6 +138,26 @@ pub trait MmeRegisterFile {
     fn commit(&mut self);
     /// Discards provisional writes after a macro execution fault.
     fn rollback(&mut self);
+}
+
+struct NoopMmeRegisterFile;
+
+impl MmeRegisterFile for NoopMmeRegisterFile {
+    const PROVISIONAL_ONLY_FOR_READS: bool = true;
+
+    #[inline(always)]
+    fn read_reg(&mut self, _method: u16) -> u32 {
+        0
+    }
+
+    #[inline(always)]
+    fn write_provisional(&mut self, _method: u16, _arg: u32) {}
+
+    #[inline(always)]
+    fn commit(&mut self) {}
+
+    #[inline(always)]
+    fn rollback(&mut self) {}
 }
 
 /// Returns `true` for Maxwell 3D registers participating in the four mirrored in-macro side effects.
@@ -185,6 +209,8 @@ impl<F: FnMut(u16) -> u32> ProvisionalRegOverlay<F> {
 }
 
 impl<F: FnMut(u16) -> u32> MmeRegisterFile for ProvisionalRegOverlay<F> {
+    const PROVISIONAL_ONLY_FOR_READS: bool = true;
+
     fn read_reg(&mut self, method: u16) -> u32 {
         if let Some(&value) = self.overrides.get(&method) {
             if !is_mirrored_special_reg(method) {
@@ -309,6 +335,64 @@ impl fmt::Display for MmeError {
 
 impl std::error::Error for MmeError {}
 
+const MAX_COMPILED_MACRO_SPAN: usize = 256;
+
+#[derive(Debug, Clone, Copy)]
+enum StraightEmit {
+    Const { method: u16, arg: u32 },
+    Param { method: u16, param_idx: u16 },
+}
+
+#[derive(Debug, Clone)]
+struct StraightTemplate {
+    step_count: u32,
+    min_params: usize,
+    emits: Box<[StraightEmit]>,
+}
+
+const OP_KIND_ALU_BASE: u8 = 0; // 0..=12 match Maxwell ALU ops directly
+const OP_KIND_ADD_IMM: u8 = 16;
+const OP_KIND_EXTRACT_INSERT: u8 = 17;
+const OP_KIND_EXTRACT_SHL_IMM: u8 = 18;
+const OP_KIND_EXTRACT_SHL_REG: u8 = 19;
+const OP_KIND_READ: u8 = 20;
+const OP_KIND_BRANCH: u8 = 21;
+const OP_KIND_NOP: u8 = 22;
+const OP_KIND_SET_METHOD_CONST: u8 = 23;
+const OP_KIND_SET_METHOD_SEND_PARAM: u8 = 24;
+const OP_KIND_SET_METHOD_SEND_IMM: u8 = 25;
+const OP_KIND_SEND_REG: u8 = 26;
+const OP_KIND_SEND_IMM: u8 = 27;
+const OP_KIND_FETCH_PARAM: u8 = 28;
+const OP_KIND_FETCH_AND_SEND_REG: u8 = 29;
+
+#[derive(Debug, Clone, Copy)]
+struct PredecodedMmeInsn {
+    kind: u8,
+    res_op: u8,
+    dst: u8,
+    src_a: u8,
+    src_b: u8,
+    bf_src: u8,
+    bf_dst: u8,
+    is_exit: bool,
+    arg_word: u32,
+}
+
+#[derive(Debug, Clone)]
+struct FastVmMacro {
+    insns: Box<[PredecodedMmeInsn]>,
+    entry_rel: usize,
+    reads_registers: bool,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledMmeMacro {
+    Straight(Box<StraightTemplate>),
+    FastVm(Box<FastVmMacro>),
+    Fallback,
+}
+
 /// Pure Maxwell 3D (`0xB197`) MME instruction RAM, macro table, and deterministic interpreter.
 #[derive(Debug, Clone)]
 pub struct MaxwellMmeState {
@@ -317,6 +401,7 @@ pub struct MaxwellMmeState {
     code_ram: Box<[u32]>,
     loaded_words: usize,
     positions: [Option<u32>; MME_MACRO_COUNT],
+    compiled: Box<[Option<CompiledMmeMacro>]>,
     instruction_ptr: usize,
     start_address_ptr: usize,
 }
@@ -331,9 +416,16 @@ impl MaxwellMmeState {
             code_ram: vec![0_u32; MME_CODE_WORDS].into_boxed_slice(),
             loaded_words: 0,
             positions: [None; MME_MACRO_COUNT],
+            compiled: vec![None; MME_MACRO_COUNT].into_boxed_slice(),
             instruction_ptr: 0,
             start_address_ptr: 0,
         })
+    }
+
+    fn invalidate_compiled_all(&mut self) {
+        for slot in &mut self.compiled {
+            *slot = None;
+        }
     }
 
     /// Returns the active MME execution limits.
@@ -383,9 +475,13 @@ impl MaxwellMmeState {
         let Some(slot) = self.code_ram.get_mut(self.instruction_ptr) else {
             return Err(MmeError::InstructionRamOutOfBounds(self.instruction_ptr));
         };
+        let changed = *slot != arg;
         *slot = arg;
         self.instruction_ptr = self.instruction_ptr.saturating_add(1);
         self.loaded_words = self.loaded_words.max(self.instruction_ptr);
+        if changed {
+            self.invalidate_compiled_all();
+        }
         Ok(())
     }
 
@@ -409,6 +505,9 @@ impl MaxwellMmeState {
             return Err(MmeError::InstructionRamOutOfBounds(start));
         }
         *slot = Some(arg);
+        if let Some(c) = self.compiled.get_mut(self.start_address_ptr) {
+            *c = None;
+        }
         self.start_address_ptr = self.start_address_ptr.saturating_add(1);
         let needed_words = start.saturating_add(1);
         self.loaded_words = self.loaded_words.max(needed_words);
@@ -452,6 +551,7 @@ impl MaxwellMmeState {
         }
         self.loaded_words = macro_ram.len();
         self.positions = next_positions;
+        self.invalidate_compiled_all();
         self.instruction_ptr = 0;
         self.start_address_ptr = 0;
         Ok(())
@@ -538,6 +638,63 @@ impl MaxwellMmeState {
         }
     }
 
+    /// Hot-path macro entry point for [`super::Maxwell3dEngine`]: skips constructing
+    /// [`super::reg_file::FastMaxwell3dProvisionalView`] (and resetting `ProvisionalRegScratch`)
+    /// whenever the compiled macro contains no `Read` instructions.
+    pub(crate) fn execute_macro_for_engine(
+        &mut self,
+        macro_index: usize,
+        params: &[u32],
+        bank: &super::RegisterBank<
+            { super::MAXWELL_3D_REG_COUNT },
+            { super::MAXWELL_3D_DIRTY_WORDS },
+        >,
+        scratch: &mut super::reg_file::ProvisionalRegScratch,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<(), MmeError> {
+        if self.macro_needs_register_reads(macro_index)? {
+            let mut provisional_view =
+                super::reg_file::FastMaxwell3dProvisionalView::new(bank, scratch);
+            self.execute_macro_with_registers(macro_index, params, &mut provisional_view, out)
+        } else {
+            let mut noop = NoopMmeRegisterFile;
+            self.execute_macro_with_registers(macro_index, params, &mut noop, out)
+        }
+    }
+
+    fn macro_needs_register_reads(&mut self, macro_index: usize) -> Result<bool, MmeError> {
+        let Some(slot) = self.positions.get(macro_index) else {
+            let idx = u16::try_from(macro_index).unwrap_or(u16::MAX);
+            return Err(MmeError::MacroIndexOutOfBounds(idx));
+        };
+        let Some(start_word) = *slot else {
+            return Err(MmeError::MacroNotLoaded(macro_index));
+        };
+        self.ensure_compiled(macro_index, start_word);
+        match self.compiled.get(macro_index).and_then(Option::as_ref) {
+            Some(CompiledMmeMacro::Straight(_)) => Ok(false),
+            Some(CompiledMmeMacro::FastVm(vm)) => Ok(vm.reads_registers),
+            Some(CompiledMmeMacro::Fallback) | None => Ok(true),
+        }
+    }
+
+    fn ensure_compiled(&mut self, macro_index: usize, start_word: u32) {
+        if self
+            .compiled
+            .get(macro_index)
+            .is_some_and(Option::is_some)
+        {
+            return;
+        }
+        let compiled = usize::try_from(start_word)
+            .ok()
+            .filter(|&pc| pc < MME_CODE_WORDS)
+            .map_or(CompiledMmeMacro::Fallback, |pc| compile_mme32_macro(&self.code_ram, pc));
+        if let Some(slot) = self.compiled.get_mut(macro_index) {
+            *slot = Some(compiled);
+        }
+    }
+
     fn execute_macro_inner<R: MmeRegisterFile>(
         &mut self,
         macro_index: usize,
@@ -552,6 +709,63 @@ impl MaxwellMmeState {
         let Some(start_word) = *slot else {
             return Err(MmeError::MacroNotLoaded(macro_index));
         };
+        if params.is_empty() {
+            return Err(MmeError::ParameterUnderflow);
+        }
+        self.ensure_compiled(macro_index, start_word);
+        if let Some(compiled) = self.compiled.get(macro_index).and_then(Option::as_ref) {
+            match compiled {
+                CompiledMmeMacro::Straight(t)
+                    if params.len() >= t.min_params
+                        && t.step_count <= self.limits.max_steps
+                        && t.emits.len() <= self.limits.max_emitted_methods =>
+                {
+                    out.reserve(t.emits.len());
+                    for &emit in &t.emits {
+                        let (method, arg) = match emit {
+                            StraightEmit::Const { method, arg } => (method, arg),
+                            StraightEmit::Param { method, param_idx } => (
+                                method,
+                                params.get(usize::from(param_idx)).copied().unwrap_or(0),
+                            ),
+                        };
+                        out.push(MmeEmittedMethod { method, arg });
+                        if !R::PROVISIONAL_ONLY_FOR_READS {
+                            regs.write_provisional(method, arg);
+                        }
+                    }
+                    self.counters.steps_executed = self
+                        .counters
+                        .steps_executed
+                        .saturating_add(u64::from(t.step_count));
+                    self.counters.methods_emitted = self
+                        .counters
+                        .methods_emitted
+                        .saturating_add(u64::try_from(t.emits.len()).unwrap_or(u64::MAX));
+                    return Ok(());
+                }
+                CompiledMmeMacro::Straight(_) => {}
+                CompiledMmeMacro::FastVm(vm) => {
+                    let (steps, emitted, res) =
+                        if !vm.reads_registers && R::PROVISIONAL_ONLY_FOR_READS {
+                            let mut noop = NoopMmeRegisterFile;
+                            run_fast_vm(vm, self.limits, params, &mut noop, out)
+                        } else {
+                            run_fast_vm(vm, self.limits, params, regs, out)
+                        };
+                    self.counters.steps_executed = self
+                        .counters
+                        .steps_executed
+                        .saturating_add(u64::from(steps));
+                    self.counters.methods_emitted = self
+                        .counters
+                        .methods_emitted
+                        .saturating_add(u64::try_from(emitted).unwrap_or(u64::MAX));
+                    return res;
+                }
+                CompiledMmeMacro::Fallback => {}
+            }
+        }
         let Some(&first_param) = params.first() else {
             return Err(MmeError::ParameterUnderflow);
         };
@@ -580,6 +794,766 @@ impl MaxwellMmeState {
             .methods_emitted
             .saturating_add(u64::try_from(exec.methods_emitted).unwrap_or(u64::MAX));
         run_res
+    }
+}
+
+fn compile_mme32_macro(code_ram: &[u32], start_pc: usize) -> CompiledMmeMacro {
+    let mut worklist: Vec<(usize, bool)> = Vec::with_capacity(32);
+    let mut visited_normal: Vec<usize> = Vec::with_capacity(32);
+    let mut visited_delay: Vec<usize> = Vec::with_capacity(16);
+    worklist.push((start_pc, false));
+    let mut min_pc = start_pc;
+    let mut max_pc = start_pc;
+    let mut reads_registers = false;
+    let mut has_branch = false;
+
+    while let Some((pc, is_delay_slot)) = worklist.pop() {
+        if pc >= MME_CODE_WORDS {
+            return CompiledMmeMacro::Fallback;
+        }
+        let seen = if is_delay_slot {
+            &mut visited_delay
+        } else {
+            &mut visited_normal
+        };
+        if seen.contains(&pc) {
+            continue;
+        }
+        seen.push(pc);
+        min_pc = min_pc.min(pc);
+        max_pc = max_pc.max(pc);
+        if max_pc.saturating_sub(min_pc) >= MAX_COMPILED_MACRO_SPAN {
+            return CompiledMmeMacro::Fallback;
+        }
+        let Some(&word) = code_ram.get(pc) else {
+            return CompiledMmeMacro::Fallback;
+        };
+        let op = u8_low(word & 0x7);
+        let is_exit = (word.wrapping_shr(7) & 1) != 0;
+        match op {
+            0 => {
+                let alu_op = u8_low(word.wrapping_shr(17) & 0x1F);
+                if !matches!(alu_op, 0..=3 | 8..=12) {
+                    return CompiledMmeMacro::Fallback;
+                }
+            }
+            1..=4 => {}
+            5 => {
+                reads_registers = true;
+            }
+            7 => {
+                if is_delay_slot {
+                    return CompiledMmeMacro::Fallback;
+                }
+                has_branch = true;
+                let Ok(target) = compute_branch_target(pc, sign_extend_imm18(word)) else {
+                    return CompiledMmeMacro::Fallback;
+                };
+                let annul = (word.wrapping_shr(5) & 1) != 0;
+                let next_pc = pc.saturating_add(1);
+                worklist.push((target, false));
+                if !annul || is_exit {
+                    worklist.push((next_pc, true));
+                }
+                if !is_exit {
+                    worklist.push((next_pc, false));
+                }
+                continue;
+            }
+            _ => return CompiledMmeMacro::Fallback,
+        }
+        if !is_delay_slot {
+            let next_pc = pc.saturating_add(1);
+            if is_exit {
+                worklist.push((next_pc, true));
+            } else {
+                worklist.push((next_pc, false));
+            }
+        }
+    }
+
+    let span = max_pc.saturating_sub(min_pc).saturating_add(1);
+    let mut insns = Vec::with_capacity(span);
+    for rel in 0..span {
+        let abs_pc = min_pc.saturating_add(rel);
+        let word = code_ram.get(abs_pc).copied().unwrap_or(0);
+        let op = u8_low(word & 0x7);
+        let res_op = u8_low(word.wrapping_shr(4) & 0x7);
+        let is_exit = (word.wrapping_shr(7) & 1) != 0;
+        let dst = u8_low(word.wrapping_shr(8) & 0x7);
+        let src_a = u8_low(word.wrapping_shr(11) & 0x7);
+        let src_b = u8_low(word.wrapping_shr(14) & 0x7);
+        let bf_src = u8_low(word.wrapping_shr(17) & 0x1F);
+        let bf_dst = u8_low(word.wrapping_shr(27) & 0x1F);
+        let (kind, arg_word) = match op {
+            0 => {
+                let alu_op = u8_low(word.wrapping_shr(17) & 0x1F);
+                (OP_KIND_ALU_BASE.wrapping_add(alu_op), 0)
+            }
+            1 => {
+                let imm = sign_extend_imm18_u32(word);
+                let fused = match res_op {
+                    0 => OP_KIND_FETCH_PARAM,
+                    1 if dst == 0 => OP_KIND_NOP,
+                    2 if src_a == 0 && dst == 0 => OP_KIND_SET_METHOD_CONST,
+                    3 if imm == 0 => OP_KIND_FETCH_AND_SEND_REG,
+                    4 if dst == 0 && imm == 0 => OP_KIND_SEND_REG,
+                    4 if dst == 0 && src_a == 0 => OP_KIND_SEND_IMM,
+                    6 if src_a == 0 && dst == 0 => OP_KIND_SET_METHOD_SEND_PARAM,
+                    7 if src_a == 0 && dst == 0 => OP_KIND_SET_METHOD_SEND_IMM,
+                    _ => OP_KIND_ADD_IMM,
+                };
+                (fused, imm)
+            }
+            2 => (
+                OP_KIND_EXTRACT_INSERT,
+                bitfield_mask(word.wrapping_shr(22) & 0x1F),
+            ),
+            3 => (
+                OP_KIND_EXTRACT_SHL_IMM,
+                bitfield_mask(word.wrapping_shr(22) & 0x1F),
+            ),
+            4 => (
+                OP_KIND_EXTRACT_SHL_REG,
+                bitfield_mask(word.wrapping_shr(22) & 0x1F),
+            ),
+            5 => (OP_KIND_READ, sign_extend_imm18_u32(word)),
+            7 => {
+                let flags = u8_low(word.wrapping_shr(4) & 0x3);
+                let target_abs = compute_branch_target(abs_pc, sign_extend_imm18(word))
+                    .unwrap_or(abs_pc);
+                let target_rel = target_abs.saturating_sub(min_pc);
+                let target_u32 = u32::try_from(target_rel).unwrap_or(0);
+                // Store branch flags (`bit 0 = cond_not_zero`, `bit 1 = annul`) in `res_op`.
+                insns.push(PredecodedMmeInsn {
+                    kind: OP_KIND_BRANCH,
+                    res_op: flags,
+                    dst,
+                    src_a,
+                    src_b,
+                    bf_src: 0,
+                    bf_dst: 0,
+                    is_exit,
+                    arg_word: target_u32,
+                });
+                continue;
+            }
+            _ => (OP_KIND_NOP, 0),
+        };
+        insns.push(PredecodedMmeInsn {
+            kind,
+            res_op,
+            dst,
+            src_a,
+            src_b,
+            bf_src,
+            bf_dst,
+            is_exit,
+            arg_word,
+        });
+    }
+
+    let entry_rel = start_pc.saturating_sub(min_pc);
+    if !has_branch
+        && !reads_registers
+        && let Some(straight) = try_compile_straight_template(&insns, entry_rel)
+    {
+        return CompiledMmeMacro::Straight(Box::new(straight));
+    }
+
+    CompiledMmeMacro::FastVm(Box::new(FastVmMacro {
+        insns: insns.into_boxed_slice(),
+        entry_rel,
+        reads_registers,
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SymVal {
+    Const(u32),
+    Param(u16),
+    Dynamic,
+}
+
+fn try_compile_straight_template(
+    insns: &[PredecodedMmeInsn],
+    entry_rel: usize,
+) -> Option<StraightTemplate> {
+    let mut regs = [SymVal::Const(0); MME_REGISTER_COUNT];
+    regs[1] = SymVal::Param(0);
+    let mut next_param: usize = 1;
+    let mut min_params: usize = 1;
+    let mut method_address = MmeMethodAddress::default();
+    let mut method_known = true;
+    let mut carry = false;
+    let mut emits: Vec<StraightEmit> = Vec::new();
+    let mut pc = entry_rel;
+    let mut step_count: u32 = 0;
+    let mut in_exit_delay = false;
+
+    loop {
+        let insn = *insns.get(pc)?;
+        step_count = step_count.checked_add(1)?;
+        let src_a = regs.get(usize::from(insn.src_a)).copied().unwrap_or(SymVal::Const(0));
+        let src_b = regs.get(usize::from(insn.src_b)).copied().unwrap_or(SymVal::Const(0));
+
+        let result = match insn.kind {
+            OP_KIND_NOP => SymVal::Const(0),
+            OP_KIND_FETCH_PARAM => SymVal::Const(0),
+            OP_KIND_SET_METHOD_CONST
+            | OP_KIND_SET_METHOD_SEND_PARAM
+            | OP_KIND_SET_METHOD_SEND_IMM
+            | OP_KIND_SEND_IMM => SymVal::Const(insn.arg_word),
+            OP_KIND_SEND_REG | OP_KIND_FETCH_AND_SEND_REG => src_a,
+            OP_KIND_ADD_IMM => match src_a {
+                SymVal::Const(a) => SymVal::Const(a.wrapping_add(insn.arg_word)),
+                SymVal::Param(p) if insn.arg_word == 0 => SymVal::Param(p),
+                _ => SymVal::Dynamic,
+            },
+            0..=12 => match (insn.kind, src_a, src_b) {
+                (0, SymVal::Const(a), SymVal::Const(b)) => {
+                    let (r, c) = a.overflowing_add(b);
+                    carry = c;
+                    SymVal::Const(r)
+                }
+                (0, SymVal::Param(p), SymVal::Const(0))
+                | (0, SymVal::Const(0), SymVal::Param(p)) => {
+                    carry = false;
+                    SymVal::Param(p)
+                }
+                (1, SymVal::Const(a), SymVal::Const(b)) => {
+                    let (r1, c1) = a.overflowing_add(b);
+                    let (r2, c2) = r1.overflowing_add(u32::from(carry));
+                    carry = c1 || c2;
+                    SymVal::Const(r2)
+                }
+                (2, SymVal::Const(a), SymVal::Const(b)) => {
+                    let (r, borrow) = a.overflowing_sub(b);
+                    carry = !borrow;
+                    SymVal::Const(r)
+                }
+                (3, SymVal::Const(a), SymVal::Const(b)) => {
+                    let (r1, b1) = a.overflowing_sub(b);
+                    let (r2, b2) = r1.overflowing_sub(u32::from(!carry));
+                    carry = !(b1 || b2);
+                    SymVal::Const(r2)
+                }
+                (8, SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(a ^ b),
+                (8 | 9, SymVal::Param(p), SymVal::Const(0))
+                | (8 | 9, SymVal::Const(0), SymVal::Param(p)) => SymVal::Param(p),
+                (9, SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(a | b),
+                (10, SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(a & b),
+                (11, SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(a & !b),
+                (12, SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(!(a & b)),
+                (0..=3, _, _) => return None,
+                _ => SymVal::Dynamic,
+            },
+            OP_KIND_EXTRACT_INSERT => match (src_a, src_b) {
+                (SymVal::Const(a), SymVal::Const(b)) => {
+                    let extracted = b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word;
+                    let cleared = a & !(insn.arg_word.wrapping_shl(u32::from(insn.bf_dst)));
+                    SymVal::Const(cleared.wrapping_add(extracted.wrapping_shl(u32::from(insn.bf_dst))))
+                }
+                _ => SymVal::Dynamic,
+            },
+            OP_KIND_EXTRACT_SHL_IMM => match (src_a, src_b) {
+                (SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(
+                    (b.wrapping_shr(a) & insn.arg_word).wrapping_shl(u32::from(insn.bf_dst)),
+                ),
+                _ => SymVal::Dynamic,
+            },
+            OP_KIND_EXTRACT_SHL_REG => match (src_a, src_b) {
+                (SymVal::Const(a), SymVal::Const(b)) => SymVal::Const(
+                    (b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word).wrapping_shl(a),
+                ),
+                _ => SymVal::Dynamic,
+            },
+            _ => return None,
+        };
+
+        let mut fetch_sym = || -> Option<SymVal> {
+            let idx = u16::try_from(next_param).ok()?;
+            next_param = next_param.checked_add(1)?;
+            min_params = min_params.max(next_param);
+            Some(SymVal::Param(idx))
+        };
+        fn emit_sym(
+            method_known: bool,
+            method_address: &mut MmeMethodAddress,
+            emits: &mut Vec<StraightEmit>,
+            val: SymVal,
+        ) -> Option<()> {
+            if !method_known {
+                return None;
+            }
+            let method = method_address.address;
+            match val {
+                SymVal::Const(arg) => emits.push(StraightEmit::Const { method, arg }),
+                SymVal::Param(param_idx) => emits.push(StraightEmit::Param { method, param_idx }),
+                SymVal::Dynamic => return None,
+            }
+            method_address.advance();
+            Some(())
+        }
+
+        let dst = usize::from(insn.dst);
+        match insn.res_op {
+            0 => {
+                let p = fetch_sym()?;
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = p;
+                }
+            }
+            1 => {
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = result;
+                }
+            }
+            2 => {
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = result;
+                }
+                if let SymVal::Const(v) = result {
+                    method_address = MmeMethodAddress::decode(v);
+                    method_known = true;
+                } else {
+                    method_known = false;
+                }
+            }
+            3 => {
+                let p = fetch_sym()?;
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = p;
+                }
+                emit_sym(method_known, &mut method_address, &mut emits, result)?;
+            }
+            4 => {
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = result;
+                }
+                emit_sym(method_known, &mut method_address, &mut emits, result)?;
+            }
+            5 => {
+                let p = fetch_sym()?;
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = p;
+                }
+                if let SymVal::Const(v) = result {
+                    method_address = MmeMethodAddress::decode(v);
+                    method_known = true;
+                } else {
+                    method_known = false;
+                }
+            }
+            6 => {
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = result;
+                }
+                let SymVal::Const(v) = result else {
+                    return None;
+                };
+                method_address = MmeMethodAddress::decode(v);
+                method_known = true;
+                let p = fetch_sym()?;
+                emit_sym(method_known, &mut method_address, &mut emits, p)?;
+            }
+            _ => {
+                if dst != 0
+                    && let Some(slot) = regs.get_mut(dst)
+                {
+                    *slot = result;
+                }
+                let SymVal::Const(v) = result else {
+                    return None;
+                };
+                method_address = MmeMethodAddress::decode(v);
+                method_known = true;
+                emit_sym(
+                    method_known,
+                    &mut method_address,
+                    &mut emits,
+                    SymVal::Const(v.wrapping_shr(12) & 0x3F),
+                )?;
+            }
+        }
+
+        if in_exit_delay {
+            return Some(StraightTemplate {
+                step_count,
+                min_params,
+                emits: emits.into_boxed_slice(),
+            });
+        }
+        if insn.is_exit {
+            in_exit_delay = true;
+        }
+        pc = pc.saturating_add(1);
+    }
+}
+
+#[inline(always)]
+fn fast_get_reg(regs: &[u32; MME_REGISTER_COUNT], id: u8) -> u32 {
+    regs.get(usize::from(id & 7)).copied().unwrap_or(0)
+}
+
+#[inline(always)]
+fn fast_set_reg(regs: &mut [u32; MME_REGISTER_COUNT], id: u8, val: u32) {
+    if id != 0
+        && let Some(slot) = regs.get_mut(usize::from(id & 7))
+    {
+        *slot = val;
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat pre-decoded MME32 VM loop avoids per-instruction recursion and bitfield re-decoding"
+)]
+fn run_fast_vm<R: MmeRegisterFile>(
+    vm: &FastVmMacro,
+    limits: MmeLimits,
+    params: &[u32],
+    reg_file: &mut R,
+    out: &mut Vec<MmeEmittedMethod>,
+) -> (u32, usize, Result<(), MmeError>) {
+    let first_param = params.first().copied().unwrap_or(0);
+    let mut registers: [u32; MME_REGISTER_COUNT] = [0, first_param, 0, 0, 0, 0, 0, 0];
+    let mut next_param: usize = 1;
+    let mut pc: usize = vm.entry_rel;
+    let mut method_address = MmeMethodAddress::default();
+    let mut carry_flag = false;
+    let mut steps_executed: u32 = 0;
+    let mut methods_emitted: usize = 0;
+    let mut in_delay_slot = false;
+    let mut exit_after_delay = false;
+    let mut after_delay_pc: usize = 0;
+    let insns = &vm.insns;
+    let max_steps = limits.max_steps;
+    let max_emitted = limits.max_emitted_methods;
+
+    loop {
+        if steps_executed >= max_steps {
+            return (
+                steps_executed,
+                methods_emitted,
+                Err(MmeError::StepBudgetExceeded { limit: max_steps }),
+            );
+        }
+        let Some(&insn) = insns.get(pc) else {
+            return (
+                steps_executed,
+                methods_emitted,
+                Err(MmeError::ProgramCounterOutOfBounds(
+                    i64::try_from(pc).unwrap_or(i64::MAX),
+                )),
+            );
+        };
+        steps_executed = steps_executed.saturating_add(1);
+        let next_pc = pc.saturating_add(1);
+
+        if insn.kind == OP_KIND_BRANCH {
+            if in_delay_slot {
+                return (steps_executed, methods_emitted, Err(MmeError::BranchInDelaySlot));
+            }
+            let src_a = fast_get_reg(&registers, insn.src_a);
+            let cond_not_zero = (insn.res_op & 1) != 0;
+            let taken = if cond_not_zero { src_a != 0 } else { src_a == 0 };
+            if taken {
+                let target = usize::try_from(insn.arg_word).unwrap_or(0);
+                let annul = (insn.res_op & 2) != 0;
+                if annul {
+                    pc = target;
+                } else {
+                    in_delay_slot = true;
+                    exit_after_delay = false;
+                    after_delay_pc = target;
+                    pc = next_pc;
+                }
+            } else if insn.is_exit {
+                in_delay_slot = true;
+                exit_after_delay = true;
+                after_delay_pc = next_pc;
+                pc = next_pc;
+            } else {
+                pc = next_pc;
+            }
+            continue;
+        }
+
+        // Fast fused single-match paths for the most common MME32 instructions.
+        match insn.kind {
+            OP_KIND_NOP => {}
+            OP_KIND_FETCH_PARAM => {
+                let Some(&p) = params.get(next_param) else {
+                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                };
+                next_param = next_param.saturating_add(1);
+                fast_set_reg(&mut registers, insn.dst, p);
+            }
+            OP_KIND_SET_METHOD_CONST => {
+                method_address = MmeMethodAddress::decode(insn.arg_word);
+            }
+            OP_KIND_SET_METHOD_SEND_PARAM => {
+                method_address = MmeMethodAddress::decode(insn.arg_word);
+                let Some(&p) = params.get(next_param) else {
+                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                };
+                next_param = next_param.saturating_add(1);
+                if methods_emitted >= max_emitted {
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                    );
+                }
+                let method = method_address.address;
+                out.push(MmeEmittedMethod { method, arg: p });
+                if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                    reg_file.write_provisional(method, p);
+                }
+                methods_emitted = methods_emitted.saturating_add(1);
+                method_address.advance();
+            }
+            OP_KIND_SET_METHOD_SEND_IMM => {
+                method_address = MmeMethodAddress::decode(insn.arg_word);
+                if methods_emitted >= max_emitted {
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                    );
+                }
+                let arg = insn.arg_word.wrapping_shr(12) & 0x3F;
+                let method = method_address.address;
+                out.push(MmeEmittedMethod { method, arg });
+                if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                    reg_file.write_provisional(method, arg);
+                }
+                methods_emitted = methods_emitted.saturating_add(1);
+                method_address.advance();
+            }
+            OP_KIND_SEND_REG => {
+                if methods_emitted >= max_emitted {
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                    );
+                }
+                let arg = fast_get_reg(&registers, insn.src_a);
+                let method = method_address.address;
+                out.push(MmeEmittedMethod { method, arg });
+                if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                    reg_file.write_provisional(method, arg);
+                }
+                methods_emitted = methods_emitted.saturating_add(1);
+                method_address.advance();
+            }
+            OP_KIND_SEND_IMM => {
+                if methods_emitted >= max_emitted {
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                    );
+                }
+                let arg = insn.arg_word;
+                let method = method_address.address;
+                out.push(MmeEmittedMethod { method, arg });
+                if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                    reg_file.write_provisional(method, arg);
+                }
+                methods_emitted = methods_emitted.saturating_add(1);
+                method_address.advance();
+            }
+            OP_KIND_FETCH_AND_SEND_REG => {
+                let arg = fast_get_reg(&registers, insn.src_a);
+                let Some(&p) = params.get(next_param) else {
+                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                };
+                next_param = next_param.saturating_add(1);
+                fast_set_reg(&mut registers, insn.dst, p);
+                if methods_emitted >= max_emitted {
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                    );
+                }
+                let method = method_address.address;
+                out.push(MmeEmittedMethod { method, arg });
+                if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                    reg_file.write_provisional(method, arg);
+                }
+                methods_emitted = methods_emitted.saturating_add(1);
+                method_address.advance();
+            }
+            _ => {
+                let src_a = fast_get_reg(&registers, insn.src_a);
+                let src_b = fast_get_reg(&registers, insn.src_b);
+                let result = match insn.kind {
+                    0 => {
+                        let (r, c) = src_a.overflowing_add(src_b);
+                        carry_flag = c;
+                        r
+                    }
+                    1 => {
+                        let (r1, c1) = src_a.overflowing_add(src_b);
+                        let (r2, c2) = r1.overflowing_add(u32::from(carry_flag));
+                        carry_flag = c1 || c2;
+                        r2
+                    }
+                    2 => {
+                        let (r, borrow) = src_a.overflowing_sub(src_b);
+                        carry_flag = !borrow;
+                        r
+                    }
+                    3 => {
+                        let (r1, b1) = src_a.overflowing_sub(src_b);
+                        let (r2, b2) = r1.overflowing_sub(u32::from(!carry_flag));
+                        carry_flag = !(b1 || b2);
+                        r2
+                    }
+                    8 => src_a ^ src_b,
+                    9 => src_a | src_b,
+                    10 => src_a & src_b,
+                    11 => src_a & !src_b,
+                    12 => !(src_a & src_b),
+                    OP_KIND_ADD_IMM => src_a.wrapping_add(insn.arg_word),
+                    OP_KIND_EXTRACT_INSERT => {
+                        let extracted = src_b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word;
+                        let cleared =
+                            src_a & !(insn.arg_word.wrapping_shl(u32::from(insn.bf_dst)));
+                        cleared.wrapping_add(extracted.wrapping_shl(u32::from(insn.bf_dst)))
+                    }
+                    OP_KIND_EXTRACT_SHL_IMM => {
+                        (src_b.wrapping_shr(src_a) & insn.arg_word)
+                            .wrapping_shl(u32::from(insn.bf_dst))
+                    }
+                    OP_KIND_EXTRACT_SHL_REG => {
+                        (src_b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word)
+                            .wrapping_shl(src_a)
+                    }
+                    OP_KIND_READ => {
+                        let addr = src_a.wrapping_add(insn.arg_word);
+                        let [b0, b1, _, _] = (addr & 0x0FFF).to_le_bytes();
+                        reg_file.read_reg(u16::from_le_bytes([b0, b1]))
+                    }
+                    _ => 0,
+                };
+
+                let mut send_arg: Option<u32> = None;
+                match insn.res_op {
+                    0 => {
+                        let Some(&p) = params.get(next_param) else {
+                            return (
+                                steps_executed,
+                                methods_emitted,
+                                Err(MmeError::ParameterUnderflow),
+                            );
+                        };
+                        next_param = next_param.saturating_add(1);
+                        fast_set_reg(&mut registers, insn.dst, p);
+                    }
+                    1 => fast_set_reg(&mut registers, insn.dst, result),
+                    2 => {
+                        fast_set_reg(&mut registers, insn.dst, result);
+                        method_address = MmeMethodAddress::decode(result);
+                    }
+                    3 => {
+                        let Some(&p) = params.get(next_param) else {
+                            return (
+                                steps_executed,
+                                methods_emitted,
+                                Err(MmeError::ParameterUnderflow),
+                            );
+                        };
+                        next_param = next_param.saturating_add(1);
+                        fast_set_reg(&mut registers, insn.dst, p);
+                        send_arg = Some(result);
+                    }
+                    4 => {
+                        fast_set_reg(&mut registers, insn.dst, result);
+                        send_arg = Some(result);
+                    }
+                    5 => {
+                        let Some(&p) = params.get(next_param) else {
+                            return (
+                                steps_executed,
+                                methods_emitted,
+                                Err(MmeError::ParameterUnderflow),
+                            );
+                        };
+                        next_param = next_param.saturating_add(1);
+                        fast_set_reg(&mut registers, insn.dst, p);
+                        method_address = MmeMethodAddress::decode(result);
+                    }
+                    6 => {
+                        fast_set_reg(&mut registers, insn.dst, result);
+                        method_address = MmeMethodAddress::decode(result);
+                        let Some(&p) = params.get(next_param) else {
+                            return (
+                                steps_executed,
+                                methods_emitted,
+                                Err(MmeError::ParameterUnderflow),
+                            );
+                        };
+                        next_param = next_param.saturating_add(1);
+                        send_arg = Some(p);
+                    }
+                    _ => {
+                        fast_set_reg(&mut registers, insn.dst, result);
+                        method_address = MmeMethodAddress::decode(result);
+                        send_arg = Some(result.wrapping_shr(12) & 0x3F);
+                    }
+                }
+                if let Some(arg) = send_arg {
+                    if methods_emitted >= max_emitted {
+                        return (
+                            steps_executed,
+                            methods_emitted,
+                            Err(MmeError::EmittedMethodBudgetExceeded { limit: max_emitted }),
+                        );
+                    }
+                    let method = method_address.address;
+                    out.push(MmeEmittedMethod { method, arg });
+                    if !R::PROVISIONAL_ONLY_FOR_READS || vm.reads_registers {
+                        reg_file.write_provisional(method, arg);
+                    }
+                    methods_emitted = methods_emitted.saturating_add(1);
+                    method_address.advance();
+                }
+            }
+        }
+
+        if in_delay_slot {
+            in_delay_slot = false;
+            if exit_after_delay {
+                return (steps_executed, methods_emitted, Ok(()));
+            }
+            pc = after_delay_pc;
+        } else if insn.is_exit {
+            in_delay_slot = true;
+            exit_after_delay = true;
+            after_delay_pc = next_pc;
+            pc = next_pc;
+        } else {
+            pc = next_pc;
+        }
     }
 }
 

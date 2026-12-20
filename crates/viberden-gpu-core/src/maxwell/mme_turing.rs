@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use viberden_types::GpuVAddr;
 
+use super::mme_turing_hle::{
+    NativeMacroHleId, match_turing_macro, try_run_native_macro_hle,
+};
 use super::{
     GpuMemoryBus, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
@@ -485,17 +488,22 @@ pub struct TuringMmeProgramSnapshot {
     decoded: Box<[TuringMmeInstruction]>,
     positions: [Option<u32>; TURING_MME_MACRO_COUNT],
     macro_has_state_read: [bool; TURING_MME_MACRO_COUNT],
+    macro_hle: [NativeMacroHleId; TURING_MME_MACRO_COUNT],
 }
 
 impl TuringMmeProgramSnapshot {
     fn from_store(store: &TuringMmeProgramStore) -> Self {
         let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
-        if store.state_read_count > 0 {
-            for (slot_idx, pos_opt) in store.positions.iter().enumerate() {
-                if let Some(start_pc) = *pos_opt
+        let mut macro_hle = [NativeMacroHleId::None; TURING_MME_MACRO_COUNT];
+        for (slot_idx, pos_opt) in store.positions.iter().enumerate() {
+            if let Some(start_pc) = *pos_opt {
+                if store.state_read_count > 0
                     && let Some(flag) = macro_has_state_read.get_mut(slot_idx)
                 {
                     *flag = macro_reaches_state_read(&store.decoded, start_pc);
+                }
+                if let Some(hle_slot) = macro_hle.get_mut(slot_idx) {
+                    *hle_slot = match_turing_macro(&store.code_ram, start_pc);
                 }
             }
         }
@@ -503,6 +511,7 @@ impl TuringMmeProgramSnapshot {
             decoded: store.decoded.clone(),
             positions: store.positions,
             macro_has_state_read,
+            macro_hle,
         }
     }
 }
@@ -940,7 +949,7 @@ impl TuringMmeInterpreter {
         macro_index: usize,
         params: &[u32],
         regs: &mut R,
-        bus: Option<&mut dyn GpuMemoryBus>,
+        mut bus: Option<&mut dyn GpuMemoryBus>,
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let Some(slot) = snap.positions.get(macro_index) else {
@@ -952,6 +961,34 @@ impl TuringMmeInterpreter {
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(TuringMmeError::MacroNotLoaded(macro_index));
         };
+        if let Some(hle_id) = snap.macro_hle.get(macro_index).copied()
+            && hle_id != NativeMacroHleId::None
+            && let Some(outcome) = try_run_native_macro_hle(
+                hle_id,
+                params,
+                &mut self.dram,
+                bus.as_deref_mut(),
+                self.limits.max_emitted_methods,
+                out,
+            )
+        {
+            self.counters.macros_executed = self.counters.macros_executed.saturating_add(1);
+            self.counters.steps_executed = self.counters.steps_executed.saturating_add(1);
+            self.counters.methods_emitted = self
+                .counters
+                .methods_emitted
+                .saturating_add(u64::try_from(outcome.methods_emitted).unwrap_or(u64::MAX));
+            self.counters.fifo_dma_reads = self
+                .counters
+                .fifo_dma_reads
+                .saturating_add(outcome.fifo_dma_reads);
+            return Ok(TuringMmeExecReport {
+                pc: start_pc,
+                consumed_params: outcome.consumed_params,
+                steps_executed: 1,
+                methods_emitted: outcome.methods_emitted,
+            });
+        }
         let track_provisional = snap
             .macro_has_state_read
             .get(macro_index)

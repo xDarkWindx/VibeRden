@@ -23,6 +23,7 @@ pub mod exec;
 pub mod exec_3d;
 pub mod mme;
 pub mod mme_turing;
+mod mme_turing_hle;
 pub mod puller;
 pub mod reg_file;
 

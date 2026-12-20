@@ -11,7 +11,7 @@ use viberden_memory_model::{
     CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
     CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome, DrainStats,
     EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind,
-    PageLedger, PageLedgerError, PageProtectionState, ProducerArmToken, ProducerDiscardReason,
+    PageLedger, PageLedgerError, PageProtectionState, ProducerDiscardReason,
     ProducerOwner,
     ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, ResourceOwner,
     WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
@@ -2050,7 +2050,7 @@ impl<T, L> HostMemory<T, L> {
         let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
         let mut changed_pages: Vec<PageIndex> = Vec::new();
         for &(start, end) in &merged {
-            let (_tokens, batch) = state.ledger.mark_gpu_producer(
+            let batch = state.ledger.mark_gpu_producer_batch_only(
                 owner,
                 GuestPAddr::new(start),
                 ByteLen::new(end.saturating_sub(start)),
@@ -2224,29 +2224,22 @@ impl<T, L> HostMemory<T, L> {
                 state
                     .ledger
                     .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
-                if let Some((start_page, end_page)) = page_span_for_range(ext.paddr, ext.len) {
-                    for page_idx in start_page..end_page {
-                        let token = ProducerArmToken {
-                            page: PageIndex::new(page_idx),
-                            owner,
-                            arm_gen: ext.arm_gen,
-                            write_pos: ext.write_pos,
-                            fence_seq: ext.fence_seq,
-                        };
-                        if matches!(
-                            state.ledger.disarm_gpu_producer_ranges_at(
-                                token,
-                                &[(ext.paddr, ext.len)],
-                                ext.write_pos,
-                                fence_seq,
-                            )?,
-                            DisarmOutcome::StaleSuperseded { .. }
-                        ) {
-                            return Err(HostMemoryError::CoherenceFault(
-                                CoherenceFaultKind::LedgerError,
-                            ));
-                        }
-                    }
+                if matches!(
+                    state.ledger.disarm_gpu_producer_extent_at(
+                        owner,
+                        ext.paddr,
+                        ext.len,
+                        ext.arm_gen,
+                        ext.write_pos,
+                        ext.fence_seq,
+                        ext.write_pos,
+                        fence_seq,
+                    )?,
+                    DisarmOutcome::StaleSuperseded { .. }
+                ) {
+                    return Err(HostMemoryError::CoherenceFault(
+                        CoherenceFaultKind::LedgerError,
+                    ));
                 }
             }
         }
@@ -2380,29 +2373,22 @@ impl<T, L> HostMemory<T, L> {
                 state
                     .ledger
                     .record_landed_write_pos(ext.paddr, ext.len, ext.write_pos)?;
-                if let Some((start_page, end_page)) = page_span_for_range(ext.paddr, ext.len) {
-                    for page_idx in start_page..end_page {
-                        let token = ProducerArmToken {
-                            page: PageIndex::new(page_idx),
-                            owner,
-                            arm_gen: ext.arm_gen,
-                            write_pos: ext.write_pos,
-                            fence_seq: ext.fence_seq,
-                        };
-                        if matches!(
-                            state.ledger.disarm_gpu_producer_ranges_at(
-                                token,
-                                &[(ext.paddr, ext.len)],
-                                ext.write_pos,
-                                fence_seq,
-                            )?,
-                            DisarmOutcome::StaleSuperseded { .. }
-                        ) {
-                            return Err(HostMemoryError::CoherenceFault(
-                                CoherenceFaultKind::LedgerError,
-                            ));
-                        }
-                    }
+                if matches!(
+                    state.ledger.disarm_gpu_producer_extent_at(
+                        owner,
+                        ext.paddr,
+                        ext.len,
+                        ext.arm_gen,
+                        ext.write_pos,
+                        ext.fence_seq,
+                        ext.write_pos,
+                        fence_seq,
+                    )?,
+                    DisarmOutcome::StaleSuperseded { .. }
+                ) {
+                    return Err(HostMemoryError::CoherenceFault(
+                        CoherenceFaultKind::LedgerError,
+                    ));
                 }
             }
         }

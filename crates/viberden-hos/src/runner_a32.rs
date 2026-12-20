@@ -371,25 +371,46 @@ where
                 if self.select_next_running_thread().is_some() {
                     continue;
                 }
-                if self.ipc.has_pending_async_gpu_wait()
-                    && self.ipc.wait_for_async_gpu_progress(
-                        now_tick,
+                let cntfrq = u64::from(self.kernel.platform().cntfrq_hz);
+                let short_sleep_budget = (cntfrq / 500).max(38_400);
+                let one_vsync_budget = (cntfrq / 50).max(400_000);
+                if self.ipc.has_pending_async_gpu_wait() {
+                    if let Some(pw) = self
+                        .ipc
+                        .next_waited_periodic_event_tick(now_tick, &self.kernel)
+                        .filter(|&t| t > now_tick && t.saturating_sub(now_tick) <= one_vsync_budget)
+                    {
+                        let _ = self.kernel.set_system_tick(pw);
+                        self.ipc
+                            .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
+                        self.ipc.poll_async_gpu_progress(
+                            self.kernel.system_tick(),
+                            &mut self.kernel,
+                            self.env.hle_memory(),
+                        );
+                        if self.select_next_running_thread().is_some() {
+                            continue;
+                        }
+                    }
+                    if self.ipc.wait_for_async_gpu_progress(
+                        self.kernel.system_tick(),
                         &mut self.kernel,
                         self.env.hle_memory(),
                         std::time::Duration::from_millis(5),
-                    )
-                {
-                    continue;
+                    ) {
+                        continue;
+                    }
                 }
                 if self.ipc.has_async_gpu_in_flight() {
+                    let now_tick = self.kernel.system_tick();
                     let kernel_wake = self
                         .kernel
                         .next_wake_tick()
-                        .filter(|&kw| kw.saturating_sub(now_tick) <= 38_400);
+                        .filter(|&kw| kw.saturating_sub(now_tick) <= short_sleep_budget);
                     let periodic_wake = self
                         .ipc
                         .next_periodic_event_tick(now_tick)
-                        .filter(|&t| t > now_tick && t.saturating_sub(now_tick) <= 400_000);
+                        .filter(|&t| t > now_tick && t.saturating_sub(now_tick) <= one_vsync_budget);
                     let near_deadline = match (kernel_wake, periodic_wake) {
                         (Some(kw), Some(pw)) => Some(kw.min(pw)),
                         (Some(kw), None) => Some(kw),

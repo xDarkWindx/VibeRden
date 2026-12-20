@@ -1306,6 +1306,16 @@ pub trait IpcBridge {
         None
     }
 
+    /// Returns the next guest system tick for a periodic event (e.g. `VSync` or an already-fenced
+    /// display buffer release) that currently has a blocked guest thread waiting on its `KEvent`.
+    fn next_waited_periodic_event_tick(
+        &self,
+        _now_tick: u64,
+        _kernel: &KernelState,
+    ) -> Option<u64> {
+        None
+    }
+
     /// Advances any periodic service events due at or before `now_tick` (e.g. signaling `VSync`
     /// `KEvent`s in `kernel`).
     fn advance_periodic_events(&mut self, _now_tick: u64, _kernel: &mut KernelState) {}
@@ -3485,6 +3495,28 @@ impl IpcBridge for IpcRouter {
             (Some(v), Some(a)) => Some(v.min(a)),
             (v, a) => v.or(a),
         }
+    }
+
+    fn next_waited_periodic_event_tick(
+        &self,
+        now_tick: u64,
+        kernel: &KernelState,
+    ) -> Option<u64> {
+        let (mut vsync, hooks) = self.vi_state.as_ref().map_or((None, Vec::new()), |st| {
+            let guard = st
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.next_waited_vsync_tick(now_tick, kernel),
+                guard.periodic_hooks_snapshot(),
+            )
+        });
+        for hook in &hooks {
+            if let Some(tick) = hook.next_ready_waited_release_tick(now_tick, kernel) {
+                vsync = Some(vsync.map_or(tick, |cur| cur.min(tick)));
+            }
+        }
+        vsync
     }
 
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {

@@ -1601,6 +1601,60 @@ impl PageLedger {
         self.mark_gpu_producer_at(owner, paddr, len, WritePos::new(work_seq, 0), fence_seq)
     }
 
+    /// Marks `[paddr, paddr + len)` as a GPU producer for `owner` without allocating per-page
+    /// [`ProducerArmToken`]s when the caller only needs the resulting [`ProtectionBatch`].
+    pub fn mark_gpu_producer_batch_only(
+        &mut self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        work_seq: WorkSeq,
+        fence_seq: GpuFenceSeq,
+    ) -> Result<ProtectionBatch, PageLedgerError> {
+        let write_pos = WritePos::new(work_seq, 0);
+        if write_pos == WritePos::ZERO {
+            return Err(PageLedgerError::InvalidWritePos);
+        }
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let range_start = paddr.get();
+        let range_end = range_start.saturating_add(len.get());
+        self.check_write_order_conflicts(
+            owner,
+            start_page,
+            end_page,
+            range_start,
+            range_end,
+            write_pos,
+        )?;
+        let Some(arm_gen) = self.next_arm_gen.checked_add(1) else {
+            return Err(PageLedgerError::EpochExhausted);
+        };
+        self.next_arm_gen = arm_gen;
+
+        let extents = self.producer_extents.entry(owner).or_default();
+        subtract_extent_range(extents, range_start, range_end, |_| true);
+        extents.push(ProducerExtent {
+            owner,
+            paddr,
+            len,
+            write_pos,
+            fence_seq,
+            arm_gen,
+        });
+        extents.sort_by_key(|ext| ext.paddr.get());
+
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let _ = self.page_producers.entry(page).or_default().insert(owner);
+            if let Some(rec) = self.ensure_record_mut(page) {
+                rec.reset_volatile_streaks();
+            }
+            self.sync_page_producer_state(page);
+        }
+
+        Ok(self.recompute_host_page_range(start_page, end_page))
+    }
+
     fn check_write_order_conflicts(
         &self,
         owner: ProducerOwner,
@@ -1847,6 +1901,130 @@ impl PageLedger {
 
         Ok(DisarmOutcome::Disarmed {
             page_still_producer,
+            protection_batch,
+        })
+    }
+
+    /// Bulk-disarms a single producer extent `[paddr, paddr + len)` for `owner` in one pass
+    /// instead of repeating extent subtraction and host-page recomputation once per 4 KiB page.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors ProducerArmToken fields plus confirmed_write_pos and completed_fence_seq"
+    )]
+    pub fn disarm_gpu_producer_extent_at(
+        &mut self,
+        owner: ProducerOwner,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        arm_gen: u64,
+        write_pos: WritePos,
+        fence_seq: GpuFenceSeq,
+        confirmed_write_pos: WritePos,
+        completed_fence_seq: GpuFenceSeq,
+    ) -> Result<DisarmOutcome, PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let cut_start = paddr.get();
+        let cut_end = cut_start.saturating_add(len.get());
+        let clipped = [(cut_start, cut_end)];
+        let probe_token = ProducerArmToken {
+            page: start_page,
+            owner,
+            arm_gen,
+            write_pos,
+            fence_seq,
+        };
+        let (has_intersecting, has_matching, max_gen, max_work) = self
+            .producer_extents
+            .get(&owner)
+            .map_or((false, false, 0, WorkSeq::ZERO), |exts| {
+                summarize_owner_intervals_extents(
+                    exts,
+                    &clipped,
+                    probe_token,
+                    confirmed_write_pos,
+                    completed_fence_seq,
+                )
+            });
+
+        if !has_intersecting {
+            for idx in start_page.get()..end_page.get() {
+                let page = PageIndex::new(idx);
+                if self.clear_page_landing_for_owner(page, owner, Some(completed_fence_seq)) {
+                    self.sync_page_producer_state(page);
+                }
+            }
+            return Ok(DisarmOutcome::NotActive);
+        }
+        if !has_matching {
+            self.counters.stale_disarm_rejections =
+                self.counters.stale_disarm_rejections.saturating_add(1);
+            for idx in start_page.get()..end_page.get() {
+                let page = PageIndex::new(idx);
+                if self.clear_page_landing_for_owner(page, owner, Some(completed_fence_seq)) {
+                    self.sync_page_producer_state(page);
+                }
+            }
+            return Ok(DisarmOutcome::StaleSuperseded {
+                current_arm_gen: max_gen,
+                latest_work_seq: max_work,
+            });
+        }
+
+        let owner_removed = if let Some(extents) = self.producer_extents.get_mut(&owner) {
+            subtract_extent_range(extents, cut_start, cut_end, |ext| {
+                extent_disarmable_by_token(
+                    ext,
+                    probe_token,
+                    confirmed_write_pos,
+                    completed_fence_seq,
+                )
+            });
+            if extents.is_empty() {
+                let _ = self.producer_extents.remove(&owner);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+
+        let mut any_still_producer = false;
+        let mut pages_to_recompute = Vec::new();
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let owner_still_on_page = if owner_removed {
+                false
+            } else {
+                let (page_start, page_end) = page_byte_bounds(page);
+                self.producer_extents
+                    .get(&owner)
+                    .is_some_and(|exts| extent_slice_intersects_range(exts, page_start, page_end))
+            };
+            if owner_still_on_page {
+                let _ = self.clear_page_landing_for_owner(page, owner, Some(completed_fence_seq));
+            } else {
+                self.remove_owner_from_page_index(page, owner);
+                let _ = self.clear_page_landing_for_owner(page, owner, None);
+            }
+            self.sync_page_producer_state(page);
+            if self.page_producers.contains_key(&page) {
+                any_still_producer = true;
+            } else {
+                pages_to_recompute.push(page);
+            }
+        }
+
+        let protection_batch = if pages_to_recompute.is_empty() {
+            ProtectionBatch::default()
+        } else if !any_still_producer {
+            self.recompute_host_page_range(start_page, end_page)
+        } else {
+            self.recompute_host_pages_slice(&pages_to_recompute)
+        };
+
+        Ok(DisarmOutcome::Disarmed {
+            page_still_producer: any_still_producer,
             protection_batch,
         })
     }

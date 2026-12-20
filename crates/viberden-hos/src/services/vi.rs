@@ -1205,6 +1205,16 @@ pub trait ViPeriodicHook: Send + Sync {
     /// Returns the earliest pending release tick strictly after `now_tick`, if any.
     fn next_release_tick(&self, now_tick: u64) -> Option<u64>;
 
+    /// Returns the earliest release tick strictly after `now_tick` whose GPU fence is already
+    /// satisfied and whose notification event currently has a blocked guest waiter.
+    fn next_ready_waited_release_tick(
+        &self,
+        _now_tick: u64,
+        _kernel: &KernelState,
+    ) -> Option<u64> {
+        None
+    }
+
     /// Retires buffers whose release deadline has arrived (`<= now_tick`) and signals their guest
     /// notification event on `kernel`. Returns `false` once the owning session has been dropped.
     fn advance_releases(&self, now_tick: u64, kernel: &mut KernelState) -> bool;
@@ -1628,6 +1638,16 @@ impl ViState {
             self.next_vsync_deadline
                 .unwrap_or_else(|| now_tick.saturating_add(self.vsync_interval_ticks)),
         )
+    }
+
+    /// Returns the next 60 Hz `VSync` tick deadline only if a guest thread is currently blocked in
+    /// `WaitSynchronization` on one of the registered `VSync` events.
+    #[must_use]
+    pub fn next_waited_vsync_tick(&self, now_tick: u64, kernel: &KernelState) -> Option<u64> {
+        if !self.vsync_events.iter().any(|&h| kernel.event_has_waiter(h)) {
+            return None;
+        }
+        self.next_vsync_tick(now_tick)
     }
 
     /// Signals all registered `VSync` events whenever `now_tick` reaches or passes the next `VSync`

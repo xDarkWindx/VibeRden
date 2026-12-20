@@ -499,6 +499,20 @@ impl KernelScheduler {
         Ok(())
     }
 
+    /// Returns `true` if at least one thread is blocked in `WaitSynchronization` awaiting `event`.
+    #[must_use]
+    pub fn has_sync_waiter_for(
+        &self,
+        objects: &KernelObjectStore,
+        event: KernelObjectHandle,
+    ) -> bool {
+        self.sync_waiters.iter().any(|&waiter| {
+            get_thread(objects, waiter)
+                .ok()
+                .is_some_and(|t| t.wait_objects.contains(&event))
+        })
+    }
+
     /// Implements `svcResetSignal` on an event or thread, returning `KERNEL_INVALID_STATE` if not
     /// currently signaled.
     pub fn reset_signal(

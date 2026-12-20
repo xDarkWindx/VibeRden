@@ -3041,6 +3041,45 @@ impl Vi2SharedState {
         earliest
     }
 
+    fn next_ready_waited_release_tick(
+        &self,
+        now_tick: u64,
+        kernel: &KernelState,
+        nvdrv_state: &Arc<Mutex<NvDrvState>>,
+    ) -> Option<u64> {
+        let ev = self.notification_event?;
+        if !kernel.event_has_waiter(ev) {
+            return None;
+        }
+        let nv_guard = nvdrv_state.lock().ok();
+        let mut earliest: Option<u64> = None;
+        for state in &self.client_states {
+            if state.token == 0 {
+                continue;
+            }
+            for queued in state.queued.iter().flatten() {
+                if queued.release_tick <= now_tick {
+                    continue;
+                }
+                let complete = match queued.fence {
+                    None => true,
+                    Some((sp_id, sp_val)) => nv_guard
+                        .as_ref()
+                        .and_then(|nv| nv.syncpoints().read_allocated(sp_id))
+                        .is_some_and(|cur| {
+                            is_syncpoint_wait_satisfied(cur, u64::from(sp_val), false)
+                        }),
+                };
+                if complete {
+                    earliest = Some(
+                        earliest.map_or(queued.release_tick, |cur| cur.min(queued.release_tick)),
+                    );
+                }
+            }
+        }
+        earliest
+    }
+
     /// Retires queued slots whose `release_tick <= now_tick` and GPU fence is satisfied, setting
     /// the client's `available_notification` bit and returning the notification event handle to
     /// signal if any slot retired.
@@ -3103,6 +3142,16 @@ impl ViPeriodicHook for Vi2PeriodicReleaseHook {
         let shared = self.shared.upgrade()?;
         let guard = shared.lock().ok()?;
         guard.next_release_tick(now_tick)
+    }
+
+    fn next_ready_waited_release_tick(
+        &self,
+        now_tick: u64,
+        kernel: &KernelState,
+    ) -> Option<u64> {
+        let shared = self.shared.upgrade()?;
+        let guard = shared.lock().ok()?;
+        guard.next_ready_waited_release_tick(now_tick, kernel, &self.nvdrv_state)
     }
 
     fn advance_releases(&self, now_tick: u64, kernel: &mut KernelState) -> bool {

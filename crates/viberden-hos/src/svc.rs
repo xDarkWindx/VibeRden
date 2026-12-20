@@ -1302,6 +1302,13 @@ impl KernelState {
         self.scheduler.clear_event(&mut self.objects, handle)
     }
 
+    /// Returns `true` if at least one guest thread is currently blocked in `WaitSynchronization`
+    /// awaiting `handle`.
+    #[must_use]
+    pub fn event_has_waiter(&self, handle: KernelObjectHandle) -> bool {
+        self.scheduler.has_sync_waiter_for(&self.objects, handle)
+    }
+
     /// Creates a new unowned/transferred [`KSharedMemory`] kernel object in the object store
     /// without inserting a guest handle. Reclaimed automatically once its last guest handle closes.
     pub fn create_shared_memory_object(

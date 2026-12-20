@@ -8386,6 +8386,34 @@ impl Maxwell3dVkSession {
         self.perf = perf;
     }
 
+    fn recycle_stale_eager_readbacks(&mut self, completed_fence: u64) {
+        if self.resident_ssbos.eager_readbacks.is_empty() {
+            return;
+        }
+        let stale_cids: Vec<u64> = self
+            .resident_ssbos
+            .eager_readbacks
+            .iter()
+            .filter_map(|(&cid, eager)| {
+                let stale = self
+                    .resident_ssbos
+                    .buffers
+                    .get(&cid)
+                    .is_none_or(|buf| buf.write_gen != eager.write_gen || buf.dirty_min >= buf.dirty_max);
+                (eager.fence <= completed_fence && stale).then_some(cid)
+            })
+            .collect();
+        for cid in stale_cids {
+            if let Some(eager) = self.resident_ssbos.eager_readbacks.remove(&cid) {
+                if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                    self.resident_ssbos.eager_staging_pool.push(eager.staging);
+                } else if let Some(ctx) = self.context.as_ref() {
+                    eager.staging.destroy(ctx);
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub const fn sample_count(&self) -> Maxwell3dSampleCount {
         self.sample_count
@@ -10182,6 +10210,7 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(completed);
         }
+        self.recycle_stale_eager_readbacks(completed);
         Ok(())
     }
 
@@ -10278,6 +10307,7 @@ impl Maxwell3dVkSession {
         if let Some(heap) = self.bindless_heap.as_mut() {
             heap.on_fence_completed(u64::MAX);
         }
+        self.recycle_stale_eager_readbacks(u64::MAX);
         self.flush_gpu_prof_timestamps();
         Ok(())
     }

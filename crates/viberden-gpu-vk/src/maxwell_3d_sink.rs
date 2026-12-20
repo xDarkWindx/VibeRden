@@ -7877,13 +7877,26 @@ impl CachedBindlessHeapState {
         };
         let cur_host = bus.host_mapping_epoch();
         let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
+        const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
         let cur_global = bus.global_write_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
+        let mut changed_tic_bits = [0u64; 64];
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
         let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tic_epoch: Option<u64> = None;
         let mut new_tsc_epoch: Option<u64> = None;
+        let mark_changed_tic = |bits: &mut [u64; 64], slot: u32| -> bool {
+            let idx = (slot >> 6) as usize;
+            let mask = 1u64 << (slot & 63);
+            if let Some(word) = bits.get_mut(idx) {
+                let was_set = (*word & mask) != 0;
+                *word |= mask;
+                !was_set
+            } else {
+                true
+            }
+        };
         let static_unchanged = if !mapping_changed
             && self.global_write_epoch.is_some()
             && cur_global == self.global_write_epoch
@@ -7920,19 +7933,33 @@ impl CachedBindlessHeapState {
                         {
                             if old_w != new_w {
                                 if let Ok(slot) = u32::try_from(idx) {
+                                    let _ = mark_changed_tic(&mut changed_tic_bits, slot);
                                     changed_tics.push((slot, new_w));
                                 }
-                                if changed_tics.len() > 512 {
+                                if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                     can_patch = false;
                                     break;
                                 }
                             }
                         }
-                        if !can_patch || (mapping_changed && changed_tics.is_empty()) {
+                        if !can_patch {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
-                        new_tic_words = Some(headers);
-                        new_tic_epoch = cur_tic;
+                        if changed_tics.is_empty() {
+                            // TIC words are unchanged across the epoch/mapping bump; re-arm RO
+                            // stamps in place instead of throwing away the whole bindless heap.
+                            self.tic_page_stamps = bus
+                                .arm_ro_gpu_range(header_pool.address, ByteLen::new(tic_bytes))
+                                .ok()
+                                .flatten()
+                                .map_or_else(|| Arc::from([]), Arc::from);
+                            if let Some(ep) = cur_tic {
+                                self.tic_epoch = ep;
+                            }
+                        } else {
+                            new_tic_words = Some(headers);
+                            new_tic_epoch = cur_tic;
+                        }
                     } else {
                         return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                     }
@@ -7978,17 +8005,28 @@ impl CachedBindlessHeapState {
                                 if let Ok(slot) = u32::try_from(idx) {
                                     changed_tscs.push((slot, new_w));
                                 }
-                                if changed_tscs.len() > 512 {
+                                if changed_tscs.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                     can_patch = false;
                                     break;
                                 }
                             }
                         }
-                        if !can_patch || (mapping_changed && changed_tscs.is_empty()) {
+                        if !can_patch {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
-                        new_tsc_words = Some(samplers);
-                        new_tsc_epoch = cur_tsc;
+                        if changed_tscs.is_empty() {
+                            self.tsc_page_stamps = bus
+                                .arm_ro_gpu_range(sampler_pool.address, ByteLen::new(tsc_bytes))
+                                .ok()
+                                .flatten()
+                                .map_or_else(|| Arc::from([]), Arc::from);
+                            if let Some(ep) = cur_tsc {
+                                self.tsc_epoch = ep;
+                            }
+                        } else {
+                            new_tsc_words = Some(samplers);
+                            new_tsc_epoch = cur_tsc;
+                        }
                     } else {
                         return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                     }
@@ -8025,10 +8063,10 @@ impl CachedBindlessHeapState {
                                 .unwrap_or(&self.tic_words)
                                 .get(usize::try_from(slot).unwrap_or(usize::MAX))
                             {
-                                if !changed_tics.iter().any(|&(cs, _)| cs == slot) {
+                                if mark_changed_tic(&mut changed_tic_bits, slot) {
                                     changed_tics.push((slot, words));
                                 }
-                                if changed_tics.len() > 512 {
+                                if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                     return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                                 }
                                 invalidated_watch_indices.push(w_idx);
@@ -8066,10 +8104,10 @@ impl CachedBindlessHeapState {
                             .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                         {
                             let s = *slot;
-                            if !changed_tics.iter().any(|&(cs, _)| cs == s) {
+                            if mark_changed_tic(&mut changed_tic_bits, s) {
                                 changed_tics.push((s, words));
                             }
-                            if changed_tics.len() > 512 {
+                            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
@@ -8186,13 +8224,13 @@ impl CachedBindlessHeapState {
             let mut evicted_ok = true;
             for old in &self.resident_slots {
                 if !resolved_slot_ids.contains(&old.slot)
-                    && !changed_tics.iter().any(|&(cs, _)| cs == old.slot)
+                    && mark_changed_tic(&mut changed_tic_bits, old.slot)
                 {
                     if let Some(&words) =
                         cur_tic_words.get(usize::try_from(old.slot).unwrap_or(usize::MAX))
                     {
                         changed_tics.push((old.slot, words));
-                        if changed_tics.len() > 512 {
+                        if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
                             evicted_ok = false;
                             break;
                         }
@@ -13529,6 +13567,7 @@ impl SsboContentCache {
         for (entry_base, _spans) in self.dirty_ssbos.take_host_syncs() {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
                 entry.gpu_dirty = false;
+                entry.single_region_epoch = None;
             }
         }
     }
@@ -14761,15 +14800,71 @@ pub(crate) fn find_overlapping_writable_alias_pair(
     ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     bus: &dyn GpuMemoryBus,
 ) -> Result<Option<(usize, usize)>, GpuExecError> {
-    for (i, &(range_i, writable_i)) in ranges.iter().enumerate() {
-        for (offset, &(range_j, writable_j)) in ranges
-            .get(i.saturating_add(1)..)
-            .unwrap_or(&[])
-            .iter()
-            .enumerate()
-        {
-            if (writable_i || writable_j) && gpu_ranges_alias(range_i, range_j, bus)? {
-                return Ok(Some((i, i.saturating_add(1).saturating_add(offset))));
+    if ranges.len() < 2 || !ranges.iter().any(|&(_, writable)| writable) {
+        return Ok(None);
+    }
+    if ranges.len() == 2 {
+        return Ok(gpu_ranges_alias(ranges[0].0, ranges[1].0, bus)?.then_some((0, 1)));
+    }
+    let mut resolved_ends: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    let mut spans: Vec<Option<(usize, usize)>> = vec![None; ranges.len()];
+    let mut raw_scratch: Vec<(u64, u64)> = Vec::new();
+    let ensure_resolved = |idx: usize,
+                           ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
+                           bus: &dyn GpuMemoryBus,
+                           resolved_ends: &mut Vec<(u64, u64)>,
+                           spans: &mut [Option<(usize, usize)>],
+                           raw_scratch: &mut Vec<(u64, u64)>|
+     -> Result<(usize, usize), GpuExecError> {
+        if let Some(span) = spans[idx] {
+            return Ok(span);
+        }
+        raw_scratch.clear();
+        let r = ranges[idx].0;
+        bus.resolve_backing_ranges(r.gpu_va(), r.len().get(), raw_scratch)?;
+        let start_pos = resolved_ends.len();
+        for &(start, len) in raw_scratch.iter() {
+            if len == 0 {
+                return Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_invalid_backing_range",
+                ));
+            }
+            let end = start.checked_add(len).ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ))?;
+            resolved_ends.push((start, end));
+        }
+        let end_pos = resolved_ends.len();
+        if end_pos.saturating_sub(start_pos) > 1 {
+            resolved_ends[start_pos..end_pos].sort_unstable();
+        }
+        spans[idx] = Some((start_pos, end_pos));
+        Ok((start_pos, end_pos))
+    };
+    for i in 0..ranges.len() {
+        let writable_i = ranges[i].1;
+        for j in (i + 1)..ranges.len() {
+            if !(writable_i || ranges[j].1) {
+                continue;
+            }
+            let (ai0, ai1) = ensure_resolved(
+                i,
+                ranges,
+                bus,
+                &mut resolved_ends,
+                &mut spans,
+                &mut raw_scratch,
+            )?;
+            let (bi0, bi1) = ensure_resolved(
+                j,
+                ranges,
+                bus,
+                &mut resolved_ends,
+                &mut spans,
+                &mut raw_scratch,
+            )?;
+            if sorted_end_ranges_overlap(&resolved_ends[ai0..ai1], &resolved_ends[bi0..bi1]) {
+                return Ok(Some((i, j)));
             }
         }
     }
@@ -15315,7 +15410,80 @@ fn read_bounded_gpu_buffer(
     Ok(buf)
 }
 
+#[inline]
+fn sorted_end_ranges_overlap(left: &[(u64, u64)], right: &[(u64, u64)]) -> bool {
+    if left.len() == 1 && right.len() == 1 {
+        let (a_start, a_end) = left[0];
+        let (b_start, b_end) = right[0];
+        return a_start < b_end && b_start < a_end;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while let (Some(&(a_start, a_end)), Some(&(b_start, b_end))) = (left.get(i), right.get(j)) {
+        if a_start < b_end && b_start < a_end {
+            return true;
+        }
+        if a_end <= b_start {
+            i = i.saturating_add(1);
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    false
+}
+
 fn backing_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> Result<bool, GpuExecError> {
+    if a.len() == 1 && b.len() == 1 {
+        let (a_start, a_len) = a[0];
+        let (b_start, b_len) = b[0];
+        if a_len == 0 || b_len == 0 {
+            return Err(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ));
+        }
+        let a_end = a_start
+            .checked_add(a_len)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_backing_range"))?;
+        let b_end = b_start
+            .checked_add(b_len)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_invalid_backing_range"))?;
+        return Ok(a_start < b_end && b_start < a_end);
+    }
+    if a.len() <= 8 && b.len() <= 8 {
+        let mut left = [(0u64, 0u64); 8];
+        for (dst, &(start, len)) in left.iter_mut().zip(a.iter()) {
+            if len == 0 {
+                return Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_invalid_backing_range",
+                ));
+            }
+            let end = start.checked_add(len).ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ))?;
+            *dst = (start, end);
+        }
+        let mut right = [(0u64, 0u64); 8];
+        for (dst, &(start, len)) in right.iter_mut().zip(b.iter()) {
+            if len == 0 {
+                return Err(GpuExecError::InvalidSurface(
+                    "maxwell3d_invalid_backing_range",
+                ));
+            }
+            let end = start.checked_add(len).ok_or(GpuExecError::InvalidSurface(
+                "maxwell3d_invalid_backing_range",
+            ))?;
+            *dst = (start, end);
+        }
+        let left_slice = &mut left[..a.len()];
+        let right_slice = &mut right[..b.len()];
+        if left_slice.len() > 1 {
+            left_slice.sort_unstable();
+        }
+        if right_slice.len() > 1 {
+            right_slice.sort_unstable();
+        }
+        return Ok(sorted_end_ranges_overlap(left_slice, right_slice));
+    }
     let mut left: Vec<(u64, u64)> = Vec::with_capacity(a.len());
     for &(start, len) in a {
         if len == 0 {
@@ -15342,19 +15510,7 @@ fn backing_ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> Result<bool, Gp
     }
     left.sort_unstable();
     right.sort_unstable();
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while let (Some(&(a_start, a_end)), Some(&(b_start, b_end))) = (left.get(i), right.get(j)) {
-        if a_start < b_end && b_start < a_end {
-            return Ok(true);
-        }
-        if a_end <= b_start {
-            i = i.saturating_add(1);
-        } else {
-            j = j.saturating_add(1);
-        }
-    }
-    Ok(false)
+    Ok(sorted_end_ranges_overlap(&left, &right))
 }
 
 pub(crate) fn gpu_ranges_alias(

@@ -18,6 +18,7 @@
 //! - [`EventSupervisor`] (`am::IEventSupervisor`, cmds `1`, `11`, `103`, `121`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use viberden_types::{GuestVAddr, KernelObjectHandle};
@@ -2938,6 +2939,9 @@ struct QueuedVi2Slot {
     /// Earliest guest tick at which this buffer leaves the display (after its `swap_interval`
     /// completes) and may be retired back to the client.
     release_tick: u64,
+    /// Global [`ViState`] frame number that must complete host presentation before this slot is
+    /// returned to the guest (`docs/architecture.md` §5.2 `PresentQueue` backpressure).
+    frame_number: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -3003,15 +3007,28 @@ struct Vi2SharedState {
     client_states: Vec<Vi2ClientState>,
     notifications: [u32; 32],
     notification_event: Option<KernelObjectHandle>,
+    async_present_active: Arc<AtomicBool>,
+    present_completed_frame: Arc<AtomicU64>,
 }
 
 impl Vi2SharedState {
-    fn new() -> Self {
+    fn new(
+        async_present_active: Arc<AtomicBool>,
+        present_completed_frame: Arc<AtomicU64>,
+    ) -> Self {
         Self {
             client_states: vec![Vi2ClientState::default(); MAX_VI2_CLIENT_STATES],
             notifications: [0; 32],
             notification_event: None,
+            async_present_active,
+            present_completed_frame,
         }
+    }
+
+    fn is_frame_present_complete(&self, frame_number: u64) -> bool {
+        frame_number == 0
+            || !self.async_present_active.load(Ordering::Acquire)
+            || self.present_completed_frame.load(Ordering::Acquire) >= frame_number
     }
 
     fn set_notification_bit_raw(&mut self, bit: u32) -> Option<KernelObjectHandle> {
@@ -3070,7 +3087,7 @@ impl Vi2SharedState {
                             is_syncpoint_wait_satisfied(cur, u64::from(sp_val), false)
                         }),
                 };
-                if complete {
+                if complete && self.is_frame_present_complete(queued.frame_number) {
                     earliest = Some(
                         earliest.map_or(queued.release_tick, |cur| cur.min(queued.release_tick)),
                     );
@@ -3088,6 +3105,12 @@ impl Vi2SharedState {
         now_tick: u64,
         nvdrv_state: &Arc<Mutex<NvDrvState>>,
     ) -> Option<KernelObjectHandle> {
+        let async_present_active = self.async_present_active.load(Ordering::Acquire);
+        let present_completed_frame = if async_present_active {
+            self.present_completed_frame.load(Ordering::Acquire)
+        } else {
+            u64::MAX
+        };
         let mut notify_bits = Vec::new();
         for state in &mut self.client_states {
             if state.token == 0 {
@@ -3111,7 +3134,11 @@ impl Vi2SharedState {
                             is_syncpoint_wait_satisfied(cur, u64::from(sp_val), false)
                         }),
                 };
-                if !complete {
+                if !complete
+                    || (async_present_active
+                        && queued.frame_number > 0
+                        && present_completed_frame < queued.frame_number)
+                {
                     continue;
                 }
                 *entry = None;
@@ -3206,7 +3233,16 @@ impl Vi2Session {
         nvdrv_state: Arc<Mutex<NvDrvState>>,
         images: Arc<Mutex<NativeImageRegistry>>,
     ) -> Self {
-        let shared = Arc::new(Mutex::new(Vi2SharedState::new()));
+        let (async_present_active, present_completed_frame) = vi_state
+            .lock()
+            .map_or_else(
+                |_| (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0))),
+                |vi| vi.present_completion_handles(),
+            );
+        let shared = Arc::new(Mutex::new(Vi2SharedState::new(
+            async_present_active,
+            present_completed_frame,
+        )));
         if let Ok(mut vi) = vi_state.lock() {
             vi.register_periodic_hook(Arc::new(Vi2PeriodicReleaseHook {
                 shared: Arc::downgrade(&shared),
@@ -3602,9 +3638,11 @@ impl Vi2Session {
             ],
             fence: fence_opt,
         };
-        if let Ok(mut vi) = self.vi_state.lock() {
-            let _ = vi.present_native_frame(info);
-        }
+        let frame_number = if let Ok(mut vi) = self.vi_state.lock() {
+            vi.present_native_frame(info)
+        } else {
+            0
+        };
         let now_tick = ctx.system_tick();
         let vsync_ticks = u64::from(ctx.cntfrq_hz())
             .checked_div(refresh_hz)
@@ -3625,6 +3663,7 @@ impl Vi2Session {
                 *qslot = Some(QueuedVi2Slot {
                     fence: fence_opt,
                     release_tick,
+                    frame_number,
                 });
             }
             state_mut.available &= !(1u64 << slot);

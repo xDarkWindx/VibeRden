@@ -1522,6 +1522,8 @@ fn create_host_memory_with_fastmem_for_cores(
         .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
     host.register_writer(GPU_PULLER_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
+    // Single-host fastmem runs never consume `CpuWriteLogBank` (verify mode uses `create_host_memory`).
+    host.set_write_log_discard(true);
     Ok(host)
 }
 
@@ -8603,7 +8605,7 @@ where
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
-    install_vi_present_hook(
+    let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
         host,
@@ -8705,6 +8707,7 @@ where
         )?;
         (report, watch)
     };
+    present_guard.finish();
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
     log_run_stop_with_swapchain(
         opts.session_log.as_ref(),
@@ -8826,7 +8829,7 @@ where
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
-    install_vi_present_hook(
+    let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
         host,
@@ -8928,6 +8931,7 @@ where
         )?;
         (report, watch)
     };
+    present_guard.finish();
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
     log_run_stop_with_swapchain(
         opts.session_log.as_ref(),
@@ -9055,7 +9059,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
-    install_vi_present_hook(
+    let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
         host,
@@ -9119,8 +9123,6 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         .as_ref()
         .filter(|_| opts.selection.is_enabled())
         .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
-    let mut clock_pacer =
-        GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
     let hid_shmem_paddr = booted.hid_shmem_paddr;
     let hid_state = booted.service_set.hid_state();
     let mut standalone_hid = opts.live_input.is_none().then(HidShmPublisher::new);
@@ -9186,9 +9188,9 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
                 if max_frames_reached || quit_requested {
                     return true;
                 }
-                if let Some(pacer) = clock_pacer.as_mut() {
-                    pacer.pace(progress.total_ticks, opts.control.map(|(_, q)| q));
-                }
+                // Never sleep the multicore coordinator thread on `GuestClockPacer`: doing so does
+                // not pause the guest CPU worker threads and instead starves HID delivery, periodic
+                // stats, and VSync polling whenever `SharedGuestClock::jump_to` skips an idle wait.
                 false
             },
             || {
@@ -9204,6 +9206,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         )
         .map_err(|err| format!("multicore guest execution failed: {err}"));
     let report = finalize_observer_hid_sync(run_res, hid_sync_error)?;
+    present_guard.finish();
     let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
     log_run_stop_with_swapchain(
         opts.session_log.as_ref(),
@@ -10428,7 +10431,7 @@ where
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
     attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
-    install_vi_present_hook(
+    let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
         host_a,
@@ -10544,6 +10547,7 @@ where
         }
     }
     let service_diag = booted.service_set.diagnostics_snapshot();
+    present_guard.finish();
     detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
     Ok((
         outcome,
@@ -13078,6 +13082,225 @@ fn log_vi_present_outcome(
     }
 }
 
+struct ViPresentQueueGuard {
+    vi_state: Option<Arc<Mutex<viberden_hos::services::vi::ViState>>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ViPresentQueueGuard {
+    fn inactive() -> Self {
+        Self {
+            vi_state: None,
+            join: None,
+        }
+    }
+
+    fn finish(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if let Some(join) = self.join.take() {
+            if let Some(ref vi) = self.vi_state
+                && let Ok(mut guard) = vi.lock()
+            {
+                // Clearing the callback drops the `PresentQueue` sender so the worker drains all
+                // remaining queued frames and exits cleanly.
+                guard.set_frame_present_info_callback(None);
+            }
+            let _ = join.join();
+            if let Some(vi) = self.vi_state.take()
+                && let Ok(mut guard) = vi.lock()
+            {
+                let _ = guard.set_async_present_mode(false);
+            }
+        }
+    }
+}
+
+impl Drop for ViPresentQueueGuard {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+struct PresentQueueJob {
+    info: viberden_hos::PresentedFrameInfo,
+    steps: u64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared present execution body used by both synchronous and async PresentQueue paths"
+)]
+fn execute_vi_present_job(
+    info: viberden_hos::PresentedFrameInfo,
+    steps: u64,
+    host_cb: &CliHostMemory,
+    nvdrv_cb: &Arc<Mutex<NvDrvState>>,
+    diag_cb: &Arc<Mutex<CliGpuExecDiagnostics>>,
+    input_cb: Option<&Arc<Mutex<LiveInputHub>>>,
+    trace_cb: Option<&SharedLiveTraceRecorder>,
+    direct_present: Option<&VkMaxwell3dPresentHandle>,
+    stream_frames: bool,
+    direct_scratch: &Mutex<DirectPresentScratch>,
+    log_cb: Option<&Arc<Mutex<SessionLogWriter>>>,
+    tracker: &Mutex<ViPresentTracker>,
+    started: Instant,
+    turing_gob_swap: bool,
+) {
+    // Snapshot `gpu_diag` and drop its lock BEFORE waiting on GPU or reading guest memory.
+    if direct_present.is_some() || stream_frames || trace_cb.is_some() {
+        if let Some((sp_id, sp_val)) = info.fence {
+            let _ = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
+                nvdrv_cb,
+                sp_id,
+                sp_val,
+                Some(std::time::Duration::from_secs(5)),
+            );
+        } else {
+            viberden_hos::services::nvdrv::drain_gpu_backend(nvdrv_cb);
+        }
+    }
+    let (total_draws, total_clears) = diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
+    if let Some(rec_arc) = trace_cb {
+        record_vi_present_for_trace(host_cb, nvdrv_cb, info, rec_arc);
+    }
+    let mut disconnect_warning: Option<String> = None;
+    let mut undecodable: Option<String> = None;
+    let mut swapchain_error: Option<String> = None;
+    if let Some(present_handle) = direct_present {
+        let outcome = present_frame_direct_swapchain(
+            present_handle,
+            host_cb,
+            nvdrv_cb,
+            info,
+            direct_scratch,
+            turing_gob_swap,
+            diag_cb,
+        );
+        undecodable = outcome.undecodable;
+        swapchain_error = outcome.present_error;
+        if let Some(input_arc) = input_cb
+            && let Ok(mut hub) = input_arc.lock()
+        {
+            if undecodable.is_some() {
+                hub.record_frame_decode_error();
+            }
+            if let Some((width, height)) = outcome.telemetry_dims {
+                hub.send_telemetry(crate::frame_stream::FrameStreamHeader {
+                    width,
+                    height,
+                    frame_index: info.frame_number,
+                    steps,
+                    draws_3d: u32::try_from(total_draws).unwrap_or(u32::MAX),
+                    clears_3d: u32::try_from(total_clears).unwrap_or(u32::MAX),
+                });
+            }
+            disconnect_warning = hub.take_unlogged_disconnect_reason();
+        }
+    } else if stream_frames {
+        let should_capture = input_cb.is_some_and(|arc| {
+            arc.lock()
+                .is_ok_and(|hub| hub.should_capture_present_frames())
+        });
+        if should_capture {
+            let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
+            let supported_direct_transform =
+                (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
+            let raw_fmt = if info.external_format != 0 {
+                info.external_format
+            } else {
+                info.format
+            };
+            let force_opaque_alpha = raw_fmt == crate::frame_stream::PIXEL_FORMAT_RGBX8888;
+            let resident_rgba = if supported_direct_transform
+                && let Some((crop_opt, _out_w, _out_h)) = resolve_direct_crop(info)
+                && let Some(land_handle) = host_cb.lander().land_handle()
+                && let Some((_guest_va, _tiled_size, phys_ranges)) =
+                    resolve_presented_phys_ranges(host_cb, nvdrv_cb, info)
+            {
+                land_handle
+                    .try_readback_resident_rgba8(
+                        phys_ranges,
+                        info.width,
+                        info.height,
+                        crop_opt,
+                        flip_v,
+                        force_opaque_alpha,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some((out_w, out_h, rgba8)) = resident_rgba {
+                if let Some(input_arc) = input_cb
+                    && let Ok(mut hub) = input_arc.lock()
+                {
+                    hub.submit_owned_rgba8_present_frame(
+                        out_w,
+                        out_h,
+                        rgba8,
+                        info.frame_number,
+                        steps,
+                        total_draws,
+                        total_clears,
+                    );
+                    disconnect_warning = hub.take_unlogged_disconnect_reason();
+                }
+            } else {
+                let maybe_buf = input_cb.and_then(|arc| {
+                    let hub = arc.lock().ok()?;
+                    if !hub.should_capture_present_frames() {
+                        return None;
+                    }
+                    Some(hub.take_present_buffer())
+                });
+                if let Some(mut tiled_buf) = maybe_buf {
+                    // Snapshot raw tiled guest framebuffer BEFORE locking `input_cb`; unswizzle,
+                    // Vulkan present passes, and TCP writes happen strictly on the presenter thread.
+                    let captured =
+                        read_presented_tiled_frame_into(host_cb, nvdrv_cb, info, &mut tiled_buf);
+                    if let Some(input_arc) = input_cb
+                        && let Ok(mut hub) = input_arc.lock()
+                    {
+                        if let Some(tiled_size) = captured {
+                            hub.submit_tiled_present_frame(
+                                info,
+                                tiled_buf,
+                                tiled_size,
+                                turing_gob_swap,
+                                steps,
+                                total_draws,
+                                total_clears,
+                            );
+                        } else {
+                            hub.recycle_present_buffer(tiled_buf);
+                            hub.record_frame_decode_error();
+                            undecodable = Some(describe_undecodable_frame(info));
+                        }
+                        disconnect_warning = hub.take_unlogged_disconnect_reason();
+                    }
+                }
+            }
+        }
+    }
+    if let Some(log_arc) = log_cb {
+        log_vi_present_outcome(
+            log_arc,
+            tracker,
+            started,
+            total_draws,
+            total_clears,
+            swapchain_error,
+            undecodable,
+            disconnect_warning,
+        );
+    }
+}
+
+#[must_use]
 fn install_vi_present_hook(
     vi_state: &Arc<Mutex<viberden_hos::services::vi::ViState>>,
     nvdrv_state: &Arc<Mutex<NvDrvState>>,
@@ -13085,13 +13308,13 @@ fn install_vi_present_hook(
     gpu_diag: &Arc<Mutex<CliGpuExecDiagnostics>>,
     opts: &SingleCpuRuntimeOptions<'_>,
     turing_gob_swap: bool,
-) {
+) -> ViPresentQueueGuard {
     if opts.session_log.is_none()
         && opts.control.is_none()
         && opts.live_input.is_none()
         && opts.trace_recorder.is_none()
     {
-        return;
+        return ViPresentQueueGuard::inactive();
     }
     let diag_cb = Arc::clone(gpu_diag);
     let log_cb = opts.session_log.clone();
@@ -13113,6 +13336,83 @@ fn install_vi_present_hook(
     let started = opts.run_started;
     let tracker = Mutex::new(ViPresentTracker::default());
     let direct_scratch = Mutex::new(DirectPresentScratch::default());
+
+    // Offload syncpoint waits + resident swapchain blits / readbacks onto a dedicated bounded
+    // `PresentQueue` thread (`docs/architecture.md` §5.2) when presenting live frames without
+    // lockstep `.vrtrace` recording. Slot backpressure in `ViState` (`BufferQueue` + `IVi2Session`)
+    // prevents the guest from overwriting any framebuffer slot until its read/blit completes.
+    if trace_cb.is_none() && (direct_present.is_some() || stream_frames) {
+        let syncpoint_notify = nvdrv_state.lock().ok().map(|nv| nv.syncpoint_notify());
+        if let Ok(mut vi_guard) = vi_state.lock() {
+            let (present_completed_frame, present_sync) = vi_guard.set_async_present_mode(true);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<PresentQueueJob>(4);
+            let worker_notify = syncpoint_notify.clone();
+            let spawn_res = std::thread::Builder::new()
+                .name(String::from("viberden-present-queue"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        execute_vi_present_job(
+                            job.info,
+                            job.steps,
+                            host_cb.as_ref(),
+                            &nvdrv_cb,
+                            &diag_cb,
+                            input_cb.as_ref(),
+                            None,
+                            direct_present.as_ref(),
+                            stream_frames,
+                            &direct_scratch,
+                            log_cb.as_ref(),
+                            &tracker,
+                            started,
+                            turing_gob_swap,
+                        );
+                        let completed_frame = job.info.frame_number;
+                        present_completed_frame.store(completed_frame, Ordering::Release);
+                        if let Ok(mut guard) = present_sync.0.lock() {
+                            if *guard < completed_frame {
+                                *guard = completed_frame;
+                            }
+                            present_sync.1.notify_all();
+                        }
+                        if let Some(ref notify) = worker_notify {
+                            notify.end_in_flight();
+                            notify.bump_and_notify();
+                        }
+                    }
+                });
+            if let Ok(join) = spawn_res {
+                let tx_lock = Mutex::new(tx);
+                vi_guard.set_frame_present_info_callback(Some(Arc::new(move |info| {
+                    let steps = live_cb.as_ref().map_or(0, |live| {
+                        live.frames_presented
+                            .store(info.frame_number, Ordering::Relaxed);
+                        live.rdc_capture.on_guest_present();
+                        live.steps.load(Ordering::Relaxed)
+                    });
+                    if let Some(ref notify) = syncpoint_notify {
+                        notify.begin_in_flight();
+                    }
+                    let sent = tx_lock
+                        .lock()
+                        .is_ok_and(|sender| sender.send(PresentQueueJob { info, steps }).is_ok());
+                    if !sent
+                        && let Some(ref notify) = syncpoint_notify
+                    {
+                        notify.end_in_flight();
+                        notify.bump_and_notify();
+                    }
+                })));
+                return ViPresentQueueGuard {
+                    vi_state: Some(Arc::clone(vi_state)),
+                    join: Some(join),
+                };
+            }
+            let _ = vi_guard.set_async_present_mode(false);
+        }
+        return ViPresentQueueGuard::inactive();
+    }
+
     if let Ok(mut vi_guard) = vi_state.lock() {
         vi_guard.set_frame_present_info_callback(Some(Arc::new(move |info| {
             let steps = live_cb.as_ref().map_or(0, |live| {
@@ -13121,162 +13421,25 @@ fn install_vi_present_hook(
                 live.rdc_capture.on_guest_present();
                 live.steps.load(Ordering::Relaxed)
             });
-            // Snapshot `gpu_diag` and drop its lock BEFORE waiting on GPU or reading guest memory.
-            if direct_present.is_some() || stream_frames || trace_cb.is_some() {
-                if let Some((sp_id, sp_val)) = info.fence {
-                    let _ = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
-                        &nvdrv_cb,
-                        sp_id,
-                        sp_val,
-                        Some(std::time::Duration::from_secs(5)),
-                    );
-                } else {
-                    viberden_hos::services::nvdrv::drain_gpu_backend(&nvdrv_cb);
-                }
-            }
-            let (total_draws, total_clears) =
-                diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
-            if let Some(rec_arc) = &trace_cb {
-                record_vi_present_for_trace(host_cb.as_ref(), &nvdrv_cb, info, rec_arc);
-            }
-            let mut disconnect_warning: Option<String> = None;
-            let mut undecodable: Option<String> = None;
-            let mut swapchain_error: Option<String> = None;
-            if let Some(ref present_handle) = direct_present {
-                let outcome = present_frame_direct_swapchain(
-                    present_handle,
-                    host_cb.as_ref(),
-                    &nvdrv_cb,
-                    info,
-                    &direct_scratch,
-                    turing_gob_swap,
-                    &diag_cb,
-                );
-                undecodable = outcome.undecodable;
-                swapchain_error = outcome.present_error;
-                if let Some(input_arc) = &input_cb
-                    && let Ok(mut hub) = input_arc.lock()
-                {
-                    if undecodable.is_some() {
-                        hub.record_frame_decode_error();
-                    }
-                    if let Some((width, height)) = outcome.telemetry_dims {
-                        hub.send_telemetry(crate::frame_stream::FrameStreamHeader {
-                            width,
-                            height,
-                            frame_index: info.frame_number,
-                            steps,
-                            draws_3d: u32::try_from(total_draws).unwrap_or(u32::MAX),
-                            clears_3d: u32::try_from(total_clears).unwrap_or(u32::MAX),
-                        });
-                    }
-                    disconnect_warning = hub.take_unlogged_disconnect_reason();
-                }
-            } else if stream_frames {
-                let should_capture = input_cb.as_ref().is_some_and(|arc| {
-                    arc.lock()
-                        .is_ok_and(|hub| hub.should_capture_present_frames())
-                });
-                if should_capture {
-                    let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
-                    let supported_direct_transform =
-                        (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
-                    let raw_fmt = if info.external_format != 0 {
-                        info.external_format
-                    } else {
-                        info.format
-                    };
-                    let force_opaque_alpha = raw_fmt == crate::frame_stream::PIXEL_FORMAT_RGBX8888;
-                    let resident_rgba = if supported_direct_transform
-                        && let Some((crop_opt, _out_w, _out_h)) = resolve_direct_crop(info)
-                        && let Some(land_handle) = host_cb.lander().land_handle()
-                        && let Some((_guest_va, _tiled_size, phys_ranges)) =
-                            resolve_presented_phys_ranges(host_cb.as_ref(), &nvdrv_cb, info)
-                    {
-                        land_handle
-                            .try_readback_resident_rgba8(
-                                phys_ranges,
-                                info.width,
-                                info.height,
-                                crop_opt,
-                                flip_v,
-                                force_opaque_alpha,
-                            )
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    };
-                    if let Some((out_w, out_h, rgba8)) = resident_rgba {
-                        if let Some(input_arc) = &input_cb
-                            && let Ok(mut hub) = input_arc.lock()
-                        {
-                            hub.submit_owned_rgba8_present_frame(
-                                out_w,
-                                out_h,
-                                rgba8,
-                                info.frame_number,
-                                steps,
-                                total_draws,
-                                total_clears,
-                            );
-                            disconnect_warning = hub.take_unlogged_disconnect_reason();
-                        }
-                    } else {
-                        let maybe_buf = input_cb.as_ref().and_then(|arc| {
-                            let hub = arc.lock().ok()?;
-                            if !hub.should_capture_present_frames() {
-                                return None;
-                            }
-                            Some(hub.take_present_buffer())
-                        });
-                        if let Some(mut tiled_buf) = maybe_buf {
-                            // Snapshot raw tiled guest framebuffer BEFORE locking `input_cb`; unswizzle,
-                            // Vulkan present passes, and TCP writes happen strictly on the presenter thread.
-                            let captured = read_presented_tiled_frame_into(
-                                host_cb.as_ref(),
-                                &nvdrv_cb,
-                                info,
-                                &mut tiled_buf,
-                            );
-                            if let Some(input_arc) = &input_cb
-                                && let Ok(mut hub) = input_arc.lock()
-                            {
-                                if let Some(tiled_size) = captured {
-                                    hub.submit_tiled_present_frame(
-                                        info,
-                                        tiled_buf,
-                                        tiled_size,
-                                        turing_gob_swap,
-                                        steps,
-                                        total_draws,
-                                        total_clears,
-                                    );
-                                } else {
-                                    hub.recycle_present_buffer(tiled_buf);
-                                    hub.record_frame_decode_error();
-                                    undecodable = Some(describe_undecodable_frame(info));
-                                }
-                                disconnect_warning = hub.take_unlogged_disconnect_reason();
-                            }
-                        }
-                    }
-                }
-            }
-            if let Some(log_arc) = &log_cb {
-                log_vi_present_outcome(
-                    log_arc,
-                    &tracker,
-                    started,
-                    total_draws,
-                    total_clears,
-                    swapchain_error,
-                    undecodable,
-                    disconnect_warning,
-                );
-            }
+            execute_vi_present_job(
+                info,
+                steps,
+                host_cb.as_ref(),
+                &nvdrv_cb,
+                &diag_cb,
+                input_cb.as_ref(),
+                trace_cb.as_ref(),
+                direct_present.as_ref(),
+                stream_frames,
+                &direct_scratch,
+                log_cb.as_ref(),
+                &tracker,
+                started,
+                turing_gob_swap,
+            );
         })));
     }
+    ViPresentQueueGuard::inactive()
 }
 
 fn snapshot_swapchain_present(
@@ -22280,7 +22443,8 @@ mod tests {
             window_present: None,
             max_frames: None,
         };
-        super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log, false);
+        let _present_guard_log =
+            super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log, false);
         let binder_id = {
             let mut g = vi.lock().unwrap();
             let d = g.open_display("Default").unwrap();
@@ -22360,7 +22524,7 @@ mod tests {
             &opts_ctrl.live_control().unwrap(),
             &live
         ));
-        super::install_vi_present_hook(
+        let _present_guard_ctrl = super::install_vi_present_hook(
             &vi,
             &nvdrv_arc,
             &host_arc,
@@ -23859,7 +24023,7 @@ mod tests {
         let gpu_diag_arc = std::sync::Arc::new(std::sync::Mutex::new(
             super::CliGpuExecDiagnostics::new(false),
         ));
-        super::install_vi_present_hook(
+        let _present_guard_tcp = super::install_vi_present_hook(
             &booted.vi_state,
             &booted.nvdrv_state,
             &host,
@@ -25781,7 +25945,7 @@ mod tests {
             true,
         )
         .unwrap();
-        super::install_vi_present_hook(
+        let _present_guard_trace = super::install_vi_present_hook(
             &booted.vi_state,
             &booted.nvdrv_state,
             &host,

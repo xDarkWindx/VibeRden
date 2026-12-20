@@ -15,8 +15,9 @@
 //!   [`InputParcel`] / [`OutputParcel`] framing and single-threaded consumer auto-recycle.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use viberden_types::KernelObjectHandle;
 
@@ -320,6 +321,8 @@ struct BufferSlot {
     request_buffer_called: bool,
     is_preallocated: bool,
     frame_number: u64,
+    /// Global [`ViState`] monotonic frame number assigned on the last `QueueBuffer` of this slot.
+    global_frame_number: u64,
     /// Tick at which the next frame replaces this one on screen; `None` while nothing does.
     release_tick: Option<u64>,
 }
@@ -332,6 +335,7 @@ impl Default for BufferSlot {
             request_buffer_called: false,
             is_preallocated: false,
             frame_number: 0,
+            global_frame_number: 0,
             release_tick: None,
         }
     }
@@ -547,6 +551,9 @@ pub struct BinderBufferQueue {
     next_display_tick: u64,
     /// When the buffer handed out by the last `DequeueBuffer` leaves the screen.
     dequeue_ready_tick: Option<u64>,
+    /// Global frame number of the slot just handed out by `DequeueBuffer`, used by async
+    /// `PresentQueue` backpressure so the guest cannot overwrite a slot still being read/blitted.
+    last_dequeued_global_frame: Option<u64>,
 }
 
 impl Default for BinderBufferQueue {
@@ -579,6 +586,7 @@ impl BinderBufferQueue {
             now_tick: 0,
             next_display_tick: 0,
             dequeue_ready_tick: None,
+            last_dequeued_global_frame: None,
         }
     }
 
@@ -780,8 +788,10 @@ impl BinderBufferQueue {
             return BinderStatus::BadValue;
         };
 
+        let prev_global_frame = slot.global_frame_number;
         slot.state = BufferSlotState::Dequeued;
         slot.release_tick = None;
+        self.last_dequeued_global_frame = (prev_global_frame > 0).then_some(prev_global_frame);
         if wait > 0 {
             self.dequeue_ready_tick = Some(self.now_tick.saturating_add(wait));
         }
@@ -1250,6 +1260,9 @@ pub struct ViState {
     frame_present_hook: Option<FramePresentHook>,
     frame_present_info_hook: Option<FramePresentInfoHook>,
     last_native_frame: Option<PresentedFrameInfo>,
+    async_present_active: Arc<AtomicBool>,
+    present_completed_frame: Arc<AtomicU64>,
+    present_sync: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl Default for ViState {
@@ -1288,6 +1301,9 @@ impl ViState {
             frame_present_hook: None,
             frame_present_info_hook: None,
             last_native_frame: None,
+            async_present_active: Arc::new(AtomicBool::new(false)),
+            present_completed_frame: Arc::new(AtomicU64::new(0)),
+            present_sync: Arc::new((Mutex::new(0), Condvar::new())),
         }
     }
 
@@ -1321,6 +1337,71 @@ impl ViState {
         cb: Option<Arc<dyn Fn(PresentedFrameInfo) + Send + Sync>>,
     ) {
         self.frame_present_info_hook = cb.map(FramePresentInfoHook);
+    }
+
+    /// Enables or disables async `PresentQueue` slot-release backpressure, returning the shared
+    /// completion counter and condvar signaled by the compositor/presenter thread after each frame
+    /// finishes reading or presenting its backing framebuffer.
+    pub fn set_async_present_mode(
+        &mut self,
+        active: bool,
+    ) -> (Arc<AtomicU64>, Arc<(Mutex<u64>, Condvar)>) {
+        if active {
+            let cur = self.total_queued_frames;
+            self.present_completed_frame.store(cur, Ordering::Release);
+            if let Ok(mut guard) = self.present_sync.0.lock() {
+                *guard = cur;
+            }
+            self.async_present_active.store(true, Ordering::Release);
+        } else {
+            self.async_present_active.store(false, Ordering::Release);
+            if let Ok(mut guard) = self.present_sync.0.lock() {
+                *guard = u64::MAX;
+                self.present_sync.1.notify_all();
+            }
+        }
+        (
+            Arc::clone(&self.present_completed_frame),
+            Arc::clone(&self.present_sync),
+        )
+    }
+
+    /// Returns lock-free handles `(async_present_active, present_completed_frame)` used by Switch 2
+    /// `IVi2Session` slot retirement to avoid releasing a framebuffer while the `PresentQueue`
+    /// thread is still reading/blitting it.
+    #[must_use]
+    pub fn present_completion_handles(&self) -> (Arc<AtomicBool>, Arc<AtomicU64>) {
+        (
+            Arc::clone(&self.async_present_active),
+            Arc::clone(&self.present_completed_frame),
+        )
+    }
+
+    fn wait_for_present_frame(&self, frame_number: u64) {
+        if frame_number == 0
+            || !self.async_present_active.load(Ordering::Acquire)
+            || self.present_completed_frame.load(Ordering::Acquire) >= frame_number
+        {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (lock, cvar) = &*self.present_sync;
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        while self.async_present_active.load(Ordering::Acquire)
+            && self.present_completed_frame.load(Ordering::Acquire) < frame_number
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let Ok((next_guard, _)) = cvar.wait_timeout(guard, rem) else {
+                break;
+            };
+            guard = next_guard;
+        }
     }
 
     /// Presents a Switch 2 native `IVi2Session` frame directly through `ViState`, incrementing
@@ -1589,10 +1670,17 @@ impl ViState {
         let before = binder.queued_frames();
         let (reply, status) = binder.transact_with_status(code, parcel_data);
         let ready_tick = binder.dequeue_ready_tick.take();
+        let wait_present_frame = binder.last_dequeued_global_frame.take();
         let delta = binder.queued_frames().saturating_sub(before);
         let presented_info = binder.last_presented_frame_info();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
         if delta > 0 {
+            if let Some(slot_i32) = binder.last_presented_slot()
+                && let Some(idx) = BinderBufferQueue::slot_index(slot_i32)
+                && let Some(slot) = binder.slots.get_mut(idx)
+            {
+                slot.global_frame_number = self.total_queued_frames;
+            }
             self.total_queued_frames_atomic
                 .store(self.total_queued_frames, Ordering::Release);
             if let Some(hook) = &self.frame_present_hook {
@@ -1604,6 +1692,9 @@ impl ViState {
                 info.frame_number = self.total_queued_frames;
                 (hook.0)(info);
             }
+        }
+        if let Some(req_frame) = wait_present_frame {
+            self.wait_for_present_frame(req_frame);
         }
         Some((reply, status, ready_tick))
     }

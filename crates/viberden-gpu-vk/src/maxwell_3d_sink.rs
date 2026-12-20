@@ -16589,6 +16589,15 @@ impl VkMaxwell3dSink {
         Ok((cache_key, arc_res, arc_bytecode, digest))
     }
 
+    fn on_worker_error(&mut self, msg: String) {
+        self.last_vk_error = Some(msg);
+        self.cached_bindless_heap = None;
+        self.rt_zeta_memo.clear();
+        self.stage_tex_bank_memo[0].clear();
+        self.stage_tex_bank_memo[1].clear();
+        self.texture_cache.on_worker_reset();
+    }
+
     fn finish_worker_reply<T>(
         &mut self,
         reply: Result<Result<T, VkBackendError>, mpsc::RecvError>,
@@ -16599,11 +16608,11 @@ impl VkMaxwell3dSink {
                 Ok(val)
             }
             Ok(Err(err)) => {
-                self.last_vk_error = Some(err.to_string());
+                self.on_worker_error(err.to_string());
                 Err(vk_err_to_exec_err(&err))
             }
             Err(_) => {
-                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+                self.on_worker_error(String::from("vk_worker_disconnected"));
                 Err(GpuExecError::InvalidSurface("vk_worker_disconnected"))
             }
         }
@@ -16670,11 +16679,7 @@ impl VkMaxwell3dSink {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(msg) = err {
-            self.last_vk_error = Some(msg);
-            self.cached_bindless_heap = None;
-            self.rt_zeta_memo.clear();
-            self.stage_tex_bank_memo[0].clear();
-            self.stage_tex_bank_memo[1].clear();
+            self.on_worker_error(msg);
             return Err(GpuExecError::InvalidSurface("vk_worker_async_error"));
         }
         Ok(())

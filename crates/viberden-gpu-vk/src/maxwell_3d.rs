@@ -16590,6 +16590,8 @@ impl Maxwell3dVkSession {
         let mut transient = DrawTransient::empty();
         let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
         scratch.clear();
+        let mut tex_uploads = Vec::new();
+        let mut tex_uploads_recorded = false;
         let res = self.execute_resident_draw_inner(
             req,
             prepared_ib.as_deref(),
@@ -16600,8 +16602,45 @@ impl Maxwell3dVkSession {
             force_flush,
             &mut transient,
             &mut scratch,
+            &mut tex_uploads,
+            &mut tex_uploads_recorded,
         );
         if res.is_err() {
+            // If this draw carried first-time resident texture uploads that were not yet
+            // committed (e.g. failed at pipeline validation on emulated D24 depth bias),
+            // finish recording and committing them before flushing so already-queued async
+            // draws referencing those content IDs with elided pixels do not cascade into
+            // `invalid_maxwell_texture_upload`.
+            if !transient.pending_textures.is_empty() {
+                if !tex_uploads_recorded && !tex_uploads.is_empty() {
+                    let upload_ok = (|| -> Res<()> {
+                        let cb = self.acquire_batched_command_buffer()?;
+                        let dev = {
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let (_, dev) = dev_handles(ctx)?;
+                            dev.clone()
+                        };
+                        self.end_active_render_pass(&dev, cb);
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        Self::record_fused_tex_uploads(
+                            &mut self.astc_gpu,
+                            ctx,
+                            &dev,
+                            cb,
+                            &tex_uploads,
+                            &mut transient,
+                        )
+                    })()
+                    .is_ok();
+                    tex_uploads_recorded = upload_ok;
+                }
+                if tex_uploads_recorded {
+                    let pending_now = std::mem::take(&mut transient.pending_textures);
+                    for (k, img) in pending_now {
+                        self.insert_resident_texture(k, img, &mut transient.retired_textures);
+                    }
+                }
+            }
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
@@ -16647,6 +16686,8 @@ impl Maxwell3dVkSession {
         force_flush: bool,
         transient: &mut DrawTransient,
         scratch: &mut ResidentDrawScratch,
+        tex_uploads_out: &mut Vec<FusedTexUpload>,
+        tex_uploads_recorded: &mut bool,
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let t_tex = self.perf.start_timer();
@@ -16656,13 +16697,14 @@ impl Maxwell3dVkSession {
                 &mut transient.retired_textures,
             );
         }
-        let tex_uploads = self.prepare_fused_texture_uploads(
+        *tex_uploads_out = self.prepare_fused_texture_uploads(
             req.normal_textures,
             req.heap.as_ref(),
             transient,
             Some(&mut scratch.transient_bound_keys),
             true,
         )?;
+        let tex_uploads = &*tex_uploads_out;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
@@ -17693,9 +17735,10 @@ impl Maxwell3dVkSession {
                     ctx,
                     &dev,
                     cb,
-                    &tex_uploads,
+                    tex_uploads,
                     transient,
                 )?;
+                *tex_uploads_recorded = true;
             }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.

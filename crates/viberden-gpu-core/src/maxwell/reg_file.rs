@@ -188,8 +188,10 @@ const fn set_mask_range(
 const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     let mut mask = [0_u64; MAXWELL_3D_DIRTY_WORDS];
     set_mask_bit(&mut mask, 0x0044); // WAIT_FOR_IDLE
+    set_mask_bit(&mut mask, 0x0082); // VIEWPORT_GUARD_ENABLE (unused by draw state capture)
     set_mask_range(&mut mask, 0x008E, 0x008F); // AMPERE_INDEX_BUFFER_SIZE_{A,B}
     set_mask_bit(&mut mask, 0x00B2); // SYNC_INFO
+    set_mask_range(&mut mask, 0x00D8, 0x00D9); // DEPTH_BOUNDS_PACK (unused by draw state capture)
     set_mask_range(&mut mask, 0x0141, 0x0142); // SET_ROOT_TABLE_{SELECTOR,DATA}
     set_mask_range(&mut mask, 0x0180, 0x01BF); // AMPERE_VERTEX_STREAM_SIZES[0..32]
     set_mask_range(&mut mask, 0x035D, 0x035E); // VERTEX_BUFFER_{FIRST,COUNT}
@@ -198,8 +200,13 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_bit(&mut mask, 0x0378); // FRAGMENT_BARRIER
     set_mask_bit(&mut mask, 0x03DF); // TILED_CACHE_BARRIER
     set_mask_bit(&mut mask, 0x043E); // CLEAR_CONTROL
+    set_mask_bit(&mut mask, 0x0446); // VERTEX_ID_BASE (draw state reads 0x050D)
+    set_mask_range(&mut mask, 0x047C, 0x047D); // BIT_MASK_SELECT / TRIGGER_FLAG (unused by draw state)
     set_mask_range(&mut mask, 0x0485, 0x0486); // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
+    set_mask_range(&mut mask, 0x0490, 0x0497); // VIEWPORT_GUARD_BOUNDS (unused by draw state)
+    set_mask_bit(&mut mask, 0x04B2); // INVALIDATE_SHADER_CACHES_NO_WFI
     set_mask_range(&mut mask, 0x050D, 0x050E); // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
+    set_mask_bit(&mut mask, 0x0556); // RENDER_ENABLE_OVERRIDE (unused by draw state)
     set_mask_range(&mut mask, 0x0585, 0x0586); // DRAW_{END,BEGIN}
     set_mask_range(&mut mask, 0x05F2, 0x05F8); // INDEX_BUFFER_*
     set_mask_bit(&mut mask, 0x0652); // PRIMITIVE_TOPOLOGY_CONTROL

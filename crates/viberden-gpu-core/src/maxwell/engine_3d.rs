@@ -2282,6 +2282,7 @@ impl Maxwell3dEngine {
         let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
         let macro_index = offset.wrapping_shr(1) % MME_MACRO_COUNT;
 
+        let mut bus = bus;
         if self.ampere_mode {
             let cur_ver = self.turing_version.load(Ordering::Acquire);
             let cache_stale = !matches!(
@@ -2302,7 +2303,14 @@ impl Maxwell3dEngine {
                 let hle_id = snap.macro_hle(macro_index);
                 if hle_id != NativeMacroHleId::None
                     && self.regs.shadow_control() != ShadowRamControl::Replay
-                    && self.try_run_direct_turing_hle(hle_id, pos, channel, params, out)
+                    && self.try_run_direct_turing_hle(
+                        hle_id,
+                        pos,
+                        channel,
+                        params,
+                        bus.as_deref_mut(),
+                        out,
+                    )
                 {
                     return Ok(());
                 }
@@ -2524,8 +2532,23 @@ impl Maxwell3dEngine {
         pos: WritePos,
         channel: ChannelHandle,
         params: &[u32],
+        bus: Option<&mut (dyn GpuMemoryBus + '_)>,
         out: &mut Vec<Maxwell3dOp>,
     ) -> bool {
+        const FIRST_MACRO_METHOD: u64 = 0x0E00;
+        const MAX_HLE_INSTANCES: u32 = 0x1_0000;
+        #[inline]
+        fn methods_fit(first: u32, writes: u64, stride: u32) -> bool {
+            if writes == 0 {
+                return true;
+            }
+            let Some(span) = writes.saturating_sub(1).checked_mul(u64::from(stride)) else {
+                return false;
+            };
+            u64::from(first)
+                .checked_add(span)
+                .is_some_and(|last| last < FIRST_MACRO_METHOD)
+        }
         let max_emitted = self.turing_mme.limits().max_emitted_methods;
         match id {
             NativeMacroHleId::BindConstBuffer => {
@@ -2926,7 +2949,729 @@ impl Maxwell3dEngine {
                 true
             }
 
-            _ => false,
+            NativeMacroHleId::BlendMaskBits => {
+                if max_emitted < 9 {
+                    return false;
+                }
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let _ = self.regs.write(0x0671, 0);
+                for i in 0..8_u16 {
+                    let shift = u32::from(i).saturating_add(8);
+                    let _ = self
+                        .regs
+                        .write(0x04D8_u16.saturating_add(i), p0.wrapping_shr(shift) & 1);
+                }
+                self.turing_mme.record_hle_execution(9, 0);
+                true
+            }
+
+            NativeMacroHleId::ScissorPairs => {
+                if params.len() < 4 || max_emitted < 8 {
+                    return false;
+                }
+                for i in 0..4_u16 {
+                    let Some(&p) = params.get(usize::from(i)) else {
+                        return false;
+                    };
+                    let base = 0x0680_u16.saturating_add(i.saturating_mul(2));
+                    let _ = self.regs.write(base, p & 0x1FFF);
+                    let _ = self
+                        .regs
+                        .write(base.saturating_add(1), p.wrapping_shr(16) & 0x1FFF);
+                }
+                self.turing_mme.record_hle_execution(8, 0);
+                true
+            }
+
+            NativeMacroHleId::ViewportGuard => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let flag = p0 & 1;
+                if flag != 0 && params.len() < 9 {
+                    return false;
+                }
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&skip) = dram.get(0x52D) else {
+                    return false;
+                };
+                let needed = if skip == 0 {
+                    if flag != 0 { 9 } else { 1 }
+                } else {
+                    0
+                };
+                if max_emitted < needed {
+                    return false;
+                }
+                if let Some(slot) = dram.get_mut(0x52E) {
+                    *slot = p0;
+                }
+                if flag != 0
+                    && let (Some(src), Some(dst)) = (params.get(1..9), dram.get_mut(0x52F..0x537))
+                {
+                    dst.copy_from_slice(src);
+                    if skip == 0 {
+                        for (i, &v) in src.iter().enumerate() {
+                            if let Ok(idx) = u16::try_from(i) {
+                                let _ = self.regs.write(0x0490_u16.saturating_add(idx), v);
+                            }
+                        }
+                    }
+                }
+                if skip == 0 {
+                    let _ = self.regs.write(0x0082, flag);
+                }
+                self.turing_mme.record_hle_execution(needed, 0);
+                true
+            }
+
+            NativeMacroHleId::ConditionalRender => {
+                if max_emitted < 1 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1), Some(&p2), Some(bus)) =
+                    (params.first(), params.get(1), params.get(2), bus)
+                else {
+                    return false;
+                };
+                let addr = GpuVAddr::new(u64::from(p1 & 0xFF).wrapping_shl(32) | u64::from(p2));
+                let mut raw = [0_u8; 24];
+                if bus.read_gpu(addr, &mut raw).is_err() {
+                    return false;
+                }
+                let w0 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                let w1 = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                let w4 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+                let w5 = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+                let differ = (w0 ^ w4) | (w1 ^ w5);
+                let _ = self.regs.write(0x0556, if differ != 0 { p0 ^ 1 } else { p0 });
+                self.turing_mme.record_hle_execution(1, 1);
+                true
+            }
+
+            NativeMacroHleId::StageDisable => {
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let stage = p0 & 15;
+                let base = 0x500_usize.saturating_add((stage as usize).saturating_mul(4));
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS || base >= TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&enable_mask) = dram.get(0x52C) else {
+                    return false;
+                };
+                let enabled = enable_mask & (1_u32 << stage);
+                if enabled != 0 && max_emitted < 1 {
+                    return false;
+                }
+                let emit_pair = if enabled != 0 {
+                    let bits = ((p0.wrapping_shr(4)) & 7).wrapping_shl(4);
+                    let Ok(m) = u16::try_from(0x0800_u32 | bits) else {
+                        return false;
+                    };
+                    Some((m, bits))
+                } else {
+                    None
+                };
+                if let Some(slot) = dram.get_mut(base) {
+                    *slot = 0;
+                }
+                if let Some((m, bits)) = emit_pair {
+                    let _ = self.regs.write(m, bits);
+                    self.turing_mme.record_hle_execution(1, 0);
+                } else {
+                    self.turing_mme.record_hle_execution(0, 0);
+                }
+                true
+            }
+
+            NativeMacroHleId::RasterStateBits => {
+                if max_emitted < 1 {
+                    return false;
+                }
+                let dram = self.turing_mme.data_ram();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&mode) = dram.get(0x52D) else {
+                    return false;
+                };
+                let word = if mode == 0 {
+                    let (
+                        Some(&w0),
+                        Some(&f1),
+                        Some(&w1),
+                        Some(&f2),
+                        Some(&w2),
+                        Some(&f3),
+                        Some(&w3),
+                    ) = (
+                        dram.get(0x507),
+                        dram.get(0x508),
+                        dram.get(0x50B),
+                        dram.get(0x50C),
+                        dram.get(0x50F),
+                        dram.get(0x510),
+                        dram.get(0x513),
+                    )
+                    else {
+                        return false;
+                    };
+                    let mut w = w0;
+                    if f1 != 0 {
+                        w = w1;
+                    }
+                    if f2 != 0 {
+                        w = w2;
+                    }
+                    if f3 != 0 {
+                        w = w3;
+                    }
+                    w
+                } else if mode == 2 {
+                    let Some(&w) = dram.get(0x523) else {
+                        return false;
+                    };
+                    w
+                } else {
+                    let Some(&w) = dram.get(0x51F) else {
+                        return false;
+                    };
+                    w
+                };
+                let bit =
+                    |from: u32, to: u32| -> u32 { (word.wrapping_shr(from) & 1).wrapping_shl(to) };
+                let mut value = bit(16, 0) | bit(17, 4);
+                if (word.wrapping_shr(20) & 15) != 0 {
+                    value |= bit(20, 16) | bit(21, 20) | bit(22, 24) | bit(23, 28);
+                }
+                value |= bit(18, 8) | bit(19, 12);
+                let _ = self.regs.write(0x0650, value);
+                self.turing_mme.record_hle_execution(1, 0);
+                true
+            }
+
+            NativeMacroHleId::DepthBoundsPack => {
+                if max_emitted < 2 {
+                    return false;
+                }
+                let (Some(&p0), Some(&p1)) = (params.first(), params.get(1)) else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&limit) = dram.get(0x53A) else {
+                    return false;
+                };
+                let top = p1.wrapping_shr(8) & 0x1FF;
+                if let Some(s) = dram.get_mut(0x538) {
+                    *s = p0;
+                }
+                if let Some(s) = dram.get_mut(0x539) {
+                    *s = top;
+                }
+                let mut value = p0;
+                if (limit.wrapping_shr(8) & 1) != 0 {
+                    let high = if limit.cast_signed() <= top.cast_signed() {
+                        limit
+                    } else {
+                        top
+                    };
+                    value = (p0 & 0x00FF_FFFF) | ((high & 0xFF).wrapping_shl(24));
+                }
+                let _ = self.regs.write(0x00D8, value);
+                let _ = self.regs.write(0x00D9, p1 & 0xFF);
+                self.turing_mme.record_hle_execution(2, 0);
+                true
+            }
+
+            NativeMacroHleId::VertexAttribFormats => {
+                let Some(&pairs) = params.first() else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let Some(&prev) = dram.get(0x54C) else {
+                    return false;
+                };
+                let pad = prev.wrapping_sub(pairs);
+                let pad_pairs: u64 = if pad.cast_signed() > 0 {
+                    u64::from(pad)
+                } else {
+                    0
+                };
+                let Some(param_words) = u64::from(pairs).checked_mul(2) else {
+                    return false;
+                };
+                let Some(needed_params) = param_words.checked_add(1) else {
+                    return false;
+                };
+                if needed_params > params.len() as u64 {
+                    return false;
+                }
+                let Some(total_writes) = u64::from(pairs)
+                    .checked_add(pad_pairs)
+                    .and_then(|v| v.checked_mul(2))
+                else {
+                    return false;
+                };
+                if !methods_fit(0x0458, total_writes, 1) {
+                    return false;
+                }
+                let (Ok(total_usize), Ok(param_words_usize), Ok(pad_words_usize)) = (
+                    usize::try_from(total_writes),
+                    usize::try_from(param_words),
+                    pad_pairs
+                        .checked_mul(2)
+                        .ok_or(())
+                        .and_then(|v| usize::try_from(v).map_err(|_| ())),
+                ) else {
+                    return false;
+                };
+                if total_usize > max_emitted {
+                    return false;
+                }
+                let Some(src) = params.get(1..1_usize.saturating_add(param_words_usize)) else {
+                    return false;
+                };
+                if let Some(s) = dram.get_mut(0x54C) {
+                    *s = pairs;
+                }
+                let mut method: u16 = 0x0458;
+                for &v in src {
+                    let _ = self.regs.write(method, v);
+                    method = method.saturating_add(1);
+                }
+                for _ in 0..pad_words_usize {
+                    let _ = self.regs.write(method, 0x3A40_0040);
+                    method = method.saturating_add(1);
+                }
+                self.turing_mme.record_hle_execution(total_usize, 0);
+                true
+            }
+
+            NativeMacroHleId::VertexStreams => {
+                let Some(&n0) = params.first() else {
+                    return false;
+                };
+                let Some(n0_words) = u64::from(n0).checked_mul(2) else {
+                    return false;
+                };
+                let Some(header_len) = n0_words.checked_add(3) else {
+                    return false;
+                };
+                if header_len > params.len() as u64 {
+                    return false;
+                }
+                let (Ok(n1_idx), Ok(bits_idx)) = (
+                    n0_words
+                        .checked_add(1)
+                        .ok_or(())
+                        .and_then(|v| usize::try_from(v).map_err(|_| ())),
+                    n0_words
+                        .checked_add(2)
+                        .ok_or(())
+                        .and_then(|v| usize::try_from(v).map_err(|_| ())),
+                ) else {
+                    return false;
+                };
+                let (Some(&n1), Some(&bits)) = (params.get(n1_idx), params.get(bits_idx)) else {
+                    return false;
+                };
+                let Some(n1_words) = u64::from(n1).checked_mul(2) else {
+                    return false;
+                };
+                let Some(total_params) = header_len.checked_add(n1_words) else {
+                    return false;
+                };
+                if total_params > params.len() as u64 {
+                    return false;
+                }
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let (Some(&prev_n0), Some(&prev_n1)) = (dram.get(0x54D), dram.get(0x54E)) else {
+                    return false;
+                };
+                let pad0 = prev_n0.wrapping_sub(n0);
+                let pad0_pairs: u64 = if pad0.cast_signed() > 0 {
+                    u64::from(pad0)
+                } else {
+                    0
+                };
+                let pad1 = prev_n1.wrapping_sub(n1);
+                let pad1_pairs: u64 = if pad1.cast_signed() > 0 {
+                    u64::from(pad1)
+                } else {
+                    0
+                };
+                let (Some(w0), Some(w1_620)) = (
+                    u64::from(n0)
+                        .checked_add(pad0_pairs)
+                        .and_then(|v| v.checked_mul(2)),
+                    u64::from(n1)
+                        .checked_add(pad1_pairs)
+                        .and_then(|v| v.checked_mul(2)),
+                ) else {
+                    return false;
+                };
+                let w1_703 = n1_words;
+                if !methods_fit(0x0700, w0, 4)
+                    || !methods_fit(0x0703, w1_703, 4)
+                    || !methods_fit(0x0620, w1_620, 1)
+                {
+                    return false;
+                }
+                let Some(total_writes) = w0.checked_add(w1_703).and_then(|v| v.checked_add(w1_620))
+                else {
+                    return false;
+                };
+                let (
+                    Ok(total_usize),
+                    Ok(n0_words_usize),
+                    Ok(pad0_words_usize),
+                    Ok(n1_words_usize),
+                    Ok(pad1_words_usize),
+                    Ok(base),
+                ) = (
+                    usize::try_from(total_writes),
+                    usize::try_from(n0_words),
+                    pad0_pairs
+                        .checked_mul(2)
+                        .ok_or(())
+                        .and_then(|v| usize::try_from(v).map_err(|_| ())),
+                    usize::try_from(n1_words),
+                    pad1_pairs
+                        .checked_mul(2)
+                        .ok_or(())
+                        .and_then(|v| usize::try_from(v).map_err(|_| ())),
+                    usize::try_from(header_len),
+                )
+                else {
+                    return false;
+                };
+                if total_usize > max_emitted {
+                    return false;
+                }
+                let (Some(src0), Some(src1)) = (
+                    params.get(1..1_usize.saturating_add(n0_words_usize)),
+                    params.get(base..base.saturating_add(n1_words_usize)),
+                ) else {
+                    return false;
+                };
+                if let Some(s) = dram.get_mut(0x54D) {
+                    *s = n0;
+                }
+                if let Some(s) = dram.get_mut(0x54E) {
+                    *s = n1;
+                }
+                let mut method: u16 = 0x0700;
+                for &v in src0 {
+                    let _ = self.regs.write(method, v);
+                    method = method.saturating_add(4);
+                }
+                for _ in 0..pad0_words_usize {
+                    let _ = self.regs.write(method, 0);
+                    method = method.saturating_add(4);
+                }
+                method = 0x0703;
+                for &v in src1 {
+                    let _ = self.regs.write(method, v);
+                    method = method.saturating_add(4);
+                }
+                method = 0x0620;
+                let mut rest = bits;
+                for _ in 0..n1 {
+                    let _ = self.regs.write(method, rest & 1);
+                    method = method.saturating_add(1);
+                    let _ = self.regs.write(method, rest.wrapping_shr(1) & 1);
+                    method = method.saturating_add(1);
+                    rest = rest.wrapping_shr(2);
+                }
+                for _ in 0..pad1_words_usize {
+                    let _ = self.regs.write(method, 0);
+                    method = method.saturating_add(1);
+                }
+                self.turing_mme.record_hle_execution(total_usize, 0);
+                true
+            }
+
+            NativeMacroHleId::FlagLatch => {
+                if max_emitted < 1 {
+                    return false;
+                }
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let Some(slot) = self.turing_mme.data_ram_mut().get_mut(0x54F) else {
+                    return false;
+                };
+                let old = *slot;
+                let value = if old.wrapping_shl(16) != 0 { 1 } else { p0 & 1 };
+                *slot = (old & 0xFFFF) | p0.wrapping_shl(16);
+                let _ = self.regs.write(0x054D, value);
+                self.turing_mme.record_hle_execution(1, 0);
+                true
+            }
+
+            NativeMacroHleId::BitMaskSelect => {
+                if max_emitted < 1 {
+                    return false;
+                }
+                let Some(&p0) = params.first() else {
+                    return false;
+                };
+                let dram = self.turing_mme.data_ram_mut();
+                if dram.len() < TURING_MME_DRAM_WORDS {
+                    return false;
+                }
+                let (Some(&prev_state), Some(&mode)) = (dram.get(0x545), dram.get(0x52D)) else {
+                    return false;
+                };
+                let mask = p0.wrapping_shr(16);
+                let state = (prev_state & !mask) | (p0 & mask);
+                let value = if mode == 0 {
+                    let mut v = state & 1;
+                    if (state.wrapping_shr(5) & 1) != 0 {
+                        v = state.wrapping_shr(4) & 1;
+                    }
+                    if (state.wrapping_shr(7) & 1) != 0 {
+                        v = state.wrapping_shr(6) & 1;
+                    }
+                    v
+                } else {
+                    state.wrapping_shr(8) & 1
+                };
+                if let Some(s) = dram.get_mut(0x545) {
+                    *s = state;
+                }
+                let _ = self.regs.write(0x047C, value);
+                self.turing_mme.record_hle_execution(1, 0);
+                true
+            }
+
+            NativeMacroHleId::InstancedIndexedDraw | NativeMacroHleId::InstancedIndexedDrawCb => {
+                let with_cb = id == NativeMacroHleId::InstancedIndexedDrawCb;
+                let (Some(&p0), Some(&p1), Some(&instances), Some(&p3), Some(&p4), Some(&p5)) = (
+                    params.first(),
+                    params.get(1),
+                    params.get(2),
+                    params.get(3),
+                    params.get(4),
+                    params.get(5),
+                ) else {
+                    return false;
+                };
+                if instances > MAX_HLE_INSTANCES {
+                    return false;
+                }
+                let base_methods = if with_cb { 13_usize } else { 7_usize };
+                let expected = base_methods.saturating_add((instances as usize).saturating_mul(3));
+                if expected > max_emitted {
+                    return false;
+                }
+                let cb_meta = if with_cb {
+                    let Ok(cb_base) = combine_gpu_va_40(
+                        self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                        self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                        "maxwell3d_const_buffer",
+                    ) else {
+                        return false;
+                    };
+                    let cb_size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+                    Some((cb_base, cb_size))
+                } else {
+                    None
+                };
+                if instances == 0 {
+                    let _ = self.regs.write(0x05F7, p3);
+                    let _ = self.regs.write(0x0446, 0);
+                    let _ = self.regs.write(0x050D, 0);
+                    let _ = self.regs.write(0x050E, 0);
+                    if let Some((cb_base, cb_size)) = cb_meta {
+                        let _ = self.regs.write(0x08E3, 0x0640);
+                        let _ = self.regs.write(0x08E4, p4);
+                        if let Ok(op) = self.emit_const_buffer_update(pos, channel, p4) {
+                            out.push(op);
+                        }
+                        let _ = self.regs.write(0x08E5, p5);
+                        if let Ok(op) = self.emit_const_buffer_update(pos, channel, p5) {
+                            out.push(op);
+                        }
+                        let _ = self.regs.write(0x08E3, 0x0640);
+                        let _ = self.regs.write(0x08E4, 0);
+                        if let Ok(op) = self.emit_const_buffer_update(pos, channel, 0) {
+                            out.push(op);
+                        }
+                        let _ = self.regs.write(0x08E5, 0);
+                        if let Ok(op) = self.emit_const_buffer_update(pos, channel, 0) {
+                            out.push(op);
+                        }
+                        let _ = (cb_base, cb_size);
+                    }
+                    self.turing_mme.record_hle_execution(expected, 0);
+                    return true;
+                }
+                let inst_mode = p0.wrapping_shr(26) & 3;
+                let first_inst_off = match inst_mode {
+                    0 => 0,
+                    1 => match self.draw_instance_offset.checked_add(1) {
+                        Some(v) => v,
+                        None => return false,
+                    },
+                    2 => self.draw_instance_offset,
+                    _ => return false,
+                };
+                let extra = instances.saturating_sub(1);
+                let Some(final_inst_off) = first_inst_off.checked_add(extra) else {
+                    return false;
+                };
+                let Some(first_base_instance) = p5.checked_add(first_inst_off) else {
+                    return false;
+                };
+                if first_base_instance.checked_add(extra).is_none() {
+                    return false;
+                }
+                let ib_hi = self.regs.read(0x05F2);
+                if ib_hi >= 0x100 {
+                    return false;
+                }
+                let ib_lo = self.regs.read(0x05F3);
+                let index_format_bytes: u8 = match self.regs.read(0x05F6) {
+                    0 => 1,
+                    1 => 2,
+                    2 => 4,
+                    _ => return false,
+                };
+                let topology = if self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1 {
+                    match self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) {
+                        0x0 => p0 & 0xFFFF,
+                        0x1 => 0x0,
+                        0x2 => 0x1,
+                        v @ (0x3..=0x5 | 0xA..=0xE) => v,
+                        _ => return false,
+                    }
+                } else {
+                    p0 & 0xFFFF
+                };
+                let start_va = GpuVAddr::new(u64::from(ib_hi).wrapping_shl(32) | u64::from(ib_lo));
+                let size_base = maxwell3d_reg::AMPERE_INDEX_BUFFER_SIZE_BASE;
+                let size_hi = self.regs.read(size_base) & 0xFF;
+                let size_lo = self.regs.read(size_base.wrapping_add(1));
+                let native_size = u64::from(size_hi)
+                    .wrapping_shl(32)
+                    .wrapping_add(u64::from(size_lo));
+                let op_opt = if native_size == 0 {
+                    None
+                } else {
+                    let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start_va.get());
+                    let ib_len = native_size.min(max_len);
+                    let Ok(index_buffer) =
+                        make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))
+                    else {
+                        return false;
+                    };
+                    let prev_50d = self.regs.read(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX);
+                    let prev_50e = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
+                    let prev_inst_off = self.draw_instance_offset;
+                    let _ = self.regs.write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, p4);
+                    let _ = self.regs.write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, p5);
+                    self.draw_instance_offset = first_inst_off;
+                    let mut state = match self.capture_draw_state_boxed(topology) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = self
+                                .regs
+                                .write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, prev_50d);
+                            let _ = self
+                                .regs
+                                .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, prev_50e);
+                            self.draw_instance_offset = prev_inst_off;
+                            return false;
+                        }
+                    };
+                    state.instance_count = instances;
+                    let (reads, bound, written) = if self.fast_draw_capture {
+                        (Vec::new(), Vec::new(), Vec::new())
+                    } else {
+                        let mut reads = state.vertex_buffers.clone();
+                        reads.push(index_buffer);
+                        let bound = collect_attachments(&state);
+                        let written = bound.clone();
+                        (reads, bound, written)
+                    };
+                    Some(Maxwell3dOp {
+                        pos,
+                        channel,
+                        reads,
+                        bound_attachments: bound,
+                        actually_written_attachments: written,
+                        guest_memory_writes: Vec::new(),
+                        kind: Maxwell3dOpKind::DrawIndexed {
+                            first_index: p3,
+                            index_count: p1,
+                            index_format_bytes,
+                            index_buffer,
+                            state,
+                        },
+                    })
+                };
+                if cb_meta.is_some() {
+                    let _ = self.regs.write(0x08E3, 0x0640);
+                    let _ = self.regs.write(0x08E4, p4);
+                    if let Ok(op) = self.emit_const_buffer_update(pos, channel, p4) {
+                        out.push(op);
+                    }
+                    let _ = self.regs.write(0x08E5, p5);
+                    if let Ok(op) = self.emit_const_buffer_update(pos, channel, p5) {
+                        out.push(op);
+                    }
+                }
+                let final_begin = if instances > 1 {
+                    (p0 & !(3_u32 << 26)) | (1_u32 << 26)
+                } else {
+                    p0
+                };
+                let _ = self.regs.write(0x05F7, p3);
+                let _ = self.regs.write(0x0586, final_begin);
+                let _ = self.regs.write(0x05F8, p1);
+                let _ = self.regs.write(0x0585, 0);
+                let _ = self.regs.write(0x0446, 0);
+                let _ = self.regs.write(0x050D, 0);
+                let _ = self.regs.write(0x050E, 0);
+                self.draw_indexed = false;
+                self.draw_instance_offset = final_inst_off;
+                if let Some(op) = op_opt {
+                    out.push(op);
+                }
+                if cb_meta.is_some() {
+                    let _ = self.regs.write(0x08E3, 0x0640);
+                    let _ = self.regs.write(0x08E4, 0);
+                    if let Ok(op) = self.emit_const_buffer_update(pos, channel, 0) {
+                        out.push(op);
+                    }
+                    let _ = self.regs.write(0x08E5, 0);
+                    if let Ok(op) = self.emit_const_buffer_update(pos, channel, 0) {
+                        out.push(op);
+                    }
+                }
+                self.turing_mme.record_hle_execution(expected, 0);
+                true
+            }
+
+            NativeMacroHleId::None => false,
         }
     }
 

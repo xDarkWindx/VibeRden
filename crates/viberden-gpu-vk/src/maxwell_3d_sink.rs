@@ -3499,6 +3499,20 @@ impl TextureDecodeCache {
             .unwrap_or_else(|| Arc::from([]))
     }
 
+    #[inline]
+    fn has_content_stamps(&self, content_id: u64) -> bool {
+        self.content_stamps
+            .get(&content_id)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    #[inline]
+    fn validate_content_id_pages(&self, content_id: u64, bus: &dyn GpuMemoryBus) -> bool {
+        self.content_stamps
+            .get(&content_id)
+            .is_some_and(|stamps| !stamps.is_empty() && bus.validate_gpu_page_epochs(stamps))
+    }
+
     fn region_epochs_for_content_id(&self, content_id: u64) -> RegionEpochs {
         let Some(&key) = self.content_id_to_key.get(&content_id) else {
             return RegionEpochs::None;
@@ -10926,6 +10940,14 @@ struct StageTexBankMemo {
     /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` when every watched TIC/TSC and
     /// static texture page was RO-armed (`None` if any page was volatile or unarmable).
     armed_invalidation_epoch: Option<u64>,
+    /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` covering ONLY static texture pixel
+    /// pages, allowing `desc_pages_volatile` entries to validate large textures in O(1) without
+    /// scanning 2 MiB region epochs or page stamps.
+    tex_armed_invalidation_epoch: Option<u64>,
+    /// True when every static texture in `normal_textures` has exact RO-armed page stamps in
+    /// `TextureDecodeCache::content_stamps` (and no uncached `content_id == 0` guest ranges exist),
+    /// enabling exact per-page revalidation even for >64-page textures sharing a noisy 2 MiB slab.
+    all_static_tex_armed: bool,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
     watched_region_epochs: RegionEpochs,
     /// Exact 4 KiB RO-armed page stamps covering TIC/TSC pages and static textures (used when an
@@ -25890,6 +25912,47 @@ impl VkMaxwell3dSink {
                     m.clean_dirty_ssbo_gen = cur_dirty_ssbo_gen;
                 }
                 let coherent = if ssbo_clean {
+                    let validate_tex_ok =
+                        |m: &mut StageTexBankMemo,
+                         texture_cache: &TextureDecodeCache,
+                         bus: &dyn GpuMemoryBus|
+                         -> bool {
+                            if (m.tex_region_epochs.is_empty() && m.tex_page_stamps.is_empty())
+                                || (m.tex_armed_invalidation_epoch.is_some()
+                                    && cur_armed_tex == m.tex_armed_invalidation_epoch)
+                            {
+                                return true;
+                            }
+                            if !m.tex_region_epochs.is_empty() && m.tex_region_epochs.is_valid(bus)
+                            {
+                                if m.tex_armed_invalidation_epoch.is_some() {
+                                    m.tex_armed_invalidation_epoch = cur_armed_tex;
+                                }
+                                return true;
+                            }
+                            if !m.tex_page_stamps.is_empty()
+                                && bus.validate_gpu_page_epochs(&m.tex_page_stamps)
+                            {
+                                let _ = m.tex_region_epochs.refresh_in_place(bus);
+                                if m.tex_armed_invalidation_epoch.is_some() {
+                                    m.tex_armed_invalidation_epoch = cur_armed_tex;
+                                }
+                                return true;
+                            }
+                            if m.all_static_tex_armed
+                                && m.normal_textures.iter().all(|t| {
+                                    t.content_id == 0
+                                        || texture_cache.validate_content_id_pages(t.content_id, bus)
+                                })
+                            {
+                                let _ = m.tex_region_epochs.refresh_in_place(bus);
+                                if m.tex_armed_invalidation_epoch.is_some() {
+                                    m.tex_armed_invalidation_epoch = cur_armed_tex;
+                                }
+                                return true;
+                            }
+                            false
+                        };
                     if cg == m.global_write_epoch
                         || m.watched_ranges.is_empty()
                         || (m.armed_invalidation_epoch.is_some()
@@ -25897,15 +25960,7 @@ impl VkMaxwell3dSink {
                     {
                         true
                     } else if m.desc_pages_volatile {
-                        let tex_ok = (m.tex_region_epochs.is_empty() && m.tex_page_stamps.is_empty())
-                            || (!m.tex_region_epochs.is_empty()
-                                && m.tex_region_epochs.is_valid(bus))
-                            || (!m.tex_page_stamps.is_empty()
-                                && bus.validate_gpu_page_epochs(&m.tex_page_stamps)
-                                && {
-                                    let _ = m.tex_region_epochs.refresh_in_place(bus);
-                                    true
-                                });
+                        let tex_ok = validate_tex_ok(m, &self.texture_cache, bus);
                         let desc_ok = m.desc_words_valid
                             && ((!m.desc_region_epochs.is_empty()
                                 && m.desc_region_epochs.is_valid(bus))
@@ -25924,6 +25979,9 @@ impl VkMaxwell3dSink {
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
                         }
+                        if m.tex_armed_invalidation_epoch.is_some() {
+                            m.tex_armed_invalidation_epoch = cur_armed_tex;
+                        }
                         true
                     } else if !m.watched_page_stamps.is_empty()
                         && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
@@ -25933,19 +25991,29 @@ impl VkMaxwell3dSink {
                         if m.armed_invalidation_epoch.is_some() {
                             m.armed_invalidation_epoch = cur_armed_tex;
                         }
+                        if m.tex_armed_invalidation_epoch.is_some() {
+                            m.tex_armed_invalidation_epoch = cur_armed_tex;
+                        }
                         true
-                    } else if m.desc_words_valid
-                        && ((m.tex_region_epochs.is_empty() && m.tex_page_stamps.is_empty())
-                            || (!m.tex_region_epochs.is_empty()
-                                && m.tex_region_epochs.is_valid(bus))
-                            || (!m.tex_page_stamps.is_empty()
-                                && bus.validate_gpu_page_epochs(&m.tex_page_stamps)))
-                        && validate_desc_words(&m.desc_words, bus)
-                    {
-                        let _ = m.desc_region_epochs.refresh_in_place(bus);
-                        m.desc_pages_volatile = true;
-                        m.global_write_epoch = cg;
-                        true
+                    } else if m.desc_words_valid && validate_tex_ok(m, &self.texture_cache, bus) {
+                        if !m.desc_region_epochs.is_empty() && m.desc_region_epochs.is_valid(bus) {
+                            // Only a large (>64 page) static texture's 2 MiB region saw an
+                            // unrelated write; descriptor pages were untouched. Refresh epochs
+                            // without latching `desc_pages_volatile`.
+                            let _ = m.watched_region_epochs.refresh_in_place(bus);
+                            m.global_write_epoch = cg;
+                            if m.armed_invalidation_epoch.is_some() {
+                                m.armed_invalidation_epoch = cur_armed_tex;
+                            }
+                            true
+                        } else if validate_desc_words(&m.desc_words, bus) {
+                            let _ = m.desc_region_epochs.refresh_in_place(bus);
+                            m.desc_pages_volatile = true;
+                            m.global_write_epoch = cg;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -26058,6 +26126,7 @@ impl VkMaxwell3dSink {
                 let mut tex_only_regions: Vec<(usize, u64)> = Vec::new();
                 let mut all_tex_regions_ok = true;
                 let mut has_any_static_tex = false;
+                let mut all_static_tex_armed = true;
                 let mut watched_ranges: Vec<(GpuVAddr, ByteLen)> =
                     Vec::with_capacity(raw_watched.len().saturating_add(fetched_stage.len()));
                 for &(va, len) in &raw_watched {
@@ -26069,6 +26138,7 @@ impl VkMaxwell3dSink {
                     if t.content_id == 0 {
                         if !t.guest_ranges.is_empty() || t.guest_range.is_some() {
                             watched_epochs.all_pages_armed = false;
+                            all_static_tex_armed = false;
                         }
                         continue;
                     }
@@ -26082,11 +26152,17 @@ impl VkMaxwell3dSink {
                     {
                         all_tex_regions_ok = false;
                     }
-                    if all_pages_covered || all_tex_pages_covered || watched_epochs.all_pages_armed {
+                    if all_pages_covered || all_tex_pages_covered {
                         let tex_pages = self.texture_cache.page_stamps_for_content_id(t.content_id);
+                        if tex_pages.is_empty() {
+                            all_static_tex_armed = false;
+                        }
                         watched_epochs.push_tex_pages(&tex_pages);
                         all_pages_covered &= watched_epochs.all_pages_ok;
                         all_tex_pages_covered &= watched_epochs.all_tex_pages_ok;
+                    } else if !self.texture_cache.has_content_stamps(t.content_id) {
+                        watched_epochs.all_pages_armed = false;
+                        all_static_tex_armed = false;
                     }
                     let gr_iter = if !t.guest_ranges.is_empty() {
                         t.guest_ranges.as_ref()
@@ -26124,6 +26200,7 @@ impl VkMaxwell3dSink {
                 };
                 let tex_covered_for_desc = !has_any_static_tex
                     || all_tex_pages_covered
+                    || all_static_tex_armed
                     || (all_tex_regions_ok && !tex_region_epochs.is_empty());
                 let desc_words_valid = all_desc_words_covered && tex_covered_for_desc;
                 let tex_page_stamps: Box<[(PageIndex, ContentEpoch)]> =
@@ -26197,6 +26274,12 @@ impl VkMaxwell3dSink {
                     } else {
                         None
                     };
+                    let tex_armed_invalidation_epoch = if has_any_static_tex && all_static_tex_armed
+                    {
+                        pre_stage_armed
+                    } else {
+                        None
+                    };
                     let (mut watched_va_min, mut watched_va_max) = (u64::MAX, 0u64);
                     for &(va, len) in &watched_ranges {
                         if len.get() > 0 {
@@ -26264,6 +26347,8 @@ impl VkMaxwell3dSink {
                         active_write_ranges: saved_write_ranges,
                         handles: Box::from(stage_handles.as_slice()),
                         armed_invalidation_epoch,
+                        tex_armed_invalidation_epoch,
+                        all_static_tex_armed,
                         watched_region_epochs,
                         watched_page_stamps,
                         tex_page_stamps,

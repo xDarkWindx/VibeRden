@@ -1912,7 +1912,7 @@ fn align_layer_size(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BlockLinearMipLayout {
     pub(crate) offset: u64,
     pub(crate) width: u32,
@@ -1923,6 +1923,85 @@ pub(crate) struct BlockLinearMipLayout {
     pub(crate) height_log2: u8,
     pub(crate) depth_log2: u8,
     pub(crate) footprint: u64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes pure Tegra X1 block-linear mipmap chain offsets on the stack with zero heap allocation"
+)]
+fn compute_block_linear_mip_layout_stack(
+    width: u32,
+    height: u32,
+    depth: u32,
+    block_w: u32,
+    block_h: u32,
+    bytes_per_block: u32,
+    base_height_log2: u8,
+    base_depth_log2: u8,
+    is_1d: bool,
+    is_3d: bool,
+    total_mips: u32,
+) -> Result<([BlockLinearMipLayout; 16], usize, u64), GpuExecError> {
+    let mut mips = [BlockLinearMipLayout::default(); 16];
+    let count = usize::try_from(total_mips)
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    if count > mips.len() {
+        return Err(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"));
+    }
+    let mut layer_stride: u64 = 0;
+    for (m_usize, slot) in mips.iter_mut().take(count).enumerate() {
+        let m = u32::try_from(m_usize).unwrap_or(0);
+        let mw = (width >> m).max(1);
+        let mh = if is_1d { 1 } else { (height >> m).max(1) };
+        let md = if is_3d { (depth >> m).max(1) } else { 1 };
+        let bx = ceil_div_u32(mw, block_w);
+        let by = ceil_div_u32(mh, block_h);
+        let row_bytes = bx
+            .checked_mul(bytes_per_block)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let (mip_height_log2, mip_depth_log2) = if total_mips == 1 {
+            (base_height_log2, if is_3d { base_depth_log2 } else { 0 })
+        } else {
+            (
+                adjust_tile_size(base_height_log2, 8, by),
+                if is_3d {
+                    adjust_tile_size(base_depth_log2, 1, md)
+                } else {
+                    0
+                },
+            )
+        };
+        let foot =
+            block_linear_footprint_bytes(row_bytes, by, md, mip_height_log2, mip_depth_log2)?.get();
+        *slot = BlockLinearMipLayout {
+            offset: layer_stride,
+            width: mw,
+            height: mh,
+            depth: md,
+            row_bytes,
+            blocks_y: by,
+            height_log2: mip_height_log2,
+            depth_log2: mip_depth_log2,
+            footprint: foot,
+        };
+        layer_stride = layer_stride
+            .checked_add(foot)
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    }
+    let base_h = if is_1d {
+        1
+    } else {
+        ceil_div_u32(height.max(1), block_h).saturating_mul(block_h)
+    };
+    let base_d = if is_3d { depth.max(1) } else { 1 };
+    let aligned_stride = align_layer_size(
+        layer_stride,
+        base_h,
+        base_d,
+        base_height_log2,
+        if is_3d { base_depth_log2 } else { 0 },
+    )?;
+    Ok((mips, count, aligned_stride))
 }
 
 #[expect(
@@ -4377,7 +4456,7 @@ fn try_resolve_resident_tex_binding(
             return Ok((false, None));
         };
         let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
-        let Ok((mip_layouts, layer_stride)) = compute_block_linear_mip_layout(
+        let Ok((mip_layouts_arr, mip_count, layer_stride)) = compute_block_linear_mip_layout_stack(
             tic.width,
             tic.height,
             1,
@@ -4392,6 +4471,7 @@ fn try_resolve_resident_tex_binding(
         ) else {
             return Ok((false, None));
         };
+        let mip_layouts = mip_layouts_arr.get(..mip_count).unwrap_or(&[]);
         let find_mip_snap = |base_va: GpuVAddr,
                              mip: BlockLinearMipLayout,
                              ctx: &mut ResidentTexLookupCtx<'_>,
@@ -4913,6 +4993,7 @@ struct CachedStaticTexFast {
     target: TexTarget,
     eviction_gen: u64,
     verified_no_dirty_gen: u64,
+    armed_invalidation_epoch: Option<u64>,
     region_epochs: RegionEpochs,
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     template: DecodedTexture2d,
@@ -5432,6 +5513,10 @@ struct StageWatchedEpochs<'a> {
     all_pages_ok: bool,
     tex_pages: &'a mut Vec<(PageIndex, ContentEpoch)>,
     all_tex_pages_ok: bool,
+    /// Remains `true` as long as every watched TIC/TSC descriptor page and every static texture
+    /// pixel range is strictly RO-`Armed` (independent of the 64-page memo cap), allowing lock-free
+    /// `armed_invalidation_epoch` validation even for large 2K/4K textures.
+    all_pages_armed: bool,
     desc_words: &'a mut Vec<(GpuVAddr, [u32; 8])>,
     all_desc_words_ok: bool,
 }
@@ -5461,9 +5546,21 @@ impl StageWatchedEpochs<'_> {
         if stamps.is_empty() {
             self.all_pages_ok = false;
             self.all_tex_pages_ok = false;
+            self.all_pages_armed = false;
+            return;
+        }
+        if !self.all_pages_ok && !self.all_tex_pages_ok {
+            return;
+        }
+        if stamps.len() > MAX_MEMO_WATCHED_PAGES {
+            self.all_pages_ok = false;
+            self.all_tex_pages_ok = false;
             return;
         }
         for &stamp in stamps {
+            if !self.all_pages_ok && !self.all_tex_pages_ok {
+                break;
+            }
             self.push_page(stamp);
             if self.all_tex_pages_ok && !self.tex_pages.iter().any(|&(p, _)| p == stamp.0) {
                 if self.tex_pages.len() >= MAX_MEMO_WATCHED_PAGES {
@@ -5489,6 +5586,7 @@ impl StageWatchedEpochs<'_> {
         self.all_regions_ok = false;
         self.all_pages_ok = false;
         self.all_tex_pages_ok = false;
+        self.all_pages_armed = false;
         self.all_desc_words_ok = false;
     }
 }
@@ -5751,12 +5849,16 @@ fn fetch_maxwell_textures_2d_inner_diag(
                         && let Some(cur_evict_gen) = cache.as_deref().map(|c| c.eviction_gen)
                         && let Some(fs) = fast_static.as_mut()
                     {
+                        let cur_armed_fs = bus.armed_invalidation_epoch();
                         let epochs_ok = fs.eviction_gen == cur_evict_gen
-                            && (fs.region_epochs.is_valid(bus)
+                            && ((fs.armed_invalidation_epoch.is_some()
+                                && cur_armed_fs == fs.armed_invalidation_epoch)
+                                || fs.region_epochs.is_valid(bus)
                                 || (!fs.page_stamps.is_empty()
                                     && bus.validate_gpu_page_epochs(&fs.page_stamps)
                                     && {
                                         let _ = fs.region_epochs.refresh_in_place(bus);
+                                        fs.armed_invalidation_epoch = cur_armed_fs;
                                         true
                                     }));
                         if !epochs_ok {
@@ -5816,6 +5918,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                         }
                     }
                     let pre_words = *header_words;
+                    let pre_decode_armed = bus.armed_invalidation_epoch();
                     let pre_res_bind_len = resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
                     let pre_res_range_len =
                         resident_ctx.as_deref().map_or(0, |r| r.out_guest_ranges.len());
@@ -5874,6 +5977,9 @@ fn fetch_maxwell_textures_2d_inner_diag(
                                     target: tex.target,
                                     eviction_gen: c.eviction_gen,
                                     verified_no_dirty_gen,
+                                    armed_invalidation_epoch: (!page_stamps.is_empty())
+                                        .then_some(pre_decode_armed)
+                                        .flatten(),
                                     region_epochs,
                                     page_stamps,
                                     template,
@@ -22523,7 +22629,9 @@ impl VkMaxwell3dSink {
                         || !m
                             .watched_ranges
                             .iter()
-                            .any(|(va, len)| self.dirty_ssbos.overlaps_va(va.get(), len.get())));
+                            .any(|(va, len)| {
+                                self.cbuf_read_cache.overlaps_dirty_va(va.get(), len.get())
+                            }));
                 let coherent = if ssbo_clean {
                     if cg == m.global_write_epoch
                         || m.watched_ranges.is_empty()
@@ -22547,12 +22655,18 @@ impl VkMaxwell3dSink {
                         }
                     } else if m.watched_region_epochs.is_valid(bus) {
                         m.global_write_epoch = cg;
+                        if m.armed_invalidation_epoch.is_some() {
+                            m.armed_invalidation_epoch = cur_armed_tex;
+                        }
                         true
                     } else if !m.watched_page_stamps.is_empty()
                         && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
                     {
                         let _ = m.watched_region_epochs.refresh_in_place(bus);
                         m.global_write_epoch = cg;
+                        if m.armed_invalidation_epoch.is_some() {
+                            m.armed_invalidation_epoch = cur_armed_tex;
+                        }
                         true
                     } else if m.desc_words_valid
                         && (m.tex_page_stamps.is_empty()
@@ -22624,6 +22738,7 @@ impl VkMaxwell3dSink {
                 all_pages_ok: true,
                 tex_pages: &mut raw_watched_tex_pages,
                 all_tex_pages_ok: true,
+                all_pages_armed: true,
                 desc_words: &mut raw_watched_desc_words,
                 all_desc_words_ok: true,
             };
@@ -22679,6 +22794,9 @@ impl VkMaxwell3dSink {
                 }
                 for t in &fetched_stage {
                     if t.content_id == 0 {
+                        if !t.guest_ranges.is_empty() || t.guest_range.is_some() {
+                            watched_epochs.all_pages_armed = false;
+                        }
                         continue;
                     }
                     let tex_regs = self.texture_cache.region_epochs_for_content_id(t.content_id);
@@ -22686,7 +22804,7 @@ impl VkMaxwell3dSink {
                         all_regions_covered = false;
                         break;
                     }
-                    if all_pages_covered || all_tex_pages_covered {
+                    if all_pages_covered || all_tex_pages_covered || watched_epochs.all_pages_armed {
                         let tex_pages = self.texture_cache.page_stamps_for_content_id(t.content_id);
                         watched_epochs.push_tex_pages(&tex_pages);
                         all_pages_covered &= watched_epochs.all_pages_ok;
@@ -22734,7 +22852,9 @@ impl VkMaxwell3dSink {
                     && (!has_dirty_ssbos
                         || !watched_ranges
                             .iter()
-                            .any(|(va, len)| self.dirty_ssbos.overlaps_va(va.get(), len.get())))
+                            .any(|(va, len)| {
+                                self.cbuf_read_cache.overlaps_dirty_va(va.get(), len.get())
+                            }))
                 {
                     let all_uploaded = fetched_stage.iter().all(|t| {
                         t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id, t.target)
@@ -22776,7 +22896,7 @@ impl VkMaxwell3dSink {
                         RegionEpochs::None
                     };
                     let armed_invalidation_epoch =
-                        if all_pages_covered && !watched_page_stamps.is_empty() {
+                        if watched_epochs.all_pages_armed && all_resident_dirty {
                             pre_stage_armed
                         } else {
                             None

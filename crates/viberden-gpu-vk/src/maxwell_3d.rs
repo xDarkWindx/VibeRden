@@ -11076,7 +11076,7 @@ impl Maxwell3dVkSession {
             return Ok(());
         }
         if self.has_pending_eager_ssbo_readbacks()
-            || (self.pending_ops >= 32 && self.active_render_pass.is_none())
+            || (self.pending_ops >= 256 && self.active_render_pass.is_none())
         {
             self.submit_pending_batch_async()?;
         }

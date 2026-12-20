@@ -72,7 +72,7 @@ use crate::maxwell_3d::{
     Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession, PipelineCacheIdentity,
     ResidentBlit2dReq, ResidentBlit2dResult, ResidentClearColorReq, ResidentClearResult,
     ResidentClearZetaReq, ResidentComputeOutput, ResidentComputeReq, ResidentComputeSsboSlice,
-    ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
+    ResidentComputeUbo, ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
     ResidentRtAttachmentReq, ResidentSsboUpdate,
     ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
     ResidentZetaAttachmentReq, is_astc_2d_tic_format, is_bc_vk_format,
@@ -13314,9 +13314,29 @@ impl VkMaxwell3dSink {
         let timers_enabled = self.perf.timing_enabled();
         let (code, code_hash, isa, tr) =
             compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
+        self.ssbo_content_cache.sync_landed_ssbos(bus);
         let t_cb = timers_enabled.then(Instant::now);
         let mut cbufs = std::mem::take(&mut self.scratch_compute_cbufs);
         cbufs.clear();
+        let mut cpu_read_cbuf_mask = 0u32;
+        for ssbo in &tr.resources.ssbos {
+            if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+                cpu_read_cbuf_mask |= bit;
+            }
+        }
+        for tex in &tr.resources.textures_2d {
+            let slot = tex.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
+            if let Some(bit) = 1u32.checked_shl(slot) {
+                cpu_read_cbuf_mask |= bit;
+            }
+        }
+        for img in &tr.resources.storage_images {
+            let slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
+            if let Some(bit) = 1u32.checked_shl(slot) {
+                cpu_read_cbuf_mask |= bit;
+            }
+        }
+        let mut resident_ubos: Vec<(u32, u64, u64, usize, u64)> = Vec::new();
         let mut cp_cb_read_bytes = 0u64;
         let mut cp_cb_hits = 0u64;
         let mut cp_cb_misses = 0u64;
@@ -13325,10 +13345,14 @@ impl VkMaxwell3dSink {
             &tr.resources,
             snapshot.bindless_cb_slot,
             &snapshot.qmd.constant_buffers,
+            cpu_read_cbuf_mask,
+            &mut self.ssbo_content_cache,
+            Some(&self.dirty_surfaces),
             bus,
             &mut self.cbuf_read_cache,
             Some(compute_sink.zero_cbuf_counter_mut()),
             &mut cbufs,
+            &mut resident_ubos,
             &mut cp_cb_read_bytes,
             &mut cp_cb_hits,
             &mut cp_cb_misses,
@@ -13353,7 +13377,6 @@ impl VkMaxwell3dSink {
         }
 
         // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
-        self.ssbo_content_cache.sync_landed_ssbos(bus);
         let t_ssbo = timers_enabled.then(Instant::now);
         let mut ssbo_acc = std::mem::take(&mut self.scratch_compute_ssbo_acc);
         ssbo_acc.clear();
@@ -14106,23 +14129,35 @@ impl VkMaxwell3dSink {
                 op: "maxwell3d_ssbo_overlapping_writable_alias",
             });
         }
-        let ubos: Vec<(u32, CbufData)> = tr
+        let ubos: Vec<(u32, ResidentComputeUbo)> = tr
             .resources
             .cbufs
             .iter()
             .filter_map(|cb| {
+                let desc_binding =
+                    viberden_shader::cbuf_descriptor_binding(ShaderStage::Compute, cb.binding);
+                if let Some(&(_, content_id, buf_offset, len, gpu_va)) =
+                    resident_ubos.iter().find(|r| r.0 == cb.binding)
+                {
+                    let ubo_end = gpu_va.saturating_add(len as u64);
+                    let snapshot_copy = fetched_ssbos.ranges.iter().any(|&(r, w)| {
+                        w && gpu_va < r.gpu_va().get().saturating_add(r.len().get())
+                            && r.gpu_va().get() < ubo_end
+                    });
+                    return Some((
+                        desc_binding,
+                        ResidentComputeUbo::ResidentSsbo {
+                            content_id,
+                            buf_offset,
+                            len,
+                            snapshot_copy,
+                        },
+                    ));
+                }
                 cbufs
                     .iter()
                     .find(|(_, slot, _)| *slot == cb.binding)
-                    .map(|(_, _, data)| {
-                        (
-                            viberden_shader::cbuf_descriptor_binding(
-                                ShaderStage::Compute,
-                                cb.binding,
-                            ),
-                            data.clone(),
-                        )
-                    })
+                    .map(|(_, _, data)| (desc_binding, ResidentComputeUbo::Inline(data.clone())))
             })
             .collect();
         let req_ssbos: Vec<(u32, ResidentComputeSsboSlice, bool)> = fetched_ssbos
@@ -16103,6 +16138,7 @@ impl CbufReadCache {
             .any(|&(r_start, r_end)| va < r_end && r_start < end)
     }
 
+    #[inline]
     fn read_cached(
         &mut self,
         address: GpuVAddr,
@@ -16115,6 +16151,7 @@ impl CbufReadCache {
         Ok((data, cid, zeroed_any))
     }
 
+    #[inline(always)]
     fn read_cached_tracked(
         &mut self,
         address: GpuVAddr,
@@ -16391,16 +16428,20 @@ impl CbufReadCache {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fetches compute constant buffers into a reusable scratch Vec while recording cache hit/miss diagnostics"
+    reason = "fetches compute constant buffers into reusable scratch Vecs, binding GPU-dirty pure UBOs directly from resident SSBOs"
 )]
 fn fetch_compute_cbufs_cached_into(
     resources: &viberden_shader::ResourceInfo,
     bindless_cb_slot: u32,
     qmd_cbufs: &[viberden_gpu_core::maxwell::QmdConstBuffer; 8],
+    cpu_read_cbuf_mask: u32,
+    ssbo_cache: &mut SsboContentCache,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut zero_cbuf_counter: Option<&mut u64>,
     out: &mut Vec<(ShaderStage, u32, CbufData)>,
+    out_resident_ubos: &mut Vec<(u32, u64, u64, usize, u64)>,
     out_read_bytes: &mut u64,
     out_hits: &mut u64,
     out_misses: &mut u64,
@@ -16451,6 +16492,27 @@ fn fetch_compute_cbufs_cached_into(
         let read_len = usize::try_from(requested)
             .unwrap_or(clamped_len)
             .min(clamped_len);
+        // Pure-UBO fast path: when a compute cbuf is only read by the shader (not parsed on CPU
+        // for SSBO pointers or TIC/TSC handles) and overlaps a live GPU-dirty resident SSBO, bind
+        // that resident `vk::Buffer` directly instead of forcing a synchronous GPU->CPU landing.
+        let is_cpu_read = 1u32
+            .checked_shl(slot)
+            .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
+        if !is_cpu_read
+            && read_len == clamped_len
+            && clamped_len >= 16
+            && cbuf_cache.overlaps_dirty_va(cb.address.get(), read_len as u64)
+            && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
+                cb.address.get(),
+                clamped_len as u64,
+                dirty_surfaces,
+                bus,
+            )
+        {
+            *out_hits = out_hits.saturating_add(1);
+            out_resident_ubos.push((slot, content_id, buf_offset, clamped_len, cb.address.get()));
+            return Ok(());
+        }
         let (data, _, zeroed_any, hit, dirty_bypass) =
             cbuf_cache.read_cached_tracked(cb.address, read_len, clamped_len, bus)?;
         if hit {
@@ -17704,6 +17766,67 @@ impl SsboContentCache {
             perf,
             bus,
         )
+    }
+
+    /// Looks up a live GPU-dirty resident SSBO covering `[gpu_va, gpu_va + len)` so a pure-UBO
+    /// constant buffer can bind the resident `vk::Buffer` directly without forcing a synchronous
+    /// GPU-to-CPU landing. Flushes any pending CPU overlay patches for that SSBO into `pending_updates`.
+    pub(crate) fn try_get_dirty_resident_ubo_slice(
+        &mut self,
+        gpu_va: u64,
+        len: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let min_aligned = (len.saturating_add(3)) & !3;
+        let entry_base = self.find_covering_entry_base(gpu_va, min_aligned, 4)?;
+        let entry = self.entries.get_mut(&entry_base)?;
+        if !entry.gpu_dirty {
+            return None;
+        }
+        let rel_off = gpu_va.saturating_sub(entry_base);
+        let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
+        if rel_off.saturating_add(len) > entry_len_u64 {
+            return None;
+        }
+        let base = GpuVAddr::new(entry_base);
+        let full_len = ByteLen::new(entry_len_u64);
+        let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+            effective_mapping_epochs(bus)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
+        let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
+        let mut same_host = cur_host == entry.host_mapping_epoch;
+        if (!same_gmmu || !same_host)
+            && let Some(cur_gmmu) = cur_gmmu_opt
+            && !entry.page_stamps.is_empty()
+            && bus.validate_gpu_page_mapping(base, full_len, &entry.page_stamps)
+            && (entry.cap_hit
+                || !ssbo_tail_extended(
+                    entry_base.saturating_add(entry_len_u64),
+                    dirty_surfaces,
+                    bus,
+                ))
+        {
+            entry.gmmu_mapping_gen = cur_gmmu;
+            entry.host_mapping_epoch = cur_host;
+            entry.phys_runs_by_pa.clear();
+            same_gmmu = true;
+            same_host = true;
+        }
+        if !same_gmmu || !same_host {
+            return None;
+        }
+        self.seq = self.seq.saturating_add(1);
+        entry.last_used = self.seq;
+        let cid = entry.content_id;
+        self.hits = self.hits.saturating_add(1);
+        self.flush_pending_cpu_overlays_for(cid);
+        Some((cid, rel_off))
     }
 
     #[expect(

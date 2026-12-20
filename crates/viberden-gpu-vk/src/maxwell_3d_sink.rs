@@ -9653,8 +9653,9 @@ struct CachedBindlessHeapState {
     watched_region_map: FxHashMap<usize, usize>,
     /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
     resident_slots: Vec<CachedHeapResidentSlot>,
-    /// True when at least one entry in `resident_slots` carries `copy_extent.is_some()`.
-    has_crop_slots: bool,
+    /// Indices into `resident_slots` that carry `copy_extent.is_some()` (typically 0–2 slots),
+    /// avoiding an O(resident_slots) scan on every draw/clear/blit/compute write.
+    crop_slot_indices: Vec<usize>,
     /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
     resident_candidates: Vec<CachedHeapCandidateSlot>,
     candidates_by_first_phys: FxHashMap<u64, Vec<usize>>,
@@ -9771,16 +9772,21 @@ fn match_candidate_against_snapshot(
 impl CachedBindlessHeapState {
     #[inline]
     fn refresh_has_crop_slots(&mut self) {
-        self.has_crop_slots = self.resident_slots.iter().any(|r| r.copy_extent.is_some());
+        self.crop_slot_indices.clear();
+        for (idx, r) in self.resident_slots.iter().enumerate() {
+            if r.copy_extent.is_some() {
+                self.crop_slot_indices.push(idx);
+            }
+        }
     }
 
     #[inline]
     fn mark_crop_dirty_for_ranges(&mut self, written: &[(u64, u64)]) {
-        if !self.has_crop_slots || written.is_empty() {
+        if self.crop_slot_indices.is_empty() || written.is_empty() {
             return;
         }
-        for r in &mut self.resident_slots {
-            if r.copy_extent.is_some()
+        for &idx in &self.crop_slot_indices {
+            if let Some(r) = self.resident_slots.get_mut(idx)
                 && !r.crop_dirty
                 && ranges_overlap(&r.surface_key.phys_ranges, written)
             {
@@ -9791,11 +9797,11 @@ impl CachedBindlessHeapState {
 
     #[inline]
     fn mark_all_crop_dirty(&mut self) {
-        if !self.has_crop_slots {
+        if self.crop_slot_indices.is_empty() {
             return;
         }
-        for r in &mut self.resident_slots {
-            if r.copy_extent.is_some() {
+        for &idx in &self.crop_slot_indices {
+            if let Some(r) = self.resident_slots.get_mut(idx) {
                 r.crop_dirty = true;
             }
         }
@@ -10366,15 +10372,15 @@ impl CachedBindlessHeapState {
             && changed_tics.is_empty()
             && changed_tscs.is_empty()
         {
-            if !self.has_crop_slots {
+            if self.crop_slot_indices.is_empty() {
                 return HeapCacheOutcome::HitNone;
             }
             // Only re-emit cropped resident slots whose backing surface was written since their
             // last FeedbackCopy and is NOT currently an active render target (deferring the copy
             // until the pass writing that surface finishes).
             let mut crop_bindings: Vec<ResidentTexBinding> = Vec::new();
-            for r in &mut self.resident_slots {
-                if r.copy_extent.is_some() {
+            for &idx in &self.crop_slot_indices {
+                if let Some(r) = self.resident_slots.get_mut(idx) {
                     if ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges) {
                         r.crop_dirty = true;
                     } else if r.crop_dirty {
@@ -22454,9 +22460,13 @@ impl VkMaxwell3dSink {
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
-                            let has_crop_slots = resident_slots
+                            let crop_slot_indices: Vec<usize> = resident_slots
                                 .iter()
-                                .any(|r: &CachedHeapResidentSlot| r.copy_extent.is_some());
+                                .enumerate()
+                                .filter_map(|(idx, r): (usize, &CachedHeapResidentSlot)| {
+                                    r.copy_extent.is_some().then_some(idx)
+                                })
+                                .collect();
                             let all_armed = (cmd.tic_pool.address.get() == 0
                                 || !tic_page_stamps.is_empty())
                                 && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty())
@@ -22488,7 +22498,7 @@ impl VkMaxwell3dSink {
                                 watched_regions,
                                 watched_region_map,
                                 resident_slots,
-                                has_crop_slots,
+                                crop_slot_indices,
                                 resident_candidates,
                                 candidates_by_first_phys,
                                 tic_words: fetch.tic_words.clone(),

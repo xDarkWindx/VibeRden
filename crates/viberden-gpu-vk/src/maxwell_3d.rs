@@ -7262,13 +7262,22 @@ pub(crate) struct ResidentComputeSsboDiff {
     pub(crate) spans: Vec<(usize, Vec<u8>)>,
 }
 
+/// Controls which history-predicted SSBOs are skipped when coalescing eager DMA copies on batch
+/// submission (e.g. to avoid duplicating copies already recorded by `readback_dirty_resident_ssbos`).
+#[derive(Clone, Copy)]
+enum EagerSkip<'a> {
+    None,
+    All,
+    Ids(&'a [u64]),
+}
+
 /// Request payload for executing a compute dispatch directly on [`Maxwell3dVkSession`].
 pub(crate) struct ResidentComputeReq {
     pub(crate) spirv: Arc<[u32]>,
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) grid: [u32; 3],
     pub(crate) uses_bindless_heap: bool,
-    pub(crate) ubos: Vec<(u32, Arc<[u8]>)>,
+    pub(crate) ubos: Vec<(u32, crate::maxwell_3d_sink::CbufData)>,
     pub(crate) ssbos: Vec<(u32, ResidentComputeSsboSlice, bool)>,
     pub(crate) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(crate) shared_ssbos: Vec<crate::kepler_compute_sink::ComputeSharedSsboGroup>,
@@ -11042,35 +11051,92 @@ impl Maxwell3dVkSession {
         self.gpu_prof_next = 0;
     }
 
-    pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
-        let Some(cb) = self.pending_cb else {
+    /// Returns `true` when `pending_cb` contains at least one dirty history-predicted SSBO whose
+    /// current `write_gen` has not yet been submitted with an eager DMA readback copy.
+    pub(crate) fn has_pending_eager_ssbo_readbacks(&self) -> bool {
+        if self.pending_cb.is_none() {
+            return false;
+        }
+        self.resident_ssbos.buffers.iter().any(|(&cid, buf)| {
+            buf.eager_history
+                && buf.dirty_min < buf.dirty_max
+                && buf.shadow.is_some()
+                && !self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
+                    e.write_gen == buf.write_gen
+                        && e.start <= buf.dirty_min
+                        && e.end >= buf.dirty_max
+                })
+        })
+    }
+
+    /// Submits `pending_cb` asynchronously when the worker is about to block waiting for messages
+    /// and either an eager SSBO readback is pending or enough non-render-pass ops accumulated.
+    pub(crate) fn maybe_submit_idle_batch(&mut self) -> Res<()> {
+        if self.pending_cb.is_none() {
             return Ok(());
+        }
+        if self.has_pending_eager_ssbo_readbacks()
+            || (self.pending_ops >= 32 && self.active_render_pass.is_none())
+        {
+            self.submit_pending_batch_async()?;
+        }
+        Ok(())
+    }
+
+    /// Submits `pending_cb` asynchronously if any history-predicted dirty SSBO is awaiting eager
+    /// DMA readback (e.g. at a compute-to-graphics phase boundary).
+    pub(crate) fn submit_if_eager_ssbo_pending(&mut self) -> Res<()> {
+        if self.has_pending_eager_ssbo_readbacks() {
+            self.submit_pending_batch_async()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
+        let _ = self.submit_pending_batch_async_inner(EagerSkip::None)?;
+        Ok(())
+    }
+
+    fn submit_pending_batch_async_inner(
+        &mut self,
+        skip_eager: EagerSkip<'_>,
+    ) -> Res<Option<GpuFenceSeq>> {
+        let Some(cb) = self.pending_cb else {
+            return Ok(None);
         };
         // `early-no-flush`: coalesce eager readback copies for history-predicted dirty SSBOs into
         // this batch right before submission so zero extra `vkQueueSubmit`s are forced.
-        let eager_jobs: Vec<(u64, vk::Buffer, usize, usize, u64)> = self
-            .resident_ssbos
-            .buffers
-            .iter()
-            .filter_map(|(&cid, buf)| {
-                if !buf.eager_history || buf.dirty_min >= buf.dirty_max || buf.shadow.is_none() {
-                    return None;
-                }
-                let already_fresh =
-                    self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
-                        e.write_gen == buf.write_gen
-                            && e.start <= buf.dirty_min
-                            && e.end >= buf.dirty_max
-                    });
-                (!already_fresh).then_some((
-                    cid,
-                    buf.entry.buffer,
-                    buf.dirty_min,
-                    buf.dirty_max,
-                    buf.write_gen,
-                ))
-            })
-            .collect();
+        let eager_jobs: Vec<(u64, vk::Buffer, usize, usize, u64)> = if matches!(skip_eager, EagerSkip::All) {
+            Vec::new()
+        } else {
+            self.resident_ssbos
+                .buffers
+                .iter()
+                .filter_map(|(&cid, buf)| {
+                    if !buf.eager_history || buf.dirty_min >= buf.dirty_max || buf.shadow.is_none() {
+                        return None;
+                    }
+                    if let EagerSkip::Ids(ids) = skip_eager
+                        && ids.contains(&cid)
+                    {
+                        return None;
+                    }
+                    let already_fresh =
+                        self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
+                            e.write_gen == buf.write_gen
+                                && e.start <= buf.dirty_min
+                                && e.end >= buf.dirty_max
+                        });
+                    (!already_fresh).then_some((
+                        cid,
+                        buf.entry.buffer,
+                        buf.dirty_min,
+                        buf.dirty_max,
+                        buf.write_gen,
+                    ))
+                })
+                .collect()
+        };
         let mut staged_eager: Vec<(u64, usize, usize, u64, VkBufferEntry)> = Vec::new();
         if !eager_jobs.is_empty() {
             let dev = {
@@ -11151,7 +11217,7 @@ impl Maxwell3dVkSession {
             }
         }
         let Some(cb) = self.pending_cb.take() else {
-            return Ok(());
+            return Ok(None);
         };
         let _ = self.active_batch_cb.take();
         self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
@@ -11235,7 +11301,7 @@ impl Maxwell3dVkSession {
             self.reusable_desc_pool = new_pool;
             self.upload_ring = None;
         }
-        Ok(())
+        Ok(Some(next_fence))
     }
 
     pub(crate) fn flush_pending_batch(&mut self) -> Res<()> {
@@ -21280,7 +21346,24 @@ impl Maxwell3dVkSession {
                 );
             }
         }
-        self.flush_pending_batch()?;
+        let skip_eager = match filter_ids {
+            Some(ids) => EagerSkip::Ids(ids),
+            None => EagerSkip::All,
+        };
+        let target_fence = self
+            .submit_pending_batch_async_inner(skip_eager)?
+            .or_else(|| self.in_flight_batches.back().map(|b| b.fence));
+        if let Some(fence) = target_fence {
+            {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (h, dev) = dev_handles(ctx)?;
+                let t0 = Instant::now();
+                wait_timeline_semaphore_raw(dev, h.timeline_semaphore, fence)
+                    .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+                Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+            }
+            self.recycle_completed_in_flight_batches(false)?;
+        }
         self.resident_ssbos
             .diff_dirty_from_staging(&jobs, total_bytes)
     }

@@ -8051,14 +8051,6 @@ impl CbufData {
             Self::Shared(arc) => arc.as_ref(),
         }
     }
-
-    #[inline]
-    fn into_arc(self) -> Arc<[u8]> {
-        match self {
-            Self::Inline { len, data } => Arc::from(data.get(..usize::from(len)).unwrap_or(&[])),
-            Self::Shared(arc) => arc,
-        }
-    }
 }
 
 impl AsRef<[u8]> for CbufData {
@@ -8433,6 +8425,9 @@ struct WorkerState {
     draw_req_pool: DrawReqPool,
     local_recycled_reqs: Vec<Box<WorkerResidentDrawReq>>,
     pending_async: Arc<PendingAsyncMsgs>,
+    /// Fast local flag set when a compute dispatch records a history-predicted dirty SSBO so we
+    /// flush the eager DMA copy at compute->graphics phase boundaries or before blocking on `rx`.
+    has_eager_ssbo_pending: bool,
 }
 
 fn session_needs_recreate_for_samples(
@@ -9444,6 +9439,42 @@ impl WorkerState {
         dirty_count
     }
 
+    fn flush_eager_ssbo_on_phase_boundary(&mut self) {
+        if !self.has_eager_ssbo_pending {
+            return;
+        }
+        self.has_eager_ssbo_pending = false;
+        if let Some(session) = self.session.as_mut() {
+            if let Err(err) = session.submit_if_eager_ssbo_pending() {
+                let mut slot = self
+                    .async_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(err.to_string());
+                }
+            }
+            self.sync_resident_batch_flushes();
+        }
+    }
+
+    fn flush_idle_before_sleep(&mut self) {
+        flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
+        self.has_eager_ssbo_pending = false;
+        if let Some(session) = self.session.as_mut() {
+            if let Err(err) = session.maybe_submit_idle_batch() {
+                let mut slot = self
+                    .async_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(err.to_string());
+                }
+            }
+            self.sync_resident_batch_flushes();
+        }
+    }
+
     fn handle_msg(&mut self, msg: WorkerMsg) -> bool {
         match msg {
             WorkerMsg::QueryDeviceCaps { target, reply } => {
@@ -9488,6 +9519,7 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9505,6 +9537,7 @@ impl WorkerState {
                 force_flush,
                 reply,
             } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9514,6 +9547,7 @@ impl WorkerState {
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9526,6 +9560,7 @@ impl WorkerState {
                 color,
                 zeta,
             } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9548,6 +9583,7 @@ impl WorkerState {
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
             }
             WorkerMsg::ResidentDrawAsync { mut req } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9566,6 +9602,7 @@ impl WorkerState {
                 self.recycle_draw_req_local(req, false);
             }
             WorkerMsg::ResidentBlit2dAsync { req } => {
+                self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9583,16 +9620,21 @@ impl WorkerState {
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
+                let mark_eager = !req.eager_readback_ids.is_empty();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
+                if res.is_ok() && mark_eager {
+                    self.has_eager_ssbo_pending = true;
+                }
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentComputeAsync { target, req } => {
+                let mark_eager = !req.eager_readback_ids.is_empty();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
@@ -9600,7 +9642,9 @@ impl WorkerState {
                     .ensure_session_resident(&target)
                     .and_then(|session| session.execute_resident_compute_dispatch(&req));
                 let is_err = res.is_err();
-                if let Err(err) = res {
+                if !is_err && mark_eager {
+                    self.has_eager_ssbo_pending = true;
+                } else if let Err(err) = res {
                     let mut slot = self
                         .async_error
                         .lock()
@@ -9793,11 +9837,21 @@ impl WorkerState {
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
         if self.config.window_present.is_some() {
             const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);
-            loop {
+            'win_loop: loop {
                 match rx.recv_timeout(IDLE_REPAINT_POLL) {
-                    Ok(msg) => {
-                        if !self.handle_msg(msg) {
-                            break;
+                    Ok(mut msg) => {
+                        loop {
+                            if !self.handle_msg(msg) {
+                                break 'win_loop;
+                            }
+                            match rx.try_recv() {
+                                Ok(next) => msg = next,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    self.flush_idle_before_sleep();
+                                    break;
+                                }
+                                Err(mpsc::TryRecvError::Disconnected) => break 'win_loop,
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -9807,9 +9861,19 @@ impl WorkerState {
                 }
             }
         } else {
-            while let Ok(msg) = rx.recv() {
-                if !self.handle_msg(msg) {
-                    break;
+            'hl_loop: while let Ok(mut msg) = rx.recv() {
+                loop {
+                    if !self.handle_msg(msg) {
+                        break 'hl_loop;
+                    }
+                    match rx.try_recv() {
+                        Ok(next) => msg = next,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            self.flush_idle_before_sleep();
+                            break;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => break 'hl_loop,
+                    }
                 }
             }
         }
@@ -11670,6 +11734,19 @@ impl DirtySsboIndex {
         self.mutation_gen.fetch_add(1, Ordering::Release);
     }
 
+    fn snapshot_va_spans(&self, out: &mut Vec<(u64, u64)>) -> u64 {
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        out.clear();
+        for r in guard.iter() {
+            if r.dirty_len > 0 {
+                let r_start = r.entry_base.saturating_add(r.dirty_offset);
+                let r_end = r_start.saturating_add(r.dirty_len);
+                out.push((r_start, r_end));
+            }
+        }
+        self.mutation_gen.load(Ordering::Acquire)
+    }
+
     fn overlaps_va(&self, va: u64, len: u64) -> bool {
         if len == 0 || self.count.load(Ordering::Acquire) == 0 {
             return false;
@@ -11923,9 +12000,9 @@ impl VkMaxwell3dLandHandle {
             .map_err(|e| vk_err_to_exec_err(&e))?;
         let mut out = Vec::with_capacity(matched.len());
         for rec in &matched {
-            if from_host {
-                self.dirty_ssbos.record_read_history(rec.entry_base);
-            }
+            // Record read history for both CPU host reads (`hl`) and GPU bus reads (`bl`) so
+            // `readback_eager=history` prefetches DMA copies ahead of recurring per-frame lands.
+            self.dirty_ssbos.record_read_history(rec.entry_base);
             let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
@@ -13617,7 +13694,7 @@ impl VkMaxwell3dSink {
                 op: "maxwell3d_ssbo_overlapping_writable_alias",
             });
         }
-        let ubos: Vec<(u32, Arc<[u8]>)> = tr
+        let ubos: Vec<(u32, CbufData)> = tr
             .resources
             .cbufs
             .iter()
@@ -13631,7 +13708,7 @@ impl VkMaxwell3dSink {
                                 ShaderStage::Compute,
                                 cb.binding,
                             ),
-                            Arc::clone(data),
+                            data.clone(),
                         )
                     })
             })
@@ -15204,6 +15281,7 @@ impl VkMaxwell3dSink {
                         draw_req_pool: worker_draw_req_pool,
                         local_recycled_reqs: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
                         pending_async: worker_pending_async,
+                        has_eager_ssbo_pending: false,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -15532,6 +15610,8 @@ pub(crate) struct CbufReadCache {
     next_cbuf_id: u64,
     zero_cbuf_16_id: u64,
     dirty_ssbos: Arc<DirtySsboIndex>,
+    local_dirty_va_spans: Vec<(u64, u64)>,
+    local_dirty_va_gen: u64,
 }
 
 struct CbufCacheEntry {
@@ -15563,6 +15643,28 @@ impl CbufReadCache {
         self.zero_cbuf_16_id
     }
 
+    #[inline]
+    fn overlaps_dirty_va(&mut self, va: u64, len: u64) -> bool {
+        if len == 0 || self.dirty_ssbos.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let end = va.saturating_add(len);
+        let lo = self.dirty_ssbos.va_bbox_min.load(Ordering::Acquire);
+        let hi = self.dirty_ssbos.va_bbox_max.load(Ordering::Acquire);
+        if lo >= hi || end <= lo || va >= hi {
+            return false;
+        }
+        let cur_gen = self.dirty_ssbos.mutation_gen();
+        if self.local_dirty_va_gen != cur_gen {
+            self.local_dirty_va_gen = self
+                .dirty_ssbos
+                .snapshot_va_spans(&mut self.local_dirty_va_spans);
+        }
+        self.local_dirty_va_spans
+            .iter()
+            .any(|&(r_start, r_end)| va < r_end && r_start < end)
+    }
+
     fn read_cached(
         &mut self,
         address: GpuVAddr,
@@ -15573,9 +15675,7 @@ impl CbufReadCache {
         let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         let cur_global = bus.global_write_epoch();
         let key = (address.get(), read_usize, len_usize);
-        let overlaps_dirty_ssbo = self
-            .dirty_ssbos
-            .overlaps_va(address.get(), read_usize as u64);
+        let overlaps_dirty_ssbo = self.overlaps_dirty_va(address.get(), read_usize as u64);
         let mut checked_reg_ep: Option<Option<u64>> = None;
 
         // Single-probe fast path when this `(va, read, len)` already exists in `self.entries`.
@@ -15753,6 +15853,26 @@ impl CbufReadCache {
         };
         (arc, id)
     }
+    fn zero_cbuf_data(&mut self, len_usize: usize) -> (CbufData, u64) {
+        if len_usize <= INLINE_CBUF_CAP
+            && let Ok(len) = u16::try_from(len_usize)
+        {
+            let id = if len_usize == 16 {
+                self.zero_16_id()
+            } else {
+                0
+            };
+            return (
+                CbufData::Inline {
+                    len,
+                    data: [0u8; INLINE_CBUF_CAP],
+                },
+                id,
+            );
+        }
+        let (arc, id) = self.zero_slice(len_usize);
+        (CbufData::Shared(arc), id)
+    }
 }
 
 fn fetch_compute_cbufs_cached(
@@ -15762,8 +15882,8 @@ fn fetch_compute_cbufs_cached(
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     mut zero_cbuf_counter: Option<&mut u64>,
-) -> Result<Vec<(ShaderStage, u32, Arc<[u8]>)>, GpuExecError> {
-    let needed = crate::kepler_compute_sink::collect_required_compute_cbuf_slots(
+) -> Result<Vec<(ShaderStage, u32, CbufData)>, GpuExecError> {
+    let (slots8, extra) = crate::kepler_compute_sink::collect_required_compute_cbuf_slots_inline(
         &resources.cbufs,
         &resources.ssbos,
         &resources.textures_2d,
@@ -15772,8 +15892,13 @@ fn fetch_compute_cbufs_cached(
     );
     let dynamic_mask = resources.dynamic_cbuf_mask;
     let max_cb = crate::kepler_compute_sink::MAX_COMPUTE_CBUF_BYTES;
-    let mut out = Vec::with_capacity(needed.len());
-    for (slot, min_bytes) in needed {
+    let needed_count = slots8
+        .iter()
+        .filter(|&&m| m != 0)
+        .count()
+        .saturating_add(extra.len());
+    let mut out = Vec::with_capacity(needed_count);
+    let mut fetch_one = |slot: u32, min_bytes: u32| -> Result<(), GpuExecError> {
         let min_aligned = min_bytes.max(16).div_ceil(16).saturating_mul(16);
         let bound = usize::try_from(slot)
             .ok()
@@ -15786,9 +15911,9 @@ fn fetch_compute_cbufs_cached(
             let clamped_len = usize::try_from(min_aligned)
                 .unwrap_or(max_cb)
                 .clamp(16, max_cb);
-            let (data, _) = cbuf_cache.zero_slice(clamped_len);
+            let (data, _) = cbuf_cache.zero_cbuf_data(clamped_len);
             out.push((ShaderStage::Compute, slot, data));
-            continue;
+            return Ok(());
         };
         let is_dynamic = 1u32
             .checked_shl(slot)
@@ -15814,7 +15939,18 @@ fn fetch_compute_cbufs_cached(
         if zeroed_any && let Some(c) = zero_cbuf_counter.as_deref_mut() {
             *c = c.saturating_add(1);
         }
-        out.push((ShaderStage::Compute, slot, data.into_arc()));
+        out.push((ShaderStage::Compute, slot, data));
+        Ok(())
+    };
+    for (idx, &min_bytes) in slots8.iter().enumerate() {
+        if min_bytes != 0
+            && let Ok(slot) = u32::try_from(idx)
+        {
+            fetch_one(slot, min_bytes)?;
+        }
+    }
+    for (slot, min_bytes) in extra {
+        fetch_one(slot, min_bytes)?;
     }
     Ok(out)
 }

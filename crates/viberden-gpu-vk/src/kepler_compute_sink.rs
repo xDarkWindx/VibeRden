@@ -656,6 +656,48 @@ fn handle_end(cbuf_byte_offset: u32) -> u32 {
     first.max(second.unwrap_or(0)).saturating_add(4)
 }
 
+pub(crate) fn collect_required_compute_cbuf_slots_inline(
+    cbufs: &[CbufBinding],
+    ssbos: &[viberden_shader::SsboBinding],
+    textures: &[Texture2dBinding],
+    storage_images: &[StorageImageBinding],
+    bindless_cb_slot: u32,
+) -> ([u32; 8], Vec<(u32, u32)>) {
+    let mut slots8 = [0u32; 8];
+    let mut extra: Vec<(u32, u32)> = Vec::new();
+    let mut add_slot = |slot: u32, min_bytes: u32| {
+        let min_bytes = min_bytes.max(1);
+        if let Ok(idx) = usize::try_from(slot)
+            && let Some(entry) = slots8.get_mut(idx)
+        {
+            *entry = (*entry).max(min_bytes);
+        } else if let Some((_, existing)) = extra.iter_mut().find(|(s, _)| *s == slot) {
+            *existing = (*existing).max(min_bytes);
+        } else {
+            extra.push((slot, min_bytes));
+        }
+    };
+    for cb in cbufs {
+        add_slot(cb.binding, cb.max_byte_offset.saturating_add(4).max(16));
+    }
+    for ssbo in ssbos {
+        add_slot(ssbo.cbuf_binding, ssbo.cbuf_byte_offset.saturating_add(8));
+    }
+    for tex in textures {
+        add_slot(
+            tex.cbuf_binding.unwrap_or(bindless_cb_slot),
+            handle_end(tex.cbuf_byte_offset),
+        );
+    }
+    for img in storage_images {
+        add_slot(
+            img.handle.cbuf_binding.unwrap_or(bindless_cb_slot),
+            handle_end(img.handle.cbuf_byte_offset),
+        );
+    }
+    (slots8, extra)
+}
+
 pub(crate) fn collect_required_compute_cbuf_slots(
     cbufs: &[CbufBinding],
     ssbos: &[viberden_shader::SsboBinding],

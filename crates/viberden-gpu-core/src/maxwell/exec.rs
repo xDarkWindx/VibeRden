@@ -30,7 +30,8 @@ use super::{
     engine_2d::sample_coord_fixed_2x,
     engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec_3d::{
-        build_clear_snapshot, build_draw_arrays_snapshot, build_draw_indexed_snapshot,
+        build_clear_snapshot, build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
+        restore_draw_state_scratch,
         execute_const_buffer_update,
     },
     render_target_format_bpp,
@@ -1900,7 +1901,7 @@ impl MaxwellChannelExecutor {
                     }
                     self.last_op_tag = "engine_3d_method";
                     ops_3d.clear();
-                    self.maxwell_3d.call_method_with_bus(
+                    self.maxwell_3d.call_method_with_bus_fast(
                         op.pos,
                         op.channel,
                         dispatch,
@@ -1983,7 +1984,7 @@ impl MaxwellChannelExecutor {
     }
 
     fn execute_3d_op(
-        &self,
+        &mut self,
         op: Maxwell3dOp,
         bus: &mut dyn GpuMemoryBus,
         sink: &mut dyn Maxwell3dDrawSink,
@@ -2073,10 +2074,15 @@ impl MaxwellChannelExecutor {
             Maxwell3dOpKind::DrawArrays {
                 first_vertex,
                 vertex_count,
-                state,
+                mut state,
             } => {
-                let done = build_draw_arrays_snapshot(first_vertex, vertex_count, *state)
-                    .and_then(|snap| sink.draw(&snap, bus));
+                let done = build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut state)
+                    .and_then(|snap| {
+                        let res = sink.draw(&snap, bus);
+                        restore_draw_state_scratch(&mut state, snap);
+                        res
+                    });
+                self.maxwell_3d.recycle_draw_state(state);
                 count_or_skip(done, sink, &mut stats.draws_3d)
             }
             Maxwell3dOpKind::DrawIndexed {
@@ -2084,16 +2090,21 @@ impl MaxwellChannelExecutor {
                 index_count,
                 index_format_bytes,
                 index_buffer,
-                state,
+                mut state,
             } => {
-                let done = build_draw_indexed_snapshot(
+                let done = build_draw_indexed_snapshot_into(
                     first_index,
                     index_count,
                     index_format_bytes,
                     index_buffer,
-                    *state,
+                    &mut state,
                 )
-                .and_then(|snap| sink.draw(&snap, bus));
+                .and_then(|snap| {
+                    let res = sink.draw(&snap, bus);
+                    restore_draw_state_scratch(&mut state, snap);
+                    res
+                });
+                self.maxwell_3d.recycle_draw_state(state);
                 count_or_skip(done, sink, &mut stats.draws_3d)
             }
         }

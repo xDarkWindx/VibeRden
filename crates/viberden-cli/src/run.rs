@@ -1820,6 +1820,104 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         if len.is_zero() {
             return stamps.is_empty() && primary.host().validate_physical_page_epochs(stamps);
         }
+        let check_ranges = |raw_ranges: &[(u64, u64)]| -> bool {
+            let mut stamp_idx = 0usize;
+            let mut prev_last_page: Option<u64> = None;
+            let mut monotonic = true;
+            for &(start, run_len) in raw_ranges {
+                if run_len == 0 {
+                    continue;
+                }
+                let Some(end) = start.checked_add(run_len) else {
+                    return false;
+                };
+                let Some(last_byte) = end.checked_sub(1) else {
+                    continue;
+                };
+                let start_page = start >> GUEST_PAGE_SHIFT;
+                let last_page = last_byte >> GUEST_PAGE_SHIFT;
+                let first_new_page = if let Some(prev) = prev_last_page {
+                    if start_page < prev {
+                        monotonic = false;
+                        break;
+                    }
+                    if start_page == prev {
+                        start_page.saturating_add(1)
+                    } else {
+                        start_page
+                    }
+                } else {
+                    start_page
+                };
+                if first_new_page <= last_page {
+                    for page_idx in first_new_page..=last_page {
+                        let Some(&(stamp_page, _)) = stamps.get(stamp_idx) else {
+                            return false;
+                        };
+                        if stamp_page.get() != page_idx {
+                            return false;
+                        }
+                        stamp_idx = stamp_idx.saturating_add(1);
+                    }
+                    prev_last_page = Some(last_page);
+                }
+            }
+            if monotonic {
+                return stamp_idx == stamps.len()
+                    && primary.host().validate_physical_page_epochs(stamps);
+            }
+            let mut unique_pages = Vec::new();
+            for &(start, run_len) in raw_ranges {
+                if run_len == 0 {
+                    continue;
+                }
+                let Some(end) = start.checked_add(run_len) else {
+                    return false;
+                };
+                let Some(last_byte) = end.checked_sub(1) else {
+                    continue;
+                };
+                let start_page = start >> GUEST_PAGE_SHIFT;
+                let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
+                for page_idx in start_page..end_page {
+                    unique_pages.push(PageIndex::new(page_idx));
+                }
+            }
+            unique_pages.sort_unstable();
+            unique_pages.dedup();
+            if stamps.len() != unique_pages.len()
+                || !stamps
+                    .iter()
+                    .zip(unique_pages.iter())
+                    .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
+            {
+                return false;
+            }
+            primary.host().validate_physical_page_epochs(stamps)
+        };
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let CliBusScratch {
+                phys_ranges,
+                phys_segs,
+                tlb,
+                ..
+            } = &mut *scratch;
+            phys_ranges.clear();
+            if resolve_backing_ranges_cached(
+                &self.guards,
+                self.as_space,
+                gpu_va,
+                len.get(),
+                phys_segs,
+                tlb,
+                phys_ranges,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            return check_ranges(phys_ranges);
+        }
         let mut raw_ranges = Vec::new();
         if self
             .resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)
@@ -1827,34 +1925,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         {
             return false;
         }
-        let mut unique_pages = Vec::new();
-        for (start, run_len) in raw_ranges {
-            if run_len == 0 {
-                continue;
-            }
-            let Some(end) = start.checked_add(run_len) else {
-                return false;
-            };
-            let Some(last_byte) = end.checked_sub(1) else {
-                continue;
-            };
-            let start_page = start >> GUEST_PAGE_SHIFT;
-            let end_page = (last_byte >> GUEST_PAGE_SHIFT).saturating_add(1);
-            for page_idx in start_page..end_page {
-                unique_pages.push(PageIndex::new(page_idx));
-            }
-        }
-        unique_pages.sort_unstable();
-        unique_pages.dedup();
-        if stamps.len() != unique_pages.len()
-            || !stamps
-                .iter()
-                .zip(unique_pages.iter())
-                .all(|(&(stamp_page, _), &expected_page)| stamp_page == expected_page)
-        {
-            return false;
-        }
-        primary.host().validate_physical_page_epochs(stamps)
+        check_ranges(&raw_ranges)
     }
 
     fn find_dirty_gpu_pages(
@@ -1876,6 +1947,20 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         len: ByteLen,
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), GpuExecError> {
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let CliBusScratch {
+                phys_segs, tlb, ..
+            } = &mut *scratch;
+            return resolve_backing_ranges_cached(
+                &self.guards,
+                self.as_space,
+                gpu_va,
+                len.get(),
+                phys_segs,
+                tlb,
+                out,
+            );
+        }
         self.resolve_backing_ranges(gpu_va, len.get(), out)
     }
 
@@ -1890,11 +1975,29 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         }
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let epoch_ranges = &mut scratch.epoch_ranges;
+            epoch_ranges.clear();
+            epoch_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
+            );
+            for guard in &self.guards {
+                guard
+                    .host()
+                    .mark_image_producer_physical_ranges(handle, epoch_ranges, fence_seq, work_seq)
+                    .map_err(|_| {
+                        GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
+                    })?;
+            }
+            return Ok(());
+        }
         let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
             .iter()
             .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
             .collect();
-        let fence_seq = GpuFenceSeq::new(work_seq.get());
         for guard in &self.guards {
             guard
                 .host()

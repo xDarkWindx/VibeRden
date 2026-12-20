@@ -1263,30 +1263,47 @@ impl ShaderBytecodeCache {
         let host_epoch = bus.host_mapping_epoch();
         let cur_global = bus.global_write_epoch();
         let entry = self.entries.get_mut(&key)?;
-        if entry.gmmu_gen != gmmu_gen || entry.host_epoch != host_epoch {
+        let len = ByteLen::new(entry.guest_byte_len);
+        let mapping_changed = entry.gmmu_gen != gmmu_gen || entry.host_epoch != host_epoch;
+        if !mapping_changed {
+            if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
+                return Some((
+                    Arc::clone(&entry.bytecode),
+                    entry.has_brx,
+                    entry.digest,
+                    entry.code_hash,
+                ));
+            }
+            let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
+            if cur_region == Some(entry.region_write_epoch) {
+                entry.global_write_epoch = cur_global;
+                return Some((
+                    Arc::clone(&entry.bytecode),
+                    entry.has_brx,
+                    entry.digest,
+                    entry.code_hash,
+                ));
+            }
+            if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
+                if let Some(ep) = cur_region {
+                    entry.region_write_epoch = ep;
+                }
+                entry.global_write_epoch = cur_global;
+                return Some((
+                    Arc::clone(&entry.bytecode),
+                    entry.has_brx,
+                    entry.digest,
+                    entry.code_hash,
+                ));
+            }
             return None;
         }
-        if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
-            return Some((
-                Arc::clone(&entry.bytecode),
-                entry.has_brx,
-                entry.digest,
-                entry.code_hash,
-            ));
-        }
-        let len = ByteLen::new(entry.guest_byte_len);
-        let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
-        if cur_region == Some(entry.region_write_epoch) {
-            entry.global_write_epoch = cur_global;
-            return Some((
-                Arc::clone(&entry.bytecode),
-                entry.has_brx,
-                entry.digest,
-                entry.code_hash,
-            ));
-        }
-        if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
-            if let Some(ep) = cur_region {
+        if !entry.page_stamps.is_empty()
+            && bus.validate_gpu_page_epochs_for_range(gpu_va, len, &entry.page_stamps)
+        {
+            entry.gmmu_gen = gmmu_gen;
+            entry.host_epoch = host_epoch;
+            if let Some(ep) = bus.region_write_epoch_for_gpu_range(gpu_va, len) {
                 entry.region_write_epoch = ep;
             }
             entry.global_write_epoch = cur_global;
@@ -3116,27 +3133,14 @@ impl TextureDecodeCache {
                 && !entry.volatile
                 && !self.dirty_ssbos.overlaps_va(tic.address.get(), entry.footprint)
                 && let Some(cur_gen) = cur_gmmu_gen
-                && entry.gmmu_mapping_gen == Some(cur_gen)
-                && entry.host_mapping_epoch == cur_host_epoch
             {
-                if let Some((reg_idx, cached_reg_ep)) = entry.single_region_epoch
-                    && bus.physical_region_write_epoch(reg_idx) == Some(cached_reg_ep)
-                {
-                    entry.last_used = seq;
-                    entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
-                    if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
-                        entry.cpu_invalidation_count = 0;
-                    }
-                    self.hits = self.hits.saturating_add(1);
-                    self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
-                    return Ok(entry.decoded.clone());
-                }
+                let mapping_same = entry.gmmu_mapping_gen == Some(cur_gen)
+                    && entry.host_mapping_epoch == cur_host_epoch;
                 let cached_fp = entry.footprint;
-                let cur_epoch = bus
-                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
-                    .or_else(|| bus.global_write_epoch());
-                if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
-                    if cur_epoch == cached_epoch {
+                if mapping_same {
+                    if let Some((reg_idx, cached_reg_ep)) = entry.single_region_epoch
+                        && bus.physical_region_write_epoch(reg_idx) == Some(cached_reg_ep)
+                    {
                         entry.last_used = seq;
                         entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
                         if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
@@ -3146,16 +3150,56 @@ impl TextureDecodeCache {
                         self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
                         return Ok(entry.decoded.clone());
                     }
+                    let cur_epoch = bus
+                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
+                        .or_else(|| bus.global_write_epoch());
+                    if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
+                        if cur_epoch == cached_epoch {
+                            entry.last_used = seq;
+                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                                entry.cpu_invalidation_count = 0;
+                            }
+                            self.hits = self.hits.saturating_add(1);
+                            self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                            return Ok(entry.decoded.clone());
+                        }
+                        let pre_single = single_region_from_stamps(&entry.page_stamps)
+                            .and_then(|r| bus.physical_region_write_epoch(r).map(|ep| (r, ep)));
+                        if !entry.page_stamps.is_empty()
+                            && bus.validate_gpu_page_epochs_for_range(
+                                tic.address,
+                                ByteLen::new(cached_fp),
+                                &entry.page_stamps,
+                            )
+                        {
+                            entry.write_epoch = Some(cur_epoch);
+                            entry.single_region_epoch = pre_single;
+                            entry.last_used = seq;
+                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                                entry.cpu_invalidation_count = 0;
+                            }
+                            self.hits = self.hits.saturating_add(1);
+                            self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
+                            return Ok(entry.decoded.clone());
+                        }
+                        hit_invalidated = true;
+                    }
+                } else if !entry.page_stamps.is_empty() {
+                    let pre_epoch = bus
+                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
+                        .or_else(|| bus.global_write_epoch());
                     let pre_single = single_region_from_stamps(&entry.page_stamps)
                         .and_then(|r| bus.physical_region_write_epoch(r).map(|ep| (r, ep)));
-                    if !entry.page_stamps.is_empty()
-                        && bus.validate_gpu_page_epochs_for_range(
-                            tic.address,
-                            ByteLen::new(cached_fp),
-                            &entry.page_stamps,
-                        )
-                    {
-                        entry.write_epoch = Some(cur_epoch);
+                    if bus.validate_gpu_page_epochs_for_range(
+                        tic.address,
+                        ByteLen::new(cached_fp),
+                        &entry.page_stamps,
+                    ) {
+                        entry.gmmu_mapping_gen = Some(cur_gen);
+                        entry.host_mapping_epoch = cur_host_epoch;
+                        entry.write_epoch = pre_epoch;
                         entry.single_region_epoch = pre_single;
                         entry.last_used = seq;
                         entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
@@ -3166,7 +3210,6 @@ impl TextureDecodeCache {
                         self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
                         return Ok(entry.decoded.clone());
                     }
-                    hit_invalidated = true;
                 }
             }
             if hit_invalidated
@@ -7579,6 +7622,7 @@ pub struct VkMaxwell3dSink {
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
     draw_req_pool: DrawReqPool,
+    compute_dummy_target: ActiveSessionKey,
     scratch_target_formats: Vec<MaxwellRtFormat>,
     scratch_cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
     scratch_cbuf_ids: Vec<u64>,
@@ -7825,11 +7869,14 @@ impl CachedBindlessHeapState {
         if self.header_pool != header_pool
             || self.sampler_pool != sampler_pool
             || self.via_header_index != via_header_index
-            || bus.gmmu_mapping_generation() != Some(self.gmmu_gen)
-            || bus.host_mapping_epoch() != self.host_epoch
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
+        let Some(cur_gmmu_val) = bus.gmmu_mapping_generation() else {
+            return HeapCacheOutcome::Miss(HeapMissReason::Other);
+        };
+        let cur_host = bus.host_mapping_epoch();
+        let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
         let cur_global = bus.global_write_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
@@ -7837,7 +7884,8 @@ impl CachedBindlessHeapState {
         let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tic_epoch: Option<u64> = None;
         let mut new_tsc_epoch: Option<u64> = None;
-        let static_unchanged = if self.global_write_epoch.is_some()
+        let static_unchanged = if !mapping_changed
+            && self.global_write_epoch.is_some()
             && cur_global == self.global_write_epoch
         {
             true
@@ -7852,7 +7900,7 @@ impl CachedBindlessHeapState {
                     header_pool.address,
                     ByteLen::new(tic_bytes),
                 );
-                if cur_tic != Some(self.tic_epoch) {
+                if mapping_changed || cur_tic != Some(self.tic_epoch) {
                     if !self.tic_page_stamps.is_empty()
                         && bus.validate_gpu_page_epochs_for_range(
                             header_pool.address,
@@ -7880,7 +7928,7 @@ impl CachedBindlessHeapState {
                                 }
                             }
                         }
-                        if !can_patch {
+                        if !can_patch || (mapping_changed && changed_tics.is_empty()) {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                         new_tic_words = Some(headers);
@@ -7904,7 +7952,7 @@ impl CachedBindlessHeapState {
                     sampler_pool.address,
                     ByteLen::new(tsc_bytes),
                 );
-                if cur_tsc != Some(self.tsc_epoch) {
+                if mapping_changed || cur_tsc != Some(self.tsc_epoch) {
                     if !self.tsc_page_stamps.is_empty()
                         && bus.validate_gpu_page_epochs_for_range(
                             sampler_pool.address,
@@ -7936,7 +7984,7 @@ impl CachedBindlessHeapState {
                                 }
                             }
                         }
-                        if !can_patch {
+                        if !can_patch || (mapping_changed && changed_tscs.is_empty()) {
                             return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                         }
                         new_tsc_words = Some(samplers);
@@ -7946,7 +7994,10 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
-            if bus.physical_region_write_epoch(0).is_some() && !self.watched_regions.is_empty() {
+            if !mapping_changed
+                && bus.physical_region_write_epoch(0).is_some()
+                && !self.watched_regions.is_empty()
+            {
                 // Fast path: `gmmu_gen` and `host_epoch` are unchanged, so every texture's
                 // physical `page_stamps` are immutable. Check each unique 2 MiB physical region
                 // with a single atomic load; only inspect textures inside regions that changed.
@@ -8002,7 +8053,7 @@ impl CachedBindlessHeapState {
                         continue;
                     }
                     let cur_ep = bus.region_write_epoch_for_gpu_range(*va, *len);
-                    if cur_ep != Some(*expected_epoch) {
+                    if mapping_changed || cur_ep != Some(*expected_epoch) {
                         if !page_stamps.is_empty()
                             && bus.validate_gpu_page_epochs_for_range(*va, *len, page_stamps)
                         {
@@ -8028,6 +8079,23 @@ impl CachedBindlessHeapState {
                     }
                     watch_idx = watch_idx.saturating_add(1);
                 }
+                if mapping_changed {
+                    let mut regions_ok = bus.physical_region_write_epoch(0).is_some();
+                    if regions_ok {
+                        for (region_idx, last_epoch, _) in &mut self.watched_regions {
+                            if let Some(ep) = bus.physical_region_write_epoch(*region_idx) {
+                                *last_epoch = ep;
+                            } else {
+                                regions_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !regions_ok {
+                        self.watched_regions.clear();
+                        self.watched_region_map.clear();
+                    }
+                }
             }
             if changed_tics.is_empty() && changed_tscs.is_empty() {
                 self.global_write_epoch = cur_global;
@@ -8043,7 +8111,42 @@ impl CachedBindlessHeapState {
         if !static_unchanged {
             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
         }
-        if self.topology_epoch != topology_epoch || self.mirror_epoch != mirror_epoch {
+        if mapping_changed {
+            let mut phys_scratch = Vec::new();
+            self.candidates_by_first_phys.clear();
+            for (idx, cand) in self.resident_candidates.iter_mut().enumerate() {
+                if cand.phys_ranges.is_empty() {
+                    continue;
+                }
+                phys_scratch.clear();
+                let resolved = compute_tic_cache_footprint(&cand.tic).is_some_and(|fp| {
+                    bus.resolve_gpu_physical_ranges(
+                        cand.tic.address,
+                        ByteLen::new(fp),
+                        &mut phys_scratch,
+                    )
+                    .is_ok()
+                });
+                if resolved && !phys_scratch.is_empty() {
+                    normalize_phys_ranges(&mut phys_scratch);
+                    if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
+                        cand.phys_ranges = Arc::from(phys_scratch.as_slice());
+                    }
+                    if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
+                        self.candidates_by_first_phys
+                            .entry(first_phys)
+                            .or_default()
+                            .push(idx);
+                    }
+                } else {
+                    cand.phys_ranges = Arc::from([]);
+                }
+            }
+            self.gmmu_gen = cur_gmmu_val;
+            self.host_epoch = cur_host;
+        }
+        if mapping_changed || self.topology_epoch != topology_epoch || self.mirror_epoch != mirror_epoch
+        {
             // Static TIC/TSC entries and watched textures are unchanged; re-resolve ONLY the
             // resident surface slots in O(resident_surfaces) instead of walking the full TIC pool.
             let mut new_resident_slots: Vec<CachedHeapResidentSlot> =
@@ -9617,6 +9720,13 @@ impl VkMaxwell3dSink {
             perf,
             async_error: Arc::new(Mutex::new(None)),
             draw_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_DRAW_REQS))),
+            compute_dummy_target: ActiveSessionKey {
+                width: 1,
+                height: 1,
+                formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
+                depth_format: None,
+                sample_count: Maxwell3dSampleCount::S1,
+            },
             scratch_target_formats: Vec::new(),
             scratch_cbufs: Vec::new(),
             scratch_cbuf_ids: Vec::new(),
@@ -9740,13 +9850,7 @@ impl VkMaxwell3dSink {
         ) {
             return Ok(false);
         }
-        let target = ActiveSessionKey {
-            width: 1,
-            height: 1,
-            formats: vec![MaxwellRtFormat::A8B8G8R8Unorm],
-            depth_format: None,
-            sample_count: Maxwell3dSampleCount::S1,
-        };
+        let target = self.compute_dummy_target.clone();
         self.sync_device_caps(&target)?;
         let synced_cl = self
             .synced_compute_limits
@@ -9756,7 +9860,7 @@ impl VkMaxwell3dSink {
         compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
 
         let timers_enabled = self.perf.timing_enabled();
-        let (code, code_hash, isa, tr, cbufs) =
+        let (code, code_hash, isa, tr, mut cbufs) =
             compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
 
         // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
@@ -9768,7 +9872,7 @@ impl VkMaxwell3dSink {
             .device_caps
             .effective_ssbo_offset_align();
         let align_mask = u64::from(align).saturating_sub(1);
-        let mut resident_rw_meta: FxHashMap<u32, (u64, u64, usize)> = FxHashMap::default();
+        let mut resident_rw_meta: Vec<(u32, u64, u64, usize)> = Vec::new();
         for ssbo in &tr.resources.ssbos {
             let cbuf_bytes = cbufs
                 .iter()
@@ -9835,10 +9939,16 @@ impl VkMaxwell3dSink {
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
                 if bytes.content_id != 0 {
                     let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
-                    resident_rw_meta.insert(
-                        ssbo.binding,
-                        (entry_base, bytes.content_id, sub_usize),
-                    );
+                    if let Some(slot) = resident_rw_meta.iter_mut().find(|m| m.0 == ssbo.binding) {
+                        *slot = (ssbo.binding, entry_base, bytes.content_id, sub_usize);
+                    } else {
+                        resident_rw_meta.push((
+                            ssbo.binding,
+                            entry_base,
+                            bytes.content_id,
+                            sub_usize,
+                        ));
+                    }
                     ssbo_acc.writebacks.push(SsboWritebackEntry {
                         binding: ssbo.binding,
                         guest_va: GpuVAddr::new(guest_va),
@@ -9901,10 +10011,24 @@ impl VkMaxwell3dSink {
             }
             for g in &fetched_ssbos.shared_groups {
                 if let Some(meta) = g.resident {
-                    resident_rw_meta.insert(
-                        g.readback_binding,
-                        (meta.entry_base, meta.content_id, meta.sub_offset),
-                    );
+                    if let Some(slot) = resident_rw_meta
+                        .iter_mut()
+                        .find(|m| m.0 == g.readback_binding)
+                    {
+                        *slot = (
+                            g.readback_binding,
+                            meta.entry_base,
+                            meta.content_id,
+                            meta.sub_offset,
+                        );
+                    } else {
+                        resident_rw_meta.push((
+                            g.readback_binding,
+                            meta.entry_base,
+                            meta.content_id,
+                            meta.sub_offset,
+                        ));
+                    }
                 }
                 let g_len = g.resident.map_or(g.bytes.len(), |m| m.span_len) as u64;
                 if g.writable {
@@ -10145,6 +10269,7 @@ impl VkMaxwell3dSink {
         let mut sampled_tex_origins = Vec::new();
         let mut null_tex_inc = 0u64;
         let mut phys_cache_tex = std::mem::take(&mut self.phys_range_cache);
+        let mut tex_phys_scratch: Vec<(u64, u64)> = Vec::new();
         let mut tex_matcher = |tic: &TicDescriptor,
                                slice_ranges: &[viberden_gpu_core::GpuVAddrRange],
                                width: u32,
@@ -10165,17 +10290,18 @@ impl VkMaxwell3dSink {
             if slice_ranges.is_empty() {
                 return Ok(None);
             }
-            let mut phys_ranges: Vec<(u64, u64)> = Vec::new();
+            tex_phys_scratch.clear();
             for &sr in slice_ranges {
                 match phys_cache_tex.resolve(sr.gpu_va(), sr.len(), bus) {
-                    Ok(pr) if !pr.is_empty() => phys_ranges.extend_from_slice(&pr),
+                    Ok(pr) if !pr.is_empty() => tex_phys_scratch.extend_from_slice(&pr),
                     _ => return Ok(None),
                 }
             }
-            if phys_ranges.is_empty() {
+            if tex_phys_scratch.is_empty() {
                 return Ok(None);
             }
-            normalize_phys_ranges(&mut phys_ranges);
+            normalize_phys_ranges(&mut tex_phys_scratch);
+            let phys_ranges = &tex_phys_scratch;
             for snap in snapshots.iter() {
                 if snap.key.is_3d != is_3d
                     || snap.key.depth != depth.max(1)
@@ -10289,7 +10415,8 @@ impl VkMaxwell3dSink {
         };
         let land_handle_tex = self.land_handle();
         let tex_cache_for_cp = &mut self.texture_cache;
-        let mut scratch_for_cp = DrawScratchBuffers::default();
+        let mut scratch_for_cp = std::mem::take(&mut self.scratch_buffers);
+        let mut static_pr_scratch: Vec<(u64, u64)> = Vec::new();
         let mut static_tex_lookup =
             |tic: &TicDescriptor, tic_words: [u32; 8], bus: &mut dyn GpuMemoryBus|
              -> Result<TicDecodedData, GpuExecError> {
@@ -10297,14 +10424,19 @@ impl VkMaxwell3dSink {
                 if land_handle_tex.dirty_surface_count() > 0
                     && let Some(foot) = compute_tic_cache_footprint(tic)
                 {
-                    let mut pr = Vec::new();
+                    static_pr_scratch.clear();
                     if bus
-                        .resolve_gpu_physical_ranges(tic.address, ByteLen::new(foot), &mut pr)
+                        .resolve_gpu_physical_ranges(
+                            tic.address,
+                            ByteLen::new(foot),
+                            &mut static_pr_scratch,
+                        )
                         .is_ok()
-                        && land_handle_tex.overlaps_dirty_phys_ranges(&pr)
+                        && land_handle_tex.overlaps_dirty_phys_ranges(&static_pr_scratch)
                     {
                         overlaps_dirty = true;
-                        let landed = land_handle_tex.land_overlapping_phys_ranges(&pr, bus)?;
+                        let landed = land_handle_tex
+                            .land_overlapping_phys_ranges(&static_pr_scratch, bus)?;
                         if landed > 0 {
                             land_handle_tex
                                 .perf
@@ -10333,6 +10465,7 @@ impl VkMaxwell3dSink {
             Some(&mut tex_matcher),
             Some(&mut static_tex_lookup),
         );
+        self.scratch_buffers = scratch_for_cp;
         self.phys_range_cache = phys_cache_tex;
         let (sampled_textures, sampled_tex_ranges) = tex_res?;
         *compute_sink.null_tex_counter_mut() = compute_sink
@@ -10420,7 +10553,7 @@ impl VkMaxwell3dSink {
             .iter()
             .filter_map(|cb| {
                 cbufs
-                    .iter()
+                    .iter_mut()
                     .find(|(_, slot, _)| *slot == cb.binding)
                     .map(|(_, _, data)| {
                         (
@@ -10428,7 +10561,7 @@ impl VkMaxwell3dSink {
                                 ShaderStage::Compute,
                                 cb.binding,
                             ),
-                            data.clone(),
+                            std::mem::take(data),
                         )
                     })
             })
@@ -10439,8 +10572,9 @@ impl VkMaxwell3dSink {
             .map(|(binding, sb, writable)| {
                 let slice = if sb.content_id != 0 {
                     let sub_offset = resident_rw_meta
-                        .get(&binding)
-                        .map_or(0, |&(_, _, sub)| sub);
+                        .iter()
+                        .find(|m| m.0 == binding)
+                        .map_or(0, |m| m.3);
                     ResidentComputeSsboSlice::Resident {
                         content_id: sb.content_id,
                         buf_offset: sb.offset as u64,
@@ -10487,7 +10621,8 @@ impl VkMaxwell3dSink {
                     len,
                     ..
                 } = *slice
-                && let Some(&(entry_base, _, _)) = resident_rw_meta.get(&binding)
+                && let Some(&(_, entry_base, _, _)) =
+                    resident_rw_meta.iter().find(|m| m.0 == binding)
             {
                 record_rw_target(entry_base, content_id, buf_offset, len as u64);
             }
@@ -10688,7 +10823,8 @@ impl VkMaxwell3dSink {
                 for (_, bytes) in &diff.spans {
                     wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
                 }
-                if let Some(&(aligned_base, _, _)) = resident_rw_meta.get(&diff.binding) {
+                if let Some(&(_, aligned_base, _, _)) =
+                    resident_rw_meta.iter().find(|m| m.0 == diff.binding) {
                     self.ssbo_content_cache
                         .apply_gpu_writeback_spans(aligned_base, &diff.spans, bus)?;
                 }

@@ -1460,6 +1460,7 @@ impl Maxwell3dOp {
     }
 }
 
+#[cfg(test)]
 struct CapturedProgramAndRootTables {
     program_region: GpuVAddr,
     ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
@@ -1485,6 +1486,9 @@ pub struct Maxwell3dEngine {
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     draw_instance_offset: u32,
+    draw_state_pool: Vec<Box<Maxwell3dDrawState>>,
+    root_tables_pool: Option<Box<NativeRootTables>>,
+    fast_draw_capture: bool,
     const_buffers:
         [[Option<Maxwell3dConstBufferBinding>; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
 }
@@ -1587,6 +1591,9 @@ impl Maxwell3dEngine {
             provisional_scratch: ProvisionalRegScratch::default(),
             draw_indexed: false,
             draw_instance_offset: 0,
+            draw_state_pool: Vec::new(),
+            root_tables_pool: None,
+            fast_draw_capture: false,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
         })
     }
@@ -1674,6 +1681,29 @@ impl Maxwell3dEngine {
         out: &mut Vec<Maxwell3dOp>,
     ) -> Result<(), MaxwellFrontError> {
         self.call_method_with_bus(pos, channel, dispatch, None, out)
+    }
+
+    pub(crate) fn recycle_draw_state(&mut self, mut state: Box<Maxwell3dDrawState>) {
+        if let Some(rt) = state.native_root_tables.take() {
+            self.root_tables_pool = Some(rt);
+        }
+        if self.draw_state_pool.len() < 4 {
+            self.draw_state_pool.push(state);
+        }
+    }
+
+    pub(crate) fn call_method_with_bus_fast(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        dispatch: EngineMethodDispatch,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        self.fast_draw_capture = true;
+        let res = self.call_method_with_bus(pos, channel, dispatch, bus, out);
+        self.fast_draw_capture = false;
+        res
     }
 
     /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197` or `0xC797`,
@@ -2297,17 +2327,22 @@ impl Maxwell3dEngine {
     }
 
     fn decode_draw_arrays(
-        &self,
+        &mut self,
         pos: WritePos,
         channel: ChannelHandle,
         first_vertex: u32,
         vertex_count: u32,
         topology: u32,
     ) -> Result<Maxwell3dOp, MaxwellFrontError> {
-        let state = self.capture_draw_state(topology)?;
-        let reads = state.vertex_buffers.clone();
-        let bound = collect_attachments(&state);
-        let written = bound.clone();
+        let state = self.capture_draw_state_boxed(topology)?;
+        let (reads, bound, written) = if self.fast_draw_capture {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let reads = state.vertex_buffers.clone();
+            let bound = collect_attachments(&state);
+            let written = bound.clone();
+            (reads, bound, written)
+        };
         Ok(Maxwell3dOp {
             pos,
             channel,
@@ -2318,13 +2353,13 @@ impl Maxwell3dEngine {
             kind: Maxwell3dOpKind::DrawArrays {
                 first_vertex,
                 vertex_count,
-                state: Box::new(state),
+                state,
             },
         })
     }
 
     fn decode_draw_indexed(
-        &self,
+        &mut self,
         pos: WritePos,
         channel: ChannelHandle,
     ) -> Result<Option<Maxwell3dOp>, MaxwellFrontError> {
@@ -2387,11 +2422,16 @@ impl Maxwell3dEngine {
         let index_buffer =
             make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))?;
 
-        let state = self.capture_draw_state(topology)?;
-        let mut reads = state.vertex_buffers.clone();
-        reads.push(index_buffer);
-        let bound = collect_attachments(&state);
-        let written = bound.clone();
+        let state = self.capture_draw_state_boxed(topology)?;
+        let (reads, bound, written) = if self.fast_draw_capture {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let mut reads = state.vertex_buffers.clone();
+            reads.push(index_buffer);
+            let bound = collect_attachments(&state);
+            let written = bound.clone();
+            (reads, bound, written)
+        };
         Ok(Some(Maxwell3dOp {
             pos,
             channel,
@@ -2404,7 +2444,7 @@ impl Maxwell3dEngine {
                 index_count,
                 index_format_bytes,
                 index_buffer,
-                state: Box::new(state),
+                state,
             },
         }))
     }
@@ -2466,9 +2506,10 @@ impl Maxwell3dEngine {
         })
     }
 
-    fn decode_render_target_slots(
+    fn decode_render_target_slots_into(
         &self,
-    ) -> Result<Vec<Option<Maxwell3dRenderTarget>>, MaxwellFrontError> {
+        render_target_slots: &mut Vec<Option<Maxwell3dRenderTarget>>,
+    ) -> Result<(), MaxwellFrontError> {
         let rt_ctrl = self.regs.read(maxwell3d_reg::RT_CONTROL);
         let raw_rt_count = usize::try_from(rt_ctrl & 0xF).unwrap_or(0);
         if raw_rt_count > NUM_RENDER_TARGETS {
@@ -2476,7 +2517,10 @@ impl Maxwell3dEngine {
                 "rt_control count > 8",
             ));
         }
-        let mut render_target_slots = Vec::with_capacity(raw_rt_count);
+        render_target_slots.clear();
+        if render_target_slots.capacity() < raw_rt_count {
+            render_target_slots.reserve(raw_rt_count - render_target_slots.capacity());
+        }
         let mut seen_slots = 0u8;
         for i in 0..raw_rt_count {
             let shift = 4_u32.wrapping_add(u32::try_from(i).unwrap_or(0).wrapping_mul(3));
@@ -2490,13 +2534,48 @@ impl Maxwell3dEngine {
             seen_slots |= bit;
             render_target_slots.push(self.decode_rt(slot)?);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn decode_render_target_slots(
+        &self,
+    ) -> Result<Vec<Option<Maxwell3dRenderTarget>>, MaxwellFrontError> {
+        let mut render_target_slots = Vec::new();
+        self.decode_render_target_slots_into(&mut render_target_slots)?;
         Ok(render_target_slots)
     }
 
-    fn capture_draw_state(&self, topology: u32) -> Result<Maxwell3dDrawState, MaxwellFrontError> {
-        let render_target_slots = self.decode_render_target_slots()?;
-        let render_targets: Vec<Maxwell3dRenderTarget> =
-            render_target_slots.iter().flatten().copied().collect();
+    fn capture_draw_state_boxed(
+        &mut self,
+        topology: u32,
+    ) -> Result<Box<Maxwell3dDrawState>, MaxwellFrontError> {
+        let mut pooled = self.draw_state_pool.pop();
+        let (mut render_target_slots, mut render_targets, mut vertex_streams, mut vertex_buffers, mut vertex_attribs, prev_rt_box) =
+            if let Some(ref mut s) = pooled {
+                (
+                    std::mem::take(&mut s.render_target_slots),
+                    std::mem::take(&mut s.render_targets),
+                    std::mem::take(&mut s.vertex_streams),
+                    std::mem::take(&mut s.vertex_buffers),
+                    std::mem::take(&mut s.vertex_attribs),
+                    s.native_root_tables.take(),
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+            };
+        self.decode_render_target_slots_into(&mut render_target_slots)?;
+        render_targets.clear();
+        if !self.fast_draw_capture {
+            render_targets.extend(render_target_slots.iter().flatten().copied());
+        }
 
         let zeta = self.decode_zeta(false)?;
         let vp_base = maxwell3d_reg::VIEWPORT_BASE;
@@ -2536,17 +2615,38 @@ impl Maxwell3dEngine {
         let blend_states = self.decode_blend_states(color_mask_common);
         let blend_state = blend_states[0];
         let blend_color_bits = self.decode_blend_color_bits();
-        let vertex_streams = self.decode_vertex_streams()?;
-        let vertex_buffers = vertex_streams.iter().map(|s| s.range).collect();
-        let vertex_attribs = self.decode_vertex_attribs();
+        self.decode_vertex_streams_into(&mut vertex_streams)?;
+        vertex_buffers.clear();
+        if !self.fast_draw_capture {
+            vertex_buffers.extend(vertex_streams.iter().map(|s| s.range));
+        }
+        self.decode_vertex_attribs_into(&mut vertex_attribs);
         let header_pool =
             self.decode_descriptor_pool(maxwell3d_reg::TEX_HEADER_BASE, "maxwell3d_tic_pool")?;
         let sampler_pool =
             self.decode_descriptor_pool(maxwell3d_reg::TEX_SAMPLER_BASE, "maxwell3d_tsc_pool")?;
-        let captured_prog = self.capture_program_and_root_tables()?;
-        let program_region = captured_prog.program_region;
-        let ampere_shader_addresses = captured_prog.ampere_shader_addresses;
-        let native_root_tables = captured_prog.native_root_tables;
+        let (program_region, ampere_shader_addresses, native_root_tables) = if self.ampere_mode {
+            let mut rt_box = prev_rt_box
+                .or_else(|| self.root_tables_pool.take())
+                .unwrap_or_else(|| Box::new(NativeRootTables::new()));
+            (*rt_box).clone_from(&self.native_root_tables);
+            (
+                GpuVAddr::ZERO,
+                self.decode_ampere_shader_addresses(),
+                Some(rt_box),
+            )
+        } else {
+            if let Some(rt_box) = prev_rt_box {
+                self.root_tables_pool = Some(rt_box);
+            }
+            let pr = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::PROGRAM_REGION_BASE),
+                self.regs
+                    .read(maxwell3d_reg::PROGRAM_REGION_BASE.wrapping_add(1)),
+                "maxwell3d_program_region",
+            )?;
+            (pr, [None; NUM_SHADER_STAGES], None)
+        };
         let shader_offsets = self.decode_shader_offsets();
 
         let base_vertex = self
@@ -2570,7 +2670,7 @@ impl Maxwell3dEngine {
             .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
         let sampler_binding = self.regs.read(maxwell3d_reg::SAMPLER_BINDING);
 
-        Ok(Maxwell3dDrawState {
+        let next = Maxwell3dDrawState {
             topology,
             render_targets,
             render_target_slots,
@@ -2639,9 +2739,16 @@ impl Maxwell3dEngine {
             is_ampere_shader: self.ampere_mode,
             ampere_shader_addresses,
             native_root_tables,
-        })
+        };
+        if let Some(mut boxed) = pooled {
+            *boxed = next;
+            Ok(boxed)
+        } else {
+            Ok(Box::new(next))
+        }
     }
 
+    #[cfg(test)]
     fn capture_program_and_root_tables(
         &self,
     ) -> Result<CapturedProgramAndRootTables, MaxwellFrontError> {
@@ -3032,8 +3139,11 @@ impl Maxwell3dEngine {
         ]
     }
 
-    fn decode_vertex_streams(&self) -> Result<Vec<Maxwell3dVertexStream>, MaxwellFrontError> {
-        let mut streams = Vec::new();
+    fn decode_vertex_streams_into(
+        &self,
+        streams: &mut Vec<Maxwell3dVertexStream>,
+    ) -> Result<(), MaxwellFrontError> {
+        streams.clear();
         for i in 0..NUM_VERTEX_STREAMS {
             let i_u16 = u16::try_from(i).unwrap_or(0);
             let i_u8 = u8::try_from(i).unwrap_or(0);
@@ -3110,11 +3220,11 @@ impl Maxwell3dEngine {
                 range,
             });
         }
-        Ok(streams)
+        Ok(())
     }
 
-    fn decode_vertex_attribs(&self) -> Vec<Maxwell3dVertexAttrib> {
-        let mut attribs = Vec::new();
+    fn decode_vertex_attribs_into(&self, attribs: &mut Vec<Maxwell3dVertexAttrib>) {
+        attribs.clear();
         for i in 0..NUM_VERTEX_ATTRIBS {
             let i_u16 = u16::try_from(i).unwrap_or(0);
             let i_u8 = u8::try_from(i).unwrap_or(0);
@@ -3140,7 +3250,6 @@ impl Maxwell3dEngine {
                 bgra,
             });
         }
-        attribs
     }
 
     fn decode_rt(&self, slot: u8) -> Result<Option<Maxwell3dRenderTarget>, MaxwellFrontError> {

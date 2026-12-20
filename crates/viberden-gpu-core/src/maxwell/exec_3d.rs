@@ -416,21 +416,54 @@ pub fn resolve_optional_stage_programs(
 }
 
 /// Converts a decoded non-indexed `DrawArrays` state into a [`Maxwell3dDrawSnapshot`].
+#[cfg(test)]
 pub(crate) fn build_draw_arrays_snapshot(
     first_vertex: u32,
     vertex_count: u32,
-    state: Maxwell3dDrawState,
+    mut state: Maxwell3dDrawState,
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-    build_draw_snapshot_common(state, None, first_vertex, vertex_count)
+    build_draw_snapshot_common(&mut state, None, first_vertex, vertex_count)
 }
 
 /// Converts a decoded `DrawIndexed` state into a [`Maxwell3dDrawSnapshot`].
+#[cfg(test)]
 pub(crate) fn build_draw_indexed_snapshot(
     first_index: u32,
     index_count: u32,
     index_format_bytes: u8,
     index_buffer: GpuVAddrRange,
-    state: Maxwell3dDrawState,
+    mut state: Maxwell3dDrawState,
+) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
+    let limit = GpuVAddr::new(index_buffer.end_exclusive().get().wrapping_sub(1));
+    let ib = Maxwell3dIndexBufferSnapshot {
+        gpu_va: index_buffer.gpu_va(),
+        limit,
+        format_bytes: index_format_bytes,
+        first: first_index,
+        count: index_count,
+        range: index_buffer,
+    };
+    build_draw_snapshot_common(&mut state, Some(ib), 0, 0)
+}
+
+/// Converts a decoded non-indexed `DrawArrays` state into a [`Maxwell3dDrawSnapshot`], moving
+/// reusable heap allocations out of `state` so [`restore_draw_state_scratch`] can recycle them.
+pub(crate) fn build_draw_arrays_snapshot_into(
+    first_vertex: u32,
+    vertex_count: u32,
+    state: &mut Maxwell3dDrawState,
+) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
+    build_draw_snapshot_common(state, None, first_vertex, vertex_count)
+}
+
+/// Converts a decoded `DrawIndexed` state into a [`Maxwell3dDrawSnapshot`], moving reusable heap
+/// allocations out of `state` so [`restore_draw_state_scratch`] can recycle them.
+pub(crate) fn build_draw_indexed_snapshot_into(
+    first_index: u32,
+    index_count: u32,
+    index_format_bytes: u8,
+    index_buffer: GpuVAddrRange,
+    state: &mut Maxwell3dDrawState,
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
     let limit = GpuVAddr::new(index_buffer.end_exclusive().get().wrapping_sub(1));
     let ib = Maxwell3dIndexBufferSnapshot {
@@ -444,8 +477,19 @@ pub(crate) fn build_draw_indexed_snapshot(
     build_draw_snapshot_common(state, Some(ib), 0, 0)
 }
 
+/// Returns reusable heap allocations from `snap` back into `state` after `sink.draw(&snap, bus)`.
+pub(crate) fn restore_draw_state_scratch(
+    state: &mut Maxwell3dDrawState,
+    snap: Maxwell3dDrawSnapshot,
+) {
+    state.render_target_slots = snap.render_targets;
+    state.vertex_streams = snap.vertex_streams;
+    state.vertex_attribs = snap.vertex_attribs;
+    state.native_root_tables = snap.native_root_tables;
+}
+
 fn build_draw_snapshot_common(
-    state: Maxwell3dDrawState,
+    state: &mut Maxwell3dDrawState,
     index_buffer: Option<Maxwell3dIndexBufferSnapshot>,
     vertex_first: u32,
     vertex_count: u32,
@@ -498,7 +542,7 @@ fn build_draw_snapshot_common(
 
     Ok(Maxwell3dDrawSnapshot {
         rt0,
-        render_targets: state.render_target_slots,
+        render_targets: std::mem::take(&mut state.render_target_slots),
         zeta: state.zeta,
         viewport,
         viewport_swizzle_raw: state.viewport_swizzle_raw,
@@ -525,8 +569,8 @@ fn build_draw_snapshot_common(
         const_buffers: state.const_buffers,
         tic_pool: state.tic_pool,
         tsc_pool: state.tsc_pool,
-        vertex_streams: state.vertex_streams,
-        vertex_attribs: state.vertex_attribs,
+        vertex_streams: std::mem::take(&mut state.vertex_streams),
+        vertex_attribs: std::mem::take(&mut state.vertex_attribs),
         index_buffer,
         topology: state.topology,
         vertex_first,
@@ -560,7 +604,7 @@ fn build_draw_snapshot_common(
         user_clip_op: state.user_clip_op,
         msaa_mode,
         is_ampere_shader: state.is_ampere_shader,
-        native_root_tables: state.native_root_tables,
+        native_root_tables: state.native_root_tables.take(),
     })
 }
 

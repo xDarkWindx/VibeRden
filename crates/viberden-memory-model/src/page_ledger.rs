@@ -1030,6 +1030,9 @@ pub struct PageLedger {
     host_access: BTreeMap<HostPageIndex, HostPageAccess>,
     counters: PageLedgerCounters,
     recovery_discards: Vec<ProducerDiscardRecord>,
+    /// Set of guest pages currently in [`PageProtectionState::Volatile`], enabling O(volatile)
+    /// per-frame aging without scanning untouched DRAM.
+    volatile_pages: BTreeSet<PageIndex>,
     /// Monotonic counter bumped whenever any `PageProtectionState::Armed` page has its
     /// `ContentEpoch` advanced or transitions out of `Armed` (write-watch disarm, producer mark,
     /// or unwatch), enabling O(1) validation of RO-armed texture/descriptor pools.
@@ -1095,6 +1098,7 @@ impl PageLedger {
             host_access: BTreeMap::new(),
             counters: PageLedgerCounters::default(),
             recovery_discards: Vec::new(),
+            volatile_pages: BTreeSet::new(),
             armed_invalidation_epoch: 0,
         })
     }
@@ -1214,6 +1218,60 @@ impl PageLedger {
     pub fn page_snapshot(&self, page: PageIndex) -> Result<PageSnapshot, PageLedgerError> {
         self.validate_page(page)?;
         Ok(self.read_record_or_default(page).to_snapshot())
+    }
+
+    /// Validates that `[paddr, paddr + len)` is non-empty, non-overflowing, and within ledger
+    /// bounds without touching chunk storage or copying page metadata.
+    pub fn validate_physical_range(
+        &self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+    ) -> Result<(PageIndex, PageIndex), PageLedgerError> {
+        self.validate_byte_range(paddr, len)
+    }
+
+    /// Returns the first `Producer` or `Landing` page in `[start_page, end_page)`, skipping
+    /// unallocated chunks in O(1) and returning immediately when no active producers exist.
+    pub fn first_producer_or_landing_in_range(
+        &self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> Result<Option<(PageIndex, PageSnapshot)>, PageLedgerError> {
+        if start_page.get() >= end_page.get() {
+            return Ok(None);
+        }
+        self.validate_page(PageIndex::new(end_page.get().saturating_sub(1)))?;
+        if self.page_producers.is_empty() && self.page_landings.is_empty() {
+            return Ok(None);
+        }
+        let mut page = start_page.get();
+        let end = end_page.get();
+        while page < end {
+            let chunk_base = page.saturating_sub(page % CHUNK_PAGES_U64);
+            let chunk_end = chunk_base.saturating_add(CHUNK_PAGES_U64).min(end);
+            let chunk = usize::try_from(page / CHUNK_PAGES_U64)
+                .ok()
+                .and_then(|idx| self.chunks.get(idx))
+                .and_then(Option::as_ref);
+            if let Some(chunk) = chunk {
+                let start_in = usize::try_from(page.saturating_sub(chunk_base)).unwrap_or(0);
+                let end_in = usize::try_from(chunk_end.saturating_sub(chunk_base))
+                    .unwrap_or(chunk.len())
+                    .min(chunk.len());
+                if let Some(slice) = chunk.get(start_in..end_in) {
+                    for (offset, rec) in slice.iter().enumerate() {
+                        if rec.protection_state.is_producer_or_landing() {
+                            let hit_page = PageIndex::new(
+                                page.saturating_add(u64::try_from(offset).unwrap_or(0)),
+                            );
+                            return Ok(Some((hit_page, rec.to_snapshot())));
+                        }
+                    }
+                }
+            }
+            page = chunk_end;
+        }
+        Ok(None)
     }
 
     /// Protection states of pages `[start, start + count)` as maximal `(first, count, state)` runs.
@@ -1529,8 +1587,12 @@ impl PageLedger {
                 if rec.protection_state == PageProtectionState::Armed {
                     invalidated_armed = true;
                 }
+                let was_volatile = rec.protection_state == PageProtectionState::Volatile;
                 rec.protection_state = PageProtectionState::Untracked;
                 rec.reset_volatile_streaks();
+                if was_volatile {
+                    let _ = self.volatile_pages.remove(&page);
+                }
             }
         }
         if invalidated_armed {
@@ -2603,21 +2665,18 @@ impl PageLedger {
     ) -> Result<CpuWriteOutcome, PageLedgerError> {
         let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
 
-        for idx in start_page.get()..end_page.get() {
-            let page = PageIndex::new(idx);
-            let rec = self.read_record_or_default(page);
-            if kind != EmulatorWriteKind::ReadbackLanding
-                && rec.protection_state.is_producer_or_landing()
-            {
-                self.counters.producer_quiet_rejections =
-                    self.counters.producer_quiet_rejections.saturating_add(1);
-                let snap = rec.to_snapshot();
-                return Ok(CpuWriteOutcome::BlockedByProducer {
-                    page,
-                    fence_seq: snap.effective_wait_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
-                    work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
-                });
-            }
+        if kind != EmulatorWriteKind::ReadbackLanding
+            && (!self.page_producers.is_empty() || !self.page_landings.is_empty())
+            && let Some((page, snap)) =
+                self.first_producer_or_landing_in_range(start_page, end_page)?
+        {
+            self.counters.producer_quiet_rejections =
+                self.counters.producer_quiet_rejections.saturating_add(1);
+            return Ok(CpuWriteOutcome::BlockedByProducer {
+                page,
+                fence_seq: snap.effective_wait_fence_seq().unwrap_or(GpuFenceSeq::ZERO),
+                work_seq: snap.max_producer_work_seq().unwrap_or(WorkSeq::ZERO),
+            });
         }
         let next_epoch = self.content_epoch_clock.advance()?;
 
@@ -2626,11 +2685,13 @@ impl PageLedger {
         let rewatch = self.rewatch;
 
         let mut invalidated_armed = false;
+        let mut any_prot_changed = false;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let mut promoted = false;
             if let Some(rec) = self.ensure_record_mut(page) {
-                if rec.protection_state == PageProtectionState::Armed {
+                let prev_state = rec.protection_state;
+                if prev_state == PageProtectionState::Armed {
                     invalidated_armed = true;
                 }
                 rec.content_epoch = next_epoch;
@@ -2640,8 +2701,12 @@ impl PageLedger {
                 if kind != EmulatorWriteKind::ReadbackLanding {
                     promoted = rec.record_cpu_write(rewatch, frame_id);
                 }
+                if rec.protection_state != prev_state {
+                    any_prot_changed = true;
+                }
             }
             if promoted {
+                let _ = self.volatile_pages.insert(page);
                 self.counters.volatile_promotions =
                     self.counters.volatile_promotions.saturating_add(1);
             }
@@ -2650,7 +2715,11 @@ impl PageLedger {
             self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
         }
 
-        let protection_batch = self.recompute_host_page_range(start_page, end_page);
+        let protection_batch = if any_prot_changed {
+            self.recompute_host_page_range(start_page, end_page)
+        } else {
+            self.noop_protection_batch_for_range(start_page, end_page)
+        };
         Ok(CpuWriteOutcome::Applied {
             affected_buffers,
             affected_images,
@@ -2674,19 +2743,25 @@ impl PageLedger {
         let next_epoch = self.content_epoch_clock.advance()?;
         let rewatch = self.rewatch;
         let mut invalidated_armed = false;
+        let mut any_prot_changed = false;
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
             let mut promoted = false;
             if let Some(rec) = self.ensure_record_mut(page) {
-                if rec.protection_state == PageProtectionState::Armed {
+                let prev_state = rec.protection_state;
+                if prev_state == PageProtectionState::Armed {
                     invalidated_armed = true;
                 }
                 rec.content_epoch = next_epoch;
                 if !rec.protection_state.is_producer_or_landing() {
                     promoted = rec.record_cpu_write(rewatch, frame_id);
                 }
+                if rec.protection_state != prev_state {
+                    any_prot_changed = true;
+                }
             }
             if promoted {
+                let _ = self.volatile_pages.insert(page);
                 self.counters.volatile_promotions =
                     self.counters.volatile_promotions.saturating_add(1);
             }
@@ -2694,7 +2769,11 @@ impl PageLedger {
         if invalidated_armed {
             self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);
         }
-        let protection_batch = self.recompute_host_page_range(start_page, end_page);
+        let protection_batch = if any_prot_changed {
+            self.recompute_host_page_range(start_page, end_page)
+        } else {
+            self.noop_protection_batch_for_range(start_page, end_page)
+        };
         Ok((next_epoch, protection_batch))
     }
 
@@ -2712,6 +2791,26 @@ impl PageLedger {
             }
         }
         Ok(())
+    }
+
+    /// Ages all tracked `Volatile` pages at the end of `frame_id`, demoting pages untouched for
+    /// `demote_after_quiet_frames` frames and returning the demoted guest pages plus coalesced
+    /// host protection transitions.
+    pub fn advance_frame(&mut self, frame_id: FrameId) -> (Vec<PageIndex>, ProtectionBatch) {
+        if self.volatile_pages.is_empty()
+            || !matches!(self.rewatch, PageRewatchConfig::Learned { .. })
+        {
+            return (Vec::new(), ProtectionBatch::default());
+        }
+        let tracked: Vec<PageIndex> = self.volatile_pages.iter().copied().collect();
+        let Ok(batch) = self.advance_volatile_frame(&tracked, frame_id) else {
+            return (Vec::new(), ProtectionBatch::default());
+        };
+        let demoted = tracked
+            .into_iter()
+            .filter(|page| !self.volatile_pages.contains(page))
+            .collect();
+        (demoted, batch)
     }
 
     /// Ages `Volatile` pages at the end of `frame_id`, demoting pages untouched for `M` frames.
@@ -2755,6 +2854,7 @@ impl PageLedger {
                 }
             }
             if demoted {
+                let _ = self.volatile_pages.remove(&page);
                 self.counters.volatile_demotions =
                     self.counters.volatile_demotions.saturating_add(1);
                 demoted_pages.push(page);
@@ -2831,6 +2931,25 @@ impl PageLedger {
         let start_page = chunk_idx.saturating_mul(CHUNK_PAGES_U64);
         let remaining = self.total_guest_pages.saturating_sub(start_page);
         usize::try_from(remaining.min(CHUNK_PAGES_U64)).unwrap_or(PAGE_LEDGER_CHUNK_PAGES)
+    }
+
+    fn noop_protection_batch_for_range(
+        &mut self,
+        start_page: PageIndex,
+        end_page: PageIndex,
+    ) -> ProtectionBatch {
+        let first_hp = self.host_page_size.host_page_of(start_page).get();
+        let last_hp = self
+            .host_page_size
+            .host_page_of(PageIndex::new(end_page.get().saturating_sub(1)))
+            .get();
+        let skipped = last_hp.saturating_sub(first_hp).saturating_add(1);
+        self.counters.noop_protection_skips =
+            self.counters.noop_protection_skips.saturating_add(skipped);
+        ProtectionBatch {
+            transitions: Vec::new(),
+            skipped_noop_host_pages: skipped,
+        }
     }
 
     fn recompute_host_page_range(
@@ -3036,8 +3155,10 @@ impl PageLedger {
             .map(GpuFenceSeq::new);
         let mut clear_landings = false;
         let mut invalidated_armed = false;
+        let mut left_volatile = false;
         if let Some(rec) = self.ensure_record_mut(page) {
             let was_armed = rec.protection_state == PageProtectionState::Armed;
+            let was_volatile = rec.protection_state == PageProtectionState::Volatile;
             rec.buffer_producer = buf;
             rec.image_producer = img;
             rec.query_producer = qry;
@@ -3057,6 +3178,12 @@ impl PageLedger {
             if was_armed && rec.protection_state != PageProtectionState::Armed {
                 invalidated_armed = true;
             }
+            if was_volatile && rec.protection_state != PageProtectionState::Volatile {
+                left_volatile = true;
+            }
+        }
+        if left_volatile {
+            let _ = self.volatile_pages.remove(&page);
         }
         if invalidated_armed {
             self.armed_invalidation_epoch = self.armed_invalidation_epoch.wrapping_add(1);

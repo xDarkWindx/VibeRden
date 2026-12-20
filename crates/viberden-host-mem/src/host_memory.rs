@@ -116,14 +116,7 @@ pub(crate) fn prevalidate_ledger_range(
     paddr: GuestPAddr,
     len: ByteLen,
 ) -> Result<(), PageLedgerError> {
-    if len.is_zero() {
-        return Err(PageLedgerError::EmptyRange);
-    }
-    let Some((_, end_page)) = page_span_for_range(paddr, len) else {
-        return Err(PageLedgerError::RangeOverflow { paddr, len });
-    };
-    let last_page = PageIndex::new(end_page.saturating_sub(1));
-    let _ = ledger.page_snapshot(last_page)?;
+    let _ = ledger.validate_physical_range(paddr, len)?;
     Ok(())
 }
 
@@ -132,29 +125,32 @@ fn scan_write_producers(
     start_page: u64,
     end_page: u64,
 ) -> Result<Option<LandRequest>, HostMemoryError> {
-    for page_idx in start_page..end_page {
-        let page = PageIndex::new(page_idx);
-        let snap = ledger.page_snapshot(page)?;
-        let decision = decide_cpu_write(CpuWriteDecisionInput {
-            protection_state: snap.protection_state,
-            producer_fence_seq: snap.max_producer_fence_seq(),
-            producer_work_seq: snap.max_producer_work_seq(),
-            watch_buffers: snap.watch_buffers,
-            watch_images: snap.watch_images,
-        })
-        .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))?;
-        if let CpuWriteAction::WaitAndLandBeforeWrite {
+    let Some((page, snap)) = ledger.first_producer_or_landing_in_range(
+        PageIndex::new(start_page),
+        PageIndex::new(end_page),
+    )?
+    else {
+        return Ok(None);
+    };
+    let decision = decide_cpu_write(CpuWriteDecisionInput {
+        protection_state: snap.protection_state,
+        producer_fence_seq: snap.max_producer_fence_seq(),
+        producer_work_seq: snap.max_producer_work_seq(),
+        watch_buffers: snap.watch_buffers,
+        watch_images: snap.watch_images,
+    })
+    .map_err(|_| HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError))?;
+    if let CpuWriteAction::WaitAndLandBeforeWrite {
+        fence_seq,
+        work_seq,
+    } = decision.action
+    {
+        return Ok(Some(LandRequest {
+            page,
             fence_seq,
             work_seq,
-        } = decision.action
-        {
-            return Ok(Some(LandRequest {
-                page,
-                fence_seq,
-                work_seq,
-                reason: decision.reason,
-            }));
-        }
+            reason: decision.reason,
+        }));
     }
     Ok(None)
 }
@@ -1509,6 +1505,34 @@ impl<T, L> HostMemory<T, L> {
         Ok(())
     }
 
+    /// Advances the active frame identifier and ages tracked `Volatile` pages under
+    /// [`PageRewatchConfig::Learned`], syncing fastmem protections if any page demotes.
+    pub fn advance_frame_id(&self, frame_id: FrameId) -> Result<(), HostMemoryError> {
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        let mut state = self.lock_gate()?;
+        state.current_frame_id = Some(frame_id);
+        let (demoted_pages, batch) = state.ledger.advance_frame(frame_id);
+        if !batch.is_empty()
+            && !demoted_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            let reserved_pages = self.trapped_reservation_pages();
+            let _ = sync_shared_fastmem_for_physical_pages(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                &demoted_pages,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
+        Ok(())
+    }
+
     /// Registers `writer` in both `CpuWriteLogBank` and `ProducerScratchPool`.
     pub fn register_writer(&self, writer: WriterId) -> Result<(), HostMemoryError> {
         let mut state = self.lock_gate()?;
@@ -2710,6 +2734,15 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 drop(state);
                 self.wait_and_land_outside_gate(req, &mut retries)?;
                 continue;
+            }
+
+            // Pre-check for `Volatile` pages before mutating any sibling pages so a volatile
+            // range cleanly declines RO arming without partially arming or desyncing fastmem.
+            for &page in &unique_pages {
+                let snap = state.ledger.page_snapshot(page)?;
+                if snap.protection_state == PageProtectionState::Volatile {
+                    return Ok(None);
+                }
             }
 
             let mut changed_pages = Vec::new();

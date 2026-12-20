@@ -129,6 +129,7 @@ pub enum Maxwell3dTopology {
     LineStrip,
     TriangleList,
     TriangleStrip,
+    TriangleFan,
     Patches,
 }
 
@@ -141,6 +142,7 @@ impl Maxwell3dTopology {
             0x3 => Ok(Self::LineStrip),
             0x4 => Ok(Self::TriangleList),
             0x5 => Ok(Self::TriangleStrip),
+            0x6 => Ok(Self::TriangleFan),
             0xE => Ok(Self::Patches),
             _ => Err(E::UnsupportedPacket("unsupported_maxwell_topology")),
         }
@@ -153,6 +155,7 @@ impl Maxwell3dTopology {
             Self::LineStrip => vk::PrimitiveTopology::LINE_STRIP,
             Self::TriangleList => vk::PrimitiveTopology::TRIANGLE_LIST,
             Self::TriangleStrip => vk::PrimitiveTopology::TRIANGLE_STRIP,
+            Self::TriangleFan => vk::PrimitiveTopology::TRIANGLE_FAN,
             Self::Patches => vk::PrimitiveTopology::PATCH_LIST,
         }
     }
@@ -163,7 +166,7 @@ impl Maxwell3dTopology {
         match self {
             Self::PointList => GeometryInputTopology::Points,
             Self::LineList | Self::LineStrip => GeometryInputTopology::Lines,
-            Self::TriangleList | Self::TriangleStrip | Self::Patches => {
+            Self::TriangleList | Self::TriangleStrip | Self::TriangleFan | Self::Patches => {
                 GeometryInputTopology::Triangles
             }
         }
@@ -3285,6 +3288,7 @@ const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) 
         | Maxwell3dTopology::LineStrip => PolygonMode::Fill,
         Maxwell3dTopology::TriangleList
         | Maxwell3dTopology::TriangleStrip
+        | Maxwell3dTopology::TriangleFan
         | Maxwell3dTopology::Patches => mode,
     }
 }
@@ -3314,7 +3318,9 @@ fn validate_rasterizer_extras(
     if rasterizer_state.primitive_restart_mode == PrimitiveRestartMode::Enabled
         && !matches!(
             topology,
-            Maxwell3dTopology::LineStrip | Maxwell3dTopology::TriangleStrip
+            Maxwell3dTopology::LineStrip
+                | Maxwell3dTopology::TriangleStrip
+                | Maxwell3dTopology::TriangleFan
         )
     {
         return Err(E::RecorderStateViolation(

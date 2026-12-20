@@ -371,6 +371,7 @@ fn resolve_draw_depth_bias(
         Maxwell3dTopology::LineList | Maxwell3dTopology::LineStrip => offset.line_enable,
         Maxwell3dTopology::TriangleList
         | Maxwell3dTopology::TriangleStrip
+        | Maxwell3dTopology::TriangleFan
         | Maxwell3dTopology::Patches => match polygon_mode {
             PolygonMode::Point => offset.point_enable,
             PolygonMode::Line => offset.line_enable,
@@ -414,7 +415,9 @@ fn resolve_draw_primitive_restart(
     };
     if !matches!(
         topology,
-        Maxwell3dTopology::LineStrip | Maxwell3dTopology::TriangleStrip
+        Maxwell3dTopology::LineStrip
+            | Maxwell3dTopology::TriangleStrip
+            | Maxwell3dTopology::TriangleFan
     ) {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_primitive_restart_topology",
@@ -449,18 +452,28 @@ pub const fn map_maxwell_rt_format(raw: u32) -> Result<MaxwellRtFormat, GpuExecE
 }
 
 /// Maps a raw Maxwell `PrimitiveTopology` code (`maxwell_3d.h:896-903`) to [`Maxwell3dTopology`].
+///
+/// Topologies without a direct core Vulkan 1.0 counterpart (`LineLoop` = `2`, `Quads` = `7`,
+/// `QuadStrip` = `8`) map to their lowered Vulkan topology (`LineStrip` / `TriangleList`) and
+/// expand their index stream in [`expand_emulated_topology_draw_kind`].
 pub const fn map_maxwell_topology(raw: u32) -> Result<Maxwell3dTopology, GpuExecError> {
     match raw {
         0 => Ok(Maxwell3dTopology::PointList),
         1 => Ok(Maxwell3dTopology::LineList),
-        3 => Ok(Maxwell3dTopology::LineStrip),
-        4 => Ok(Maxwell3dTopology::TriangleList),
+        2 | 3 => Ok(Maxwell3dTopology::LineStrip),
+        4 | 7 | 8 => Ok(Maxwell3dTopology::TriangleList),
         5 => Ok(Maxwell3dTopology::TriangleStrip),
+        6 | 9 => Ok(Maxwell3dTopology::TriangleFan),
         0xE => Ok(Maxwell3dTopology::Patches),
         _ => Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_topology",
         }),
     }
+}
+
+#[inline]
+const fn is_emulated_topology(raw: u32) -> bool {
+    matches!(raw, 2 | 7 | 8)
 }
 
 /// Maps a raw Maxwell `ComparisonOp` code (D3D `1..=8` or GL `0x200..=0x207`, `maxwell_3d.h:963-980`).
@@ -22753,8 +22766,12 @@ fn resolve_draw_rasterizer_and_bias(
     let logic_op = map_maxwell_logic_op(cmd.logic_op)?;
     let (depth_bias_mode, depth_bias) =
         resolve_draw_depth_bias(topology, polygon_mode, cmd.polygon_offset);
-    let primitive_restart_mode =
-        resolve_draw_primitive_restart(topology, cmd.index_buffer.as_ref(), cmd.primitive_restart)?;
+    let primitive_restart_mode = if matches!(cmd.topology, 7 | 8) {
+        // Quads / QuadStrip expand to TriangleList on the host with restart runs resolved inline.
+        PrimitiveRestartMode::Disabled
+    } else {
+        resolve_draw_primitive_restart(topology, cmd.index_buffer.as_ref(), cmd.primitive_restart)?
+    };
     let viewport_swizzle =
         viberden_shader::ViewportSwizzle::from_maxwell_raw(cmd.viewport_swizzle_raw);
     Ok((
@@ -24051,6 +24068,202 @@ fn fetch_draw_vertex_buffers_cached_into(
     Ok(())
 }
 
+/// Expands Maxwell `LineLoop` (`2`), `Quads` (`7`), and `QuadStrip` (`8`) draws into standard
+/// Vulkan `LineStrip` / `TriangleList` `U32` indexed draws, matching Tegra quad triangulation
+/// (`Vibeden/src/video_core/host_shaders/vulkan_quad_indexed.comp:32-35`).
+fn expand_emulated_topology_draw_kind(
+    cmd: &Maxwell3dDrawSnapshot,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(WorkerDrawKind, Option<Option<u32>>, u64), GpuExecError> {
+    let mut src_indices: Vec<u32> = Vec::new();
+    let restart_marker: Option<u32>;
+    let vertex_offset: i32;
+    let cached_max_idx: Option<Option<u32>>;
+    let vertex_end: u64;
+
+    if let Some(ib) = cmd.index_buffer {
+        let elem_bytes = match ib.format_bytes {
+            1 | 2 | 4 => u64::from(ib.format_bytes),
+            _ => {
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_index_format",
+                });
+            }
+        };
+        let start_byte = u64::from(ib.first).saturating_mul(elem_bytes);
+        let slice_bytes = u64::from(ib.count).saturating_mul(elem_bytes);
+        let needed = start_byte.saturating_add(slice_bytes);
+        let clamped_len = needed.min(ib.range.len().get());
+        let actual_slice_len = clamped_len.saturating_sub(start_byte);
+        let raw = if actual_slice_len > 0 {
+            let slice_va = GpuVAddr::new(ib.gpu_va.get().saturating_add(start_byte));
+            read_bounded_gpu_buffer(slice_va, actual_slice_len, bus)?
+        } else {
+            Vec::new()
+        };
+        let marker = if cmd.primitive_restart.enable {
+            Some(match ib.format_bytes {
+                1 => u32::from(u8::MAX),
+                2 => u32::from(u16::MAX),
+                _ => u32::MAX,
+            })
+        } else {
+            None
+        };
+        restart_marker = marker;
+        let mut max_idx: Option<u32> = None;
+        match ib.format_bytes {
+            1 => {
+                src_indices.reserve(raw.len());
+                for &b in &raw {
+                    let v = u32::from(b);
+                    if marker != Some(v) {
+                        max_idx = Some(max_idx.map_or(v, |m| m.max(v)));
+                    }
+                    src_indices.push(v);
+                }
+            }
+            2 => {
+                src_indices.reserve(raw.len() / 2);
+                for chunk in raw.chunks_exact(2) {
+                    if let (Some(&b0), Some(&b1)) = (chunk.first(), chunk.get(1)) {
+                        let v = u32::from(u16::from_le_bytes([b0, b1]));
+                        if marker != Some(v) {
+                            max_idx = Some(max_idx.map_or(v, |m| m.max(v)));
+                        }
+                        src_indices.push(v);
+                    }
+                }
+            }
+            _ => {
+                src_indices.reserve(raw.len() / 4);
+                for chunk in raw.chunks_exact(4) {
+                    if let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) =
+                        (chunk.first(), chunk.get(1), chunk.get(2), chunk.get(3))
+                    {
+                        let v = u32::from_le_bytes([b0, b1, b2, b3]);
+                        if marker != Some(v) {
+                            max_idx = Some(max_idx.map_or(v, |m| m.max(v)));
+                        }
+                        src_indices.push(v);
+                    }
+                }
+            }
+        }
+        vertex_offset = cmd.base_vertex;
+        cached_max_idx = Some(max_idx);
+        vertex_end = max_idx.map_or(0, |m| {
+            u64::try_from(
+                i64::from(m)
+                    .saturating_add(i64::from(cmd.base_vertex))
+                    .saturating_add(1),
+            )
+            .unwrap_or(0)
+        });
+    } else {
+        restart_marker = None;
+        vertex_offset = 0;
+        cached_max_idx = None;
+        vertex_end = u64::from(cmd.vertex_first).saturating_add(u64::from(cmd.vertex_count));
+        let count_usize = usize::try_from(cmd.vertex_count)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_topology_overflow"))?;
+        check_surface_limit(count_usize.saturating_mul(6).saturating_mul(4))?;
+        src_indices.reserve(count_usize);
+        for i in 0..cmd.vertex_count {
+            src_indices.push(cmd.vertex_first.wrapping_add(i));
+        }
+    }
+
+    let mut out_indices: Vec<u32> = Vec::new();
+    let emit_run = |run: &[u32], out: &mut Vec<u32>| {
+        match cmd.topology {
+            7 => {
+                // Quads: 4 verts -> 2 triangles (0, 1, 2, 0, 2, 3).
+                for q in run.chunks_exact(4) {
+                    if let (Some(&i0), Some(&i1), Some(&i2), Some(&i3)) =
+                        (q.first(), q.get(1), q.get(2), q.get(3))
+                    {
+                        out.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+                    }
+                }
+            }
+            8 => {
+                // QuadStrip: pairs of verts -> 2 triangles per quad (0, 3, 1, 0, 2, 3).
+                let quads = run.len().saturating_sub(2) / 2;
+                for p in 0..quads {
+                    let base = p.saturating_mul(2);
+                    if let (Some(&i0), Some(&i1), Some(&i2), Some(&i3)) = (
+                        run.get(base),
+                        run.get(base.saturating_add(1)),
+                        run.get(base.saturating_add(2)),
+                        run.get(base.saturating_add(3)),
+                    ) {
+                        out.extend_from_slice(&[i0, i3, i1, i0, i2, i3]);
+                    }
+                }
+            }
+            2 => {
+                // LineLoop: close run of >= 2 vertices back to its first vertex.
+                if let Some(&first) = run.first()
+                    && run.len() >= 2
+                {
+                    if !out.is_empty() {
+                        out.push(u32::MAX);
+                    }
+                    out.extend_from_slice(run);
+                    out.push(first);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let estimated_out = match cmd.topology {
+        7 => (src_indices.len() / 4).saturating_mul(6),
+        8 => (src_indices.len().saturating_sub(2) / 2).saturating_mul(6),
+        2 => src_indices.len().saturating_add(1),
+        _ => 0,
+    };
+    check_surface_limit(estimated_out.saturating_mul(4))?;
+    out_indices.reserve(estimated_out);
+
+    if let Some(marker) = restart_marker {
+        for run in src_indices.split(|&v| v == marker) {
+            emit_run(run, &mut out_indices);
+        }
+    } else {
+        emit_run(&src_indices, &mut out_indices);
+    }
+
+    let out_count = u32::try_from(out_indices.len())
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_topology_overflow"))?;
+    if out_count == 0 {
+        return Ok((
+            WorkerDrawKind::Arrays {
+                vertex_count: 0,
+                first_vertex: 0,
+            },
+            None,
+            vertex_end,
+        ));
+    }
+    let mut out_bytes = Vec::with_capacity(out_indices.len().saturating_mul(4));
+    for idx in out_indices {
+        out_bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+    Ok((
+        WorkerDrawKind::Indexed {
+            indices: out_bytes,
+            index_type: Maxwell3dIndexType::U32,
+            index_count: out_count,
+            first_index: 0,
+            vertex_offset,
+        },
+        cached_max_idx,
+        vertex_end,
+    ))
+}
+
 fn resolve_worker_draw_kind_cached(
     cmd: &Maxwell3dDrawSnapshot,
     epochs: GeomEpochSnapshot,
@@ -24059,6 +24272,10 @@ fn resolve_worker_draw_kind_cached(
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(WorkerDrawKind, Option<(u64, u64, u64)>, Option<Option<u32>>, u64), GpuExecError> {
+    if is_emulated_topology(cmd.topology) {
+        let (kind, max_idx, vertex_end) = expand_emulated_topology_draw_kind(cmd, bus)?;
+        return Ok((kind, None, max_idx, vertex_end));
+    }
     let Some(ib) = cmd.index_buffer else {
         let vertex_end = u64::from(cmd.vertex_first).saturating_add(u64::from(cmd.vertex_count));
         return Ok((
@@ -24241,6 +24458,10 @@ fn resolve_worker_draw_kind(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<WorkerDrawKind, GpuExecError> {
+    if is_emulated_topology(cmd.topology) {
+        let (kind, _, _) = expand_emulated_topology_draw_kind(cmd, bus)?;
+        return Ok(kind);
+    }
     if let Some(ib) = cmd.index_buffer {
         let index_type = match ib.format_bytes {
             1 | 2 => Maxwell3dIndexType::U16,
@@ -28590,7 +28811,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         return Err(e);
                     }
                 };
-                if topology != cached.last_topology {
+                if topology != cached.last_topology
+                    || (cmd.primitive_restart.enable && is_emulated_topology(cmd.topology))
+                {
                     let fp = resolve_fixed_point_size_bits(
                         topology,
                         cmd,
@@ -30191,14 +30414,19 @@ mod tests {
 
         assert_eq!(map_maxwell_topology(0), Ok(Maxwell3dTopology::PointList));
         assert_eq!(map_maxwell_topology(1), Ok(Maxwell3dTopology::LineList));
+        assert_eq!(map_maxwell_topology(2), Ok(Maxwell3dTopology::LineStrip));
         assert_eq!(map_maxwell_topology(3), Ok(Maxwell3dTopology::LineStrip));
         assert_eq!(map_maxwell_topology(4), Ok(Maxwell3dTopology::TriangleList));
         assert_eq!(
             map_maxwell_topology(5),
             Ok(Maxwell3dTopology::TriangleStrip)
         );
+        assert_eq!(map_maxwell_topology(6), Ok(Maxwell3dTopology::TriangleFan));
+        assert_eq!(map_maxwell_topology(7), Ok(Maxwell3dTopology::TriangleList));
+        assert_eq!(map_maxwell_topology(8), Ok(Maxwell3dTopology::TriangleList));
+        assert_eq!(map_maxwell_topology(9), Ok(Maxwell3dTopology::TriangleFan));
         assert_eq!(
-            map_maxwell_topology(2),
+            map_maxwell_topology(0xF),
             Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_topology"
             })

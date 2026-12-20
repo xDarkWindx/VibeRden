@@ -6928,7 +6928,7 @@ pub(crate) enum ResidentTexSource {
     /// assemble GPU-to-GPU via per-slice `vkCmdCopyImage` into a cached `VkImage`.
     MipChainAssemble {
         /// Ordered `(surface_key, dst_layer, dst_mip, width, height)` for each face/mip slice.
-        mips: Vec<(ResidentSurfaceKey, u32, u32, u32, u32)>,
+        mips: Arc<[(ResidentSurfaceKey, u32, u32, u32, u32)]>,
         mip_levels: u32,
         array_layers: u32,
         cube_compatible: bool,
@@ -16377,7 +16377,7 @@ impl Maxwell3dVkSession {
                     }
                 }
                 ResidentTexSource::MipChainAssemble { mips, .. } => {
-                    for (mip_key, _, _, _, _) in mips {
+                    for (mip_key, _, _, _, _) in mips.iter() {
                         if let Some(h) = self.resident_surfaces.handle_for_key(mip_key) {
                             protected_handles.push(h);
                         }

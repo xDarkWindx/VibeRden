@@ -3337,10 +3337,14 @@ impl CliPerfTiming {
 
     fn format_compute_line(c: &viberden_gpu_vk::ComputePerfSnapshot) -> String {
         format!(
-            "cp_ms: n={} sh={:.1} cb={:.1} ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M) def={}/s={}/{}/{} bl={}/hl={}",
+            "cp_ms: n={} sh={:.1} cb={:.1} ({:.1}M h={} m={} d={}) ssbo={:.1} (ro={:.1}M rw={:.1}M) simg={:.1} ({:.1}M) tex={:.1} ({:.1}M) alias={:.1} wk={:.1} wb={:.1} (ss={:.1}M img={:.1}M) def={}/s={}/{}/{} bl={}/hl={}",
             c.dispatches,
             Self::ns_to_ms(c.shader_ns),
             Self::ns_to_ms(c.cbuf_ns),
+            c.cbuf_read_bytes as f64 / (1024.0 * 1024.0),
+            c.cbuf_hits,
+            c.cbuf_misses,
+            c.cbuf_dirty_bypasses,
             Self::ns_to_ms(c.ssbo_ns),
             c.ssbo_ro_bytes as f64 / (1024.0 * 1024.0),
             c.ssbo_rw_bytes as f64 / (1024.0 * 1024.0),

@@ -2432,6 +2432,58 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     perf: Option<&crate::maxwell_3d::Vk3dPerfAtomics>,
     mut last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedComputeSsbos, GpuExecError> {
+    // Fast path for non-overlapping SSBO intervals (99%+ of compute dispatches): no cluster can
+    // have `members_idx.len() >= 2 && any_writable`, so skip cluster building, `BTreeMap`, and
+    // intermediate Vec allocations entirely.
+    let has_writable_va_overlap = acc.ranges.len() >= 2 && {
+        let mut found = false;
+        for (i, &(ri, wi)) in acc.ranges.iter().enumerate() {
+            let si = ri.gpu_va().get();
+            let ei = si.saturating_add(ri.len().get());
+            for &(rj, wj) in acc.ranges.get(i.saturating_add(1)..).unwrap_or(&[]) {
+                if wi || wj {
+                    let sj = rj.gpu_va().get();
+                    let ej = sj.saturating_add(rj.len().get());
+                    if si < ej && sj < ei {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        found
+    };
+    if !has_writable_va_overlap {
+        let n = acc.ranges.len();
+        let mut out_ssbos = Vec::with_capacity(n.saturating_add(acc.null_slices.len()));
+        let mut out_owners = Vec::with_capacity(n);
+        for (idx, ((range, writable), (_, binding, bytes))) in
+            acc.ranges.iter().copied().zip(acc.slices).enumerate()
+        {
+            let end_va = range.gpu_va().get().saturating_add(range.len().get());
+            if let Some(min_end) = acc.min_ends.get_mut(idx) {
+                *min_end = (*min_end).min(end_va);
+            }
+            out_owners.push(SsboRangeOwner::Slice(out_ssbos.len()));
+            out_ssbos.push((binding, bytes, writable));
+        }
+        out_ssbos.extend(
+            acc.null_slices
+                .into_iter()
+                .map(|(_, binding, bytes)| (binding, bytes, false)),
+        );
+        return Ok(FetchedComputeSsbos {
+            ssbos: out_ssbos,
+            shared_groups: Vec::new(),
+            writebacks: acc.writebacks,
+            ranges: acc.ranges,
+            range_min_ends: acc.min_ends,
+            range_owners: out_owners,
+        });
+    }
     let mut clusters = build_compute_ssbo_clusters(&acc);
     let mut trimmed_any = false;
     for (start, end, any_writable, members_idx) in &clusters {
@@ -4138,6 +4190,10 @@ pub struct ComputePerfSnapshot {
     pub dispatches: u64,
     pub shader_ns: u64,
     pub cbuf_ns: u64,
+    pub cbuf_read_bytes: u64,
+    pub cbuf_hits: u64,
+    pub cbuf_misses: u64,
+    pub cbuf_dirty_bypasses: u64,
     pub ssbo_ns: u64,
     pub ssbo_ro_bytes: u64,
     pub ssbo_rw_bytes: u64,

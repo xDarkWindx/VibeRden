@@ -139,6 +139,27 @@ Comparação visual direta entre `capture1-medio/plaza.png` (Vibeden, `Tue 7:21`
 - **`dk_probe.nro`** (`4.140.000` draws, `37,26M` palavras de CB, `fast`): **`8,40 s`** total / **`7,86 s`** `gpfifo` = **`1,900 µs/draw`** (**`526,4k draws/s`**, `-19,2%` vs `p14b` `2,352 µs/draw` e **`5,8×`** vs baseline `11,03 µs/draw`); em `10.000 draws/quadro`, `isolated cpu+gpu frame = 16,66 ms` (**60 FPS cravados**), `vk_wait = 0,4 ms`, `0` erros/mismatches.
 - **`amberlith-1.31.0.nro`** (Switch 1 Maxwell, 46 suítes, `fast`): **zero regressões** (contagens idênticas à baseline `amberlith_sw1` em todas as 46 suítes: `21.901` submits, `67.400` draws, `9.072` DMAs, `130` computes); `gpfifo` caiu de `7.655,6 ms → 5.699,6 ms` (**`-25,5%`**), `wwait` caiu de `588,8 ms → 7,7 ms` (**`-98,7%`**) e `vk_land` de `3.922,1 ms → 3.269,3 ms` (**`-16,6%`**).
 
+### Marco P15h — Compatibilidade e Validação Multijogo Pré-P16 (`2c19655..fe76dc0`)
+
+Correções de causa raiz entregues antes do P16:
+- `2c19655` (**P15h-1**): comita uploads de texturas residentes carregados por um draw que falha na validação de pipeline e reseta entradas de pixels elididos em `TextureDecodeCache` em erro do worker (`maxwell_3d.rs`, `maxwell_3d_sink.rs`). Eliminou todos os `556` erros em cascata `invalid_maxwell_texture_upload (data_len=0)` no *Enter the Gungeon*.
+- `ec215c7` (**P15h-2**): implementa `ISET.CC`, `ISET.X` e `ISETP.X` com comparação 64-bit exata (`eval_ext_int_cmp`) validada por `spirv-val` (`viberden-shader`). Eliminou `ISET X/CC not supported` no *Ori*.
+- `fe76dc0` (**P15h-3**): suporta `TriangleFan` (`6`), `Polygon` (`9`), `Quads` (`7`), `QuadStrip` (`8`) e `LineLoop` (`2`) no caminho `resident` e `exact` (`maxwell_3d.rs`, `maxwell_3d_sink.rs`). Eliminou todos os `717` erros `maxwell3d_topology` no *Shovel Knight Dig* e `147` no *Rune Factory 3*.
+
+Baseline multijogo em `fe76dc0` (`--cpu dynarmic-fast --perf-preset fast --policy cpu_threading=multicore`, RX 9070 XT):
+
+| Jogo | FPS (fe76dc0) | `gpu_device_errors` | Visual / estado observado |
+| --- | ---: | ---: | --- |
+| **FE Praça** (limpo, sem `,perf`) | **`24,06`** (`41,56 ms/f`) | `0` | Paridade visual OK, zero regressão vs `23,69 FPS` (`91535a1`) |
+| **Enter the Gungeon** | **`166,61`** (cutscene/título) | `12` (`depth_bias` D24 AMD) | Cutscene nítida (`0` erros de textura; era `77,48 FPS` / `558` erros) |
+| **Shovel Knight Dig** | **`147,30`** (título) | `0` | Tela título renderiza (era `82,93 FPS` / `717` erros); céu branco em vez de azul-escuro (pendente investigar) |
+| **Dead Cells** | **`103,65`** (título) | `0` | Tela título perfeita |
+| **Broforce** | **`95,40`** (intro/título) | `0` | Pixel art nítida |
+| **Sonic Mania** | **`60,52`** | `0` | Tela vermelha sólida tanto em `multicore` quanto em `exact` (pendente investigar) |
+| **Kirby's Dream Buffet** | **`174,39`** (sem apertar A) | `0` | Intro de vídeo escura (`nvhost-nvdec`/`vic` `cmd=0xc0400001` ainda não implementado); apertar A na intro gera `memory_fault addr=0x8` + `1× maxwell3d_invalid_tic` |
+| **Ori and the Blind Forest** | `~0,9` (loading) | `1` (`optional_shader_stages`) | `ISET X/CC` resolvido; loading pesado na CPU (4 cores Unity), `Puller` 83% ocioso |
+| **Rune Factory 3 Special** | `24,51` (até f=123) | `0` | `0` erros GPU (era `147`); `svc_break 1-33` no HOS em f=123 |
+
 ---
 
 ## 7. Estudo de Dependências e Contrato do P16 (`GPUFront ∥ GPUBack`)

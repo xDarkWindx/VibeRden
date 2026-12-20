@@ -420,6 +420,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     /// `generation` only if the resolved active register value changed.
     ///
     /// Returns the resolved value written into `regs[method]`.
+    #[inline]
     pub fn write(&mut self, method: u16, arg: u32) -> Result<u32, MaxwellFrontError> {
         let idx = usize::from(method);
         let Some(shadow_slot) = self.shadow.get_mut(idx) else {
@@ -538,6 +539,140 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     pub(crate) fn write_shadow_direct(&mut self, method: u16, value: u32) {
         if let Some(slot) = self.shadow.get_mut(usize::from(method)) {
             *slot = value;
+        }
+    }
+
+    /// Writes a contiguous `Increasing` slice of plain (non-special) registers starting at
+    /// `start_idx`, hoisting shadow-RAM mode dispatch outside the loop.
+    #[inline]
+    pub(crate) fn write_increasing_plain_slice(&mut self, start_idx: usize, words: &[u32]) {
+        let Some(end) = start_idx.checked_add(words.len()) else {
+            return;
+        };
+        let (Some(regs_slice), Some(shadow_slice)) = (
+            self.regs.get_mut(start_idx..end),
+            self.shadow.get_mut(start_idx..end),
+        ) else {
+            return;
+        };
+        match self.shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                for (offset, ((reg_slot, shadow_slot), &arg)) in regs_slice
+                    .iter_mut()
+                    .zip(shadow_slice.iter_mut())
+                    .zip(words.iter())
+                    .enumerate()
+                {
+                    *shadow_slot = arg;
+                    if *reg_slot != arg {
+                        let idx = start_idx.wrapping_add(offset);
+                        *reg_slot = arg;
+                        self.dirty.mark(idx);
+                        self.generation = self.generation.saturating_add(1);
+                        if !is_draw_volatile_reg(idx) {
+                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                        } else if is_vertex_stream_range_reg(idx) {
+                            self.vertex_stream_range_gen =
+                                self.vertex_stream_range_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            ShadowRamControl::Passthrough => {
+                for (offset, (reg_slot, &arg)) in
+                    regs_slice.iter_mut().zip(words.iter()).enumerate()
+                {
+                    if *reg_slot != arg {
+                        let idx = start_idx.wrapping_add(offset);
+                        *reg_slot = arg;
+                        self.dirty.mark(idx);
+                        self.generation = self.generation.saturating_add(1);
+                        if !is_draw_volatile_reg(idx) {
+                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                        } else if is_vertex_stream_range_reg(idx) {
+                            self.vertex_stream_range_gen =
+                                self.vertex_stream_range_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            ShadowRamControl::Replay => {
+                for (offset, (reg_slot, &shadow_val)) in
+                    regs_slice.iter_mut().zip(shadow_slice.iter()).enumerate()
+                {
+                    if *reg_slot != shadow_val {
+                        let idx = start_idx.wrapping_add(offset);
+                        *reg_slot = shadow_val;
+                        self.dirty.mark(idx);
+                        self.generation = self.generation.saturating_add(1);
+                        if !is_draw_volatile_reg(idx) {
+                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                        } else if is_vertex_stream_range_reg(idx) {
+                            self.vertex_stream_range_gen =
+                                self.vertex_stream_range_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes a `NonIncreasing` slice to a single plain (non-special) register slot `idx`,
+    /// performing one slot lookup and hoisting shadow-RAM mode dispatch outside the loop.
+    #[inline]
+    pub(crate) fn write_non_increasing_plain_slice(&mut self, idx: usize, words: &[u32]) {
+        let (Some(reg_slot), Some(shadow_slot)) = (self.regs.get_mut(idx), self.shadow.get_mut(idx))
+        else {
+            return;
+        };
+        let volatile = is_draw_volatile_reg(idx);
+        let vs_range = volatile && is_vertex_stream_range_reg(idx);
+        match self.shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                for &arg in words {
+                    *shadow_slot = arg;
+                    if *reg_slot != arg {
+                        *reg_slot = arg;
+                        self.dirty.mark(idx);
+                        self.generation = self.generation.saturating_add(1);
+                        if !volatile {
+                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                        } else if vs_range {
+                            self.vertex_stream_range_gen =
+                                self.vertex_stream_range_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            ShadowRamControl::Passthrough => {
+                for &arg in words {
+                    if *reg_slot != arg {
+                        *reg_slot = arg;
+                        self.dirty.mark(idx);
+                        self.generation = self.generation.saturating_add(1);
+                        if !volatile {
+                            self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                        } else if vs_range {
+                            self.vertex_stream_range_gen =
+                                self.vertex_stream_range_gen.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            ShadowRamControl::Replay => {
+                let shadow_val = *shadow_slot;
+                if *reg_slot != shadow_val {
+                    *reg_slot = shadow_val;
+                    self.dirty.mark(idx);
+                    self.generation = self.generation.saturating_add(1);
+                    if !volatile {
+                        self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                    } else if vs_range {
+                        self.vertex_stream_range_gen =
+                            self.vertex_stream_range_gen.wrapping_add(1);
+                    }
+                }
+            }
         }
     }
 }

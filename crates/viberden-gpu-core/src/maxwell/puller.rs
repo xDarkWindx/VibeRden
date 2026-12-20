@@ -881,6 +881,7 @@ impl Puller {
         work_seq: WorkSeq,
         words: &[u32],
         parked_tail: &mut Vec<MaxwellOp>,
+        single_op: &mut Vec<MaxwellOp>,
         mut on_event: impl FnMut(PullerStreamEvent<'_>) -> Result<StreamControl, E>,
     ) -> Result<Option<MaxwellOp>, StreamWordsError<E>> {
         if self.faulted {
@@ -908,7 +909,6 @@ impl Puller {
         }
 
         let mut emitted_this_push: usize = 0;
-        let mut single_op: Vec<MaxwellOp> = Vec::with_capacity(1);
         let mut idx: usize = 0;
 
         while idx < words.len() {
@@ -982,42 +982,115 @@ impl Puller {
             } else if let Some(&word) = words.get(idx)
                 && SubDeviceMaskOp::decode(word).is_none()
                 && let Ok(header) = MethodHeader::decode(word)
-                && header.mode == SubmissionMode::Inline
                 && self.subdevice_mask & 1 != 0
                 && header.method >= puller_method::NON_PULLER_METHODS
                 && let Ok(Some(class)) = self.subchannel_class(header.subchannel)
                 && class.is_3d()
             {
-                let next_emitted = emitted_this_push.saturating_add(1);
-                if next_emitted <= self.limits.max_ops_per_push
-                    && let Some(next_ord) = self.next_ordinal.checked_add(1)
-                {
-                    let pos = WritePos::new(work_seq, self.next_ordinal);
-                    self.next_ordinal = next_ord;
-                    emitted_this_push = next_emitted;
-                    self.counters.words_consumed = self.counters.words_consumed.saturating_add(1);
-                    self.counters.methods_dispatched =
-                        self.counters.methods_dispatched.saturating_add(1);
-                    idx = idx.saturating_add(1);
-                    let ctrl = on_event(PullerStreamEvent::Engine3dSingle {
-                        pos,
-                        channel,
-                        class,
-                        method: header.method,
-                        argument: u32::from(header.arg_or_count),
-                        is_last_call: true,
-                    })
-                    .map_err(StreamWordsError::Callback)?;
-                    if let StreamControl::ParkSemaphore(op) = ctrl {
-                        if let Some(rest) = words.get(idx..)
-                            && !rest.is_empty()
-                        {
-                            self.push_words(channel, work_seq, rest, parked_tail)
-                                .map_err(StreamWordsError::Front)?;
+                if header.mode == SubmissionMode::Inline {
+                    let next_emitted = emitted_this_push.saturating_add(1);
+                    if next_emitted <= self.limits.max_ops_per_push
+                        && let Some(next_ord) = self.next_ordinal.checked_add(1)
+                    {
+                        let pos = WritePos::new(work_seq, self.next_ordinal);
+                        self.next_ordinal = next_ord;
+                        emitted_this_push = next_emitted;
+                        self.counters.words_consumed =
+                            self.counters.words_consumed.saturating_add(1);
+                        self.counters.methods_dispatched =
+                            self.counters.methods_dispatched.saturating_add(1);
+                        idx = idx.saturating_add(1);
+                        let ctrl = on_event(PullerStreamEvent::Engine3dSingle {
+                            pos,
+                            channel,
+                            class,
+                            method: header.method,
+                            argument: u32::from(header.arg_or_count),
+                            is_last_call: true,
+                        })
+                        .map_err(StreamWordsError::Callback)?;
+                        if let StreamControl::ParkSemaphore(op) = ctrl {
+                            if let Some(rest) = words.get(idx..)
+                                && !rest.is_empty()
+                            {
+                                self.push_words(channel, work_seq, rest, parked_tail)
+                                    .map_err(StreamWordsError::Front)?;
+                            }
+                            return Ok(Some(op));
                         }
-                        return Ok(Some(op));
+                        continue;
                     }
+                } else if header.arg_or_count == 0 {
+                    self.counters.words_consumed = self.counters.words_consumed.saturating_add(1);
+                    idx = idx.saturating_add(1);
                     continue;
+                } else if header.arg_or_count <= self.limits.max_method_words {
+                    let payload_start = idx.saturating_add(1);
+                    let avail = words.len().saturating_sub(payload_start);
+                    if avail == 0 {
+                        self.counters.words_consumed =
+                            self.counters.words_consumed.saturating_add(1);
+                        self.pending = Some(PendingMethod {
+                            mode: header.mode,
+                            subchannel: header.subchannel,
+                            method: header.method,
+                            remaining_words: header.arg_or_count,
+                            incremented_once: false,
+                        });
+                        idx = payload_start;
+                        continue;
+                    }
+                    let take = usize::from(header.arg_or_count).min(avail);
+                    let ends_packet = take == usize::from(header.arg_or_count);
+                    let mut pending = PendingMethod {
+                        mode: header.mode,
+                        subchannel: header.subchannel,
+                        method: header.method,
+                        remaining_words: header.arg_or_count,
+                        incremented_once: false,
+                    };
+                    let next_emitted = emitted_this_push.saturating_add(take);
+                    let take_u64 = u64::try_from(take).unwrap_or(u64::MAX);
+                    if next_emitted <= self.limits.max_ops_per_push
+                        && let Ok(take_u32) = u32::try_from(take)
+                        && let Some(next_ord) = self.next_ordinal.checked_add(take_u32)
+                        && advance_pending_burst_checked(&mut pending, take, ends_packet)
+                        && let Some(slice) =
+                            words.get(payload_start..payload_start.saturating_add(take))
+                    {
+                        let first_pos = WritePos::new(work_seq, self.next_ordinal);
+                        self.next_ordinal = next_ord;
+                        emitted_this_push = next_emitted;
+                        self.counters.words_consumed = self
+                            .counters
+                            .words_consumed
+                            .saturating_add(take_u64.saturating_add(1));
+                        self.counters.methods_dispatched =
+                            self.counters.methods_dispatched.saturating_add(take_u64);
+                        self.pending = if ends_packet { None } else { Some(pending) };
+                        idx = payload_start.saturating_add(take);
+                        let ctrl = on_event(PullerStreamEvent::Engine3dBurst {
+                            first_pos,
+                            channel,
+                            class,
+                            mode: header.mode,
+                            method: header.method,
+                            incremented_once: false,
+                            ends_packet,
+                            words: slice,
+                        })
+                        .map_err(StreamWordsError::Callback)?;
+                        if let StreamControl::ParkSemaphore(op) = ctrl {
+                            if let Some(rest) = words.get(idx..)
+                                && !rest.is_empty()
+                            {
+                                self.push_words(channel, work_seq, rest, parked_tail)
+                                    .map_err(StreamWordsError::Front)?;
+                            }
+                            return Ok(Some(op));
+                        }
+                        continue;
+                    }
                 }
             }
 
@@ -1027,7 +1100,7 @@ impl Puller {
                 break;
             };
             single_op.clear();
-            if let Err(err) = self.process_word(channel, work_seq, word, 0, &mut single_op) {
+            if let Err(err) = self.process_word(channel, work_seq, word, 0, single_op) {
                 self.faulted = true;
                 self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
                 return Err(StreamWordsError::Front(err));

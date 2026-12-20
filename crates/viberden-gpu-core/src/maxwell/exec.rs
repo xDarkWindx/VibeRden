@@ -1424,6 +1424,7 @@ pub struct MaxwellChannelExecutor {
     parked: Option<ParkedWork>,
     ops_3d_scratch: Vec<Maxwell3dOp>,
     decoded_scratch: Vec<MaxwellOp>,
+    single_op_scratch: Vec<MaxwellOp>,
     raw_bytes_scratch: Vec<u8>,
     words_scratch: Vec<u32>,
     work_queue_scratch: VecDeque<QueuedWork>,
@@ -1470,6 +1471,7 @@ impl MaxwellChannelExecutor {
             parked: None,
             ops_3d_scratch: Vec::new(),
             decoded_scratch: Vec::new(),
+            single_op_scratch: Vec::new(),
             raw_bytes_scratch: Vec::new(),
             words_scratch: Vec::new(),
             work_queue_scratch: VecDeque::new(),
@@ -1707,6 +1709,8 @@ impl MaxwellChannelExecutor {
         ops_3d.clear();
         let mut decoded = std::mem::take(&mut self.decoded_scratch);
         decoded.clear();
+        let mut single_op = std::mem::take(&mut self.single_op_scratch);
+        single_op.clear();
         let mut words_scratch = std::mem::take(&mut self.words_scratch);
         words_scratch.clear();
         let mut puller = std::mem::replace(&mut self.puller, Puller::placeholder());
@@ -1803,6 +1807,7 @@ impl MaxwellChannelExecutor {
                                 work_seq,
                                 &words_scratch,
                                 &mut decoded,
+                                &mut single_op,
                                 |event| -> Result<StreamControl, GpuExecError> {
                                     match event {
                                         PullerStreamEvent::Engine3dSingle {
@@ -1868,6 +1873,13 @@ impl MaxwellChannelExecutor {
                                             }
                                             // Fast path 2: contiguous Ampere SET_ROOT_TABLE_DATA burst.
                                             if self.maxwell_3d.try_apply_root_table_burst(
+                                                class, mode, method, words,
+                                            ) {
+                                                self.last_op_tag = "engine_3d_method";
+                                                return Ok(StreamControl::Continue);
+                                            }
+                                            // Fast path 2b: contiguous plain (non-special) 3D register burst.
+                                            if self.maxwell_3d.try_apply_plain_reg_burst(
                                                 class, mode, method, words,
                                             ) {
                                                 self.last_op_tag = "engine_3d_method";
@@ -2057,6 +2069,8 @@ impl MaxwellChannelExecutor {
         self.ops_3d_scratch = ops_3d;
         decoded.clear();
         self.decoded_scratch = decoded;
+        single_op.clear();
+        self.single_op_scratch = single_op;
         words_scratch.clear();
         self.words_scratch = words_scratch;
         res

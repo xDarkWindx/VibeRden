@@ -492,6 +492,14 @@ pub struct TuringMmeProgramSnapshot {
 }
 
 impl TuringMmeProgramSnapshot {
+    #[inline]
+    pub(crate) fn macro_hle(&self, macro_index: usize) -> NativeMacroHleId {
+        self.macro_hle
+            .get(macro_index)
+            .copied()
+            .unwrap_or(NativeMacroHleId::None)
+    }
+
     fn from_store(store: &TuringMmeProgramStore) -> Self {
         let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
         let mut macro_hle = [NativeMacroHleId::None; TURING_MME_MACRO_COUNT];
@@ -905,6 +913,25 @@ impl TuringMmeInterpreter {
     #[must_use]
     pub fn data_ram(&self) -> &[u32] {
         &self.dram
+    }
+
+    #[inline]
+    pub(crate) fn data_ram_mut(&mut self) -> &mut [u32] {
+        &mut self.dram
+    }
+
+    #[inline]
+    pub(crate) fn record_hle_execution(&mut self, methods_emitted: usize, fifo_dma_reads: u64) {
+        self.counters.macros_executed = self.counters.macros_executed.saturating_add(1);
+        self.counters.steps_executed = self.counters.steps_executed.saturating_add(1);
+        self.counters.methods_emitted = self
+            .counters
+            .methods_emitted
+            .saturating_add(u64::try_from(methods_emitted).unwrap_or(u64::MAX));
+        self.counters.fifo_dma_reads = self
+            .counters
+            .fifo_dma_reads
+            .saturating_add(fifo_dma_reads);
     }
 
     /// Executes the macro bound at `macro_index` in `store` with `params`, transactional register

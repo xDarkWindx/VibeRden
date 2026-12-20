@@ -1836,8 +1836,8 @@ fn resolve_backing_ranges_cached(
 
 /// Stack-local [`GpuMemoryBus`] bridging [`OwnedNvGpuAsView`] GPU VA translations and
 /// [`SyncpointTable`] to one or more [`CliHostMemory`] instances under `WriterId::HleService(1)`.
-struct CliGpuMemoryBus<'a> {
-    guards: Vec<HostMemoryAccessGuard<'a, PublishedTranslator, DynamicGpuProducerLander>>,
+struct CliGpuMemoryBus<'a, 'h, 'g> {
+    guards: &'g mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
     as_space: &'a OwnedNvGpuAsView,
     syncpoints: &'a mut SyncpointTable,
     gpu_time_ns: u64,
@@ -1916,7 +1916,7 @@ fn resolve_backing_ranges_into(
     Ok(())
 }
 
-impl CliGpuMemoryBus<'_> {
+impl CliGpuMemoryBus<'_, '_, '_> {
     fn flush_overlapping_resident_surfaces(
         &mut self,
         gpu_va: GpuVAddr,
@@ -1976,7 +1976,7 @@ impl CliGpuMemoryBus<'_> {
                         &phys_ranges,
                         &mut |image_id, writes, still_current| {
                             let mut all_committed = true;
-                            for guard in &self.guards {
+                            for guard in self.guards.iter() {
                                 all_committed &= commit_image_landing_to_host(
                                     guard.host(),
                                     image_id,
@@ -1999,7 +1999,7 @@ impl CliGpuMemoryBus<'_> {
                 let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
                 for (producer_id, entry_base, dirty_offset, ssbo_phys, spans) in landed_ssbos {
                     if !self.guards.is_empty() {
-                        for guard in &self.guards {
+                        for guard in self.guards.iter() {
                             commit_ssbo_landing_to_host(
                                 guard.host(),
                                 producer_id,
@@ -2152,7 +2152,7 @@ impl CliGpuMemoryBus<'_> {
     }
 }
 
-impl GpuMemoryBus for CliGpuMemoryBus<'_> {
+impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
     fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
         if len == 4
             && self.as_space.syncpoint_shim_va().is_some_and(|base| {
@@ -2325,7 +2325,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     len: ByteLen::new(rem_u64),
                 });
             }
-            for guard in &mut self.guards {
+            for guard in self.guards.iter_mut() {
                 guard
                     .write_bytes_draining_full_log(guest_va, head)
                     .map_err(|err| {
@@ -2456,8 +2456,8 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .host()
             .arm_ro_and_snapshot_physical_pages(epoch_ranges)
         {
-            Ok(stamps) => Ok(Some(stamps)),
-            Err(_) => Ok(None),
+            Ok(stamps) if !stamps.is_empty() => Ok(Some(stamps)),
+            Ok(_) | Err(_) => Ok(None),
         }
     }
 
@@ -2640,7 +2640,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     .iter()
                     .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
             );
-            for guard in &self.guards {
+            for guard in self.guards.iter() {
                 guard
                     .host()
                     .mark_image_producer_physical_ranges(handle, epoch_ranges, fence_seq, work_seq)
@@ -2654,7 +2654,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .iter()
             .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
             .collect();
-        for guard in &self.guards {
+        for guard in self.guards.iter() {
             guard
                 .host()
                 .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
@@ -2668,7 +2668,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
         let handle = image_handle_from_id(image_id)
             .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
-        for guard in &self.guards {
+        for guard in self.guards.iter() {
             guard
                 .host()
                 .discard_image_producer_for_overwrite(handle)
@@ -2691,7 +2691,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             ));
         }
         let mut all_committed = true;
-        for guard in &self.guards {
+        for guard in self.guards.iter() {
             let committed =
                 commit_image_landing_to_host(guard.host(), image_id, writes, still_current)?;
             all_committed &= committed;
@@ -2710,12 +2710,12 @@ fn record_live_trace_drop(recorder: &SharedLiveTraceRecorder) {
     }
 }
 
-struct RecordingGpuBus<'a> {
-    inner: CliGpuMemoryBus<'a>,
+struct RecordingGpuBus<'a, 'h, 'g> {
+    inner: CliGpuMemoryBus<'a, 'h, 'g>,
     recorder: Option<&'a SharedLiveTraceRecorder>,
 }
 
-impl RecordingGpuBus<'_> {
+impl RecordingGpuBus<'_, '_, '_> {
     fn sync_gpu_access(&self, gpu_va: GpuVAddr, data: &[u8], is_gpu_write: bool) {
         let Some(rec_arc) = self.recorder else {
             return;
@@ -2780,7 +2780,7 @@ impl RecordingGpuBus<'_> {
     }
 }
 
-impl GpuMemoryBus for RecordingGpuBus<'_> {
+impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
         self.inner.dma_segment(va, len)
     }
@@ -4075,13 +4075,37 @@ impl CliMaxwellGpuBackend {
         syncpoints: &mut SyncpointTable,
         gpu_time_ns: u64,
     ) -> Result<usize, NvResult> {
-        let mut guards = Vec::with_capacity(self.hosts.len());
-        for host in &self.hosts {
+        let hosts = self.hosts.clone();
+        let mut guards = Vec::with_capacity(hosts.len());
+        for host in &hosts {
             let Ok(guard) = host.open_producer_view(self.writer_id) else {
                 return Err(NvResult::InvalidState);
             };
             guards.push(guard);
         }
+        self.run_channel_with_guards(
+            channel_fd,
+            what,
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+            &mut guards,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reuses persistent GPU puller HostMemoryAccessGuards across GPFIFO submits"
+    )]
+    fn run_channel_with_guards<'h>(
+        &mut self,
+        channel_fd: i32,
+        what: ChannelRun<'_>,
+        as_space: &OwnedNvGpuAsView,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+    ) -> Result<usize, NvResult> {
         let Some(executor) = self.executors.get_mut(&channel_fd) else {
             return Err(NvResult::InvalidState);
         };
@@ -4206,6 +4230,79 @@ impl CliMaxwellGpuBackend {
                 Err(map_gpu_exec_error(err))
             }
         }
+    }
+    fn submit_gpfifo_with_guards<'h>(
+        &mut self,
+        channel_fd: i32,
+        entries: &[u64],
+        as_space: &OwnedNvGpuAsView,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+    ) -> NvResult {
+        if !self.executors.contains_key(&channel_fd) {
+            if self.executors.len() >= MAX_GPU_CHANNELS {
+                return NvResult::InsufficientMemory;
+            }
+            let Ok(channel_index) = u32::try_from(channel_fd) else {
+                return NvResult::BadValue;
+            };
+            let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+                return NvResult::BadValue;
+            };
+            let Ok(executor) = self.create_channel_executor(channel_fd, channel_handle) else {
+                return NvResult::InvalidState;
+            };
+            let _ = self.executors.insert(channel_fd, executor);
+        }
+        let Ok(channel_index) = u32::try_from(channel_fd) else {
+            return NvResult::BadValue;
+        };
+        let Some(channel_handle) = ChannelHandle::from_raw_parts(channel_index, 1) else {
+            return NvResult::BadValue;
+        };
+        let work_seq = WorkSeq::new(self.next_work_seq);
+        self.next_work_seq = self.next_work_seq.saturating_add(1);
+        match self.run_channel_with_guards(
+            channel_fd,
+            ChannelRun::Submit(work_seq, entries),
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+            guards,
+        ) {
+            Ok(_) => {
+                if let Some(rec_arc) = &self.trace_recorder
+                    && let Ok(mut guard) = rec_arc.lock()
+                    && let Some(rec) = guard.as_mut()
+                {
+                    rec.record_gpu_submit(channel_handle, entries);
+                }
+                NvResult::Success
+            }
+            Err(err) => err,
+        }
+    }
+
+    fn resume_channel_with_guards<'h>(
+        &mut self,
+        channel_fd: i32,
+        as_space: &OwnedNvGpuAsView,
+        syncpoints: &mut SyncpointTable,
+        gpu_time_ns: u64,
+        guards: &mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
+    ) -> Result<usize, NvResult> {
+        if !self.channel_parked(channel_fd) {
+            return Ok(0);
+        }
+        self.run_channel_with_guards(
+            channel_fd,
+            ChannelRun::Resume,
+            as_space,
+            syncpoints,
+            gpu_time_ns,
+            guards,
+        )
     }
 }
 
@@ -4356,22 +4453,44 @@ struct AsyncGpuPullerBackend {
 impl AsyncGpuPullerBackend {
     fn spawn(mut inner: CliMaxwellGpuBackend) -> Result<Self, String> {
         let hosts = inner.hosts.clone();
+        let puller_hosts = inner.hosts.clone();
         inner.writer_id = GPU_PULLER_WRITER_ID;
         let (tx, rx) = std::sync::mpsc::sync_channel::<PullerMsg>(64);
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
+                let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
+                for host in &puller_hosts {
+                    if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
+                        persistent_guards.push(guard);
+                    }
+                }
+                let use_persistent = persistent_guards.len() == puller_hosts.len();
+                if !use_persistent {
+                    persistent_guards.clear();
+                }
                 while let Ok(msg) = rx.recv() {
                     match msg {
                         PullerMsg::Submit(job) => {
                             let mut local = SyncpointTable::new();
-                            let res = inner.submit_gpfifo(
-                                job.channel_fd,
-                                &job.entries,
-                                &job.as_view,
-                                &mut local,
-                                job.gpu_time_ns,
-                            );
+                            let res = if use_persistent {
+                                inner.submit_gpfifo_with_guards(
+                                    job.channel_fd,
+                                    &job.entries,
+                                    &job.as_view,
+                                    &mut local,
+                                    job.gpu_time_ns,
+                                    &mut persistent_guards,
+                                )
+                            } else {
+                                inner.submit_gpfifo(
+                                    job.channel_fd,
+                                    &job.entries,
+                                    &job.as_view,
+                                    &mut local,
+                                    job.gpu_time_ns,
+                                )
+                            };
                             let parked =
                                 res == NvResult::Success && inner.channel_parked(job.channel_fd);
                             let notify = if let Ok(mut st) = job.nvdrv_state.lock() {
@@ -4400,7 +4519,17 @@ impl AsyncGpuPullerBackend {
                             let mut progress = Vec::with_capacity(channels.len());
                             for (fd, view, time) in &channels {
                                 let mut local = SyncpointTable::new();
-                                let outcome = inner.resume_channel(*fd, view, &mut local, *time);
+                                let outcome = if use_persistent {
+                                    inner.resume_channel_with_guards(
+                                        *fd,
+                                        view,
+                                        &mut local,
+                                        *time,
+                                        &mut persistent_guards,
+                                    )
+                                } else {
+                                    inner.resume_channel(*fd, view, &mut local, *time)
+                                };
                                 progress.push((*fd, local, outcome));
                             }
                             let mut notify = None;
@@ -4433,6 +4562,7 @@ impl AsyncGpuPullerBackend {
                         PullerMsg::Shutdown => break,
                     }
                 }
+                drop(persistent_guards);
                 drop(inner);
             })
             .map_err(|err| format!("failed to spawn viberden-gpu-puller thread: {err}"))?;
@@ -21037,8 +21167,9 @@ mod tests {
 
         let unbound_as = OwnedNvGpuAsView::unbound();
         let mut sp = SyncpointTable::new();
+        let mut empty_guards = Vec::new();
         let empty_bus = super::CliGpuMemoryBus {
-            guards: Vec::new(),
+            guards: &mut empty_guards,
             as_space: &unbound_as,
             syncpoints: &mut sp,
             gpu_time_ns: 0,
@@ -21051,8 +21182,9 @@ mod tests {
             Err(GpuExecError::UnmappedGpuVa { .. })
         ));
         drop(empty_bus);
+        let mut live_guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
         let live_bus = super::CliGpuMemoryBus {
-            guards: vec![host.open_producer_view(WriterId::HleService(1)).unwrap()],
+            guards: &mut live_guards,
             as_space: &unbound_as,
             syncpoints: &mut sp,
             gpu_time_ns: 0,
@@ -26819,9 +26951,10 @@ mod tests {
         // 1. RecordingGpuBus with empty guards records a capture drop instead of silent return.
         let as_space = super::OwnedNvGpuAsView::default();
         let mut syncpoints = SyncpointTable::new();
+        let mut empty_guards = Vec::new();
         let bus_empty = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
-                guards: Vec::new(),
+                guards: &mut empty_guards,
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
@@ -26843,10 +26976,10 @@ mod tests {
         );
 
         // 2. RecordingGpuBus with unmapped GPU VA records a capture drop.
-        let guard = host.open_producer_view(super::GPU_WRITER_ID).unwrap();
+        let mut unmapped_guards = vec![host.open_producer_view(super::GPU_WRITER_ID).unwrap()];
         let bus_unmapped = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
-                guards: vec![guard],
+                guards: &mut unmapped_guards,
                 as_space: &as_space,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
@@ -30365,8 +30498,9 @@ mod tests {
         let mut syncpoints = SyncpointTable::new();
 
         {
+            let mut empty_guards = Vec::new();
             let mut empty_bus = super::CliGpuMemoryBus {
-                guards: Vec::new(),
+                guards: &mut empty_guards,
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
@@ -30384,9 +30518,10 @@ mod tests {
             ));
         }
 
+        let mut rec_guards = vec![host.open_producer_view(WriterId::HleService(1)).unwrap()];
         let mut rec_bus = super::RecordingGpuBus {
             inner: super::CliGpuMemoryBus {
-                guards: vec![host.open_producer_view(WriterId::HleService(1)).unwrap()],
+                guards: &mut rec_guards,
                 as_space: &unbound_as,
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,

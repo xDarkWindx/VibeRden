@@ -6,7 +6,7 @@
 //! one Vulkan operation with an explicit `// SAFETY:` invariant.
 
 use crate::cache_budget::{CacheBudget, collect_lru};
-use crate::resident_surfaces::ResidentSurfaceViewKey;
+use crate::resident_surfaces::{FxHashMap, FxHashSet, ResidentSurfaceViewKey};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
@@ -940,15 +940,35 @@ impl Maxwell3dVertexLayout {
 
     /// Validates streams, strides, attribute bounds, and unique binding/location indices.
     pub fn validate(&self) -> Res<()> {
-        let mut seen_bindings = HashSet::with_capacity(self.streams.len());
+        let mut seen_bindings_mask = 0u64;
+        let mut seen_bindings_overflow: Option<FxHashSet<u32>> = None;
         for stream in &self.streams {
-            if !seen_bindings.insert(stream.binding) {
+            if stream.binding < 64 {
+                let bit = 1u64 << stream.binding;
+                if (seen_bindings_mask & bit) != 0 {
+                    return Err(E::RecorderStateViolation("duplicate_vertex_stream_binding"));
+                }
+                seen_bindings_mask |= bit;
+            } else if !seen_bindings_overflow
+                .get_or_insert_with(FxHashSet::default)
+                .insert(stream.binding)
+            {
                 return Err(E::RecorderStateViolation("duplicate_vertex_stream_binding"));
             }
         }
-        let mut seen_locs = HashSet::with_capacity(self.attributes.len());
+        let mut seen_locs_mask = 0u64;
+        let mut seen_locs_overflow: Option<FxHashSet<u32>> = None;
         for attr in &self.attributes {
-            if !seen_locs.insert(attr.location) {
+            if attr.location < 64 {
+                let bit = 1u64 << attr.location;
+                if (seen_locs_mask & bit) != 0 {
+                    return Err(E::RecorderStateViolation("duplicate_vertex_attr_location"));
+                }
+                seen_locs_mask |= bit;
+            } else if !seen_locs_overflow
+                .get_or_insert_with(FxHashSet::default)
+                .insert(attr.location)
+            {
                 return Err(E::RecorderStateViolation("duplicate_vertex_attr_location"));
             }
             let stream = self
@@ -2621,7 +2641,7 @@ struct PooledFeedbackImage {
     sample_count: vk::SampleCountFlags,
     image: vk::Image,
     memory: vk::DeviceMemory,
-    views: HashMap<ResidentSurfaceViewKey, vk::ImageView>,
+    views: FxHashMap<ResidentSurfaceViewKey, vk::ImageView>,
 }
 
 /// Persistent cached FeedbackCopy / crop-copy image keyed by `(surface_key, copy_w, copy_h)`.
@@ -4945,9 +4965,11 @@ fn validate_cbuf_upload_range(
 
 fn validate_cbufs_into_stack<'a>(
     cbufs: &[(ShaderStage, u32, &'a [u8])],
-) -> Res<[[Option<&'a [u8]>; 18]; 7]> {
+    cbuf_ids: &[u64],
+) -> Res<[[Option<(&'a [u8], u64)>; 18]; 7]> {
     let mut table = [[None; 18]; 7];
-    for &(stage, slot, bytes) in cbufs {
+    for (idx, &(stage, slot, bytes)) in cbufs.iter().enumerate() {
+        let cbuf_id = cbuf_ids.get(idx).copied().unwrap_or(0);
         let stage_idx = match stage {
             ShaderStage::Vertex => 0,
             ShaderStage::TessControl => 1,
@@ -4963,7 +4985,7 @@ fn validate_cbufs_into_stack<'a>(
         let slot_idx = usize::try_from(slot)
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
         if slot_idx < 18 {
-            if table[stage_idx][slot_idx].replace(bytes).is_some() {
+            if table[stage_idx][slot_idx].replace((bytes, cbuf_id)).is_some() {
                 return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
             }
         } else {
@@ -4984,11 +5006,12 @@ fn validate_cbufs_into_stack<'a>(
 
 #[inline]
 fn lookup_validated_cbuf<'a>(
-    table: &[[Option<&'a [u8]>; 18]; 7],
+    table: &[[Option<(&'a [u8], u64)>; 18]; 7],
     cbufs: &[(ShaderStage, u32, &'a [u8])],
+    cbuf_ids: &[u64],
     stage: ShaderStage,
     slot: u32,
-) -> Option<&'a [u8]> {
+) -> Option<(&'a [u8], u64)> {
     let stage_idx = match stage {
         ShaderStage::Vertex => 0,
         ShaderStage::TessControl => 1,
@@ -5006,8 +5029,9 @@ fn lookup_validated_cbuf<'a>(
     }
     cbufs
         .iter()
-        .find(|&&(s, sl, _)| s == stage && sl == slot)
-        .map(|&(_, _, bytes)| bytes)
+        .enumerate()
+        .find(|&(_, &(s, sl, _))| s == stage && sl == slot)
+        .map(|(i, &(_, _, bytes))| (bytes, cbuf_ids.get(i).copied().unwrap_or(0)))
 }
 
 #[cfg(test)]
@@ -5039,6 +5063,16 @@ fn record_draw_invocation(
     kind: DrawKind<'_>,
     transient: &DrawTransient,
 ) -> Res<()> {
+    record_draw_invocation_cached(dev, cb, kind, transient, None)
+}
+
+fn record_draw_invocation_cached(
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    kind: DrawKind<'_>,
+    transient: &DrawTransient,
+    bound_ib: Option<&mut Option<(vk::Buffer, u64, vk::IndexType)>>,
+) -> Res<()> {
     match kind {
         DrawKind::Arrays {
             vertex_count,
@@ -5068,8 +5102,23 @@ fn record_draw_invocation(
             let (ib_buf, ib_offset) = transient
                 .ib
                 .ok_or(E::RecorderStateViolation("missing_index_buffer"))?;
-            // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at `ib_offset`.
-            unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, index_type.to_vk()) };
+            let vk_idx_ty = index_type.to_vk();
+            let want_ib = (ib_buf, ib_offset, vk_idx_ty);
+            let need_bind = match bound_ib {
+                Some(slot) => {
+                    if *slot == Some(want_ib) {
+                        false
+                    } else {
+                        *slot = Some(want_ib);
+                        true
+                    }
+                }
+                None => true,
+            };
+            if need_bind {
+                // SAFETY: `ib_buf` belongs to `dev` and covers the validated index range starting at `ib_offset`.
+                unsafe { dev.cmd_bind_index_buffer(cb, ib_buf, ib_offset, vk_idx_ty) };
+            }
             // SAFETY: Pipeline, viewport, scissor, descriptors, VB, and IB are bound inside rendering.
             unsafe {
                 dev.cmd_draw_indexed(
@@ -5640,6 +5689,55 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
         .map_err(|e| vk_err("vkCreateDescriptorPool", e))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DescSetCacheKey {
+    pipe_layout_raw: u64,
+    buf_len: u8,
+    img_len: u8,
+    bufs: [(u32, u64, u64, u64); 16],
+    imgs: [(u32, u64, u64, i32); 16],
+}
+
+impl DescSetCacheKey {
+    fn from_infos(
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> Option<Self> {
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+        if total_bufs > 16 || total_imgs > 16 {
+            return None;
+        }
+        let mut bufs = [(0u32, 0u64, 0u64, 0u64); 16];
+        let mut bi = 0usize;
+        for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
+            bufs[bi] = (binding, vk::Handle::as_raw(info.buffer), info.offset, info.range);
+            bi += 1;
+        }
+        let mut imgs = [(0u32, 0u64, 0u64, 0i32); 16];
+        let mut ii = 0usize;
+        for &(binding, info) in image_infos.iter().chain(storage_img_infos.iter()) {
+            imgs[ii] = (
+                binding,
+                vk::Handle::as_raw(info.image_view),
+                vk::Handle::as_raw(info.sampler),
+                info.image_layout.as_raw(),
+            );
+            ii += 1;
+        }
+        Some(Self {
+            pipe_layout_raw: vk::Handle::as_raw(pipe_layout),
+            buf_len: u8::try_from(total_bufs).ok()?,
+            img_len: u8::try_from(total_imgs).ok()?,
+            bufs,
+            imgs,
+        })
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal descriptor-set preparation helper receives UBO, SSBO, shared-SSBO, texture, and storage image inputs"
@@ -5649,6 +5747,7 @@ fn prepare_descriptors(
     dev: &ash::Device,
     pipe: &Maxwell3dVkPipeline,
     cbufs: &[(ShaderStage, u32, &[u8])],
+    cbuf_ids: &[u64],
     ssbos: &[(ShaderStage, u32, &[u8])],
     shared_ssbos: &[Maxwell3dSharedSsboGroup<'_>],
     storage_images: &[Maxwell3dStorageImageInput<'_>],
@@ -5660,11 +5759,13 @@ fn prepare_descriptors(
     reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
+    mut uniform_keep_cache: Option<&mut FxHashMap<(u64, u64), (vk::Buffer, u64)>>,
+    desc_set_cache: Option<&mut FxHashMap<DescSetCacheKey, vk::DescriptorSet>>,
     perf: Option<&Vk3dPerfAtomics>,
 ) -> Res<Option<vk::DescriptorSet>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
-    let provided = validate_cbufs_into_stack(cbufs)?;
+    let provided = validate_cbufs_into_stack(cbufs, cbuf_ids)?;
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -5674,19 +5775,19 @@ fn prepare_descriptors(
     }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
 
-    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 32];
-    let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
-    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 32 {
-        let mut n = 0usize;
-        for spec in &pipe.cbuf_bindings {
-            let data = lookup_validated_cbuf(&provided, cbufs, spec.stage, spec.slot)
-                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-            let (upload_u64, upload_usize) =
-                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+    let mut alloc_or_keep_cbuf =
+        |data: &[u8], cbuf_id: u64, upload_u64: u64, upload_usize: usize, transient: &mut DrawTransient|
+         -> Res<(vk::Buffer, u64)> {
+            if cbuf_id != 0
+                && let Some(cache) = uniform_keep_cache.as_deref()
+                && let Some(&cached) = cache.get(&(cbuf_id, upload_u64))
+            {
+                return Ok(cached);
+            }
             let upload_slice = data
                 .get(..upload_usize)
                 .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-            let (buf, offset) = alloc_transient_buffer(
+            let pair = alloc_transient_buffer(
                 ctx,
                 ring,
                 upload_slice,
@@ -5695,6 +5796,25 @@ fn prepare_descriptors(
                 host_flags,
                 transient,
             )?;
+            if cbuf_id != 0
+                && let Some(cache) = uniform_keep_cache.as_deref_mut()
+            {
+                cache.insert((cbuf_id, upload_u64), pair);
+            }
+            Ok(pair)
+        };
+    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 32];
+    let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
+    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 32 {
+        let mut n = 0usize;
+        for spec in &pipe.cbuf_bindings {
+            let (data, cbuf_id) =
+                lookup_validated_cbuf(&provided, cbufs, cbuf_ids, spec.stage, spec.slot)
+                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (upload_u64, upload_usize) =
+                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+            let (buf, offset) =
+                alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buf)
                 .offset(offset)
@@ -5706,22 +5826,13 @@ fn prepare_descriptors(
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for spec in &pipe.cbuf_bindings {
-            let data = lookup_validated_cbuf(&provided, cbufs, spec.stage, spec.slot)
-                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (data, cbuf_id) =
+                lookup_validated_cbuf(&provided, cbufs, cbuf_ids, spec.stage, spec.slot)
+                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
             let (upload_u64, upload_usize) =
                 validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
-            let upload_slice = data
-                .get(..upload_usize)
-                .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-            let (buf, offset) = alloc_transient_buffer(
-                ctx,
-                ring,
-                upload_slice,
-                UBO_RING_ALIGN,
-                BufUse::UNIFORM_BUFFER,
-                host_flags,
-                transient,
-            )?;
+            let (buf, offset) =
+                alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buf)
                 .offset(offset)
@@ -5794,6 +5905,25 @@ fn prepare_descriptors(
         Vk3dPerfAtomics::add_ns(&p.wk_simg_ns, t);
     }
     let t_dset = timing_on.then(Instant::now);
+    let cache_key = if reusable_pool != vk::DescriptorPool::null() && desc_set_cache.is_some() {
+        DescSetCacheKey::from_infos(
+            pipe.pipeline_layout,
+            buffer_infos,
+            &ssbo_infos,
+            image_infos,
+            &storage_img_infos,
+        )
+    } else {
+        None
+    };
+    if let (Some(key), Some(cache)) = (cache_key, desc_set_cache.as_deref())
+        && let Some(&cached_set) = cache.get(&key)
+    {
+        if let (Some(p), Some(t)) = (perf, t_dset) {
+            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+        }
+        return Ok(Some(cached_set));
+    }
     let res = allocate_and_write_set0_descriptor_set(
         dev,
         pipe,
@@ -5803,8 +5933,13 @@ fn prepare_descriptors(
         &storage_img_infos,
         reusable_pool,
         transient,
-    )
-    .map(Some);
+    );
+    if let (Ok(set), Some(key), Some(cache)) = (&res, cache_key, desc_set_cache)
+        && transient.desc_pool == vk::DescriptorPool::null()
+    {
+        cache.insert(key, *set);
+    }
+    let res = res.map(Some);
     if let (Some(p), Some(t)) = (perf, t_dset) {
         Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
     }
@@ -6605,14 +6740,6 @@ pub(crate) enum MarkCleanOutcome {
 /// `(dst_image_id, dst_producer_gen, newly_dirty, dirty_surface_count)` returned by resident 2D blit.
 pub(crate) type ResidentBlit2dResult = (u64, u64, bool, u64);
 
-type ZetaUploadBufs = (
-    ResidentSurfaceKey,
-    Option<vk::Buffer>,
-    Option<vk::Buffer>,
-    u32,
-    u32,
-);
-
 /// Per-RT attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentRtAttachmentReq {
     pub(crate) handle: Option<ImageHandle>,
@@ -6701,6 +6828,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     /// Bindless heap content when a stage reads the heap.
     pub(crate) heap: Option<HeapDrawInput<'a>>,
     pub(crate) desc: &'a Maxwell3dDrawDesc<'a>,
+    pub(crate) cbuf_ids: &'a [u64],
     pub(crate) vs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) fs_digest: Option<ShaderBytecodeDigest>,
     pub(crate) tessellation: Option<Maxwell3dTessellationStages<'a>>,
@@ -6842,7 +6970,7 @@ pub(crate) struct ResidentComputeOutput {
 
 #[derive(Default)]
 struct ResidentComputeState {
-    pipelines: HashMap<
+    pipelines: FxHashMap<
         crate::kepler_compute_sink::ComputePipelineKey,
         crate::kepler_compute_sink::CachedComputePipeline,
     >,
@@ -7857,20 +7985,20 @@ pub struct Maxwell3dVkSession {
     heap_null_textures: Vec<ResidentTextureImage>,
     heap_null_sampler: vk::Sampler,
     /// Samplers the heap holds or is about to hold; sampler-cache eviction spares them.
-    heap_sampler_pins: HashSet<vk::Sampler>,
+    heap_sampler_pins: FxHashSet<vk::Sampler>,
     /// Heap descriptor writes and the batch flushes they forced (diagnostic counters).
     bindless_heap_writes: u64,
     bindless_heap_flushes: u64,
-    resident_textures: HashMap<ResidentTextureKey, ResidentTextureEntry>,
+    resident_textures: FxHashMap<ResidentTextureKey, ResidentTextureEntry>,
     pub(crate) resident_ssbos: ResidentSsboBuffers,
     resident_texture_bytes: usize,
     resident_texture_seq: u64,
     resident_surfaces: ResidentSurfaceTable,
-    format_blend_cache: HashMap<vk::Format, bool>,
-    format_storage_cache: HashMap<vk::Format, bool>,
+    format_blend_cache: FxHashMap<vk::Format, bool>,
+    format_storage_cache: FxHashMap<vk::Format, bool>,
     compute_state: ResidentComputeState,
     unkeyed_texture_seq: u64,
-    sampler_cache: HashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
+    sampler_cache: FxHashMap<Maxwell3dSamplerConfig, SamplerCacheEntry>,
     sampler_seq: u64,
     rt_upload_staging: Vec<Option<VkBufferEntry>>,
     rt_readback_staging: Vec<Option<VkBufferEntry>>,
@@ -7880,19 +8008,28 @@ pub struct Maxwell3dVkSession {
     stencil_readback_staging: Option<VkBufferEntry>,
     upload_ring: Option<VkUploadStreamRing>,
     reusable_desc_pool: vk::DescriptorPool,
+    uniform_keep_cache: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
+    desc_set_cache: FxHashMap<DescSetCacheKey, vk::DescriptorSet>,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     bound_graphics_pipeline: vk::Pipeline,
+    bound_set0: (vk::PipelineLayout, vk::DescriptorSet),
     bound_heap_set: (vk::PipelineLayout, vk::DescriptorSet),
+    bound_viewport: Option<[u32; 6]>,
+    bound_scissor: Option<vk::Rect2D>,
+    bound_blend_constants: Option<[u32; 4]>,
+    bound_depth_bias: Option<[u32; 3]>,
+    bound_vbs: [Option<(vk::Buffer, u64, u64)>; 16],
+    bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
     pending_transient: DrawTransient,
     pending_ops: u32,
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
-    feedback_copy_cache: HashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
+    feedback_copy_cache: FxHashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
     mip_chain_cache:
-        HashMap<(ResidentSurfaceKey, u32, u32, bool, vk::Format), CachedMipChainImage>,
+        FxHashMap<(ResidentSurfaceKey, u32, u32, bool, vk::Format), CachedMipChainImage>,
     feedback_copy_seq: u64,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
@@ -7904,8 +8041,8 @@ pub struct Maxwell3dVkSession {
     gpu_prof_cb_start_q: Option<u32>,
     gpu_prof_pass_begins: u32,
     gpu_prof_pass_reuses: u32,
-    cp_dirty_surfaces: HashSet<ResidentSurfaceKey>,
-    cp_dirty_ssbos: HashSet<u64>,
+    cp_dirty_surfaces: FxHashSet<ResidentSurfaceKey>,
+    cp_dirty_ssbos: FxHashSet<u64>,
     cp_dirty_any_inline: bool,
     gfx_wrote_general_surface: bool,
     /// Graphics draw bound a resident SSBO directly as a vertex/index buffer since the last
@@ -8122,7 +8259,7 @@ impl Maxwell3dVkSession {
             &mut d24_emulated_via_d32_count,
             &mut depth_fallback_logs,
         );
-        let mut format_blend_cache = HashMap::new();
+        let mut format_blend_cache = FxHashMap::default();
         format_blend_cache.insert(target.vk_format, target.supports_blend);
         let device_local_bytes = context
             .handles()
@@ -8144,19 +8281,19 @@ impl Maxwell3dVkSession {
             bindless_heap: None,
             heap_null_textures: Vec::new(),
             heap_null_sampler: vk::Sampler::null(),
-            heap_sampler_pins: HashSet::new(),
+            heap_sampler_pins: FxHashSet::default(),
             bindless_heap_writes: 0,
             bindless_heap_flushes: 0,
-            resident_textures: HashMap::new(),
+            resident_textures: FxHashMap::default(),
             resident_ssbos: ResidentSsboBuffers::default(),
             resident_texture_bytes: 0,
             resident_texture_seq: 0,
             resident_surfaces: ResidentSurfaceTable::from_device_local(device_local_bytes),
             format_blend_cache,
-            format_storage_cache: HashMap::new(),
+            format_storage_cache: FxHashMap::default(),
             compute_state: ResidentComputeState::default(),
             unkeyed_texture_seq: 0,
-            sampler_cache: HashMap::new(),
+            sampler_cache: FxHashMap::default(),
             sampler_seq: 0,
             rt_upload_staging: Vec::new(),
             rt_readback_staging: Vec::new(),
@@ -8166,18 +8303,27 @@ impl Maxwell3dVkSession {
             stencil_readback_staging: None,
             upload_ring: None,
             reusable_desc_pool,
+            uniform_keep_cache: FxHashMap::default(),
+            desc_set_cache: FxHashMap::default(),
             active_batch_cb: None,
             pending_cb: None,
             active_render_pass: None,
             bound_graphics_pipeline: vk::Pipeline::null(),
+            bound_set0: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
             bound_heap_set: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
+            bound_viewport: None,
+            bound_scissor: None,
+            bound_blend_constants: None,
+            bound_depth_bias: None,
+            bound_vbs: [None; 16],
+            bound_ib: None,
             pending_transient: DrawTransient::empty(),
             pending_ops: 0,
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
             feedback_image_pool: Vec::new(),
-            feedback_copy_cache: HashMap::new(),
-            mip_chain_cache: HashMap::new(),
+            feedback_copy_cache: FxHashMap::default(),
+            mip_chain_cache: FxHashMap::default(),
             feedback_copy_seq: 0,
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
@@ -8189,8 +8335,8 @@ impl Maxwell3dVkSession {
             gpu_prof_cb_start_q: None,
             gpu_prof_pass_begins: 0,
             gpu_prof_pass_reuses: 0,
-            cp_dirty_surfaces: HashSet::new(),
-            cp_dirty_ssbos: HashSet::new(),
+            cp_dirty_surfaces: FxHashSet::default(),
+            cp_dirty_ssbos: FxHashSet::default(),
             cp_dirty_any_inline: false,
             gfx_wrote_general_surface: false,
             gfx_read_ssbo_as_geom: false,
@@ -9111,6 +9257,8 @@ impl Maxwell3dVkSession {
         })();
         if res.is_err() {
             let _ = self.flush_pending_batch();
+            self.uniform_keep_cache.clear();
+            self.desc_set_cache.clear();
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }
@@ -9840,7 +9988,14 @@ impl Maxwell3dVkSession {
         self.pending_cb = Some(cb);
         self.active_render_pass = None;
         self.bound_graphics_pipeline = vk::Pipeline::null();
+        self.bound_set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.bound_viewport = None;
+        self.bound_scissor = None;
+        self.bound_blend_constants = None;
+        self.bound_depth_bias = None;
+        self.bound_vbs = [None; 16];
+        self.bound_ib = None;
         self.gfx_read_ssbo_as_geom = false;
         self.general_transfer_read_pending = false;
         self.gpu_prof_pass_begins = 0;
@@ -9891,6 +10046,7 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_end_rendering(cb) };
         }
         self.bound_graphics_pipeline = vk::Pipeline::null();
+        self.bound_set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
     }
 
@@ -10316,6 +10472,8 @@ impl Maxwell3dVkSession {
         let old_desc_pool =
             std::mem::replace(&mut self.reusable_desc_pool, vk::DescriptorPool::null());
         let old_ring = self.upload_ring.take();
+        self.uniform_keep_cache.clear();
+        self.desc_set_cache.clear();
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         self.pending_ops = 0;
         self.in_flight_batches.push_back(InFlightBatch {
@@ -11980,6 +12138,7 @@ impl Maxwell3dVkSession {
             dev,
             pipe,
             desc.cbufs,
+            &[],
             ssbos,
             shared_ssbos,
             storage_images,
@@ -11991,6 +12150,8 @@ impl Maxwell3dVkSession {
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
+            None,
+            None,
             None,
         )
     }
@@ -12369,6 +12530,8 @@ impl Maxwell3dVkSession {
     }
 
     fn reset_transient_draw_pools(&mut self) {
+        self.uniform_keep_cache.clear();
+        self.desc_set_cache.clear();
         if let Some(ring) = self.upload_ring.as_mut() {
             ring.reset_idle();
         }
@@ -12863,6 +13026,7 @@ impl Maxwell3dVkSession {
             dev,
             p,
             req.desc.cbufs,
+            &[],
             req.ssbos,
             req.shared_ssbos,
             req.storage_images,
@@ -12874,6 +13038,8 @@ impl Maxwell3dVkSession {
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
+            None,
+            None,
             None,
         )
     }
@@ -14314,7 +14480,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage,
             current_layout: Lay::UNDEFINED,
-            views: HashMap::new(),
+            views: FxHashMap::default(),
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
@@ -14422,7 +14588,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage: true,
             current_layout: Lay::UNDEFINED,
-            views: HashMap::new(),
+            views: FxHashMap::default(),
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
@@ -14525,7 +14691,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage: false,
             current_layout: Lay::UNDEFINED,
-            views: HashMap::new(),
+            views: FxHashMap::default(),
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
@@ -15061,6 +15227,8 @@ impl Maxwell3dVkSession {
         );
         if res.is_err() {
             let _ = self.flush_pending_batch();
+            self.uniform_keep_cache.clear();
+            self.desc_set_cache.clear();
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }
@@ -15177,10 +15345,11 @@ impl Maxwell3dVkSession {
         }
 
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
-        let mut rt_upload_bufs: Vec<Option<(ResidentSurfaceKey, vk::Buffer, u32, u32)>> =
+        let mut rt_handles: Vec<Option<ImageHandle>> = Vec::with_capacity(req.rts.len());
+        let mut rt_upload_bufs: Vec<Option<(ImageHandle, vk::Buffer, u32, u32)>> =
             Vec::with_capacity(req.rts.len());
         for rt in &req.rts {
-            self.ensure_resident_color_entry(
+            let h_opt = self.ensure_resident_color_entry(
                 rt.handle,
                 &rt.key,
                 rt.vk_format,
@@ -15189,6 +15358,8 @@ impl Maxwell3dVkSession {
                 false,
                 &protected_handles,
             )?;
+            let h = h_opt.ok_or_else(finished_err)?;
+            rt_handles.push(Some(h));
             if let Some(ref pixels) = rt.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let len = u64::try_from(pixels.len())
@@ -15197,15 +15368,16 @@ impl Maxwell3dVkSession {
                 buf.write_host(ctx, pixels)?;
                 let vk_buf = buf.buffer;
                 transient.owned_buffers.push(buf);
-                rt_upload_bufs.push(Some((rt.key.clone(), vk_buf, rt.key.width, rt.key.height)));
+                rt_upload_bufs.push(Some((h, vk_buf, rt.key.width, rt.key.height)));
             } else {
                 rt_upload_bufs.push(None);
             }
         }
 
-        let mut zeta_upload_bufs: Option<ZetaUploadBufs> = None;
+        let mut zeta_handle: Option<ImageHandle> = None;
+        let mut zeta_upload_bufs: Option<(ImageHandle, Option<vk::Buffer>, Option<vk::Buffer>, u32, u32)> = None;
         if let Some(ref z) = req.zeta {
-            self.ensure_resident_zeta_entry(
+            let h_opt = self.ensure_resident_zeta_entry(
                 z.handle,
                 &z.key,
                 z.depth_format,
@@ -15214,6 +15386,8 @@ impl Maxwell3dVkSession {
                 false,
                 &protected_handles,
             )?;
+            let h = h_opt.ok_or_else(finished_err)?;
+            zeta_handle = Some(h);
             let d_buf = if let Some(ref bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
                     && !self.device_limits.d24_unorm_s8_supported;
@@ -15246,14 +15420,14 @@ impl Maxwell3dVkSession {
                 None
             };
             if d_buf.is_some() || s_buf.is_some() {
-                zeta_upload_bufs = Some((z.key.clone(), d_buf, s_buf, z.key.width, z.key.height));
+                zeta_upload_bufs = Some((h, d_buf, s_buf, z.key.width, z.key.height));
             }
         }
 
         // Prepare resident RT-as-texture and feedback-copy bindings before descriptor creation.
         let t_fb = self.perf.start_timer();
         let mut feedback_copies: Vec<(
-            ResidentSurfaceKey,
+            ImageHandle,
             vk::Image,
             vk::ImageAspectFlags,
             u32,
@@ -15272,7 +15446,7 @@ impl Maxwell3dVkSession {
             vk::ImageLayout,
             vk::ImageLayout,
         )> = Vec::new();
-        let mut direct_tex_transitions: Vec<(ResidentSurfaceKey, vk::ImageAspectFlags)> =
+        let mut direct_tex_transitions: Vec<(ImageHandle, vk::ImageAspectFlags)> =
             Vec::new();
 
         let heap_resident = req
@@ -15330,7 +15504,7 @@ impl Maxwell3dVkSession {
                     } else {
                         vk::ImageAspectFlags::COLOR
                     };
-                    direct_tex_transitions.push((surface_key.clone(), aspect_all));
+                    direct_tex_transitions.push((resolved_h, aspect_all));
                 }
                 ResidentTexSource::FeedbackCopy {
                     handle,
@@ -15433,7 +15607,7 @@ impl Maxwell3dVkSession {
                                 sample_count,
                                 image: fb_img,
                                 memory: fb_mem,
-                                views: HashMap::new(),
+                                views: FxHashMap::default(),
                             }
                         };
                         self.feedback_copy_cache.insert(
@@ -15469,7 +15643,7 @@ impl Maxwell3dVkSession {
                         cached.current_layout = tex_layout;
                         self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
                         feedback_copies.push((
-                            surface_key.clone(),
+                            resolved_h,
                             fb_img,
                             aspect_all,
                             src_w,
@@ -15625,12 +15799,14 @@ impl Maxwell3dVkSession {
         {
             self.sync_bindless_heap(req.heap.as_ref())?;
         }
-        let mut rsi_upload_bufs: Vec<(ResidentSurfaceKey, vk::Buffer, u32, u32, u32, u32)> =
+        let mut rsi_handles: Vec<ImageHandle> =
+            Vec::with_capacity(req.resident_storage_images.len());
+        let mut rsi_upload_bufs: Vec<(ImageHandle, vk::Buffer, u32, u32, u32, u32)> =
             Vec::new();
         let mut resident_storage_views: Vec<(ShaderStage, u32, vk::ImageView)> =
             Vec::with_capacity(req.resident_storage_images.len());
         for rsi in &req.resident_storage_images {
-            self.ensure_resident_storage_image_entry(
+            let h_opt = self.ensure_resident_storage_image_entry(
                 rsi.handle,
                 &rsi.key,
                 rsi.vk_format,
@@ -15638,6 +15814,8 @@ impl Maxwell3dVkSession {
                 rsi.initial_pixels.is_some(),
                 &protected_handles,
             )?;
+            let h = h_opt.ok_or_else(finished_err)?;
+            rsi_handles.push(h);
             if let Some(ref pixels) = rsi.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let len = u64::try_from(pixels.len())
@@ -15649,7 +15827,7 @@ impl Maxwell3dVkSession {
                 let vk_buf = buf.buffer;
                 transient.owned_buffers.push(buf);
                 rsi_upload_bufs.push((
-                    rsi.key.clone(),
+                    h,
                     vk_buf,
                     rsi.key.width,
                     rsi.key.height,
@@ -15665,7 +15843,7 @@ impl Maxwell3dVkSession {
             };
             let entry = self
                 .resident_surfaces
-                .get_mut(&rsi.key)
+                .get_mut_by_handle(h)
                 .ok_or_else(finished_err)?;
             let view = entry.get_or_create_view(
                 dev,
@@ -15767,6 +15945,7 @@ impl Maxwell3dVkSession {
                 dev,
                 p,
                 req.desc.cbufs,
+                req.cbuf_ids,
                 req.ssbos,
                 req.shared_ssbos,
                 req.storage_images,
@@ -15778,6 +15957,8 @@ impl Maxwell3dVkSession {
                 reusable_pool,
                 transient,
                 &mut self.resident_ssbos,
+                Some(&mut self.uniform_keep_cache),
+                Some(&mut self.desc_set_cache),
                 Some(&self.perf),
             )?
         } else {
@@ -15794,8 +15975,8 @@ impl Maxwell3dVkSession {
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
         {
-            let any_direct_tex_barrier = direct_tex_transitions.iter().any(|(key, _)| {
-                self.resident_surfaces.get(key).is_some_and(|entry| {
+            let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
+                self.resident_surfaces.get_by_handle(h).is_some_and(|entry| {
                     let target_layout = if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                     } else {
@@ -15894,10 +16075,10 @@ impl Maxwell3dVkSession {
             }
 
             // 1. Upload initial RT & ZETA pixels for misses.
-            for (key, buf, w, h) in rt_upload_bufs.iter().flatten() {
+            for &(h, buf, w, h_px) in rt_upload_bufs.iter().flatten() {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 cmd_resident_surface_barrier(
                     &dev,
@@ -15910,15 +16091,15 @@ impl Maxwell3dVkSession {
                 let copy = [vk::BufferImageCopy::default()
                     .image_subresource(COLOR_LAYERS)
                     .image_extent(vk::Extent3D {
-                        width: *w,
-                        height: *h,
+                        width: w,
+                        height: h_px,
                         depth: 1,
                     })];
                 // SAFETY: `buf` holds full image bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
                 unsafe {
                     dev.cmd_copy_buffer_to_image(
                         cb,
-                        *buf,
+                        buf,
                         entry.image,
                         Lay::TRANSFER_DST_OPTIMAL,
                         &copy,
@@ -15926,10 +16107,10 @@ impl Maxwell3dVkSession {
                 }
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
-            if let Some((ref key, d_buf, s_buf, w, h)) = zeta_upload_bufs {
+            if let Some((h, d_buf, s_buf, w, h_px)) = zeta_upload_bufs {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
                     vk::ImageAspectFlags::DEPTH
@@ -15949,7 +16130,7 @@ impl Maxwell3dVkSession {
                         .image_subresource(DEPTH_LAYERS)
                         .image_extent(vk::Extent3D {
                             width: w,
-                            height: h,
+                            height: h_px,
                             depth: 1,
                         })];
                     // SAFETY: `buf` holds depth bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
@@ -15970,7 +16151,7 @@ impl Maxwell3dVkSession {
                         .image_subresource(STENCIL_LAYERS)
                         .image_extent(vk::Extent3D {
                             width: w,
-                            height: h,
+                            height: h_px,
                             depth: 1,
                         })];
                     // SAFETY: `buf` holds stencil bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
@@ -15988,17 +16169,17 @@ impl Maxwell3dVkSession {
             }
 
             // 1b. Upload initial resident storage image pixels for misses and transition to GENERAL.
-            for (key, buf, w, h, d, layers) in &rsi_upload_bufs {
+            for &(h, buf, w, h_px, d, layers) in &rsi_upload_bufs {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 cmd_resident_surface_barrier_layers(
                     &dev,
                     cb,
                     entry.image,
                     vk::ImageAspectFlags::COLOR,
-                    *layers,
+                    layers,
                     entry.current_layout,
                     Lay::TRANSFER_DST_OPTIMAL,
                 );
@@ -16007,18 +16188,18 @@ impl Maxwell3dVkSession {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: 0,
                         base_array_layer: 0,
-                        layer_count: *layers,
+                        layer_count: layers,
                     })
                     .image_extent(vk::Extent3D {
-                        width: *w,
-                        height: *h,
-                        depth: *d,
+                        width: w,
+                        height: h_px,
+                        depth: d,
                     })];
                 // SAFETY: `buf` holds all layer bytes and `entry.image` is `TRANSFER_DST_OPTIMAL`.
                 unsafe {
                     dev.cmd_copy_buffer_to_image(
                         cb,
-                        *buf,
+                        buf,
                         entry.image,
                         Lay::TRANSFER_DST_OPTIMAL,
                         &copy,
@@ -16026,10 +16207,10 @@ impl Maxwell3dVkSession {
                 }
                 entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
             }
-            for rsi in &req.resident_storage_images {
+            for &h in &rsi_handles {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(&rsi.key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 cmd_resident_surface_barrier_layers(
                     &dev,
@@ -16048,16 +16229,16 @@ impl Maxwell3dVkSession {
             Self::record_fused_tex_uploads(&dev, cb, &tex_uploads, transient)?;
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
-            for (key, fb_img, aspect_all, w, h, old_fb_layout, target_layout) in &feedback_copies {
+            for &(h, fb_img, aspect_all, w, h_px, old_fb_layout, target_layout) in &feedback_copies {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 cmd_resident_surface_barrier(
                     &dev,
                     cb,
                     entry.image,
-                    *aspect_all,
+                    aspect_all,
                     entry.current_layout,
                     Lay::TRANSFER_SRC_OPTIMAL,
                 );
@@ -16065,13 +16246,13 @@ impl Maxwell3dVkSession {
                 cmd_resident_surface_barrier(
                     &dev,
                     cb,
-                    *fb_img,
-                    *aspect_all,
-                    *old_fb_layout,
+                    fb_img,
+                    aspect_all,
+                    old_fb_layout,
                     Lay::TRANSFER_DST_OPTIMAL,
                 );
                 let sub = vk::ImageSubresourceLayers {
-                    aspect_mask: *aspect_all,
+                    aspect_mask: aspect_all,
                     mip_level: 0,
                     base_array_layer: 0,
                     layer_count: 1,
@@ -16080,8 +16261,8 @@ impl Maxwell3dVkSession {
                     .src_subresource(sub)
                     .dst_subresource(sub)
                     .extent(vk::Extent3D {
-                        width: *w,
-                        height: *h,
+                        width: w,
+                        height: h_px,
                         depth: 1,
                     })];
                 // SAFETY: `entry.image` is `TRANSFER_SRC_OPTIMAL`, `fb_img` is `TRANSFER_DST_OPTIMAL`, matching format/extent.
@@ -16090,7 +16271,7 @@ impl Maxwell3dVkSession {
                         cb,
                         entry.image,
                         Lay::TRANSFER_SRC_OPTIMAL,
-                        *fb_img,
+                        fb_img,
                         Lay::TRANSFER_DST_OPTIMAL,
                         &region,
                     );
@@ -16098,10 +16279,10 @@ impl Maxwell3dVkSession {
                 cmd_resident_surface_barrier(
                     &dev,
                     cb,
-                    *fb_img,
-                    *aspect_all,
+                    fb_img,
+                    aspect_all,
                     Lay::TRANSFER_DST_OPTIMAL,
-                    *target_layout,
+                    target_layout,
                 );
             }
             for (
@@ -16193,10 +16374,10 @@ impl Maxwell3dVkSession {
                     *target_layout,
                 );
             }
-            for (key, aspect_all) in &direct_tex_transitions {
+            for &(h, aspect_all) in &direct_tex_transitions {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 let target_layout = if entry.key.is_depth_stencil {
                     Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -16208,7 +16389,7 @@ impl Maxwell3dVkSession {
                         &dev,
                         cb,
                         entry.image,
-                        *aspect_all,
+                        aspect_all,
                         entry.key.array_layers.max(1),
                         entry.current_layout,
                         target_layout,
@@ -16229,12 +16410,13 @@ impl Maxwell3dVkSession {
                 let mut render_w = u32::MAX;
                 let mut render_h = u32::MAX;
                 let mut all_layouts_ready = true;
-                for rt in &req.rts {
+                for (i, rt) in req.rts.iter().enumerate() {
                     render_w = render_w.min(rt.key.width);
                     render_h = render_h.min(rt.key.height);
+                    let h = rt_handles[i].ok_or_else(finished_err)?;
                     let entry = self
                         .resident_surfaces
-                        .get_mut(&rt.key)
+                        .get_mut_by_handle(h)
                         .ok_or_else(finished_err)?;
                     let view = entry.get_or_create_view(
                         &dev,
@@ -16280,9 +16462,10 @@ impl Maxwell3dVkSession {
                     if let Some(ref z) = req.zeta {
                         render_w = render_w.min(z.key.width);
                         render_h = render_h.min(z.key.height);
+                        let h = zeta_handle.ok_or_else(finished_err)?;
                         let entry = self
                             .resident_surfaces
-                            .get_mut(&z.key)
+                            .get_mut_by_handle(h)
                             .ok_or_else(finished_err)?;
                         let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
                             vk::ImageAspectFlags::DEPTH
@@ -16298,8 +16481,11 @@ impl Maxwell3dVkSession {
                                 vk::ImageViewType::TYPE_2D,
                             ),
                         )?;
-                        let zeta_read_only = !(req.desc.depth_state.write_enable
-                            || req.desc.stencil_state.enable);
+                        let zeta_writes = req.desc.depth_state.write_enable
+                            || (req.desc.stencil_state.enable
+                                && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
+                                    || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
+                        let zeta_read_only = !zeta_writes;
                         let zeta_layout = if zeta_read_only {
                             Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                         } else {
@@ -16395,10 +16581,10 @@ impl Maxwell3dVkSession {
                     && all_layouts_ready;
                 if !reuse_pass {
                     self.end_active_render_pass(&dev, cb);
-                    for rt in &req.rts {
+                    for &h in rt_handles.iter().flatten() {
                         let entry = self
                             .resident_surfaces
-                            .get_mut(&rt.key)
+                            .get_mut_by_handle(h)
                             .ok_or_else(finished_err)?;
                         cmd_resident_surface_barrier(
                             &dev,
@@ -16423,11 +16609,11 @@ impl Maxwell3dVkSession {
                             t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
                         }
                     }
-                    if let Some(ref z) = req.zeta {
+                    if let Some(h) = zeta_handle {
                         if let Some((aspect, zeta_read_only, zeta_layout)) = zeta_barrier_info {
                             let entry = self
                                 .resident_surfaces
-                                .get_mut(&z.key)
+                                .get_mut_by_handle(h)
                                 .ok_or_else(finished_err)?;
                             if !zeta_read_only || entry.current_layout != zeta_layout {
                                 cmd_resident_surface_barrier(
@@ -16481,29 +16667,64 @@ impl Maxwell3dVkSession {
                     self.bound_graphics_pipeline = p.pipeline;
                     transient.retained_pipelines.push(Arc::clone(p));
                 }
-                // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
-                unsafe { dev.cmd_set_viewport(cb, 0, &[eff_vp]) };
-                // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
-                unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
-                // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
-                unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
-                // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
-                unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+                let vp_bits = [
+                    eff_vp.x.to_bits(),
+                    eff_vp.y.to_bits(),
+                    eff_vp.width.to_bits(),
+                    eff_vp.height.to_bits(),
+                    eff_vp.min_depth.to_bits(),
+                    eff_vp.max_depth.to_bits(),
+                ];
+                if self.bound_viewport != Some(vp_bits) {
+                    // SAFETY: `cb` is recording and pipeline enables `DynamicState::VIEWPORT`.
+                    unsafe { dev.cmd_set_viewport(cb, 0, &[eff_vp]) };
+                    self.bound_viewport = Some(vp_bits);
+                }
+                if self.bound_scissor != Some(vk_sc) {
+                    // SAFETY: `cb` is recording and pipeline enables `DynamicState::SCISSOR`.
+                    unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
+                    self.bound_scissor = Some(vk_sc);
+                }
+                let bc_bits = [
+                    self.blend_constants[0].to_bits(),
+                    self.blend_constants[1].to_bits(),
+                    self.blend_constants[2].to_bits(),
+                    self.blend_constants[3].to_bits(),
+                ];
+                if self.bound_blend_constants != Some(bc_bits) {
+                    // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
+                    unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
+                    self.bound_blend_constants = Some(bc_bits);
+                }
+                let db_bits = [
+                    depth_bias.0.to_bits(),
+                    depth_bias.1.to_bits(),
+                    depth_bias.2.to_bits(),
+                ];
+                if self.bound_depth_bias != Some(db_bits) {
+                    // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+                    unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+                    self.bound_depth_bias = Some(db_bits);
+                }
                 if let Some(set) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {
                         self.bound_heap_set =
                             (vk::PipelineLayout::null(), vk::DescriptorSet::null());
                     }
-                    // SAFETY: `set` was allocated from `transient.desc_pool` matching `p.pipeline_layout`.
-                    unsafe {
-                        dev.cmd_bind_descriptor_sets(
-                            cb,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            p.pipeline_layout,
-                            0,
-                            &[set],
-                            &[],
-                        );
+                    let want_set0 = (p.pipeline_layout, set);
+                    if self.bound_set0 != want_set0 {
+                        // SAFETY: `set` was allocated from `transient.desc_pool` / `reusable_desc_pool` matching `p.pipeline_layout`.
+                        unsafe {
+                            dev.cmd_bind_descriptor_sets(
+                                cb,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                p.pipeline_layout,
+                                0,
+                                &[set],
+                                &[],
+                            );
+                        }
+                        self.bound_set0 = want_set0;
                     }
                 }
                 if p.uses_bindless_heap()
@@ -16511,11 +16732,23 @@ impl Maxwell3dVkSession {
                 {
                     let want = (p.pipeline_layout, heap.set);
                     if self.bound_heap_set != want {
+                        if self.bound_set0.0 != p.pipeline_layout {
+                            self.bound_set0 =
+                                (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                        }
                         bind_bindless_heap(&dev, cb, p, Some(heap));
                         self.bound_heap_set = want;
                     }
                 }
                 for &(binding, buf, offset, size_bytes) in &transient.vbs {
+                    let b_idx = usize::try_from(binding).unwrap_or(usize::MAX);
+                    if b_idx < self.bound_vbs.len() {
+                        let want_vb = (buf, offset, size_bytes);
+                        if self.bound_vbs[b_idx] == Some(want_vb) {
+                            continue;
+                        }
+                        self.bound_vbs[b_idx] = Some(want_vb);
+                    }
                     // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
                     unsafe {
                         dev.cmd_bind_vertex_buffers2(
@@ -16528,7 +16761,7 @@ impl Maxwell3dVkSession {
                         );
                     }
                 }
-                record_draw_invocation(&dev, cb, req.kind, transient)?;
+                record_draw_invocation_cached(&dev, cb, req.kind, transient, Some(&mut self.bound_ib))?;
                 let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
                     || transient.storage_images.iter().any(|s| s.writable);
                 if has_writable_draw_res {
@@ -16615,10 +16848,10 @@ impl Maxwell3dVkSession {
         let mut any_newly_dirty = false;
         let mut rt_ids = Vec::with_capacity(req.rts.len());
         if !zero_draw && !req.desc.rasterizer_state.rasterizer_discard_enable {
-            for rt in &req.rts {
+            for &h in rt_handles.iter().flatten() {
                 let entry = self
                     .resident_surfaces
-                    .get_mut(&rt.key)
+                    .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
                 let newly_dirty = !entry.dirty_on_gpu;
                 entry.dirty_on_gpu = true;
@@ -16628,14 +16861,18 @@ impl Maxwell3dVkSession {
             }
         }
 
-        let zeta_id = if let Some(ref z) = req.zeta
+        let zeta_writes = req.desc.depth_state.write_enable
+            || (req.desc.stencil_state.enable
+                && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
+                    || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
+        let zeta_id = if let Some(h) = zeta_handle
             && !zero_draw
             && !req.desc.rasterizer_state.rasterizer_discard_enable
-            && (req.desc.depth_state.write_enable || req.desc.stencil_state.enable)
+            && zeta_writes
         {
             let entry = self
                 .resident_surfaces
-                .get_mut(&z.key)
+                .get_mut_by_handle(h)
                 .ok_or_else(finished_err)?;
             let newly_dirty = !entry.dirty_on_gpu;
             entry.dirty_on_gpu = true;
@@ -16647,11 +16884,11 @@ impl Maxwell3dVkSession {
         };
         let mut storage_img_ids = Vec::with_capacity(req.resident_storage_images.len());
         if !zero_draw {
-            for rsi in &req.resident_storage_images {
+            for (rsi, &h) in req.resident_storage_images.iter().zip(rsi_handles.iter()) {
                 if rsi.writable {
                     let entry = self
                         .resident_surfaces
-                        .get_mut(&rsi.key)
+                        .get_mut_by_handle(h)
                         .ok_or_else(finished_err)?;
                     let newly_dirty = !entry.dirty_on_gpu;
                     entry.dirty_on_gpu = true;
@@ -16912,7 +17149,7 @@ impl Maxwell3dVkSession {
                     sample_count: vk::SampleCountFlags::TYPE_1,
                     image: img,
                     memory: mem,
-                    views: HashMap::new(),
+                    views: FxHashMap::default(),
                 }
             };
             let vk_img = pooled.image;
@@ -17585,7 +17822,7 @@ impl Maxwell3dVkSession {
                     sample_count: vk::SampleCountFlags::TYPE_1,
                     image: mc_img,
                     memory: mc_mem,
-                    views: HashMap::new(),
+                    views: FxHashMap::default(),
                 }
             };
             self.mip_chain_cache.insert(

@@ -6,7 +6,8 @@
 //! to guest GPU memory with fail-closed validation.
 
 use crate::maxwell_3d_sink::SsboBytes;
-use std::collections::{BTreeMap, HashMap};
+use crate::resident_surfaces::FxHashMap;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -2666,7 +2667,7 @@ struct ComputeWorker {
     ctx: VkHeadlessContext,
     min_ssbo_offset_align: u64,
     timeline_value: u64,
-    pipelines: HashMap<ComputePipelineKey, CachedComputePipeline>,
+    pipelines: FxHashMap<ComputePipelineKey, CachedComputePipeline>,
     pipelines_cached: Arc<AtomicU64>,
     ubo_pool: Vec<VkBufferEntry>,
     ssbo_upload_pool: Vec<VkBufferEntry>,
@@ -4138,7 +4139,7 @@ pub struct VkKeplerComputeSink {
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     translation_cache:
-        HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, CachedComputeTranslation)>,
+        FxHashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, CachedComputeTranslation)>,
     translation_cache_seq: u64,
     translation_cache_hits: u64,
     translation_cache_misses: u64,
@@ -4202,7 +4203,7 @@ impl VkKeplerComputeSink {
             shader_bytecode_cache: ShaderBytecodeCache::default(),
             null_texture_bindings: 0,
             zero_cbuf_bindings: 0,
-            translation_cache: HashMap::new(),
+            translation_cache: FxHashMap::default(),
             translation_cache_seq: 0,
             translation_cache_hits: 0,
             translation_cache_misses: 0,
@@ -4717,7 +4718,7 @@ error={err_msg}
                         ctx,
                         min_ssbo_offset_align,
                         timeline_value: 0,
-                        pipelines: HashMap::new(),
+                        pipelines: FxHashMap::default(),
                         pipelines_cached,
                         ubo_pool: Vec::new(),
                         ssbo_upload_pool: Vec::new(),

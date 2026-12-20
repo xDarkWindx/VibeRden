@@ -1668,21 +1668,40 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         gpu_va: GpuVAddr,
         len: ByteLen,
     ) -> Result<Option<Vec<(PageIndex, ContentEpoch)>>, GpuExecError> {
-        let Some(primary) = self.guards.first() else {
+        if self.guards.is_empty() {
             return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
-        };
+        }
         if len.is_zero() {
             return Ok(Some(Vec::new()));
         }
-        let mut raw_ranges = Vec::new();
-        self.resolve_backing_ranges(gpu_va, len.get(), &mut raw_ranges)?;
-        let phys_ranges: Vec<(GuestPAddr, ByteLen)> = raw_ranges
-            .into_iter()
-            .map(|(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len)))
-            .collect();
+        let mut scratch = self.scratch.borrow_mut();
+        let CliBusScratch {
+            phys_ranges,
+            phys_segs,
+            epoch_ranges,
+            tlb,
+        } = &mut *scratch;
+        phys_ranges.clear();
+        resolve_backing_ranges_cached(
+            &self.guards,
+            self.as_space,
+            gpu_va,
+            len.get(),
+            phys_segs,
+            tlb,
+            phys_ranges,
+        )?;
+        epoch_ranges.clear();
+        epoch_ranges.reserve(phys_ranges.len());
+        for &(start, run_len) in phys_ranges.iter() {
+            epoch_ranges.push((GuestPAddr::new(start), ByteLen::new(run_len)));
+        }
+        let Some(primary) = self.guards.first() else {
+            return Err(GpuExecError::UnmappedGpuVa { gpu_va, len });
+        };
         match primary
             .host()
-            .arm_ro_and_snapshot_physical_pages(&phys_ranges)
+            .arm_ro_and_snapshot_physical_pages(epoch_ranges)
         {
             Ok(stamps) => Ok(Some(stamps)),
             Err(_) => Ok(None),

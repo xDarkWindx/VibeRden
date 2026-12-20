@@ -10140,6 +10140,7 @@ pub struct VkMaxwell3dSink {
     device_caps_synced: bool,
     synced_device_caps: Arc<Mutex<Option<ShaderDeviceCaps>>>,
     synced_compute_limits: Arc<Mutex<Option<crate::kepler_compute_sink::ComputeDeviceLimits>>>,
+    cached_compute_limits: Option<crate::kepler_compute_sink::ComputeDeviceLimits>,
     worker: Option<WorkerHandle>,
     pipelines_evicted: Arc<AtomicU64>,
     pipeline_cache_loaded: Arc<AtomicU64>,
@@ -10247,9 +10248,11 @@ pub struct VkMaxwell3dSink {
     scratch_active_write_ranges: Vec<(u64, u64)>,
     scratch_res_tex_bindings: Vec<(ResidentTexBinding, bool)>,
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
+    scratch_ssbo_acc: StageSsboAcc,
+    scratch_ssbo_owners: Vec<SsboRangeOwner>,
     rt_zeta_memo: Vec<RtZetaMemo>,
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
-    draw_shaders_cache: FxHashMap<(u64, u64, u32), LastDrawShadersCache>,
+    draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, (u64, u64)>,
     local_dirty_ssbo_gen: u64,
@@ -10467,6 +10470,9 @@ fn phys_len_ranges_overlap_end_ranges(
 
 /// Validates that the worker's currently-synced bindless heap still matches the guest TIC/TSC
 /// pools and texture backing epochs so subsequent bindless draws skip re-walking all TIC slots.
+const HEAP_SLOT_BITSET_WORDS: usize =
+    (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
+
 struct CachedBindlessHeapState {
     header_pool: Maxwell3dDescriptorPool,
     sampler_pool: Maxwell3dDescriptorPool,
@@ -10508,6 +10514,9 @@ struct CachedBindlessHeapState {
     tsc_words: Vec<[u32; 8]>,
     texture_count: u64,
     skipped: u64,
+    /// Reusable bitsets avoiding 4 KiB stack memsets on every `check_cache` hit.
+    scratch_changed_tic_bits: Box<[u64; HEAP_SLOT_BITSET_WORDS]>,
+    scratch_resolved_slot_bits: Box<[u64; HEAP_SLOT_BITSET_WORDS]>,
 }
 
 fn match_candidate_against_snapshot(
@@ -10691,12 +10700,9 @@ impl CachedBindlessHeapState {
                 &mut inval_phys,
             );
         const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
-        const HEAP_SLOT_BITSET_WORDS: usize =
-            (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
         let cur_global = bus.global_write_epoch();
         let cur_armed = bus.armed_invalidation_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
-        let mut changed_tic_bits = [0u64; HEAP_SLOT_BITSET_WORDS];
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
         let mut new_tic_words: Option<Vec<[u32; 8]>> = None;
         let mut new_tsc_words: Option<Vec<[u32; 8]>> = None;
@@ -10713,6 +10719,14 @@ impl CachedBindlessHeapState {
                 true
             }
         };
+        let clear_slot_bits_from_tics =
+            |bits: &mut [u64; HEAP_SLOT_BITSET_WORDS], tics: &[(u32, [u32; 8])]| {
+                for &(slot, _) in tics {
+                    if let Some(word) = bits.get_mut((slot >> 6) as usize) {
+                        *word = 0;
+                    }
+                }
+            };
         let static_unchanged = if !mapping_changed
             && ((self.armed_invalidation_epoch.is_some()
                 && cur_armed == self.armed_invalidation_epoch)
@@ -10763,7 +10777,10 @@ impl CachedBindlessHeapState {
                             {
                                 if old_w != new_w {
                                     if let Ok(slot) = u32::try_from(idx) {
-                                        let _ = mark_changed_tic(&mut changed_tic_bits, slot);
+                                        let _ = mark_changed_tic(
+                                            &mut self.scratch_changed_tic_bits,
+                                            slot,
+                                        );
                                         changed_tics.push((slot, new_w));
                                     }
                                     if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
@@ -10773,6 +10790,10 @@ impl CachedBindlessHeapState {
                                 }
                             }
                             if !can_patch {
+                                clear_slot_bits_from_tics(
+                                    &mut self.scratch_changed_tic_bits,
+                                    &changed_tics,
+                                );
                                 return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                             }
                             if changed_tics.is_empty() {
@@ -10859,6 +10880,10 @@ impl CachedBindlessHeapState {
                                 }
                             }
                             if !can_patch {
+                                clear_slot_bits_from_tics(
+                                    &mut self.scratch_changed_tic_bits,
+                                    &changed_tics,
+                                );
                                 return HeapCacheOutcome::Miss(HeapMissReason::TicTsc);
                             }
                             if changed_tscs.is_empty() {
@@ -10925,14 +10950,22 @@ impl CachedBindlessHeapState {
                                 .unwrap_or(&self.tic_words)
                                 .get(usize::try_from(slot).unwrap_or(usize::MAX))
                             {
-                                if mark_changed_tic(&mut changed_tic_bits, slot) {
+                                if mark_changed_tic(&mut self.scratch_changed_tic_bits, slot) {
                                     changed_tics.push((slot, words));
                                 }
                                 if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                    clear_slot_bits_from_tics(
+                                        &mut self.scratch_changed_tic_bits,
+                                        &changed_tics,
+                                    );
                                     return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                                 }
                                 invalidated_watch_indices.push(w_idx);
                             } else {
+                                clear_slot_bits_from_tics(
+                                    &mut self.scratch_changed_tic_bits,
+                                    &changed_tics,
+                                );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                         }
@@ -10962,14 +10995,22 @@ impl CachedBindlessHeapState {
                             .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                         {
                             let s = *slot;
-                            if mark_changed_tic(&mut changed_tic_bits, s) {
+                            if mark_changed_tic(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
                             }
                             if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                clear_slot_bits_from_tics(
+                                    &mut self.scratch_changed_tic_bits,
+                                    &changed_tics,
+                                );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
                         } else {
+                            clear_slot_bits_from_tics(
+                                &mut self.scratch_changed_tic_bits,
+                                &changed_tics,
+                            );
                             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                         }
                     }
@@ -10997,14 +11038,22 @@ impl CachedBindlessHeapState {
                             .get(usize::try_from(*slot).unwrap_or(usize::MAX))
                         {
                             let s = *slot;
-                            if mark_changed_tic(&mut changed_tic_bits, s) {
+                            if mark_changed_tic(&mut self.scratch_changed_tic_bits, s) {
                                 changed_tics.push((s, words));
                             }
                             if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                clear_slot_bits_from_tics(
+                                    &mut self.scratch_changed_tic_bits,
+                                    &changed_tics,
+                                );
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
                         } else {
+                            clear_slot_bits_from_tics(
+                                &mut self.scratch_changed_tic_bits,
+                                &changed_tics,
+                            );
                             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                         }
                     }
@@ -11138,7 +11187,6 @@ impl CachedBindlessHeapState {
             // resident surface slots in O(resident_surfaces) instead of walking the full TIC pool.
             let mut new_resident_slots: Vec<CachedHeapResidentSlot> =
                 Vec::with_capacity(self.resident_slots.len());
-            let mut resolved_slot_bits = [0u64; HEAP_SLOT_BITSET_WORDS];
             let has_slot_bit = |bits: &[u64; HEAP_SLOT_BITSET_WORDS], slot: u32| -> bool {
                 bits.get((slot >> 6) as usize)
                     .is_some_and(|w| (*w & (1u64 << (slot & 63))) != 0)
@@ -11156,7 +11204,7 @@ impl CachedBindlessHeapState {
                     let Some(cand) = self.resident_candidates.get(cand_idx) else {
                         continue;
                     };
-                    if has_slot_bit(&resolved_slot_bits, cand.slot) {
+                    if has_slot_bit(&self.scratch_resolved_slot_bits, cand.slot) {
                         continue;
                     }
                     match match_candidate_against_snapshot(cand, snap, bus) {
@@ -11164,7 +11212,8 @@ impl CachedBindlessHeapState {
                             if !snap.dirty_on_gpu {
                                 new_all_resident_dirty = false;
                             }
-                            let _ = mark_changed_tic(&mut resolved_slot_bits, res_slot.slot);
+                            let _ =
+                                mark_changed_tic(&mut self.scratch_resolved_slot_bits, res_slot.slot);
                             new_resident_slots.push(res_slot);
                         }
                         Some(None) => {
@@ -11180,8 +11229,8 @@ impl CachedBindlessHeapState {
             let cur_tic_words = new_tic_words.as_ref().unwrap_or(&self.tic_words);
             let mut evicted_ok = true;
             for old in &self.resident_slots {
-                if !has_slot_bit(&resolved_slot_bits, old.slot)
-                    && mark_changed_tic(&mut changed_tic_bits, old.slot)
+                if !has_slot_bit(&self.scratch_resolved_slot_bits, old.slot)
+                    && mark_changed_tic(&mut self.scratch_changed_tic_bits, old.slot)
                 {
                     if let Some(&words) =
                         cur_tic_words.get(usize::try_from(old.slot).unwrap_or(usize::MAX))
@@ -11197,7 +11246,16 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
+            for r in &new_resident_slots {
+                if let Some(word) = self
+                    .scratch_resolved_slot_bits
+                    .get_mut((r.slot >> 6) as usize)
+                {
+                    *word = 0;
+                }
+            }
             if !evicted_ok {
+                clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
                 return HeapCacheOutcome::Miss(if self.topology_epoch != topology_epoch {
                     HeapMissReason::MirrorTopo
                 } else {
@@ -11289,6 +11347,7 @@ impl CachedBindlessHeapState {
                 }
             })
             .collect();
+        clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
         if !changed_tics.is_empty() || !changed_tscs.is_empty() {
             return HeapCacheOutcome::IncrementalPatch(HeapIncrementalPatch {
                 changed_tics,
@@ -12793,6 +12852,7 @@ impl VkMaxwell3dSink {
             device_caps_synced: false,
             synced_device_caps: Arc::new(Mutex::new(None)),
             synced_compute_limits: Arc::new(Mutex::new(None)),
+            cached_compute_limits: None,
             worker: None,
             pipelines_evicted: Arc::new(AtomicU64::new(0)),
             pipeline_cache_loaded: Arc::new(AtomicU64::new(0)),
@@ -12902,6 +12962,8 @@ impl VkMaxwell3dSink {
             scratch_active_write_ranges: Vec::new(),
             scratch_res_tex_bindings: Vec::new(),
             scratch_res_tex_ranges: Vec::new(),
+            scratch_ssbo_acc: StageSsboAcc::default(),
+            scratch_ssbo_owners: Vec::new(),
             rt_zeta_memo: Vec::new(),
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
             draw_shaders_cache: FxHashMap::default(),
@@ -13022,14 +13084,27 @@ impl VkMaxwell3dSink {
         ) {
             return Ok(false);
         }
-        let target = self.compute_dummy_target.clone();
-        self.sync_device_caps(&target)?;
-        let synced_cl = self
-            .synced_compute_limits
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or_default();
+        if !self.device_caps_synced {
+            let sync_target = self.compute_dummy_target.clone();
+            self.sync_device_caps(&sync_target)?;
+        }
+        let synced_cl = match self.cached_compute_limits {
+            Some(cl) => cl,
+            None => {
+                let cl_opt = *self
+                    .synced_compute_limits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(cl) = cl_opt {
+                    self.cached_compute_limits = Some(cl);
+                    cl
+                } else {
+                    Default::default()
+                }
+            }
+        };
         compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
+        let target = self.compute_dummy_target.clone();
 
         let timers_enabled = self.perf.timing_enabled();
         let (code, code_hash, isa, tr) =
@@ -14977,7 +15052,11 @@ impl VkMaxwell3dSink {
             .device_caps
             .effective_ssbo_offset_align();
         let t_ssbo = self.perf.start_timer();
-        let res = fetch_all_draw_ssbos_recorded(
+        let mut acc = std::mem::take(&mut self.scratch_ssbo_acc);
+        acc.clear();
+        let mut owners = std::mem::take(&mut self.scratch_ssbo_owners);
+        owners.clear();
+        let res = fetch_all_draw_ssbos_recorded_into(
             vs_ssbos,
             fs_ssbos,
             cbufs,
@@ -14990,9 +15069,25 @@ impl VkMaxwell3dSink {
             Some(&mut self.ssbo_content_cache),
             Some(&self.dirty_surfaces),
             Some(&self.perf),
+            acc,
+            owners,
         );
         Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
         res
+    }
+
+    #[inline]
+    fn recycle_fetched_ssbos(&mut self, mut fetched: FetchedDrawSsbos) {
+        fetched.slices.clear();
+        fetched.ranges.clear();
+        fetched.range_min_ends.clear();
+        fetched.writebacks.clear();
+        fetched.range_owners.clear();
+        self.scratch_ssbo_acc.slices = fetched.slices;
+        self.scratch_ssbo_acc.ranges = fetched.ranges;
+        self.scratch_ssbo_acc.min_ends = fetched.range_min_ends;
+        self.scratch_ssbo_acc.writebacks = fetched.writebacks;
+        self.scratch_ssbo_owners = fetched.range_owners;
     }
 
     /// Number of times raw-pointer SSBO probing hit the 16 MiB [`MAX_SSBO_BIND_RANGE`] cap (`#249 [B1]`).
@@ -16931,6 +17026,10 @@ pub(crate) struct SsboContentCache {
     hits: u64,
     misses: u64,
     pending_updates: Vec<ResidentSsboUpdate>,
+    scratch_dirty_pages: Vec<PageIndex>,
+    scratch_spans: Vec<(usize, usize)>,
+    scratch_new_stamps: Vec<(PageIndex, ContentEpoch)>,
+    scratch_phys_runs: Vec<(u64, u64)>,
 }
 
 struct SsboContentEntry {
@@ -16944,7 +17043,11 @@ struct SsboContentEntry {
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     region_epochs: RegionEpochs,
+    armed_invalidation_epoch: Option<u64>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
+    /// Lazily populated `(paddr_start, run_len, va_off)` sorted by `paddr_start` for O(K log R)
+    /// dirty-page-to-VA span conversion without walking all 4 KiB pages on every refresh.
+    phys_runs_by_pa: Vec<(u64, u64, u64)>,
     last_used: u64,
 }
 
@@ -16971,6 +17074,10 @@ impl Default for SsboContentCache {
             hits: 0,
             misses: 0,
             pending_updates: Vec::new(),
+            scratch_dirty_pages: Vec::new(),
+            scratch_spans: Vec::new(),
+            scratch_new_stamps: Vec::new(),
+            scratch_phys_runs: Vec::new(),
         }
     }
 }
@@ -16999,6 +17106,7 @@ impl SsboContentCache {
             return None;
         }
         entry.gpu_dirty = true;
+        entry.armed_invalidation_epoch = None;
         u64::try_from(entry.byte_len).ok()
     }
 
@@ -17140,6 +17248,7 @@ impl SsboContentCache {
             if let Some(entry) = self.entries.get_mut(&entry_base) {
                 entry.gpu_dirty = false;
                 entry.region_epochs = RegionEpochs::None;
+                entry.armed_invalidation_epoch = None;
             }
         }
     }
@@ -17157,6 +17266,7 @@ impl SsboContentCache {
         };
         entry.gpu_dirty = false;
         entry.region_epochs = RegionEpochs::None;
+        entry.armed_invalidation_epoch = None;
         if spans.is_empty() {
             return Ok(());
         }
@@ -17321,6 +17431,7 @@ impl SsboContentCache {
                 // physical pages or tail boundary: keep the resident VkBuffer and epochs alive.
                 entry.gmmu_mapping_gen = cur_gmmu;
                 entry.host_mapping_epoch = cur_host;
+                entry.phys_runs_by_pa.clear();
                 same_gmmu = true;
                 same_host = true;
             }
@@ -17339,7 +17450,15 @@ impl SsboContentCache {
                 self.flush_pending_cpu_overlays_for(cid);
                 return Ok((ssbo_bytes, cap_hit));
             }
-            if same_gmmu && same_host && entry.region_epochs.is_valid(bus) {
+            let cur_armed = bus.armed_invalidation_epoch();
+            let armed_fast_hit = same_gmmu
+                && same_host
+                && entry.armed_invalidation_epoch.is_some()
+                && cur_armed == entry.armed_invalidation_epoch;
+            if armed_fast_hit || (same_gmmu && same_host && entry.region_epochs.is_valid(bus)) {
+                if !armed_fast_hit && entry.armed_invalidation_epoch.is_some() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
                 if need_host_cached && !entry.host_cached {
                     let upload_bytes = if let Some(ref arc) = entry.bytes {
                         Arc::clone(arc)
@@ -17407,7 +17526,8 @@ impl SsboContentCache {
                         RegionEpochs::None
                     }
                 };
-                let mut dirty_pages = Vec::new();
+                let mut dirty_pages = std::mem::take(&mut self.scratch_dirty_pages);
+                dirty_pages.clear();
                 let found_ok = if let Some(n_dirty) = dirty_reg_count {
                     let mut ok = true;
                     for &reg in &dirty_regs[..n_dirty] {
@@ -17447,55 +17567,101 @@ impl SsboContentCache {
                             entry.write_epoch = epoch;
                         }
                         entry.region_epochs = pre_regions;
+                        if entry.armed_invalidation_epoch.is_some() {
+                            entry.armed_invalidation_epoch = cur_armed;
+                        }
                         entry.last_used = seq;
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
                             p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                         }
-                        return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                        let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
+                        let out_cap = entry.cap_hit;
+                        self.scratch_dirty_pages = dirty_pages;
+                        return Ok((out_sb, out_cap));
                     }
                     // Incremental dirty-page refresh: when up to half the pages in a large
                     // SSBO window changed, re-arm and re-read ONLY those 4 KiB pages instead of
                     // copying, write-protecting, and reallocating the full 16 MiB range.
                     if dirty_pages.len().saturating_mul(2) <= entry.page_stamps.len() {
-                        let mut phys_runs = Vec::new();
-                        if bus
-                            .resolve_gpu_physical_ranges(base, len, &mut phys_runs)
-                            .is_ok()
-                            && !phys_runs.is_empty()
-                        {
-                            dirty_pages.sort_unstable();
-                            let mut spans: Vec<(usize, usize)> = Vec::new();
-                            let mut va_off: u64 = 0;
-                            for (paddr, run_len) in phys_runs {
-                                let mut rem = run_len;
-                                let mut cur_pa = paddr;
-                                while rem > 0 {
-                                    let page_end_rem = 0x1000u64.wrapping_sub(cur_pa & 0xFFF);
-                                    let step = rem.min(page_end_rem);
-                                    let page = PageIndex::new(cur_pa >> 12);
-                                    if dirty_pages.binary_search(&page).is_ok()
+                        if entry.phys_runs_by_pa.is_empty() {
+                            let mut phys_runs = std::mem::take(&mut self.scratch_phys_runs);
+                            phys_runs.clear();
+                            if bus
+                                .resolve_gpu_physical_ranges(base, len, &mut phys_runs)
+                                .is_ok()
+                                && !phys_runs.is_empty()
+                            {
+                                let mut va_off: u64 = 0;
+                                entry.phys_runs_by_pa.reserve(phys_runs.len());
+                                for &(paddr, run_len) in &phys_runs {
+                                    entry.phys_runs_by_pa.push((paddr, run_len, va_off));
+                                    va_off = va_off.saturating_add(run_len);
+                                }
+                                entry.phys_runs_by_pa.sort_unstable_by_key(|&(pa, _, _)| pa);
+                            }
+                            self.scratch_phys_runs = phys_runs;
+                        }
+                        if !entry.phys_runs_by_pa.is_empty() {
+                            let mut spans = std::mem::take(&mut self.scratch_spans);
+                            spans.clear();
+                            for &page in &dirty_pages {
+                                let pg_start = page.get().wrapping_shl(12);
+                                let pg_end = pg_start.saturating_add(0x1000);
+                                let mut ri = entry
+                                    .phys_runs_by_pa
+                                    .partition_point(|&(pa, rlen, _)| {
+                                        pa.saturating_add(rlen) <= pg_start
+                                    });
+                                while let Some(&(pa, rlen, va_base)) =
+                                    entry.phys_runs_by_pa.get(ri)
+                                {
+                                    if pa >= pg_end {
+                                        break;
+                                    }
+                                    let ov_start = pa.max(pg_start);
+                                    let ov_end = pa.saturating_add(rlen).min(pg_end);
+                                    if ov_start < ov_end
                                         && let (Ok(s), Ok(e)) = (
-                                            usize::try_from(va_off),
-                                            usize::try_from(va_off.saturating_add(step)),
+                                            usize::try_from(
+                                                va_base.saturating_add(ov_start.saturating_sub(pa)),
+                                            ),
+                                            usize::try_from(
+                                                va_base.saturating_add(ov_end.saturating_sub(pa)),
+                                            ),
                                         )
                                     {
-                                        if let Some(last) = spans.last_mut()
-                                            && last.1 == s
-                                        {
-                                            last.1 = e;
+                                        spans.push((s, e));
+                                    }
+                                    ri = ri.saturating_add(1);
+                                }
+                            }
+                            if spans.len() > 1 {
+                                spans.sort_unstable();
+                                let mut write_idx = 0usize;
+                                for read_idx in 1..spans.len() {
+                                    if let (Some(&(s, e)), Some(&(_, cur_end))) =
+                                        (spans.get(read_idx), spans.get(write_idx))
+                                    {
+                                        if s <= cur_end {
+                                            if let Some(slot) = spans.get_mut(write_idx) {
+                                                slot.1 = cur_end.max(e);
+                                            }
                                         } else {
-                                            spans.push((s, e));
+                                            write_idx = write_idx.saturating_add(1);
+                                            if let Some(slot) = spans.get_mut(write_idx) {
+                                                *slot = (s, e);
+                                            }
                                         }
                                     }
-                                    va_off = va_off.saturating_add(step);
-                                    cur_pa = cur_pa.saturating_add(step);
-                                    rem = rem.saturating_sub(step);
                                 }
+                                spans.truncate(write_idx.saturating_add(1));
                             }
                             if !spans.is_empty() {
                                 let mut ok = true;
-                                let mut new_stamps: Vec<(PageIndex, ContentEpoch)> = Vec::new();
+                                let pre_arm_armed = bus.armed_invalidation_epoch();
+                                let mut new_stamps = std::mem::take(&mut self.scratch_new_stamps);
+                                new_stamps.clear();
                                 for &(s, e) in &spans {
                                     let span_va = GpuVAddr::new(entry_base.saturating_add(s as u64));
                                     let span_len = ByteLen::new((e - s) as u64);
@@ -17557,7 +17723,7 @@ impl SsboContentCache {
                                     }
                                 }
                                 if ok {
-                                    for (pg, ep) in new_stamps {
+                                    for &(pg, ep) in &new_stamps {
                                         if let Ok(idx) = entry
                                             .page_stamps
                                             .binary_search_by_key(&pg, |&(p, _)| p)
@@ -17566,6 +17732,9 @@ impl SsboContentCache {
                                         }
                                     }
                                     entry.region_epochs = pre_patch_regions;
+                                    if entry.armed_invalidation_epoch.is_some() {
+                                        entry.armed_invalidation_epoch = pre_arm_armed;
+                                    }
                                     if entry.region_epochs.is_empty()
                                         && let Some(ep) = bus
                                             .region_write_epoch_for_gpu_range(base, len)
@@ -17598,14 +17767,20 @@ impl SsboContentCache {
                                     if let Some(p) = perf {
                                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    return Ok((
-                                        entry.to_ssbo_bytes(rel_off, avail_len),
-                                        entry.cap_hit,
-                                    ));
+                                    let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
+                                    let out_cap = entry.cap_hit;
+                                    self.scratch_new_stamps = new_stamps;
+                                    self.scratch_spans = spans;
+                                    self.scratch_dirty_pages = dirty_pages;
+                                    return Ok((out_sb, out_cap));
                                 }
+                                self.scratch_new_stamps = new_stamps;
                             }
+                            self.scratch_spans = spans;
                         }
-                    } else if let Ok(Some(new_stamps)) = bus.arm_ro_gpu_range(base, len) {
+                    } else if let Some(pre_bulk_armed) = Some(bus.armed_invalidation_epoch())
+                        && let Ok(Some(new_stamps)) = bus.arm_ro_gpu_range(base, len)
+                    {
                         // Bulk dirty (>50% of pages modified): refresh in-place into the existing
                         // `content_id` (`VkBuffer`) via `Patch` instead of evicting and reallocating
                         // a new `DEVICE_LOCAL` buffer (`vkAllocateMemory` + `vkFreeMemory` stall).
@@ -17616,6 +17791,7 @@ impl SsboContentCache {
                         if bus.read_gpu(base, &mut full_buf).is_ok() {
                             entry.page_stamps = new_stamps;
                             entry.region_epochs = pre_bulk_regions;
+                            entry.armed_invalidation_epoch = pre_bulk_armed;
                             if entry.region_epochs.is_empty()
                                 && let Some(ep) = bus
                                     .region_write_epoch_for_gpu_range(base, len)
@@ -17649,7 +17825,10 @@ impl SsboContentCache {
                             if let Some(p) = perf {
                                 p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                             }
-                            return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                            let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
+                            let out_cap = entry.cap_hit;
+                            self.scratch_dirty_pages = dirty_pages;
+                            return Ok((out_sb, out_cap));
                         }
                     }
                 } else if bus.validate_gpu_page_epochs_for_range(base, len, &entry.page_stamps) {
@@ -17672,13 +17851,20 @@ impl SsboContentCache {
                         entry.write_epoch = epoch;
                     }
                     entry.region_epochs = pre_regions;
+                    if entry.armed_invalidation_epoch.is_some() {
+                        entry.armed_invalidation_epoch = cur_armed;
+                    }
                     entry.last_used = seq;
                     self.hits = self.hits.saturating_add(1);
                     if let Some(p) = perf {
                         p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                     }
-                    return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                    let out_sb = entry.to_ssbo_bytes(rel_off, avail_len);
+                    let out_cap = entry.cap_hit;
+                    self.scratch_dirty_pages = dirty_pages;
+                    return Ok((out_sb, out_cap));
                 }
+                self.scratch_dirty_pages = dirty_pages;
             }
         }
         self.misses = self.misses.saturating_add(1);
@@ -17720,6 +17906,7 @@ impl SsboContentCache {
         } else {
             (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
         };
+        let pre_armed = bus.armed_invalidation_epoch();
         let stamps = match bus.arm_ro_gpu_range(base, len) {
             Ok(stamps) => stamps,
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
@@ -17821,7 +18008,9 @@ impl SsboContentCache {
                 gmmu_mapping_gen,
                 host_mapping_epoch: pre_host_epoch,
                 region_epochs: pre_region_epochs,
+                armed_invalidation_epoch: pre_armed,
                 page_stamps,
+                phys_runs_by_pa: Vec::new(),
                 last_used: seq,
             },
         );
@@ -18261,6 +18450,19 @@ pub(crate) struct StageSsboAcc {
     pub(crate) null_slices: Vec<(ShaderStage, u32, SsboBytes)>,
     pub(crate) any_cap_hit: bool,
     pub(crate) probed_bytes: u64,
+}
+
+impl StageSsboAcc {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.slices.clear();
+        self.writebacks.clear();
+        self.ranges.clear();
+        self.min_ends.clear();
+        self.null_slices.clear();
+        self.any_cap_hit = false;
+        self.probed_bytes = 0;
+    }
 }
 
 #[cfg(test)]
@@ -18758,8 +18960,18 @@ fn build_ssbo_clusters(acc: &StageSsboAcc) -> Vec<(u64, u64, bool, Vec<usize>)> 
 /// into shared-backing groups backed by a single `vk::Buffer` (`#286(a)`). Distinct GPU VAs that
 /// alias the same physical page are NOT merged here and remain rejected fail-closed by
 /// `reject_overlapping_writable_ssbos`.
+#[cfg(test)]
 fn coalesce_overlapping_va_ssbos(
+    acc: StageSsboAcc,
+    bus: &mut dyn GpuMemoryBus,
+    last_err: Option<&mut Option<String>>,
+) -> Result<FetchedDrawSsbos, GpuExecError> {
+    coalesce_overlapping_va_ssbos_into(acc, Vec::new(), bus, last_err)
+}
+
+fn coalesce_overlapping_va_ssbos_into(
     mut acc: StageSsboAcc,
+    mut out_owners: Vec<SsboRangeOwner>,
     bus: &mut dyn GpuMemoryBus,
     mut last_err: Option<&mut Option<String>>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
@@ -18767,7 +18979,8 @@ fn coalesce_overlapping_va_ssbos(
     // `any_writable == true`, so skip cluster building, BTreeMap, and intermediate Vec clones.
     if acc.writebacks.is_empty() && !acc.ranges.iter().any(|&(_, w)| w) {
         let n = acc.slices.len();
-        let mut out_owners = Vec::with_capacity(n);
+        out_owners.clear();
+        out_owners.reserve(n);
         for i in 0..n {
             out_owners.push(SsboRangeOwner::Slice(i));
             if let (Some((range, _)), Some(min_end)) =
@@ -18781,7 +18994,7 @@ fn coalesce_overlapping_va_ssbos(
         return Ok(FetchedDrawSsbos {
             slices: acc.slices,
             shared_groups: Vec::new(),
-            writebacks: Vec::new(),
+            writebacks: acc.writebacks,
             ranges: acc.ranges,
             range_min_ends: acc.min_ends,
             range_owners: out_owners,
@@ -18995,7 +19208,11 @@ fn trim_greedy_draw_ssbos_against_non_ssbos(
     clippy::too_many_arguments,
     reason = "fetches VS and FS SSBOs with optional Ampere inline root tables and alias tracking"
 )]
-fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses scratch StageSsboAcc and SsboRangeOwner buffers across draws"
+)]
+fn fetch_all_draw_ssbos_recorded_into<C: AsRef<[u8]>>(
     vs_ssbos: &[SsboBinding],
     fs_ssbos: &[SsboBinding],
     cbufs: &[(ShaderStage, u32, C)],
@@ -19008,8 +19225,9 @@ fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
     mut content_cache: Option<&mut SsboContentCache>,
     dirty_surfaces: Option<&DirtySurfaceIndex>,
     perf: Option<&Vk3dPerfAtomics>,
+    mut acc: StageSsboAcc,
+    out_owners: Vec<SsboRangeOwner>,
 ) -> Result<FetchedDrawSsbos, GpuExecError> {
-    let mut acc = StageSsboAcc::default();
     let fetch_res = fetch_stage_ssbos_with_root_tables(
         ShaderStage::Vertex,
         vs_ssbos,
@@ -19041,7 +19259,7 @@ fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
     *probed_bytes = probed_bytes.saturating_add(acc.probed_bytes);
     fetch_res?;
     let coalesced = record_ssbo_alias_reject(
-        coalesce_overlapping_va_ssbos(acc, bus, last_err.as_deref_mut()),
+        coalesce_overlapping_va_ssbos_into(acc, out_owners, bus, last_err.as_deref_mut()),
         alias_rejects,
     )?;
     record_ssbo_alias_reject(
@@ -19049,6 +19267,39 @@ fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
         alias_rejects,
     )?;
     Ok(coalesced)
+}
+
+#[cfg(test)]
+fn fetch_all_draw_ssbos_recorded<C: AsRef<[u8]>>(
+    vs_ssbos: &[SsboBinding],
+    fs_ssbos: &[SsboBinding],
+    cbufs: &[(ShaderStage, u32, C)],
+    native_root_tables: Option<&NativeRootTables>,
+    effective_align: u32,
+    bus: &mut dyn GpuMemoryBus,
+    probed_bytes: &mut u64,
+    alias_rejects: &mut u64,
+    last_err: Option<&mut Option<String>>,
+    content_cache: Option<&mut SsboContentCache>,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
+    perf: Option<&Vk3dPerfAtomics>,
+) -> Result<FetchedDrawSsbos, GpuExecError> {
+    fetch_all_draw_ssbos_recorded_into(
+        vs_ssbos,
+        fs_ssbos,
+        cbufs,
+        native_root_tables,
+        effective_align,
+        bus,
+        probed_bytes,
+        alias_rejects,
+        last_err,
+        content_cache,
+        dirty_surfaces,
+        perf,
+        StageSsboAcc::default(),
+        Vec::new(),
+    )
 }
 
 #[cfg(test)]
@@ -23887,6 +24138,8 @@ impl VkMaxwell3dSink {
                                 tsc_words: fetch.tsc_words.clone(),
                                 texture_count: tex_count,
                                 skipped: fetch.skipped,
+                                scratch_changed_tic_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
+                                scratch_resolved_slot_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
                             });
                         } else {
                             self.cached_bindless_heap = None;
@@ -24384,7 +24637,7 @@ impl VkMaxwell3dSink {
 
         let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
         worker_ssbos.clear();
-        worker_ssbos.extend(fetched_ssbos.slices.into_iter().map(|(stage, binding, sb)| {
+        worker_ssbos.extend(fetched_ssbos.slices.drain(..).map(|(stage, binding, sb)| {
             let slice = if sb.content_id != 0 {
                 WorkerSsboSlice::Resident {
                     content_id: sb.content_id,
@@ -24500,7 +24753,7 @@ impl VkMaxwell3dSink {
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.ssbo_updates = ssbo_updates;
-            req.shared_ssbo_groups = fetched_ssbos.shared_groups;
+            req.shared_ssbo_groups = std::mem::take(&mut fetched_ssbos.shared_groups);
             req.storage_images = storage_images;
             req.resident_storage_images = resident_storage_images;
             req.viewport = viewport;
@@ -24581,7 +24834,7 @@ impl VkMaxwell3dSink {
                 cbuf_ids: std::mem::take(&mut self.scratch_cbuf_ids),
                 ssbos: worker_ssbos,
                 ssbo_updates,
-                shared_ssbo_groups: fetched_ssbos.shared_groups,
+                shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
                 storage_images,
                 resident_storage_images,
                 viewport,
@@ -24624,6 +24877,7 @@ impl VkMaxwell3dSink {
             && all_simgs_already_dirty
         {
             self.scratch_rt_keys = rt_keys;
+            self.recycle_fetched_ssbos(fetched_ssbos);
             let t_send = self.perf.start_timer();
             self.check_async_error()?;
             self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync { req })?;
@@ -24756,6 +25010,7 @@ impl VkMaxwell3dSink {
         }
 
         self.scratch_rt_keys = rt_keys;
+        self.recycle_fetched_ssbos(fetched_ssbos);
         Ok(())
     }
 
@@ -25232,18 +25487,32 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (cur_sh_gmmu, cur_sh_host) = effective_mapping_epochs(bus);
         let cur_sh_global = bus.global_write_epoch();
         let cur_sh_armed = bus.armed_invalidation_epoch();
-        let sh_pair_key = (
-            cmd.vertex_program.gpu_va.get(),
-            if cmd.fragment_program.enabled {
-                cmd.fragment_program.gpu_va.get()
-            } else {
-                0
-            },
-            u32::try_from(ctx.formats.len()).unwrap_or(0)
-                | ((ctx.formats.first().map_or(0u32, |f| f.raw()) & 0xFF) << 8)
-                | (u32::from(cmd.fragment_program.enabled) << 16)
-                | (u32::from(wants_dual_src) << 17),
-        );
+        let vertex_input_types = build_vertex_input_types_from_attribs(&cmd.vertex_attribs);
+        let sh_pair_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = crate::resident_surfaces::FxHasher::default();
+            ctx.formats.hash(&mut h);
+            vertex_input_types.hash(&mut h);
+            cmd.viewport_swizzle_raw.hash(&mut h);
+            cmd.depth_mode_minus_one_to_one.hash(&mut h);
+            y_negate.hash(&mut h);
+            invert_point_coord_y.hash(&mut h);
+            alpha_test.hash(&mut h);
+            cmd.mandated_early_z.hash(&mut h);
+            cmd.user_clip_enable.hash(&mut h);
+            wants_dual_src.hash(&mut h);
+            ctx.via_header_index.hash(&mut h);
+            cmd.is_ampere_shader.hash(&mut h);
+            (
+                cmd.vertex_program.gpu_va.get(),
+                if cmd.fragment_program.enabled {
+                    cmd.fragment_program.gpu_va.get()
+                } else {
+                    0
+                },
+                h.finish(),
+            )
+        };
         let sh_mru_hit = if let Some(gmmu_gen) = cur_sh_gmmu
             && let Some(m) = self.draw_shaders_cache.get_mut(&sh_pair_key)
             && m.vs_va == cmd.vertex_program.gpu_va.get()
@@ -25266,7 +25535,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             && m.demote == cur_demote
             && m.dual_src_supported == cur_dual_src_sup
             && m.device_caps_synced == self.device_caps_synced
-            && m.vertex_input_types == build_vertex_input_types_from_attribs(&cmd.vertex_attribs)
+            && m.vertex_input_types == vertex_input_types
         {
             let mem_ok = if (m.global_write_epoch.is_some()
                 && m.global_write_epoch == cur_sh_global)
@@ -25469,9 +25738,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 .dual_src_blend_supported
                                 .load(Ordering::Acquire),
                             device_caps_synced: self.device_caps_synced,
-                            vertex_input_types: build_vertex_input_types_from_attribs(
-                                &cmd.vertex_attribs,
-                            ),
+                            vertex_input_types,
                             vs: translated.0.clone(),
                             fs: translated.1.clone(),
                         },

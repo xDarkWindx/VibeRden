@@ -1731,13 +1731,7 @@ impl<T, L> HostMemory<T, L> {
         let Ok(state) = self.lock_gate() else {
             return false;
         };
-        stamps.iter().all(|&(page, expected_epoch)| {
-            state.ledger.page_snapshot(page).is_ok_and(|snap| {
-                snap.content_epoch == expected_epoch
-                    && !snap.has_any_producer()
-                    && !snap.protection_state.is_producer_or_landing()
-            })
-        })
+        state.ledger.all_page_epochs_clean(stamps)
     }
 
     /// Appends every `(page, expected_epoch)` in `stamps` whose current epoch or producer state
@@ -1750,16 +1744,9 @@ impl<T, L> HostMemory<T, L> {
         let Ok(state) = self.lock_gate() else {
             return false;
         };
-        for &(page, expected_epoch) in stamps {
-            let clean = state.ledger.page_snapshot(page).is_ok_and(|snap| {
-                snap.content_epoch == expected_epoch
-                    && !snap.has_any_producer()
-                    && !snap.protection_state.is_producer_or_landing()
-            });
-            if !clean {
-                out_dirty_pages.push(page);
-            }
-        }
+        state
+            .ledger
+            .collect_dirty_page_epochs(stamps, out_dirty_pages);
         true
     }
 

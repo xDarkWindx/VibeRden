@@ -240,6 +240,44 @@ impl DeviceMemory {
         Ok(())
     }
 
+    /// Returns `true` iff `[paddr, paddr + expected.len())` currently matches `expected` byte-for-byte.
+    pub(crate) fn bytes_equal_physical(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+    ) -> Result<bool, HostMemoryError> {
+        if expected.is_empty() {
+            return Ok(true);
+        }
+        let mut scratch = [0u8; 256];
+        let mut off = 0usize;
+        while off < expected.len() {
+            let chunk = expected.len().saturating_sub(off).min(scratch.len());
+            let off_u64 = u64::try_from(off).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
+            })?;
+            let pa = paddr
+                .checked_add(ByteLen::new(off_u64))
+                .ok_or(HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(u64::try_from(expected.len()).unwrap_or(u64::MAX)),
+                })?;
+            let Some(dst) = scratch.get_mut(..chunk) else {
+                return Ok(false);
+            };
+            let Some(exp) = expected.get(off..off.saturating_add(chunk)) else {
+                return Ok(false);
+            };
+            self.read_physical(pa, dst)?;
+            if dst != exp {
+                return Ok(false);
+            }
+            off = off.saturating_add(chunk);
+        }
+        Ok(true)
+    }
+
     fn is_page_dirty_usize(&self, page: usize) -> bool {
         let word_idx = page.wrapping_shr(6);
         let bit_idx = u32::try_from(page & 63).unwrap_or(0);

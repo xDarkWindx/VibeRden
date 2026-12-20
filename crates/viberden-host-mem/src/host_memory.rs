@@ -2616,6 +2616,107 @@ impl<T, L> HostMemory<T, L> {
         self.device_memory.read_physical(paddr, dst)
     }
 
+    /// Fast direct-physical GPU inline write (e.g. `CONST_BUFFER_DATA`), with lock-free
+    /// `CbEqualSkip` when `skip_if_equal` is set and bytes already match guest RAM.
+    ///
+    /// Returns `Ok(true)` if the write was skipped as equal or committed atomically under the
+    /// coherence gate after re-verifying `verify_mapping()`. Returns `Ok(false)` when the caller
+    /// must fall back to the full VA `write_two_phase` path (mapping invalidated, GPU producer
+    /// overlap, or write log full).
+    pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(
+        &self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+        skip_if_equal: bool,
+        mut verify_mapping: F,
+    ) -> Result<bool, HostMemoryError> {
+        if src.is_empty() {
+            return Ok(true);
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(HostMemoryError::SessionClosing);
+        };
+        if skip_if_equal && self.device_memory.bytes_equal_physical(paddr, src)? {
+            return Ok(verify_mapping());
+        }
+        let len_u64 = u64::try_from(src.len()).map_err(|_| {
+            HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::MAX),
+            }
+        })?;
+        let len = ByteLen::new(len_u64);
+        let Some((start_page, end_page)) = page_span_for_range(paddr, len) else {
+            return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
+        };
+        let mut state = self.lock_gate()?;
+        if !verify_mapping() {
+            return Ok(false);
+        }
+        prevalidate_ledger_range(&state.ledger, paddr, len)?;
+        if !has_content_epoch_headroom(state.ledger.current_content_epoch(), 1) {
+            return Ok(false);
+        }
+        if scan_write_producers(&state.ledger, start_page, end_page)?.is_some() {
+            return Ok(false);
+        }
+        let discard_log = self.write_log_discard.load(Ordering::Relaxed);
+        if !discard_log {
+            let Ok(queued) = state.write_log.queue_len(writer) else {
+                return Ok(false);
+            };
+            if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
+                return Ok(false);
+            }
+        }
+        self.device_memory.write_physical(paddr, src)?;
+        let cleared_pages = self
+            .exclusive_monitor
+            .invalidate_physical_range_returning_cleared(paddr, len);
+        let frame_id = state.current_frame_id;
+        let outcome = state.ledger.record_guest_ram_write(
+            paddr,
+            len,
+            emulator_write_kind_for_writer(writer),
+            frame_id,
+        )?;
+        let CpuWriteOutcome::Applied {
+            latest_content_epoch,
+            protection_batch,
+            ..
+        } = outcome
+        else {
+            return Ok(false);
+        };
+        if !protection_batch.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_range(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                paddr,
+                len,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
+        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        self.bump_region_write_epochs(paddr, len);
+        self.sync_armed_invalidation_epoch(&state.ledger);
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        if !discard_log {
+            let _ = state
+                .write_log
+                .push(writer, paddr, len, latest_content_epoch);
+        }
+        Ok(true)
+    }
+
     fn lock_gate(&self) -> Result<std::sync::MutexGuard<'_, CoherenceState>, HostMemoryError> {
         self.gate.lock_state().inspect_err(|_| {
             self.gate_poison_errors.fetch_add(1, Ordering::Relaxed);
@@ -3957,6 +4058,24 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemoryAccessGuard<'_, T, 
         dst: &mut [u8],
     ) -> Result<(), HostMemoryError> {
         self.host.device_memory.read_physical(paddr, dst)
+    }
+
+    /// Direct-physical GPU inline write with optional `CbEqualSkip` (see
+    /// [`HostMemory::try_write_physical_gpu_inline`]).
+    pub fn try_write_physical_gpu_inline<F: FnMut() -> bool>(
+        &self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        skip_if_equal: bool,
+        verify_mapping: F,
+    ) -> Result<bool, HostMemoryError> {
+        self.host.try_write_physical_gpu_inline(
+            paddr,
+            src,
+            self.writer,
+            skip_if_equal,
+            verify_mapping,
+        )
     }
 
     /// Translates `[addr, addr + len)` through the session's published page table into ordered

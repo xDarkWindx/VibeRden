@@ -669,7 +669,10 @@ impl PublishedTranslator {
 
     /// Resolves the single contiguous host page-table run covering `addr`, returning
     /// `(run_va_start, run_len, run_paddr, readable, epoch)`.
-    fn translate_single_run(&self, addr: GuestVAddr) -> Option<(u64, u64, u64, bool, MappingEpoch)> {
+    fn translate_single_run(
+        &self,
+        addr: GuestVAddr,
+    ) -> Option<(u64, u64, u64, bool, bool, MappingEpoch)> {
         let guard = self.table.read().ok()?;
         let epoch = guard.current_epoch();
         let runs = guard.runs();
@@ -686,6 +689,7 @@ impl PublishedTranslator {
             len,
             run.paddr.get(),
             run.perms.contains(MemoryPermission::READ),
+            run.perms.contains(MemoryPermission::WRITE),
             epoch,
         ))
     }
@@ -1623,6 +1627,7 @@ struct CliBusSpanTlbEntry {
     gmmu_gen: u64,
     host_epoch: u64,
     readable: bool,
+    writable: bool,
 }
 
 impl Default for CliBusSpanTlbEntry {
@@ -1634,6 +1639,7 @@ impl Default for CliBusSpanTlbEntry {
             gmmu_gen: u64::MAX,
             host_epoch: u64::MAX,
             readable: false,
+            writable: false,
         }
     }
 }
@@ -1687,7 +1693,7 @@ fn lookup_or_fill_span_tlb(
     span_tlb: &mut [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
     last_hit: &mut usize,
     cursor: &mut usize,
-) -> Option<(u64, bool, u64)> {
+) -> Option<(u64, bool, bool, u64)> {
     if len == 0 {
         return None;
     }
@@ -1708,6 +1714,7 @@ fn lookup_or_fill_span_tlb(
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
+                e.writable,
                 host_inval,
             ));
         }
@@ -1722,6 +1729,7 @@ fn lookup_or_fill_span_tlb(
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
+                e.writable,
                 host_inval,
             ));
         }
@@ -1733,7 +1741,7 @@ fn lookup_or_fill_span_tlb(
     let guest_at_va = map_guest_va.get().checked_add(off_in_map)?;
     let map_guest_end = map_guest_va.get().checked_add(map_size)?;
     let pre_host_inval = primary.host().translator().invalidation_epoch();
-    let (run_va_start, run_len, run_paddr, readable, _run_epoch) = primary
+    let (run_va_start, run_len, run_paddr, readable, writable, _run_epoch) = primary
         .host()
         .translator()
         .translate_single_run(GuestVAddr::new(guest_at_va))?;
@@ -1759,12 +1767,14 @@ fn lookup_or_fill_span_tlb(
         gmmu_gen: gmmu_inval,
         host_epoch: post_host_inval,
         readable,
+        writable,
     };
     *last_hit = slot;
     if gpu_va >= span_gpu_start && gpu_end <= span_gpu_end {
         Some((
             span_phys_start.wrapping_add(gpu_va.wrapping_sub(span_gpu_start)),
             readable,
+            writable,
             post_host_inval,
         ))
     } else {
@@ -1789,7 +1799,7 @@ fn resolve_backing_ranges_cached(
     span_cursor: &mut usize,
     out: &mut Vec<(u64, u64)>,
 ) -> Result<(), GpuExecError> {
-    if let Some((phys_start, _, _)) = lookup_or_fill_span_tlb(
+    if let Some((phys_start, _, _, _)) = lookup_or_fill_span_tlb(
         guards,
         as_space,
         gpu_va.get(),
@@ -2199,7 +2209,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                     &mut scratch.span_cursor,
                 )
             };
-            if let Some((phys_start, true, host_inval)) = span_hit {
+            if let Some((phys_start, true, _, host_inval)) = span_hit {
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
@@ -2283,6 +2293,43 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 && self.syncpoints.slot(id_u32).is_some()
             {
                 return self.increment_syncpoint(id_u32);
+            }
+        }
+        if self.guards.len() == 1
+            && let Ok(len_u64) = u64::try_from(src.len())
+            && len_u64 > 0
+        {
+            let span_hit = {
+                let scratch = self.scratch.get_mut();
+                lookup_or_fill_span_tlb(
+                    &self.guards,
+                    self.as_space,
+                    gpu_va.get(),
+                    len_u64,
+                    &mut scratch.span_tlb,
+                    &mut scratch.span_last_hit,
+                    &mut scratch.span_cursor,
+                )
+            };
+            if let Some((phys_start, _, true, host_inval)) = span_hit {
+                let needs_land = self.land_handle.as_ref().is_some_and(|h| {
+                    let single = [(phys_start, len_u64)];
+                    (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                });
+                if needs_land {
+                    self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;
+                }
+                if let Some(primary) = self.guards.first()
+                    && let Ok(true) = primary.try_write_physical_gpu_inline(
+                        GuestPAddr::new(phys_start),
+                        src,
+                        true,
+                        || primary.host().translator().invalidation_epoch() == host_inval,
+                    )
+                {
+                    return Ok(());
+                }
             }
         }
         self.flush_overlapping_resident_surfaces(gpu_va, src.len())?;

@@ -8077,13 +8077,22 @@ impl std::ops::Deref for CbufData {
     }
 }
 
+/// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
+/// [`RtZetaMemo`], avoiding per-draw `ResidentSurfaceKey` and `empty_page_stamps()` `Arc` clones.
+struct CachedRtZetaReqs {
+    rts: Vec<ResidentRtAttachmentReq>,
+    zeta: Option<ResidentZetaAttachmentReq>,
+}
+
 struct WorkerResidentDrawReq {
     target: ActiveSessionKey,
     /// Bindless heap content when a stage reads the heap.
     heap: Option<BindlessHeapFetch>,
+    cached_rt_zeta: Option<Arc<CachedRtZetaReqs>>,
     rts: Vec<ResidentRtAttachmentReq>,
     zeta: Option<ResidentZetaAttachmentReq>,
     resident_textures: Vec<ResidentTexBinding>,
+    normal_tex_banks: [Option<Arc<[DecodedTexture2d]>>; 2],
     normal_textures: Vec<DecodedTexture2d>,
     evict_texture_content_ids: Vec<u64>,
     vs_bytecode: Arc<[u8]>,
@@ -8285,9 +8294,11 @@ type DrawReqPool = Arc<Mutex<Vec<Box<WorkerResidentDrawReq>>>>;
 fn reset_draw_req_for_pool(req: &mut WorkerResidentDrawReq) {
     req.target.formats.clear();
     req.heap = None;
+    req.cached_rt_zeta = None;
     req.rts.clear();
     req.zeta = None;
     req.resident_textures.clear();
+    req.normal_tex_banks = [None, None];
     req.normal_textures.clear();
     req.evict_texture_content_ids.clear();
     req.vs_pretranslated = None;
@@ -8851,24 +8862,71 @@ impl WorkerState {
                 tex.content_id,
             )
         }
-        let mut tex_one: [Option<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>; 1] = [None];
+        let total_norm_tex = req
+            .normal_tex_banks
+            .iter()
+            .flatten()
+            .map(|b| b.len())
+            .sum::<usize>()
+            .saturating_add(req.normal_textures.len());
+        let mut tex_iter = req
+            .normal_tex_banks
+            .iter()
+            .flatten()
+            .flat_map(|b| b.iter())
+            .chain(req.normal_textures.iter());
+        let tex_1: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 1];
+        let tex_2: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 2];
+        let tex_3: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 3];
+        let tex_4: [(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64); 4];
         let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
-        let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] =
-            if req.normal_textures.is_empty() {
-                &[]
-            } else if req.normal_textures.len() == 1
-                && let Some(t0) = req.normal_textures.first()
-            {
-                tex_one[0] = Some(make_tex(t0));
-                if let Some(ref inner) = tex_one[0] {
-                    std::slice::from_ref(inner)
+        let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] = match total_norm_tex
+        {
+            0 => &[],
+            1 => {
+                if let Some(t0) = tex_iter.next() {
+                    tex_1 = [make_tex(t0)];
+                    &tex_1
                 } else {
                     &[]
                 }
-            } else {
-                tex_heap = req.normal_textures.iter().map(make_tex).collect();
+            }
+            2 => {
+                if let (Some(t0), Some(t1)) = (tex_iter.next(), tex_iter.next()) {
+                    tex_2 = [make_tex(t0), make_tex(t1)];
+                    &tex_2
+                } else {
+                    &[]
+                }
+            }
+            3 => {
+                if let (Some(t0), Some(t1), Some(t2)) =
+                    (tex_iter.next(), tex_iter.next(), tex_iter.next())
+                {
+                    tex_3 = [make_tex(t0), make_tex(t1), make_tex(t2)];
+                    &tex_3
+                } else {
+                    &[]
+                }
+            }
+            4 => {
+                if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                    tex_iter.next(),
+                ) {
+                    tex_4 = [make_tex(t0), make_tex(t1), make_tex(t2), make_tex(t3)];
+                    &tex_4
+                } else {
+                    &[]
+                }
+            }
+            _ => {
+                tex_heap = tex_iter.map(make_tex).collect();
                 &tex_heap
-            };
+            }
+        };
         let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 8] = [(ShaderStage::Vertex, 0, &[]); 8];
         let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
         let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 8 {
@@ -8966,7 +9024,15 @@ impl WorkerState {
             map_worker_storage_images(&req.storage_images)
         };
         let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
-        let zeta_depth_fmt = req.zeta.as_ref().map(|z| z.depth_format);
+        let req_rts: &[ResidentRtAttachmentReq] = req
+            .cached_rt_zeta
+            .as_deref()
+            .map_or(req.rts.as_slice(), |c| c.rts.as_slice());
+        let req_zeta: Option<&ResidentZetaAttachmentReq> = req
+            .cached_rt_zeta
+            .as_deref()
+            .map_or(req.zeta.as_ref(), |c| c.zeta.as_ref());
+        let zeta_depth_fmt = req_zeta.map(|z| z.depth_format);
         let heap_resident = req
             .heap
             .as_mut()
@@ -8987,8 +9053,8 @@ impl WorkerState {
             || {
                 session.execute_resident_draw(
                     &ResidentDrawRequest {
-                        rts: &req.rts,
-                        zeta: req.zeta.as_ref(),
+                        rts: req_rts,
+                        zeta: req_zeta,
                         fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
                         resident_textures: &req.resident_textures,
                         normal_textures: textures,
@@ -9929,8 +9995,8 @@ struct RtZetaMemo {
     host_epoch: Option<u64>,
     topology_epoch: u64,
     land_epoch: u64,
-    rt_entries: Vec<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat, ImageHandle)>,
-    zeta_entry: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget, ImageHandle)>,
+    cached_reqs: Arc<CachedRtZetaReqs>,
+    hit_count: u64,
     active_write_ranges: Vec<(u64, u64)>,
 }
 
@@ -9938,10 +10004,13 @@ struct LastDrawShadersCache {
     vs_va: u64,
     vs_len: u64,
     vs_region_epoch: u64,
+    vs_region_epochs: RegionEpochs,
     fs_enabled: bool,
     fs_va: u64,
     fs_len: u64,
     fs_region_epoch: u64,
+    fs_region_epochs: RegionEpochs,
+    armed_invalidation_epoch: Option<u64>,
     is_ampere: bool,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
@@ -9981,6 +10050,9 @@ struct StageTexBankMemo {
     active_write_ranges: Vec<(u64, u64)>,
     /// Exact decoded `(header_id, sampler_id)` handle pairs in shader binding order.
     handles: Box<[(u32, u32)]>,
+    /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` when every watched TIC/TSC and
+    /// static texture page was RO-armed (`None` if any page was volatile or unarmable).
+    armed_invalidation_epoch: Option<u64>,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
     watched_region_epochs: RegionEpochs,
     /// Exact 4 KiB RO-armed page stamps covering TIC/TSC pages and static textures (used when an
@@ -10002,7 +10074,10 @@ struct StageTexBankMemo {
     /// `(gpu_va, len)` spans for dirty-SSBO overlap checks.
     watched_ranges: Vec<(GpuVAddr, ByteLen)>,
     global_write_epoch: u64,
-    normal_textures: Vec<DecodedTexture2d>,
+    normal_textures: Arc<[DecodedTexture2d]>,
+    unnorm_mask: u128,
+    uint_mask: u128,
+    sint_mask: u128,
     resident_bindings: Vec<(ResidentTexBinding, bool)>,
     resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     as_tex_hits: u64,
@@ -21912,7 +21987,11 @@ impl VkMaxwell3dSink {
         rt_keys.clear();
         let mut active_write_ranges = std::mem::take(&mut self.scratch_active_write_ranges);
         active_write_ranges.clear();
-        let mut rt_zeta_memo_hit: Option<(([Option<ImageHandle>; MAX_COLOR_ATTACHMENTS], usize), Option<ImageHandle>)> = None;
+        let mut cached_rt_zeta_hit: Option<(
+            Arc<CachedRtZetaReqs>,
+            u64,
+            Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+        )> = None;
         let mut zeta_key_info: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget)> = None;
 
         if !is_verify_mode
@@ -21943,19 +22022,7 @@ impl VkMaxwell3dSink {
             }
             let m = &self.rt_zeta_memo[0];
             active_write_ranges.extend_from_slice(&m.active_write_ranges);
-            let mut rt_hs = [None; MAX_COLOR_ATTACHMENTS];
-            let rt_h_len = m.rt_entries.len().min(MAX_COLOR_ATTACHMENTS);
-            for (idx, (k, fp, rt, fmt, h)) in m.rt_entries.iter().take(rt_h_len).enumerate() {
-                rt_keys.push((k.clone(), *fp, *rt, *fmt));
-                rt_hs[idx] = Some(*h);
-            }
-            let z_h = if let Some((ref zk, zfp, z, zh)) = m.zeta_entry {
-                zeta_key_info = Some((zk.clone(), zfp, z));
-                Some(zh)
-            } else {
-                None
-            };
-            rt_zeta_memo_hit = Some(((rt_hs, rt_h_len), z_h));
+            cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
         } else {
             for (rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
                 let (key, footprint) =
@@ -22089,9 +22156,15 @@ impl VkMaxwell3dSink {
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
         let cur_global_tex = bus.global_write_epoch();
+        let cur_armed_tex = bus.armed_invalidation_epoch();
         let cur_evict_gen = self.texture_cache.eviction_gen;
         let mut normal_textures = std::mem::take(&mut self.scratch_normal_textures);
         normal_textures.clear();
+        let mut stage_tex_banks: [Option<Arc<[DecodedTexture2d]>>; 2] = [None, None];
+        let mut bank_unnorm: [u128; 2] = [0, 0];
+        let mut bank_uint: [u128; 2] = [0, 0];
+        let mut bank_sint: [u128; 2] = [0, 0];
+        let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
         let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
         let mut raw_watched_regs = std::mem::take(&mut self.scratch_raw_watched_regions);
@@ -22185,7 +22258,11 @@ impl VkMaxwell3dSink {
                             .iter()
                             .any(|(va, len)| self.dirty_ssbos.overlaps_va(va.get(), len.get())));
                 let coherent = if ssbo_clean {
-                    if cg == m.global_write_epoch || m.watched_ranges.is_empty() {
+                    if cg == m.global_write_epoch
+                        || m.watched_ranges.is_empty()
+                        || (m.armed_invalidation_epoch.is_some()
+                            && cur_armed_tex == m.armed_invalidation_epoch)
+                    {
                         true
                     } else if m.desc_pages_volatile {
                         let tex_ok = m.tex_page_stamps.is_empty()
@@ -22227,7 +22304,16 @@ impl VkMaxwell3dSink {
                     false
                 };
                 if coherent {
-                    normal_textures.extend(m.normal_textures.iter().cloned());
+                    if allow_bank_arc && m.all_uploaded {
+                        if !m.normal_textures.is_empty() {
+                            stage_tex_banks[stage_idx] = Some(Arc::clone(&m.normal_textures));
+                            bank_unnorm[stage_idx] |= m.unnorm_mask;
+                            bank_uint[stage_idx] |= m.uint_mask;
+                            bank_sint[stage_idx] |= m.sint_mask;
+                        }
+                    } else {
+                        normal_textures.extend(m.normal_textures.iter().cloned());
+                    }
                     res_tex_ctx
                         .out_bindings
                         .extend(m.resident_bindings.iter().cloned());
@@ -22275,6 +22361,7 @@ impl VkMaxwell3dSink {
                 all_desc_words_ok: true,
             };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some();
+            let pre_stage_armed = bus.armed_invalidation_epoch();
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
                 bindings,
@@ -22385,7 +22472,7 @@ impl VkMaxwell3dSink {
                     let all_uploaded = fetched_stage.iter().all(|t| {
                         t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id, t.target)
                     });
-                    let stripped_norm: Vec<DecodedTexture2d> = fetched_stage
+                    let stripped_norm: Arc<[DecodedTexture2d]> = fetched_stage
                         .iter()
                         .map(|t| {
                             let mut c = t.clone();
@@ -22395,6 +22482,13 @@ impl VkMaxwell3dSink {
                             c
                         })
                         .collect();
+                    let (vs_u, fs_u) = compute_unnormalized_tex_masks(&stripped_norm);
+                    let (vs_ui, vs_si, fs_ui, fs_si) = compute_integer_tex_masks(&stripped_norm);
+                    let (unnorm_mask, uint_mask, sint_mask) = if stage == ShaderStage::Vertex {
+                        (vs_u, vs_ui, vs_si)
+                    } else {
+                        (fs_u, fs_ui, fs_si)
+                    };
                     let as_tex_hits = self
                         .resident_rt_as_tex_hits
                         .load(Ordering::Relaxed)
@@ -22414,6 +22508,12 @@ impl VkMaxwell3dSink {
                     } else {
                         RegionEpochs::None
                     };
+                    let armed_invalidation_epoch =
+                        if all_pages_covered && !watched_page_stamps.is_empty() {
+                            pre_stage_armed
+                        } else {
+                            None
+                        };
                     let memo_entry = StageTexBankMemo {
                         shader_key: sk.clone(),
                         tic_pool: cmd.tic_pool,
@@ -22429,6 +22529,7 @@ impl VkMaxwell3dSink {
                         all_uploaded,
                         active_write_ranges: saved_write_ranges,
                         handles: Box::from(stage_handles.as_slice()),
+                        armed_invalidation_epoch,
                         watched_region_epochs,
                         watched_page_stamps,
                         tex_page_stamps,
@@ -22439,6 +22540,9 @@ impl VkMaxwell3dSink {
                         watched_ranges,
                         global_write_epoch: cg,
                         normal_textures: stripped_norm,
+                        unnorm_mask,
+                        uint_mask,
+                        sint_mask,
                         resident_bindings,
                         resident_guest_ranges: res_tex_ctx.out_guest_ranges[res_range_base..]
                             .to_vec(),
@@ -23413,11 +23517,20 @@ impl VkMaxwell3dSink {
         let mut resident_tex_with_norm = res_tex_ctx.out_bindings;
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
 
+        let active_zeta_target = cached_rt_zeta_hit
+            .as_ref()
+            .and_then(|(_, _, z)| *z)
+            .or_else(|| zeta_key_info.as_ref().map(|(_, _, z)| *z));
         if !fetched_ssbos.ranges.is_empty() {
             let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
             non_ssbo_ranges.clear();
             non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
-            for tex in &normal_textures {
+            for tex in stage_tex_banks
+                .iter()
+                .flatten()
+                .flat_map(|b| b.iter())
+                .chain(normal_textures.iter())
+            {
                 if !tex.guest_ranges.is_empty() {
                     non_ssbo_ranges.extend(tex.guest_ranges.iter().copied());
                 } else if let Some(r) = tex.guest_range {
@@ -23426,23 +23539,25 @@ impl VkMaxwell3dSink {
             }
             non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
             non_ssbo_ranges.extend(ctx.rts.iter().map(|rt| rt.range));
-            if let Some((_, _, z)) = zeta_key_info {
+            if let Some(z) = active_zeta_target {
                 non_ssbo_ranges.push(z.range);
             }
             trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, non_ssbo_ranges);
         }
 
-        check_cross_class_storage_image_aliases_with_extra_tex(
-            &storage_img_ranges,
-            &fetched_ssbos.ranges,
-            &normal_textures,
-            &resident_tex_ranges,
-            &ctx.rts,
-            zeta_key_info.as_ref().map(|(_, _, z)| *z),
-            bus,
-            &mut self.ssbo_alias_rejects,
-            Some(&mut self.last_vk_error),
-        )?;
+        if !storage_img_ranges.is_empty() {
+            check_cross_class_storage_image_aliases_with_extra_tex(
+                &storage_img_ranges,
+                &fetched_ssbos.ranges,
+                &normal_textures,
+                &resident_tex_ranges,
+                &ctx.rts,
+                active_zeta_target,
+                bus,
+                &mut self.ssbo_alias_rejects,
+                Some(&mut self.last_vk_error),
+            )?;
+        }
 
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
@@ -23476,9 +23591,24 @@ impl VkMaxwell3dSink {
             alpha_test,
             lower_left_frag_coord_height_bits,
         )?;
-        let (mut vs_unnorm, mut fs_unnorm) = compute_unnormalized_tex_masks(&normal_textures);
+        let (mut vs_unnorm, mut fs_unnorm) = if normal_textures.is_empty() {
+            (bank_unnorm[0], bank_unnorm[1])
+        } else {
+            let (vu, fu) = compute_unnormalized_tex_masks(&normal_textures);
+            (vu | bank_unnorm[0], fu | bank_unnorm[1])
+        };
         let (mut vs_unsigned_tex, mut vs_signed_tex, mut fs_unsigned_tex, mut fs_signed_tex) =
-            compute_integer_tex_masks(&normal_textures);
+            if normal_textures.is_empty() {
+                (bank_uint[0], bank_sint[0], bank_uint[1], bank_sint[1])
+            } else {
+                let (vui, vsi, fui, fsi) = compute_integer_tex_masks(&normal_textures);
+                (
+                    vui | bank_uint[0],
+                    vsi | bank_sint[0],
+                    fui | bank_uint[1],
+                    fsi | bank_sint[1],
+                )
+            };
         for (binding, normalized_coords) in &resident_tex_with_norm {
             if binding.slot < 128 {
                 let bit = 1u128 << binding.slot;
@@ -23543,46 +23673,16 @@ impl VkMaxwell3dSink {
         let mut resident_rts = std::mem::take(&mut self.scratch_resident_rts);
         resident_rts.clear();
         let mut all_rt_dirty_handles: Option<Vec<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat, ImageHandle)>> =
-            (!is_verify && rt_zeta_memo_hit.is_none() && cur_gmmu_for_memo.is_some() && cur_mirror_for_memo != 0)
+            (!is_verify && cached_rt_zeta_hit.is_none() && cur_gmmu_for_memo.is_some() && cur_mirror_for_memo != 0)
                 .then(|| Vec::with_capacity(rt_keys.len()));
         let mut memo_zeta_entry: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget, ImageHandle)> = None;
         let mut verify_pre_depth: Option<Vec<u8>> = None;
         let mut verify_pre_stencil: Option<Vec<u8>> = None;
-        let (resident_zeta, memo_hit_all_dirty) = if let Some(((rt_hs, rt_h_len), z_h_opt)) = rt_zeta_memo_hit {
-            let mut hit_count = rt_keys.len() as u64;
-            for ((key, _footprint, rt, fmt), h_opt) in rt_keys.iter().zip(rt_hs[..rt_h_len].iter().copied()) {
-                resident_rts.push(ResidentRtAttachmentReq {
-                    handle: h_opt,
-                    key: key.clone(),
-                    rt_format: *fmt,
-                    vk_format: map_rt_format_to_vk(*fmt),
-                    initial_pixels: None,
-                    packing_meta: ResidentSurfacePackingMeta::Color {
-                        rt: *rt,
-                        effective_format: *fmt,
-                    },
-                    region_write_epoch: None,
-                    page_stamps: empty_page_stamps(),
-                });
-            }
-            let z_req = if let (Some((key, _fp, zeta)), Some(zh)) = (&zeta_key_info, z_h_opt) {
-                hit_count = hit_count.saturating_add(1);
-                Some(ResidentZetaAttachmentReq {
-                    handle: Some(zh),
-                    key: key.clone(),
-                    depth_format,
-                    initial_depth: None,
-                    initial_stencil: None,
-                    packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta: *zeta },
-                    region_write_epoch: None,
-                    page_stamps: empty_page_stamps(),
-                })
+        let (cached_rt_zeta, resident_zeta, memo_hit_all_dirty) =
+            if let Some((cached_reqs, hit_count, _)) = cached_rt_zeta_hit {
+                self.resident_rt_hits.fetch_add(hit_count, Ordering::Relaxed);
+                (Some(cached_reqs), None, true)
             } else {
-                None
-            };
-            self.resident_rt_hits.fetch_add(hit_count, Ordering::Relaxed);
-            (z_req, true)
-        } else {
             for (key, footprint, rt, fmt) in &rt_keys {
                 let (is_hit, is_dirty, snap_handle) = {
                     let snap = lookup_snap(&self.cached_snap_by_key, key);
@@ -23747,6 +23847,41 @@ impl VkMaxwell3dSink {
                 }
                 let mut fmts_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
                 fmts_arr[..ctx.formats.len()].copy_from_slice(&ctx.formats);
+                let mut memo_rts = Vec::with_capacity(rt_entries.len());
+                for (key, _fp, rt, fmt, h) in &rt_entries {
+                    memo_rts.push(ResidentRtAttachmentReq {
+                        handle: Some(*h),
+                        key: key.clone(),
+                        rt_format: *fmt,
+                        vk_format: map_rt_format_to_vk(*fmt),
+                        initial_pixels: None,
+                        packing_meta: ResidentSurfacePackingMeta::Color {
+                            rt: *rt,
+                            effective_format: *fmt,
+                        },
+                        region_write_epoch: None,
+                        page_stamps: empty_page_stamps(),
+                    });
+                }
+                let memo_zeta = memo_zeta_entry.as_ref().map(|(key, _fp, zeta, h)| {
+                    ResidentZetaAttachmentReq {
+                        handle: Some(*h),
+                        key: key.clone(),
+                        depth_format,
+                        initial_depth: None,
+                        initial_stencil: None,
+                        packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta: *zeta },
+                        region_write_epoch: None,
+                        page_stamps: empty_page_stamps(),
+                    }
+                });
+                let hit_count = u64::try_from(memo_rts.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(u64::from(memo_zeta.is_some()));
+                let cached_reqs = Arc::new(CachedRtZetaReqs {
+                    rts: memo_rts,
+                    zeta: memo_zeta,
+                });
                 self.rt_zeta_memo.insert(
                     0,
                     RtZetaMemo {
@@ -23761,8 +23896,8 @@ impl VkMaxwell3dSink {
                         host_epoch: cur_host_for_memo,
                         topology_epoch: cur_topology_for_memo,
                         land_epoch: cur_land_for_memo,
-                        rt_entries,
-                        zeta_entry: memo_zeta_entry,
+                        cached_reqs,
+                        hit_count,
                         active_write_ranges: if zeta_writes || !rt_keys.is_empty() {
                             let mut r = Vec::new();
                             for (k, ..) in &rt_keys {
@@ -23781,7 +23916,7 @@ impl VkMaxwell3dSink {
                     self.rt_zeta_memo.truncate(16);
                 }
             }
-            (z_req, false)
+            (None, z_req, false)
         };
 
         let verify_req = if is_verify {
@@ -23898,6 +24033,12 @@ impl VkMaxwell3dSink {
         } else {
             None
         };
+        let has_any_resident_write = cached_rt_zeta
+            .as_ref()
+            .is_some_and(|c| !c.rts.is_empty() || c.zeta.is_some())
+            || !rt_keys.is_empty()
+            || zeta_key_info.is_some()
+            || !writable_rsi_phys.is_empty();
         let req = if let Some(mut req) = recycled_req {
             std::mem::swap(&mut req.target.formats, &mut target.formats);
             self.scratch_target_formats = target.formats;
@@ -23906,11 +24047,13 @@ impl VkMaxwell3dSink {
             req.target.depth_format = target.depth_format;
             req.target.sample_count = target.sample_count;
             req.heap = heap_fetch;
+            req.cached_rt_zeta = cached_rt_zeta;
             std::mem::swap(&mut req.rts, &mut resident_rts);
             self.scratch_resident_rts = resident_rts;
             req.zeta = resident_zeta;
             std::mem::swap(&mut req.resident_textures, &mut resident_textures);
             self.scratch_resident_textures = resident_textures;
+            req.normal_tex_banks = stage_tex_banks;
             std::mem::swap(&mut req.normal_textures, &mut normal_textures);
             self.scratch_normal_textures = normal_textures;
             req.evict_texture_content_ids = evict_texture_content_ids;
@@ -23957,9 +24100,11 @@ impl VkMaxwell3dSink {
             Box::new(WorkerResidentDrawReq {
                 heap: heap_fetch,
                 target,
+                cached_rt_zeta,
                 rts: resident_rts,
                 zeta: resident_zeta,
                 resident_textures,
+                normal_tex_banks: stage_tex_banks,
                 normal_textures,
                 evict_texture_content_ids,
                 vs_bytecode,
@@ -24003,8 +24148,6 @@ impl VkMaxwell3dSink {
             || zeta_key_info.as_ref().is_none_or(|(zk, ..)| {
                 lookup_snap(&self.cached_snap_by_key, zk).is_some_and(|s| s.dirty_on_gpu)
             });
-        let has_any_resident_write =
-            !rt_keys.is_empty() || zeta_key_info.is_some() || !writable_rsi_phys.is_empty();
         self.scratch_active_write_ranges = active_write_ranges;
         if has_any_resident_write
             && let Some(ref mut heap) = self.cached_bindless_heap
@@ -24462,6 +24605,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let cur_dual_src_sup = self.dual_src_blend_supported.load(Ordering::Acquire);
         let (cur_sh_gmmu, cur_sh_host) = effective_mapping_epochs(bus);
         let cur_sh_global = bus.global_write_epoch();
+        let cur_sh_armed = bus.armed_invalidation_epoch();
         let sh_mru_hit = if let Some(gmmu_gen) = cur_sh_gmmu
             && let Some(ref mut m) = self.last_draw_shaders
             && m.vs_va == cmd.vertex_program.gpu_va.get()
@@ -24486,7 +24630,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             && m.device_caps_synced == self.device_caps_synced
             && m.vertex_input_types == build_vertex_input_types_from_attribs(&cmd.vertex_attribs)
         {
-            let mem_ok = if m.global_write_epoch.is_some() && m.global_write_epoch == cur_sh_global
+            let mem_ok = if (m.global_write_epoch.is_some()
+                && m.global_write_epoch == cur_sh_global)
+                || (m.armed_invalidation_epoch.is_some()
+                    && cur_sh_armed == m.armed_invalidation_epoch)
+                || (!m.vs_region_epochs.is_empty()
+                    && m.vs_region_epochs.is_valid(bus)
+                    && (!m.fs_enabled
+                        || (!m.fs_region_epochs.is_empty() && m.fs_region_epochs.is_valid(bus))))
             {
                 true
             } else {
@@ -24611,6 +24762,24 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     Some((0, 0))
                 };
                 if let Some((fs_len, fs_reg_ep)) = fs_meta_ok {
+                    let vs_stamps = bus
+                        .arm_ro_gpu_range(cmd.vertex_program.gpu_va, ByteLen::new(vs_len))
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    let fs_stamps = if cmd.fragment_program.enabled && fs_len > 0 {
+                        bus.arm_ro_gpu_range(cmd.fragment_program.gpu_va, ByteLen::new(fs_len))
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let vs_region_epochs = RegionEpochs::capture(bus, &vs_stamps);
+                    let fs_region_epochs = RegionEpochs::capture(bus, &fs_stamps);
+                    let all_sh_armed = !vs_stamps.is_empty()
+                        && (!cmd.fragment_program.enabled || fs_len == 0 || !fs_stamps.is_empty());
+                    let armed_invalidation_epoch = all_sh_armed.then_some(cur_sh_armed).flatten();
                     let mut formats = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
                     for (dst, &src) in formats.iter_mut().zip(ctx.formats.iter()) {
                         *dst = src;
@@ -24619,10 +24788,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                         vs_va: cmd.vertex_program.gpu_va.get(),
                         vs_len,
                         vs_region_epoch: vs_reg_ep,
+                        vs_region_epochs,
                         fs_enabled: cmd.fragment_program.enabled,
                         fs_va: cmd.fragment_program.gpu_va.get(),
                         fs_len,
                         fs_region_epoch: fs_reg_ep,
+                        fs_region_epochs,
+                        armed_invalidation_epoch,
                         is_ampere: cmd.is_ampere_shader,
                         gmmu_gen,
                         host_epoch: cur_sh_host,

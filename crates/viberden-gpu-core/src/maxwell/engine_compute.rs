@@ -873,41 +873,75 @@ impl NativeQmdScheduler {
 }
 
 /// Lightweight transactional register overlay for Ampere Compute (`0xC7C0`) MME64 macros.
+#[derive(Debug, Clone)]
+struct ComputeOverlayScratch {
+    epoch: u32,
+    epochs: Box<[u32]>,
+    vals: Box<[u32]>,
+}
+
+impl Default for ComputeOverlayScratch {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            epochs: vec![0_u32; AMPERE_COMPUTE_REG_COUNT].into_boxed_slice(),
+            vals: vec![0_u32; AMPERE_COMPUTE_REG_COUNT].into_boxed_slice(),
+        }
+    }
+}
+
+impl ComputeOverlayScratch {
+    fn reset(&mut self) {
+        let next = self.epoch.wrapping_add(1);
+        if next == 0 {
+            self.epochs.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch = next;
+        }
+    }
+}
+
 struct ComputeNativeRegOverlay<'a> {
     base: &'a [u32],
-    overrides: BTreeMap<u16, u32>,
+    scratch: &'a mut ComputeOverlayScratch,
 }
 
 impl<'a> ComputeNativeRegOverlay<'a> {
-    fn new(base: &'a [u32]) -> Self {
-        Self {
-            base,
-            overrides: BTreeMap::new(),
-        }
+    fn new(base: &'a [u32], scratch: &'a mut ComputeOverlayScratch) -> Self {
+        scratch.reset();
+        Self { base, scratch }
     }
 }
 
 impl MmeRegisterFile for ComputeNativeRegOverlay<'_> {
+    #[inline]
     fn read_reg(&mut self, method: u16) -> u32 {
-        if let Some(&val) = self.overrides.get(&method) {
+        let idx = usize::from(method);
+        if let Some(&ep) = self.scratch.epochs.get(idx)
+            && ep == self.scratch.epoch
+            && let Some(&val) = self.scratch.vals.get(idx)
+        {
             return val;
         }
-        self.base.get(usize::from(method)).copied().unwrap_or(0)
+        self.base.get(idx).copied().unwrap_or(0)
     }
 
+    #[inline]
     fn write_provisional(&mut self, method: u16, arg: u32) {
-        if usize::from(method) < AMPERE_COMPUTE_REG_COUNT {
-            self.overrides.insert(method, arg);
+        let idx = usize::from(method);
+        if let (Some(ep), Some(val)) = (
+            self.scratch.epochs.get_mut(idx),
+            self.scratch.vals.get_mut(idx),
+        ) {
+            *ep = self.scratch.epoch;
+            *val = arg;
         }
     }
 
-    fn commit(&mut self) {
-        self.overrides.clear();
-    }
+    fn commit(&mut self) {}
 
-    fn rollback(&mut self) {
-        self.overrides.clear();
-    }
+    fn rollback(&mut self) {}
 }
 
 fn trunc_u8_usize(val: usize) -> u32 {
@@ -938,6 +972,8 @@ pub struct MaxwellComputeEngine {
     qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
+    macro_emitted_scratch: Vec<MmeEmittedMethod>,
+    overlay_scratch: ComputeOverlayScratch,
 }
 
 impl Default for MaxwellComputeEngine {
@@ -963,6 +999,8 @@ impl MaxwellComputeEngine {
             qmd_scheduler: Arc::new(Mutex::new(NativeQmdScheduler::default())),
             pending_macro: None,
             macro_params: Vec::new(),
+            macro_emitted_scratch: Vec::new(),
+            overlay_scratch: ComputeOverlayScratch::default(),
         }
     }
 
@@ -1183,19 +1221,20 @@ impl MaxwellComputeEngine {
         }
 
         self.pending_macro = None;
-        let params = std::mem::take(&mut self.macro_params);
+        let mut params = std::mem::take(&mut self.macro_params);
         let offset =
             usize::from(macro_method.wrapping_sub(maxwell_compute_reg::MACRO_REGISTERS_START));
         let macro_index = offset.wrapping_shr(1) % TURING_MME_MACRO_COUNT;
 
-        let mut emitted: Vec<MmeEmittedMethod> = Vec::new();
-        {
-            let mut overlay = ComputeNativeRegOverlay::new(&self.native_regs);
+        let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
+        emitted.clear();
+        let exec_res = {
+            let mut overlay =
+                ComputeNativeRegOverlay::new(&self.native_regs, &mut self.overlay_scratch);
             let ctx = self.turing_shared.lock().map_err(|_| {
                 GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
             })?;
-            let _ = self
-                .turing_mme
+            self.turing_mme
                 .execute_macro(
                     ctx.active_compute_store(),
                     macro_index,
@@ -1204,19 +1243,37 @@ impl MaxwellComputeEngine {
                     Some(bus),
                     &mut emitted,
                 )
-                .map_err(MaxwellFrontError::from)?;
+                .map_err(MaxwellFrontError::from)
+        };
+        params.clear();
+        self.macro_params = params;
+        if let Err(err) = exec_res {
+            self.macro_emitted_scratch = emitted;
+            return Err(err.into());
         }
 
         let mut dispatched_any = false;
-        for item in emitted {
+        let mut loop_err: Option<GpuExecError> = None;
+        for &item in &emitted {
             if item.method >= maxwell_compute_reg::MACRO_REGISTERS_START {
-                return Err(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
+                loop_err = Some(GpuExecError::Front(MaxwellFrontError::InvalidEngineConfig(
                     "Ampere compute MME64 emitted reserved macro method",
                 )));
+                break;
             }
-            if self.apply_ampere_non_macro_method(item.method, item.arg, bus, sink)? {
-                dispatched_any = true;
+            match self.apply_ampere_non_macro_method(item.method, item.arg, bus, sink) {
+                Ok(true) => dispatched_any = true,
+                Ok(false) => {}
+                Err(err) => {
+                    loop_err = Some(err);
+                    break;
+                }
             }
+        }
+        emitted.clear();
+        self.macro_emitted_scratch = emitted;
+        if let Some(err) = loop_err {
+            return Err(err);
         }
         Ok(dispatched_any)
     }

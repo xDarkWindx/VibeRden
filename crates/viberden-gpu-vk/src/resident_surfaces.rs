@@ -14,7 +14,7 @@ use viberden_gpu_core::maxwell::{
     Maxwell3dZetaTarget,
 };
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
-use viberden_types::{ContentEpoch, PageIndex};
+use viberden_types::{ContentEpoch, ImageDomain, ImageHandle, PageIndex, SlotMap};
 
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;
@@ -243,13 +243,13 @@ impl DirtySurfaceIndex {
         let mut guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
         guard.clear();
         let mut count = 0_u64;
-        for (key, _) in surfaces
+        for entry in surfaces
             .into_iter()
-            .flat_map(|map| &map.entries)
-            .filter(|(_, entry)| entry.dirty_on_gpu)
+            .flat_map(ResidentSurfaceTable::values)
+            .filter(|entry| entry.dirty_on_gpu)
         {
             count = count.saturating_add(1);
-            guard.extend_from_slice(&key.phys_ranges);
+            guard.extend_from_slice(&entry.key.phys_ranges);
         }
         normalize_phys_ranges(&mut guard);
         let (min_s, max_e) = match (guard.first(), guard.last()) {
@@ -293,6 +293,7 @@ impl DirtySurfaceIndex {
 
 /// Single resident Color RT or Depth/Stencil ZETA image with cached alias views and coherence metadata.
 pub(crate) struct ResidentSurfaceEntry {
+    pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) image: vk::Image,
     pub(crate) memory: vk::DeviceMemory,
@@ -374,9 +375,11 @@ impl ResidentSurfaceEntry {
     }
 }
 
-/// LRU-bounded table of resident Color RT and Depth/Stencil ZETA surfaces.
+/// LRU-bounded table of resident Color RT and Depth/Stencil ZETA surfaces backed by a
+/// generational [`SlotMap`] for O(1) handle-indexed hot-path access (`docs/architecture.md` §4.3).
 pub(crate) struct ResidentSurfaceTable {
-    entries: HashMap<ResidentSurfaceKey, ResidentSurfaceEntry>,
+    slots: SlotMap<ImageDomain, ResidentSurfaceEntry>,
+    key_to_handle: HashMap<ResidentSurfaceKey, ImageHandle>,
     total_bytes: usize,
     seq: u64,
     next_image_id: u64,
@@ -402,8 +405,14 @@ impl ResidentSurfaceTable {
 
     #[must_use]
     pub(crate) fn with_limits(max_bytes: usize, max_entries: usize) -> Self {
+        // Give the SlotMap headroom above the soft LRU entry cap so dirty-pinned surfaces can
+        // transiently exceed `max_entries` before a safe landing point without insert failure.
+        let slot_cap = u32::try_from(max_entries.saturating_mul(4).max(64)).unwrap_or(u32::MAX);
+        let slots = SlotMap::with_max_slots(slot_cap)
+            .unwrap_or_else(|| SlotMap::with_max_slots(64).expect("64 > 0"));
         Self {
-            entries: HashMap::new(),
+            slots,
+            key_to_handle: HashMap::new(),
             total_bytes: 0,
             seq: 0,
             next_image_id: 1,
@@ -439,7 +448,7 @@ impl ResidentSurfaceTable {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.key_to_handle.len()
     }
 
     #[cfg(test)]
@@ -450,7 +459,7 @@ impl ResidentSurfaceTable {
 
     #[must_use]
     pub(crate) fn dirty_count(&self) -> u64 {
-        let count = self.entries.values().filter(|e| e.dirty_on_gpu).count();
+        let count = self.values().filter(|e| e.dirty_on_gpu).count();
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
@@ -469,39 +478,76 @@ impl ResidentSurfaceTable {
     }
 
     #[must_use]
+    pub(crate) fn handle_for_key(&self, key: &ResidentSurfaceKey) -> Option<ImageHandle> {
+        self.key_to_handle.get(key).copied()
+    }
+
+    #[must_use]
+    pub(crate) fn get_by_handle(&self, handle: ImageHandle) -> Option<&ResidentSurfaceEntry> {
+        self.slots.get(handle).ok()
+    }
+
+    pub(crate) fn get_mut_by_handle(
+        &mut self,
+        handle: ImageHandle,
+    ) -> Option<&mut ResidentSurfaceEntry> {
+        self.slots.get_mut(handle).ok()
+    }
+
+    pub(crate) fn touch_handle(&mut self, handle: ImageHandle) {
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if let Ok(entry) = self.slots.get_mut(handle) {
+            entry.last_used_seq = seq;
+        }
+    }
+
+    #[must_use]
     pub(crate) fn get(&self, key: &ResidentSurfaceKey) -> Option<&ResidentSurfaceEntry> {
-        self.entries.get(key)
+        let &handle = self.key_to_handle.get(key)?;
+        self.slots.get(handle).ok()
     }
 
     pub(crate) fn get_mut(
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Option<&mut ResidentSurfaceEntry> {
-        self.entries.get_mut(key)
+        let &handle = self.key_to_handle.get(key)?;
+        self.slots.get_mut(handle).ok()
     }
 
     pub(crate) fn touch(&mut self, key: &ResidentSurfaceKey) {
-        self.seq = self.seq.saturating_add(1);
-        let seq = self.seq;
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.last_used_seq = seq;
+        if let Some(&handle) = self.key_to_handle.get(key) {
+            self.touch_handle(handle);
         }
     }
 
     pub(crate) fn values(&self) -> impl Iterator<Item = &ResidentSurfaceEntry> {
-        self.entries.values()
+        self.key_to_handle
+            .values()
+            .filter_map(|&h| self.slots.get(h).ok())
     }
 
     #[must_use]
     pub(crate) fn find_by_image_id(&self, image_id: u64) -> Option<&ResidentSurfaceEntry> {
-        self.entries.values().find(|e| e.image_id == image_id)
+        self.values().find(|e| e.image_id == image_id)
     }
 
     pub(crate) fn find_by_image_id_mut(
         &mut self,
         image_id: u64,
     ) -> Option<&mut ResidentSurfaceEntry> {
-        self.entries.values_mut().find(|e| e.image_id == image_id)
+        let handle = self
+            .key_to_handle
+            .values()
+            .copied()
+            .find(|&h| self.slots.get(h).is_ok_and(|e| e.image_id == image_id))?;
+        self.slots.get_mut(handle).ok()
+    }
+
+    fn remove_by_key(&mut self, key: &ResidentSurfaceKey) -> Option<ResidentSurfaceEntry> {
+        let handle = self.key_to_handle.remove(key)?;
+        self.slots.remove(handle).ok()
     }
 
     /// Returns all keys whose physical ranges overlap `phys_ranges`.
@@ -511,7 +557,7 @@ impl ResidentSurfaceTable {
         &self,
         phys_ranges: &[(u64, u64)],
     ) -> Vec<ResidentSurfaceKey> {
-        self.entries
+        self.key_to_handle
             .keys()
             .filter(|k| ranges_overlap(&k.phys_ranges, phys_ranges))
             .cloned()
@@ -534,7 +580,8 @@ impl ResidentSurfaceTable {
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return None;
         }
-        let eligible = |key: &ResidentSurfaceKey, entry: &ResidentSurfaceEntry| -> bool {
+        let eligible = |entry: &ResidentSurfaceEntry| -> bool {
+            let key = &entry.key;
             !key.is_depth_stencil
                 && key.array_layers == 1
                 && key.sample_count == Maxwell3dSampleCount::S1
@@ -543,32 +590,29 @@ impl ResidentSurfaceTable {
                 && is_presentable_color_vk_format(key.canonical_format)
                 && entry.current_layout != vk::ImageLayout::UNDEFINED
         };
-        if let Some((key, _)) = self
-            .entries
-            .iter()
-            .filter(|(k, e)| eligible(k, e) && k.phys_ranges.as_ref() == phys_ranges)
-            .max_by_key(|(_, e)| e.last_used_seq)
+        if let Some(entry) = self
+            .values()
+            .filter(|e| eligible(e) && e.key.phys_ranges.as_ref() == phys_ranges)
+            .max_by_key(|e| e.last_used_seq)
         {
-            return Some(key.clone());
+            return Some(entry.key.clone());
         }
-        if let Some((key, _)) = self
-            .entries
-            .iter()
-            .filter(|(k, e)| eligible(k, e) && ranges_cover(phys_ranges, &k.phys_ranges))
-            .max_by_key(|(_, e)| e.last_used_seq)
+        if let Some(entry) = self
+            .values()
+            .filter(|e| eligible(e) && ranges_cover(phys_ranges, &e.key.phys_ranges))
+            .max_by_key(|e| e.last_used_seq)
         {
-            return Some(key.clone());
+            return Some(entry.key.clone());
         }
         let query_first_start = phys_ranges.first().map(|&(s, _)| s);
-        self.entries
-            .iter()
-            .filter(|(k, e)| {
-                eligible(k, e)
-                    && k.phys_ranges.first().map(|&(s, _)| s) == query_first_start
-                    && ranges_cover(&k.phys_ranges, phys_ranges)
+        self.values()
+            .filter(|e| {
+                eligible(e)
+                    && e.key.phys_ranges.first().map(|&(s, _)| s) == query_first_start
+                    && ranges_cover(&e.key.phys_ranges, phys_ranges)
             })
-            .max_by_key(|(_, e)| e.last_used_seq)
-            .map(|(k, _)| k.clone())
+            .max_by_key(|e| e.last_used_seq)
+            .map(|e| e.key.clone())
     }
 
     /// Returns keys of all dirty surfaces, optionally filtered to those overlapping `phys_ranges`.
@@ -577,34 +621,39 @@ impl ResidentSurfaceTable {
         &self,
         phys_ranges: Option<&[(u64, u64)]>,
     ) -> Vec<ResidentSurfaceKey> {
-        self.entries
-            .iter()
-            .filter(|(k, e)| {
-                e.dirty_on_gpu && phys_ranges.is_none_or(|r| ranges_overlap(&k.phys_ranges, r))
+        self.values()
+            .filter(|e| {
+                e.dirty_on_gpu && phys_ranges.is_none_or(|r| ranges_overlap(&e.key.phys_ranges, r))
             })
-            .map(|(k, _)| k.clone())
+            .map(|e| e.key.clone())
             .collect()
     }
 
     /// Evicts clean LRU entries until `incoming_bytes` and one new entry fit within budget,
     /// returning evicted entries so the caller can tear down their Vulkan handles.
-    /// Dirty entries (`dirty_on_gpu == true`) and `protected_keys` are never evicted (`[D1]`, `[D3]`).
-    pub(crate) fn evict_for(
+    /// Dirty entries (`dirty_on_gpu == true`) and `protected_handles` are never evicted (`[D1]`, `[D3]`).
+    pub(crate) fn evict_for_handles(
         &mut self,
         incoming_bytes: usize,
-        protected_keys: &[ResidentSurfaceKey],
+        protected_handles: &[ImageHandle],
     ) -> Vec<ResidentSurfaceEntry> {
         let mut evicted = Vec::new();
-        while (self.entries.len() >= self.max_entries
+        while (self.key_to_handle.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
-            && let Some(evict_key) = self
-                .entries
-                .iter()
-                .filter(|(k, e)| !e.dirty_on_gpu && !protected_keys.contains(k))
-                .min_by_key(|(_, e)| e.last_used_seq)
-                .map(|(k, _)| k.clone())
+            && let Some(evict_handle) = self
+                .key_to_handle
+                .values()
+                .copied()
+                .filter(|h| !protected_handles.contains(h))
+                .filter_map(|h| {
+                    let e = self.slots.get(h).ok()?;
+                    (!e.dirty_on_gpu).then_some((h, e.last_used_seq))
+                })
+                .min_by_key(|&(_, seq)| seq)
+                .map(|(h, _)| h)
         {
-            if let Some(removed) = self.entries.remove(&evict_key) {
+            if let Ok(removed) = self.slots.remove(evict_handle) {
+                self.key_to_handle.remove(&removed.key);
                 self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
                 evicted.push(removed);
             }
@@ -616,22 +665,37 @@ impl ResidentSurfaceTable {
         evicted
     }
 
+    /// Evicts clean LRU entries protecting the given keys.
+    #[cfg(test)]
+    pub(crate) fn evict_for(
+        &mut self,
+        incoming_bytes: usize,
+        protected_keys: &[ResidentSurfaceKey],
+    ) -> Vec<ResidentSurfaceEntry> {
+        let protected_handles: Vec<ImageHandle> = protected_keys
+            .iter()
+            .filter_map(|k| self.key_to_handle.get(k).copied())
+            .collect();
+        self.evict_for_handles(incoming_bytes, &protected_handles)
+    }
+
     /// Removes and returns any clean entries overlapping `key.phys_ranges` with a different key (`[B3]`).
     pub(crate) fn remove_clean_overlapping(
         &mut self,
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
         let keys: Vec<ResidentSurfaceKey> = self
-            .entries
-            .iter()
-            .filter(|(k, e)| {
-                !e.dirty_on_gpu && *k != key && ranges_overlap(&k.phys_ranges, &key.phys_ranges)
+            .values()
+            .filter(|e| {
+                !e.dirty_on_gpu
+                    && e.key != *key
+                    && ranges_overlap(&e.key.phys_ranges, &key.phys_ranges)
             })
-            .map(|(k, _)| k.clone())
+            .map(|e| e.key.clone())
             .collect();
         let mut removed = Vec::with_capacity(keys.len());
         for k in keys {
-            if let Some(entry) = self.entries.remove(&k) {
+            if let Some(entry) = self.remove_by_key(&k) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
                 removed.push(entry);
             }
@@ -651,16 +715,17 @@ impl ResidentSurfaceTable {
         key: &ResidentSurfaceKey,
     ) -> Vec<ResidentSurfaceEntry> {
         let keys: Vec<ResidentSurfaceKey> = self
-            .entries
-            .iter()
-            .filter(|(k, e)| {
-                e.dirty_on_gpu && *k != key && ranges_cover(&key.phys_ranges, &k.phys_ranges)
+            .values()
+            .filter(|e| {
+                e.dirty_on_gpu
+                    && e.key != *key
+                    && ranges_cover(&key.phys_ranges, &e.key.phys_ranges)
             })
-            .map(|(k, _)| k.clone())
+            .map(|e| e.key.clone())
             .collect();
         let mut removed = Vec::with_capacity(keys.len());
         for k in keys {
-            if let Some(entry) = self.entries.remove(&k) {
+            if let Some(entry) = self.remove_by_key(&k) {
                 self.total_bytes = self.total_bytes.saturating_sub(entry.footprint_bytes);
                 removed.push(entry);
             }
@@ -679,8 +744,8 @@ impl ResidentSurfaceTable {
     ) -> Vec<ResidentSurfaceEntry> {
         let mut evicted = Vec::new();
         for key in keys {
-            if self.entries.get(key).is_some_and(|e| !e.dirty_on_gpu)
-                && let Some(removed) = self.entries.remove(key)
+            if self.get(key).is_some_and(|e| !e.dirty_on_gpu)
+                && let Some(removed) = self.remove_by_key(key)
             {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.footprint_bytes);
                 evicted.push(removed);
@@ -695,30 +760,56 @@ impl ResidentSurfaceTable {
 
     /// Inserts `entry`, replacing any existing entry with the same key and evicting LRU entries if needed.
     /// Returns any replaced or evicted entries for Vulkan handle teardown.
-    pub(crate) fn insert_or_replace(
+    pub(crate) fn insert_or_replace_with_handles(
         &mut self,
         mut entry: ResidentSurfaceEntry,
-        protected_keys: &[ResidentSurfaceKey],
-    ) -> Vec<ResidentSurfaceEntry> {
+        protected_handles: &[ImageHandle],
+    ) -> (Option<ImageHandle>, Vec<ResidentSurfaceEntry>) {
         let mut retired = Vec::new();
-        if let Some(prev) = self.entries.remove(&entry.key) {
+        if let Some(prev) = self.remove_by_key(&entry.key) {
             self.total_bytes = self.total_bytes.saturating_sub(prev.footprint_bytes);
             retired.push(prev);
         }
-        retired.extend(self.evict_for(entry.footprint_bytes, protected_keys));
+        retired.extend(self.evict_for_handles(entry.footprint_bytes, protected_handles));
         entry.last_used_seq = self.next_seq();
-        self.total_bytes = self.total_bytes.saturating_add(entry.footprint_bytes);
-        self.entries.insert(entry.key.clone(), entry);
+        let key = entry.key.clone();
+        let footprint = entry.footprint_bytes;
+        let Ok(handle) = self.slots.insert(entry) else {
+            return (None, retired);
+        };
+        if let Ok(slot) = self.slots.get_mut(handle) {
+            slot.handle = Some(handle);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(footprint);
+        self.key_to_handle.insert(key, handle);
         self.mark_topology_changed();
         self.mark_snapshot_changed();
-        retired
+        (Some(handle), retired)
+    }
+
+    /// Inserts `entry` protecting the given keys (test/legacy wrapper).
+    #[cfg(test)]
+    pub(crate) fn insert_or_replace(
+        &mut self,
+        entry: ResidentSurfaceEntry,
+        protected_keys: &[ResidentSurfaceKey],
+    ) -> Vec<ResidentSurfaceEntry> {
+        let protected_handles: Vec<ImageHandle> = protected_keys
+            .iter()
+            .filter_map(|k| self.key_to_handle.get(k).copied())
+            .collect();
+        self.insert_or_replace_with_handles(entry, &protected_handles)
+            .1
     }
 
     /// Destroys all resident surface views, images, and memory allocations.
     pub(crate) fn destroy(&mut self, dev: &ash::Device) {
-        let had_entries = !self.entries.is_empty();
-        for (_, entry) in self.entries.drain() {
-            entry.destroy(dev);
+        let had_entries = !self.key_to_handle.is_empty();
+        let handles: Vec<ImageHandle> = self.key_to_handle.drain().map(|(_, h)| h).collect();
+        for h in handles {
+            if let Ok(entry) = self.slots.remove(h) {
+                entry.destroy(dev);
+            }
         }
         self.total_bytes = 0;
         if had_entries {
@@ -765,6 +856,7 @@ mod tests {
         is_depth_stencil: bool,
     ) -> ResidentSurfaceEntry {
         ResidentSurfaceEntry {
+            handle: None,
             key: dummy_key(phys_start, len, is_depth_stencil),
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),

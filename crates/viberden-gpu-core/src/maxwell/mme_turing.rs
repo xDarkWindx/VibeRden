@@ -670,6 +670,9 @@ pub struct TuringMmeInterpreter {
     limits: TuringMmeLimits,
     counters: TuringMmeCounters,
     dram: Box<[u32]>,
+    dram_undo_scratch: Vec<(usize, u32)>,
+    dma_fifo_scratch: Box<[u32]>,
+    dma_raw_bytes_scratch: Vec<u8>,
 }
 
 impl Default for TuringMmeInterpreter {
@@ -678,6 +681,9 @@ impl Default for TuringMmeInterpreter {
             limits: TuringMmeLimits::default(),
             counters: TuringMmeCounters::default(),
             dram: vec![0_u32; TURING_MME_DRAM_WORDS].into_boxed_slice(),
+            dram_undo_scratch: Vec::new(),
+            dma_fifo_scratch: vec![0_u32; TURING_MME_DMA_FIFO_WORDS].into_boxed_slice(),
+            dma_raw_bytes_scratch: Vec::new(),
         }
     }
 }
@@ -690,6 +696,9 @@ impl TuringMmeInterpreter {
             limits,
             counters: TuringMmeCounters::default(),
             dram: vec![0_u32; TURING_MME_DRAM_WORDS].into_boxed_slice(),
+            dram_undo_scratch: Vec::new(),
+            dma_fifo_scratch: vec![0_u32; TURING_MME_DMA_FIFO_WORDS].into_boxed_slice(),
+            dma_raw_bytes_scratch: Vec::new(),
         })
     }
 
@@ -748,7 +757,7 @@ impl TuringMmeInterpreter {
         out: &mut Vec<MmeEmittedMethod>,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let start_out_len = out.len();
-        let mut dram_undo: Vec<(usize, u32)> = Vec::new();
+        self.dram_undo_scratch.clear();
         let mut dma_reads_delta = 0_u64;
 
         let result = execute_program(
@@ -757,7 +766,9 @@ impl TuringMmeInterpreter {
             params,
             self.limits,
             &mut self.dram,
-            &mut dram_undo,
+            &mut self.dram_undo_scratch,
+            &mut self.dma_fifo_scratch,
+            &mut self.dma_raw_bytes_scratch,
             &mut dma_reads_delta,
             regs,
             bus,
@@ -784,7 +795,7 @@ impl TuringMmeInterpreter {
             }
             Err(err) => {
                 // Roll back Data RAM writes in reverse order so state is atomically unchanged.
-                for (idx, prev) in dram_undo.into_iter().rev() {
+                for (idx, prev) in self.dram_undo_scratch.drain(..).rev() {
                     if let Some(slot) = self.dram.get_mut(idx) {
                         *slot = prev;
                     }
@@ -819,6 +830,8 @@ fn execute_program<R: MmeRegisterFile>(
     limits: TuringMmeLimits,
     dram: &mut [u32],
     dram_undo: &mut Vec<(usize, u32)>,
+    dma_fifo: &mut [u32],
+    dma_raw_bytes: &mut Vec<u8>,
     dma_reads_delta: &mut u64,
     regs: &mut R,
     mut bus: Option<&mut dyn GpuMemoryBus>,
@@ -838,7 +851,6 @@ fn execute_program<R: MmeRegisterFile>(
     let mut consumed_params = 0_usize;
     let mut param_cursor = 0_usize;
     let mut using_dma_fifo = false;
-    let mut dma_fifo = vec![0_u32; TURING_MME_DMA_FIFO_WORDS].into_boxed_slice();
     let mut dma_fifo_len = 0_usize;
     let mut dma_count = 0_usize;
     let mut address_high = 0_u32;
@@ -953,9 +965,9 @@ fn execute_program<R: MmeRegisterFile>(
                             });
                         };
                         let byte_len = dma_count.wrapping_mul(4);
-                        let mut raw_bytes = vec![0_u8; byte_len];
+                        dma_raw_bytes.resize(byte_len, 0_u8);
                         if bus_ref
-                            .read_gpu(GpuVAddr::new(address), &mut raw_bytes)
+                            .read_gpu(GpuVAddr::new(address), &mut dma_raw_bytes[..byte_len])
                             .is_err()
                         {
                             return Err(TuringMmeError::FifoDmaReadFailed {
@@ -963,7 +975,7 @@ fn execute_program<R: MmeRegisterFile>(
                                 words: dma_count,
                             });
                         }
-                        let (chunks, _) = raw_bytes.as_chunks::<4>();
+                        let (chunks, _) = dma_raw_bytes[..byte_len].as_chunks::<4>();
                         for (dst_slot, &chunk) in dma_fifo.iter_mut().take(dma_count).zip(chunks) {
                             *dst_slot = u32::from_le_bytes(chunk);
                         }

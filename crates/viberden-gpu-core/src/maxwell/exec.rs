@@ -1330,6 +1330,10 @@ pub struct MaxwellChannelExecutor {
     /// Set while the channel waits for a semaphore that the CPU or another channel has not
     /// released yet; the hardware puller stalls there, so later work queues behind it.
     parked: Option<ParkedWork>,
+    ops_3d_scratch: Vec<Maxwell3dOp>,
+    decoded_scratch: Vec<MaxwellOp>,
+    raw_bytes_scratch: Vec<u8>,
+    words_scratch: Vec<u32>,
 }
 
 impl MaxwellChannelExecutor {
@@ -1365,6 +1369,10 @@ impl MaxwellChannelExecutor {
             maxwell_compute,
             last_op_tag: "init",
             parked: None,
+            ops_3d_scratch: Vec::new(),
+            decoded_scratch: Vec::new(),
+            raw_bytes_scratch: Vec::new(),
+            words_scratch: Vec::new(),
         })
     }
 
@@ -1585,26 +1593,118 @@ impl MaxwellChannelExecutor {
         stats: &mut SubmitStats,
     ) -> Result<usize, GpuExecError> {
         let mut completed = 0_usize;
-        let mut ops_3d = Vec::new();
-        let mut decoded = Vec::new();
+        let mut ops_3d = std::mem::take(&mut self.ops_3d_scratch);
+        ops_3d.clear();
+        let mut decoded = std::mem::take(&mut self.decoded_scratch);
+        decoded.clear();
         let mut pending_cbuf = PendingCbufWrite::default();
-        loop {
-            if !work.ops.is_empty() {
-                let t_batch = std::time::Instant::now();
-                let pre_sub = stats
-                    .m3d_op_ns
-                    .saturating_add(stats.m2d_ns)
-                    .saturating_add(stats.mcomp_ns);
-                while let Some(op) = work.ops.pop_front() {
-                    if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
-                        addr,
-                        payload,
-                        op: compare,
-                    }) = &op.kind
-                    {
-                        pending_cbuf.flush(bus)?;
-                        self.last_op_tag = "puller_semaphore_acquire";
-                        if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
+        let res = (|| -> Result<usize, GpuExecError> {
+            loop {
+                if !work.ops.is_empty() {
+                    let t_batch = std::time::Instant::now();
+                    let pre_sub = stats
+                        .m3d_op_ns
+                        .saturating_add(stats.m2d_ns)
+                        .saturating_add(stats.mcomp_ns);
+                    while let Some(op) = work.ops.pop_front() {
+                        if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
+                            addr,
+                            payload,
+                            op: compare,
+                        }) = &op.kind
+                        {
+                            pending_cbuf.flush(bus)?;
+                            self.last_op_tag = "puller_semaphore_acquire";
+                            if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
+                                let post_sub = stats
+                                    .m3d_op_ns
+                                    .saturating_add(stats.m2d_ns)
+                                    .saturating_add(stats.mcomp_ns);
+                                let batch_ns =
+                                    u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                                stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                    batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                );
+                                work.ops.push_front(op);
+                                stats.acquire_suspensions =
+                                    stats.acquire_suspensions.saturating_add(1);
+                                self.parked = Some(work);
+                                return Ok(completed);
+                            }
+                        }
+                        self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
+                    }
+                    pending_cbuf.flush(bus)?;
+                    let post_sub = stats
+                        .m3d_op_ns
+                        .saturating_add(stats.m2d_ns)
+                        .saturating_add(stats.mcomp_ns);
+                    let batch_ns = u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    stats.m3d_front_ns = stats
+                        .m3d_front_ns
+                        .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
+                }
+                match work.queue.pop_front() {
+                    None => return Ok(completed),
+                    Some(QueuedWork::SubmitEnd) => {
+                        self.puller.finish_submit()?;
+                        completed = completed.saturating_add(1);
+                    }
+                    Some(QueuedWork::Entry(work_seq, raw_entry)) => {
+                        let t_fe = std::time::Instant::now();
+                        decoded.clear();
+                        self.fetch_entry(work_seq, raw_entry, bus, stats, &mut decoded)?;
+                        stats.fetch_ns = stats.fetch_ns.saturating_add(
+                            u64::try_from(t_fe.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                        if !decoded.is_empty() {
+                            let t_batch = std::time::Instant::now();
+                            let pre_sub = stats
+                                .m3d_op_ns
+                                .saturating_add(stats.m2d_ns)
+                                .saturating_add(stats.mcomp_ns);
+                            let mut iter = decoded.drain(..);
+                            while let Some(op) = iter.next() {
+                                if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
+                                    addr,
+                                    payload,
+                                    op: compare,
+                                }) = &op.kind
+                                {
+                                    pending_cbuf.flush(bus)?;
+                                    self.last_op_tag = "puller_semaphore_acquire";
+                                    if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)?
+                                    {
+                                        let post_sub = stats
+                                            .m3d_op_ns
+                                            .saturating_add(stats.m2d_ns)
+                                            .saturating_add(stats.mcomp_ns);
+                                        let batch_ns =
+                                            u64::try_from(t_batch.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX);
+                                        stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                            batch_ns
+                                                .saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                        );
+                                        work.ops.push_back(op);
+                                        work.ops.extend(iter);
+                                        stats.acquire_suspensions =
+                                            stats.acquire_suspensions.saturating_add(1);
+                                        self.parked = Some(work);
+                                        return Ok(completed);
+                                    }
+                                }
+                                self.execute_op(
+                                    op,
+                                    &mut ops_3d,
+                                    &mut pending_cbuf,
+                                    bus,
+                                    sinks,
+                                    stats,
+                                )?;
+                            }
+                            drop(iter);
+                            pending_cbuf.flush(bus)?;
                             let post_sub = stats
                                 .m3d_op_ns
                                 .saturating_add(stats.m2d_ns)
@@ -1614,42 +1714,16 @@ impl MaxwellChannelExecutor {
                             stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
                                 batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
                             );
-                            work.ops.push_front(op);
-                            stats.acquire_suspensions =
-                                stats.acquire_suspensions.saturating_add(1);
-                            self.parked = Some(work);
-                            return Ok(completed);
                         }
                     }
-                    self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
-                }
-                pending_cbuf.flush(bus)?;
-                let post_sub = stats
-                    .m3d_op_ns
-                    .saturating_add(stats.m2d_ns)
-                    .saturating_add(stats.mcomp_ns);
-                let batch_ns = u64::try_from(t_batch.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                stats.m3d_front_ns = stats
-                    .m3d_front_ns
-                    .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
-            }
-            match work.queue.pop_front() {
-                None => return Ok(completed),
-                Some(QueuedWork::SubmitEnd) => {
-                    self.puller.finish_submit()?;
-                    completed = completed.saturating_add(1);
-                }
-                Some(QueuedWork::Entry(work_seq, raw_entry)) => {
-                    let t_fe = std::time::Instant::now();
-                    decoded.clear();
-                    self.fetch_entry(work_seq, raw_entry, bus, stats, &mut decoded)?;
-                    work.ops.extend(decoded.drain(..));
-                    stats.fetch_ns = stats
-                        .fetch_ns
-                        .saturating_add(u64::try_from(t_fe.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 }
             }
-        }
+        })();
+        ops_3d.clear();
+        self.ops_3d_scratch = ops_3d;
+        decoded.clear();
+        self.decoded_scratch = decoded;
+        res
     }
 
     /// Fetches and decodes one GPFIFO entry into `ops`.
@@ -1685,19 +1759,17 @@ impl MaxwellChannelExecutor {
         let byte_len = word_count
             .checked_mul(4)
             .ok_or(GpuExecError::InvalidSurface("GPFIFO byte length overflow"))?;
-        let mut raw_bytes = vec![0u8; byte_len];
+        self.raw_bytes_scratch.resize(byte_len, 0u8);
         self.last_op_tag = "gpfifo_fetch";
-        bus.read_gpu(entry.addr, &mut raw_bytes)?;
+        bus.read_gpu(entry.addr, &mut self.raw_bytes_scratch[..byte_len])?;
 
-        let (word_chunks, _) = raw_bytes.as_chunks::<4>();
-        let words: Vec<u32> = word_chunks
-            .iter()
-            .copied()
-            .map(u32::from_le_bytes)
-            .collect();
+        let (word_chunks, _) = self.raw_bytes_scratch[..byte_len].as_chunks::<4>();
+        self.words_scratch.clear();
+        self.words_scratch
+            .extend(word_chunks.iter().copied().map(u32::from_le_bytes));
         stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
         self.puller
-            .push_words(self.channel, work_seq, &words, ops)?;
+            .push_words(self.channel, work_seq, &self.words_scratch, ops)?;
         Ok(())
     }
 

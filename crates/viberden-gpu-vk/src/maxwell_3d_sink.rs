@@ -47,7 +47,7 @@ use viberden_shader::{
     TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, texture_2d_descriptor_binding,
     translate_to_spirv,
 };
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
+use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, WorkSeq};
 
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
@@ -3740,6 +3740,7 @@ fn try_resolve_resident_tex_binding(
             let source = if is_feedback || needs_crop_copy {
                 ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
                 ResidentTexSource::FeedbackCopy {
+                    handle: snap.handle,
                     surface_key: snap.key.clone(),
                     vk_format: eff_vk_format,
                     aspect,
@@ -3749,6 +3750,7 @@ fn try_resolve_resident_tex_binding(
             } else {
                 ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
                 ResidentTexSource::Direct {
+                    handle: snap.handle,
                     surface_key: snap.key.clone(),
                     vk_format: eff_vk_format,
                     aspect,
@@ -3978,6 +3980,7 @@ fn try_resolve_resident_tex_binding(
         let source = if is_feedback || needs_crop_copy {
             ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
             ResidentTexSource::FeedbackCopy {
+                handle: snap.handle,
                 surface_key: snap.key.clone(),
                 vk_format: eff_vk_format,
                 aspect,
@@ -3987,6 +3990,7 @@ fn try_resolve_resident_tex_binding(
         } else {
             ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
             ResidentTexSource::Direct {
+                handle: snap.handle,
                 surface_key: snap.key.clone(),
                 vk_format: eff_vk_format,
                 aspect,
@@ -7351,10 +7355,12 @@ pub struct VkMaxwell3dSink {
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
+    cached_snap_by_key: HashMap<ResidentSurfaceKey, usize>,
     cached_snapshot_first_phys: HashSet<u64>,
     cached_mirror_epoch: u64,
     last_pre_land_mirror_epoch: u64,
-    last_pre_land_keys: Vec<ResidentSurfaceKey>,
+    last_pre_land_handles: Vec<Option<ImageHandle>>,
+    last_pre_land_keys_fallback: Vec<ResidentSurfaceKey>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
@@ -7374,6 +7380,7 @@ pub struct VkMaxwell3dSink {
 
 struct CachedHeapResidentSlot {
     slot: u32,
+    handle: Option<ImageHandle>,
     surface_key: ResidentSurfaceKey,
     vk_format: vk::Format,
     aspect: vk::ImageAspectFlags,
@@ -7530,6 +7537,7 @@ fn match_candidate_against_snapshot(
     let copy_extent = (c.tic.width < snap.key.width).then_some((c.tic.width, c.tic.height));
     Some(Some(CachedHeapResidentSlot {
         slot: c.slot,
+        handle: snap.handle,
         surface_key: snap.key.clone(),
         vk_format: eff_vk_format,
         aspect,
@@ -7849,6 +7857,7 @@ impl CachedBindlessHeapState {
                     ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges);
                 let source = if is_feedback || r.copy_extent.is_some() {
                     ResidentTexSource::FeedbackCopy {
+                        handle: r.handle,
                         surface_key: r.surface_key.clone(),
                         vk_format: r.vk_format,
                         aspect: r.aspect,
@@ -7857,6 +7866,7 @@ impl CachedBindlessHeapState {
                     }
                 } else {
                     ResidentTexSource::Direct {
+                        handle: r.handle,
                         surface_key: r.surface_key.clone(),
                         vk_format: r.vk_format,
                         aspect: r.aspect,
@@ -9289,10 +9299,12 @@ impl VkMaxwell3dSink {
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Arc::from([]),
+            cached_snap_by_key: HashMap::new(),
             cached_snapshot_first_phys: HashSet::new(),
             cached_mirror_epoch: 0,
             last_pre_land_mirror_epoch: 0,
-            last_pre_land_keys: Vec::new(),
+            last_pre_land_handles: Vec::new(),
+            last_pre_land_keys_fallback: Vec::new(),
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             perf,
             async_error: Arc::new(Mutex::new(None)),
@@ -15980,6 +15992,7 @@ fn fetch_stage_graphics_storage_images_resident(
                         stage,
                         descriptor_binding: img.binding,
                         target: layout.target,
+                        handle: snap.and_then(|s| s.handle),
                         key,
                         vk_format: storage_vk_format,
                         writable: img.writable,
@@ -16258,14 +16271,9 @@ fn fetch_all_draw_cbufs_cached(
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     zero_cbuf_counter: &AtomicU64,
-) -> Result<Vec<(ShaderStage, u32, Arc<[u8]>)>, GpuExecError> {
-    let mut cbufs = Vec::with_capacity(
-        vs_tr
-            .resources
-            .cbufs
-            .len()
-            .saturating_add(fs_tr.resources.cbufs.len()),
-    );
+    cbufs: &mut Vec<(ShaderStage, u32, Arc<[u8]>)>,
+) -> Result<(), GpuExecError> {
+    cbufs.clear();
     let root_tables = cmd.native_root_tables.as_deref();
     fetch_stage_cbufs_cached(
         ShaderStage::Vertex,
@@ -16275,7 +16283,7 @@ fn fetch_all_draw_cbufs_cached(
         root_tables,
         bus,
         cbuf_cache,
-        &mut cbufs,
+        cbufs,
         Some(zero_cbuf_counter),
     )?;
     fetch_stage_cbufs_cached(
@@ -16286,10 +16294,10 @@ fn fetch_all_draw_cbufs_cached(
         root_tables,
         bus,
         cbuf_cache,
-        &mut cbufs,
+        cbufs,
         Some(zero_cbuf_counter),
     )?;
-    Ok(cbufs)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -17010,11 +17018,22 @@ impl VkMaxwell3dSink {
         if !is_verify
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.last_pre_land_mirror_epoch
-            && target_keys.len() == self.last_pre_land_keys.len()
+            && target_keys.len() == self.last_pre_land_handles.len()
+            && target_keys.iter().all(|&(_, fo)| !fo)
             && target_keys
                 .iter()
-                .zip(self.last_pre_land_keys.iter())
-                .all(|(&(k, full_overwrite), cached)| !full_overwrite && k == cached)
+                .zip(self.last_pre_land_handles.iter())
+                .zip(self.last_pre_land_keys_fallback.iter())
+                .all(|((&(k, _), &cached_h), cached_k)| {
+                    if let Some(ch) = cached_h {
+                        self.cached_snap_by_key
+                            .get(k)
+                            .and_then(|&idx| snapshots.get(idx))
+                            .is_some_and(|s| s.handle == Some(ch))
+                    } else {
+                        k == cached_k
+                    }
+                })
         {
             return Ok(Vec::new());
         }
@@ -17130,9 +17149,17 @@ impl VkMaxwell3dSink {
             && target_keys.iter().all(|&(_, full_overwrite)| !full_overwrite)
         {
             self.last_pre_land_mirror_epoch = cur_mirror_epoch;
-            self.last_pre_land_keys.clear();
-            self.last_pre_land_keys
-                .extend(target_keys.iter().map(|&(k, _)| k.clone()));
+            self.last_pre_land_handles.clear();
+            self.last_pre_land_keys_fallback.clear();
+            for &(k, _) in target_keys {
+                let h = self
+                    .cached_snap_by_key
+                    .get(k)
+                    .and_then(|&idx| snapshots.get(idx))
+                    .and_then(|s| s.handle);
+                self.last_pre_land_handles.push(h);
+                self.last_pre_land_keys_fallback.push(k.clone());
+            }
         } else {
             self.last_pre_land_mirror_epoch = 0;
         }
@@ -17168,8 +17195,10 @@ impl VkMaxwell3dSink {
         let snaps = self.finish_worker_reply(reply_rx.recv())?;
         if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
             self.cached_snapshots = Arc::clone(&snaps);
+            self.cached_snap_by_key.clear();
             self.cached_snapshot_first_phys.clear();
-            for s in snaps.iter() {
+            for (idx, s) in snaps.iter().enumerate() {
+                self.cached_snap_by_key.insert(s.key.clone(), idx);
                 if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
                     self.cached_snapshot_first_phys.insert(first_phys);
                 }
@@ -18094,14 +18123,16 @@ impl VkMaxwell3dSink {
                         patch_resident.retain(|r| !changed_slot_set.contains(&r.slot));
                         cached.resident_slots.retain(|r| !changed_slot_set.contains(&r.slot));
                         for r in &newly_bound_res {
-                            let (surface_key, vk_format, aspect, swizzle, copy_extent) =
+                            let (handle, surface_key, vk_format, aspect, swizzle, copy_extent) =
                                 match &r.source {
                                     ResidentTexSource::Direct {
+                                        handle,
                                         surface_key,
                                         vk_format,
                                         aspect,
                                         swizzle,
                                     } => (
+                                        *handle,
                                         surface_key.clone(),
                                         *vk_format,
                                         *aspect,
@@ -18109,12 +18140,14 @@ impl VkMaxwell3dSink {
                                         None,
                                     ),
                                     ResidentTexSource::FeedbackCopy {
+                                        handle,
                                         surface_key,
                                         vk_format,
                                         aspect,
                                         swizzle,
                                         copy_extent,
                                     } => (
+                                        *handle,
                                         surface_key.clone(),
                                         *vk_format,
                                         *aspect,
@@ -18125,6 +18158,7 @@ impl VkMaxwell3dSink {
                                 };
                             cached.resident_slots.push(CachedHeapResidentSlot {
                                 slot: r.slot,
+                                handle,
                                 surface_key,
                                 vk_format,
                                 aspect,
@@ -18424,14 +18458,16 @@ impl VkMaxwell3dSink {
                                 .resident
                                 .iter()
                                 .filter_map(|r| {
-                                    let (surface_key, vk_format, aspect, swizzle, copy_extent) =
+                                    let (handle, surface_key, vk_format, aspect, swizzle, copy_extent) =
                                         match &r.source {
                                             ResidentTexSource::Direct {
+                                                handle,
                                                 surface_key,
                                                 vk_format,
                                                 aspect,
                                                 swizzle,
                                             } => (
+                                                *handle,
                                                 surface_key.clone(),
                                                 *vk_format,
                                                 *aspect,
@@ -18439,12 +18475,14 @@ impl VkMaxwell3dSink {
                                                 None,
                                             ),
                                             ResidentTexSource::FeedbackCopy {
+                                                handle,
                                                 surface_key,
                                                 vk_format,
                                                 aspect,
                                                 swizzle,
                                                 copy_extent,
                                             } => (
+                                                *handle,
                                                 surface_key.clone(),
                                                 *vk_format,
                                                 *aspect,
@@ -18457,6 +18495,7 @@ impl VkMaxwell3dSink {
                                         };
                                     Some(CachedHeapResidentSlot {
                                         slot: r.slot,
+                                        handle,
                                         surface_key,
                                         vk_format,
                                         aspect,
@@ -18681,25 +18720,39 @@ impl VkMaxwell3dSink {
                 ))?;
             verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
         }
+        let use_snap_map = self.cached_mirror_epoch != 0
+            && Arc::ptr_eq(&snapshots, &self.cached_snapshots);
+        let lookup_snap = |map: &HashMap<ResidentSurfaceKey, usize>,
+                           k: &ResidentSurfaceKey|
+         -> Option<&ResidentSurfaceSnapshot> {
+            if use_snap_map {
+                map.get(k).and_then(|&idx| snapshots.get(idx))
+            } else {
+                snapshots.iter().find(|s| s.key == *k)
+            }
+        };
         let mut resident_rts = std::mem::take(&mut self.scratch_resident_rts);
         resident_rts.clear();
 
         for (key, footprint, rt, fmt) in &rt_keys {
-            let snap = snapshots.iter().find(|s| s.key == *key);
-            let is_hit = snap.is_some_and(|s| {
-                s.dirty_on_gpu
-                    || (!s.page_stamps.is_empty()
-                        && ((s.region_write_epoch.is_some()
-                            && bus.region_write_epoch_for_gpu_range(
-                                rt.address,
-                                ByteLen::new(*footprint),
-                            ) == s.region_write_epoch)
-                            || bus.validate_gpu_page_epochs_for_range(
-                                rt.address,
-                                ByteLen::new(*footprint),
-                                &s.page_stamps,
-                            )))
-            });
+            let (is_hit, snap_handle) = {
+                let snap = lookup_snap(&self.cached_snap_by_key, key);
+                let hit = snap.is_some_and(|s| {
+                    s.dirty_on_gpu
+                        || (!s.page_stamps.is_empty()
+                            && ((s.region_write_epoch.is_some()
+                                && bus.region_write_epoch_for_gpu_range(
+                                    rt.address,
+                                    ByteLen::new(*footprint),
+                                ) == s.region_write_epoch)
+                                || bus.validate_gpu_page_epochs_for_range(
+                                    rt.address,
+                                    ByteLen::new(*footprint),
+                                    &s.page_stamps,
+                                )))
+                });
+                (hit, snap.and_then(|s| s.handle))
+            };
             let mut page_stamps = Vec::new();
             let initial_pixels = if is_hit {
                 self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
@@ -18729,6 +18782,7 @@ impl VkMaxwell3dSink {
                 bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint))
             };
             resident_rts.push(ResidentRtAttachmentReq {
+                handle: snap_handle,
                 key: key.clone(),
                 rt_format: *fmt,
                 vk_format,
@@ -18745,21 +18799,24 @@ impl VkMaxwell3dSink {
         let mut verify_pre_depth: Option<Vec<u8>> = None;
         let mut verify_pre_stencil: Option<Vec<u8>> = None;
         let resident_zeta = if let Some((ref key, footprint, zeta)) = zeta_key_info {
-            let snap = snapshots.iter().find(|s| s.key == *key);
-            let is_hit = snap.is_some_and(|s| {
-                s.dirty_on_gpu
-                    || (!s.page_stamps.is_empty()
-                        && ((s.region_write_epoch.is_some()
-                            && bus.region_write_epoch_for_gpu_range(
-                                zeta.address,
-                                ByteLen::new(footprint),
-                            ) == s.region_write_epoch)
-                            || bus.validate_gpu_page_epochs_for_range(
-                                zeta.address,
-                                ByteLen::new(footprint),
-                                &s.page_stamps,
-                            )))
-            });
+            let (is_hit, snap_handle) = {
+                let snap = lookup_snap(&self.cached_snap_by_key, key);
+                let hit = snap.is_some_and(|s| {
+                    s.dirty_on_gpu
+                        || (!s.page_stamps.is_empty()
+                            && ((s.region_write_epoch.is_some()
+                                && bus.region_write_epoch_for_gpu_range(
+                                    zeta.address,
+                                    ByteLen::new(footprint),
+                                ) == s.region_write_epoch)
+                                || bus.validate_gpu_page_epochs_for_range(
+                                    zeta.address,
+                                    ByteLen::new(footprint),
+                                    &s.page_stamps,
+                                )))
+                });
+                (hit, snap.and_then(|s| s.handle))
+            };
             let mut page_stamps = Vec::new();
             let (initial_depth, initial_stencil) = if is_hit {
                 self.resident_rt_hits.fetch_add(1, Ordering::Relaxed);
@@ -18796,6 +18853,7 @@ impl VkMaxwell3dSink {
                 bus.region_write_epoch_for_gpu_range(zeta.address, ByteLen::new(footprint))
             };
             Some(ResidentZetaAttachmentReq {
+                handle: snap_handle,
                 key: key.clone(),
                 depth_format,
                 initial_depth,
@@ -18888,7 +18946,7 @@ impl VkMaxwell3dSink {
         let all_simgs_already_dirty = resident_storage_images
             .iter()
             .filter(|r| r.writable)
-            .all(|r| snapshots.iter().any(|s| s.key == r.key && s.dirty_on_gpu));
+            .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
         let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
         for t in &normal_textures {
             if t.content_id != 0 && !t.pixels.is_empty() {
@@ -19002,10 +19060,12 @@ impl VkMaxwell3dSink {
 
         let all_rts_already_dirty = rt_keys
             .iter()
-            .all(|(k, ..)| snapshots.iter().any(|s| s.key == *k && s.dirty_on_gpu));
+            .all(|(k, ..)| lookup_snap(&self.cached_snap_by_key, k).is_some_and(|s| s.dirty_on_gpu));
         let zeta_already_dirty = zeta_key_info
             .as_ref()
-            .is_none_or(|(zk, ..)| snapshots.iter().any(|s| s.key == *zk && s.dirty_on_gpu));
+            .is_none_or(|(zk, ..)| {
+                lookup_snap(&self.cached_snap_by_key, zk).is_some_and(|s| s.dirty_on_gpu)
+            });
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
         let has_any_resident_write =
             !rt_keys.is_empty() || zeta_key_info.is_some() || !writable_rsi_phys.is_empty();
@@ -19168,6 +19228,7 @@ impl VkMaxwell3dSink {
                     vk_format,
                     aspect,
                     swizzle,
+                    ..
                 }
                 | ResidentTexSource::FeedbackCopy {
                     surface_key,
@@ -19543,13 +19604,15 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
         let t_cbuf = self.perf.start_timer();
-        let cbufs = fetch_all_draw_cbufs_cached(
+        let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
+        fetch_all_draw_cbufs_cached(
             &vs_tr,
             &fs_tr,
             cmd,
             bus,
             &mut self.cbuf_read_cache,
             &self.zero_cbuf_bindings,
+            &mut cbufs,
         )?;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(

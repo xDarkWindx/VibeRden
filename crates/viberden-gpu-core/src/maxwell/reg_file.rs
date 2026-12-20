@@ -435,16 +435,193 @@ impl ProvisionalRegisterDelta {
     }
 }
 
+/// Reusable O(1) epoch-stamped provisional register overlay eliminating per-macro `BTreeMap` churn.
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionalRegScratch {
+    epoch: u32,
+    reg_epoch: Box<[u32]>,
+    reg_val: Box<[u32]>,
+    shadow_epoch: Box<[u32]>,
+    shadow_val: Box<[u32]>,
+    pending_shadow_control: ShadowRamControl,
+}
+
+impl Default for ProvisionalRegScratch {
+    fn default() -> Self {
+        Self {
+            epoch: 0,
+            reg_epoch: vec![0_u32; MAXWELL_3D_REG_COUNT].into_boxed_slice(),
+            reg_val: vec![0_u32; MAXWELL_3D_REG_COUNT].into_boxed_slice(),
+            shadow_epoch: vec![0_u32; MAXWELL_3D_REG_COUNT].into_boxed_slice(),
+            shadow_val: vec![0_u32; MAXWELL_3D_REG_COUNT].into_boxed_slice(),
+            pending_shadow_control: ShadowRamControl::default(),
+        }
+    }
+}
+
+impl ProvisionalRegScratch {
+    fn reset(&mut self, initial_control: ShadowRamControl) {
+        let next = self.epoch.wrapping_add(1);
+        if next == 0 {
+            self.reg_epoch.fill(0);
+            self.shadow_epoch.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch = next;
+        }
+        self.pending_shadow_control = initial_control;
+    }
+
+    #[inline]
+    fn read_reg(
+        &self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+    ) -> u32 {
+        let idx = usize::from(method);
+        if let Some(&ep) = self.reg_epoch.get(idx)
+            && ep == self.epoch
+            && let Some(&v) = self.reg_val.get(idx)
+        {
+            return v;
+        }
+        bank.read(method)
+    }
+
+    #[inline]
+    fn read_shadow(
+        &self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+    ) -> u32 {
+        let idx = usize::from(method);
+        if let Some(&ep) = self.shadow_epoch.get(idx)
+            && ep == self.epoch
+            && let Some(&v) = self.shadow_val.get(idx)
+        {
+            return v;
+        }
+        bank.read_shadow(method)
+    }
+
+    #[inline]
+    fn set_reg(&mut self, method: u16, value: u32) {
+        let idx = usize::from(method);
+        if let (Some(ep), Some(slot)) = (self.reg_epoch.get_mut(idx), self.reg_val.get_mut(idx)) {
+            *ep = self.epoch;
+            *slot = value;
+        }
+    }
+
+    #[inline]
+    fn set_shadow(&mut self, method: u16, value: u32) {
+        let idx = usize::from(method);
+        if let (Some(ep), Some(slot)) = (
+            self.shadow_epoch.get_mut(idx),
+            self.shadow_val.get_mut(idx),
+        ) {
+            *ep = self.epoch;
+            *slot = value;
+        }
+    }
+
+    fn write_provisional(
+        &mut self,
+        bank: &RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        method: u16,
+        arg: u32,
+    ) {
+        if usize::from(method) >= MAXWELL_3D_REG_COUNT {
+            return;
+        }
+        let resolved = match self.pending_shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                self.set_shadow(method, arg);
+                arg
+            }
+            ShadowRamControl::Passthrough => arg,
+            ShadowRamControl::Replay => self.read_shadow(bank, method),
+        };
+        self.set_reg(method, resolved);
+
+        if method == MAXWELL_3D_SHADOW_RAM_CONTROL
+            && let Ok(next_ctrl) = ShadowRamControl::decode(arg)
+        {
+            self.pending_shadow_control = next_ctrl;
+            self.set_shadow(method, arg);
+        }
+
+        match method {
+            FALCON_FIRMWARE_CALL4 => {
+                self.set_reg(SHADOW_SCRATCH_BASE, 1);
+            }
+            CONST_BUFFER_DATA_FIRST..=CONST_BUFFER_DATA_LAST => {
+                let next = self.read_reg(bank, CONST_BUFFER_OFFSET).wrapping_add(4);
+                self.set_reg(CONST_BUFFER_OFFSET, next);
+            }
+            LOAD_MME_INSTRUCTION_RAM => {
+                let next = self
+                    .read_reg(bank, LOAD_MME_INSTRUCTION_RAM_POINTER)
+                    .wrapping_add(1);
+                self.set_reg(LOAD_MME_INSTRUCTION_RAM_POINTER, next);
+            }
+            LOAD_MME_START_ADDRESS_RAM => {
+                let next = self
+                    .read_reg(bank, LOAD_MME_START_ADDRESS_RAM_POINTER)
+                    .wrapping_add(1);
+                self.set_reg(LOAD_MME_START_ADDRESS_RAM_POINTER, next);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Zero-allocation provisional [`MmeRegisterFile`] view backed by [`ProvisionalRegScratch`].
+#[derive(Debug)]
+pub(crate) struct FastMaxwell3dProvisionalView<'a> {
+    bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+    scratch: &'a mut ProvisionalRegScratch,
+}
+
+impl<'a> FastMaxwell3dProvisionalView<'a> {
+    #[must_use]
+    pub(crate) fn new(
+        bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
+        scratch: &'a mut ProvisionalRegScratch,
+    ) -> Self {
+        scratch.reset(bank.shadow_control());
+        Self { bank, scratch }
+    }
+}
+
+impl MmeRegisterFile for FastMaxwell3dProvisionalView<'_> {
+    #[inline]
+    fn read_reg(&mut self, method: u16) -> u32 {
+        self.scratch.read_reg(self.bank, method)
+    }
+
+    #[inline]
+    fn write_provisional(&mut self, method: u16, arg: u32) {
+        self.scratch.write_provisional(self.bank, method, arg);
+    }
+
+    fn commit(&mut self) {}
+
+    fn rollback(&mut self) {}
+}
+
 /// Non-committing provisional [`MmeRegisterFile`] view over a shared Maxwell 3D [`RegisterBank`].
 ///
 /// Allows MME `READ` instructions to observe provisional in-macro writes, mirrored side effects,
 /// and provisional `ShadowRamControl` transitions without mutating the underlying register bank.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct Maxwell3dProvisionalView<'a> {
     bank: &'a RegisterBank<MAXWELL_3D_REG_COUNT, MAXWELL_3D_DIRTY_WORDS>,
     delta: ProvisionalRegisterDelta,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> Maxwell3dProvisionalView<'a> {
     #[must_use]
     pub(crate) fn new(

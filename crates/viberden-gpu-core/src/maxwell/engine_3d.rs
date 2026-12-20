@@ -20,7 +20,9 @@ use super::{
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
     MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
     TuringMmeInterpreter, TuringMmeSharedContext, block_linear_footprint_bytes, combine_gpu_va_40,
-    depth_format_bpp, make_gpu_range, reg_file::Maxwell3dProvisionalView, render_target_format_bpp,
+    depth_format_bpp, make_gpu_range,
+    reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch},
+    render_target_format_bpp,
 };
 
 /// Maxwell 3D (`0xB197`) register word offsets (`byte_offset / 4`, verified in `maxwell_3d.h`).
@@ -1480,6 +1482,7 @@ pub struct Maxwell3dEngine {
     macro_params: Vec<u32>,
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
     macro_reg_undo_scratch: Vec<super::reg_file::RegUndoEntry>,
+    provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     draw_instance_offset: u32,
     const_buffers:
@@ -1581,6 +1584,7 @@ impl Maxwell3dEngine {
             macro_params: Vec::new(),
             macro_emitted_scratch: Vec::new(),
             macro_reg_undo_scratch: Vec::new(),
+            provisional_scratch: ProvisionalRegScratch::default(),
             draw_indexed: false,
             draw_instance_offset: 0,
             const_buffers: [[None; MAX_CONST_BUFFER_SLOTS]; NUM_BIND_GROUP_STAGES],
@@ -1775,7 +1779,8 @@ impl Maxwell3dEngine {
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         let exec_res = if self.ampere_mode {
-            let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
+            let mut provisional_view =
+                FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
             let ctx = self.turing_shared.lock().map_err(|_| {
                 MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
             })?;
@@ -1790,7 +1795,8 @@ impl Maxwell3dEngine {
             drop(ctx);
             r.map(|_| ()).map_err(MaxwellFrontError::from)
         } else {
-            let mut provisional_view = Maxwell3dProvisionalView::new(&self.regs);
+            let mut provisional_view =
+                FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
             self.mme
                 .execute_macro_with_registers(
                     macro_index,

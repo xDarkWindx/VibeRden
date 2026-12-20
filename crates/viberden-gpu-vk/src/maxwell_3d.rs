@@ -33,7 +33,7 @@ use viberden_shader::{
     ShaderStage, SsboBinding, TranslateConfig, TranslateResult, build_binding_plan,
     resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
 };
-use viberden_types::{ContentEpoch, GpuFenceSeq, PageIndex};
+use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
 use crate::bindless_heap::{BindlessHeap, HEAP_BIND_STAGE, HeapImageSlot};
 use crate::cmd_ops::{
@@ -6461,6 +6461,7 @@ pub(crate) struct FusedDrawOutput {
 pub(crate) enum ResidentTexSource {
     /// Sample directly from the resident `VkImage` (not an active write target of this draw).
     Direct {
+        handle: Option<ImageHandle>,
         surface_key: ResidentSurfaceKey,
         vk_format: vk::Format,
         aspect: vk::ImageAspectFlags,
@@ -6469,6 +6470,7 @@ pub(crate) enum ResidentTexSource {
     /// Bound as an active write target of this draw (or cropped to logical GOB-unaligned width):
     /// copy GPU-to-GPU via `vkCmdCopyImage` first.
     FeedbackCopy {
+        handle: Option<ImageHandle>,
         surface_key: ResidentSurfaceKey,
         vk_format: vk::Format,
         aspect: vk::ImageAspectFlags,
@@ -6529,6 +6531,7 @@ type PendingCoherenceCommit = (
 /// Lightweight snapshot of a resident surface entry for sink-side RT-as-texture & hit checks.
 #[derive(Debug, Clone)]
 pub(crate) struct ResidentSurfaceSnapshot {
+    pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) image_id: u64,
     pub(crate) base_format: vk::Format,
@@ -6612,6 +6615,7 @@ type ZetaUploadBufs = (
 
 /// Per-RT attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentRtAttachmentReq {
+    pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) rt_format: MaxwellRtFormat,
     pub(crate) vk_format: vk::Format,
@@ -6623,6 +6627,7 @@ pub(crate) struct ResidentRtAttachmentReq {
 
 /// Depth/stencil ZETA attachment descriptor for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentZetaAttachmentReq {
+    pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) depth_format: MaxwellDepthFormat,
     pub(crate) initial_depth: Option<Vec<u8>>,
@@ -6674,6 +6679,7 @@ pub(crate) struct ResidentGraphicsStorageImageReq {
     pub(crate) stage: ShaderStage,
     pub(crate) descriptor_binding: u32,
     pub(crate) target: viberden_shader::TexTarget,
+    pub(crate) handle: Option<ImageHandle>,
     pub(crate) key: ResidentSurfaceKey,
     pub(crate) vk_format: vk::Format,
     pub(crate) writable: bool,
@@ -7884,7 +7890,7 @@ pub struct Maxwell3dVkSession {
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
-    feedback_copy_cache: HashMap<(ResidentSurfaceKey, u32, u32), CachedFeedbackImage>,
+    feedback_copy_cache: HashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
     mip_chain_cache:
         HashMap<(ResidentSurfaceKey, u32, u32, bool, vk::Format), CachedMipChainImage>,
     feedback_copy_seq: u64,
@@ -10001,6 +10007,22 @@ impl Maxwell3dVkSession {
         if retired.is_empty() {
             return Ok(());
         }
+        let mut evicted_fb: Vec<PooledFeedbackImage> = Vec::new();
+        for r in &retired {
+            if let Some(h) = r.handle {
+                let stale_keys: Vec<(ImageHandle, u32, u32)> = self
+                    .feedback_copy_cache
+                    .keys()
+                    .copied()
+                    .filter(|&(fh, _, _)| fh == h)
+                    .collect();
+                for k in stale_keys {
+                    if let Some(old) = self.feedback_copy_cache.remove(&k) {
+                        evicted_fb.push(old.fb);
+                    }
+                }
+            }
+        }
         let hits_last_presented = matches!(
             &self.last_presented,
             LastPresentedSource::Resident { key, .. } if retired.iter().any(|r| r.key == *key)
@@ -10011,14 +10033,22 @@ impl Maxwell3dVkSession {
         }
         if self.pending_cb.is_some() {
             self.pending_transient.retired_surfaces.extend(retired);
+            self.pending_transient
+                .pooled_feedback_images
+                .extend(evicted_fb);
         } else if let Some(last_batch) = self.in_flight_batches.back_mut() {
             last_batch.transient.retired_surfaces.extend(retired);
+            last_batch
+                .transient
+                .pooled_feedback_images
+                .extend(evicted_fb);
         } else if let Some(ctx) = self.context.as_ref()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
             for r in retired {
                 r.destroy(dev);
             }
+            self.feedback_image_pool.extend(evicted_fb);
         }
         Ok(())
     }
@@ -13847,6 +13877,7 @@ impl Maxwell3dVkSession {
         self.resident_surfaces
             .values()
             .map(|e| ResidentSurfaceSnapshot {
+                handle: e.handle,
                 key: e.key.clone(),
                 image_id: e.image_id,
                 base_format: e.base_format,
@@ -14169,6 +14200,21 @@ impl Maxwell3dVkSession {
         if !retired.is_empty() {
             let _ = self.flush_pending_batch();
             let _ = self.wait_swapchain_idle();
+            for r in &retired {
+                if let Some(h) = r.handle {
+                    let stale_keys: Vec<(ImageHandle, u32, u32)> = self
+                        .feedback_copy_cache
+                        .keys()
+                        .copied()
+                        .filter(|&(fh, _, _)| fh == h)
+                        .collect();
+                    for k in stale_keys {
+                        if let Some(old) = self.feedback_copy_cache.remove(&k) {
+                            self.feedback_image_pool.push(old.fb);
+                        }
+                    }
+                }
+            }
             if let Some(ctx) = self.context.as_ref()
                 && let Ok((_, dev)) = dev_handles(ctx)
             {
@@ -14182,14 +14228,20 @@ impl Maxwell3dVkSession {
 
     fn ensure_resident_color_entry(
         &mut self,
+        handle: Option<ImageHandle>,
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,
         packing_meta: ResidentSurfacePackingMeta,
         clear_coherence: bool,
         discard_covered_dirty: bool,
-        protected_keys: &[ResidentSurfaceKey],
-    ) -> Res<()> {
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+        protected_handles: &[ImageHandle],
+    ) -> Res<Option<ImageHandle>> {
+        let existing_h = handle
+            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+            .or_else(|| self.resident_surfaces.handle_for_key(key));
+        if let Some(h) = existing_h
+            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
+        {
             entry.packing_meta = packing_meta;
             let mut cleared = false;
             if clear_coherence {
@@ -14200,11 +14252,11 @@ impl Maxwell3dVkSession {
                     cleared = true;
                 }
             }
-            self.resident_surfaces.touch(key);
+            self.resident_surfaces.touch_handle(h);
             if cleared {
                 self.resident_surfaces.mark_snapshot_changed();
             }
-            return Ok(());
+            return Ok(Some(h));
         }
         let t_surf = Instant::now();
         let mut overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
@@ -14255,6 +14307,7 @@ impl Maxwell3dVkSession {
         };
         let image_id = self.resident_surfaces.allocate_image_id();
         let entry = ResidentSurfaceEntry {
+            handle: None,
             key: key.clone(),
             image,
             memory,
@@ -14271,25 +14324,31 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
         };
-        let retired = self
+        let (new_handle, retired) = self
             .resident_surfaces
-            .insert_or_replace(entry, protected_keys);
+            .insert_or_replace_with_handles(entry, protected_handles);
         if !retired.is_empty() {
             self.retire_resident_surfaces(retired)?;
         }
         Vk3dPerfAtomics::add_ns(&self.perf.wk_surf_ns, t_surf);
-        Ok(())
+        Ok(new_handle)
     }
 
     fn ensure_resident_storage_image_entry(
         &mut self,
+        handle: Option<ImageHandle>,
         key: &ResidentSurfaceKey,
         vk_format: vk::Format,
         packing_meta: ResidentSurfacePackingMeta,
         clear_coherence: bool,
-        protected_keys: &[ResidentSurfaceKey],
-    ) -> Res<()> {
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+        protected_handles: &[ImageHandle],
+    ) -> Res<Option<ImageHandle>> {
+        let existing_h = handle
+            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+            .or_else(|| self.resident_surfaces.handle_for_key(key));
+        if let Some(h) = existing_h
+            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
+        {
             entry.packing_meta = packing_meta;
             let mut cleared = false;
             if clear_coherence {
@@ -14300,11 +14359,11 @@ impl Maxwell3dVkSession {
                     cleared = true;
                 }
             }
-            self.resident_surfaces.touch(key);
+            self.resident_surfaces.touch_handle(h);
             if cleared {
                 self.resident_surfaces.mark_snapshot_changed();
             }
-            return Ok(());
+            return Ok(Some(h));
         }
         let t_surf = Instant::now();
         let overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
@@ -14356,6 +14415,7 @@ impl Maxwell3dVkSession {
         };
         let image_id = self.resident_surfaces.allocate_image_id();
         let entry = ResidentSurfaceEntry {
+            handle: None,
             key: key.clone(),
             image,
             memory,
@@ -14372,26 +14432,32 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
         };
-        let retired = self
+        let (new_handle, retired) = self
             .resident_surfaces
-            .insert_or_replace(entry, protected_keys);
+            .insert_or_replace_with_handles(entry, protected_handles);
         if !retired.is_empty() {
             self.retire_resident_surfaces(retired)?;
         }
         Vk3dPerfAtomics::add_ns(&self.perf.wk_surf_ns, t_surf);
-        Ok(())
+        Ok(new_handle)
     }
 
     fn ensure_resident_zeta_entry(
         &mut self,
+        handle: Option<ImageHandle>,
         key: &ResidentSurfaceKey,
         depth_format: MaxwellDepthFormat,
         packing_meta: ResidentSurfacePackingMeta,
         clear_coherence: bool,
         discard_covered_dirty: bool,
-        protected_keys: &[ResidentSurfaceKey],
-    ) -> Res<()> {
-        if let Some(entry) = self.resident_surfaces.get_mut(key) {
+        protected_handles: &[ImageHandle],
+    ) -> Res<Option<ImageHandle>> {
+        let existing_h = handle
+            .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+            .or_else(|| self.resident_surfaces.handle_for_key(key));
+        if let Some(h) = existing_h
+            && let Some(entry) = self.resident_surfaces.get_mut_by_handle(h)
+        {
             entry.packing_meta = packing_meta;
             let mut cleared = false;
             if clear_coherence {
@@ -14402,11 +14468,11 @@ impl Maxwell3dVkSession {
                     cleared = true;
                 }
             }
-            self.resident_surfaces.touch(key);
+            self.resident_surfaces.touch_handle(h);
             if cleared {
                 self.resident_surfaces.mark_snapshot_changed();
             }
-            return Ok(());
+            return Ok(Some(h));
         }
         let mut overlap_retired = self.resident_surfaces.remove_clean_overlapping(key);
         if discard_covered_dirty {
@@ -14452,6 +14518,7 @@ impl Maxwell3dVkSession {
         };
         let image_id = self.resident_surfaces.allocate_image_id();
         let entry = ResidentSurfaceEntry {
+            handle: None,
             key: key.clone(),
             image,
             memory,
@@ -14468,13 +14535,13 @@ impl Maxwell3dVkSession {
             footprint_bytes,
             last_used_seq: 0,
         };
-        let retired = self
+        let (new_handle, retired) = self
             .resident_surfaces
-            .insert_or_replace(entry, protected_keys);
+            .insert_or_replace_with_handles(entry, protected_handles);
         if !retired.is_empty() {
             self.retire_resident_surfaces(retired)?;
         }
-        Ok(())
+        Ok(new_handle)
     }
 
     #[expect(
@@ -14490,21 +14557,26 @@ impl Maxwell3dVkSession {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
 
-        let mut protected_keys = Vec::new();
-        if let Some(c) = color_req {
-            protected_keys.push(c.key.clone());
+        let mut protected_handles = Vec::new();
+        if let Some(c) = color_req
+            && let Some(h) = self.resident_surfaces.handle_for_key(&c.key)
+        {
+            protected_handles.push(h);
         }
-        if let Some(z) = zeta_req {
-            protected_keys.push(z.key.clone());
+        if let Some(z) = zeta_req
+            && let Some(h) = self.resident_surfaces.handle_for_key(&z.key)
+        {
+            protected_handles.push(h);
         }
         let color_info = if let Some(c) = color_req {
             self.ensure_resident_color_entry(
+                None,
                 &c.key,
                 c.vk_format,
                 c.packing_meta.clone(),
                 c.initial_pixels.is_some(),
                 c.clear_rect.is_none(),
-                &protected_keys,
+                &protected_handles,
             )?;
             let vk_cc = clear_color_to_vk(c.clear_color, c.rt_format)?;
             let staging_buf = if let Some(pixels) = c.initial_pixels {
@@ -14532,12 +14604,13 @@ impl Maxwell3dVkSession {
                 && z.clear_depth.is_some()
                 && (z.key.zeta_guest_format == Some(0x0A) || z.clear_stencil.is_some());
             self.ensure_resident_zeta_entry(
+                None,
                 &z.key,
                 z.depth_format,
                 z.packing_meta.clone(),
                 z.initial_depth.is_some() || z.initial_stencil.is_some(),
                 full_zeta_clear,
-                &protected_keys,
+                &protected_handles,
             )?;
             let d_buf = if let Some(bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
@@ -15046,33 +15119,61 @@ impl Maxwell3dVkSession {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
-        let mut protected_keys = Vec::with_capacity(
+        let mut protected_handles = Vec::with_capacity(
             req.rts
                 .len()
                 .saturating_add(usize::from(req.zeta.is_some()))
                 .saturating_add(req.resident_textures.len()),
         );
         for rt in &req.rts {
-            protected_keys.push(rt.key.clone());
+            if let Some(h) = rt
+                .handle
+                .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
+            {
+                protected_handles.push(h);
+            }
         }
-        if let Some(ref z) = req.zeta {
-            protected_keys.push(z.key.clone());
+        if let Some(ref z) = req.zeta
+            && let Some(h) = z
+                .handle
+                .or_else(|| self.resident_surfaces.handle_for_key(&z.key))
+        {
+            protected_handles.push(h);
         }
         for rtex in &req.resident_textures {
             match &rtex.source {
-                ResidentTexSource::Direct { surface_key, .. }
-                | ResidentTexSource::FeedbackCopy { surface_key, .. } => {
-                    protected_keys.push(surface_key.clone());
+                ResidentTexSource::Direct {
+                    handle,
+                    surface_key,
+                    ..
+                }
+                | ResidentTexSource::FeedbackCopy {
+                    handle,
+                    surface_key,
+                    ..
+                } => {
+                    if let Some(h) = (*handle)
+                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                    {
+                        protected_handles.push(h);
+                    }
                 }
                 ResidentTexSource::MipChainAssemble { mips, .. } => {
                     for (mip_key, _, _, _, _) in mips {
-                        protected_keys.push(mip_key.clone());
+                        if let Some(h) = self.resident_surfaces.handle_for_key(mip_key) {
+                            protected_handles.push(h);
+                        }
                     }
                 }
             }
         }
         for rsi in &req.resident_storage_images {
-            protected_keys.push(rsi.key.clone());
+            if let Some(h) = rsi
+                .handle
+                .or_else(|| self.resident_surfaces.handle_for_key(&rsi.key))
+            {
+                protected_handles.push(h);
+            }
         }
 
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
@@ -15080,12 +15181,13 @@ impl Maxwell3dVkSession {
             Vec::with_capacity(req.rts.len());
         for rt in &req.rts {
             self.ensure_resident_color_entry(
+                rt.handle,
                 &rt.key,
                 rt.vk_format,
                 rt.packing_meta.clone(),
                 rt.initial_pixels.is_some(),
                 false,
-                &protected_keys,
+                &protected_handles,
             )?;
             if let Some(ref pixels) = rt.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -15104,12 +15206,13 @@ impl Maxwell3dVkSession {
         let mut zeta_upload_bufs: Option<ZetaUploadBufs> = None;
         if let Some(ref z) = req.zeta {
             self.ensure_resident_zeta_entry(
+                z.handle,
                 &z.key,
                 z.depth_format,
                 z.packing_meta.clone(),
                 z.initial_depth.is_some() || z.initial_stencil.is_some(),
                 false,
-                &protected_keys,
+                &protected_handles,
             )?;
             let d_buf = if let Some(ref bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint
@@ -15185,6 +15288,7 @@ impl Maxwell3dVkSession {
             let sampler = self.get_or_create_sampler(rtex.sampler)?;
             match &rtex.source {
                 ResidentTexSource::Direct {
+                    handle,
                     surface_key,
                     vk_format,
                     aspect,
@@ -15192,9 +15296,13 @@ impl Maxwell3dVkSession {
                 } => {
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let (_, dev) = dev_handles(ctx)?;
+                    let resolved_h = (*handle)
+                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        .ok_or_else(finished_err)?;
                     let entry = self
                         .resident_surfaces
-                        .get_mut(surface_key)
+                        .get_mut_by_handle(resolved_h)
                         .ok_or_else(finished_err)?;
                     let view = entry
                         .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
@@ -15225,16 +15333,21 @@ impl Maxwell3dVkSession {
                     direct_tex_transitions.push((surface_key.clone(), aspect_all));
                 }
                 ResidentTexSource::FeedbackCopy {
+                    handle,
                     surface_key,
                     vk_format,
                     aspect,
                     swizzle,
                     copy_extent,
                 } => {
+                    let resolved_h = (*handle)
+                        .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
+                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        .ok_or_else(finished_err)?;
                     let (src_w, src_h, base_format, sample_count, aspect_all, src_image_id, src_producer_gen) = {
                         let entry = self
                             .resident_surfaces
-                            .get(surface_key)
+                            .get_by_handle(resolved_h)
                             .ok_or_else(finished_err)?;
                         let a = if entry.key.is_depth_stencil {
                             if entry.base_format == vk::Format::D32_SFLOAT {
@@ -15260,7 +15373,7 @@ impl Maxwell3dVkSession {
                     };
                     self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
                     let fb_seq = self.feedback_copy_seq;
-                    let cache_key = (surface_key.clone(), src_w, src_h);
+                    let cache_key = (resolved_h, src_w, src_h);
                     let format_mismatch = self
                         .feedback_copy_cache
                         .get(&cache_key)
@@ -15280,7 +15393,7 @@ impl Maxwell3dVkSession {
                                 .iter()
                                 .filter(|(_, v)| v.last_used != fb_seq)
                                 .min_by_key(|(_, v)| v.last_used)
-                                .map(|(k, _)| k.clone())
+                                .map(|(k, _)| *k)
                             && let Some(evicted) = self.feedback_copy_cache.remove(&victim_key)
                         {
                             transient.pooled_feedback_images.push(evicted.fb);
@@ -15324,7 +15437,7 @@ impl Maxwell3dVkSession {
                             }
                         };
                         self.feedback_copy_cache.insert(
-                            cache_key.clone(),
+                            cache_key,
                             CachedFeedbackImage {
                                 fb,
                                 source_image_id: 0,
@@ -15518,11 +15631,12 @@ impl Maxwell3dVkSession {
             Vec::with_capacity(req.resident_storage_images.len());
         for rsi in &req.resident_storage_images {
             self.ensure_resident_storage_image_entry(
+                rsi.handle,
                 &rsi.key,
                 rsi.vk_format,
                 rsi.packing_meta.clone(),
                 rsi.initial_pixels.is_some(),
-                &protected_keys,
+                &protected_handles,
             )?;
             if let Some(ref pixels) = rsi.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -16623,7 +16737,6 @@ impl Maxwell3dVkSession {
         let dst_format = dst_resident.unwrap_or(req.dst_vk_format);
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let mut transient = DrawTransient::empty();
-        let protected_keys = [req.src_key.clone(), req.dst_key.clone()];
 
         let dst_full_overwrite = !self_overlap
             && req.dst_offsets[0].x == 0
@@ -16650,56 +16763,83 @@ impl Maxwell3dVkSession {
 
         if is_depth_copy {
             let depth_fmt = MaxwellDepthFormat::D32SfloatS8Uint;
+            let mut protected_handles = Vec::new();
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.src_key) {
+                protected_handles.push(h);
+            }
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
+                protected_handles.push(h);
+            }
             self.ensure_resident_zeta_entry(
+                None,
                 &req.src_key,
                 depth_fmt,
                 req.src_packing_meta.clone(),
                 req.initial_src.is_some(),
                 false,
-                &protected_keys,
+                &protected_handles,
             )?;
             self.ensure_resident_zeta_entry(
+                None,
                 &req.dst_key,
                 depth_fmt,
                 req.dst_packing_meta.clone(),
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
-                &protected_keys,
+                &protected_handles,
             )?;
         } else if is_depth_to_color {
             let depth_fmt = MaxwellDepthFormat::D32SfloatS8Uint;
+            let mut protected_handles = Vec::new();
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.src_key) {
+                protected_handles.push(h);
+            }
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
+                protected_handles.push(h);
+            }
             self.ensure_resident_zeta_entry(
+                None,
                 &req.src_key,
                 depth_fmt,
                 req.src_packing_meta.clone(),
                 req.initial_src.is_some(),
                 false,
-                &protected_keys,
+                &protected_handles,
             )?;
             self.ensure_resident_color_entry(
+                None,
                 &req.dst_key,
                 dst_format,
                 req.dst_packing_meta.clone(),
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
-                &protected_keys,
+                &protected_handles,
             )?;
         } else {
+            let mut protected_handles = Vec::new();
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.src_key) {
+                protected_handles.push(h);
+            }
+            if let Some(h) = self.resident_surfaces.handle_for_key(&req.dst_key) {
+                protected_handles.push(h);
+            }
             self.ensure_resident_color_entry(
+                None,
                 &req.src_key,
                 src_format,
                 req.src_packing_meta.clone(),
                 req.initial_src.is_some(),
                 false,
-                &protected_keys,
+                &protected_handles,
             )?;
             self.ensure_resident_color_entry(
+                None,
                 &req.dst_key,
                 dst_format,
                 req.dst_packing_meta.clone(),
                 req.initial_dst.is_some(),
                 dst_full_overwrite,
-                &protected_keys,
+                &protected_handles,
             )?;
         }
 
@@ -17670,11 +17810,12 @@ impl Maxwell3dVkSession {
                 continue;
             };
             self.ensure_resident_storage_image_entry(
+                None,
                 &promo.key,
                 promo.vk_format,
                 promo.packing_meta.clone(),
                 promo.initial_pixels.is_some(),
-                &protected_keys,
+                &[],
             )?;
             if let Some(ref pixels) = promo.initial_pixels {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;

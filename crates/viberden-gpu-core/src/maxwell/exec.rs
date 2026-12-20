@@ -480,6 +480,17 @@ pub trait GpuMemoryBus {
         Ok(())
     }
 
+    /// Advances `work_seq` on an already-marked GPU producer without bumping global/region write
+    /// epochs when no page protection transitions occur (re-arms normally if concurrently landed).
+    fn advance_gpu_image_producer_work_seq(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
     /// Retires an unlanded GPU producer `image_id` whose backing pages were completely
     /// overwritten and discarded on the GPU, preventing zombie producer accumulation.
     fn discard_gpu_image_producer(&mut self, _image_id: u64) -> Result<(), GpuExecError> {

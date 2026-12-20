@@ -2174,6 +2174,42 @@ impl<T, L> HostMemory<T, L> {
         fence_seq: GpuFenceSeq,
         work_seq: WorkSeq,
     ) -> Result<(), HostMemoryError> {
+        self.mark_image_producer_physical_ranges_inner(
+            image_handle,
+            ranges,
+            fence_seq,
+            work_seq,
+            true,
+        )
+    }
+
+    /// Advances `work_seq` on an already-active GPU producer without bumping `write_epoch` or
+    /// `region_write_epochs` when all covered pages are already `NoAccess`. If any page was
+    /// concurrently disarmed (e.g. by async early landing), it re-arms `NoAccess` and bumps epochs.
+    pub fn advance_image_producer_work_seq(
+        &self,
+        image_handle: ImageHandle,
+        ranges: &[(GuestPAddr, ByteLen)],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+    ) -> Result<(), HostMemoryError> {
+        self.mark_image_producer_physical_ranges_inner(
+            image_handle,
+            ranges,
+            fence_seq,
+            work_seq,
+            false,
+        )
+    }
+
+    fn mark_image_producer_physical_ranges_inner(
+        &self,
+        image_handle: ImageHandle,
+        ranges: &[(GuestPAddr, ByteLen)],
+        fence_seq: GpuFenceSeq,
+        work_seq: WorkSeq,
+        bump_epochs_if_unchanged: bool,
+    ) -> Result<(), HostMemoryError> {
         let Some(_admission) = self.admission.try_enter() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
@@ -2250,14 +2286,16 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             )?;
         }
-        for &(start, end) in &merged {
-            self.bump_region_write_epochs(
-                GuestPAddr::new(start),
-                ByteLen::new(end.saturating_sub(start)),
-            );
+        if bump_epochs_if_unchanged || !changed_pages.is_empty() {
+            for &(start, end) in &merged {
+                self.bump_region_write_epochs(
+                    GuestPAddr::new(start),
+                    ByteLen::new(end.saturating_sub(start)),
+                );
+            }
+            self.sync_armed_invalidation_epoch(&state.ledger);
+            self.write_epoch.fetch_add(1, Ordering::Release);
         }
-        self.sync_armed_invalidation_epoch(&state.ledger);
-        self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -2444,6 +2482,48 @@ impl<T, L> HostMemory<T, L> {
         changed_writes: &[(GuestPAddr, &[u8])],
         fence_seq: GpuFenceSeq,
     ) -> Result<(), HostMemoryError> {
+        let _ = self.commit_ssbo_producer_landing_bytes_inner(
+            image_handle,
+            full_phys_ranges,
+            changed_writes,
+            fence_seq,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Conditionally commits sparse GPU-modified SSBO bytes and disarms `image_handle` ONLY IF
+    /// every active extent of `image_handle` in `full_phys_ranges` has `write_pos <= max_work_seq`
+    /// (atomically under `SessionCoherenceGate`).
+    ///
+    /// Returns `Ok(true)` if the producer was still at or below `max_work_seq` and landed;
+    /// returns `Ok(false)` (leaving guest RAM and producer protections untouched) if a newer GPU
+    /// write (`work_seq > max_work_seq`) already superseded it or it was already landed.
+    pub fn commit_ssbo_producer_landing_bytes_if_work_seq(
+        &self,
+        image_handle: ImageHandle,
+        full_phys_ranges: &[(GuestPAddr, ByteLen)],
+        changed_writes: &[(GuestPAddr, &[u8])],
+        fence_seq: GpuFenceSeq,
+        max_work_seq: WorkSeq,
+    ) -> Result<bool, HostMemoryError> {
+        self.commit_ssbo_producer_landing_bytes_inner(
+            image_handle,
+            full_phys_ranges,
+            changed_writes,
+            fence_seq,
+            Some(max_work_seq),
+        )
+    }
+
+    fn commit_ssbo_producer_landing_bytes_inner(
+        &self,
+        image_handle: ImageHandle,
+        full_phys_ranges: &[(GuestPAddr, ByteLen)],
+        changed_writes: &[(GuestPAddr, &[u8])],
+        fence_seq: GpuFenceSeq,
+        max_work_seq: Option<WorkSeq>,
+    ) -> Result<bool, HostMemoryError> {
         let Some(_admission) = self.admission.try_enter_landing() else {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(HostMemoryError::SessionClosing);
@@ -2500,7 +2580,7 @@ impl<T, L> HostMemory<T, L> {
         }
 
         if validated_writes.is_empty() && validated_full.is_empty() {
-            return Ok(());
+            return Ok(max_work_seq.is_none());
         }
         let non_empty_u64 = u64::try_from(validated_writes.len()).unwrap_or(u64::MAX);
         if non_empty_u64 > 0
@@ -2514,6 +2594,25 @@ impl<T, L> HostMemory<T, L> {
         let frame_id = state.current_frame_id;
         let owner = ProducerOwner::Image(image_handle);
         let max_write_pos = WritePos::submit_end(WorkSeq::new(u64::MAX));
+        if let Some(limit_ws) = max_work_seq {
+            let limit_pos = WritePos::submit_end(limit_ws);
+            let mut any_extent = false;
+            for &(paddr, byte_len) in &validated_full {
+                let extents =
+                    state
+                        .ledger
+                        .owner_extents_in_range_at(owner, paddr, byte_len, max_write_pos)?;
+                for ext in extents {
+                    any_extent = true;
+                    if ext.write_pos > limit_pos {
+                        return Ok(false);
+                    }
+                }
+            }
+            if !any_extent {
+                return Ok(false);
+            }
+        }
         let mut cleared_pages: Vec<PageIndex> = Vec::new();
 
         for (paddr, byte_len, bytes) in validated_writes {
@@ -2583,7 +2682,7 @@ impl<T, L> HostMemory<T, L> {
         if non_empty_u64 > 0 {
             self.write_epoch.fetch_add(1, Ordering::Release);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Reads exact raw bytes from physical guest DRAM `[paddr, paddr + dst.len())`.

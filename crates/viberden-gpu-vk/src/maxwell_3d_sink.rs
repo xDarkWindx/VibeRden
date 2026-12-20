@@ -8747,6 +8747,9 @@ enum WorkerMsg {
     CaptureWindowScreenshot {
         reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
     },
+    /// Signals end of a GPFIFO submit that wrote a history-predicted SSBO so the worker submits
+    /// one eager DMA copy and arms asynchronous early landing on fence retirement.
+    EndSubmitEagerLand,
     Batch(Vec<WorkerMsg>),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
@@ -8947,6 +8950,9 @@ struct WorkerState {
     topology_epoch: Arc<AtomicU64>,
     land_epoch: Arc<AtomicU64>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
+    dirty_ssbos: Arc<DirtySsboIndex>,
+    early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    has_early_ssbo_lander: Arc<AtomicBool>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
@@ -8962,6 +8968,9 @@ struct WorkerState {
     /// Fast local flag set when a compute dispatch records a history-predicted dirty SSBO so we
     /// flush the eager DMA copy at compute->graphics phase boundaries or before blocking on `rx`.
     has_eager_ssbo_pending: bool,
+    /// Armed at `EndSubmitEagerLand` so completed eager SSBO copies early-land at submit end
+    /// rather than ping-ponging `HostMemory` protections mid-submit.
+    eager_land_armed: bool,
 }
 
 fn session_needs_recreate_for_samples(
@@ -10002,6 +10011,11 @@ impl WorkerState {
         if !self.has_eager_ssbo_pending {
             return;
         }
+        // When async early landing is attached, defer the eager DMA copy until `EndSubmitEagerLand`
+        // so multiple compute passes in the same submit coalesce into one DMA copy and one landing.
+        if self.has_early_ssbo_lander.load(Ordering::Relaxed) {
+            return;
+        }
         self.has_eager_ssbo_pending = false;
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.submit_if_eager_ssbo_pending() {
@@ -10014,6 +10028,46 @@ impl WorkerState {
                 }
             }
             self.sync_resident_batch_flushes();
+        }
+    }
+
+    fn has_unlanded_eager_ssbos(&self) -> bool {
+        self.eager_land_armed
+            && self.has_early_ssbo_lander.load(Ordering::Relaxed)
+            && self
+                .session
+                .as_ref()
+                .is_some_and(Maxwell3dVkSession::has_pending_eager_readbacks)
+    }
+
+    fn drain_completed_eager_ssbos(&mut self) {
+        if !self.has_unlanded_eager_ssbos() {
+            return;
+        }
+        let cb = self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(cb) = cb else {
+            return;
+        };
+        let dirty_ssbos = Arc::clone(&self.dirty_ssbos);
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.drain_completed_eager_ssbo_readbacks(|cid, puller_ws, spans| {
+                let Some((_entry_base, phys_segments)) =
+                    dirty_ssbos.begin_early_land(cid, puller_ws)
+                else {
+                    return false;
+                };
+                let ok = cb(ssbo_producer_id(cid), &phys_segments, spans, puller_ws)
+                    .unwrap_or(false);
+                dirty_ssbos.finish_early_land(cid, puller_ws, ok);
+                ok
+            });
+            if !session.has_pending_eager_readbacks() {
+                self.eager_land_armed = false;
+            }
         }
     }
 
@@ -10038,6 +10092,7 @@ impl WorkerState {
             }
             self.sync_resident_batch_flushes();
         }
+        self.drain_completed_eager_ssbos();
     }
 
     fn handle_msg(&mut self, msg: WorkerMsg) -> bool {
@@ -10379,6 +10434,23 @@ impl WorkerState {
             WorkerMsg::CaptureWindowScreenshot { reply } => {
                 let _ = reply.send(self.handle_capture_window_screenshot());
             }
+            WorkerMsg::EndSubmitEagerLand => {
+                self.has_eager_ssbo_pending = false;
+                if let Some(session) = self.session.as_mut() {
+                    if let Err(err) = session.submit_if_eager_ssbo_pending() {
+                        let mut slot = self
+                            .async_error
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if slot.is_none() {
+                            *slot = Some(err.to_string());
+                        }
+                    }
+                    self.sync_resident_batch_flushes();
+                }
+                self.eager_land_armed = true;
+                self.drain_completed_eager_ssbos();
+            }
             WorkerMsg::Batch(mut msgs) => {
                 let mut keep_running = true;
                 for m in msgs.drain(..) {
@@ -10386,6 +10458,9 @@ impl WorkerState {
                         keep_running = false;
                         break;
                     }
+                }
+                if self.eager_land_armed {
+                    self.drain_completed_eager_ssbos();
                 }
                 flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
                 flush_recycled_compute_reqs(
@@ -10411,10 +10486,17 @@ impl WorkerState {
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
+        const EAGER_RETIRE_POLL: Duration = Duration::from_micros(250);
         if self.config.window_present.is_some() {
             const IDLE_REPAINT_POLL: Duration = Duration::from_millis(50);
             'win_loop: loop {
-                match rx.recv_timeout(IDLE_REPAINT_POLL) {
+                let eager_waiting = self.has_unlanded_eager_ssbos();
+                let wait = if eager_waiting {
+                    EAGER_RETIRE_POLL
+                } else {
+                    IDLE_REPAINT_POLL
+                };
+                match rx.recv_timeout(wait) {
                     Ok(mut msg) => {
                         loop {
                             if !self.handle_msg(msg) {
@@ -10431,13 +10513,32 @@ impl WorkerState {
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        self.poll_idle_window_repaint();
+                        if eager_waiting {
+                            self.drain_completed_eager_ssbos();
+                        } else {
+                            self.poll_idle_window_repaint();
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         } else {
-            'hl_loop: while let Ok(mut msg) = rx.recv() {
+            'hl_loop: loop {
+                let mut msg = if self.has_unlanded_eager_ssbos() {
+                    match rx.recv_timeout(EAGER_RETIRE_POLL) {
+                        Ok(m) => m,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            self.drain_completed_eager_ssbos();
+                            continue 'hl_loop;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'hl_loop,
+                    }
+                } else {
+                    let Ok(m) = rx.recv() else {
+                        break 'hl_loop;
+                    };
+                    m
+                };
                 loop {
                     if !self.handle_msg(msg) {
                         break 'hl_loop;
@@ -10659,6 +10760,9 @@ pub struct VkMaxwell3dSink {
     pending_async: Arc<PendingAsyncMsgs>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     dirty_ssbos: Arc<DirtySsboIndex>,
+    early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    has_early_ssbo_lander: Arc<AtomicBool>,
+    eager_ssbo_written_in_submit: bool,
     resident_rt_hits: Arc<AtomicU64>,
     resident_rt_misses: Arc<AtomicU64>,
     resident_rt_landings: Arc<AtomicU64>,
@@ -12092,6 +12196,11 @@ struct DirtySsboRecord {
     /// Sorted, disjoint, non-adjacent page-aligned `[off_pg, end_pg)` spans within `entry_base`.
     dirty_spans: Vec<(u64, u64)>,
     content_id: u64,
+    /// Exact Puller `WorkSeq` of the latest GPU write covering this SSBO (used to guard async
+    /// early landing against races with newer Puller dispatches).
+    write_seq: u64,
+    /// Temporarily blocks CPU write overlays while `VulkanWorker` commits an early landing.
+    block_overlays: bool,
     /// Exact `(va_offset_in_entry, seg_paddr, seg_len)` segments covering ONLY `dirty_spans`.
     phys_segments: Arc<[(u64, u64, u64)]>,
     /// Flat `(seg_paddr, seg_len)` projection of `phys_segments` for fast overlap checks.
@@ -12328,6 +12437,10 @@ impl DirtySsboIndex {
                     for &(seg_off, seg_pa, seg_len) in rec.phys_segments.iter() {
                         let seg_end = seg_pa.saturating_add(seg_len);
                         if cur_pa >= seg_pa && cur_pa < seg_end {
+                            if rec.block_overlays {
+                                self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                return false;
+                            }
                             if hit.is_some() {
                                 ambiguous = true;
                                 break;
@@ -12433,10 +12546,61 @@ impl DirtySsboIndex {
             .map_or_else(Vec::new, |r| r.dirty_spans.clone())
     }
 
+    fn set_write_seq_and_clone_phys(
+        &self,
+        content_id: u64,
+        write_seq: u64,
+    ) -> Option<Arc<[(u64, u64)]>> {
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
+        rec.write_seq = rec.write_seq.max(write_seq);
+        Some(Arc::clone(&rec.phys_ranges))
+    }
+
+    fn begin_early_land(
+        &self,
+        content_id: u64,
+        expected_write_seq: u64,
+    ) -> Option<(u64, Arc<[(u64, u64, u64)]>)> {
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
+        if rec.write_seq != expected_write_seq || !rec.pending_overlays.is_empty() {
+            return None;
+        }
+        rec.block_overlays = true;
+        Some((rec.entry_base, Arc::clone(&rec.phys_segments)))
+    }
+
+    fn finish_early_land(&self, content_id: u64, expected_write_seq: u64, landed: bool) {
+        let mut landed_base: Option<u64> = None;
+        {
+            let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(pos) = guard.iter().position(|r| r.content_id == content_id) {
+                let matches_seq = guard
+                    .get(pos)
+                    .is_some_and(|r| r.write_seq == expected_write_seq);
+                if landed && matches_seq {
+                    let removed = guard.swap_remove(pos);
+                    landed_base = Some(removed.entry_base);
+                    self.recompute_bboxes(&guard);
+                    self.count.store(guard.len() as u64, Ordering::Release);
+                    let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
+                    self.has_pending_overlays.store(any_left, Ordering::Release);
+                } else if let Some(slot) = guard.get_mut(pos) {
+                    slot.block_overlays = false;
+                }
+            }
+        }
+        if let Some(entry_base) = landed_base {
+            self.push_host_sync(entry_base, Vec::new());
+        }
+    }
+
     fn insert_dirty_spans(
         &self,
         entry_base: u64,
         content_id: u64,
+        write_seq: u64,
         add_spans: &[(u64, u64)],
         add_segments: &[(u64, u64, u64)],
     ) -> (Vec<(u64, u64)>, u64) {
@@ -12454,6 +12618,7 @@ impl DirtySsboIndex {
             }
         }
         if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
+            rec.write_seq = rec.write_seq.max(write_seq);
             merge_disjoint_dirty_spans(&mut rec.dirty_spans, add_spans);
             let mut segs: Vec<(u64, u64, u64)> =
                 Vec::with_capacity(rec.phys_segments.len().saturating_add(add_segments.len()));
@@ -12482,6 +12647,8 @@ impl DirtySsboIndex {
             entry_base,
             dirty_spans,
             content_id,
+            write_seq,
+            block_overlays: false,
             phys_segments: Arc::from(segs),
             phys_ranges: Arc::from(ranges),
             pending_overlays: Vec::new(),
@@ -12746,12 +12913,25 @@ impl DirtySsboIndex {
 }
 
 /// Thread-safe handle for on-demand landing of dirty resident GPU surfaces (`Lote 3C-1`).
+/// Callback invoked by `VulkanWorker` on timeline fence retirement to asynchronously land
+/// completed history-predicted eager SSBO readbacks into `HostMemory` iff `work_seq <= max_work_seq`.
+pub type EarlySsboLandCallback = dyn Fn(
+        u64,
+        &[(u64, u64, u64)],
+        &[(usize, Vec<u8>)],
+        u64,
+    ) -> Result<bool, GpuExecError>
+    + Send
+    + Sync;
+
 #[derive(Clone)]
 pub struct VkMaxwell3dLandHandle {
     worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
     pending_async: Arc<PendingAsyncMsgs>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     dirty_ssbos: Arc<DirtySsboIndex>,
+    early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
+    has_early_ssbo_lander: Arc<AtomicBool>,
     resident_rt_landings: Arc<AtomicU64>,
     turing_gob_swap: bool,
     perf: Arc<Vk3dPerfAtomics>,
@@ -12775,6 +12955,25 @@ pub type ResidentRearmFn<'a> =
     dyn FnMut(&[(u64, u64)]) -> (Vec<(PageIndex, ContentEpoch)>, Option<u64>) + 'a;
 
 impl VkMaxwell3dLandHandle {
+    /// Attaches an asynchronous early-landing callback invoked by `VulkanWorker` when a
+    /// history-predicted eager SSBO readback fence retires.
+    pub fn attach_early_ssbo_lander(&self, cb: Arc<EarlySsboLandCallback>) {
+        *self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cb);
+        self.has_early_ssbo_lander.store(true, Ordering::Release);
+    }
+
+    /// Detaches the asynchronous early-landing callback (called on session teardown).
+    pub fn detach_early_ssbo_lander(&self) {
+        self.has_early_ssbo_lander.store(false, Ordering::Release);
+        *self
+            .early_ssbo_lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Returns the current dirty-surface publication generation (lock-free atomic).
     #[must_use]
     pub fn dirty_surface_generation(&self) -> u64 {
@@ -13557,12 +13756,17 @@ impl VkMaxwell3dSink {
         let worker_tx_shared = Arc::new(Mutex::new(None));
         let pending_async = Arc::new(PendingAsyncMsgs::default());
         let dirty_surfaces = Arc::new(DirtySurfaceIndex::default());
+        let early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>> =
+            Arc::new(Mutex::new(None));
+        let has_early_ssbo_lander = Arc::new(AtomicBool::new(false));
         let resident_rt_landings = Arc::new(AtomicU64::new(0));
         let cached_land_handle = VkMaxwell3dLandHandle {
             worker_tx: Arc::clone(&worker_tx_shared),
             pending_async: Arc::clone(&pending_async),
             dirty_surfaces: Arc::clone(&dirty_surfaces),
             dirty_ssbos: Arc::clone(&dirty_ssbos),
+            early_ssbo_lander: Arc::clone(&early_ssbo_lander),
+            has_early_ssbo_lander: Arc::clone(&has_early_ssbo_lander),
             resident_rt_landings: Arc::clone(&resident_rt_landings),
             turing_gob_swap,
             perf: Arc::clone(&perf),
@@ -13622,6 +13826,9 @@ impl VkMaxwell3dSink {
             pending_async,
             dirty_surfaces,
             dirty_ssbos,
+            early_ssbo_lander,
+            has_early_ssbo_lander,
+            eager_ssbo_written_in_submit: false,
             resident_rt_hits: Arc::new(AtomicU64::new(0)),
             resident_rt_misses: Arc::new(AtomicU64::new(0)),
             resident_rt_landings,
@@ -13738,6 +13945,10 @@ impl VkMaxwell3dSink {
 
     /// Flushes any queued asynchronous GPU messages to the Vulkan worker thread.
     pub fn flush_pending_async_msgs(&mut self) -> Result<(), GpuExecError> {
+        if self.eager_ssbo_written_in_submit {
+            self.eager_ssbo_written_in_submit = false;
+            self.send_async_worker_msg(WorkerMsg::EndSubmitEagerLand)?;
+        }
         if self.pending_async.count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
@@ -14878,16 +15089,171 @@ impl VkMaxwell3dSink {
         }
         let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
         req.eager_readback_ids.clear();
-        if self.config.policies.readback_eager_mode()
-            == viberden_policy::ReadbackEagerMode::History
-        {
-            for &(entry_base, content_id, _, _) in &dirty_rw_targets {
-                if self.dirty_ssbos.is_in_read_history(entry_base)
-                    && !req.eager_readback_ids.contains(&content_id)
+        let eager_history_enabled = self.config.policies.readback_eager_mode()
+            == viberden_policy::ReadbackEagerMode::History;
+        let t_wb_pre = (can_async && timers_enabled).then(Instant::now);
+        let mut newly_dirty_ssbos = std::mem::take(&mut self.scratch_compute_newly_dirty_ssbos);
+        newly_dirty_ssbos.clear();
+        let mut pre_registered_dirty_ssbos = false;
+        if can_async && !dirty_rw_targets.is_empty() {
+            pre_registered_dirty_ssbos = true;
+            // Register writable resident compute SSBOs in `DirtySsboIndex` and `HostMemory` BEFORE
+            // queueing `ResidentComputeAsync` so `VulkanWorker` early-landing on fence retirement
+            // always sees the exact `puller_write_seq` stamped in both structures.
+            for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets.drain(..) {
+                if let Some(entry_len) = self
+                    .ssbo_content_cache
+                    .mark_entry_gpu_dirty(entry_base, content_id)
                 {
-                    req.eager_readback_ids.push(content_id);
+                    let va_start = entry_base.saturating_add(raw_off);
+                    let va_end = entry_base.saturating_add(raw_end);
+                    let va_pg_start = (va_start & !0xFFF).max(entry_base);
+                    let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
+                        .min(entry_base.saturating_add(entry_len));
+                    let off_pg = va_pg_start.saturating_sub(entry_base);
+                    let end_pg = va_pg_end.saturating_sub(entry_base);
+                    if off_pg >= end_pg {
+                        continue;
+                    }
+                    let is_eager =
+                        eager_history_enabled && self.dirty_ssbos.is_in_read_history(entry_base);
+                    let producer_id = ssbo_producer_id(content_id);
+                    let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
+                    if self.local_dirty_ssbo_gen != cur_ssbo_gen {
+                        self.local_dirty_ssbo_spans.clear();
+                        self.local_dirty_ssbo_gen = cur_ssbo_gen;
+                    }
+                    let already_covered = self
+                        .local_dirty_ssbo_spans
+                        .get(&content_id)
+                        .is_some_and(|spans| {
+                            spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e)
+                        });
+                    if already_covered {
+                        if is_eager {
+                            let ws = self.next_work_seq();
+                            if let Some(existing_phys) =
+                                self.dirty_ssbos
+                                    .set_write_seq_and_clone_phys(content_id, ws.get())
+                            {
+                                bus.advance_gpu_image_producer_work_seq(
+                                    producer_id,
+                                    &existing_phys,
+                                    ws,
+                                )?;
+                                if let Some(slot) = req
+                                    .eager_readback_ids
+                                    .iter_mut()
+                                    .find(|(cid, _)| *cid == content_id)
+                                {
+                                    slot.1 = slot.1.max(ws.get());
+                                } else {
+                                    req.eager_readback_ids.push((content_id, ws.get()));
+                                }
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
+                    let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
+                    if missing.is_empty() {
+                        self.local_dirty_ssbo_spans.insert(content_id, live_spans);
+                        if is_eager {
+                            let ws = self.next_work_seq();
+                            if let Some(existing_phys) =
+                                self.dirty_ssbos
+                                    .set_write_seq_and_clone_phys(content_id, ws.get())
+                            {
+                                bus.advance_gpu_image_producer_work_seq(
+                                    producer_id,
+                                    &existing_phys,
+                                    ws,
+                                )?;
+                                if let Some(slot) = req
+                                    .eager_readback_ids
+                                    .iter_mut()
+                                    .find(|(cid, _)| *cid == content_id)
+                                {
+                                    slot.1 = slot.1.max(ws.get());
+                                } else {
+                                    req.eager_readback_ids.push((content_id, ws.get()));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    let ws = self.next_work_seq();
+                    let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
+                    for &(ms, me) in &missing {
+                        let span_len = me.saturating_sub(ms);
+                        if span_len == 0 {
+                            continue;
+                        }
+                        if let Ok(pr) = self.phys_range_cache.resolve(
+                            GpuVAddr::new(entry_base.saturating_add(ms)),
+                            ByteLen::new(span_len),
+                            bus,
+                        ) && !pr.is_empty()
+                        {
+                            let mut seg_va_off = ms;
+                            for &(pa, seg_len) in pr.iter() {
+                                add_segments.push((seg_va_off, pa, seg_len));
+                                seg_va_off = seg_va_off.saturating_add(seg_len);
+                            }
+                            bus.mark_gpu_image_producer_ranges(producer_id, &pr, ws)?;
+                        }
+                    }
+                    if !add_segments.is_empty() {
+                        let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
+                            entry_base,
+                            content_id,
+                            ws.get(),
+                            &missing,
+                            &add_segments,
+                        );
+                        if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
+                            self.local_dirty_ssbo_gen = new_gen;
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, updated_spans);
+                        } else {
+                            self.local_dirty_ssbo_spans.clear();
+                            self.local_dirty_ssbo_gen = new_gen;
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, updated_spans);
+                        }
+                        if is_eager {
+                            if let Some(slot) = req
+                                .eager_readback_ids
+                                .iter_mut()
+                                .find(|(cid, _)| *cid == content_id)
+                            {
+                                slot.1 = slot.1.max(ws.get());
+                            } else {
+                                req.eager_readback_ids.push((content_id, ws.get()));
+                            }
+                        }
+                    }
                 }
             }
+        } else if eager_history_enabled {
+            for &(entry_base, content_id, _, _) in &dirty_rw_targets {
+                if self.dirty_ssbos.is_in_read_history(entry_base)
+                    && !req.eager_readback_ids.iter().any(|&(c, _)| c == content_id)
+                {
+                    req.eager_readback_ids.push((content_id, 0));
+                }
+            }
+        }
+        if !req.eager_readback_ids.is_empty() && can_async {
+            self.eager_ssbo_written_in_submit = true;
+        }
+        if let Some(t) = t_wb_pre {
+            let cp = compute_sink.perf_mut();
+            cp.wb_ns = cp
+                .wb_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         req.spirv = tr.spirv;
         req.spirv_hash = tr.spirv_hash;
@@ -14950,86 +15316,90 @@ impl VkMaxwell3dSink {
         // Mark writable resident compute SSBOs GPU-dirty and arm fastmem producer ownership ONLY
         // on the page-aligned writable subrange `[off_pg..end_pg)` so pure-GPU SSBOs stay in VRAM
         // without false-sharing faults on unrelated buffers in the read-only `[0..off_pg)` prefix.
-        let mut newly_dirty_ssbos = std::mem::take(&mut self.scratch_compute_newly_dirty_ssbos);
-        newly_dirty_ssbos.clear();
-        for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets.drain(..) {
-            if let Some(entry_len) = self
-                .ssbo_content_cache
-                .mark_entry_gpu_dirty(entry_base, content_id)
-            {
-                let va_start = entry_base.saturating_add(raw_off);
-                let va_end = entry_base.saturating_add(raw_end);
-                let va_pg_start = (va_start & !0xFFF).max(entry_base);
-                let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
-                    .min(entry_base.saturating_add(entry_len));
-                let off_pg = va_pg_start.saturating_sub(entry_base);
-                let end_pg = va_pg_end.saturating_sub(entry_base);
-                if off_pg >= end_pg {
-                    continue;
-                }
-                let producer_id = ssbo_producer_id(content_id);
-                let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
-                if self.local_dirty_ssbo_gen != cur_ssbo_gen {
-                    self.local_dirty_ssbo_spans.clear();
-                    self.local_dirty_ssbo_gen = cur_ssbo_gen;
-                }
-                let already_covered = self
-                    .local_dirty_ssbo_spans
-                    .get(&content_id)
-                    .is_some_and(|spans| spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e));
-                if already_covered {
-                    continue;
-                }
-                let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
-                let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
-                if missing.is_empty() {
-                    self.local_dirty_ssbo_spans.insert(content_id, live_spans);
-                    continue;
-                }
-                let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
-                for &(ms, me) in &missing {
-                    let span_len = me.saturating_sub(ms);
-                    if span_len == 0 {
+        if !pre_registered_dirty_ssbos {
+            for (entry_base, content_id, raw_off, raw_end) in dirty_rw_targets.drain(..) {
+                if let Some(entry_len) = self
+                    .ssbo_content_cache
+                    .mark_entry_gpu_dirty(entry_base, content_id)
+                {
+                    let va_start = entry_base.saturating_add(raw_off);
+                    let va_end = entry_base.saturating_add(raw_end);
+                    let va_pg_start = (va_start & !0xFFF).max(entry_base);
+                    let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
+                        .min(entry_base.saturating_add(entry_len));
+                    let off_pg = va_pg_start.saturating_sub(entry_base);
+                    let end_pg = va_pg_end.saturating_sub(entry_base);
+                    if off_pg >= end_pg {
                         continue;
                     }
-                    if let Ok(pr) = self.phys_range_cache.resolve(
-                        GpuVAddr::new(entry_base.saturating_add(ms)),
-                        ByteLen::new(span_len),
-                        bus,
-                    ) && !pr.is_empty()
-                    {
-                        let mut seg_va_off = ms;
-                        for &(pa, seg_len) in pr.iter() {
-                            add_segments.push((seg_va_off, pa, seg_len));
-                            seg_va_off = seg_va_off.saturating_add(seg_len);
-                        }
-                        newly_dirty_ssbos.push((producer_id, pr));
-                    }
-                }
-                if !add_segments.is_empty() {
-                    let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
-                        entry_base,
-                        content_id,
-                        &missing,
-                        &add_segments,
-                    );
-                    if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
-                        self.local_dirty_ssbo_gen = new_gen;
-                        self.local_dirty_ssbo_spans
-                            .insert(content_id, updated_spans);
-                    } else {
+                    let producer_id = ssbo_producer_id(content_id);
+                    let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
+                    if self.local_dirty_ssbo_gen != cur_ssbo_gen {
                         self.local_dirty_ssbo_spans.clear();
-                        self.local_dirty_ssbo_gen = new_gen;
-                        self.local_dirty_ssbo_spans
-                            .insert(content_id, updated_spans);
+                        self.local_dirty_ssbo_gen = cur_ssbo_gen;
+                    }
+                    let already_covered = self
+                        .local_dirty_ssbo_spans
+                        .get(&content_id)
+                        .is_some_and(|spans| {
+                            spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e)
+                        });
+                    if already_covered {
+                        continue;
+                    }
+                    let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
+                    let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
+                    if missing.is_empty() {
+                        self.local_dirty_ssbo_spans.insert(content_id, live_spans);
+                        continue;
+                    }
+                    let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
+                    for &(ms, me) in &missing {
+                        let span_len = me.saturating_sub(ms);
+                        if span_len == 0 {
+                            continue;
+                        }
+                        if let Ok(pr) = self.phys_range_cache.resolve(
+                            GpuVAddr::new(entry_base.saturating_add(ms)),
+                            ByteLen::new(span_len),
+                            bus,
+                        ) && !pr.is_empty()
+                        {
+                            let mut seg_va_off = ms;
+                            for &(pa, seg_len) in pr.iter() {
+                                add_segments.push((seg_va_off, pa, seg_len));
+                                seg_va_off = seg_va_off.saturating_add(seg_len);
+                            }
+                            newly_dirty_ssbos.push((producer_id, pr));
+                        }
+                    }
+                    if !add_segments.is_empty() {
+                        let ws = self.next_work_seq();
+                        let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
+                            entry_base,
+                            content_id,
+                            ws.get(),
+                            &missing,
+                            &add_segments,
+                        );
+                        if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
+                            self.local_dirty_ssbo_gen = new_gen;
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, updated_spans);
+                        } else {
+                            self.local_dirty_ssbo_spans.clear();
+                            self.local_dirty_ssbo_gen = new_gen;
+                            self.local_dirty_ssbo_spans
+                                .insert(content_id, updated_spans);
+                        }
                     }
                 }
             }
-        }
-        if !newly_dirty_ssbos.is_empty() {
-            for (producer_id, phys) in &newly_dirty_ssbos {
-                let work_seq = self.next_work_seq();
-                bus.mark_gpu_image_producer_ranges(*producer_id, phys, work_seq)?;
+            if !newly_dirty_ssbos.is_empty() {
+                for (producer_id, phys) in &newly_dirty_ssbos {
+                    let work_seq = self.next_work_seq();
+                    bus.mark_gpu_image_producer_ranges(*producer_id, phys, work_seq)?;
+                }
             }
         }
         let mut wb_img_bytes = 0u64;
@@ -15597,6 +15967,8 @@ impl VkMaxwell3dSink {
             pending_async: Arc::clone(&self.pending_async),
             dirty_surfaces: Arc::clone(&self.dirty_surfaces),
             dirty_ssbos: Arc::clone(&self.dirty_ssbos),
+            early_ssbo_lander: Arc::clone(&self.early_ssbo_lander),
+            has_early_ssbo_lander: Arc::clone(&self.has_early_ssbo_lander),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
             turing_gob_swap: self.config.turing_gob_swap,
             perf: Arc::clone(&self.perf),
@@ -16314,6 +16686,9 @@ impl VkMaxwell3dSink {
             let worker_topology_epoch = Arc::clone(&self.topology_epoch);
             let worker_land_epoch = Arc::clone(&self.land_epoch);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
+            let worker_dirty_ssbos = Arc::clone(&self.dirty_ssbos);
+            let worker_early_ssbo_lander = Arc::clone(&self.early_ssbo_lander);
+            let worker_has_early_ssbo_lander = Arc::clone(&self.has_early_ssbo_lander);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_perf = Arc::clone(&self.perf);
             let worker_async_error = Arc::clone(&self.async_error);
@@ -16354,6 +16729,9 @@ impl VkMaxwell3dSink {
                         topology_epoch: worker_topology_epoch,
                         land_epoch: worker_land_epoch,
                         dirty_surfaces: worker_dirty_surfaces,
+                        dirty_ssbos: worker_dirty_ssbos,
+                        early_ssbo_lander: worker_early_ssbo_lander,
+                        has_early_ssbo_lander: worker_has_early_ssbo_lander,
                         swapchain_stats: worker_swapchain_stats,
                         perf: worker_perf,
                         async_error: worker_async_error,
@@ -16367,6 +16745,7 @@ impl VkMaxwell3dSink {
                         local_recycled_preambles: Vec::with_capacity(16),
                         pending_async: worker_pending_async,
                         has_eager_ssbo_pending: false,
+                        eager_land_armed: false,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);

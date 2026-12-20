@@ -7243,6 +7243,49 @@ pub(crate) enum ResidentSsboUpdate {
     },
 }
 
+/// Read-only 4 KiB page-granular diff between `shadow` and a mapped `HOST_CACHED` GPU staging
+/// slice, returning only changed `(offset, bytes)` spans without mutating `shadow`.
+pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let len = shadow.len().min(live.len());
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    const PAGE: usize = 4096;
+    let mut page_start = 0usize;
+    while page_start < len {
+        let page_end = page_start.saturating_add(PAGE).min(len);
+        if let (Some(sh_pg), Some(lv_pg)) = (
+            shadow.get(page_start..page_end),
+            live.get(page_start..page_end),
+        ) && sh_pg != lv_pg
+        {
+            let mut first = 0usize;
+            let pg_len = sh_pg.len();
+            while first < pg_len && sh_pg.get(first) == lv_pg.get(first) {
+                first = first.saturating_add(1);
+            }
+            let mut last = pg_len;
+            while last > first
+                && sh_pg.get(last.saturating_sub(1)) == lv_pg.get(last.saturating_sub(1))
+            {
+                last = last.saturating_sub(1);
+            }
+            if first < last
+                && let Some(slice) = lv_pg.get(first..last)
+            {
+                let abs_first = page_start.saturating_add(first);
+                if let Some((prev_start, prev_bytes)) = out.last_mut()
+                    && prev_start.saturating_add(prev_bytes.len()) == abs_first
+                {
+                    prev_bytes.extend_from_slice(slice);
+                } else {
+                    out.push((abs_first, slice.to_vec()));
+                }
+            }
+        }
+        page_start = page_end;
+    }
+    out
+}
+
 /// Fast 4 KiB page-granular diff between a shadow buffer and a persistently mapped `HOST_CACHED`
 /// GPU buffer, updating `shadow` in place and returning only the changed `(offset, bytes)` spans.
 pub(crate) fn diff_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
@@ -7335,7 +7378,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) storage_images: Vec<crate::kepler_compute_sink::ComputeStorageImageReq>,
     pub(crate) sampled_textures: Vec<crate::kepler_compute_sink::ComputeSampledTextureReq>,
     pub(crate) evict_texture_content_ids: Vec<u64>,
-    pub(crate) eager_readback_ids: Vec<u64>,
+    pub(crate) eager_readback_ids: Vec<(u64, u64)>,
 }
 
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
@@ -7403,6 +7446,7 @@ struct PendingEagerSsboReadback {
     spans: Vec<(usize, usize, u64)>,
     total_bytes: u64,
     write_gen: u64,
+    puller_write_seq: u64,
     fence: u64,
     staging: VkBufferEntry,
 }
@@ -7438,6 +7482,7 @@ struct ResidentSsboBuffer {
     /// Sorted, disjoint, non-adjacent dirty byte intervals `[start, end)` within `entry`.
     dirty_spans: Vec<(usize, usize)>,
     write_gen: u64,
+    puller_write_seq: u64,
     eager_history: bool,
     last_used: u64,
 }
@@ -7616,6 +7661,7 @@ impl ResidentSsboBuffers {
                             dirty_max: 0,
                             dirty_spans: Vec::new(),
                             write_gen: 1,
+                            puller_write_seq: 0,
                             eager_history: false,
                             last_used: seq,
                         },
@@ -7717,6 +7763,7 @@ impl ResidentSsboBuffers {
                     dirty_max: 0,
                     dirty_spans: Vec::new(),
                     write_gen: 0,
+                    puller_write_seq: 0,
                     eager_history: false,
                     last_used: seq,
                 },
@@ -7780,6 +7827,7 @@ impl ResidentSsboBuffers {
                     dirty_max: 0,
                     dirty_spans: Vec::new(),
                     write_gen: 0,
+                    puller_write_seq: 0,
                     eager_history: false,
                     last_used: seq,
                 },
@@ -7970,6 +8018,7 @@ impl ResidentSsboBuffers {
                 dirty_max: 0,
                 dirty_spans: Vec::new(),
                 write_gen: 0,
+                puller_write_seq: 0,
                 eager_history: false,
                 last_used: seq,
             },
@@ -8942,6 +8991,106 @@ impl Maxwell3dVkSession {
 
     pub(crate) fn set_perf_atomics(&mut self, perf: Arc<Vk3dPerfAtomics>) {
         self.perf = perf;
+    }
+
+    /// Returns `true` when at least one submitted eager SSBO readback copy is still awaiting
+    /// completion or early host landing.
+    #[must_use]
+    pub(crate) fn has_pending_eager_readbacks(&self) -> bool {
+        !self.resident_ssbos.eager_readbacks.is_empty()
+    }
+
+    /// Polls the timeline semaphore (non-blocking) and invokes `try_land(cid, puller_write_seq,
+    /// diff_spans)` for any completed fresh eager SSBO readback so guest CPU reads find the bytes
+    /// already landed in `HostMemory` without faulting or draining the Puller.
+    pub(crate) fn drain_completed_eager_ssbo_readbacks<F>(&mut self, mut try_land: F) -> Res<()>
+    where
+        F: FnMut(u64, u64, &[(usize, Vec<u8>)]) -> bool,
+    {
+        if self.resident_ssbos.eager_readbacks.is_empty() {
+            return Ok(());
+        }
+        let completed = {
+            let Some(ctx) = self.context.as_ref() else {
+                return Ok(());
+            };
+            let (h, dev) = dev_handles(ctx)?;
+            // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+            unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0)
+        };
+        let ready_cids: Vec<u64> = self
+            .resident_ssbos
+            .eager_readbacks
+            .iter()
+            .filter_map(|(&cid, eager)| (eager.fence <= completed).then_some(cid))
+            .collect();
+        if ready_cids.is_empty() {
+            return Ok(());
+        }
+        for cid in ready_cids {
+            let Some(eager) = self.resident_ssbos.eager_readbacks.remove(&cid) else {
+                continue;
+            };
+            let is_fresh = self.resident_ssbos.buffers.get(&cid).is_some_and(|buf| {
+                buf.write_gen == eager.write_gen
+                    && buf.shadow.is_some()
+                    && !buf.dirty_spans.is_empty()
+                    && eager.puller_write_seq > 0
+            });
+            if is_fresh
+                && let Ok(total_usize) = usize::try_from(eager.total_bytes)
+                && let Ok(live_all) = eager.staging.mapped_slice(total_usize)
+                && let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid)
+                && let Some(ref mut shadow) = buf.shadow
+            {
+                if let Some(&(_, max_end, _)) = eager.spans.last()
+                    && shadow.len() < max_end
+                {
+                    shadow.resize(max_end, 0);
+                }
+                let mut shifted: Vec<(usize, Vec<u8>)> = Vec::new();
+                let mut spans_ok = true;
+                for &(start, end, stg_off) in &eager.spans {
+                    let Ok(stg_start) = usize::try_from(stg_off) else {
+                        spans_ok = false;
+                        break;
+                    };
+                    let Some(stg_end) = stg_start.checked_add(end.saturating_sub(start)) else {
+                        spans_ok = false;
+                        break;
+                    };
+                    let (Some(live), Some(shadow_slice)) =
+                        (live_all.get(stg_start..stg_end), shadow.get(start..end))
+                    else {
+                        spans_ok = false;
+                        break;
+                    };
+                    let diffs = diff_against_shadow(shadow_slice, live);
+                    shifted.reserve(diffs.len());
+                    for (rel, bytes) in diffs {
+                        shifted.push((start.saturating_add(rel), bytes));
+                    }
+                }
+                if spans_ok && try_land(cid, eager.puller_write_seq, &shifted) {
+                    for &(start, end, stg_off) in &eager.spans {
+                        if let Ok(stg_start) = usize::try_from(stg_off)
+                            && let Some(stg_end) = stg_start.checked_add(end.saturating_sub(start))
+                            && let (Some(live), Some(shadow_slice)) =
+                                (live_all.get(stg_start..stg_end), shadow.get_mut(start..end))
+                        {
+                            shadow_slice.copy_from_slice(live);
+                        }
+                    }
+                    buf.clear_dirty();
+                }
+            }
+            if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                self.resident_ssbos.eager_staging_pool.push(eager.staging);
+            } else if let Some(ctx) = self.context.as_ref() {
+                eager.staging.destroy(ctx);
+            }
+        }
+        Ok(())
     }
 
     fn recycle_stale_eager_readbacks(&mut self, completed_fence: u64) {
@@ -11253,7 +11402,7 @@ impl Maxwell3dVkSession {
         // `early-no-flush`: coalesce eager readback copies for history-predicted dirty SSBOs into
         // this batch right before submission so zero extra `vkQueueSubmit`s are forced. Only the
         // exact disjoint `dirty_spans` are packed into staging (never the unmapped/clean gaps).
-        let eager_jobs: Vec<(u64, vk::Buffer, Vec<(usize, usize, u64)>, u64, u64)> =
+        let eager_jobs: Vec<(u64, vk::Buffer, Vec<(usize, usize, u64)>, u64, u64, u64)> =
             if matches!(skip_eager, EagerSkip::All) {
                 Vec::new()
             } else {
@@ -11292,11 +11441,18 @@ impl Maxwell3dVkSession {
                         if spans.is_empty() || cur_off == 0 {
                             return None;
                         }
-                        Some((cid, buf.entry.buffer, spans, cur_off, buf.write_gen))
+                        Some((
+                            cid,
+                            buf.entry.buffer,
+                            spans,
+                            cur_off,
+                            buf.write_gen,
+                            buf.puller_write_seq,
+                        ))
                     })
                     .collect()
             };
-        let mut staged_eager: Vec<(u64, Vec<(usize, usize, u64)>, u64, u64, VkBufferEntry)> =
+        let mut staged_eager: Vec<(u64, Vec<(usize, usize, u64)>, u64, u64, u64, VkBufferEntry)> =
             Vec::new();
         if !eager_jobs.is_empty() {
             let dev = {
@@ -11325,7 +11481,7 @@ impl Maxwell3dVkSession {
             }
             staged_eager.reserve(eager_jobs.len());
             let mut regions: Vec<vk::BufferCopy> = Vec::new();
-            for (cid, vk_buf, spans, total_bytes, write_gen) in eager_jobs {
+            for (cid, vk_buf, spans, total_bytes, write_gen, puller_write_seq) in eager_jobs {
                 let pool_idx = self
                     .resident_ssbos
                     .eager_staging_pool
@@ -11338,7 +11494,7 @@ impl Maxwell3dVkSession {
                     match VkBufferEntry::create_readback(ctx, alloc_bytes, BufUse::TRANSFER_DST) {
                         Ok(b) => b,
                         Err(e) => {
-                            for (_, _, _, _, b) in staged_eager.drain(..) {
+                            for (_, _, _, _, _, b) in staged_eager.drain(..) {
                                 if self.resident_ssbos.eager_staging_pool.len()
                                     < MAX_EAGER_STAGING_POOL
                                 {
@@ -11362,7 +11518,7 @@ impl Maxwell3dVkSession {
                 }
                 // SAFETY: `vk_buf` and `stg.buffer` are live and all copy ranges are bounds-checked.
                 unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg.buffer, &regions) };
-                staged_eager.push((cid, spans, total_bytes, write_gen, stg));
+                staged_eager.push((cid, spans, total_bytes, write_gen, puller_write_seq, stg));
             }
             let post_bar = vk::MemoryBarrier::default()
                 .src_access_mask(Acc::TRANSFER_WRITE)
@@ -11393,13 +11549,15 @@ impl Maxwell3dVkSession {
                     heap.on_batch_submitted(f.get());
                 }
                 self.pending_coherence_commits.clear();
-                for (cid, spans, total_bytes, write_gen, staging) in staged_eager {
+                for (cid, spans, total_bytes, write_gen, puller_write_seq, staging) in staged_eager
+                {
                     if let Some(old) = self.resident_ssbos.eager_readbacks.insert(
                         cid,
                         PendingEagerSsboReadback {
                             spans,
                             total_bytes,
                             write_gen,
+                            puller_write_seq,
                             fence: f.get(),
                             staging,
                         },
@@ -11411,7 +11569,7 @@ impl Maxwell3dVkSession {
             }
             Err(err) => {
                 if let Some(ctx) = self.context.as_ref() {
-                    for (_, _, _, _, staging) in staged_eager {
+                    for (_, _, _, _, _, staging) in staged_eager {
                         if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
                             self.resident_ssbos.eager_staging_pool.push(staging);
                         } else {
@@ -21107,9 +21265,10 @@ impl Maxwell3dVkSession {
             }
             self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            for &cid in &req.eager_readback_ids {
+            for &(cid, pws) in &req.eager_readback_ids {
                 if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {
                     buf.eager_history = true;
+                    buf.puller_write_seq = buf.puller_write_seq.max(pws);
                 }
             }
             if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS

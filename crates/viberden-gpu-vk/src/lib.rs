@@ -64,7 +64,8 @@ pub use maxwell_3d::{
 };
 pub use maxwell_3d_pool::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH};
 pub use maxwell_3d_sink::{
-    MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES, ShaderDumpTarget, VkMaxwell3dLandHandle,
+    EarlySsboLandCallback, MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES,
+    ShaderDumpTarget, VkMaxwell3dLandHandle,
     VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
     VkMaxwell3dWindowPresentConfig, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
     map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face,

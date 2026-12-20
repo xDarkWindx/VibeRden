@@ -268,12 +268,13 @@ fn rearm_landed_phys_ranges(
     (stamps, epoch)
 }
 
-fn commit_ssbo_landing_to_host(
+fn commit_ssbo_landing_to_host_if_work_seq(
     host: &CliHostMemory,
     producer_id: u64,
     phys_segments: &[(u64, u64, u64)],
     spans: &[(usize, Vec<u8>)],
-) -> Result<(), GpuExecError> {
+    max_work_seq: Option<WorkSeq>,
+) -> Result<bool, GpuExecError> {
     let handle = image_handle_from_id(producer_id)
         .ok_or(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"))?;
     let full: Vec<(GuestPAddr, ByteLen)> = phys_segments
@@ -307,13 +308,41 @@ fn commit_ssbo_landing_to_host(
             }
         }
     }
-    host.commit_ssbo_producer_landing_bytes(
-        handle,
-        &full,
-        &paddr_writes,
-        GpuFenceSeq::new(u64::MAX),
-    )
-    .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_bytes_failed"))
+    if let Some(limit_ws) = max_work_seq {
+        host.commit_ssbo_producer_landing_bytes_if_work_seq(
+            handle,
+            &full,
+            &paddr_writes,
+            GpuFenceSeq::new(u64::MAX),
+            limit_ws,
+        )
+        .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_bytes_failed"))
+    } else {
+        host.commit_ssbo_producer_landing_bytes(
+            handle,
+            &full,
+            &paddr_writes,
+            GpuFenceSeq::new(u64::MAX),
+        )
+        .map(|()| true)
+        .map_err(|_| GpuExecError::InvalidSurface("commit_ssbo_producer_landing_bytes_failed"))
+    }
+}
+
+fn commit_ssbo_landing_to_host(
+    host: &CliHostMemory,
+    producer_id: u64,
+    phys_segments: &[(u64, u64, u64)],
+    spans: &[(usize, Vec<u8>)],
+) -> Result<(), GpuExecError> {
+    let _ = commit_ssbo_landing_to_host_if_work_seq(
+        host,
+        producer_id,
+        phys_segments,
+        spans,
+        None,
+    )?;
+    Ok(())
 }
 
 impl DynamicGpuProducerLander {
@@ -2228,6 +2257,70 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         }
         check_ranges(&raw_ranges)
     }
+
+    fn mark_gpu_image_producer_ranges_inner(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+        advance_only: bool,
+    ) -> Result<(), GpuExecError> {
+        if phys_ranges.is_empty() {
+            return Ok(());
+        }
+        let handle = image_handle_from_id(image_id)
+            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
+        let fence_seq = GpuFenceSeq::new(work_seq.get());
+        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
+            let epoch_ranges = &mut scratch.epoch_ranges;
+            epoch_ranges.clear();
+            epoch_ranges.extend(
+                phys_ranges
+                    .iter()
+                    .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
+            );
+            for guard in self.guards.iter() {
+                let res = if advance_only {
+                    guard.host().advance_image_producer_work_seq(
+                        handle,
+                        epoch_ranges,
+                        fence_seq,
+                        work_seq,
+                    )
+                } else {
+                    guard.host().mark_image_producer_physical_ranges(
+                        handle,
+                        epoch_ranges,
+                        fence_seq,
+                        work_seq,
+                    )
+                };
+                res.map_err(|_| {
+                    GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
+                })?;
+            }
+            return Ok(());
+        }
+        let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
+            .iter()
+            .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
+            .collect();
+        for guard in self.guards.iter() {
+            let res = if advance_only {
+                guard
+                    .host()
+                    .advance_image_producer_work_seq(handle, &ranges, fence_seq, work_seq)
+            } else {
+                guard
+                    .host()
+                    .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
+            };
+            res.map_err(|_| {
+                GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
@@ -2886,43 +2979,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         phys_ranges: &[(u64, u64)],
         work_seq: WorkSeq,
     ) -> Result<(), GpuExecError> {
-        if phys_ranges.is_empty() {
-            return Ok(());
-        }
-        let handle = image_handle_from_id(image_id)
-            .ok_or(GpuExecError::InvalidSurface("invalid_image_handle"))?;
-        let fence_seq = GpuFenceSeq::new(work_seq.get());
-        if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            let epoch_ranges = &mut scratch.epoch_ranges;
-            epoch_ranges.clear();
-            epoch_ranges.extend(
-                phys_ranges
-                    .iter()
-                    .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len))),
-            );
-            for guard in self.guards.iter() {
-                guard
-                    .host()
-                    .mark_image_producer_physical_ranges(handle, epoch_ranges, fence_seq, work_seq)
-                    .map_err(|_| {
-                        GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
-                    })?;
-            }
-            return Ok(());
-        }
-        let ranges: Vec<(GuestPAddr, ByteLen)> = phys_ranges
-            .iter()
-            .map(|&(start, len)| (GuestPAddr::new(start), ByteLen::new(len)))
-            .collect();
-        for guard in self.guards.iter() {
-            guard
-                .host()
-                .mark_image_producer_physical_ranges(handle, &ranges, fence_seq, work_seq)
-                .map_err(|_| {
-                    GpuExecError::InvalidSurface("mark_image_producer_physical_ranges_failed")
-                })?;
-        }
-        Ok(())
+        self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, false)
+    }
+
+    fn advance_gpu_image_producer_work_seq(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.mark_gpu_image_producer_ranges_inner(image_id, phys_ranges, work_seq, true)
     }
 
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
@@ -3228,6 +3294,16 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
     ) -> Result<(), GpuExecError> {
         self.inner
             .mark_gpu_image_producer_ranges(image_id, phys_ranges, work_seq)
+    }
+
+    fn advance_gpu_image_producer_work_seq(
+        &mut self,
+        image_id: u64,
+        phys_ranges: &[(u64, u64)],
+        work_seq: WorkSeq,
+    ) -> Result<(), GpuExecError> {
+        self.inner
+            .advance_gpu_image_producer_work_seq(image_id, phys_ranges, work_seq)
     }
 
     fn discard_gpu_image_producer(&mut self, image_id: u64) -> Result<(), GpuExecError> {
@@ -4268,6 +4344,25 @@ impl CliMaxwellGpuBackend {
                 host.lander()
                     .attach_land_handle(handle.clone(), Arc::downgrade(host));
             }
+            if policies.readback_eager_mode() == viberden_policy::ReadbackEagerMode::History
+                && let Some(primary) = hosts.first()
+            {
+                let host_weak = Arc::downgrade(primary);
+                handle.attach_early_ssbo_lander(Arc::new(
+                    move |producer_id, phys_segments, spans, max_ws| {
+                        let Some(host) = host_weak.upgrade() else {
+                            return Ok(false);
+                        };
+                        commit_ssbo_landing_to_host_if_work_seq(
+                            &host,
+                            producer_id,
+                            phys_segments,
+                            spans,
+                            Some(WorkSeq::new(max_ws)),
+                        )
+                    },
+                ));
+            }
         }
         let mut sink_compute = VkKeplerComputeSink::new(VkKeplerComputeSinkConfig {
             policies,
@@ -4333,6 +4428,9 @@ impl CliMaxwellGpuBackend {
 
 impl Drop for CliMaxwellGpuBackend {
     fn drop(&mut self) {
+        if let Some(ref handle) = self.land_handle {
+            handle.detach_early_ssbo_lander();
+        }
         self.sink_3d.shutdown_worker();
         for host in &self.hosts {
             host.lander().detach();

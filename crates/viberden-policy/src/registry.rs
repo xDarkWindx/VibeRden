@@ -885,6 +885,71 @@ const PAGE_REWATCH_SPEC: PolicySpec = PolicySpec {
     supports_verify: true,
 };
 
+/// Typed modes declared for `PolicyId::CpuAccuracy` (`docs/architecture.md` §6.2–6.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuAccuracyMode {
+    /// Exact reference mode: per-access halt checks, DC op hooks, regalloc guard, 10k quantum (`exact`).
+    #[default]
+    Exact,
+    /// Relaxed fast mode: enables A64GetSetElimination (`check_halt_on_memory_access=0`),
+    /// inline fastmem DC ZVA and exclusives, release non-guard codegen, and 100k quantum (`fast`).
+    Fast,
+    /// Relaxed unsafe mode: additionally permits unsafe JIT optimizations on `dynarmic-fast` (`unsafe`).
+    Unsafe,
+}
+
+impl CpuAccuracyMode {
+    /// Every declared `cpu_accuracy` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Exact, Self::Fast, Self::Unsafe];
+
+    /// Canonical lowercase mode token matching `PolicyId::CpuAccuracy`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Fast => "fast",
+            Self::Unsafe => "unsafe",
+        }
+    }
+
+    /// Parses a `cpu_accuracy` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for CpuAccuracyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const CPU_ACCURACY_EXACT: PolicyModeSpec = PolicyModeSpec::exact(CpuAccuracyMode::Exact.as_str());
+const CPU_ACCURACY_SPEC: PolicySpec = PolicySpec {
+    name: "cpu_accuracy",
+    modes: &[
+        CPU_ACCURACY_EXACT,
+        PolicyModeSpec::relaxed(
+            CpuAccuracyMode::Fast.as_str(),
+            "disables per-access halt checks to enable A64GetSetElimination, inline fastmem DC ZVA/exclusives, and larger scheduling quanta",
+            None,
+            false,
+        ),
+        PolicyModeSpec::relaxed(
+            CpuAccuracyMode::Unsafe.as_str(),
+            "additionally enables unsafe JIT optimizations (UnfuseFMA, 64-bit fastmem bounds, IgnoreGlobalMonitor) on dynarmic-fast",
+            None,
+            false,
+        ),
+    ],
+    default_mode: CpuAccuracyMode::Exact.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -1004,6 +1069,8 @@ define_policy_ids! {
     FastmemFaultSite => (fastmem_fault_site, FASTMEM_FAULT_SITE_SPEC, FASTMEM_FAULT_SITE_EXACT),
     /// Non-producer write-watch re-arming policy (`always | learned`, §7.2).
     PageRewatch => (page_rewatch, PAGE_REWATCH_SPEC, PAGE_REWATCH_EXACT),
+    /// CPU JIT accuracy and scheduling quantum policy (`exact | fast | unsafe`, §6.2–6.3).
+    CpuAccuracy => (cpu_accuracy, CPU_ACCURACY_SPEC, CPU_ACCURACY_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1253,6 +1320,12 @@ impl PolicySet {
     #[must_use]
     pub fn page_rewatch_mode(&self) -> PageRewatchMode {
         PageRewatchMode::from_mode_name(self.mode_name(PolicyId::PageRewatch)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`CpuAccuracyMode`] selected for `PolicyId::CpuAccuracy`.
+    #[must_use]
+    pub fn cpu_accuracy_mode(&self) -> CpuAccuracyMode {
+        CpuAccuracyMode::from_mode_name(self.mode_name(PolicyId::CpuAccuracy)).unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.

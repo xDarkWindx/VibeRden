@@ -15,6 +15,7 @@
 //!   [`InputParcel`] / [`OutputParcel`] framing and single-threaded consumer auto-recycle.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_types::KernelObjectHandle;
@@ -1241,6 +1242,7 @@ pub struct ViState {
     binders: BTreeMap<i32, BinderBufferQueue>,
     next_binder_id: i32,
     total_queued_frames: u64,
+    total_queued_frames_atomic: Arc<AtomicU64>,
     vsync_events: BTreeSet<KernelObjectHandle>,
     next_vsync_deadline: Option<u64>,
     vsync_interval_ticks: u64,
@@ -1278,6 +1280,7 @@ impl ViState {
             binders: BTreeMap::new(),
             next_binder_id: 1,
             total_queued_frames: 0,
+            total_queued_frames_atomic: Arc::new(AtomicU64::new(0)),
             vsync_events: BTreeSet::new(),
             next_vsync_deadline: None,
             vsync_interval_ticks: VSYNC_INTERVAL_TICKS,
@@ -1324,6 +1327,8 @@ impl ViState {
     /// `total_queued_frames` and firing both host present callbacks.
     pub fn present_native_frame(&mut self, mut info: PresentedFrameInfo) -> u64 {
         self.total_queued_frames = self.total_queued_frames.saturating_add(1);
+        self.total_queued_frames_atomic
+            .store(self.total_queued_frames, Ordering::Release);
         let frame_number = self.total_queued_frames;
         info.frame_number = frame_number;
         self.last_native_frame = Some(info);
@@ -1550,6 +1555,12 @@ impl ViState {
         self.total_queued_frames
     }
 
+    /// Returns a lock-free atomic mirror of [`Self::total_queued_frames`] for hot-path observers.
+    #[must_use]
+    pub fn total_queued_frames_atomic(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.total_queued_frames_atomic)
+    }
+
     /// [`Self::transact_binder_at`] for a caller that does not follow the display clock.
     pub fn transact_binder(
         &mut self,
@@ -1582,6 +1593,8 @@ impl ViState {
         let presented_info = binder.last_presented_frame_info();
         self.total_queued_frames = self.total_queued_frames.saturating_add(delta);
         if delta > 0 {
+            self.total_queued_frames_atomic
+                .store(self.total_queued_frames, Ordering::Release);
             if let Some(hook) = &self.frame_present_hook {
                 (hook.0)(self.total_queued_frames);
             }

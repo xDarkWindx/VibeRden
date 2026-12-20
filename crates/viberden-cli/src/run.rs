@@ -100,8 +100,8 @@ use viberden_memory_model::{
     PageRewatchConfig, ReadTrapMode,
 };
 use viberden_policy::{
-    GpuResidencyMode, MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyOrigin, PolicyProblem,
-    PolicySet, ProducerCpuWriteMode,
+    CpuAccuracyMode, GpuResidencyMode, MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyOrigin,
+    PolicyProblem, PolicySet, ProducerCpuWriteMode,
 };
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
@@ -5850,7 +5850,14 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     // A callback per `LDXR`/`STXR` takes four locks and a page-table walk; lock-heavy engines spend
     // most of the CPU time there. The JIT pairs its own monitor with a compare-exchange on fastmem,
     // as `Vibeden` `arm_dynarmic_64.cpp:305` does.
-    let inline_exclusives = mode == CoreExecutionMode::Fast && fastmem_arena.is_some();
+    let fast_mode = mode == CoreExecutionMode::Fast;
+    let inline_exclusives = fast_mode && fastmem_arena.is_some();
+    // Disabling `check_halt_on_memory_access` in `CoreExecutionMode::Fast` enables Dynarmic's
+    // `A64GetSetElimination` + `DeadCodeElimination` passes (`opt_passes.cpp:1468`) and drops
+    // per-access halt branches; omitting `HOOK_DC_OPS` lets `A64CallbackConfigPass` lower `DC ZVA`
+    // directly to inline fastmem 128-bit zero stores (preserving fastmem write-watch / producer traps).
+    let hook_dc_ops = !fast_mode;
+    let regalloc_guard = !fast_mode || cfg!(debug_assertions);
     let config = ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
@@ -5866,7 +5873,7 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         cpu_jit_off_mask: 0,
         host_feature_mask: 0,
         enable_cycle_counting: 1,
-        check_halt_on_memory_access: 1,
+        check_halt_on_memory_access: u8::from(!fast_mode),
         detect_misaligned_vaddr: 0,
         fastmem_fault_site_mode: if fastmem_arena.is_some() {
             match fault_site_policy {
@@ -5885,8 +5892,12 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         } else {
             0
         },
-        config_flags: DYNARMIC_FLAG_HOOK_DC_OPS
-            | DYNARMIC_FLAG_REGALLOC_GUARD
+        config_flags: if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+            | if regalloc_guard {
+                DYNARMIC_FLAG_REGALLOC_GUARD
+            } else {
+                0
+            }
             | if platform_facts.platform == Platform::Switch2 {
                 DYNARMIC_FLAG_PAUTH
             } else {
@@ -7943,6 +7954,7 @@ struct SingleCpuRuntimeOptions<'a> {
     max_frames: Option<u64>,
 }
 
+#[cfg(any(test, feature = "dynarmic"))]
 fn vi_max_frames_reached(
     vi_state: &Arc<Mutex<viberden_hos::services::ViState>>,
     max_frames: Option<u64>,
@@ -7952,6 +7964,26 @@ fn vi_max_frames_reached(
             .lock()
             .is_ok_and(|vi| vi.total_queued_frames() >= limit)
     })
+}
+
+fn vi_max_frames_reached_atomic(
+    queued_frames: &std::sync::atomic::AtomicU64,
+    max_frames: Option<u64>,
+) -> bool {
+    max_frames.is_some_and(|limit| queued_frames.load(Ordering::Acquire) >= limit)
+}
+
+/// Scheduling quantum in relaxed `cpu_accuracy=fast|unsafe` mode (~0.065–0.098 ms guest time):
+/// reduces JIT exit and cross-core context-switch overhead 10x while remaining 100x finer than
+/// HOS preemption slices.
+const FAST_QUANTUM_TICKS: u64 = 100_000;
+
+fn runner_quantum_ticks_for_policy(policies: &PolicySet) -> u64 {
+    if policies.cpu_accuracy_mode() == CpuAccuracyMode::Exact {
+        viberden_hos::runner::DEFAULT_QUANTUM_TICKS
+    } else {
+        FAST_QUANTUM_TICKS
+    }
 }
 
 /// Real-time wall-clock pacer for interactive sessions: holds guest `CNTVCT_EL0` (`total_ticks`)
@@ -8258,6 +8290,7 @@ where
             initial_ctx_a32,
             booted.tls_va,
             RunnerConfig {
+                quantum_ticks: runner_quantum_ticks_for_policy(policies),
                 max_run_overshoot_guard,
                 ..RunnerConfig::default()
             }
@@ -8267,8 +8300,13 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        let vi_queued_frames = booted
+            .vi_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_queued_frames_atomic();
         let mut watch =
-            GuestWatch::new(&booted.vi_state, opts.session_log.as_ref(), Instant::now());
+            GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
         machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
@@ -8307,7 +8345,8 @@ where
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
-                let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
+                let max_frames_reached =
+                    vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
                 let quit_requested = if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
                     live.set_svc_breaks(progress.svc_breaks);
@@ -8474,6 +8513,7 @@ where
             booted.initial_context,
             booted.tls_va,
             RunnerConfig {
+                quantum_ticks: runner_quantum_ticks_for_policy(policies),
                 max_run_overshoot_guard,
                 ..RunnerConfig::default()
             }
@@ -8483,8 +8523,13 @@ where
         let _ = host
             .drain_write_log(|_| ControlFlow::Continue(()))
             .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+        let vi_queued_frames = booted
+            .vi_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_queued_frames_atomic();
         let mut watch =
-            GuestWatch::new(&booted.vi_state, opts.session_log.as_ref(), Instant::now());
+            GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
         machine.set_diagnostics(Arc::clone(&watch.diagnostics));
         let mut periodic = opts
             .session_log
@@ -8523,7 +8568,8 @@ where
                 if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
                     let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
                 }
-                let max_frames_reached = vi_max_frames_reached(&booted.vi_state, opts.max_frames);
+                let max_frames_reached =
+                    vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
                 let quit_requested = if let Some((live, quit)) = opts.control {
                     live.steps.store(progress.total_steps, Ordering::Relaxed);
                     live.set_svc_breaks(progress.svc_breaks);
@@ -10074,7 +10120,7 @@ pub(crate) fn resolve_run_config(
     if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
         merge_policy_layer(
             &mut merged,
-            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split",
+            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast",
             "--perf-preset",
         )?;
     }
@@ -10172,6 +10218,7 @@ pub(crate) fn resolve_run_config(
             | PolicyId::FastmemFaultSite
             | PolicyId::PageRewatch => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
+            PolicyId::CpuAccuracy => matches!(selected, "exact" | "fast"),
             _ => selected == default,
         };
         if !supported {
@@ -11699,7 +11746,7 @@ const GUEST_WATCH_QUANTA: u32 = 1024;
 /// run ends, so a hang is as traceable as a crash.
 struct GuestWatch {
     diagnostics: Arc<viberden_hos::GuestDiagnostics>,
-    vi_state: Arc<Mutex<viberden_hos::services::ViState>>,
+    vi_queued_frames: Arc<std::sync::atomic::AtomicU64>,
     log: Option<Arc<Mutex<SessionLogWriter>>>,
     quanta: u32,
     frames: u64,
@@ -11709,13 +11756,13 @@ struct GuestWatch {
 
 impl GuestWatch {
     fn new(
-        vi_state: &Arc<Mutex<viberden_hos::services::ViState>>,
+        vi_queued_frames: &Arc<std::sync::atomic::AtomicU64>,
         log: Option<&Arc<Mutex<SessionLogWriter>>>,
         now: Instant,
     ) -> Self {
         Self {
             diagnostics: Arc::new(viberden_hos::GuestDiagnostics::default()),
-            vi_state: Arc::clone(vi_state),
+            vi_queued_frames: Arc::clone(vi_queued_frames),
             log: log.cloned(),
             quanta: 0,
             frames: 0,
@@ -11729,11 +11776,7 @@ impl GuestWatch {
         if !self.quanta.is_multiple_of(GUEST_WATCH_QUANTA) {
             return;
         }
-        let frames = self
-            .vi_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .total_queued_frames();
+        let frames = self.vi_queued_frames.load(Ordering::Acquire);
         self.check(frames, Instant::now());
     }
 
@@ -11775,15 +11818,19 @@ struct PeriodicStatsState {
     last_emit: Instant,
     interval: std::time::Duration,
     selection: viberden_policy::LogSelection,
+    quanta: u32,
 }
 
 impl PeriodicStatsState {
+    const CHECK_EVERY_QUANTA: u32 = 32;
+
     fn new(started: Instant, selection: viberden_policy::LogSelection) -> Self {
         Self {
             started,
             last_emit: started,
             interval: std::time::Duration::from_secs(u64::from(selection.window_s())),
             selection,
+            quanta: 0,
         }
     }
 
@@ -11794,6 +11841,11 @@ impl PeriodicStatsState {
         session_log: &Arc<Mutex<SessionLogWriter>>,
     ) -> bool {
         if !self.selection.is_enabled() {
+            return false;
+        }
+        let cur = self.quanta;
+        self.quanta = self.quanta.wrapping_add(1);
+        if cur != 0 && !cur.is_multiple_of(Self::CHECK_EVERY_QUANTA) {
             return false;
         }
         self.maybe_emit_at(Instant::now(), progress, gpu_diag, session_log)
@@ -13395,9 +13447,12 @@ fn execute_run_guest_backend(
                         resources,
                         runtime,
                         |facts| {
-                            // The relaxed profile also lets guest atomics run inside the JIT.
+                            // `cpu_accuracy=fast` enables `A64GetSetElimination`, inline fastmem
+                            // `DC ZVA` / exclusives, and omits per-access halt checks & release
+                            // regalloc guards while keeping `cpu_accuracy=exact` bit-faithful.
                             let residency = resolved.policies.gpu_residency_mode();
-                            let mode = if residency == GpuResidencyMode::Exact {
+                            let cpu_accuracy = resolved.policies.cpu_accuracy_mode();
+                            let mode = if cpu_accuracy == CpuAccuracyMode::Exact {
                                 CoreExecutionMode::Exact
                             } else {
                                 CoreExecutionMode::Fast

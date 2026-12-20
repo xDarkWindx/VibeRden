@@ -2353,6 +2353,9 @@ pub(crate) struct ComputeSharedSsboGroup {
     pub(crate) writable: bool,
     pub(crate) bytes: Vec<u8>,
     pub(crate) resident: Option<ResidentSharedSsboMeta>,
+    /// Exact `(rel_offset_in_group, len)` writable subranges derived from proven shader write
+    /// extents (empty falls back to `(sub_offset, span_len - sub_offset)`).
+    pub(crate) dirty_spans: Vec<(usize, usize)>,
     pub(crate) members: Vec<(ShaderStage, u32, u64, u64)>,
 }
 
@@ -2530,6 +2533,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
             let mut readback_binding = None;
             let mut min_logical_va: Option<u64> = None;
             let mut group_min_end = start;
+            let mut group_dirty_spans: Vec<(usize, usize)> = Vec::new();
             for idx in members_idx {
                 let Some(&(range, writable)) = acc.ranges.get(idx) else {
                     continue;
@@ -2537,6 +2541,23 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                 let member_end = range.gpu_va().get().saturating_add(range.len().get());
                 let member_min_end = acc.min_ends.get(idx).copied().unwrap_or(member_end);
                 group_min_end = group_min_end.max(member_min_end);
+                if writable {
+                    let (ds, de) = acc
+                        .dirty_spans
+                        .get(idx)
+                        .copied()
+                        .filter(|&(s, e)| e > s)
+                        .unwrap_or((range.gpu_va().get(), member_end));
+                    let ds_clamped = ds.max(start).min(end);
+                    let de_clamped = de.max(ds_clamped).min(end);
+                    if let (Ok(off_u), Ok(len_u)) = (
+                        usize::try_from(ds_clamped.saturating_sub(start)),
+                        usize::try_from(de_clamped.saturating_sub(ds_clamped)),
+                    ) && len_u > 0
+                    {
+                        group_dirty_spans.push((off_u, len_u));
+                    }
+                }
                 if let Some((stage, binding, _)) = slices_opt.get_mut(idx).and_then(Option::take) {
                     let offset = range.gpu_va().get().saturating_sub(start);
                     group_members.push((stage, binding, offset, range.len().get()));
@@ -2548,6 +2569,22 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                         min_logical_va = Some(min_logical_va.map_or(va, |m| m.min(va)));
                     }
                 }
+            }
+            if group_dirty_spans.len() > 1 {
+                group_dirty_spans.sort_unstable();
+                let mut merged: Vec<(usize, usize)> = Vec::with_capacity(group_dirty_spans.len());
+                for (off, len) in group_dirty_spans {
+                    let span_end = off.saturating_add(len);
+                    if let Some(last) = merged.last_mut() {
+                        let last_end = last.0.saturating_add(last.1);
+                        if off <= last_end {
+                            last.1 = last_end.max(span_end).saturating_sub(last.0);
+                            continue;
+                        }
+                    }
+                    merged.push((off, len));
+                }
+                group_dirty_spans = merged;
             }
             let rb_binding = readback_binding
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
@@ -2611,6 +2648,7 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
                 writable: true,
                 bytes: group_bytes,
                 resident: resident_meta,
+                dirty_spans: group_dirty_spans,
                 members: group_members,
             });
         } else {
@@ -2702,6 +2740,14 @@ pub(crate) fn trim_greedy_compute_ssbos_against_non_ssbos(
                     if let Some(ref mut meta) = group.resident {
                         meta.span_len = meta.span_len.min(new_len_usize);
                     }
+                    group.dirty_spans.retain_mut(|(off, len)| {
+                        if *off >= new_len_usize {
+                            return false;
+                        }
+                        let max_l = new_len_usize.saturating_sub(*off);
+                        *len = (*len).min(max_l);
+                        *len > 0
+                    });
                     for &mut (_, _, offset, ref mut member_len) in &mut group.members {
                         let max_member = new_len.saturating_sub(offset);
                         if *member_len > max_member {
@@ -6742,6 +6788,7 @@ mod tests {
             cbuf_byte_offset: 0,
             writable: true,
             min_byte_range: 16,
+            write_extent: Default::default(),
         });
         assert_eq!(
             validate_compute_shader_resources(&resources, &caps, &limits),
@@ -7869,6 +7916,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 writable: false,
                 min_byte_range: 16,
+                write_extent: Default::default(),
             },
             viberden_shader::SsboBinding {
                 binding: 1313,
@@ -7876,6 +7924,7 @@ mod tests {
                 cbuf_byte_offset: 8,
                 writable: true,
                 min_byte_range: 16,
+                write_extent: Default::default(),
             },
         ];
         let mut acc = StageSsboAcc::default();

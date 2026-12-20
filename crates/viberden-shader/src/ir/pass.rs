@@ -6,9 +6,9 @@ use crate::contract::{
     BindingClass, ShaderCacheKey, ShaderError, cbuf_descriptor_binding, resolve_descriptor_binding,
 };
 use crate::ir::{
-    AttrId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, SsboBinding,
-    StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle, SysVal,
-    TexTarget, Texture2dBinding, ValueId,
+    AttrId, BlockId, CbufBinding, DYNAMIC_CBUF_MAX_BYTE_OFFSET, Inst, IrProgram, LocalId,
+    SsboBinding, SsboWriteExtent, StorageImageBinding, StorageImageDim, StorageImageFormat,
+    StorageImageHandle, SysVal, TexTarget, Texture2dBinding, ValueId,
 };
 
 /// Bounded node-visit budget preventing runaway IR analysis passes (§8.3).
@@ -369,6 +369,11 @@ fn finalize_collected_resources(
         });
     }
     program.resources.textures_2d = textures_2d;
+    let write_extents = if ssbo_map.values().any(|&(writable, _)| writable) {
+        prove_ssbo_write_extents(program, &ssbo_map)
+    } else {
+        BTreeMap::new()
+    };
     let mut ssbos = Vec::with_capacity(ssbo_map.len());
     let mut uses_ssbo_writes = false;
     for (idx, ((cbuf_binding, cbuf_byte_offset), (writable, min_byte_range))) in
@@ -379,12 +384,21 @@ fn finalize_collected_resources(
         if writable {
             uses_ssbo_writes = true;
         }
+        let write_extent = if writable {
+            write_extents
+                .get(&(cbuf_binding, cbuf_byte_offset))
+                .copied()
+                .unwrap_or_default()
+        } else {
+            SsboWriteExtent::default()
+        };
         ssbos.push(SsboBinding {
             binding,
             cbuf_binding,
             cbuf_byte_offset,
             writable,
             min_byte_range,
+            write_extent,
         });
     }
     program.resources.ssbos = ssbos;
@@ -694,6 +708,818 @@ fn static_ssbo_min_range(program: &IrProgram, byte_offset: ValueId, width_bytes:
         }
         _ => 4,
     }
+}
+
+/// Affine + non-negative upper-bound term for proving exact SSBO write extents (`[0..end)`).
+///
+/// When `max_extra == 0`, the value equals
+/// `(pointer * base_lo + exact_const + sum(local[i]*tid[i]) + sum(group[i]*gid[i])) mod 2^32`.
+/// When `max_extra > 0`, `exact_const.cast_signed() >= 0` and the non-pointer part lies in
+/// `[exact_const, exact_const + max_extra + sum(local[i]*tid[i]) + sum(group[i]*gid[i])]`.
+#[derive(Debug, Clone, Copy)]
+struct WriteExtentTerm {
+    pointer: i64,
+    exact_const: u32,
+    max_extra: u64,
+    local: [u64; 3],
+    group: [u64; 3],
+}
+
+impl WriteExtentTerm {
+    const fn constant(c: u32) -> Self {
+        Self {
+            pointer: 0,
+            exact_const: c,
+            max_extra: 0,
+            local: [0; 3],
+            group: [0; 3],
+        }
+    }
+
+    const fn bounded_range(max_val: u64) -> Self {
+        Self {
+            pointer: 0,
+            exact_const: 0,
+            max_extra: max_val,
+            local: [0; 3],
+            group: [0; 3],
+        }
+    }
+
+    const fn is_exact_affine(&self) -> bool {
+        self.max_extra == 0
+    }
+
+    const fn is_nonneg_const(&self) -> bool {
+        self.exact_const.cast_signed() >= 0
+    }
+
+    fn add(self, rhs: Self) -> Option<Self> {
+        let pointer = self.pointer.checked_add(rhs.pointer)?;
+        if pointer.abs() > 2 {
+            return None;
+        }
+        let max_coeff = u64::from(u32::MAX);
+        let mut local = [0u64; 3];
+        let mut group = [0u64; 3];
+        for (dst, (&a, &b)) in local.iter_mut().zip(self.local.iter().zip(rhs.local.iter())) {
+            let l = a.checked_add(b)?;
+            if l > max_coeff {
+                return None;
+            }
+            *dst = l;
+        }
+        for (dst, (&a, &b)) in group.iter_mut().zip(self.group.iter().zip(rhs.group.iter())) {
+            let g = a.checked_add(b)?;
+            if g > max_coeff {
+                return None;
+            }
+            *dst = g;
+        }
+        if self.is_exact_affine() && rhs.is_exact_affine() {
+            return Some(Self {
+                pointer,
+                exact_const: self.exact_const.wrapping_add(rhs.exact_const),
+                max_extra: 0,
+                local,
+                group,
+            });
+        }
+        if !self.is_nonneg_const() || !rhs.is_nonneg_const() {
+            return None;
+        }
+        let total_const = u64::from(self.exact_const)
+            .checked_add(u64::from(rhs.exact_const))?
+            .checked_add(self.max_extra)?
+            .checked_add(rhs.max_extra)?;
+        if total_const > max_coeff {
+            return None;
+        }
+        Some(Self {
+            pointer,
+            exact_const: 0,
+            max_extra: total_const,
+            local,
+            group,
+        })
+    }
+
+    fn sub(self, rhs: Self) -> Option<Self> {
+        if rhs.local != [0; 3] || rhs.group != [0; 3] || !rhs.is_exact_affine() {
+            return None;
+        }
+        let pointer = self.pointer.checked_sub(rhs.pointer)?;
+        if pointer.abs() > 2 {
+            return None;
+        }
+        if self.is_exact_affine() {
+            return Some(Self {
+                pointer,
+                exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
+                max_extra: 0,
+                local: self.local,
+                group: self.group,
+            });
+        }
+        if rhs.exact_const == 0 {
+            return Some(Self {
+                pointer,
+                ..self
+            });
+        }
+        if self.exact_const >= rhs.exact_const {
+            return Some(Self {
+                pointer,
+                exact_const: self.exact_const.wrapping_sub(rhs.exact_const),
+                ..self
+            });
+        }
+        None
+    }
+
+    fn mul_const(self, factor: u32) -> Option<Self> {
+        if self.pointer != 0 || factor.cast_signed() < 0 {
+            return None;
+        }
+        let f = u64::from(factor);
+        let max_coeff = u64::from(u32::MAX);
+        let mut local = [0u64; 3];
+        let mut group = [0u64; 3];
+        for (dst, &a) in local.iter_mut().zip(self.local.iter()) {
+            let l = a.checked_mul(f)?;
+            if l > max_coeff {
+                return None;
+            }
+            *dst = l;
+        }
+        for (dst, &a) in group.iter_mut().zip(self.group.iter()) {
+            let g = a.checked_mul(f)?;
+            if g > max_coeff {
+                return None;
+            }
+            *dst = g;
+        }
+        if self.is_exact_affine() {
+            return Some(Self {
+                pointer: 0,
+                exact_const: self.exact_const.wrapping_mul(factor),
+                max_extra: 0,
+                local,
+                group,
+            });
+        }
+        if !self.is_nonneg_const() {
+            return None;
+        }
+        let total = u64::from(self.exact_const)
+            .checked_add(self.max_extra)?
+            .checked_mul(f)?;
+        if total > max_coeff {
+            return None;
+        }
+        Some(Self {
+            pointer: 0,
+            exact_const: 0,
+            max_extra: total,
+            local,
+            group,
+        })
+    }
+
+    fn shr_u_const(self, shift: u32) -> Option<Self> {
+        if self.pointer != 0 || shift >= 32 || !self.is_nonneg_const() {
+            return None;
+        }
+        let div_minus_1 = (1u64 << shift).saturating_sub(1);
+        let mut local = [0u64; 3];
+        let mut group = [0u64; 3];
+        for (dst, &a) in local.iter_mut().zip(self.local.iter()) {
+            *dst = a.saturating_add(div_minus_1) >> shift;
+        }
+        for (dst, &a) in group.iter_mut().zip(self.group.iter()) {
+            *dst = a.saturating_add(div_minus_1) >> shift;
+        }
+        let c_sum = u64::from(self.exact_const).checked_add(self.max_extra)?;
+        Some(Self {
+            pointer: 0,
+            exact_const: 0,
+            max_extra: c_sum >> shift,
+            local,
+            group,
+        })
+    }
+
+    fn join(self, rhs: Self) -> Option<Self> {
+        if self.pointer != rhs.pointer {
+            return None;
+        }
+        if self.is_exact_affine()
+            && rhs.is_exact_affine()
+            && self.exact_const == rhs.exact_const
+            && self.local == rhs.local
+            && self.group == rhs.group
+        {
+            return Some(self);
+        }
+        if !self.is_nonneg_const() || !rhs.is_nonneg_const() {
+            return None;
+        }
+        let max_coeff = u64::from(u32::MAX);
+        let a_const = u64::from(self.exact_const).checked_add(self.max_extra)?;
+        let b_const = u64::from(rhs.exact_const).checked_add(rhs.max_extra)?;
+        let joined_const = a_const.max(b_const);
+        if joined_const > max_coeff {
+            return None;
+        }
+        Some(Self {
+            pointer: self.pointer,
+            exact_const: 0,
+            max_extra: joined_const,
+            local: [
+                self.local[0].max(rhs.local[0]),
+                self.local[1].max(rhs.local[1]),
+                self.local[2].max(rhs.local[2]),
+            ],
+            group: [
+                self.group[0].max(rhs.group[0]),
+                self.group[1].max(rhs.group[1]),
+                self.group[2].max(rhs.group[2]),
+            ],
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReachingDefs {
+    Empty,
+    Exact(Vec<ValueId>),
+    Overflow,
+}
+
+impl ReachingDefs {
+    const MAX_DEFS: usize = 8;
+
+    fn union_from(&mut self, other: &Self) -> bool {
+        match (&mut *self, other) {
+            (_, Self::Empty) | (Self::Overflow, _) => false,
+            (_, Self::Overflow) => {
+                *self = Self::Overflow;
+                true
+            }
+            (Self::Empty, Self::Exact(vals)) => {
+                *self = Self::Exact(vals.clone());
+                true
+            }
+            (Self::Exact(dst), Self::Exact(src)) => {
+                let mut changed = false;
+                for &v in src {
+                    if !dst.contains(&v) {
+                        if dst.len() >= Self::MAX_DEFS {
+                            *self = Self::Overflow;
+                            return true;
+                        }
+                        dst.push(v);
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        }
+    }
+}
+
+struct LocalStoreIndex {
+    same_block_store: BTreeMap<ValueId, ValueId>,
+    /// Exact CFG-reaching `StoreLocal` values for each cross-block `LoadLocal` instruction.
+    reaching_at_load: BTreeMap<ValueId, Vec<ValueId>>,
+}
+
+impl LocalStoreIndex {
+    const MAX_ITERS: usize = 32;
+
+    fn build(program: &IrProgram) -> Self {
+        let n_blocks = program.blocks.len();
+        let mut block_idx_by_id: BTreeMap<BlockId, usize> = BTreeMap::new();
+        for (idx, block) in program.blocks.iter().enumerate() {
+            block_idx_by_id.insert(block.id, idx);
+        }
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        let mut add_edge = |from: usize, target: BlockId| {
+            if let Some(&to) = block_idx_by_id.get(&target)
+                && let Some(p) = preds.get_mut(to)
+                && !p.contains(&from)
+            {
+                p.push(from);
+            }
+        };
+        for (b_idx, block) in program.blocks.iter().enumerate() {
+            if let Some(term) = block.insts.last() {
+                match term.inst {
+                    Inst::Branch(t) => add_edge(b_idx, t),
+                    Inst::CondBranch {
+                        true_block,
+                        false_block,
+                        ..
+                    } => {
+                        add_edge(b_idx, true_block);
+                        add_edge(b_idx, false_block);
+                    }
+                    Inst::LoopCondBranch {
+                        body_block,
+                        merge_block,
+                        ..
+                    } => {
+                        add_edge(b_idx, body_block);
+                        add_edge(b_idx, merge_block);
+                    }
+                    Inst::LoopBranch { body_block, .. } => {
+                        add_edge(b_idx, body_block);
+                    }
+                    Inst::Switch {
+                        default_block,
+                        ref targets,
+                        ..
+                    } => {
+                        add_edge(b_idx, default_block);
+                        for &(_, t) in targets {
+                            add_edge(b_idx, t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut same_block_store = BTreeMap::new();
+        let mut cross_block_loads: Vec<(ValueId, usize, LocalId)> = Vec::new();
+        let mut needed_locals: BTreeSet<LocalId> = BTreeSet::new();
+        let mut block_gen: Vec<BTreeMap<LocalId, ValueId>> = Vec::with_capacity(n_blocks);
+        for (b_idx, block) in program.blocks.iter().enumerate() {
+            let mut cur: BTreeMap<LocalId, ValueId> = BTreeMap::new();
+            for node in &block.insts {
+                match node.inst {
+                    Inst::StoreLocal { local, value } => {
+                        cur.insert(local, value);
+                    }
+                    Inst::LoadLocal(local) => {
+                        if let Some(&val) = cur.get(&local) {
+                            same_block_store.insert(node.id, val);
+                        } else {
+                            cross_block_loads.push((node.id, b_idx, local));
+                            needed_locals.insert(local);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            block_gen.push(cur);
+        }
+
+        let mut reaching_at_load = BTreeMap::new();
+        if cross_block_loads.is_empty() || n_blocks == 0 {
+            return Self {
+                same_block_store,
+                reaching_at_load,
+            };
+        }
+
+        // Standard forward reaching-definitions fixed point per needed `LocalId`.
+        // Compute reachable blocks from entry block 0 so unreachable dead blocks never pollute
+        // `in_defs`.
+        let mut reachable = vec![false; n_blocks];
+        let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (to, ps) in preds.iter().enumerate() {
+            for &from in ps {
+                if let Some(s) = succs.get_mut(from) {
+                    s.push(to);
+                }
+            }
+        }
+        let mut work = vec![0usize];
+        if let Some(r0) = reachable.first_mut() {
+            *r0 = true;
+        }
+        while let Some(u) = work.pop() {
+            if let Some(us) = succs.get(u) {
+                for &v in us {
+                    if let Some(rv) = reachable.get_mut(v)
+                        && !*rv
+                    {
+                        *rv = true;
+                        work.push(v);
+                    }
+                }
+            }
+        }
+
+        let mut in_defs: Vec<ReachingDefs> = vec![ReachingDefs::Empty; n_blocks];
+        let mut out_defs: Vec<ReachingDefs> = vec![ReachingDefs::Empty; n_blocks];
+        for local in needed_locals {
+            for b in 0..n_blocks {
+                if let Some(slot) = in_defs.get_mut(b) {
+                    *slot = ReachingDefs::Empty;
+                }
+                if let Some(slot) = out_defs.get_mut(b) {
+                    *slot = if reachable.get(b).copied().unwrap_or(false)
+                        && let Some(&g) = block_gen.get(b).and_then(|m| m.get(&local))
+                    {
+                        ReachingDefs::Exact(vec![g])
+                    } else {
+                        ReachingDefs::Empty
+                    };
+                }
+            }
+            let mut converged = false;
+            for _ in 0..Self::MAX_ITERS {
+                let mut changed = false;
+                for b in 0..n_blocks {
+                    if !reachable.get(b).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let mut next_in = ReachingDefs::Empty;
+                    if let Some(ps) = preds.get(b) {
+                        for &p in ps {
+                            if reachable.get(p).copied().unwrap_or(false)
+                                && let Some(p_out) = out_defs.get(p)
+                            {
+                                let _ = next_in.union_from(p_out);
+                            }
+                        }
+                    }
+                    if in_defs.get(b).is_some_and(|cur| *cur != next_in) {
+                        if let Some(slot) = in_defs.get_mut(b) {
+                            *slot = next_in.clone();
+                        }
+                        changed = true;
+                    }
+                    if block_gen.get(b).is_none_or(|m| !m.contains_key(&local))
+                        && out_defs.get(b).is_some_and(|cur| *cur != next_in)
+                    {
+                        if let Some(slot) = out_defs.get_mut(b) {
+                            *slot = next_in;
+                        }
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    converged = true;
+                    break;
+                }
+            }
+            if !converged {
+                continue;
+            }
+            for &(vid, b_idx, load_local) in &cross_block_loads {
+                if load_local == local
+                    && let Some(ReachingDefs::Exact(defs)) = in_defs.get(b_idx)
+                    && !defs.is_empty()
+                {
+                    reaching_at_load.insert(vid, defs.clone());
+                }
+            }
+        }
+
+        Self {
+            same_block_store,
+            reaching_at_load,
+        }
+    }
+}
+
+struct WriteExtentEval<'a> {
+    program: &'a IrProgram,
+    locals: &'a LocalStoreIndex,
+    ssbo_cb: u32,
+    ssbo_off: u32,
+    memo: BTreeMap<ValueId, Option<WriteExtentTerm>>,
+    visiting_values: Vec<ValueId>,
+    saw_cycle_or_depth: bool,
+}
+
+impl<'a> WriteExtentEval<'a> {
+    const MAX_DEPTH: u32 = 64;
+    const MAX_LOCAL_STORES: usize = 8;
+
+    fn eval(&mut self, id: ValueId, depth: u32) -> Option<WriteExtentTerm> {
+        if depth > Self::MAX_DEPTH {
+            self.saw_cycle_or_depth = true;
+            return None;
+        }
+        if let Some(&cached) = self.memo.get(&id) {
+            return cached;
+        }
+        if self.visiting_values.contains(&id) {
+            self.saw_cycle_or_depth = true;
+            return None;
+        }
+        let prev_flag = self.saw_cycle_or_depth;
+        self.saw_cycle_or_depth = false;
+        self.visiting_values.push(id);
+        let res = self.eval_inner(id, depth);
+        let _ = self.visiting_values.pop();
+        if !self.saw_cycle_or_depth {
+            self.memo.insert(id, res);
+        }
+        self.saw_cycle_or_depth |= prev_flag;
+        res
+    }
+
+    fn const_u32(&self, id: ValueId) -> Option<u32> {
+        match self.program.get_inst(id).map(|n| &n.inst) {
+            Some(Inst::ConstU32(c)) => Some(*c),
+            _ => None,
+        }
+    }
+
+    fn eval_inner(&mut self, id: ValueId, depth: u32) -> Option<WriteExtentTerm> {
+        let inst = &self.program.get_inst(id)?.inst;
+        match *inst {
+            Inst::ConstU32(c) => Some(WriteExtentTerm::constant(c)),
+            Inst::LoadCbuf {
+                binding,
+                byte_offset,
+            } => {
+                if binding == self.ssbo_cb && byte_offset == self.ssbo_off {
+                    Some(WriteExtentTerm {
+                        pointer: 1,
+                        exact_const: 0,
+                        max_extra: 0,
+                        local: [0; 3],
+                        group: [0; 3],
+                    })
+                } else {
+                    None
+                }
+            }
+            Inst::LoadSysVal(SysVal::LocalInvocationId(axis)) if axis < 3 => {
+                let mut t = WriteExtentTerm::constant(0);
+                if let Some(slot) = t.local.get_mut(usize::from(axis)) {
+                    *slot = 1;
+                }
+                Some(t)
+            }
+            Inst::LoadSysVal(SysVal::WorkgroupId(axis)) if axis < 3 => {
+                let mut t = WriteExtentTerm::constant(0);
+                if let Some(slot) = t.group.get_mut(usize::from(axis)) {
+                    *slot = 1;
+                }
+                Some(t)
+            }
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId) => {
+                // Conservative upper bound across wave32/wave64/wave128 devices.
+                Some(WriteExtentTerm::bounded_range(127))
+            }
+            Inst::IAdd(a, b) => {
+                let ta = self.eval(a, depth.saturating_add(1))?;
+                let tb = self.eval(b, depth.saturating_add(1))?;
+                ta.add(tb)
+            }
+            Inst::ISub(a, b) => {
+                let ta = self.eval(a, depth.saturating_add(1))?;
+                let tb = self.eval(b, depth.saturating_add(1))?;
+                ta.sub(tb)
+            }
+            Inst::IMul(a, b) => {
+                if let Some(k) = self.const_u32(b) {
+                    self.eval(a, depth.saturating_add(1))?.mul_const(k)
+                } else if let Some(k) = self.const_u32(a) {
+                    self.eval(b, depth.saturating_add(1))?.mul_const(k)
+                } else {
+                    None
+                }
+            }
+            Inst::Shl(a, shift) => {
+                let s = self.const_u32(shift)?;
+                if s >= 32 {
+                    return None;
+                }
+                self.eval(a, depth.saturating_add(1))?
+                    .mul_const(1u32.wrapping_shl(s))
+            }
+            Inst::ShrU(a, shift) => {
+                let s = self.const_u32(shift)?;
+                self.eval(a, depth.saturating_add(1))?.shr_u_const(s)
+            }
+            Inst::BitAnd(a, b) => {
+                let (other, mask) = if let Some(m) = self.const_u32(b) {
+                    (a, m)
+                } else if let Some(m) = self.const_u32(a) {
+                    (b, m)
+                } else {
+                    return None;
+                };
+                if let Some(t) = self.eval(other, depth.saturating_add(1))
+                    && t.pointer == 0
+                    && t.local == [0; 3]
+                    && t.group == [0; 3]
+                    && t.is_nonneg_const()
+                {
+                    let ub = u64::from(t.exact_const)
+                        .saturating_add(t.max_extra)
+                        .min(u64::from(mask));
+                    return Some(WriteExtentTerm::bounded_range(ub));
+                }
+                Some(WriteExtentTerm::bounded_range(u64::from(mask)))
+            }
+            Inst::BitFieldExtract {
+                count,
+                signed: false,
+                ..
+            } => {
+                let bits = self.const_u32(count)?;
+                if bits == 0 {
+                    Some(WriteExtentTerm::constant(0))
+                } else if bits < 32 {
+                    Some(WriteExtentTerm::bounded_range(
+                        (1u64 << bits).saturating_sub(1),
+                    ))
+                } else {
+                    None
+                }
+            }
+            Inst::BitOr(a, b) => {
+                let ta = self.eval(a, depth.saturating_add(1))?;
+                let tb = self.eval(b, depth.saturating_add(1))?;
+                if ta.pointer != 0
+                    || tb.pointer != 0
+                    || !ta.is_nonneg_const()
+                    || !tb.is_nonneg_const()
+                {
+                    return None;
+                }
+                ta.add(tb)
+            }
+            Inst::UMin(a, b) => {
+                let ta = self.eval(a, depth.saturating_add(1));
+                let tb = self.eval(b, depth.saturating_add(1));
+                let valid = |t: Option<WriteExtentTerm>| {
+                    t.filter(|x| x.pointer == 0 && x.is_nonneg_const())
+                };
+                match (valid(ta), valid(tb)) {
+                    (Some(x), Some(y)) => {
+                        let x_is_const = x.local == [0; 3] && x.group == [0; 3];
+                        let y_is_const = y.local == [0; 3] && y.group == [0; 3];
+                        if x_is_const && y_is_const {
+                            let xm = u64::from(x.exact_const).saturating_add(x.max_extra);
+                            let ym = u64::from(y.exact_const).saturating_add(y.max_extra);
+                            Some(WriteExtentTerm::bounded_range(xm.min(ym)))
+                        } else if x_is_const {
+                            Some(x)
+                        } else {
+                            Some(y)
+                        }
+                    }
+                    (Some(x), None) | (None, Some(x)) => Some(x),
+                    (None, None) => None,
+                }
+            }
+            Inst::Select {
+                if_true, if_false, ..
+            } => {
+                let t = self.eval(if_true, depth.saturating_add(1))?;
+                let f = self.eval(if_false, depth.saturating_add(1))?;
+                t.join(f)
+            }
+            Inst::Phi { ref incoming, .. } => {
+                if incoming.is_empty() || incoming.len() > Self::MAX_LOCAL_STORES {
+                    return None;
+                }
+                let mut acc: Option<WriteExtentTerm> = None;
+                for &(_, val) in incoming {
+                    let t = self.eval(val, depth.saturating_add(1))?;
+                    acc = Some(match acc {
+                        None => t,
+                        Some(prev) => prev.join(t)?,
+                    });
+                }
+                acc
+            }
+            Inst::LoadLocal(_local) => {
+                if let Some(&val) = self.locals.same_block_store.get(&id) {
+                    return self.eval(val, depth.saturating_add(1));
+                }
+                let stores = self.locals.reaching_at_load.get(&id)?;
+                if stores.is_empty() || stores.len() > Self::MAX_LOCAL_STORES {
+                    return None;
+                }
+                let mut acc: Option<WriteExtentTerm> = None;
+                for &val in stores {
+                    let t = self.eval(val, depth.saturating_add(1))?;
+                    acc = Some(match acc {
+                        None => t,
+                        Some(prev) => prev.join(t)?,
+                    });
+                }
+                acc
+            }
+            _ => None,
+        }
+    }
+}
+
+fn prove_ssbo_write_extents(
+    program: &IrProgram,
+    ssbo_map: &BTreeMap<(u32, u32), (bool, u32)>,
+) -> BTreeMap<(u32, u32), SsboWriteExtent> {
+    let locals = LocalStoreIndex::build(program);
+    let mut stores_by_ssbo: BTreeMap<(u32, u32), Vec<(ValueId, u32)>> = BTreeMap::new();
+    for block in &program.blocks {
+        for node in &block.insts {
+            match node.inst {
+                Inst::StoreGlobalU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                }
+                | Inst::AtomicGlobalU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                }
+                | Inst::AtomicGlobalCasU32 {
+                    cbuf_binding,
+                    cbuf_byte_offset,
+                    byte_offset,
+                    ..
+                } => {
+                    stores_by_ssbo
+                        .entry((cbuf_binding, cbuf_byte_offset))
+                        .or_default()
+                        .push((byte_offset, 4));
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (&(cb, off), &(writable, _)) in ssbo_map {
+        if !writable {
+            continue;
+        }
+        let Some(stores) = stores_by_ssbo.get(&(cb, off)) else {
+            continue;
+        };
+        let mut eval = WriteExtentEval {
+            program,
+            locals: &locals,
+            ssbo_cb: cb,
+            ssbo_off: off,
+            memo: BTreeMap::new(),
+            visiting_values: Vec::new(),
+            saw_cycle_or_depth: false,
+        };
+        let mut merged: Option<SsboWriteExtent> = None;
+        for &(byte_offset, width_bytes) in stores {
+            let Some(term) = eval.eval(byte_offset, 0) else {
+                merged = Some(SsboWriteExtent::default());
+                break;
+            };
+            if term.pointer != 0 || !term.is_nonneg_const() {
+                merged = Some(SsboWriteExtent::default());
+                break;
+            }
+            let Some(end_u64) = u64::from(term.exact_const)
+                .checked_add(term.max_extra)
+                .and_then(|v| v.checked_add(u64::from(width_bytes)))
+            else {
+                merged = Some(SsboWriteExtent::default());
+                break;
+            };
+            let (Ok(const_end), Ok(l0), Ok(l1), Ok(l2), Ok(g0), Ok(g1), Ok(g2)) = (
+                u32::try_from(end_u64),
+                u32::try_from(term.local[0]),
+                u32::try_from(term.local[1]),
+                u32::try_from(term.local[2]),
+                u32::try_from(term.group[0]),
+                u32::try_from(term.group[1]),
+                u32::try_from(term.group[2]),
+            ) else {
+                merged = Some(SsboWriteExtent::default());
+                break;
+            };
+            let ext = SsboWriteExtent {
+                bounded: true,
+                const_end,
+                local_stride: [l0, l1, l2],
+                group_stride: [g0, g1, g2],
+            };
+            merged = Some(match merged {
+                None => ext,
+                Some(prev) => prev.merge(ext),
+            });
+            if merged.is_some_and(|m| !m.bounded) {
+                break;
+            }
+        }
+        if let Some(ext) = merged
+            && ext.bounded
+        {
+            out.insert((cb, off), ext);
+        }
+    }
+    out
 }
 
 struct TraceFrame {

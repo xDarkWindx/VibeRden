@@ -42,7 +42,8 @@ pub use ir::{
     AtomicOp, AttrId, BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_SET,
     BINDLESS_HEAP_TARGETS, BINDLESS_HEAP_TEXTURE_COUNT, BarrierScope, BindlessMeta, Block, BlockId, CbufBinding, CmpOp, Inst,
     InstNode, IrPassBudget, IrPassWatchdog, IrProgram, IrType, LocalId, LocalVar, MemoCache,
-    ResourceInfo, SsboBinding, SysVal, TEXTURE_2D_BINDING_BASE, TessControlInfo, TessEvalInfo,
+    ResourceInfo, SsboBinding, SsboWriteExtent, SysVal, TEXTURE_2D_BINDING_BASE, TessControlInfo,
+    TessEvalInfo,
     TexLodMode, TexTarget, Texture2dBinding, ValueId, WatchdogReport,
 };
 

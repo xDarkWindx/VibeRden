@@ -366,6 +366,32 @@ impl DirtySurfaceIndex {
                     .is_some_and(|&(s, _)| s < start.saturating_add(len))
             })
     }
+
+    pub(crate) fn retain_non_overlapping_pages(&self, pages: &mut Vec<PageIndex>) {
+        if pages.is_empty() || self.count() == 0 {
+            return;
+        }
+        let min_s = self.min_start.load(Ordering::Acquire);
+        let max_e = self.max_end.load(Ordering::Acquire);
+        if min_s >= max_e
+            || !pages.iter().any(|&pg| {
+                let s = pg.get().wrapping_shl(12);
+                s < max_e && s.saturating_add(0x1000) > min_s
+            })
+        {
+            return;
+        }
+        let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        pages.retain(|&pg| {
+            let s = pg.get().wrapping_shl(12);
+            let e = s.saturating_add(0x1000);
+            if s >= max_e || e <= min_s {
+                return true;
+            }
+            let idx = guard.partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
+            !guard.get(idx).is_some_and(|&(rs, _)| rs < e)
+        });
+    }
 }
 
 /// Single resident Color RT or Depth/Stencil ZETA image with cached alias views and coherence metadata.

@@ -10447,7 +10447,7 @@ pub struct VkMaxwell3dSink {
     scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     scratch_compute_tex_phys: Vec<(u64, u64)>,
     scratch_compute_static_pr: Vec<(u64, u64)>,
-    scratch_compute_rw_meta: Vec<(u32, u64, u64, usize)>,
+    scratch_compute_rw_meta: Vec<(u32, u64, u64, usize, usize)>,
     scratch_compute_dirty_rw_targets: Vec<(u64, u64, u64, u64)>,
     scratch_compute_newly_dirty_ssbos: Vec<(u64, Arc<[(u64, u64)]>)>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
@@ -10463,7 +10463,7 @@ pub struct VkMaxwell3dSink {
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
     draw_shaders_cache: FxHashMap<(u64, u64, u64), LastDrawShadersCache>,
     last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
-    local_dirty_ssbo_spans: FxHashMap<u64, (u64, u64)>,
+    local_dirty_ssbo_spans: FxHashMap<u64, Vec<(u64, u64)>>,
     local_dirty_ssbo_gen: u64,
     descriptor_pool_cache: DescriptorPoolCache,
     scratch_tex_handles: Vec<(u32, u32)>,
@@ -11794,14 +11794,71 @@ impl VkMaxwell3dPresentHandle {
 #[derive(Debug, Clone)]
 struct DirtySsboRecord {
     entry_base: u64,
-    dirty_offset: u64,
-    dirty_len: u64,
+    /// Sorted, disjoint, non-adjacent page-aligned `[off_pg, end_pg)` spans within `entry_base`.
+    dirty_spans: Vec<(u64, u64)>,
     content_id: u64,
+    /// Exact `(va_offset_in_entry, seg_paddr, seg_len)` segments covering ONLY `dirty_spans`.
+    phys_segments: Arc<[(u64, u64, u64)]>,
+    /// Flat `(seg_paddr, seg_len)` projection of `phys_segments` for fast overlap checks.
     phys_ranges: Arc<[(u64, u64)]>,
     pending_overlays: Vec<(u64, Vec<u8>)>,
 }
 
-const MAX_PENDING_SSBO_OVERLAYS: usize = 4096;
+/// Returns the sub-intervals of `[off_pg, end_pg)` not already covered by sorted disjoint `existing`.
+fn subtract_dirty_spans(off_pg: u64, end_pg: u64, existing: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if off_pg >= end_pg {
+        return Vec::new();
+    }
+    let mut cur = off_pg;
+    let mut missing = Vec::new();
+    for &(s, e) in existing {
+        if e <= cur {
+            continue;
+        }
+        if s >= end_pg {
+            break;
+        }
+        if s > cur {
+            missing.push((cur, s));
+        }
+        cur = cur.max(e);
+        if cur >= end_pg {
+            break;
+        }
+    }
+    if cur < end_pg {
+        missing.push((cur, end_pg));
+    }
+    missing
+}
+
+/// Inserts sorted/unsorted `[s, e)` spans into sorted disjoint `dst`, merging only touching or
+/// overlapping intervals (never bridging clean gaps).
+fn merge_disjoint_dirty_spans(dst: &mut Vec<(u64, u64)>, add: &[(u64, u64)]) {
+    dst.extend(add.iter().copied().filter(|&(s, e)| s < e));
+    if dst.len() <= 1 {
+        return;
+    }
+    dst.sort_unstable();
+    let mut w = 0usize;
+    for r in 1..dst.len() {
+        if let (Some(&(s, e)), Some(&(_, cur_end))) = (dst.get(r), dst.get(w)) {
+            if s <= cur_end {
+                if let Some(slot) = dst.get_mut(w) {
+                    slot.1 = cur_end.max(e);
+                }
+            } else {
+                w = w.saturating_add(1);
+                if let Some(slot) = dst.get_mut(w) {
+                    *slot = (s, e);
+                }
+            }
+        }
+    }
+    dst.truncate(w.saturating_add(1));
+}
+
+const MAX_PENDING_SSBO_OVERLAYS: usize = 16_384;
 const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
 
 fn merge_pending_overlays(
@@ -11881,10 +11938,12 @@ impl DirtySsboIndex {
         let mut v_lo = u64::MAX;
         let mut v_hi = 0u64;
         for rec in records {
-            if rec.dirty_len > 0 {
-                let va = rec.entry_base.saturating_add(rec.dirty_offset);
-                v_lo = v_lo.min(va);
-                v_hi = v_hi.max(va.saturating_add(rec.dirty_len));
+            for &(s, e) in &rec.dirty_spans {
+                if e > s {
+                    let va = rec.entry_base.saturating_add(s);
+                    v_lo = v_lo.min(va);
+                    v_hi = v_hi.max(rec.entry_base.saturating_add(e));
+                }
             }
             for &(pa, len) in rec.phys_ranges.iter() {
                 if len > 0 {
@@ -11907,15 +11966,6 @@ impl DirtySsboIndex {
         }
     }
 
-    fn widen_phys_bbox(&self, phys_ranges: &[(u64, u64)]) {
-        for &(pa, len) in phys_ranges {
-            if len > 0 {
-                self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
-                self.phys_bbox_max
-                    .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
-            }
-        }
-    }
     fn count(&self) -> u64 {
         self.count.load(Ordering::Acquire)
     }
@@ -11980,8 +12030,7 @@ impl DirtySsboIndex {
                 let mut hit: Option<(usize, u64, usize)> = None;
                 let mut ambiguous = false;
                 for (idx, rec) in guard.iter().enumerate() {
-                    let mut seg_off = rec.dirty_offset;
-                    for &(seg_pa, seg_len) in rec.phys_ranges.iter() {
+                    for &(seg_off, seg_pa, seg_len) in rec.phys_segments.iter() {
                         let seg_end = seg_pa.saturating_add(seg_len);
                         if cur_pa >= seg_pa && cur_pa < seg_end {
                             if hit.is_some() {
@@ -11995,7 +12044,6 @@ impl DirtySsboIndex {
                             hit = Some((idx, seg_off.saturating_add(in_seg), avail));
                             break;
                         }
-                        seg_off = seg_off.saturating_add(seg_len);
                     }
                     if ambiguous {
                         break;
@@ -12033,12 +12081,26 @@ impl DirtySsboIndex {
         }
         for (idx, rel_off, chunk) in staged {
             let overlays = &mut guard[idx].pending_overlays;
-            if let Some((last_off, last_bytes)) = overlays.last_mut()
-                && last_off.saturating_add(last_bytes.len() as u64) == rel_off
-                && last_bytes.len().saturating_add(chunk.len()) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
-            {
-                last_bytes.extend_from_slice(chunk);
-            } else {
+            // Coalesce sequential appends or exact-range overwrites against the last 4 entries
+            // so interleaved struct writes do not blow the pending overlay cap.
+            let tail_start = overlays.len().saturating_sub(4);
+            let mut merged = false;
+            for (prev_off, prev_bytes) in overlays[tail_start..].iter_mut().rev() {
+                if *prev_off == rel_off && prev_bytes.len() == chunk.len() {
+                    prev_bytes.copy_from_slice(chunk);
+                    merged = true;
+                    break;
+                }
+                if prev_off.saturating_add(prev_bytes.len() as u64) == rel_off
+                    && prev_bytes.len().saturating_add(chunk.len())
+                        <= MAX_COALESCED_SSBO_OVERLAY_BYTES
+                {
+                    prev_bytes.extend_from_slice(chunk);
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
                 overlays.push((rel_off, chunk.to_vec()));
             }
         }
@@ -12065,58 +12127,89 @@ impl DirtySsboIndex {
         self.mutation_gen.load(Ordering::Acquire)
     }
 
-    fn get_dirty_span(&self, content_id: u64) -> Option<(u64, u64)> {
+    fn clone_dirty_spans(&self, content_id: u64) -> Vec<(u64, u64)> {
         if self.count.load(Ordering::Acquire) == 0 {
-            return None;
+            return Vec::new();
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .iter()
             .find(|r| r.content_id == content_id)
-            .map(|r| (r.dirty_offset, r.dirty_offset.saturating_add(r.dirty_len)))
+            .map_or_else(Vec::new, |r| r.dirty_spans.clone())
     }
 
-    fn upsert_range(
+    fn insert_dirty_spans(
         &self,
         entry_base: u64,
-        dirty_offset: u64,
-        dirty_len: u64,
         content_id: u64,
-        phys_ranges: Arc<[(u64, u64)]>,
-    ) {
+        add_spans: &[(u64, u64)],
+        add_segments: &[(u64, u64, u64)],
+    ) -> (Vec<(u64, u64)>, u64) {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        let va_start = entry_base.saturating_add(dirty_offset);
-        if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
-            rec.dirty_offset = dirty_offset;
-            rec.dirty_len = dirty_len;
-            rec.phys_ranges = phys_ranges;
-            self.widen_phys_bbox(&rec.phys_ranges);
-            self.widen_va_bbox(va_start, dirty_len);
-            self.mutation_gen.fetch_add(1, Ordering::Release);
-            return;
+        for &(s, e) in add_spans {
+            if e > s {
+                self.widen_va_bbox(entry_base.saturating_add(s), e.saturating_sub(s));
+            }
         }
-        self.widen_phys_bbox(&phys_ranges);
-        self.widen_va_bbox(va_start, dirty_len);
+        for &(_, pa, len) in add_segments {
+            if len > 0 {
+                self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
+                self.phys_bbox_max
+                    .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
+            }
+        }
+        if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
+            merge_disjoint_dirty_spans(&mut rec.dirty_spans, add_spans);
+            let mut segs: Vec<(u64, u64, u64)> =
+                Vec::with_capacity(rec.phys_segments.len().saturating_add(add_segments.len()));
+            segs.extend_from_slice(&rec.phys_segments);
+            segs.extend_from_slice(add_segments);
+            segs.sort_unstable_by_key(|&(va_off, _, _)| va_off);
+            let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
+            normalize_phys_ranges(&mut ranges);
+            rec.phys_segments = Arc::from(segs);
+            rec.phys_ranges = Arc::from(ranges);
+            let spans_clone = rec.dirty_spans.clone();
+            let next_gen = self
+                .mutation_gen
+                .fetch_add(1, Ordering::Release)
+                .wrapping_add(1);
+            return (spans_clone, next_gen);
+        }
+        let mut dirty_spans = Vec::with_capacity(add_spans.len());
+        merge_disjoint_dirty_spans(&mut dirty_spans, add_spans);
+        let mut segs: Vec<(u64, u64, u64)> = add_segments.to_vec();
+        segs.sort_unstable_by_key(|&(va_off, _, _)| va_off);
+        let mut ranges: Vec<(u64, u64)> = segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
+        normalize_phys_ranges(&mut ranges);
+        let spans_clone = dirty_spans.clone();
         guard.push(DirtySsboRecord {
             entry_base,
-            dirty_offset,
-            dirty_len,
+            dirty_spans,
             content_id,
-            phys_ranges,
+            phys_segments: Arc::from(segs),
+            phys_ranges: Arc::from(ranges),
             pending_overlays: Vec::new(),
         });
         self.count.store(guard.len() as u64, Ordering::Release);
-        self.mutation_gen.fetch_add(1, Ordering::Release);
+        let next_gen = self
+            .mutation_gen
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1);
+        (spans_clone, next_gen)
     }
 
     fn snapshot_va_spans(&self, out: &mut Vec<(u64, u64)>) -> u64 {
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         out.clear();
         for r in guard.iter() {
-            if r.dirty_len > 0 {
-                let r_start = r.entry_base.saturating_add(r.dirty_offset);
-                let r_end = r_start.saturating_add(r.dirty_len);
-                out.push((r_start, r_end));
+            for &(s, e) in &r.dirty_spans {
+                if e > s {
+                    out.push((
+                        r.entry_base.saturating_add(s),
+                        r.entry_base.saturating_add(e),
+                    ));
+                }
             }
         }
         self.mutation_gen.load(Ordering::Acquire)
@@ -12134,13 +12227,15 @@ impl DirtySsboIndex {
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard.iter().any(|r| {
-            let r_start = r.entry_base.saturating_add(r.dirty_offset);
-            let r_end = r_start.saturating_add(r.dirty_len);
-            va < r_end && r_start < end
+            r.dirty_spans.iter().any(|&(s, e)| {
+                let r_start = r.entry_base.saturating_add(s);
+                let r_end = r.entry_base.saturating_add(e);
+                va < r_end && r_start < end
+            })
         })
     }
 
-    fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
+    fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, bool)> {
         if len == 0 || self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
@@ -12151,15 +12246,25 @@ impl DirtySsboIndex {
             return None;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut found: Option<(u64, u64, u64, u64)> = None;
+        let mut found: Option<(u64, u64, bool)> = None;
         for r in guard.iter() {
-            let r_start = r.entry_base.saturating_add(r.dirty_offset);
-            let r_end = r_start.saturating_add(r.dirty_len);
-            if va < r_end && r_start < end {
+            let mut overlaps = false;
+            let mut fully_covered = false;
+            for &(s, e) in &r.dirty_spans {
+                let r_start = r.entry_base.saturating_add(s);
+                let r_end = r.entry_base.saturating_add(e);
+                if va < r_end && r_start < end {
+                    overlaps = true;
+                    if va >= r_start && end <= r_end {
+                        fully_covered = true;
+                    }
+                }
+            }
+            if overlaps {
                 if found.is_some() {
                     return None;
                 }
-                found = Some((r.entry_base, r.dirty_offset, r.dirty_len, r.content_id));
+                found = Some((r.entry_base, r.content_id, fully_covered));
             }
         }
         found
@@ -12179,9 +12284,45 @@ impl DirtySsboIndex {
             return false;
         }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .iter()
-            .any(|r| ranges_overlap(&r.phys_ranges, phys_ranges))
+        guard.iter().any(|r| {
+            phys_ranges.iter().filter(|&&(_, len)| len > 0).any(|&(start, len)| {
+                let end = start.saturating_add(len);
+                let idx = r
+                    .phys_ranges
+                    .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= start);
+                r.phys_ranges.get(idx).is_some_and(|&(rs, _)| rs < end)
+            })
+        })
+    }
+
+    fn retain_non_overlapping_pages(&self, pages: &mut Vec<PageIndex>) {
+        if pages.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let lo = self.phys_bbox_min.load(Ordering::Acquire);
+        let hi = self.phys_bbox_max.load(Ordering::Acquire);
+        if lo >= hi
+            || !pages.iter().any(|&pg| {
+                let s = pg.get().wrapping_shl(12);
+                s < hi && s.saturating_add(0x1000) > lo
+            })
+        {
+            return;
+        }
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        pages.retain(|&pg| {
+            let s = pg.get().wrapping_shl(12);
+            let e = s.saturating_add(0x1000);
+            if s >= hi || e <= lo {
+                return true;
+            }
+            !guard.iter().any(|r| {
+                let idx = r
+                    .phys_ranges
+                    .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
+                r.phys_ranges.get(idx).is_some_and(|&(rs, _)| rs < e)
+            })
+        });
     }
 
     fn take_overlapping_phys(&self, phys_ranges: &[(u64, u64)]) -> Vec<DirtySsboRecord> {
@@ -12337,7 +12478,7 @@ impl VkMaxwell3dLandHandle {
         &self,
         phys_ranges: &[(u64, u64)],
         from_host: bool,
-    ) -> Result<Vec<(u64, u64, u64, Arc<[(u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
+    ) -> Result<Vec<(u64, u64, Arc<[(u64, u64, u64)]>, Vec<(usize, Vec<u8>)>)>, GpuExecError> {
         let matched = self.dirty_ssbos.take_overlapping_phys(phys_ranges);
         if matched.is_empty() {
             return Ok(Vec::new());
@@ -12386,8 +12527,7 @@ impl VkMaxwell3dLandHandle {
             out.push((
                 ssbo_producer_id(rec.content_id),
                 rec.entry_base,
-                rec.dirty_offset,
-                Arc::clone(&rec.phys_ranges),
+                Arc::clone(&rec.phys_segments),
                 spans,
             ));
         }
@@ -13462,16 +13602,38 @@ impl VkMaxwell3dSink {
             if ssbo.writable {
                 let sub_usize = usize::try_from(sub_offset)
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+                let logical_avail = phys_len.saturating_sub(sub_offset);
+                let cta_dim = [
+                    u32::from(snapshot.qmd.cta_thread_dim[0]),
+                    u32::from(snapshot.qmd.cta_thread_dim[1]),
+                    u32::from(snapshot.qmd.cta_thread_dim[2]),
+                ];
+                let proven_len = ssbo
+                    .write_extent
+                    .resolve_bytes(cta_dim, Some(snapshot.qmd.cta_raster_dim))
+                    .map_or(logical_avail, |reach| reach.min(logical_avail));
+                let dirty_len_usize = usize::try_from(proven_len)
+                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
+                ssbo_acc
+                    .dirty_spans
+                    .push((guest_va, guest_va.saturating_add(proven_len)));
                 if bytes.content_id != 0 {
                     let entry_base = aligned_base.saturating_sub(bytes.offset as u64);
                     if let Some(slot) = resident_rw_meta.iter_mut().find(|m| m.0 == ssbo.binding) {
-                        *slot = (ssbo.binding, entry_base, bytes.content_id, sub_usize);
+                        *slot = (
+                            ssbo.binding,
+                            entry_base,
+                            bytes.content_id,
+                            sub_usize,
+                            dirty_len_usize,
+                        );
                     } else {
                         resident_rw_meta.push((
                             ssbo.binding,
                             entry_base,
                             bytes.content_id,
                             sub_usize,
+                            dirty_len_usize,
                         ));
                     }
                     ssbo_acc.writebacks.push(SsboWritebackEntry {
@@ -13492,6 +13654,8 @@ impl VkMaxwell3dSink {
                         upload_logical,
                     });
                 }
+            } else {
+                ssbo_acc.dirty_spans.push((0, 0));
             }
             ssbo_acc
                 .slices
@@ -13536,6 +13700,7 @@ impl VkMaxwell3dSink {
             }
             for g in &fetched_ssbos.shared_groups {
                 if let Some(meta) = g.resident {
+                    let g_dirty_len = meta.span_len.saturating_sub(meta.sub_offset);
                     if let Some(slot) = resident_rw_meta
                         .iter_mut()
                         .find(|m| m.0 == g.readback_binding)
@@ -13545,6 +13710,7 @@ impl VkMaxwell3dSink {
                             meta.entry_base,
                             meta.content_id,
                             meta.sub_offset,
+                            g_dirty_len,
                         );
                     } else {
                         resident_rw_meta.push((
@@ -13552,6 +13718,7 @@ impl VkMaxwell3dSink {
                             meta.entry_base,
                             meta.content_id,
                             meta.sub_offset,
+                            g_dirty_len,
                         ));
                     }
                 }
@@ -14176,15 +14343,16 @@ impl VkMaxwell3dSink {
             .into_iter()
             .map(|(binding, sb, writable)| {
                 let slice = if sb.content_id != 0 {
-                    let sub_offset = resident_rw_meta
+                    let (sub_offset, dirty_len) = resident_rw_meta
                         .iter()
                         .find(|m| m.0 == binding)
-                        .map_or(0, |m| m.3);
+                        .map_or((0, sb.len()), |m| (m.3, m.4.min(sb.len().saturating_sub(m.3))));
                     ResidentComputeSsboSlice::Resident {
                         content_id: sb.content_id,
                         buf_offset: sb.offset as u64,
                         len: sb.len(),
                         sub_offset,
+                        dirty_len,
                     }
                 } else {
                     ResidentComputeSsboSlice::Inline(sb.to_vec())
@@ -14202,16 +14370,19 @@ impl VkMaxwell3dSink {
         }
 
         // Collect exact writable subranges `(entry_base, content_id, dirty_off, dirty_end)` so
-        // fastmem only arms `PAGE_NOACCESS` on the actually bound writable bytes, never on the
-        // up-to-4 MiB read-only prefix `[entry_base .. buf_offset)` before the guest pointer.
+        // fastmem only arms `PAGE_NOACCESS` on the actually writable bytes (bounded by proven
+        // shader write extents when available) and never bridges clean gaps between disjoint writes.
         let mut dirty_rw_targets = std::mem::take(&mut self.scratch_compute_dirty_rw_targets);
         dirty_rw_targets.clear();
         let mut record_rw_target =
             |entry_base: u64, content_id: u64, buf_offset: u64, span_len: u64| {
+                if span_len == 0 {
+                    return;
+                }
                 let end = buf_offset.saturating_add(span_len.max(4));
                 if let Some(existing) = dirty_rw_targets
                     .iter_mut()
-                    .find(|t| t.1 == content_id)
+                    .find(|t| t.1 == content_id && buf_offset <= t.3 && end >= t.2)
                 {
                     existing.2 = existing.2.min(buf_offset);
                     existing.3 = existing.3.max(end);
@@ -14224,23 +14395,36 @@ impl VkMaxwell3dSink {
                 && let ResidentComputeSsboSlice::Resident {
                     content_id,
                     buf_offset,
-                    len,
+                    sub_offset,
+                    dirty_len,
                     ..
                 } = *slice
-                && let Some(&(_, entry_base, _, _)) =
+                && let Some(&(_, entry_base, _, _, _)) =
                     resident_rw_meta.iter().find(|m| m.0 == binding)
             {
-                record_rw_target(entry_base, content_id, buf_offset, len as u64);
+                record_rw_target(
+                    entry_base,
+                    content_id,
+                    buf_offset.saturating_add(sub_offset as u64),
+                    dirty_len as u64,
+                );
             }
         }
         for g in &fetched_ssbos.shared_groups {
             if g.writable
                 && let Some(meta) = g.resident
             {
-                let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
-                let wr_off = meta.buf_offset.saturating_add(sub);
-                let wr_len = (meta.span_len as u64).saturating_sub(sub);
-                record_rw_target(meta.entry_base, meta.content_id, wr_off, wr_len);
+                if !g.dirty_spans.is_empty() {
+                    for &(rel_off, span_len) in &g.dirty_spans {
+                        let wr_off = meta.buf_offset.saturating_add(rel_off as u64);
+                        record_rw_target(meta.entry_base, meta.content_id, wr_off, span_len as u64);
+                    }
+                } else {
+                    let sub = u64::try_from(meta.sub_offset).unwrap_or(0);
+                    let wr_off = meta.buf_offset.saturating_add(sub);
+                    let wr_len = (meta.span_len as u64).saturating_sub(sub);
+                    record_rw_target(meta.entry_base, meta.content_id, wr_off, wr_len);
+                }
             }
         }
         let ssbo_updates = self.ssbo_content_cache.take_pending_updates();
@@ -14274,11 +14458,13 @@ impl VkMaxwell3dSink {
         let eager_readback_ids = if self.config.policies.readback_eager_mode()
             == viberden_policy::ReadbackEagerMode::History
         {
-            dirty_rw_targets
-                .iter()
-                .filter(|&&(entry_base, _, _, _)| self.dirty_ssbos.is_in_read_history(entry_base))
-                .map(|&(_, content_id, _, _)| content_id)
-                .collect()
+            let mut ids = Vec::new();
+            for &(entry_base, content_id, _, _) in &dirty_rw_targets {
+                if self.dirty_ssbos.is_in_read_history(entry_base) && !ids.contains(&content_id) {
+                    ids.push(content_id);
+                }
+            }
+            ids
         } else {
             Vec::new()
         };
@@ -14355,87 +14541,72 @@ impl VkMaxwell3dSink {
                 .ssbo_content_cache
                 .mark_entry_gpu_dirty(entry_base, content_id)
             {
-                let off_pg = raw_off & !0xFFF;
-                let end_pg = raw_end.saturating_add(0xFFF).min(entry_len) & !0xFFF;
-                let end_pg = end_pg.max(off_pg.saturating_add(0x1000).min(entry_len));
+                let va_start = entry_base.saturating_add(raw_off);
+                let va_end = entry_base.saturating_add(raw_end);
+                let va_pg_start = (va_start & !0xFFF).max(entry_base);
+                let va_pg_end = (va_end.saturating_add(0xFFF) & !0xFFF)
+                    .min(entry_base.saturating_add(entry_len));
+                let off_pg = va_pg_start.saturating_sub(entry_base);
+                let end_pg = va_pg_end.saturating_sub(entry_base);
+                if off_pg >= end_pg {
+                    continue;
+                }
                 let producer_id = ssbo_producer_id(content_id);
                 let cur_ssbo_gen = self.dirty_ssbos.mutation_gen();
                 if self.local_dirty_ssbo_gen != cur_ssbo_gen {
                     self.local_dirty_ssbo_spans.clear();
                     self.local_dirty_ssbo_gen = cur_ssbo_gen;
                 }
-                let cached_span = self.local_dirty_ssbo_spans.get(&content_id).copied();
-                let current_span = if let Some(sp) = cached_span
-                    && off_pg >= sp.0
-                    && end_pg <= sp.1
-                {
-                    Some(sp)
-                } else {
-                    let live = self.dirty_ssbos.get_dirty_span(content_id);
-                    if let Some(sp) = live {
-                        self.local_dirty_ssbo_spans.insert(content_id, sp);
+                let already_covered = self
+                    .local_dirty_ssbo_spans
+                    .get(&content_id)
+                    .is_some_and(|spans| spans.iter().any(|&(s, e)| off_pg >= s && end_pg <= e));
+                if already_covered {
+                    continue;
+                }
+                let live_spans = self.dirty_ssbos.clone_dirty_spans(content_id);
+                let missing = subtract_dirty_spans(off_pg, end_pg, &live_spans);
+                if missing.is_empty() {
+                    self.local_dirty_ssbo_spans.insert(content_id, live_spans);
+                    continue;
+                }
+                let mut add_segments: Vec<(u64, u64, u64)> = Vec::new();
+                for &(ms, me) in &missing {
+                    let span_len = me.saturating_sub(ms);
+                    if span_len == 0 {
+                        continue;
                     }
-                    live
-                };
-                match current_span {
-                    None => {
-                        let span_len = end_pg.saturating_sub(off_pg).max(1);
-                        if let Ok(pr) = self.phys_range_cache.resolve(
-                            GpuVAddr::new(entry_base.saturating_add(off_pg)),
-                            ByteLen::new(span_len),
-                            bus,
-                        ) && !pr.is_empty()
-                        {
-                            self.dirty_ssbos.upsert_range(
-                                entry_base,
-                                off_pg,
-                                span_len,
-                                content_id,
-                                Arc::clone(&pr),
-                            );
-                            newly_dirty_ssbos.push((producer_id, pr));
+                    if let Ok(pr) = self.phys_range_cache.resolve(
+                        GpuVAddr::new(entry_base.saturating_add(ms)),
+                        ByteLen::new(span_len),
+                        bus,
+                    ) && !pr.is_empty()
+                    {
+                        let mut seg_va_off = ms;
+                        for &(pa, seg_len) in pr.iter() {
+                            add_segments.push((seg_va_off, pa, seg_len));
+                            seg_va_off = seg_va_off.saturating_add(seg_len);
                         }
+                        newly_dirty_ssbos.push((producer_id, pr));
                     }
-                    Some((old_off, old_end)) if off_pg < old_off || end_pg > old_end => {
-                        let new_off = old_off.min(off_pg);
-                        let new_end = old_end.max(end_pg);
-                        let new_len = new_end.saturating_sub(new_off).max(1);
-                        if let Ok(full_pr) = self.phys_range_cache.resolve(
-                            GpuVAddr::new(entry_base.saturating_add(new_off)),
-                            ByteLen::new(new_len),
-                            bus,
-                        ) && !full_pr.is_empty()
-                        {
-                            if new_off < old_off
-                                && let Ok(pre_pr) = self.phys_range_cache.resolve(
-                                    GpuVAddr::new(entry_base.saturating_add(new_off)),
-                                    ByteLen::new(old_off.saturating_sub(new_off)),
-                                    bus,
-                                )
-                                && !pre_pr.is_empty()
-                            {
-                                newly_dirty_ssbos.push((producer_id, pre_pr));
-                            }
-                            if new_end > old_end
-                                && let Ok(suf_pr) = self.phys_range_cache.resolve(
-                                    GpuVAddr::new(entry_base.saturating_add(old_end)),
-                                    ByteLen::new(new_end.saturating_sub(old_end)),
-                                    bus,
-                                )
-                                && !suf_pr.is_empty()
-                            {
-                                newly_dirty_ssbos.push((producer_id, suf_pr));
-                            }
-                            self.dirty_ssbos.upsert_range(
-                                entry_base,
-                                new_off,
-                                new_len,
-                                content_id,
-                                full_pr,
-                            );
-                        }
+                }
+                if !add_segments.is_empty() {
+                    let (updated_spans, new_gen) = self.dirty_ssbos.insert_dirty_spans(
+                        entry_base,
+                        content_id,
+                        &missing,
+                        &add_segments,
+                    );
+                    if self.local_dirty_ssbo_gen.wrapping_add(1) == new_gen {
+                        self.local_dirty_ssbo_gen = new_gen;
+                        self.local_dirty_ssbo_spans
+                            .insert(content_id, updated_spans);
+                    } else {
+                        self.local_dirty_ssbo_spans.clear();
+                        self.local_dirty_ssbo_gen = new_gen;
+                        self.local_dirty_ssbo_spans
+                            .insert(content_id, updated_spans);
                     }
-                    Some(_) => {}
                 }
             }
         }
@@ -14451,7 +14622,7 @@ impl VkMaxwell3dSink {
                 for (_, bytes) in &diff.spans {
                     wb_ssbo_bytes = wb_ssbo_bytes.saturating_add(bytes.len() as u64);
                 }
-                if let Some(&(_, aligned_base, _, _)) =
+                if let Some(&(_, aligned_base, _, _, _)) =
                     resident_rw_meta.iter().find(|m| m.0 == diff.binding) {
                     self.ssbo_content_cache
                         .apply_gpu_writeback_spans(aligned_base, &diff.spans, bus)?;
@@ -17528,136 +17699,346 @@ impl SsboContentCache {
             return None;
         }
         entry.gpu_dirty = true;
-        entry.armed_invalidation_epoch = None;
         u64::try_from(entry.byte_len).ok()
     }
 
     pub(crate) fn clear_entry_gpu_dirty(&mut self, entry_base: u64) {
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             entry.gpu_dirty = false;
+            entry.armed_invalidation_epoch = None;
         }
+    }
+
+    /// Incrementally synchronizes any CPU-modified non-GPU-dirty pages of a partially GPU-dirty
+    /// resident SSBO entry into the live `VkBuffer` via `ResidentSsboUpdate::Patch` (zero landing!).
+    /// Returns `true` when all non-dirty pages in `entry_base` are up to date on the GPU.
+    fn refresh_gpu_dirty_clean_pages(
+        &mut self,
+        entry_base: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> bool {
+        let cur_armed = bus.armed_invalidation_epoch();
+        let (cid, entry_len_u64, pre_regions) = {
+            let Some(entry) = self.entries.get_mut(&entry_base) else {
+                return false;
+            };
+            if entry.armed_invalidation_epoch.is_some()
+                && cur_armed == entry.armed_invalidation_epoch
+            {
+                return true;
+            }
+            if !entry.region_epochs.is_empty() && entry.region_epochs.is_valid(bus) {
+                if cur_armed.is_some() && !entry.page_stamps.is_empty() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
+                return true;
+            }
+            if entry.page_stamps.is_empty() {
+                return false;
+            }
+            let pre_reg = if !entry.region_epochs.is_empty() {
+                let mut r = entry.region_epochs.clone();
+                if r.refresh_in_place(bus) {
+                    r
+                } else {
+                    RegionEpochs::None
+                }
+            } else {
+                RegionEpochs::capture(bus, &entry.page_stamps)
+            };
+            (
+                entry.content_id,
+                u64::try_from(entry.byte_len).unwrap_or(0),
+                pre_reg,
+            )
+        };
+        let mut dirty_pages = std::mem::take(&mut self.scratch_dirty_pages);
+        dirty_pages.clear();
+        let found_ok = {
+            let Some(entry) = self.entries.get(&entry_base) else {
+                self.scratch_dirty_pages = dirty_pages;
+                return false;
+            };
+            let mut dirty_regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
+            if let Some(n_dirty) = entry.region_epochs.collect_dirty_regions(bus, &mut dirty_regs) {
+                let mut ok = true;
+                for &reg in &dirty_regs[..n_dirty] {
+                    let lo_pg = (reg as u64) << 9;
+                    let hi_pg = ((reg as u64).saturating_add(1)) << 9;
+                    let lo = entry.page_stamps.partition_point(|&(p, _)| p.get() < lo_pg);
+                    let hi = entry.page_stamps.partition_point(|&(p, _)| p.get() < hi_pg);
+                    if lo < hi && !bus.find_dirty_gpu_pages(&entry.page_stamps[lo..hi], &mut dirty_pages)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok
+            } else {
+                bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages)
+            }
+        };
+        if !found_ok {
+            self.scratch_dirty_pages = dirty_pages;
+            return false;
+        }
+        // Filter out ANY physical page owned by a live GPU-dirty SSBO or resident surface BEFORE
+        // touching `arm_ro_gpu_range` or `bus.read_gpu` so we NEVER trigger a synchronous landing!
+        if !dirty_pages.is_empty() {
+            self.dirty_ssbos.retain_non_overlapping_pages(&mut dirty_pages);
+            if !dirty_pages.is_empty()
+                && let Some(ds) = dirty_surfaces
+            {
+                ds.retain_non_overlapping_pages(&mut dirty_pages);
+            }
+        }
+        if dirty_pages.is_empty() {
+            if let Some(entry) = self.entries.get_mut(&entry_base) {
+                entry.region_epochs = pre_regions;
+                if cur_armed.is_some() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
+            }
+            self.scratch_dirty_pages = dirty_pages;
+            return true;
+        }
+
+        let base = GpuVAddr::new(entry_base);
+        let full_len = ByteLen::new(entry_len_u64);
+        let mut spans = std::mem::take(&mut self.scratch_spans);
+        spans.clear();
+        {
+            let Some(entry) = self.entries.get_mut(&entry_base) else {
+                self.scratch_dirty_pages = dirty_pages;
+                self.scratch_spans = spans;
+                return false;
+            };
+            if entry.phys_runs_by_pa.is_empty() {
+                let mut phys_runs = std::mem::take(&mut self.scratch_phys_runs);
+                phys_runs.clear();
+                if bus
+                    .resolve_gpu_physical_ranges(base, full_len, &mut phys_runs)
+                    .is_ok()
+                    && !phys_runs.is_empty()
+                {
+                    let mut va_off: u64 = 0;
+                    entry.phys_runs_by_pa.reserve(phys_runs.len());
+                    for &(paddr, run_len) in &phys_runs {
+                        entry.phys_runs_by_pa.push((paddr, run_len, va_off));
+                        va_off = va_off.saturating_add(run_len);
+                    }
+                    entry.phys_runs_by_pa.sort_unstable_by_key(|&(pa, _, _)| pa);
+                }
+                self.scratch_phys_runs = phys_runs;
+            }
+            if entry.phys_runs_by_pa.is_empty() {
+                self.scratch_dirty_pages = dirty_pages;
+                self.scratch_spans = spans;
+                return false;
+            }
+            for &page in &dirty_pages {
+                let pg_start = page.get().wrapping_shl(12);
+                let pg_end = pg_start.saturating_add(0x1000);
+                let mut ri = entry
+                    .phys_runs_by_pa
+                    .partition_point(|&(pa, rlen, _)| pa.saturating_add(rlen) <= pg_start);
+                while let Some(&(pa, rlen, va_base)) = entry.phys_runs_by_pa.get(ri) {
+                    if pa >= pg_end {
+                        break;
+                    }
+                    let ov_start = pa.max(pg_start);
+                    let ov_end = pa.saturating_add(rlen).min(pg_end);
+                    if ov_start < ov_end
+                        && let (Ok(s), Ok(e)) = (
+                            usize::try_from(va_base.saturating_add(ov_start.saturating_sub(pa))),
+                            usize::try_from(va_base.saturating_add(ov_end.saturating_sub(pa))),
+                        )
+                    {
+                        spans.push((s, e));
+                    }
+                    ri = ri.saturating_add(1);
+                }
+            }
+        }
+        self.scratch_dirty_pages = dirty_pages;
+        if spans.len() > 1 {
+            spans.sort_unstable();
+            let mut w = 0usize;
+            for r in 1..spans.len() {
+                if let (Some(&(s, e)), Some(&(_, cur_end))) = (spans.get(r), spans.get(w)) {
+                    if s <= cur_end {
+                        if let Some(slot) = spans.get_mut(w) {
+                            slot.1 = cur_end.max(e);
+                        }
+                    } else {
+                        w = w.saturating_add(1);
+                        if let Some(slot) = spans.get_mut(w) {
+                            *slot = (s, e);
+                        }
+                    }
+                }
+            }
+            spans.truncate(w.saturating_add(1));
+        }
+        if spans.is_empty() {
+            if let Some(entry) = self.entries.get_mut(&entry_base) {
+                entry.region_epochs = pre_regions;
+                if cur_armed.is_some() {
+                    entry.armed_invalidation_epoch = cur_armed;
+                }
+            }
+            self.scratch_spans = spans;
+            return true;
+        }
+        let mut new_stamps = std::mem::take(&mut self.scratch_new_stamps);
+        new_stamps.clear();
+        let pre_arm_armed = bus.armed_invalidation_epoch();
+        let mut ok = true;
+        for &(cs, ce) in &spans {
+            let span_va = GpuVAddr::new(entry_base.saturating_add(cs as u64));
+            let span_len = ByteLen::new((ce - cs) as u64);
+            match bus.arm_ro_gpu_range(span_va, span_len) {
+                Ok(Some(st)) => new_stamps.extend_from_slice(&st),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let post_arm_regions = if ok {
+            if !pre_regions.is_empty() {
+                let mut r = pre_regions.clone();
+                if r.refresh_in_place(bus) {
+                    r
+                } else {
+                    RegionEpochs::None
+                }
+            } else if let Some(entry) = self.entries.get(&entry_base) {
+                RegionEpochs::capture(bus, &entry.page_stamps)
+            } else {
+                RegionEpochs::None
+            }
+        } else {
+            RegionEpochs::None
+        };
+        let mut patches: Vec<(u64, Vec<u8>)> = Vec::with_capacity(spans.len());
+        if ok && let Some(entry) = self.entries.get_mut(&entry_base) {
+            if let Some(ref mut arc) = entry.bytes
+                && Arc::strong_count(arc) == 1
+            {
+                let buf = Arc::make_mut(arc);
+                for &(cs, ce) in &spans {
+                    let span_va = GpuVAddr::new(entry_base.saturating_add(cs as u64));
+                    if let Some(slice) = buf.get_mut(cs..ce) {
+                        if bus.read_gpu(span_va, slice).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        patches.push((cs as u64, slice.to_vec()));
+                    }
+                }
+            } else {
+                for &(cs, ce) in &spans {
+                    let span_va = GpuVAddr::new(entry_base.saturating_add(cs as u64));
+                    let mut patch_buf = vec![0u8; ce.saturating_sub(cs)];
+                    if bus.read_gpu(span_va, &mut patch_buf).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    patches.push((cs as u64, patch_buf));
+                }
+            }
+        }
+        if ok && let Some(entry) = self.entries.get_mut(&entry_base) {
+            for &(pg, ep) in &new_stamps {
+                if let Ok(idx) = entry.page_stamps.binary_search_by_key(&pg, |&(p, _)| p) {
+                    entry.page_stamps[idx] = (pg, ep);
+                }
+            }
+            entry.region_epochs = post_arm_regions;
+            entry.armed_invalidation_epoch = pre_arm_armed;
+            if !patches.is_empty() {
+                self.pending_updates.push(ResidentSsboUpdate::Patch {
+                    content_id: cid,
+                    patches,
+                });
+            }
+        }
+        self.scratch_spans = spans;
+        self.scratch_new_stamps = new_stamps;
+        ok
     }
 
     /// Binds a compute-written GPU-dirty resident SSBO directly as a `DEVICE_LOCAL` vertex buffer
     /// (avoiding a synchronous `vkWaitSemaphores` readback to CPU RAM and re-upload) whenever the
-    /// resident SSBO buffer covers `[gpu_va .. gpu_va + len)` and any non-dirty portion is clean.
+    /// resident SSBO buffer covers `[gpu_va .. gpu_va + len)` and any non-dirty portion is clean
+    /// or incrementally patchable.
     pub(crate) fn try_bind_dirty_ssbo_as_vb(
         &mut self,
         gpu_va: u64,
         len: u64,
+        dirty_surfaces: Option<&DirtySurfaceIndex>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Option<(u64, u64)> {
         if gpu_va == 0 || len == 0 {
             return None;
         }
-        let (entry_base, dirty_off, dirty_len, content_id) =
+        let (entry_base, content_id, fully_covered_by_dirty) =
             self.dirty_ssbos.sole_overlapping_record(gpu_va, len)?;
         let rel_off = gpu_va.checked_sub(entry_base)?;
         let rel_end = rel_off.checked_add(len)?;
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        let entry = self.entries.get_mut(&entry_base)?;
-        let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
-        if entry.content_id != content_id || rel_end > entry_len_u64 {
-            return None;
-        }
-        let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
-            effective_mapping_epochs(bus)
-        } else {
-            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
-        };
-        let cur_gmmu = cur_gmmu_opt?;
-        if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
-            if entry.page_stamps.is_empty()
-                || !bus.validate_gpu_page_mapping(
-                    GpuVAddr::new(entry_base),
-                    ByteLen::new(entry_len_u64),
-                    &entry.page_stamps,
-                )
-                || (!entry.cap_hit
-                    && ssbo_tail_extended(entry_base.saturating_add(entry_len_u64), None, bus))
-            {
+        {
+            let entry = self.entries.get_mut(&entry_base)?;
+            let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(0);
+            if entry.content_id != content_id || rel_end > entry_len_u64 {
                 return None;
             }
-            entry.gmmu_mapping_gen = cur_gmmu;
-            entry.host_mapping_epoch = cur_host;
-        }
-        let dirty_end = dirty_off.saturating_add(dirty_len);
-        if rel_off >= dirty_off && rel_end <= dirty_end {
-            entry.last_used = seq;
-            let cid = entry.content_id;
-            self.flush_pending_cpu_overlays_for(cid);
-            return Some((cid, rel_off));
-        }
-        if entry.region_epochs.is_valid(bus) {
-            entry.last_used = seq;
-            let cid = entry.content_id;
-            self.flush_pending_cpu_overlays_for(cid);
-            return Some((cid, rel_off));
-        }
-        if entry.region_epochs.is_empty() {
-            let cur_reg = bus
-                .region_write_epoch_for_gpu_range(
-                    GpuVAddr::new(entry_base),
-                    ByteLen::new(u64::try_from(entry.byte_len).unwrap_or(0)),
-                )
-                .or_else(|| bus.global_write_epoch())?;
-            if cur_reg == entry.write_epoch {
+            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+                effective_mapping_epochs(bus)
+            } else {
+                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            };
+            let cur_gmmu = cur_gmmu_opt?;
+            if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
+                if entry.page_stamps.is_empty()
+                    || !bus.validate_gpu_page_mapping(
+                        GpuVAddr::new(entry_base),
+                        ByteLen::new(entry_len_u64),
+                        &entry.page_stamps,
+                    )
+                    || (!entry.cap_hit
+                        && ssbo_tail_extended(
+                            entry_base.saturating_add(entry_len_u64),
+                            None,
+                            bus,
+                        ))
+                {
+                    return None;
+                }
+                entry.gmmu_mapping_gen = cur_gmmu;
+                entry.host_mapping_epoch = cur_host;
+                entry.phys_runs_by_pa.clear();
+            }
+            if fully_covered_by_dirty {
                 entry.last_used = seq;
                 let cid = entry.content_id;
                 self.flush_pending_cpu_overlays_for(cid);
                 return Some((cid, rel_off));
             }
         }
-        if entry.page_stamps.is_empty() {
+        if !self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus) {
             return None;
         }
-        let mut dp = Vec::new();
-        let mut dirty_regs = [0usize; RegionEpochs::MAX_TRACKED_REGIONS];
-        if let Some(n_dirty) = entry.region_epochs.collect_dirty_regions(bus, &mut dirty_regs) {
-            for &reg in &dirty_regs[..n_dirty] {
-                let lo_pg = (reg as u64) << 9;
-                let hi_pg = ((reg as u64).saturating_add(1)) << 9;
-                let lo = entry.page_stamps.partition_point(|&(p, _)| p.get() < lo_pg);
-                let hi = entry.page_stamps.partition_point(|&(p, _)| p.get() < hi_pg);
-                if lo < hi && !bus.find_dirty_gpu_pages(&entry.page_stamps[lo..hi], &mut dp) {
-                    return None;
-                }
-            }
-        } else if !bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dp) {
-            return None;
-        }
-        let range_has_no_dirty_page = |va: u64, sub_len: u64, bus: &dyn GpuMemoryBus| -> bool {
-            if sub_len == 0 {
-                return true;
-            }
-            let mut pr = Vec::new();
-            if bus
-                .resolve_gpu_physical_ranges(GpuVAddr::new(va), ByteLen::new(sub_len), &mut pr)
-                .is_err()
-            {
-                return false;
-            }
-            !pr.iter().any(|&(pa, rl)| {
-                if rl == 0 {
-                    return false;
-                }
-                let p0 = pa >> 12;
-                let p1 = pa.saturating_add(rl).saturating_sub(1) >> 12;
-                dp.iter().any(|p| p.get() >= p0 && p.get() <= p1)
-            })
-        };
-        let pre_len = dirty_off.saturating_sub(rel_off);
-        let suf_len = rel_end.saturating_sub(dirty_end);
-        if range_has_no_dirty_page(gpu_va, pre_len, bus)
-            && range_has_no_dirty_page(entry_base.saturating_add(dirty_end), suf_len, bus)
-        {
+        let cid = {
+            let entry = self.entries.get_mut(&entry_base)?;
             entry.last_used = seq;
-            let cid = entry.content_id;
-            self.flush_pending_cpu_overlays_for(cid);
-            return Some((cid, rel_off));
-        }
-        None
+            entry.content_id
+        };
+        self.flush_pending_cpu_overlays_for(cid);
+        Some((cid, rel_off))
     }
 
     /// Mirrors any bus-landed dirty SSBOs by clearing `gpu_dirty` so the next lookup refreshes
@@ -17856,9 +18237,15 @@ impl SsboContentCache {
         if !same_gmmu || !same_host {
             return None;
         }
-        self.seq = self.seq.saturating_add(1);
-        entry.last_used = self.seq;
-        let cid = entry.content_id;
+        if !self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus) {
+            return None;
+        }
+        let cid = {
+            let entry = self.entries.get_mut(&entry_base)?;
+            self.seq = self.seq.saturating_add(1);
+            entry.last_used = self.seq;
+            entry.content_id
+        };
         self.hits = self.hits.saturating_add(1);
         self.flush_pending_cpu_overlays_for(cid);
         Some((cid, rel_off))
@@ -17919,13 +18306,14 @@ impl SsboContentCache {
                 same_host = true;
             }
             if entry.gpu_dirty && same_gmmu && same_host {
-                // Latest bytes live on the GPU from a deferred compute write:
-                // bind the live resident `VkBuffer` directly with zero landing or RAM refresh!
-                // Drain any pending CPU overlays into a GPU buffer patch before this bind executes.
-                entry.last_used = seq;
+                // Latest GPU-written bytes live on the GPU from a deferred compute write:
+                // incrementally patch any CPU-modified non-dirty pages in this shared window
+                // (O(1) fast path when clean) and flush pending CPU overlays before binding.
                 let cid = entry.content_id;
                 let ssbo_bytes = entry.to_ssbo_bytes(rel_off, avail_len);
                 let cap_hit = entry.cap_hit;
+                entry.last_used = seq;
+                let _ = self.refresh_gpu_dirty_clean_pages(entry_base, dirty_surfaces, bus);
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
@@ -18927,6 +19315,8 @@ pub(crate) struct StageSsboAcc {
     /// Minimum required guest end VA (`aligned_base + min_aligned`) per slice for safe greedy-tail
     /// trimming on large contiguous NVN buffer heaps.
     pub(crate) min_ends: Vec<u64>,
+    /// Optional per-slice proven writable GPU VA interval `(guest_va, end_va)` (parallel to `ranges`).
+    pub(crate) dirty_spans: Vec<(u64, u64)>,
     /// Zero-filled stand-ins for NULL (`guest_va == 0`) SSBO pointers. They name no guest memory,
     /// so they stay out of `slices`/`ranges`/`min_ends` (which are index-parallel), never cluster
     /// or write back, and are still bound so the pipeline layout covers every shader SSBO.
@@ -18942,6 +19332,7 @@ impl StageSsboAcc {
         self.writebacks.clear();
         self.ranges.clear();
         self.min_ends.clear();
+        self.dirty_spans.clear();
         self.null_slices.clear();
         self.any_cap_hit = false;
         self.probed_bytes = 0;
@@ -21657,6 +22048,7 @@ fn fetch_draw_vertex_buffers_cached_into(
     vertex_end: u64,
     geom_cache: &mut GeomBufferCache,
     ssbo_cache: &mut SsboContentCache,
+    dirty_surfaces: Option<&DirtySurfaceIndex>,
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
     vertex_buffers: &mut Vec<(u32, Vec<u8>)>,
@@ -21688,9 +22080,12 @@ fn fetch_draw_vertex_buffers_cached_into(
             .max(1);
         let len = needed.min(stream.range.len().get());
         if allow_resident {
-            if let Some((cid, rel_off)) =
-                ssbo_cache.try_bind_dirty_ssbo_as_vb(stream.gpu_va.get(), len, bus)
-            {
+            if let Some((cid, rel_off)) = ssbo_cache.try_bind_dirty_ssbo_as_vb(
+                stream.gpu_va.get(),
+                len,
+                dirty_surfaces,
+                bus,
+            ) {
                 resident_vbs.push((stream_layout.binding, cid, rel_off, len));
                 continue;
             }
@@ -24735,6 +25130,7 @@ impl VkMaxwell3dSink {
             vertex_end,
             &mut self.geom_buffer_cache,
             &mut self.ssbo_content_cache,
+            Some(&self.dirty_surfaces),
             allow_resident_geom,
             bus,
             &mut vertex_buffers,
@@ -38520,6 +38916,7 @@ mod tests {
             cbuf_byte_offset: 16,
             writable: true,
             min_byte_range: 8,
+            write_extent: Default::default(),
         };
         let mut acc = super::StageSsboAcc::default();
         let cbufs_both = vec![
@@ -38613,6 +39010,7 @@ mod tests {
             cbuf_byte_offset: 16,
             writable: true,
             min_byte_range: 8,
+            write_extent: Default::default(),
         };
         // [B1] DeviceCaps propagation: effective_align = 32 -> guest_va 0x10010 aligns to 0x10000
         // (sub_offset = 16) and supports_buffer_f32_atomic_add = true propagates to translate_config.
@@ -38763,6 +39161,7 @@ mod tests {
             cbuf_byte_offset: 0,
             min_byte_range: 16,
             writable: false,
+            write_extent: Default::default(),
         }];
         let mut acc = super::StageSsboAcc::default();
         super::fetch_stage_ssbos(
@@ -38946,6 +39345,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     writable: w0,
                     min_byte_range: 4,
+                    write_extent: Default::default(),
                 },
                 SsboBinding {
                     binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -38953,6 +39353,7 @@ mod tests {
                     cbuf_byte_offset: 8,
                     writable: w1,
                     min_byte_range: 4,
+                    write_extent: Default::default(),
                 },
             ]
         };
@@ -39099,6 +39500,7 @@ mod tests {
                     cbuf_byte_offset: 0,
                     writable: w0,
                     min_byte_range: 4,
+                    write_extent: Default::default(),
                 },
                 SsboBinding {
                     binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 1),
@@ -39106,6 +39508,7 @@ mod tests {
                     cbuf_byte_offset: 8,
                     writable: w1,
                     min_byte_range: 4,
+                    write_extent: Default::default(),
                 },
             ]
         };
@@ -45469,6 +45872,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 min_byte_range: 16,
                 writable: false,
+                write_extent: Default::default(),
             }],
             &[],
             Some(&rt),

@@ -287,6 +287,112 @@ pub struct StorageImageBinding {
     pub writable: bool,
 }
 
+/// Proven upper bound on bytes written relative to an SSBO's guest base pointer.
+///
+/// When `bounded` is `true`, every store or atomic to this SSBO across all invocations of a
+/// compute dispatch writes strictly within
+/// `[0, const_end + sum(local_stride[i] * (block[i] - 1)) + sum(group_stride[i] * (grid[i] - 1)))`.
+/// When `bounded` is `false`, the write reach is unproven and callers must treat the full bound
+/// range as conservatively dirty.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SsboWriteExtent {
+    pub bounded: bool,
+    pub const_end: u32,
+    pub local_stride: [u32; 3],
+    pub group_stride: [u32; 3],
+}
+
+impl SsboWriteExtent {
+    /// Resolves the proven byte reach above the guest base pointer for a dispatch with `block`
+    /// (`cta_thread_dim`) and optional `grid` (`cta_raster_dim`; `None` for indirect dispatches).
+    /// Returns `None` when unproven, zero-dimensioned, missing a needed grid, or on `u64` overflow.
+    #[must_use]
+    pub fn resolve_bytes(self, block: [u32; 3], grid: Option<[u32; 3]>) -> Option<u64> {
+        if !self.bounded {
+            return None;
+        }
+        let mut total = u64::from(self.const_end);
+        for axis in 0..3usize {
+            let b_dim = *block.get(axis)?;
+            if b_dim == 0 {
+                return None;
+            }
+            let l_stride = u64::from(*self.local_stride.get(axis)?);
+            if l_stride > 0 {
+                let prod = l_stride.checked_mul(u64::from(b_dim.saturating_sub(1)))?;
+                total = total.checked_add(prod)?;
+            }
+            let g_stride = u64::from(*self.group_stride.get(axis)?);
+            if g_stride > 0 {
+                let g_arr = grid?;
+                let g_dim = *g_arr.get(axis)?;
+                if g_dim == 0 {
+                    return None;
+                }
+                let prod = g_stride.checked_mul(u64::from(g_dim.saturating_sub(1)))?;
+                total = total.checked_add(prod)?;
+            }
+        }
+        Some(total)
+    }
+
+    /// Combines two write extents for the same SSBO by taking the component-wise maximum;
+    /// if either side is unproven, the result is unproven.
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        if !self.bounded || !other.bounded {
+            return Self {
+                bounded: false,
+                const_end: 0,
+                local_stride: [0; 3],
+                group_stride: [0; 3],
+            };
+        }
+        Self {
+            bounded: true,
+            const_end: if self.const_end >= other.const_end {
+                self.const_end
+            } else {
+                other.const_end
+            },
+            local_stride: [
+                if self.local_stride[0] >= other.local_stride[0] {
+                    self.local_stride[0]
+                } else {
+                    other.local_stride[0]
+                },
+                if self.local_stride[1] >= other.local_stride[1] {
+                    self.local_stride[1]
+                } else {
+                    other.local_stride[1]
+                },
+                if self.local_stride[2] >= other.local_stride[2] {
+                    self.local_stride[2]
+                } else {
+                    other.local_stride[2]
+                },
+            ],
+            group_stride: [
+                if self.group_stride[0] >= other.group_stride[0] {
+                    self.group_stride[0]
+                } else {
+                    other.group_stride[0]
+                },
+                if self.group_stride[1] >= other.group_stride[1] {
+                    self.group_stride[1]
+                } else {
+                    other.group_stride[1]
+                },
+                if self.group_stride[2] >= other.group_stride[2] {
+                    self.group_stride[2]
+                } else {
+                    other.group_stride[2]
+                },
+            ],
+        }
+    }
+}
+
 /// Resolved SSBO binding summary (`Model (a)`, `docs/architecture.md` §8.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SsboBinding {
@@ -300,6 +406,8 @@ pub struct SsboBinding {
     pub writable: bool,
     /// Minimum byte range accessed above the base address (4-byte aligned, `>= 4`).
     pub min_byte_range: u32,
+    /// Proven upper bound on bytes written relative to the guest base pointer (when `writable`).
+    pub write_extent: SsboWriteExtent,
 }
 
 /// Pure SSA IR instruction (Ampere superset).

@@ -271,15 +271,14 @@ fn rearm_landed_phys_ranges(
 fn commit_ssbo_landing_to_host(
     host: &CliHostMemory,
     producer_id: u64,
-    dirty_offset: u64,
-    full_phys_ranges: &[(u64, u64)],
+    phys_segments: &[(u64, u64, u64)],
     spans: &[(usize, Vec<u8>)],
 ) -> Result<(), GpuExecError> {
     let handle = image_handle_from_id(producer_id)
         .ok_or(GpuExecError::InvalidSurface("invalid_ssbo_producer_handle"))?;
-    let full: Vec<(GuestPAddr, ByteLen)> = full_phys_ranges
+    let full: Vec<(GuestPAddr, ByteLen)> = phys_segments
         .iter()
-        .map(|&(paddr, len)| (GuestPAddr::new(paddr), ByteLen::new(len)))
+        .map(|&(_, paddr, len)| (GuestPAddr::new(paddr), ByteLen::new(len)))
         .collect();
     let mut paddr_writes: Vec<(GuestPAddr, &[u8])> = Vec::with_capacity(spans.len());
     for (span_off, data) in spans {
@@ -288,10 +287,9 @@ fn commit_ssbo_landing_to_host(
         }
         let mut cur_off = *span_off as u64;
         let mut rem: &[u8] = data.as_slice();
-        let mut seg_start = dirty_offset;
-        for &(seg_paddr, seg_len) in full_phys_ranges {
+        for &(seg_start, seg_paddr, seg_len) in phys_segments {
             let seg_end = seg_start.saturating_add(seg_len);
-            if cur_off < seg_end && !rem.is_empty() {
+            if cur_off >= seg_start && cur_off < seg_end && !rem.is_empty() {
                 let in_seg = cur_off.saturating_sub(seg_start);
                 let avail = usize::try_from(seg_len.saturating_sub(in_seg)).unwrap_or(usize::MAX);
                 let take = avail.min(rem.len());
@@ -304,7 +302,6 @@ fn commit_ssbo_landing_to_host(
                     rem = &rem[take..];
                 }
             }
-            seg_start = seg_end;
             if rem.is_empty() {
                 break;
             }
@@ -353,8 +350,8 @@ impl DynamicGpuProducerLander {
                     let landed_ssbos = cb_handle
                         .readback_overlapping_dirty_ssbos(&page_range, true)
                         .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
-                    for (producer_id, entry_base, dirty_offset, ssbo_phys, spans) in landed_ssbos {
-                        commit_ssbo_landing_to_host(&host, producer_id, dirty_offset, &ssbo_phys, &spans)
+                    for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
+                        commit_ssbo_landing_to_host(&host, producer_id, &phys_segments, &spans)
                             .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
                         cb_handle.record_landed_ssbo_sync(entry_base, spans);
                     }
@@ -2083,14 +2080,13 @@ impl CliGpuMemoryBus<'_, '_, '_> {
             }
             if land_ssbos {
                 let landed_ssbos = handle.readback_overlapping_dirty_ssbos(&phys_ranges, false)?;
-                for (producer_id, entry_base, dirty_offset, ssbo_phys, spans) in landed_ssbos {
+                for (producer_id, entry_base, phys_segments, spans) in landed_ssbos {
                     if !self.guards.is_empty() {
                         for guard in self.guards.iter() {
                             commit_ssbo_landing_to_host(
                                 guard.host(),
                                 producer_id,
-                                dirty_offset,
-                                &ssbo_phys,
+                                &phys_segments,
                                 &spans,
                             )?;
                         }

@@ -8464,6 +8464,7 @@ struct WorkerResidentDrawReq {
     cached_max_index: Option<Option<u32>>,
     cbufs: Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: Vec<u64>,
+    resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     ssbo_updates: Vec<ResidentSsboUpdate>,
     shared_ssbo_groups: Vec<OwnedSharedSsboGroup>,
@@ -8667,6 +8668,7 @@ fn reset_draw_req_for_pool(req: &mut WorkerResidentDrawReq) {
     req.cached_max_index = None;
     req.cbufs.clear();
     req.cbuf_ids.clear();
+    req.resident_ubos.clear();
     req.ssbos.clear();
     req.ssbo_updates.clear();
     req.shared_ssbo_groups.clear();
@@ -9376,6 +9378,13 @@ impl WorkerState {
             blend_state: blend0,
             rasterizer_state: req.rasterizer_state,
         };
+        if !req.resident_ubos.is_empty() {
+            session
+                .resident_ssbos
+                .note_resident_ubos(req.resident_ubos.iter().copied());
+        } else {
+            session.resident_ssbos.clear_resident_ubos();
+        }
         let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = if req.ssbos.is_empty() {
             Vec::new()
         } else {
@@ -10422,6 +10431,7 @@ pub struct VkMaxwell3dSink {
     scratch_alias_non_ssbo: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
     scratch_alias_all: Vec<(viberden_gpu_core::GpuVAddrRange, bool)>,
     scratch_cbuf_ids: Vec<u64>,
+    scratch_resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     scratch_blend_states: Vec<BlendState>,
     scratch_resident_rts: Vec<ResidentRtAttachmentReq>,
     scratch_resident_textures: Vec<ResidentTexBinding>,
@@ -13142,6 +13152,7 @@ impl VkMaxwell3dSink {
             scratch_alias_non_ssbo: Vec::new(),
             scratch_alias_all: Vec::new(),
             scratch_cbuf_ids: Vec::new(),
+            scratch_resident_ubos: Vec::new(),
             scratch_blend_states: Vec::new(),
             scratch_resident_rts: Vec::new(),
             scratch_resident_textures: Vec::new(),
@@ -16545,16 +16556,22 @@ fn fetch_compute_cbufs_cached_into(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "fetches stage constant buffers from guest RAM or Ampere inline NativeRootTables with optional epoch cache and UniformKeep IDs"
+    reason = "fetches stage constant buffers from guest RAM, NativeRootTables, or GPU-dirty resident SSBOs"
 )]
 fn fetch_stage_cbufs_cached(
     stage: ShaderStage,
     bindings: &[CbufBinding],
     dynamic_cbuf_mask: u32,
+    cpu_read_cbuf_mask: u32,
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
     native_root_tables: Option<&NativeRootTables>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
+    mut resident_ubo_ctx: Option<(
+        &mut SsboContentCache,
+        &DirtySurfaceIndex,
+        &mut Vec<(ShaderStage, u32, u64, u64, usize)>,
+    )>,
     out: &mut Vec<(ShaderStage, u32, CbufData)>,
     out_ids: &mut Vec<u64>,
     zero_cbuf_counter: Option<&AtomicU64>,
@@ -16684,6 +16701,24 @@ fn fetch_stage_cbufs_cached(
             limit: DEFAULT_MAX_SURFACE_BYTES,
         })?;
         check_surface_limit(len_usize)?;
+        let is_cpu_read = 1u32
+            .checked_shl(cbuf.binding)
+            .is_none_or(|bit| (cpu_read_cbuf_mask & bit) != 0);
+        if !is_cpu_read
+            && read_usize == len_usize
+            && len_usize >= 16
+            && let Some((ssbo_cache, dirty_surfaces, out_res_ubos)) = resident_ubo_ctx.as_mut()
+            && cbuf_cache.overlaps_dirty_va(bound.address.get(), read_usize as u64)
+            && let Some((content_id, buf_offset)) = ssbo_cache.try_get_dirty_resident_ubo_slice(
+                bound.address.get(),
+                len_usize as u64,
+                Some(dirty_surfaces),
+                bus,
+            )
+        {
+            out_res_ubos.push((stage, cbuf.binding, content_id, buf_offset, len_usize));
+            continue;
+        }
         let (data, cid, zeroed_any) =
             cbuf_cache.read_cached(bound.address, read_usize, len_usize, bus)?;
         if zeroed_any
@@ -21352,27 +21387,55 @@ fn write_storage_image_readbacks_to_bus_gob_swap(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fetches VS and FS constant buffers with optional zero-readback resident SSBO UBO binding"
+)]
 fn fetch_all_draw_cbufs_cached(
     vs_tr: &viberden_shader::TranslateResult,
     fs_tr: &viberden_shader::TranslateResult,
     cmd: &Maxwell3dDrawSnapshot,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
+    mut resident_ubo_ctx: Option<(
+        &mut SsboContentCache,
+        &DirtySurfaceIndex,
+        &mut Vec<(ShaderStage, u32, u64, u64, usize)>,
+    )>,
     zero_cbuf_counter: &AtomicU64,
     cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: &mut Vec<u64>,
 ) -> Result<(), GpuExecError> {
     cbufs.clear();
     cbuf_ids.clear();
+    if let Some((_, _, out_res_ubos)) = resident_ubo_ctx.as_mut() {
+        out_res_ubos.clear();
+    }
+    let mut vs_cpu_read_mask = 0u32;
+    for ssbo in &vs_tr.resources.ssbos {
+        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+            vs_cpu_read_mask |= bit;
+        }
+    }
+    let mut fs_cpu_read_mask = 0u32;
+    for ssbo in &fs_tr.resources.ssbos {
+        if let Some(bit) = 1u32.checked_shl(ssbo.cbuf_binding) {
+            fs_cpu_read_mask |= bit;
+        }
+    }
     let root_tables = cmd.native_root_tables.as_deref();
     fetch_stage_cbufs_cached(
         ShaderStage::Vertex,
         &vs_tr.resources.cbufs,
         vs_tr.resources.dynamic_cbuf_mask,
+        vs_cpu_read_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_VERTEX],
         root_tables,
         bus,
         cbuf_cache,
+        resident_ubo_ctx
+            .as_mut()
+            .map(|(sc, ds, out_r)| (&mut **sc, *ds, &mut **out_r)),
         cbufs,
         cbuf_ids,
         Some(zero_cbuf_counter),
@@ -21381,10 +21444,12 @@ fn fetch_all_draw_cbufs_cached(
         ShaderStage::Fragment,
         &fs_tr.resources.cbufs,
         fs_tr.resources.dynamic_cbuf_mask,
+        fs_cpu_read_mask,
         &cmd.const_buffers[BIND_GROUP_STAGE_FRAGMENT],
         root_tables,
         bus,
         cbuf_cache,
+        resident_ubo_ctx,
         cbufs,
         cbuf_ids,
         Some(zero_cbuf_counter),
@@ -25200,6 +25265,9 @@ impl VkMaxwell3dSink {
             let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
             std::mem::swap(&mut req.cbuf_ids, &mut cbuf_ids);
             self.scratch_cbuf_ids = cbuf_ids;
+            let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
+            std::mem::swap(&mut req.resident_ubos, &mut resident_ubos);
+            self.scratch_resident_ubos = resident_ubos;
             std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
             self.scratch_worker_ssbos = worker_ssbos;
             req.ssbo_updates = ssbo_updates;
@@ -25282,6 +25350,7 @@ impl VkMaxwell3dSink {
                 cached_max_index,
                 cbufs,
                 cbuf_ids: std::mem::take(&mut self.scratch_cbuf_ids),
+                resident_ubos: std::mem::take(&mut self.scratch_resident_ubos),
                 ssbos: worker_ssbos,
                 ssbo_updates,
                 shared_ssbo_groups: std::mem::take(&mut fetched_ssbos.shared_groups),
@@ -25825,19 +25894,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 }
                 self.perf.shader_tr_hits.fetch_add(2, Ordering::Relaxed);
                 let t_cbuf = self.perf.start_timer();
+                self.ssbo_content_cache.sync_landed_ssbos(bus);
                 let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
                 let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
+                let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
                 let cbuf_res = fetch_all_draw_cbufs_cached(
                     &cached.payload.vs_tr,
                     &cached.payload.fs_tr,
                     cmd,
                     bus,
                     &mut self.cbuf_read_cache,
+                    Some((
+                        &mut self.ssbo_content_cache,
+                        &self.dirty_surfaces,
+                        &mut resident_ubos,
+                    )),
                     &self.zero_cbuf_bindings,
                     &mut cbufs,
                     &mut cbuf_ids,
                 );
                 self.scratch_cbuf_ids = cbuf_ids;
+                self.scratch_resident_ubos = resident_ubos;
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
                 if let Err(e) = cbuf_res {
                     self.scratch_cbufs = cbufs;
@@ -26214,20 +26291,33 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
         let t_cbuf = self.perf.start_timer();
+        let allow_res_ubos = self.config.residency_mode == GpuResidencyMode::Resident;
+        if allow_res_ubos {
+            self.ssbo_content_cache.sync_landed_ssbos(bus);
+        }
         let mut cbufs = std::mem::take(&mut self.scratch_cbufs);
         let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
-        fetch_all_draw_cbufs_cached(
+        let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
+        resident_ubos.clear();
+        let cbuf_res = fetch_all_draw_cbufs_cached(
             &vs_tr,
             &fs_tr,
             cmd,
             bus,
             &mut self.cbuf_read_cache,
+            allow_res_ubos.then_some((
+                &mut self.ssbo_content_cache,
+                &self.dirty_surfaces,
+                &mut resident_ubos,
+            )),
             &self.zero_cbuf_bindings,
             &mut cbufs,
             &mut cbuf_ids,
-        )?;
+        );
         self.scratch_cbuf_ids = cbuf_ids;
+        self.scratch_resident_ubos = resident_ubos;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
+        cbuf_res?;
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,

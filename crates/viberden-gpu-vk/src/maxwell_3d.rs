@@ -5941,6 +5941,7 @@ fn prepare_descriptors(
     desc_set_cache: Option<&mut FxHashMap<DescSetCacheKey, vk::DescriptorSet>>,
     mut last_desc_set: Option<&mut Option<(DescSetCacheKey, vk::DescriptorSet)>>,
     perf: Option<&Vk3dPerfAtomics>,
+    mut ubo_gpu_copies: Option<&mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>>,
 ) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
@@ -5991,20 +5992,60 @@ fn prepare_descriptors(
             }
             Ok(pair)
         };
+    let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
+                                 transient: &mut DrawTransient,
+                                 resident_ssbos: &mut ResidentSsboBuffers,
+                                 ubo_gpu_copies: &mut Option<
+        &mut Vec<(vk::Buffer, u64, vk::Buffer, u64)>,
+    >|
+     -> Res<(vk::Buffer, u64, u64)> {
+        if let Some((cid, buf_offset, len)) =
+            resident_ssbos.resident_ubo_binding(spec.stage, spec.slot)
+        {
+            let (upload_u64, _) =
+                validate_cbuf_upload_range(len, spec.min_bytes, max_uniform_buffer_range)?;
+            let req_end = buf_offset
+                .checked_add(upload_u64)
+                .ok_or(E::RecorderStateViolation("ubo_range_overflow"))?;
+            let src_buf = resident_ssbos
+                .buffer_by_content_id(ctx, cid, req_end, host_flags)?
+                .ok_or(E::RecorderStateViolation("missing_resident_3d_ubo"))?;
+            let direct_ok = buf_offset.is_multiple_of(ubo_offset_align)
+                && (!use_dynamic_ubos || u32::try_from(buf_offset).is_ok());
+            if direct_ok {
+                return Ok((src_buf, buf_offset, upload_u64));
+            }
+            if let Some(copies) = ubo_gpu_copies.as_deref_mut() {
+                let dst = VkBufferEntry::create(
+                    ctx,
+                    upload_u64.max(16),
+                    BufUse::UNIFORM_BUFFER.bitor(BufUse::TRANSFER_DST),
+                    Mpf::DEVICE_LOCAL,
+                    true,
+                )?;
+                let dst_buf = dst.buffer;
+                transient.owned_buffers.push(dst);
+                copies.push((src_buf, buf_offset, dst_buf, upload_u64));
+                return Ok((dst_buf, 0, upload_u64));
+            }
+        }
+        let (data, cbuf_id) = match provided_large.as_ref() {
+            Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
+            None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
+        }
+        .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+        let (upload_u64, upload_usize) =
+            validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+        let (buf, offset) = alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+        Ok((buf, offset, upload_u64))
+    };
     let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
     let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
         let mut n = 0usize;
         for spec in &pipe.cbuf_bindings {
-            let (data, cbuf_id) = match provided_large.as_ref() {
-                Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
-                None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
-            }
-            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-            let (upload_u64, upload_usize) =
-                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
-            let (buf, offset) =
-                alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+            let (buf, offset, upload_u64) =
+                resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
             let desc_offset = if use_dynamic_ubos {
                 let off_u32 = u32::try_from(offset)
                     .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
@@ -6025,15 +6066,8 @@ fn prepare_descriptors(
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for spec in &pipe.cbuf_bindings {
-            let (data, cbuf_id) = match provided_large.as_ref() {
-                Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
-                None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
-            }
-            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-            let (upload_u64, upload_usize) =
-                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
-            let (buf, offset) =
-                alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+            let (buf, offset, upload_u64) =
+                resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
             let desc_offset = if use_dynamic_ubos {
                 let off_u32 = u32::try_from(offset)
                     .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
@@ -7378,6 +7412,9 @@ pub(crate) struct ResidentSsboBuffers {
     /// Direct `(stage, descriptor_binding) -> (content_id, offset, len)` bindings for resident SSBOs
     /// whose backing bytes already live in `self.buffers` (avoids cloning `Arc<Vec<u8>>`).
     draw_resident_bindings: FxHashMap<(u8, u32), (u64, u64, usize)>,
+    /// Direct `(stage, cbuf_slot) -> (content_id, offset, len)` bindings for 3D UBOs backed directly
+    /// by a live GPU-dirty resident SSBO `vk::Buffer` (zero GPU-to-CPU landing).
+    draw_resident_ubos: FxHashMap<(u8, u32), (u64, u64, usize)>,
     buffers: FxHashMap<u64, ResidentSsboBuffer>,
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
@@ -7418,6 +7455,41 @@ impl ResidentSsboBuffers {
                 .into_iter()
                 .map(|(st, b, id, offset, len)| ((st.as_u8(), b), (id, offset, len))),
         );
+    }
+
+    pub(crate) fn note_resident_ubos(
+        &mut self,
+        bindings: impl IntoIterator<Item = (ShaderStage, u32, u64, u64, usize)>,
+    ) {
+        self.seq = self.seq.saturating_add(1);
+        self.draw_resident_ubos.clear();
+        self.draw_resident_ubos.extend(
+            bindings
+                .into_iter()
+                .map(|(st, slot, id, offset, len)| ((st.as_u8(), slot), (id, offset, len))),
+        );
+    }
+
+    #[inline]
+    pub(crate) fn clear_resident_ubos(&mut self) {
+        if !self.draw_resident_ubos.is_empty() {
+            self.draw_resident_ubos.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_resident_ubos(&self) -> bool {
+        !self.draw_resident_ubos.is_empty()
+    }
+
+    #[inline]
+    fn resident_ubo_binding(&self, stage: ShaderStage, slot: u32) -> Option<(u64, u64, usize)> {
+        if self.draw_resident_ubos.is_empty() {
+            return None;
+        }
+        self.draw_resident_ubos
+            .get(&(stage.as_u8(), slot))
+            .copied()
     }
 
     fn apply_updates(
@@ -12973,6 +13045,7 @@ impl Maxwell3dVkSession {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -13899,6 +13972,7 @@ impl Maxwell3dVkSession {
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,
@@ -16971,7 +17045,7 @@ impl Maxwell3dVkSession {
         } else {
             Vec::new()
         };
-        let desc_set = if let Some(ref p) = pipe {
+        let (desc_set, ubo_gpu_copies) = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
@@ -17038,7 +17112,12 @@ impl Maxwell3dVkSession {
             self.perf
                 .wk_vb_bytes
                 .fetch_add(vb_ib_bytes, Ordering::Relaxed);
-            prepare_descriptors(
+            let has_res_ubos = self.resident_ssbos.has_resident_ubos();
+            if has_res_ubos {
+                self.gfx_read_ssbo_as_geom = true;
+            }
+            let mut ubo_gpu_copies_local: Vec<(vk::Buffer, u64, vk::Buffer, u64)> = Vec::new();
+            let ps = prepare_descriptors(
                 ctx,
                 dev,
                 p,
@@ -17060,9 +17139,13 @@ impl Maxwell3dVkSession {
                 Some(&mut self.desc_set_cache),
                 Some(&mut self.last_desc_set),
                 Some(&self.perf),
-            )?
+                Some(&mut ubo_gpu_copies_local),
+            )?;
+            self.resident_ssbos.clear_resident_ubos();
+            (ps, ubo_gpu_copies_local)
         } else {
-            None
+            self.resident_ssbos.clear_resident_ubos();
+            (None, Vec::new())
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_desc_ns, t_desc);
 
@@ -17088,6 +17171,7 @@ impl Maxwell3dVkSession {
                 })
             });
             let needs_outside_pass = !ssbo_patch_copies.is_empty()
+                || !ubo_gpu_copies.is_empty()
                 || rt_upload_bufs.iter().any(Option::is_some)
                 || zeta_upload_bufs.is_some()
                 || !rsi_upload_bufs.is_empty()
@@ -17110,8 +17194,10 @@ impl Maxwell3dVkSession {
                     }
                 }
                 let read_access = Acc::SHADER_READ
+                    .bitor(Acc::UNIFORM_READ)
                     .bitor(Acc::VERTEX_ATTRIBUTE_READ)
-                    .bitor(Acc::INDEX_READ);
+                    .bitor(Acc::INDEX_READ)
+                    .bitor(Acc::TRANSFER_READ);
                 let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
                     .iter()
                     .map(|&buf| {
@@ -17127,7 +17213,8 @@ impl Maxwell3dVkSession {
                     .collect();
                 let shader_stages = Stg::VERTEX_INPUT
                     .bitor(Stg::VERTEX_SHADER)
-                    .bitor(Stg::FRAGMENT_SHADER);
+                    .bitor(Stg::FRAGMENT_SHADER)
+                    .bitor(Stg::TRANSFER);
                 // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
                 unsafe {
                     dev.cmd_pipeline_barrier(
@@ -17171,6 +17258,42 @@ impl Maxwell3dVkSession {
                         vk::DependencyFlags::empty(),
                         &[],
                         &post_bars,
+                        &[],
+                    );
+                }
+            }
+            if !ubo_gpu_copies.is_empty() {
+                for &(src_buf, src_off, dst_buf, size) in &ubo_gpu_copies {
+                    let region = [vk::BufferCopy {
+                        src_offset: src_off,
+                        dst_offset: 0,
+                        size,
+                    }];
+                    // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
+                    unsafe { dev.cmd_copy_buffer(cb, src_buf, dst_buf, &region) };
+                }
+                let ubo_bars: Vec<vk::BufferMemoryBarrier<'_>> = ubo_gpu_copies
+                    .iter()
+                    .map(|&(_, _, dst_buf, size)| {
+                        vk::BufferMemoryBarrier::default()
+                            .src_access_mask(Acc::TRANSFER_WRITE)
+                            .dst_access_mask(Acc::UNIFORM_READ)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .buffer(dst_buf)
+                            .offset(0)
+                            .size(size)
+                    })
+                    .collect();
+                // SAFETY: `cb` is recording outside any render pass; publishes UBO copies to 3D shaders.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::TRANSFER,
+                        Stg::VERTEX_SHADER.bitor(Stg::FRAGMENT_SHADER),
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &ubo_bars,
                         &[],
                     );
                 }
@@ -20186,11 +20309,13 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
                 // SAFETY: `cb` is recording outside any render pass (`end_active_render_pass` ran above).
-                // Execution-only WaR barrier ensures prior vertex fetches finish before compute overwrites SSBOs.
+                // Execution-only WaR barrier ensures prior 3D vertex/shader fetches finish before compute overwrites SSBOs.
                 unsafe {
                     dev.cmd_pipeline_barrier(
                         cb,
-                        Stg::VERTEX_INPUT,
+                        Stg::VERTEX_INPUT
+                            .bitor(Stg::VERTEX_SHADER)
+                            .bitor(Stg::FRAGMENT_SHADER),
                         Stg::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],

@@ -398,15 +398,14 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
 
 - [`tools/windows/viberden.ps1`](../tools/windows/viberden.ps1) +
   [`tools/windows/viberden.profiles.psd1`](../tools/windows/viberden.profiles.psd1): fluxo Windows
-  (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ...`, `perf` (§8.4), `gate -Gpu amd|nvidia|both`,
-  `gui [-Update] [-DebugBuild]`, `runs`) com perfis componíveis (`play`, `base`, `medio`, `full`,
-  `verify`, `renderdoc`, `guestdbg`, `vkval`).
+  (`doctor`, `update`, `check`, `build`, `replay`, `run -Profile ... [-Cpu ...] [-PerfPreset ...]`, `perf` (§8.4), `gate -Gpu amd|nvidia|both`,
+  `gui [-Update] [-DebugBuild]`, `runs`) com perfis componíveis (`play`, `base`, `medio`, `medio-perf`, `fast`, `full`,
+  `verify`, `resident`, `resident-verify`, `renderdoc`, `guestdbg`, `vkval`).
 - [`tools/debug-server/ctl.py`](../tools/debug-server/ctl.py),
   [`debug_mcp.py`](../tools/debug-server/debug_mcp.py) e
   [`run_route.py`](../tools/debug-server/run_route.py): cliente local (Named Pipe / `AF_UNIX`,
-  nunca TCP), adaptador MCP stdio e executor de rotas JSON com aborto imediato em erro de saúde.
-- [`tools/perf-report/perf_report.py`](../tools/perf-report/perf_report.py): resumo de logs e CSV
-  de frametimes (saúde, FPS, percentis e validação de benchmark).
+  nunca TCP), adaptador MCP stdio e executor de rotas JSON (`wait_condition`, `input_sequence`, `sleep_s`, `screenshot`, `expect`, `quit`, `--wait-server S`) com aborto imediato em erro de saúde.
+- [`tools/perf-report/perf_report.py`](../tools/perf-report/perf_report.py): resumo de logs (`[Stats][perf]`/`[Stats][gpu]` e `[Perf]`) e CSV de frametimes (auto-descoberta `<stem>.frametimes.csv` ou `<stem>.csv`, `median`/`p95`/`p99`, `draws/frame`, `1% low` e validação de benchmark).
 - [`tools/renderdoc/rdc.py`](../tools/renderdoc/rdc.py): captura e inspeção do RenderDoc por linha de
   comando. Com o jogo aberto em `run -Profile renderdoc -DebugServer \\.\pipe\viberden`:
   `capture --pipe \\.\pipe\viberden`, depois `actions`, `draw`, `history`, `walk` (segue um ponto até a primeira divergência) ou `script` no `.rdc`. Saída em JSON;
@@ -421,7 +420,10 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
 - [`tools/diagsession-json/`](../tools/diagsession-json/README.md): perfil de CPU (`.etl` ou
   `.diagsession`) → funções, pilhas, módulos e threads em JSON e resumo em texto (`--summary`).
 - [`tools/etl-ledger/etl_ledger.py`](../tools/etl-ledger/etl_ledger.py): quem espera quem, a partir das
-  trocas de contexto do mesmo `.etl`.
+  trocas de contexto do mesmo `.etl` (`--frames N` também mostra CPU/espera em `ms/quadro`).
+- [`tools/windows/sample_profile.py`](../tools/windows/sample_profile.py): amostrador de pilhas em
+  user-mode sem elevação (`OpenThread`/`GetThreadContext` + `dbghelp.dll`), útil para perfil rápido
+  de CPU ao vivo quando não é necessário o rastreio de kernel do WPR.
 - [`tools/windows/host_stacks.py`](../tools/windows/host_stacks.py): pilha nativa de cada thread de
   um processo vivo (`python -I tools/windows/host_stacks.py viberden-cli.exe`), com símbolos do PDB
   ao lado do executável e o `dbghelp.dll` do Windows SDK. É o primeiro passo em travamento do host
@@ -454,7 +456,16 @@ Gera `E:\Temp\vr-runs\nxdiag-sd\nxdiag\report.json`. Para conferência diferenci
   Sem `--download-symbols`, funções do Windows e do driver aparecem como `modulo+0x...`.
 - **Jogo aberto pela GUI:** build sem símbolos também aparece como `viberden-cli.exe+0x...`.
 - **Preparação (uma vez, PowerShell como administrador):** gravar exige elevação; estas tarefas evitam
-  abrir o terminal elevado a cada uso. O caminho do `-stop` é livre (a pasta precisa existir).
+  abrir o terminal elevado a cada uso. O caminho do `-stop` é livre (a pasta precisa existir) e
+  `viberden.ps1 perf` lê esse caminho automaticamente da tarefa `WPR-Stop`. Para capturar outro
+  processo de referência (ex.: Vibeden em perfil `play` separado), as mesmas tarefas podem ser
+  acionadas via `Start-ScheduledTask -TaskName WPR-Start|WPR-Stop|WPR-Cancel`.
+- **ETLs grandes (~1 GB) com PDBs C++ pesados:** quando `diagsession_json.py` demorar para carregar
+  símbolos de um PDB grande de referência, use `xperf` direto em passada única (leva ~10 s):
+  ```powershell
+  $env:_NT_SYMBOL_PATH = '<pasta_do_pdb>'
+  xperf -i profile.etl -symbols -a stack -tid <TID> -event "Profile" -butterfly 100 -ao stack.html
+  ```
 
 ```powershell
 $stop = "$env:LOCALAPPDATA\VibeRden\profile.etl"
@@ -475,7 +486,10 @@ Testes das ferramentas: `python -I tools/etl-ledger/test_etl_ledger.py`,
 
 - **Quando usar:** testes Vulkan live que abrem `VK_KHR_win32_surface` / `swapchain` ou o estágio
   `[6/7] replay` do `cargo xtask check` em PC Windows cujo monitor físico está desligado ou em
-  *Power Save* (sem HPD / saída de vídeo ativa).
+  *Power Save* (sem HPD / saída de vídeo ativa). **Sintoma clássico:** `vulkaninfo --summary`,
+  `vkcube`, `viberden-gui` ou o Vibeden falham com
+  `vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with VK_ERROR_UNKNOWN` enquanto `viberden-cli`
+  headless continua rodando normalmente.
 - **Como funciona:** o helper local `parsec_vdd_keepalive.ps1` (fora do git, na pasta de scratch da
   sessão) abre o adaptador Parsec Virtual Display (`GUID 00b41627-04c4-429e-a26e-0265cf50c8fa`),
   envia `IOCTL_ADD` (`0x0022e004`), mantém o heartbeat `IOCTL_UPDATE` (`0x0022a008`) a cada

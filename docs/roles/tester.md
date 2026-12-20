@@ -37,6 +37,15 @@ métricas limpas. Leia junto com [`AGENTS.md`](../../AGENTS.md), [`docs/status.m
     `hold` e duração em `ms` explícitos.
 - **Porta de dois fabricantes:** promoção de padrão novo ou caminho rápido exige replay dos traces
   de referência com Validation Layers em **NVIDIA e AMD**.
+- **Perfil de CPU / WPR sem terminal elevado:** use `.\tools\windows\viberden.ps1 perf` (que dispara
+  as tarefas agendadas `WPR-Start`, `WPR-Stop` e `WPR-Cancel` já registradas na máquina — detalhes e
+  análise via `diagsession_json.py` / `etl_ledger.py --frames N` / `xperf` em
+  [`docs/tools.md`](../tools.md#84-perfil-de-cpu-no-windows-viberdenps1-perf)). Para amostragem
+  rápida de pilhas em user-mode sem kernel trace, use `tools/windows/sample_profile.py`.
+- **Windows headless / monitor em standby (`VK_ERROR_UNKNOWN`):** se qualquer app Vulkan com janela
+  (`viberden-gui`, `vulkaninfo --summary`, Vibeden) falhar em
+  `vkGetPhysicalDeviceSurfaceCapabilitiesKHR` com `VK_ERROR_UNKNOWN`, ative um monitor físico ou o
+  display virtual ParsecVDD ([`docs/tools.md`](../tools.md#91-monitor-virtual-parsecvdd-quando-o-monitor-físico-está-desligado)).
 - **Captura "zero-recompile" de lacunas:** quando um jogo não abrir ou renderizar errado, use
   `gaps`, `dump_shader`, `read_mem` (CPU/GPU VA), `frame_dump`, `capture_rdc` (RenderDoc) e
   `trace_record` antes de pedir recompilação com logs temporários; devolva os artefatos fora do git.

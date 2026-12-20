@@ -363,6 +363,14 @@ where
                     return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
                 }
                 let now_tick = self.kernel.system_tick();
+                self.ipc.poll_async_gpu_progress(
+                    now_tick,
+                    &mut self.kernel,
+                    self.env.hle_memory(),
+                );
+                if self.select_next_running_thread().is_some() {
+                    continue;
+                }
                 let kernel_wake = self.kernel.next_wake_tick();
                 let periodic_wake = self
                     .ipc
@@ -389,6 +397,17 @@ where
                             continue;
                         }
                     }
+                }
+                if self.ipc.wait_for_async_gpu_progress(
+                    self.kernel.system_tick(),
+                    &mut self.kernel,
+                    self.env.hle_memory(),
+                    std::time::Duration::from_millis(5),
+                ) {
+                    continue;
+                }
+                if self.select_next_running_thread().is_some() {
+                    continue;
                 }
                 let _ = self.ipc.gaps_mut().mark_last_causal();
                 return Ok(self.build_report(
@@ -444,6 +463,11 @@ where
                 self.ipc
                     .advance_periodic_events(self.kernel.system_tick(), &mut self.kernel);
             }
+            self.ipc.poll_async_gpu_progress(
+                self.kernel.system_tick(),
+                &mut self.kernel,
+                self.env.hle_memory(),
+            );
             if let Some(ts) = self.threads.get_mut(&thread_handle) {
                 ts.remaining_quantum = ts.remaining_quantum.saturating_sub(executed);
             }

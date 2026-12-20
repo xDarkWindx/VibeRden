@@ -1197,6 +1197,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0, 0, 0, 0],
+            fence: None,
         };
         assert!(
             presented_frame_tiled_size(PresentedFrameInfo {
@@ -1340,6 +1341,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0, 0, 0, 0],
+            fence: None,
         };
         let mut linear_4x2 = Vec::with_capacity(32);
         for y in 0_u8..2 {
@@ -1487,6 +1489,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: 1,
             offset: 0,
+            fence: None,
         };
         let tiled_size = presented_frame_tiled_size(info).unwrap();
         let mut turing_tiled = vec![0_u8; tiled_size];

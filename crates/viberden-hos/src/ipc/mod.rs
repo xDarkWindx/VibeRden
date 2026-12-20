@@ -1310,6 +1310,27 @@ pub trait IpcBridge {
     /// `KEvent`s in `kernel`).
     fn advance_periodic_events(&mut self, _now_tick: u64, _kernel: &mut KernelState) {}
 
+    /// Polls any newly completed async GPU puller syncpoint updates without blocking.
+    fn poll_async_gpu_progress(
+        &mut self,
+        _now_tick: u64,
+        _kernel: &mut KernelState,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+    ) {
+    }
+
+    /// Waits briefly for an in-flight async GPU puller submit when all guest threads are blocked.
+    /// Returns `false` when no async GPU submit is in flight so the caller can declare deadlock.
+    fn wait_for_async_gpu_progress(
+        &mut self,
+        _now_tick: u64,
+        _kernel: &mut KernelState,
+        _hle_mem: &mut dyn GuestMemoryAccess,
+        _timeout: std::time::Duration,
+    ) -> bool {
+        false
+    }
+
     /// Takes any pending [`SessionStopRequest`] raised during IPC dispatch.
     fn take_stop_request(&mut self) -> Option<SessionStopRequest> {
         None
@@ -1358,6 +1379,8 @@ pub struct IpcRouter {
     vi_state: Option<Arc<Mutex<ViState>>>,
     audio_state: Option<Arc<Mutex<AudioState>>>,
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
+    nvdrv_syncpoint_notify: Option<Arc<crate::services::nvdrv::SyncpointNotify>>,
+    last_polled_syncpoint_gen: u64,
     video_waits: Vec<VideoWait>,
     ipc_buffer_allocs: u64,
     ipc_diag: IpcDiagStats,
@@ -1407,6 +1430,8 @@ impl IpcRouter {
             vi_state: None,
             audio_state: None,
             nvdrv_state: None,
+            nvdrv_syncpoint_notify: None,
+            last_polled_syncpoint_gen: 0,
             video_waits: Vec::new(),
             ipc_buffer_allocs: 0,
             ipc_diag: IpcDiagStats::default(),
@@ -1424,7 +1449,40 @@ impl IpcRouter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .enable_guest_clock_pacing();
         self.audio_state = Some(audio_state);
-        self.nvdrv_state = Some(set.nvdrv_state());
+        let nvdrv = set.nvdrv_state();
+        self.nvdrv_syncpoint_notify = nvdrv.lock().ok().map(|g| g.syncpoint_notify());
+        self.nvdrv_state = Some(nvdrv);
+    }
+
+    fn refresh_async_syncpoint_waiters(
+        &mut self,
+        now_tick: u64,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) {
+        let Some(state) = &self.nvdrv_state else {
+            return;
+        };
+        let (answered, ready) = {
+            let Ok(mut nv) = state.lock() else {
+                return;
+            };
+            let answered = nv.syncpoint_cache.take().and_then(|mut cache| {
+                let ans = cache.refresh(nv.syncpoints(), hle_mem);
+                nv.syncpoint_cache = Some(cache);
+                ans
+            });
+            let ready = ready_native_waits(&mut nv);
+            (answered, ready)
+        };
+        if let Some(answered) = answered {
+            let _ = kernel.clear_event_object(answered.request_event);
+            let _ = kernel.signal_event_object(answered.completed_event);
+        }
+        for ev in ready {
+            let _ = kernel.signal_event_object(ev);
+        }
+        self.advance_periodic_events(now_tick, kernel);
     }
 
     /// Takes any pending [`SessionStopRequest`] raised during IPC dispatch.
@@ -3445,6 +3503,50 @@ impl IpcBridge for IpcRouter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .signal_due_events(now_tick, kernel);
         }
+    }
+
+    fn poll_async_gpu_progress(
+        &mut self,
+        now_tick: u64,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+    ) {
+        let Some(notify) = &self.nvdrv_syncpoint_notify else {
+            return;
+        };
+        let cur_gen = notify.generation();
+        if cur_gen == self.last_polled_syncpoint_gen {
+            return;
+        }
+        self.last_polled_syncpoint_gen = cur_gen;
+        self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+    }
+
+    fn wait_for_async_gpu_progress(
+        &mut self,
+        now_tick: u64,
+        kernel: &mut KernelState,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let Some(notify) = self.nvdrv_syncpoint_notify.as_ref().map(Arc::clone) else {
+            return false;
+        };
+        let cur_gen = notify.generation();
+        if cur_gen != self.last_polled_syncpoint_gen {
+            self.last_polled_syncpoint_gen = cur_gen;
+            self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+            return true;
+        }
+        if !notify.has_in_flight() {
+            self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+            return false;
+        }
+        let _ = notify.wait_for_change(cur_gen, Some(timeout));
+        let new_gen = notify.generation();
+        self.last_polled_syncpoint_gen = new_gen;
+        self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+        true
     }
 
     fn take_stop_request(&mut self) -> Option<SessionStopRequest> {

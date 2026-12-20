@@ -12,8 +12,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use viberden_types::{GuestVAddr, KernelObjectHandle};
 
@@ -1064,9 +1065,45 @@ impl Default for NvHostAsGpuState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
+struct NvCtrlEventSlot {
+    registered: bool,
+    assigned_syncpt: u32,
+    kevent: Option<KernelObjectHandle>,
+}
+
+#[derive(Debug, Clone)]
 struct NvHostCtrlState {
     events_mask: u64,
+    slots: [NvCtrlEventSlot; MAX_NV_EVENTS],
+}
+
+impl Default for NvHostCtrlState {
+    fn default() -> Self {
+        Self {
+            events_mask: 0,
+            slots: [NvCtrlEventSlot::default(); MAX_NV_EVENTS],
+        }
+    }
+}
+
+fn resolve_host_ctrl_event_slot(ctrl: &NvHostCtrlState, event_id: u32) -> Option<usize> {
+    if let Ok(id) = usize::try_from(event_id)
+        && id < MAX_NV_EVENTS
+    {
+        return Some(id);
+    }
+    let allocated = (event_id & (1u32 << 28)) != 0;
+    let (slot, syncpt) = if allocated {
+        (
+            usize::try_from(event_id & 0xFFFF).ok()?,
+            (event_id >> 16) & 0xFFF,
+        )
+    } else {
+        (usize::try_from(event_id & 0xF).ok()?, event_id >> 4)
+    };
+    let entry = ctrl.slots.get(slot)?;
+    (entry.registered && entry.assigned_syncpt == syncpt).then_some(slot)
 }
 
 #[derive(Debug, Clone)]
@@ -1367,6 +1404,136 @@ pub enum PendingGpfifoEntries {
     },
 }
 
+/// Cross-thread Host1x syncpoint wakeup primitive used when `gpu_threading=split`.
+///
+/// Follows the zero-wakeup fast path from `docs/architecture.md` §5.3 rule 5: producers only lock
+/// and signal the condvar when `waiters > 0`.
+pub struct SyncpointNotify {
+    generation: AtomicU64,
+    in_flight: AtomicUsize,
+    waiters: AtomicUsize,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl Default for SyncpointNotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for SyncpointNotify {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SyncpointNotify")
+            .field("generation", &self.generation.load(Ordering::Acquire))
+            .field("in_flight", &self.in_flight.load(Ordering::Acquire))
+            .field("waiters", &self.waiters.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyncpointNotify {
+    /// Creates a new [`SyncpointNotify`] at generation `0` with no in-flight work.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    /// Returns the monotonic completion generation.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when at least one async GPU submit is queued or executing on the puller.
+    #[must_use]
+    pub fn has_in_flight(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Marks one async GPU submit as queued/in-flight before sending it to the puller thread.
+    pub fn begin_in_flight(&self) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Marks one async GPU submit as finished (completed, parked, or failed).
+    pub fn end_in_flight(&self) {
+        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "SyncpointNotify::end_in_flight underflow");
+    }
+
+    /// Advances the generation and wakes sleeping waiters only if at least one waiter is active.
+    pub fn bump_and_notify(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Sleeps until `generation()` differs from `seen_gen` or `timeout` expires.
+    pub fn wait_for_change(&self, seen_gen: u64, timeout: Option<Duration>) -> bool {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.waiters);
+        if self.generation.load(Ordering::SeqCst) != seen_gen {
+            return true;
+        }
+        let lock_guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.generation.load(Ordering::SeqCst) != seen_gen {
+            return true;
+        }
+        match timeout {
+            Some(dur) => {
+                let _ = self
+                    .cvar
+                    .wait_timeout(lock_guard, dur)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            None => {
+                drop(
+                    self.cvar
+                        .wait(lock_guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+        }
+        self.generation.load(Ordering::Acquire) != seen_gen
+    }
+}
+
+/// Owned job sent to an asynchronous GPU puller thread (`gpu_threading=split`).
+#[derive(Debug)]
+pub struct AsyncGpuSubmitJob {
+    /// Target `/dev/nvhost-gpu` file descriptor.
+    pub channel_fd: i32,
+    /// Channel's allocated Host1x syncpoint ID.
+    pub channel_syncpoint: u32,
+    /// Number of GPFIFO entries in this submit (for rejection accounting on failure).
+    pub num_entries: u32,
+    /// Reserved syncpoint delta to complete when this submit finishes.
+    pub fence_delta: u32,
+    /// Deterministic guest GPU timestamp in nanoseconds.
+    pub gpu_time_ns: u64,
+    /// Immutable GPU address space snapshot captured at submit time.
+    pub as_view: OwnedNvGpuAsView,
+    /// Resolved 64-bit GPFIFO entries copied before returning to the guest.
+    pub entries: Vec<u64>,
+    /// Shared `nvdrv` state updated when the puller completes, parks, or fails this job.
+    pub nvdrv_state: Arc<Mutex<NvDrvState>>,
+}
+
 /// Shared leaf-locked GPU channel backend handle (never nested with `KernelLock` or
 /// `Mutex<NvDrvState>`).
 pub type SharedGpuChannelBackend = Arc<Mutex<Box<dyn NvGpuChannelBackend>>>;
@@ -1385,6 +1552,8 @@ pub struct PendingGpuSubmit {
     pub num_entries: u32,
     /// Syncpoint increment delta to apply to `channel_syncpoint` upon `NvResult::Success`.
     pub fence_delta: u32,
+    /// Optional pre-submit syncpoint dependency (`SUBMIT_FLAG_FENCE_WAIT`) satisfied before enqueue.
+    pub wait_fence: Option<(u32, u32)>,
     /// Deterministic guest GPU timestamp in nanoseconds captured in Step 2.
     pub gpu_time_ns: u64,
     /// Original 24-byte `SubmitGpfifo` header copied from guest input.
@@ -1432,6 +1601,13 @@ impl PendingGpuSubmit {
     ///    on failure (with zero syncpoint/fence mutations).
     #[must_use]
     pub fn execute(&self) -> (NvResult, [u8; 24]) {
+        let is_async = self
+            .nvdrv_state
+            .lock()
+            .is_ok_and(|s| s.gpu_backend_is_async);
+        if is_async {
+            return self.execute_async();
+        }
         let mut local_syncpoints = SyncpointTable::new();
         let mut parked = false;
         let exec_res = {
@@ -1510,6 +1686,83 @@ impl PendingGpuSubmit {
         (NvResult::Success, out_header)
     }
 
+    fn execute_async(&self) -> (NvResult, [u8; 24]) {
+        if let Some((wid, wthresh)) = self.wait_fence {
+            let (wait_res, _) =
+                wait_syncpoint_blocking(&self.nvdrv_state, wid, wthresh, Some(Duration::from_secs(10)));
+            if wait_res != NvResult::Success {
+                return self.record_failure(wait_res);
+            }
+        }
+        let resolved_entries = match &self.entries {
+            PendingGpfifoEntries::Inline(entries) => Ok(entries.clone()),
+            PendingGpfifoEntries::KickoffGuest { va, num_entries } => match num_entries.checked_mul(8) {
+                None => Err(NvResult::InvalidSize),
+                Some(byte_len) => {
+                    let mut raw = vec![0u8; byte_len];
+                    let read_res = self
+                        .backend
+                        .lock()
+                        .map_or(Err(NvResult::InvalidState), |mut b| {
+                            b.read_guest_bytes(*va, &mut raw)
+                        });
+                    match read_res {
+                        Err(err) => Err(err),
+                        Ok(()) => decode_gpfifo_entries(Some(&raw)).ok_or(NvResult::InvalidSize),
+                    }
+                }
+            },
+        };
+        let entries = match resolved_entries {
+            Ok(e) => e,
+            Err(err) => return self.record_failure(err),
+        };
+        let (new_val, notify) = {
+            let Ok(mut state) = self.nvdrv_state.lock() else {
+                return (NvResult::InvalidState, self.header_buf);
+            };
+            if let Some(err) = state.async_gpu_error {
+                drop(state);
+                return self.record_failure(err);
+            }
+            if let Some(OpenDevice::HostGpu(gpu)) = state.open_fds.get_mut(&self.channel_fd) {
+                gpu.submit_count = gpu.submit_count.saturating_add(1);
+                gpu.last_gpu_time_ns = self.gpu_time_ns;
+            }
+            let val = state
+                .syncpoints
+                .reserve(self.channel_syncpoint, self.fence_delta)
+                .unwrap_or(0);
+            state.syncpoint_notify.begin_in_flight();
+            (val, Arc::clone(&state.syncpoint_notify))
+        };
+        let job = AsyncGpuSubmitJob {
+            channel_fd: self.channel_fd,
+            channel_syncpoint: self.channel_syncpoint,
+            num_entries: self.num_entries,
+            fence_delta: self.fence_delta,
+            gpu_time_ns: self.gpu_time_ns,
+            as_view: self.as_view.clone(),
+            entries,
+            nvdrv_state: Arc::clone(&self.nvdrv_state),
+        };
+        let enqueue_res = self
+            .backend
+            .lock()
+            .map_or(NvResult::InvalidState, |mut b| b.enqueue_async_submit(job));
+        if enqueue_res != NvResult::Success {
+            notify.end_in_flight();
+            notify.bump_and_notify();
+            return self.record_failure(enqueue_res);
+        }
+        let mut out_header = self.header_buf;
+        let fence_id = i32::try_from(self.channel_syncpoint).unwrap_or(0);
+        put_u32_le(&mut out_header, 12, 0);
+        put_i32_le(&mut out_header, 16, fence_id);
+        put_u32_le(&mut out_header, 20, new_val);
+        (NvResult::Success, out_header)
+    }
+
     fn record_failure(&self, err: NvResult) -> (NvResult, [u8; 24]) {
         if let Ok(mut state) = self.nvdrv_state.lock() {
             state.gpfifo_submits_rejected = state.gpfifo_submits_rejected.saturating_add(1);
@@ -1527,7 +1780,7 @@ impl PendingGpuSubmit {
 /// Lock discipline matches [`PendingGpuSubmit::execute`]: `nvdrv` to snapshot, then the backend
 /// alone, then `nvdrv` again to commit.
 pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<(), NvResult> {
-    let (backend, channels) = {
+    let (backend, is_async, channels) = {
         let state = state_arc.lock().map_err(|_| NvResult::InvalidState)?;
         let Some(backend) = state.gpu_backend.as_ref().map(Arc::clone) else {
             return Ok(());
@@ -1544,9 +1797,15 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
                 _ => None,
             })
             .collect();
-        (backend, channels)
+        (backend, state.gpu_backend_is_async, channels)
     };
     if channels.is_empty() {
+        return Ok(());
+    }
+    if is_async {
+        if let Ok(mut b) = backend.lock() {
+            b.kick_resume_parked(channels);
+        }
         return Ok(());
     }
     let mut local = SyncpointTable::new();
@@ -1586,9 +1845,92 @@ pub fn resume_parked_gpu_channels(state_arc: &Arc<Mutex<NvDrvState>>) -> Result<
     Ok(())
 }
 
+/// Blocks until all queued/executing submits on an async GPU puller thread have completed or parked.
+/// No-op when the attached backend is synchronous or nothing is in flight.
+pub fn drain_gpu_backend(state_arc: &Arc<Mutex<NvDrvState>>) {
+    let backend = {
+        let Ok(state) = state_arc.lock() else {
+            return;
+        };
+        if !state.gpu_backend_is_async || !state.syncpoint_notify.has_in_flight() {
+            return;
+        }
+        state.gpu_backend.as_ref().map(Arc::clone)
+    };
+    if let Some(backend_arc) = backend
+        && let Ok(mut b) = backend_arc.lock()
+    {
+        b.drain_pending();
+    }
+}
+
+/// Waits outside `Mutex<NvDrvState>` until Host1x syncpoint `fence_id` reaches `threshold`.
+#[must_use]
+pub fn wait_syncpoint_blocking(
+    state_arc: &Arc<Mutex<NvDrvState>>,
+    fence_id: u32,
+    threshold: u32,
+    timeout: Option<Duration>,
+) -> (NvResult, u32) {
+    let effective_timeout = timeout.unwrap_or(Duration::from_secs(10));
+    let deadline = Instant::now().checked_add(effective_timeout);
+    loop {
+        let (notify, seen_gen, cur_min, has_pending, async_err) = {
+            let Ok(state) = state_arc.lock() else {
+                return (NvResult::InvalidState, 0);
+            };
+            let Some(slot) = state.syncpoints.slot(fence_id) else {
+                return (NvResult::BadParameter, 0);
+            };
+            if slot.min_val.wrapping_sub(threshold).cast_signed() >= 0 {
+                return (NvResult::Success, slot.min_val);
+            }
+            let notify = Arc::clone(&state.syncpoint_notify);
+            let seen_gen = notify.generation();
+            let has_pending = notify.has_in_flight() || state.any_channel_has_owed_fences();
+            (
+                notify,
+                seen_gen,
+                slot.min_val,
+                has_pending,
+                state.async_gpu_error,
+            )
+        };
+        if let Some(err) = async_err {
+            return (err, cur_min);
+        }
+        if !has_pending {
+            return (NvResult::Timeout, cur_min);
+        }
+        let Some(wait_dur) = deadline.map(|dl| dl.saturating_duration_since(Instant::now())) else {
+            return (NvResult::Timeout, cur_min);
+        };
+        if wait_dur.is_zero() {
+            return (NvResult::Timeout, cur_min);
+        }
+        let _ = notify.wait_for_change(seen_gen, Some(wait_dur.min(Duration::from_millis(50))));
+    }
+}
+
 /// Pure Layer 1 GPU command-channel backend hook invoked by `/dev/nvhost-gpu` `SubmitGpfifo`
 /// when attached to [`NvDrvState`].
 pub trait NvGpuChannelBackend: Send {
+    /// Returns `true` when this backend runs GPFIFO submits asynchronously on a puller thread.
+    fn is_async(&self) -> bool {
+        false
+    }
+
+    /// Enqueues `job` for asynchronous execution on the puller thread.
+    fn enqueue_async_submit(&mut self, _job: AsyncGpuSubmitJob) -> NvResult {
+        NvResult::NotImplemented
+    }
+
+    /// Blocks until every previously enqueued async submit has finished or parked.
+    fn drain_pending(&mut self) {}
+
+    /// Opportunistically requests the puller thread to retry parked channels.
+    fn kick_resume_parked(&mut self, _channels: Vec<(i32, OwnedNvGpuAsView, u64)>) {}
+
     /// Executes `entries` (64-bit Maxwell GPFIFO words) on `channel_fd` using `as_space` for
     /// GPU-VA-to-guest-VA translation and `syncpoints` for Host1x syncpoint increments.
     fn submit_gpfifo(
@@ -1659,6 +2001,9 @@ pub struct NvDrvState {
     gpfifo_entries_rejected: u64,
     gpfifo_empty_submits: u64,
     gpu_backend: Option<SharedGpuChannelBackend>,
+    gpu_backend_is_async: bool,
+    async_gpu_error: Option<NvResult>,
+    syncpoint_notify: Arc<SyncpointNotify>,
     nvdec_sink: Box<dyn NvdecVideoSink>,
     vic_sink: Box<dyn VicVideoSink>,
     nvdec_submits: u64,
@@ -1721,6 +2066,9 @@ impl NvDrvState {
             gpfifo_entries_rejected: 0,
             gpfifo_empty_submits: 0,
             gpu_backend: None,
+            gpu_backend_is_async: false,
+            async_gpu_error: None,
+            syncpoint_notify: Arc::new(SyncpointNotify::new()),
             nvdec_sink: Box::new(FailClosedNvdecSink),
             vic_sink: Box::new(FailClosedVicSink),
             nvdec_submits: 0,
@@ -1775,13 +2123,107 @@ impl NvDrvState {
     /// Attaches a GPU command-channel backend for non-empty `/dev/nvhost-gpu` `SubmitGpfifo`
     /// calls.
     pub fn attach_gpu_backend(&mut self, backend: Box<dyn NvGpuChannelBackend>) {
+        self.gpu_backend_is_async = backend.is_async();
+        self.async_gpu_error = None;
         self.gpu_backend = Some(Arc::new(Mutex::new(backend)));
+    }
+
+    /// Takes ownership of any attached GPU channel backend so callers can drop/join it strictly
+    /// outside `Mutex<NvDrvState>`.
+    pub fn take_gpu_backend(&mut self) -> Option<SharedGpuChannelBackend> {
+        self.gpu_backend_is_async = false;
+        self.async_gpu_error = None;
+        self.gpu_backend.take()
     }
 
     /// Detaches any attached GPU channel backend so its `Drop` runs deterministically while
     /// preserving NVDEC/VIC telemetry counters on [`NvDrvState`].
     pub fn detach_gpu_backend(&mut self) {
-        self.gpu_backend = None;
+        let _ = self.take_gpu_backend();
+    }
+
+    /// Returns the shared [`SyncpointNotify`] signaled by an async GPU puller thread.
+    #[must_use]
+    pub fn syncpoint_notify(&self) -> Arc<SyncpointNotify> {
+        Arc::clone(&self.syncpoint_notify)
+    }
+
+    /// Records the first fatal asynchronous GPU error observed on the puller thread.
+    pub fn record_async_gpu_error(&mut self, err: NvResult) {
+        if self.async_gpu_error.is_none() {
+            self.async_gpu_error = Some(err);
+        }
+    }
+
+    /// Returns the first fatal asynchronous GPU error, if any.
+    #[must_use]
+    pub const fn async_gpu_error(&self) -> Option<NvResult> {
+        self.async_gpu_error
+    }
+
+    /// Records a failed async GPFIFO submit's counters and optional fatal error.
+    pub fn record_async_submit_failure(&mut self, num_entries: u32, err: NvResult) {
+        self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+        self.gpfifo_entries_rejected = self
+            .gpfifo_entries_rejected
+            .saturating_add(u64::from(num_entries));
+        self.record_async_gpu_error(err);
+    }
+
+    /// Records a channel submit timestamp / owed-fence entry after async puller execution.
+    pub fn record_async_submit_outcome(
+        &mut self,
+        channel_fd: i32,
+        channel_syncpoint: u32,
+        fence_delta: u32,
+        local_syncpoints: &SyncpointTable,
+        parked: bool,
+    ) {
+        self.syncpoints.advance_from(local_syncpoints);
+        if parked
+            && let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd)
+        {
+            gpu.owed_fences.push_back(fence_delta);
+        } else {
+            let _ = self.syncpoints.complete(channel_syncpoint, fence_delta);
+        }
+    }
+
+    /// Commits resumed parked-channel progress from an async GPU puller thread.
+    pub fn commit_async_resumed_channel(
+        &mut self,
+        channel_fd: i32,
+        local_syncpoints: &SyncpointTable,
+        outcome: Result<usize, NvResult>,
+    ) {
+        self.syncpoints.advance_from(local_syncpoints);
+        let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd) else {
+            return;
+        };
+        let syncpoint = gpu.channel_syncpoint;
+        let (finished, dropped): (Vec<u32>, usize) = match outcome {
+            Ok(done) => {
+                let done = done.min(gpu.owed_fences.len());
+                (gpu.owed_fences.drain(..done).collect(), 0)
+            }
+            Err(_) => {
+                let dropped = gpu.owed_fences.len();
+                gpu.owed_fences.clear();
+                (Vec::new(), dropped)
+            }
+        };
+        self.gpfifo_submits_rejected = self
+            .gpfifo_submits_rejected
+            .saturating_add(u64::try_from(dropped).unwrap_or(u64::MAX));
+        for delta in finished {
+            let _ = self.syncpoints.complete(syncpoint, delta);
+        }
+    }
+
+    fn any_channel_has_owed_fences(&self) -> bool {
+        self.open_fds
+            .values()
+            .any(|dev| matches!(dev, OpenDevice::HostGpu(gpu) if !gpu.owed_fences.is_empty()))
     }
 
     /// Returns the number of currently open device file descriptors.
@@ -1979,8 +2421,14 @@ impl NvDrvState {
                     self.nvmap.unpin(handle);
                 }
             }
+            OpenDevice::HostCtrl(ctrl) => {
+                let dead_events: Vec<KernelObjectHandle> =
+                    ctrl.slots.iter().filter_map(|s| s.kevent).collect();
+                if !dead_events.is_empty() {
+                    self.native_waits.retain(|w| !dead_events.contains(&w.0));
+                }
+            }
             OpenDevice::Map
-            | OpenDevice::HostCtrl(_)
             | OpenDevice::HostCtrlGpu
             | OpenDevice::HostNvjpg { .. } => {}
         }
@@ -2002,9 +2450,9 @@ impl NvDrvState {
             return Err(NvResult::FileNotFound);
         };
         match dev {
-            OpenDevice::HostCtrl(_) => {
-                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
-                    Ok(true)
+            OpenDevice::HostCtrl(ctrl) => {
+                if resolve_host_ctrl_event_slot(ctrl, event_id).is_some() {
+                    Ok(event_id < MAX_NV_EVENTS as u32 && !self.gpu_backend_is_async)
                 } else {
                     Err(NvResult::BadParameter)
                 }
@@ -2404,7 +2852,19 @@ impl NvDrvState {
                 let buf = load_fixed::<4>(input);
                 let slot = get_u32_le(&buf, 0) & 0xFFFF;
                 store_fixed(output, &buf);
-                if usize::try_from(slot).is_ok_and(|s| s < MAX_NV_EVENTS) {
+                if let Ok(s) = usize::try_from(slot)
+                    && s < MAX_NV_EVENTS
+                {
+                    let cancel_ev = if let Some(OpenDevice::HostCtrl(ctrl)) =
+                        self.open_fds.get(&fd)
+                    {
+                        ctrl.slots.get(s).and_then(|e| e.kevent)
+                    } else {
+                        None
+                    };
+                    if let Some(ev) = cancel_ev {
+                        self.native_waits.retain(|w| w.0 != ev);
+                    }
                     NvResult::Success
                 } else {
                     NvResult::BadParameter
@@ -2415,9 +2875,15 @@ impl NvDrvState {
                 let buf = load_fixed::<4>(input);
                 let event_id = get_u32_le(&buf, 0);
                 store_fixed(output, &buf);
-                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
+                if let Ok(id) = usize::try_from(event_id)
+                    && id < MAX_NV_EVENTS
+                {
                     if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
-                        ctrl.events_mask |= 1u64 << event_id;
+                        ctrl.events_mask |= 1u64 << id;
+                        if let Some(entry) = ctrl.slots.get_mut(id) {
+                            entry.registered = true;
+                            entry.assigned_syncpt = 0;
+                        }
                     }
                     NvResult::Success
                 } else {
@@ -2428,9 +2894,23 @@ impl NvDrvState {
                 let buf = load_fixed::<4>(input);
                 let event_id = get_u32_le(&buf, 0) & 0xFF;
                 store_fixed(output, &buf);
-                if usize::try_from(event_id).is_ok_and(|id| id < MAX_NV_EVENTS) {
-                    if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
-                        ctrl.events_mask &= !(1u64 << event_id);
+                if let Ok(id) = usize::try_from(event_id)
+                    && id < MAX_NV_EVENTS
+                {
+                    let cancel_ev = if let Some(OpenDevice::HostCtrl(ctrl)) =
+                        self.open_fds.get_mut(&fd)
+                    {
+                        ctrl.events_mask &= !(1u64 << id);
+                        ctrl.slots.get_mut(id).and_then(|entry| {
+                            entry.registered = false;
+                            entry.assigned_syncpt = 0;
+                            entry.kevent
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(ev) = cancel_ev {
+                        self.native_waits.retain(|w| w.0 != ev);
                     }
                     NvResult::Success
                 } else {
@@ -2441,8 +2921,24 @@ impl NvDrvState {
                 let buf = load_fixed::<8>(input);
                 let mask = get_u64_le(&buf, 0);
                 store_fixed(output, &buf);
+                let mut cancel_evs = Vec::new();
                 if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
                     ctrl.events_mask &= !mask;
+                    let mut rem = mask;
+                    while rem != 0 {
+                        let bit = rem.trailing_zeros() as usize;
+                        rem &= rem.wrapping_sub(1);
+                        if let Some(entry) = ctrl.slots.get_mut(bit) {
+                            entry.registered = false;
+                            entry.assigned_syncpt = 0;
+                            if let Some(ev) = entry.kevent {
+                                cancel_evs.push(ev);
+                            }
+                        }
+                    }
+                }
+                if !cancel_evs.is_empty() {
+                    self.native_waits.retain(|w| !cancel_evs.contains(&w.0));
                 }
                 NvResult::Success
             }
@@ -4553,6 +5049,7 @@ impl NvDrvState {
             return (NvResult::BadParameter, None);
         }
 
+        let mut wait_fence = None;
         if fence_wait {
             let wait_fence_id = get_i32_le(&buf, 16);
             let wait_threshold = fence_val_in;
@@ -4565,12 +5062,16 @@ impl NvDrvState {
                 return (NvResult::BadParameter, None);
             };
             if slot.min_val.wrapping_sub(wait_threshold).cast_signed() < 0 {
-                self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
-                self.gpfifo_entries_rejected = self
-                    .gpfifo_entries_rejected
-                    .saturating_add(u64::from(num_entries));
-                store_fixed(output, &buf);
-                return (NvResult::NotImplemented, None);
+                if self.gpu_backend_is_async {
+                    wait_fence = Some((wait_id, wait_threshold));
+                } else {
+                    self.gpfifo_submits_rejected = self.gpfifo_submits_rejected.saturating_add(1);
+                    self.gpfifo_entries_rejected = self
+                        .gpfifo_entries_rejected
+                        .saturating_add(u64::from(num_entries));
+                    store_fixed(output, &buf);
+                    return (NvResult::NotImplemented, None);
+                }
             }
         }
 
@@ -4615,6 +5116,7 @@ impl NvDrvState {
                     channel_syncpoint: syncpoint_id,
                     num_entries,
                     fence_delta: delta,
+                    wait_fence,
                     gpu_time_ns,
                     header_buf: buf,
                     ioctl_is_out,
@@ -5750,13 +6252,13 @@ impl NvDrvService {
         }
     }
 
-    fn handle_ioctl1(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_ioctl1(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         let gpu_time_ns = deterministic_gpu_time_ns(ctx);
         self.handle_ioctl1_with_time(Some(ctx), req, gpu_time_ns)
     }
 
     fn handle_ioctl1_with_time(
-        &self,
+        &mut self,
         ctx: Option<&mut IpcContext<'_>>,
         req: &IpcRequest<'_>,
         gpu_time_ns: u64,
@@ -5780,8 +6282,14 @@ impl NvDrvService {
             Vec::new()
         };
 
+        if (ioctl.group == b'A' && matches!(ioctl.cmd, 0x03 | 0x05))
+            || (ioctl.group == 0x01 && ioctl.cmd == 0x05)
+        {
+            drain_gpu_backend(&self.state);
+        }
+
         let native_abi = self.uses_native_abi(ctx.as_deref());
-        let (nv_res, dev_path, pending_submit, zero_fill, tsg_notify, backend_arc) = {
+        let (mut nv_res, dev_path, pending_submit, zero_fill, tsg_notify, backend_arc, is_async) = {
             let mut state = self.lock_state();
             let (r, p, ps, zf, tn) = state.dispatch_ioctl1_with_abi(
                 &self.state,
@@ -5797,14 +6305,49 @@ impl NvDrvService {
             } else {
                 None
             };
-            (r, p, ps, zf, tn, backend)
+            (r, p, ps, zf, tn, backend, state.gpu_backend_is_async)
         };
+        let mut ctx = ctx;
+        if dev_path == Some("/dev/nvhost-ctrl")
+            && ioctl.group == 0x00
+            && ioctl.cmd == 0x1C
+            && nv_res == NvResult::Success
+            && let Some(ctx_ref) = ctx.as_deref_mut()
+        {
+            let params = load_fixed::<4>(input);
+            let slot = usize::try_from(get_u32_le(&params, 0) & 0xFFFF).ok();
+            let ev_to_clear = slot.and_then(|s| {
+                self.lock_state()
+                    .open_fds
+                    .get(&fd)
+                    .and_then(|dev| match dev {
+                        OpenDevice::HostCtrl(ctrl) => ctrl.slots.get(s).and_then(|e| e.kevent),
+                        _ => None,
+                    })
+            });
+            if let Some(ev) = ev_to_clear {
+                let _ = ctx_ref.clear_event(ev);
+            }
+        } else if is_async
+            && dev_path == Some("/dev/nvhost-ctrl")
+            && ioctl.group == 0x00
+            && matches!(ioctl.cmd, 0x1D | 0x1E)
+            && nv_res == NvResult::NotImplemented
+            && let Some(ctx_ref) = ctx.as_deref_mut()
+        {
+            nv_res = self.handle_async_host_ctrl_event_wait(
+                ctx_ref,
+                fd,
+                ioctl.cmd == 0x1D,
+                input,
+                &mut out_buf,
+            );
+        }
         if let (Some((chan_fd, tsg_id, subctx)), Some(backend_arc)) = (tsg_notify, backend_arc)
             && let Ok(mut backend) = backend_arc.lock()
         {
             backend.on_channel_tsg_bound(chan_fd, tsg_id, subctx);
         }
-        let mut ctx = ctx;
         if let Some(ctx) = ctx.as_deref_mut() {
             ctx.record_nvdrv_event(NvdrvCallEvent {
                 op: "ioctl1",
@@ -6030,6 +6573,119 @@ impl NvDrvService {
         nv_response(NvResult::Success)
     }
 
+    fn handle_async_host_ctrl_event_wait(
+        &mut self,
+        ctx: &mut IpcContext<'_>,
+        fd: i32,
+        is_allocation: bool,
+        input: &[u8],
+        out_buf: &mut [u8],
+    ) -> NvResult {
+        let mut reply_buf = load_fixed::<16>(input);
+        let fence_id = get_i32_le(&reply_buf, 0);
+        let threshold = get_u32_le(&reply_buf, 4);
+        let input_val = get_u32_le(&reply_buf, 12);
+        let Ok(id_u32) = u32::try_from(fence_id) else {
+            return NvResult::BadParameter;
+        };
+        let (ev_slot, existing_ev) = {
+            let mut state = self.lock_state();
+            let Some(slot) = state.syncpoints.slot(id_u32) else {
+                return NvResult::BadParameter;
+            };
+            if slot.min_val.wrapping_sub(threshold).cast_signed() >= 0 {
+                put_u32_le(&mut reply_buf, 12, slot.min_val);
+                store_fixed(out_buf, &reply_buf);
+                return NvResult::Success;
+            }
+            let waiting_evs: Vec<KernelObjectHandle> =
+                state.native_waits.iter().map(|w| w.0).collect();
+            let Some(OpenDevice::HostCtrl(ctrl)) = state.open_fds.get_mut(&fd) else {
+                return NvResult::FileNotFound;
+            };
+            let picked = if is_allocation {
+                let is_busy = |entry: &NvCtrlEventSlot| {
+                    entry.kevent.is_some_and(|ev| waiting_evs.contains(&ev))
+                };
+                let same_sp = ctrl
+                    .slots
+                    .iter()
+                    .position(|s| s.registered && s.assigned_syncpt == id_u32 && !is_busy(s));
+                let unreg = ctrl.slots.iter().position(|s| !s.registered);
+                let any_free = ctrl.slots.iter().position(|s| s.registered && !is_busy(s));
+                let idx = same_sp.or(unreg).or(any_free).unwrap_or(0);
+                ctrl.events_mask |= 1u64 << idx;
+                if let Some(entry) = ctrl.slots.get_mut(idx) {
+                    entry.registered = true;
+                    entry.assigned_syncpt = id_u32;
+                }
+                idx
+            } else {
+                let Ok(idx) = usize::try_from(input_val & 0xFFFF) else {
+                    return NvResult::BadParameter;
+                };
+                let Some(entry) = ctrl.slots.get_mut(idx) else {
+                    return NvResult::BadParameter;
+                };
+                if !entry.registered {
+                    return NvResult::BadParameter;
+                }
+                entry.assigned_syncpt = id_u32;
+                idx
+            };
+            let ev = ctrl.slots.get(picked).and_then(|s| s.kevent);
+            (picked, ev)
+        };
+        let key = (fd, u32::try_from(ev_slot).unwrap_or(0));
+        let kevent = if let Some(ev) = existing_ev.or_else(|| self.owned_events.get(&key).copied()) {
+            ev
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    self.owned_events.insert(key, h);
+                    h
+                }
+                Err(_) => return NvResult::InsufficientMemory,
+            }
+        };
+        let _ = ctx.clear_event(kevent);
+        let satisfied_now = {
+            let mut state = self.lock_state();
+            if let Some(OpenDevice::HostCtrl(ctrl)) = state.open_fds.get_mut(&fd)
+                && let Some(entry) = ctrl.slots.get_mut(ev_slot)
+            {
+                entry.kevent = Some(kevent);
+            }
+            state.native_waits.retain(|w| w.0 != kevent);
+            match state.syncpoints.slot(id_u32) {
+                Some(slot) if slot.min_val.wrapping_sub(threshold).cast_signed() >= 0 => {
+                    Some(slot.min_val)
+                }
+                _ => {
+                    state
+                        .native_waits
+                        .push((kevent, id_u32, u64::from(threshold), false));
+                    None
+                }
+            }
+        };
+        if let Some(cur_min) = satisfied_now {
+            let _ = ctx.signal_event(kevent);
+            put_u32_le(&mut reply_buf, 12, cur_min);
+            store_fixed(out_buf, &reply_buf);
+            return NvResult::Success;
+        }
+        let slot_u32 = u32::try_from(ev_slot).unwrap_or(0);
+        let raw_val = if is_allocation {
+            (1u32 << 28) | ((id_u32 & 0xFFF) << 16) | slot_u32
+        } else {
+            (id_u32 << 4) | slot_u32
+        };
+        put_u32_le(&mut reply_buf, 12, raw_val);
+        store_fixed(out_buf, &reply_buf);
+        NvResult::Timeout
+    }
+
     fn handle_query_event(
         &mut self,
         ctx: &mut IpcContext<'_>,
@@ -6043,11 +6699,16 @@ impl NvDrvService {
             return nv_response(NvResult::NotInitialized);
         }
         let native_abi = self.uses_native_abi(Some(ctx));
-        let dev_name = self
-            .lock_state()
-            .open_fds
-            .get(&fd)
-            .map_or("<unknown>", |dev| device_kind(dev).path());
+        let (dev_name, host_ctrl_slot) = {
+            let state = self.lock_state();
+            let dev = state.open_fds.get(&fd);
+            let name = dev.map_or("<unknown>", |d| device_kind(d).path());
+            let ctrl_slot = dev.and_then(|d| match d {
+                OpenDevice::HostCtrl(ctrl) => resolve_host_ctrl_event_slot(ctrl, event_id),
+                _ => None,
+            });
+            (name, ctrl_slot)
+        };
         let signaled = match self
             .lock_state()
             .validate_query_event_with_abi(fd, event_id, native_abi)
@@ -6077,7 +6738,10 @@ impl NvDrvService {
                 return nv_response(nv_err);
             }
         };
-        let key = (fd, event_id);
+        let key_event_id = host_ctrl_slot
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(event_id);
+        let key = (fd, key_event_id);
         let obj_h = if let Some(&existing) = self.owned_events.get(&key) {
             existing
         } else {
@@ -6089,6 +6753,12 @@ impl NvDrvService {
                 Err(rc) => return IpcResponse::err(rc),
             }
         };
+        if let Some(slot_idx) = host_ctrl_slot
+            && let Some(OpenDevice::HostCtrl(ctrl)) = self.lock_state().open_fds.get_mut(&fd)
+            && let Some(entry) = ctrl.slots.get_mut(slot_idx)
+        {
+            entry.kevent = Some(obj_h);
+        }
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: NvResult::Success.to_le_bytes().to_vec(),

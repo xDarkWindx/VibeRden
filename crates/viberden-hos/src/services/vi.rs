@@ -278,6 +278,9 @@ pub struct PresentedFrameInfo {
     pub transform: u32,
     /// Crop rectangle `[left, top, right, bottom]` (`QueueBufferInput + 0x0C..0x1C`).
     pub crop: [i32; 4],
+    /// Optional Host1x acquire syncpoint fence `(syncpoint_id, threshold)` that must finish before
+    /// the framebuffer contents are presented/read back.
+    pub fence: Option<(u32, u32)>,
 }
 
 /// `NATIVE_WINDOW_TRANSFORM_INVERSE_DISPLAY` (`Vibeden` `nvnflinger/window.h:53`).
@@ -1097,6 +1100,14 @@ fn decode_presented_frame_info(
         sticky_transform
     };
     let transform = raw_transform & !TRANSFORM_INVERSE_DISPLAY;
+    let fence = read_u32_le(queue_input, 48).and_then(|num_fences| {
+        if num_fences == 0 {
+            return None;
+        }
+        let id = read_i32_le(queue_input, 52)?;
+        let val = read_u32_le(queue_input, 56)?;
+        u32::try_from(id).ok().map(|sp_id| (sp_id, val))
+    });
 
     Some(PresentedFrameInfo {
         frame_number,
@@ -1109,6 +1120,7 @@ fn decode_presented_frame_info(
         offset,
         transform,
         crop,
+        fence,
     })
 }
 
@@ -5281,6 +5293,7 @@ mod tests {
                     offset: 0x4000,
                     transform: 0x02,
                     crop: [4, 8, 640, 360],
+                    fence: None,
                 },
                 PresentedFrameInfo {
                     frame_number: 2, // session total_queued_frames, NOT binder2's local frame_counter (1)!
@@ -5293,6 +5306,7 @@ mod tests {
                     offset: 0x8000,
                     transform: 0x01,
                     crop: [0, 0, 0, 0],
+                    fence: None,
                 },
             ]
         );

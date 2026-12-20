@@ -161,6 +161,8 @@ const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 const WRITE_LOG_MAX_WRITERS: usize = 4;
 /// Dedicated `HostMemory` writer ID for synchronous Maxwell GPU command execution (`Wave 7`).
 const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
+/// Dedicated `HostMemory` writer ID for the asynchronous GPU puller thread (`gpu_threading=split`).
+const GPU_PULLER_WRITER_ID: WriterId = WriterId::HleService(2);
 /// Maximum concurrent Maxwell GPU channels tracked per session (prevents guest OOM).
 const MAX_GPU_CHANNELS: usize = 64;
 /// Default `sm:` named port session limit.
@@ -193,14 +195,17 @@ const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
 
 type ProducerLandCallback =
-    Box<dyn Fn(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + Sync>;
+    dyn Fn(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + Sync;
+
+type PullerDrainCallback = dyn Fn() + Send + Sync;
 
 /// Dynamic [`ProducerLander`] for [`CliHostMemory`] that fails closed with
 /// [`CoherenceFaultKind::ReadbackFailed`] when no GPU residency backend is attached.
 #[derive(Clone, Default)]
 struct DynamicGpuProducerLander {
-    callback: Arc<Mutex<Option<ProducerLandCallback>>>,
+    callback: Arc<Mutex<Option<Arc<ProducerLandCallback>>>>,
     land_handle: Arc<Mutex<Option<VkMaxwell3dLandHandle>>>,
+    puller_drain: Arc<Mutex<Option<Arc<PullerDrainCallback>>>>,
 }
 
 impl std::fmt::Debug for DynamicGpuProducerLander {
@@ -315,7 +320,7 @@ impl DynamicGpuProducerLander {
     ) {
         let cb_handle = handle.clone();
         if let Ok(mut guard) = self.callback.lock() {
-            *guard = Some(Box::new(move |req| {
+            *guard = Some(Arc::new(move |req| {
                 let Some(host) = host_weak.upgrade() else {
                     return Err(CoherenceFaultKind::ReadbackFailed);
                 };
@@ -355,11 +360,27 @@ impl DynamicGpuProducerLander {
         }
     }
 
+    fn attach_puller_drain(&self, drain: Arc<PullerDrainCallback>) {
+        if let Ok(mut guard) = self.puller_drain.lock() {
+            *guard = Some(drain);
+        }
+    }
+
+    fn run_puller_drain(&self) {
+        let drain = self.puller_drain.lock().ok().and_then(|guard| guard.clone());
+        if let Some(f) = drain {
+            f();
+        }
+    }
+
     fn detach(&self) {
         if let Ok(mut guard) = self.callback.lock() {
             *guard = None;
         }
         if let Ok(mut guard) = self.land_handle.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.puller_drain.lock() {
             *guard = None;
         }
     }
@@ -369,6 +390,7 @@ impl DynamicGpuProducerLander {
     }
 
     fn flush_dirty_surfaces(&self, host: &CliHostMemory) -> Result<(), GpuExecError> {
+        self.run_puller_drain();
         let handle = self.land_handle.lock().ok().and_then(|guard| guard.clone());
         if let Some(handle) = handle
             && handle.dirty_surface_count() > 0
@@ -389,6 +411,7 @@ impl DynamicGpuProducerLander {
         guest_va: GuestVAddr,
         len: usize,
     ) -> Result<(), GpuExecError> {
+        self.run_puller_drain();
         let Some(handle) = self.land_handle.lock().ok().and_then(|guard| guard.clone()) else {
             return Ok(());
         };
@@ -429,11 +452,13 @@ impl DynamicGpuProducerLander {
 
 impl ProducerLander for DynamicGpuProducerLander {
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind> {
-        let guard = self
+        self.run_puller_drain();
+        let cb = self
             .callback
             .lock()
-            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?;
-        let Some(cb) = guard.as_ref() else {
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
+            .clone();
+        let Some(cb) = cb else {
             return Err(CoherenceFaultKind::ReadbackFailed);
         };
         cb(req)
@@ -1077,6 +1102,8 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
     host.register_writer(GPU_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
+    host.register_writer(GPU_PULLER_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
     Ok(host)
 }
 
@@ -1124,6 +1151,8 @@ fn create_host_memory_with_fastmem_and_rewatch(
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
     host.register_writer(GPU_WRITER_ID)
         .map_err(|err| format!("failed to register HleService(1) GPU writer: {err}"))?;
+    host.register_writer(GPU_PULLER_WRITER_ID)
+        .map_err(|err| format!("failed to register HleService(2) GPU puller writer: {err}"))?;
     Ok(host)
 }
 
@@ -1138,6 +1167,8 @@ fn teardown_host_memory(host: &CliHostMemory) -> Result<(), String> {
         .map_err(|err| format!("failed to unregister HleService(0) writer: {err}"))?;
     host.unregister_writer(GPU_WRITER_ID)
         .map_err(|err| format!("failed to unregister HleService(1) GPU writer: {err}"))?;
+    host.unregister_writer(GPU_PULLER_WRITER_ID)
+        .map_err(|err| format!("failed to unregister HleService(2) GPU puller writer: {err}"))?;
     host.begin_shutdown();
     host.drain_and_close();
     Ok(())
@@ -2872,6 +2903,7 @@ type SharedTsgContexts = (
 
 struct CliMaxwellGpuBackend {
     hosts: Vec<Arc<CliHostMemory>>,
+    writer_id: WriterId,
     executors: BTreeMap<i32, Box<MaxwellChannelExecutor>>,
     channel_tsgs: BTreeMap<i32, u32>,
     tsg_shared: BTreeMap<u32, SharedTsgContexts>,
@@ -2883,6 +2915,7 @@ struct CliMaxwellGpuBackend {
     diag: Arc<Mutex<CliGpuExecDiagnostics>>,
     live_control: Option<Arc<LiveControlMetrics>>,
     trace_recorder: Option<SharedLiveTraceRecorder>,
+    nvdrv_state_weak: Option<std::sync::Weak<Mutex<NvDrvState>>>,
     next_work_seq: u64,
 }
 
@@ -3126,6 +3159,7 @@ impl CliMaxwellGpuBackend {
         )));
         Ok(Self {
             hosts,
+            writer_id: GPU_WRITER_ID,
             executors: BTreeMap::new(),
             channel_tsgs: BTreeMap::new(),
             tsg_shared: BTreeMap::new(),
@@ -3137,6 +3171,7 @@ impl CliMaxwellGpuBackend {
             diag,
             live_control,
             trace_recorder,
+            nvdrv_state_weak: None,
             next_work_seq: 0,
         })
     }
@@ -3231,7 +3266,7 @@ impl CliMaxwellGpuBackend {
     ) -> Result<usize, NvResult> {
         let mut guards = Vec::with_capacity(self.hosts.len());
         for host in &self.hosts {
-            let Ok(guard) = host.open_producer_view(GPU_WRITER_ID) else {
+            let Ok(guard) = host.open_producer_view(self.writer_id) else {
                 return Err(NvResult::InvalidState);
             };
             guards.push(guard);
@@ -3447,6 +3482,222 @@ impl NvGpuChannelBackend for CliMaxwellGpuBackend {
     }
 }
 
+enum PullerMsg {
+    Submit(viberden_hos::services::nvdrv::AsyncGpuSubmitJob),
+    ResumeParked(Vec<(i32, OwnedNvGpuAsView, u64)>),
+    BindTsg {
+        channel_fd: i32,
+        tsg_id: Option<u32>,
+        subcontext_id: u32,
+    },
+    CloseChannel {
+        channel_fd: i32,
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Drain {
+        reply: std::sync::mpsc::SyncSender<()>,
+    },
+    Shutdown,
+}
+
+struct AsyncGpuPullerBackend {
+    hosts: Vec<Arc<CliHostMemory>>,
+    tx: Option<std::sync::mpsc::SyncSender<PullerMsg>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    puller_thread_id: std::thread::ThreadId,
+}
+
+impl AsyncGpuPullerBackend {
+    fn spawn(mut inner: CliMaxwellGpuBackend) -> Result<Self, String> {
+        let hosts = inner.hosts.clone();
+        inner.writer_id = GPU_PULLER_WRITER_ID;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<PullerMsg>(64);
+        let thread = std::thread::Builder::new()
+            .name(String::from("viberden-gpu-puller"))
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        PullerMsg::Submit(job) => {
+                            let mut local = SyncpointTable::new();
+                            let res = inner.submit_gpfifo(
+                                job.channel_fd,
+                                &job.entries,
+                                &job.as_view,
+                                &mut local,
+                                job.gpu_time_ns,
+                            );
+                            let parked =
+                                res == NvResult::Success && inner.channel_parked(job.channel_fd);
+                            let notify = if let Ok(mut st) = job.nvdrv_state.lock() {
+                                if res == NvResult::Success {
+                                    st.record_async_submit_outcome(
+                                        job.channel_fd,
+                                        job.channel_syncpoint,
+                                        job.fence_delta,
+                                        &local,
+                                        parked,
+                                    );
+                                } else {
+                                    st.record_async_submit_failure(job.num_entries, res);
+                                }
+                                let n = st.syncpoint_notify();
+                                n.end_in_flight();
+                                Some(n)
+                            } else {
+                                None
+                            };
+                            if let Some(n) = notify {
+                                n.bump_and_notify();
+                            }
+                        }
+                        PullerMsg::ResumeParked(channels) => {
+                            let mut progress = Vec::with_capacity(channels.len());
+                            for (fd, view, time) in &channels {
+                                let mut local = SyncpointTable::new();
+                                let outcome = inner.resume_channel(*fd, view, &mut local, *time);
+                                progress.push((*fd, local, outcome));
+                            }
+                            let mut notify = None;
+                            if let Some(nv_arc) = inner.nvdrv_state_weak.as_ref().and_then(std::sync::Weak::upgrade)
+                                && let Ok(mut st) = nv_arc.lock()
+                            {
+                                for (fd, local, outcome) in progress {
+                                    st.commit_async_resumed_channel(fd, &local, outcome);
+                                }
+                                notify = Some(st.syncpoint_notify());
+                            }
+                            if let Some(n) = notify {
+                                n.bump_and_notify();
+                            }
+                        }
+                        PullerMsg::BindTsg {
+                            channel_fd,
+                            tsg_id,
+                            subcontext_id,
+                        } => {
+                            inner.on_channel_tsg_bound(channel_fd, tsg_id, subcontext_id);
+                        }
+                        PullerMsg::CloseChannel { channel_fd, reply } => {
+                            inner.on_channel_close(channel_fd);
+                            let _ = reply.send(());
+                        }
+                        PullerMsg::Drain { reply } => {
+                            let _ = reply.send(());
+                        }
+                        PullerMsg::Shutdown => break,
+                    }
+                }
+                drop(inner);
+            })
+            .map_err(|err| format!("failed to spawn viberden-gpu-puller thread: {err}"))?;
+        let puller_thread_id = thread.thread().id();
+        Ok(Self {
+            hosts,
+            tx: Some(tx),
+            thread: Some(thread),
+            puller_thread_id,
+        })
+    }
+
+    fn puller_thread_id(&self) -> std::thread::ThreadId {
+        self.puller_thread_id
+    }
+}
+
+impl Drop for AsyncGpuPullerBackend {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(PullerMsg::Shutdown);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl NvGpuChannelBackend for AsyncGpuPullerBackend {
+    fn is_async(&self) -> bool {
+        true
+    }
+
+    fn enqueue_async_submit(
+        &mut self,
+        job: viberden_hos::services::nvdrv::AsyncGpuSubmitJob,
+    ) -> NvResult {
+        let Some(ref tx) = self.tx else {
+            return NvResult::InvalidState;
+        };
+        if tx.send(PullerMsg::Submit(job)).is_ok() {
+            NvResult::Success
+        } else {
+            NvResult::InvalidState
+        }
+    }
+
+    fn drain_pending(&mut self) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(PullerMsg::Drain { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    fn kick_resume_parked(&mut self, channels: Vec<(i32, OwnedNvGpuAsView, u64)>) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(PullerMsg::ResumeParked(channels));
+        }
+    }
+
+    fn submit_gpfifo(
+        &mut self,
+        _channel_fd: i32,
+        _entries: &[u64],
+        _as_space: &OwnedNvGpuAsView,
+        _syncpoints: &mut SyncpointTable,
+        _gpu_time_ns: u64,
+    ) -> NvResult {
+        NvResult::InvalidState
+    }
+
+    fn read_guest_bytes(&mut self, va: GuestVAddr, dst: &mut [u8]) -> Result<(), NvResult> {
+        let primary = self.hosts.first().ok_or(NvResult::InvalidState)?;
+        let mut guard = primary
+            .open_producer_view(GPU_WRITER_ID)
+            .map_err(|_| NvResult::InvalidState)?;
+        guard
+            .read_bytes(va, dst)
+            .map_err(|_| NvResult::InvalidAddress)
+    }
+
+    fn on_channel_close(&mut self, channel_fd: i32) {
+        let Some(ref tx) = self.tx else {
+            return;
+        };
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if tx
+            .send(PullerMsg::CloseChannel {
+                channel_fd,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    fn on_channel_tsg_bound(&mut self, channel_fd: i32, tsg_id: Option<u32>, subcontext_id: u32) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(PullerMsg::BindTsg {
+                channel_fd,
+                tsg_id,
+                subcontext_id,
+            });
+        }
+    }
+}
+
 /// Attaches a [`CliMaxwellGpuBackend`] to `nvdrv_state` for synchronous Maxwell I2M, DMA,
 /// Fermi 2D, and lazy Vulkan 1.3 Maxwell 3D execution, returning its shared execution diagnostics.
 #[expect(
@@ -3474,7 +3725,8 @@ fn attach_maxwell_gpu_backend_with_options(
     ),
     String,
 > {
-    let backend = CliMaxwellGpuBackend::new_with_options(
+    let hosts_for_drain = hosts.clone();
+    let mut backend = CliMaxwellGpuBackend::new_with_options(
         hosts,
         policies.clone(),
         vk_validation,
@@ -3490,20 +3742,42 @@ fn attach_maxwell_gpu_backend_with_options(
     )?;
     let diag = backend.diagnostics();
     let present_handle = backend.present_handle();
+    let split_puller = policies.mode_name(viberden_policy::PolicyId::GpuThreading) == "split";
+    let boxed: Box<dyn NvGpuChannelBackend> = if split_puller {
+        backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
+        let async_backend = AsyncGpuPullerBackend::spawn(backend)?;
+        let puller_tid = async_backend.puller_thread_id();
+        let nv_weak = Arc::downgrade(nvdrv_state);
+        let drain_cb: Arc<PullerDrainCallback> = Arc::new(move || {
+            if std::thread::current().id() == puller_tid {
+                return;
+            }
+            if let Some(nv_arc) = nv_weak.upgrade() {
+                viberden_hos::services::nvdrv::drain_gpu_backend(&nv_arc);
+            }
+        });
+        for host in &hosts_for_drain {
+            host.lander().attach_puller_drain(Arc::clone(&drain_cb));
+        }
+        Box::new(async_backend)
+    } else {
+        Box::new(backend)
+    };
     let mut guard = nvdrv_state
         .lock()
         .map_err(|_| String::from("nvdrv_state mutex poisoned while attaching GPU backend"))?;
-    guard.attach_gpu_backend(Box::new(backend));
+    guard.attach_gpu_backend(boxed);
     Ok((diag, present_handle))
 }
 
-/// Detaches the GPU backend from `nvdrv_state` so [`CliMaxwellGpuBackend::drop`] flushes the
-/// Vulkan worker, persists any `VkPipelineCache`, and syncs teardown counters into `gpu_diag`
-/// before the final diagnostic snapshot is read (`[B1]`).
+/// Detaches the GPU backend from `nvdrv_state` so its `Drop` runs strictly outside
+/// `Mutex<NvDrvState>` (required when `gpu_threading=split` joins the puller thread).
 fn detach_gpu_backend_from_nvdrv(nvdrv_state: &Arc<Mutex<NvDrvState>>) {
-    if let Ok(mut guard) = nvdrv_state.lock() {
-        guard.detach_gpu_backend();
-    }
+    let backend = nvdrv_state
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take_gpu_backend());
+    drop(backend);
 }
 
 #[cfg(test)]
@@ -9169,7 +9443,7 @@ pub(crate) fn resolve_run_config(
     if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
         merge_policy_layer(
             &mut merged,
-            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned",
+            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split",
             "--perf-preset",
         )?;
     }
@@ -9266,6 +9540,7 @@ pub(crate) fn resolve_run_config(
             | PolicyId::ReadbackEager
             | PolicyId::FastmemFaultSite
             | PolicyId::PageRewatch => true,
+            PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             _ => selected == default,
         };
         if !supported {
@@ -11536,7 +11811,19 @@ fn install_vi_present_hook(
                 live.rdc_capture.on_guest_present();
                 live.steps.load(Ordering::Relaxed)
             });
-            // Snapshot `gpu_diag` and drop its lock BEFORE reading guest memory or locking `input_cb`.
+            // Snapshot `gpu_diag` and drop its lock BEFORE waiting on GPU or reading guest memory.
+            if direct_present.is_some() || stream_frames || trace_cb.is_some() {
+                if let Some((sp_id, sp_val)) = info.fence {
+                    let _ = viberden_hos::services::nvdrv::wait_syncpoint_blocking(
+                        &nvdrv_cb,
+                        sp_id,
+                        sp_val,
+                        Some(std::time::Duration::from_secs(5)),
+                    );
+                } else {
+                    viberden_hos::services::nvdrv::drain_gpu_backend(&nvdrv_cb);
+                }
+            }
             let (total_draws, total_clears) =
                 diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
             if let Some(rec_arc) = &trace_cb {
@@ -15958,7 +16245,7 @@ mod tests {
             "cpu_backend=dynarmic-fast",
             "cpu_backend=dynarmic-arm64",
             "cpu_backend=verify-fast",
-            "gpu_threading=split",
+            "gpu_threading=verify",
             "read_trap=verify",
             "present_filter=lanczos",
         ] {
@@ -21985,6 +22272,7 @@ mod tests {
             offset,
             transform: 0,
             crop: [0; 4],
+            fence: None,
         };
         let tiled_u32 = u32::try_from(
             crate::frame_stream::presented_frame_tiled_size(probe_info(valid_handle, 0)).unwrap(),
@@ -24285,6 +24573,7 @@ mod tests {
                 offset: 0,
                 transform: crate::frame_stream::TRANSFORM_FLIP_H,
                 crop: [0, 0, 0, 0],
+                fence: None,
             },
             viberden_gpu_core::SurfaceBacking::GuestPhysical {
                 paddr: viberden_types::GuestPAddr::new(0x1000),
@@ -25042,6 +25331,7 @@ mod tests {
             offset: 0,
             transform: 0,
             crop: [0; 4],
+            fence: None,
         };
         super::record_vi_present_for_trace(&host, &nvdrv_state, bad_info, &recorder);
         assert_eq!(
@@ -29231,6 +29521,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: 1,
             offset: 0,
+            fence: None,
         };
         assert!(super::is_full_frame_crop(info));
         info.crop = [0, 0, 16, 8];
@@ -29318,6 +29609,7 @@ mod tests {
             crop: [0, 0, 0, 0],
             buffer_handle: handle1,
             offset: 0,
+            fence: None,
         };
         let tiled_size = crate::frame_stream::presented_frame_tiled_size(fb_info).unwrap();
         let expected_va = booted.kernel.page_table().alias_region().start;

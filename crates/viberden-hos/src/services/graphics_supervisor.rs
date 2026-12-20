@@ -1907,6 +1907,7 @@ impl GraphicsSupervisor {
             }
             reg.gpu_mappings.swap_remove(pos);
             drop(reg);
+            crate::services::nvdrv::drain_gpu_backend(&self.nvdrv_state);
             if let Ok(mut nv) = self.nvdrv_state.lock()
                 && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
             {
@@ -1914,6 +1915,7 @@ impl GraphicsSupervisor {
             }
             return IpcResponse::err(ResultCode::KERNEL_NOT_FOUND);
         }
+        crate::services::nvdrv::drain_gpu_backend(&self.nvdrv_state);
         if let Ok(mut nv) = self.nvdrv_state.lock()
             && nv.as_unmap_native_4k(target_fd, addr, size) == NvResult::Success
         {
@@ -3529,6 +3531,7 @@ impl Vi2Session {
         } else {
             PIXEL_FORMAT_RGBA8888
         };
+        let fence_opt = (fence_id != u32::MAX).then_some((fence_id, fence_value));
         let info = PresentedFrameInfo {
             frame_number: 0,
             width: image_width,
@@ -3545,11 +3548,11 @@ impl Vi2Session {
                 i32::try_from(present_width).unwrap_or(i32::MAX),
                 i32::try_from(present_height).unwrap_or(i32::MAX),
             ],
+            fence: fence_opt,
         };
         if let Ok(mut vi) = self.vi_state.lock() {
             let _ = vi.present_native_frame(info);
         }
-        let fence_opt = (fence_id != u32::MAX).then_some((fence_id, fence_value));
         let now_tick = ctx.system_tick();
         let vsync_ticks = u64::from(ctx.cntfrq_hz())
             .checked_div(refresh_hz)
@@ -4851,18 +4854,20 @@ impl GpuWorker {
                 rc = ResultCode::KERNEL_NOT_FOUND;
                 if let Some(i) = pos
                     && let Some(mapping) = self.mappings.get(i).copied()
-                    && let (Ok(as_fd), Ok(reg)) =
-                        (i32::try_from(mapping.as_id), self.registry.lock())
-                    && let Ok(mut nv) = reg.nvdrv_state.lock()
+                    && let Ok(as_fd) = i32::try_from(mapping.as_id)
+                    && let Some(nv_arc) = self.registry.lock().ok().map(|reg| Arc::clone(&reg.nvdrv_state))
                 {
-                    if nv.as_unmap_native_4k(as_fd, mapping.address, mapping.size)
-                        == NvResult::Success
-                    {
-                        unmapped = mapping.size;
-                        self.mappings.remove(i);
-                        rc = ResultCode::SUCCESS;
-                    } else {
-                        rc = ResultCode::KERNEL_INVALID_STATE;
+                    crate::services::nvdrv::drain_gpu_backend(&nv_arc);
+                    if let Ok(mut nv) = nv_arc.lock() {
+                        if nv.as_unmap_native_4k(as_fd, mapping.address, mapping.size)
+                            == NvResult::Success
+                        {
+                            unmapped = mapping.size;
+                            self.mappings.remove(i);
+                            rc = ResultCode::SUCCESS;
+                        } else {
+                            rc = ResultCode::KERNEL_INVALID_STATE;
+                        }
                     }
                 }
             }
@@ -5063,16 +5068,17 @@ impl ServiceHandler for GpuWorker {
     }
 
     fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
-        if let Ok(reg) = self.registry.lock()
-            && let Ok(mut nv) = reg.nvdrv_state.lock()
-        {
-            for m in self.mappings.drain(..) {
-                if let Ok(as_fd) = i32::try_from(m.as_id) {
-                    let _ = nv.as_unmap_native_4k(as_fd, m.address, m.size);
+        if let Some(nv_arc) = self.registry.lock().ok().map(|reg| Arc::clone(&reg.nvdrv_state)) {
+            crate::services::nvdrv::drain_gpu_backend(&nv_arc);
+            if let Ok(mut nv) = nv_arc.lock() {
+                for m in self.mappings.drain(..) {
+                    if let Ok(as_fd) = i32::try_from(m.as_id) {
+                        let _ = nv.as_unmap_native_4k(as_fd, m.address, m.size);
+                    }
                 }
-            }
-            for id in self.memory.drain(..) {
-                let _ = nv.nvmap_mut().free_handle(id);
+                for id in self.memory.drain(..) {
+                    let _ = nv.nvmap_mut().free_handle(id);
+                }
             }
         }
     }

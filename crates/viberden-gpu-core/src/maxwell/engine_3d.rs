@@ -1622,19 +1622,31 @@ impl Maxwell3dEngine {
             maxwell3d_reg::VIEWPORT_CLIP_CONTROL,
             Maxwell3dViewportClipControl::DEFAULT_RAW,
         );
-        regs.set_reset_default(
-            maxwell3d_reg::VIEWPORT_BASE.wrapping_add(3),
-            1.0_f32.to_bits(),
-        );
+        for vp in 0u16..16 {
+            regs.set_reset_default(
+                maxwell3d_reg::VIEWPORT_BASE
+                    .wrapping_add(vp.wrapping_mul(4))
+                    .wrapping_add(3),
+                1.0_f32.to_bits(),
+            );
+            regs.set_reset_default(
+                maxwell3d_reg::VIEWPORT_TRANSFORM_BASE
+                    .wrapping_add(vp.wrapping_mul(8))
+                    .wrapping_add(6),
+                0x6420, // +X, +Y, +Z, +W identity swizzle
+            );
+        }
         regs.set_reset_default(maxwell3d_reg::DEPTH_MODE, 1); // ZeroToOne
-        regs.set_reset_default(
-            maxwell3d_reg::VIEWPORT_TRANSFORM_BASE.wrapping_add(6),
-            0x6420, // +X, +Y, +Z, +W identity swizzle
-        );
+        regs.set_reset_default(maxwell3d_reg::DEPTH_TEST_FUNC, 0x207); // Always_GL
         regs.set_reset_default(
             maxwell3d_reg::DEPTH_BOUNDS_BASE.wrapping_add(1),
             1.0_f32.to_bits(),
         );
+        // Hardware/NVN power-on default: all RGBA channels enabled on all 8 render targets
+        // (`Vibeden maxwell_3d.cpp:265-272`). Guests like Sonic Mania rely on this default.
+        for rt in 0u16..8 {
+            regs.set_reset_default(maxwell3d_reg::COLOR_MASK_BASE.wrapping_add(rt), 0x1111);
+        }
         regs.set_reset_default(maxwell3d_reg::FRAMEBUFFER_SRGB, 1);
         regs.set_reset_default(maxwell3d_reg::POINT_SIZE, 1.0_f32.to_bits());
         regs.set_reset_default(maxwell3d_reg::GL_FRONT_FACE, 0x0900);
@@ -8790,6 +8802,39 @@ mod tests {
                 ..
             }) if !state.is_ampere_shader && index_buffer.len() == ByteLen::new(24)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn color_mask_depth_func_and_viewport_power_on_defaults() -> Result<(), MaxwellFrontError> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 3, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.last().map(|o| &o.kind) else {
+            panic!("expected DrawArrays op");
+        };
+        assert_eq!(state.blend_state.color_write_mask, 0x0F);
+        for rt in 0..8 {
+            assert_eq!(state.blend_states[rt].color_write_mask, 0x0F);
+        }
+        assert_eq!(state.depth_state.compare_func, 0x0207);
+        for vp in 0u16..16 {
+            assert_eq!(
+                eng.regs
+                    .read(maxwell3d_reg::VIEWPORT_BASE.wrapping_add(vp * 4).wrapping_add(3)),
+                1.0_f32.to_bits()
+            );
+            assert_eq!(
+                eng.regs.read(
+                    maxwell3d_reg::VIEWPORT_TRANSFORM_BASE
+                        .wrapping_add(vp * 8)
+                        .wrapping_add(6)
+                ),
+                0x6420
+            );
+        }
         Ok(())
     }
 

@@ -287,22 +287,7 @@ impl AmpereLowerCtx<'_> {
         insn: &AmpereInsn,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
-        let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
-        let a = extract_source(insn, 0, false, false)?;
-        let b = extract_source(insn, 1, false, false)?;
-        let c = extract_source(insn, 2, false, false)?;
-        let signed = insn.bits(73, 1) != 0;
-        let op_a = self.eval_operand_u32(a, insn.offset)?;
-        let op_b = self.eval_operand_u32(b, insn.offset)?;
-        let op_c = self.eval_operand_u32(c, insn.offset)?;
-        let hi = if signed {
-            self.emit(Some(IrType::U32), Inst::SMulHi(op_a, op_b))
-        } else {
-            self.emit(Some(IrType::U32), Inst::UMulHi(op_a, op_b))
-        };
-        let res = self.emit(Some(IrType::U32), Inst::IAdd(hi, op_c));
-        self.write_u32(dst, res, guard);
-        Ok(())
+        self.lower_imad_wide_or_hi(insn, false, false, guard)
     }
 
     pub(super) fn lower_imad_wide(
@@ -311,9 +296,23 @@ impl AmpereLowerCtx<'_> {
         uniform: bool,
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
+        self.lower_imad_wide_or_hi(insn, uniform, true, guard)
+    }
+
+    /// Lowers Ampere `IMAD.WIDE` (`0x025`/`0x0A5`, writes 64-bit `dst:dst+1`) and `IMAD.HI`
+    /// (`0x027`, writes high 32-bit `dst`). Both add a 64-bit addend `c_lo:c_hi` to the 64-bit
+    /// product `a * b` and optionally emit the 65-bit carry-out predicate at bits `81..84`.
+    fn lower_imad_wide_or_hi(
+        &mut self,
+        insn: &AmpereInsn,
+        uniform: bool,
+        wide: bool,
+        guard: Option<ValueId>,
+    ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, if uniform { 6 } else { 8 })).unwrap_or(255);
+        let zero_reg = if uniform { UREG_URZ } else { REG_RZ };
         let limit = if uniform { 62u8 } else { 254u8 };
-        if !dst.is_multiple_of(2) || dst >= limit {
+        if wide && dst != zero_reg && (!dst.is_multiple_of(2) || dst >= limit) {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,
                 detail: "Ampere IMAD.WIDE unaligned destination register pair",
@@ -323,23 +322,33 @@ impl AmpereLowerCtx<'_> {
         let b = extract_source(insn, 1, uniform, true)?;
         let c = extract_source(insn, 2, uniform, true)?;
         let signed = insn.bits(73, 1) != 0;
+        let carry_out = u8::try_from(insn.bits(81, 3)).unwrap_or(PRED_PT);
         let op_a = self.eval_operand_u32(a, insn.offset)?;
         let op_b = self.eval_operand_u32(b, insn.offset)?;
         let c_lo = self.eval_operand_u32(c, insn.offset)?;
         let c_hi = match c.kind {
             OperandKind::Reg(r) if r == REG_RZ => self.const_u32(0),
             OperandKind::Ureg(ur) if ur == UREG_URZ => self.const_u32(0),
-            OperandKind::Reg(r) if r.is_multiple_of(2) && r < 254 => self.read_u32(r.saturating_add(1)),
+            OperandKind::Reg(r) if r.is_multiple_of(2) && r < 254 => {
+                self.read_u32(r.saturating_add(1))
+            }
             OperandKind::Ureg(ur) if ur.is_multiple_of(2) && ur < 62 => {
                 self.read_ur(ur.saturating_add(1))
             }
             OperandKind::Cbuf { bank, byte_offset } => {
                 self.read_cbuf_u32(bank, byte_offset.saturating_add(4), insn.offset)?
             }
+            OperandKind::Imm(v) => {
+                self.const_u32(if signed && v.cast_signed() < 0 { u32::MAX } else { 0 })
+            }
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: insn.offset,
-                    detail: "Ampere IMAD.WIDE unsupported 64-bit addend",
+                    detail: if wide {
+                        "Ampere IMAD.WIDE unsupported 64-bit addend"
+                    } else {
+                        "Ampere IMAD.HI unsupported 64-bit addend"
+                    },
                 });
             }
         };
@@ -349,29 +358,52 @@ impl AmpereLowerCtx<'_> {
         } else {
             self.emit(Some(IrType::U32), Inst::UMulHi(op_a, op_b))
         };
-        let (sum_lo, carry) = self.u32_add_with_carry(prod_lo, c_lo);
-        let hi_base = self.emit(Some(IrType::U32), Inst::IAdd(prod_hi, c_hi));
-        let sum_hi = self.emit(Some(IrType::U32), Inst::IAdd(hi_base, carry));
+        let (sum_lo, carry_lo) = self.u32_add_with_carry(prod_lo, c_lo);
+        let (hi_base, carry_hi1) = self.u32_add_with_carry(prod_hi, c_hi);
+        let (sum_hi, carry_hi2) = self.u32_add_with_carry(hi_base, carry_lo);
 
-        let lo_orig = self.operand_origin(c).map(|o| {
-            let (bank, byte_offset) = o.base();
-            CbufOrigin::Based { bank, byte_offset }
-        });
-        let hi_orig = match c.kind {
-            OperandKind::Cbuf { bank, byte_offset } if byte_offset.is_multiple_of(4) => {
-                Some(CbufOrigin::Exact {
-                    bank,
-                    byte_offset: byte_offset.saturating_add(4),
-                })
+        if wide {
+            if dst != zero_reg {
+                let lo_orig = self.operand_origin(c).map(|o| {
+                    let (bank, byte_offset) = o.base();
+                    CbufOrigin::Based { bank, byte_offset }
+                });
+                let hi_orig = match c.kind {
+                    OperandKind::Cbuf { bank, byte_offset } if byte_offset.is_multiple_of(4) => {
+                        Some(CbufOrigin::Exact {
+                            bank,
+                            byte_offset: byte_offset.saturating_add(4),
+                        })
+                    }
+                    OperandKind::Reg(r) if r < 254 => {
+                        self.reg_origins.get(&r.saturating_add(1)).copied()
+                    }
+                    OperandKind::Ureg(ur) if ur < 62 => {
+                        self.ureg_origins.get(&ur.saturating_add(1)).copied()
+                    }
+                    _ => None,
+                };
+                self.write_dst_with_origin(dst, sum_lo, uniform, guard, lo_orig);
+                self.write_dst_with_origin(dst.saturating_add(1), sum_hi, uniform, guard, hi_orig);
             }
-            OperandKind::Reg(r) if r < 254 => self.reg_origins.get(&r.saturating_add(1)).copied(),
-            OperandKind::Ureg(ur) if ur < 62 => {
-                self.ureg_origins.get(&ur.saturating_add(1)).copied()
-            }
-            _ => None,
-        };
-        self.write_dst_with_origin(dst, sum_lo, uniform, guard, lo_orig);
-        self.write_dst_with_origin(dst.saturating_add(1), sum_hi, uniform, guard, hi_orig);
+        } else {
+            self.write_dst(dst, sum_hi, uniform, guard);
+        }
+
+        if carry_out != PRED_PT {
+            let carry_total = self.emit(Some(IrType::U32), Inst::BitOr(carry_hi1, carry_hi2));
+            let zero = self.const_u32(0);
+            let has_c = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Ne,
+                    signed: false,
+                    lhs: carry_total,
+                    rhs: zero,
+                },
+            );
+            self.write_pred_dp(carry_out, has_c, uniform, guard);
+        }
         Ok(())
     }
 
@@ -498,6 +530,9 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let a = extract_source(insn, 0, uniform, false)?;
         let b = extract_source(insn, 1, uniform, false)?;
+        let low_idx = u8::try_from(insn.bits(68, 3)).unwrap_or(PRED_PT);
+        let low_neg = insn.bits(71, 1) != 0;
+        let extended = insn.bits(72, 1) != 0;
         let signed = insn.bits(73, 1) != 0;
         let set_op = insn.bits(74, 2);
         let compare = insn.bits(76, 3);
@@ -507,7 +542,39 @@ impl AmpereLowerCtx<'_> {
         let accum_neg = insn.bits(90, 1) != 0;
         let op_a = self.eval_operand_u32(a, insn.offset)?;
         let op_b = self.eval_operand_u32(b, insn.offset)?;
-        let cmp = self.emit_int_compare(op_a, op_b, compare, signed);
+        let cmp = if extended {
+            // Extended 64-bit integer comparison (`.EX`, bit 72) chains the low-word comparison
+            // predicate at bits 68..71 into the high-word compare: EQ/NE combine directly, while
+            // ordered compares (LT/LE -> `<`, GT/GE -> `>`) tie-break on `low_pred` when high
+            // words are equal.
+            let low_pred = self.read_pred_dp(low_idx, low_neg, uniform);
+            match compare & 0x7 {
+                0 => self.const_bool(false),
+                2 => {
+                    let hi_eq = self.emit_int_compare(op_a, op_b, 2, signed);
+                    self.emit(Some(IrType::U1), Inst::LogicalAnd(hi_eq, low_pred))
+                }
+                5 => {
+                    let hi_ne = self.emit_int_compare(op_a, op_b, 5, signed);
+                    self.emit(Some(IrType::U1), Inst::LogicalOr(hi_ne, low_pred))
+                }
+                1 | 3 => {
+                    let hi_lt = self.emit_int_compare(op_a, op_b, 1, signed);
+                    let hi_eq = self.emit_int_compare(op_a, op_b, 2, signed);
+                    let tie = self.emit(Some(IrType::U1), Inst::LogicalAnd(hi_eq, low_pred));
+                    self.emit(Some(IrType::U1), Inst::LogicalOr(hi_lt, tie))
+                }
+                4 | 6 => {
+                    let hi_gt = self.emit_int_compare(op_a, op_b, 4, signed);
+                    let hi_eq = self.emit_int_compare(op_a, op_b, 2, signed);
+                    let tie = self.emit(Some(IrType::U1), Inst::LogicalAnd(hi_eq, low_pred));
+                    self.emit(Some(IrType::U1), Inst::LogicalOr(hi_gt, tie))
+                }
+                _ => self.const_bool(true),
+            }
+        } else {
+            self.emit_int_compare(op_a, op_b, compare, signed)
+        };
         let not_cmp = self.emit(Some(IrType::U1), Inst::LogicalNot(cmp));
         let accum = self.read_pred_dp(accum_idx, accum_neg, uniform);
         let res_a = self.combine_predicates(cmp, accum, set_op, insn.offset)?;

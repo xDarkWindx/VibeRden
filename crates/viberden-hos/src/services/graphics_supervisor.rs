@@ -2688,6 +2688,7 @@ pub(crate) fn ready_native_waits(nv: &mut NvDrvState) -> Vec<KernelObjectHandle>
         }
     });
     nv.native_waits = waits;
+    nv.sync_native_waits_count();
     ready
 }
 /// Switch 2 TIPC `am::ISyncpointSupervisor` backed by `NvDrvState::syncpoints`.
@@ -2710,6 +2711,7 @@ impl SyncpointSupervisor {
     fn cancel(&self, event: KernelObjectHandle) {
         if let Ok(mut nv) = self.nvdrv_state.lock() {
             nv.native_waits.retain(|w| w.0 != event);
+            nv.sync_native_waits_count();
         }
     }
 }
@@ -2890,6 +2892,7 @@ impl ServiceHandler for SyncpointSupervisor {
                     return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
                 };
                 nv.native_waits.push((ev, id, threshold, wide));
+                nv.sync_native_waits_count();
                 IpcResponse::ok()
             }
             202 => {

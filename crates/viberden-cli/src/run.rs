@@ -3329,8 +3329,25 @@ impl CliMaxwellGpuBackend {
             }
         };
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let flush_res = self.sink_3d.flush_pending_async_msgs();
         match outcome {
             Ok((stats, completed)) => {
+                if let Err(err) = flush_res {
+                    let label = format_gpu_exec_error_label(
+                        &err,
+                        self.sink_3d.last_vk_error(),
+                        self.sink_compute.last_vk_error(),
+                        self.sink_2d.last_vk_error(),
+                    );
+                    if let Ok(mut d) = self.diag.lock() {
+                        d.record_err(label);
+                        d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
+                    }
+                    if let Some(live) = &self.live_control {
+                        live.record_gpu_device_error();
+                    }
+                    return Err(map_gpu_exec_error(err));
+                }
                 if let Ok(mut d) = self.diag.lock() {
                     d.perf_timing.gpfifo_ns = d.perf_timing.gpfifo_ns.saturating_add(gpfifo_ns);
                     d.perf_timing.gpfifo_calls = d.perf_timing.gpfifo_calls.saturating_add(1);

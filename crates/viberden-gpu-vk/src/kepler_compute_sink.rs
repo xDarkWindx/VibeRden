@@ -4139,7 +4139,7 @@ pub struct VkKeplerComputeSink {
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     translation_cache:
-        FxHashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, CachedComputeTranslation)>,
+        FxHashMap<ComputeTranslateCacheKey, (u64, Arc<[u8]>, CachedComputeTranslation)>,
     translation_cache_seq: u64,
     translation_cache_hits: u64,
     translation_cache_misses: u64,
@@ -4384,20 +4384,30 @@ error={err_msg}
         &mut self,
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(Vec<u8>, ShaderIsa, CachedComputeTranslation, Vec<(ShaderStage, u32, Vec<u8>)>), GpuExecError> {
+        timers_enabled: bool,
+    ) -> Result<
+        (
+            Arc<[u8]>,
+            u64,
+            ShaderIsa,
+            CachedComputeTranslation,
+            Vec<(ShaderStage, u32, Vec<u8>)>,
+        ),
+        GpuExecError,
+    > {
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
         } else {
             ShaderIsa::Maxwell
         };
-        let t_sh = std::time::Instant::now();
-        let (code_arc, has_brx) = self.shader_bytecode_cache.fetch_compute(
+        let t_sh = timers_enabled.then(std::time::Instant::now);
+        let (code_arc, has_brx, cached_hash) = self.shader_bytecode_cache.fetch_compute(
             snapshot.program_address,
             snapshot.is_ampere_shader,
             bus,
         )?;
-        let code_owned: Option<Vec<u8>> = if snapshot.is_ampere_shader && has_brx {
+        let (final_arc, code_hash): (Arc<[u8]>, u64) = if snapshot.is_ampere_shader && has_brx {
             let mut buf = code_arc.to_vec();
             viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
                 let cb = usize::try_from(bank)
@@ -4422,17 +4432,28 @@ error={err_msg}
                 bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
                 Ok(u32::from_le_bytes(buf))
             })?;
-            Some(buf)
+            let h = crate::maxwell_3d::fnv1a_64(&buf);
+            (Arc::from(buf), h)
         } else {
-            None
+            (code_arc, cached_hash)
         };
-        let code_slice: &[u8] = code_owned.as_deref().unwrap_or(&code_arc);
-        let tr = self.translate_compute_cached(&snapshot.qmd, code_slice, isa)?;
-        self.perf.shader_ns = self
-            .perf
-            .shader_ns
-            .saturating_add(u64::try_from(t_sh.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let t_cb = std::time::Instant::now();
+        let tr = self.translate_compute_cached_with_arc_and_hash(
+            &snapshot.qmd,
+            &final_arc,
+            Some(&final_arc),
+            Some(code_hash),
+            isa,
+            0,
+            0,
+            0,
+        )?;
+        if let Some(t) = t_sh {
+            self.perf.shader_ns = self
+                .perf
+                .shader_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        let t_cb = timers_enabled.then(std::time::Instant::now);
         let cbufs = fetch_compute_cbufs_with_counter(
             &tr.resources,
             snapshot.bindless_cb_slot,
@@ -4440,23 +4461,34 @@ error={err_msg}
             bus,
             Some(&mut self.zero_cbuf_bindings),
         )?;
-        self.perf.cbuf_ns = self
-            .perf
-            .cbuf_ns
-            .saturating_add(u64::try_from(t_cb.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        let code_vec = code_owned.unwrap_or_else(|| code_arc.to_vec());
-        Ok((code_vec, isa, tr, cbufs))
+        if let Some(t) = t_cb {
+            self.perf.cbuf_ns = self
+                .perf
+                .cbuf_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        Ok((final_arc, code_hash, isa, tr, cbufs))
     }
 
     pub(crate) fn retranslate_for_resident(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
-        code: &[u8],
+        code: &Arc<[u8]>,
+        code_hash: u64,
         isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
-        self.translate_compute_cached_with_tex_masks(qmd, code, isa, uint_tex_mask, sint_tex_mask, 0)
+        self.translate_compute_cached_with_arc_and_hash(
+            qmd,
+            code,
+            Some(code),
+            Some(code_hash),
+            isa,
+            uint_tex_mask,
+            sint_tex_mask,
+            0,
+        )
     }
 
     pub(crate) fn record_resident_dispatch_ok(&mut self, probed_bytes: u64) {
@@ -4531,6 +4563,7 @@ error={err_msg}
         self.last_vk_error.as_deref()
     }
 
+    #[cfg(test)]
     fn translate_compute_cached(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -4549,11 +4582,38 @@ error={err_msg}
         sint_tex_mask: u128,
         sampled_buffer_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
+        self.translate_compute_cached_with_arc_and_hash(
+            qmd,
+            code,
+            None,
+            None,
+            isa,
+            uint_tex_mask,
+            sint_tex_mask,
+            sampled_buffer_tex_mask,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "supports zero-copy Arc<[u8]> pointer equality and precomputed FNV-1a bytecode hash"
+    )]
+    fn translate_compute_cached_with_arc_and_hash(
+        &mut self,
+        qmd: &viberden_gpu_core::QmdDescriptor,
+        code: &[u8],
+        code_arc: Option<&Arc<[u8]>>,
+        precomputed_hash: Option<u64>,
+        isa: ShaderIsa,
+        uint_tex_mask: u128,
+        sint_tex_mask: u128,
+        sampled_buffer_tex_mask: u128,
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
             .saturating_add(u64::from(qmd.shader_local_memory_high_size));
         let key = ComputeTranslateCacheKey {
             isa,
-            code_hash: crate::maxwell_3d::fnv1a_64(code),
+            code_hash: precomputed_hash.unwrap_or_else(|| crate::maxwell_3d::fnv1a_64(code)),
             code_len: code.len(),
             caps_bits: pack_compute_caps_bits(&self.translate_config.device_caps),
             local_size: qmd.cta_thread_dim,
@@ -4566,7 +4626,8 @@ error={err_msg}
         self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
         let seq = self.translation_cache_seq;
         if let Some((last_used, cached_code, cached)) = self.translation_cache.get_mut(&key)
-            && cached_code.as_slice() == code
+            && (code_arc.is_some_and(|a| Arc::ptr_eq(a, cached_code))
+                || cached_code.as_ref() == code)
         {
             *last_used = seq;
             self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
@@ -4647,8 +4708,9 @@ error={err_msg}
             spirv_hash,
             resources: Arc::new(tr.resources),
         };
+        let stored_code = code_arc.map_or_else(|| Arc::from(code), Arc::clone);
         self.translation_cache
-            .insert(key, (seq, code.to_vec(), cached.clone()));
+            .insert(key, (seq, stored_code, cached.clone()));
         Ok(cached)
     }
 
@@ -4822,12 +4884,12 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             ShaderIsa::Maxwell
         };
         let t_sh = std::time::Instant::now();
-        let (code_arc, has_brx) = self.shader_bytecode_cache.fetch_compute(
+        let (code_arc, has_brx, cached_hash) = self.shader_bytecode_cache.fetch_compute(
             snapshot.program_address,
             snapshot.is_ampere_shader,
             bus,
         )?;
-        let code_owned: Option<Vec<u8>> = if snapshot.is_ampere_shader && has_brx {
+        let (final_arc, code_hash): (Arc<[u8]>, u64) = if snapshot.is_ampere_shader && has_brx {
             let mut buf = code_arc.to_vec();
             viberden_shader::attach_ampere_jump_tables(&mut buf, 0, |bank, offset| {
                 let cb = usize::try_from(bank)
@@ -4852,12 +4914,22 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 bus.read_gpu(GpuVAddr::new(addr), &mut buf)?;
                 Ok(u32::from_le_bytes(buf))
             })?;
-            Some(buf)
+            let h = crate::maxwell_3d::fnv1a_64(&buf);
+            (Arc::from(buf), h)
         } else {
-            None
+            (code_arc, cached_hash)
         };
-        let code: &[u8] = code_owned.as_deref().unwrap_or(&code_arc);
-        let tr = self.translate_compute_cached(&snapshot.qmd, code, isa)?;
+        let code: &[u8] = &final_arc;
+        let tr = self.translate_compute_cached_with_arc_and_hash(
+            &snapshot.qmd,
+            code,
+            Some(&final_arc),
+            Some(code_hash),
+            isa,
+            0,
+            0,
+            0,
+        )?;
         self.perf.shader_ns = self
             .perf
             .shader_ns

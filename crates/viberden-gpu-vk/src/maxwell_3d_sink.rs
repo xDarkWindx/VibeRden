@@ -1195,6 +1195,7 @@ struct ShaderBytecodeCacheKey {
 struct CachedShaderBytecode {
     bytecode: Arc<[u8]>,
     digest: Option<ShaderBytecodeDigest>,
+    code_hash: u64,
     guest_byte_len: u64,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
@@ -1257,7 +1258,7 @@ impl ShaderBytecodeCache {
         key: ShaderBytecodeCacheKey,
         gpu_va: GpuVAddr,
         bus: &dyn GpuMemoryBus,
-    ) -> Option<(Arc<[u8]>, bool, Option<ShaderBytecodeDigest>)> {
+    ) -> Option<(Arc<[u8]>, bool, Option<ShaderBytecodeDigest>, u64)> {
         let gmmu_gen = bus.gmmu_mapping_generation()?;
         let host_epoch = bus.host_mapping_epoch();
         let cur_global = bus.global_write_epoch();
@@ -1266,20 +1267,35 @@ impl ShaderBytecodeCache {
             return None;
         }
         if entry.global_write_epoch.is_some() && entry.global_write_epoch == cur_global {
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
+            return Some((
+                Arc::clone(&entry.bytecode),
+                entry.has_brx,
+                entry.digest,
+                entry.code_hash,
+            ));
         }
         let len = ByteLen::new(entry.guest_byte_len);
         let cur_region = bus.region_write_epoch_for_gpu_range(gpu_va, len);
         if cur_region == Some(entry.region_write_epoch) {
             entry.global_write_epoch = cur_global;
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
+            return Some((
+                Arc::clone(&entry.bytecode),
+                entry.has_brx,
+                entry.digest,
+                entry.code_hash,
+            ));
         }
         if !entry.page_stamps.is_empty() && bus.validate_gpu_page_epochs(&entry.page_stamps) {
             if let Some(ep) = cur_region {
                 entry.region_write_epoch = ep;
             }
             entry.global_write_epoch = cur_global;
-            return Some((Arc::clone(&entry.bytecode), entry.has_brx, entry.digest));
+            return Some((
+                Arc::clone(&entry.bytecode),
+                entry.has_brx,
+                entry.digest,
+                entry.code_hash,
+            ));
         }
         None
     }
@@ -1295,6 +1311,7 @@ impl ShaderBytecodeCache {
         guest_byte_len: u64,
         bytecode: Arc<[u8]>,
         digest: Option<ShaderBytecodeDigest>,
+        code_hash: u64,
         has_brx: bool,
         bus: &mut dyn GpuMemoryBus,
     ) {
@@ -1321,6 +1338,7 @@ impl ShaderBytecodeCache {
             CachedShaderBytecode {
                 bytecode,
                 digest,
+                code_hash,
                 guest_byte_len,
                 gmmu_gen,
                 host_epoch,
@@ -1344,8 +1362,8 @@ impl ShaderBytecodeCache {
             stage_tag: Self::stage_tag(expected_stage),
             is_ampere,
         };
-        if let Some(hit) = self.lookup_valid(key, gpu_va, bus) {
-            return Ok(hit);
+        if let Some((arc, has_brx, digest, _)) = self.lookup_valid(key, gpu_va, bus) {
+            return Ok((arc, has_brx, digest));
         }
         let raw = if is_ampere {
             fetch_ampere_shader_bytecode(gpu_va, expected_stage, bus)?
@@ -1379,6 +1397,7 @@ impl ShaderBytecodeCache {
             guest_byte_len,
             Arc::clone(&arc),
             digest,
+            0,
             has_brx,
             bus,
         );
@@ -1390,14 +1409,14 @@ impl ShaderBytecodeCache {
         program_va: GpuVAddr,
         is_ampere: bool,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(Arc<[u8]>, bool), GpuExecError> {
+    ) -> Result<(Arc<[u8]>, bool, u64), GpuExecError> {
         let key = ShaderBytecodeCacheKey {
             gpu_va: program_va.get(),
             stage_tag: 255,
             is_ampere,
         };
-        if let Some((arc, has_brx, _)) = self.lookup_valid(key, program_va, bus) {
-            return Ok((arc, has_brx));
+        if let Some((arc, has_brx, _, code_hash)) = self.lookup_valid(key, program_va, bus) {
+            return Ok((arc, has_brx, code_hash));
         }
         let raw = if is_ampere {
             fetch_ampere_sass_instructions(program_va, bus)?
@@ -1409,10 +1428,20 @@ impl ShaderBytecodeCache {
         } else {
             maxwell_code_has_brx(&raw)
         };
+        let code_hash = crate::maxwell_3d::fnv1a_64(&raw);
         let guest_byte_len = u64::try_from(raw.len()).unwrap_or(0);
         let arc: Arc<[u8]> = Arc::from(raw);
-        self.store(key, program_va, guest_byte_len, Arc::clone(&arc), None, has_brx, bus);
-        Ok((arc, has_brx))
+        self.store(
+            key,
+            program_va,
+            guest_byte_len,
+            Arc::clone(&arc),
+            None,
+            code_hash,
+            has_brx,
+            bus,
+        );
+        Ok((arc, has_brx, code_hash))
     }
 }
 
@@ -6074,6 +6103,7 @@ enum WorkerMsg {
     CaptureWindowScreenshot {
         reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
     },
+    Batch(Vec<WorkerMsg>),
     Shutdown {
         reply: SyncSender<Result<ValidationReport, VkBackendError>>,
     },
@@ -7323,6 +7353,13 @@ impl WorkerState {
             WorkerMsg::CaptureWindowScreenshot { reply } => {
                 let _ = reply.send(self.handle_capture_window_screenshot());
             }
+            WorkerMsg::Batch(msgs) => {
+                for m in msgs {
+                    if !self.handle_msg(m) {
+                        return false;
+                    }
+                }
+            }
             WorkerMsg::Shutdown { reply } => {
                 let _ = reply.send(self.handle_shutdown());
                 return false;
@@ -7382,6 +7419,83 @@ type CachedStageTranslation = (
     Option<ShaderBytecodeDigest>,
 );
 
+const ASYNC_MSG_BATCH_CAP: usize = 16;
+
+#[derive(Default)]
+struct PendingAsyncMsgs {
+    count: std::sync::atomic::AtomicUsize,
+    msgs: Mutex<Vec<WorkerMsg>>,
+}
+
+impl PendingAsyncMsgs {
+    fn push(&self, msg: WorkerMsg, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
+        let mut guard = self.msgs.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push(msg);
+        if guard.len() >= ASYNC_MSG_BATCH_CAP {
+            let batch = std::mem::take(&mut *guard);
+            self.count.store(0, Ordering::Release);
+            let res = if batch.len() == 1 {
+                if let Some(single) = batch.into_iter().next() {
+                    tx.send(single)
+                } else {
+                    Ok(())
+                }
+            } else {
+                tx.send(WorkerMsg::Batch(batch))
+            };
+            if res.is_err() {
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+        } else {
+            self.count.store(guard.len(), Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn flush_with_tx(&self, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let mut guard = self.msgs.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_empty() {
+            self.count.store(0, Ordering::Release);
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut *guard);
+        self.count.store(0, Ordering::Release);
+        let res = if batch.len() == 1 {
+            if let Some(single) = batch.into_iter().next() {
+                tx.send(single)
+            } else {
+                Ok(())
+            }
+        } else {
+            tx.send(WorkerMsg::Batch(batch))
+        };
+        if res.is_err() {
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+        }
+        Ok(())
+    }
+
+    fn flush_with_shared_tx(
+        &self,
+        worker_tx: &Mutex<Option<SyncSender<WorkerMsg>>>,
+    ) -> Result<(), GpuExecError> {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let tx = {
+            let guard = worker_tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if let Some(tx) = tx {
+            self.flush_with_tx(&tx)?;
+        }
+        Ok(())
+    }
+}
+
 /// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
 pub struct VkMaxwell3dSink {
@@ -7438,6 +7552,7 @@ pub struct VkMaxwell3dSink {
     last_failed_shader_dump_error: Option<String>,
     work_seq: WorkSeq,
     worker_tx_shared: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    pending_async: Arc<PendingAsyncMsgs>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     dirty_ssbos: Arc<DirtySsboIndex>,
     resident_rt_hits: Arc<AtomicU64>,
@@ -8641,6 +8756,7 @@ impl DirtySsboIndex {
 #[derive(Clone)]
 pub struct VkMaxwell3dLandHandle {
     worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    pending_async: Arc<PendingAsyncMsgs>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     dirty_ssbos: Arc<DirtySsboIndex>,
     resident_rt_landings: Arc<AtomicU64>,
@@ -8734,6 +8850,7 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
         let ids: Vec<u64> = matched.iter().map(|r| r.content_id).collect();
+        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
         let tx = {
             let guard = self
                 .worker_tx
@@ -8805,6 +8922,7 @@ impl VkMaxwell3dLandHandle {
         if phys_ranges.is_empty() || width == 0 || height == 0 {
             return Ok(None);
         }
+        let _ = self.pending_async.flush_with_shared_tx(&self.worker_tx);
         let tx = {
             let guard = self
                 .worker_tx
@@ -8928,6 +9046,7 @@ impl VkMaxwell3dLandHandle {
         commit: &mut ResidentLandCommitFn<'_>,
         mut rearm: Option<&mut ResidentRearmFn<'_>>,
     ) -> Result<u64, GpuExecError> {
+        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
         let tx = {
             let guard = self
                 .worker_tx
@@ -9471,6 +9590,7 @@ impl VkMaxwell3dSink {
             last_failed_shader_dump_error: None,
             work_seq: WorkSeq::new(0),
             worker_tx_shared: Arc::new(Mutex::new(None)),
+            pending_async: Arc::new(PendingAsyncMsgs::default()),
             dirty_surfaces: Arc::new(DirtySurfaceIndex::default()),
             dirty_ssbos,
             resident_rt_hits: Arc::new(AtomicU64::new(0)),
@@ -9538,6 +9658,29 @@ impl VkMaxwell3dSink {
         self.resident_batch_flushes.load(Ordering::Relaxed)
     }
 
+    /// Flushes any queued asynchronous GPU messages to the Vulkan worker thread.
+    pub fn flush_pending_async_msgs(&mut self) -> Result<(), GpuExecError> {
+        if self.pending_async.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let tx = self.ensure_worker()?.clone();
+        self.pending_async.flush_with_tx(&tx).inspect_err(|_| {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+        })
+    }
+
+    fn send_async_worker_msg(&mut self, msg: WorkerMsg) -> Result<(), GpuExecError> {
+        let tx = self.ensure_worker()?.clone();
+        self.pending_async.push(msg, &tx).inspect_err(|_| {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+        })
+    }
+
+    fn ensure_worker_flushed(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
+        self.flush_pending_async_msgs()?;
+        self.ensure_worker()
+    }
+
     /// Flushes any deferred resident command-buffer batch on the Vulkan worker thread.
     pub fn flush_pending_batch(&mut self) -> Result<(), GpuExecError> {
         if self.worker.is_none() {
@@ -9545,7 +9688,7 @@ impl VkMaxwell3dSink {
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
-            .ensure_worker()?
+            .ensure_worker_flushed()?
             .send(WorkerMsg::FlushPendingBatch { reply: reply_tx });
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
@@ -9612,11 +9755,13 @@ impl VkMaxwell3dSink {
             .unwrap_or_default();
         compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
 
-        let (code, isa, tr, cbufs) = compute_sink.prepare_shader_for_resident(snapshot, bus)?;
+        let timers_enabled = self.perf.timing_enabled();
+        let (code, code_hash, isa, tr, cbufs) =
+            compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
 
         // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
         self.ssbo_content_cache.sync_landed_ssbos(bus);
-        let t_ssbo = Instant::now();
+        let t_ssbo = timers_enabled.then(Instant::now);
         let mut ssbo_acc = StageSsboAcc::default();
         let align = self
             .translate_config
@@ -9768,14 +9913,16 @@ impl VkMaxwell3dSink {
                     cp.ssbo_ro_bytes = cp.ssbo_ro_bytes.saturating_add(g_len);
                 }
             }
-            cp.ssbo_ns = cp
-                .ssbo_ns
-                .saturating_add(u64::try_from(t_ssbo.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t) = t_ssbo {
+                cp.ssbo_ns = cp
+                    .ssbo_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
 
         // 2. Fetch storage images, binding live resident VRAM surfaces directly or promoting
         //    eligible 2D / 2DArray compute storage images into `ResidentSurfaceTable` (zero landing!).
-        let t_simg = Instant::now();
+        let t_simg = timers_enabled.then(Instant::now);
         let snapshots = self.query_resident_surfaces(&target)?;
         let ext_formats = compute_sink.compute_limits().storage_image_extended_formats;
         let mut storage_img_origins = Vec::new();
@@ -9984,14 +10131,16 @@ impl VkMaxwell3dSink {
             for si in &storage_images {
                 cp.simg_bytes = cp.simg_bytes.saturating_add(si.pixels.len() as u64);
             }
-            cp.simg_ns = cp
-                .simg_ns
-                .saturating_add(u64::try_from(t_simg.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t) = t_simg {
+                cp.simg_ns = cp
+                    .simg_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
 
         // 3. Fetch sampled textures (matching live resident VRAM surfaces directly when possible)
         //    and retranslate if integer texture masks are non-zero.
-        let t_tex = Instant::now();
+        let t_tex = timers_enabled.then(Instant::now);
         let compute_limits = *compute_sink.compute_limits();
         let mut sampled_tex_origins = Vec::new();
         let mut null_tex_inc = 0u64;
@@ -10199,16 +10348,19 @@ impl VkMaxwell3dSink {
                     cp.tex_bytes = cp.tex_bytes.saturating_add(st.pixels.len() as u64);
                 }
             }
-            cp.tex_ns = cp
-                .tex_ns
-                .saturating_add(u64::try_from(t_tex.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t) = t_tex {
+                cp.tex_ns = cp
+                    .tex_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
-        let t_alias = Instant::now();
+        let t_alias = timers_enabled.then(Instant::now);
         let (uint_tex_mask, sint_tex_mask) = compute_sampled_tex_type_masks(&sampled_textures);
         let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
             compute_sink.retranslate_for_resident(
                 &snapshot.qmd,
                 &code,
+                code_hash,
                 isa,
                 uint_tex_mask,
                 sint_tex_mask,
@@ -10303,9 +10455,11 @@ impl VkMaxwell3dSink {
             .collect();
         {
             let cp = compute_sink.perf_mut();
-            cp.alias_ns = cp
-                .alias_ns
-                .saturating_add(u64::try_from(t_alias.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t) = t_alias {
+                cp.alias_ns = cp
+                    .alias_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
         }
 
         // Collect exact writable subranges `(entry_base, content_id, dirty_off, dirty_end)` so
@@ -10402,23 +10556,17 @@ impl VkMaxwell3dSink {
             eager_readback_ids,
         });
 
-        let t_wk = Instant::now();
+        let t_wk = timers_enabled.then(Instant::now);
         let out_opt = if can_async {
             self.check_async_error()?;
-            let send_res = self
-                .ensure_worker()?
-                .send(WorkerMsg::ResidentComputeAsync { target, req });
-            if send_res.is_err() {
-                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-            }
+            self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync { target, req })?;
             for (cid, tgt) in uploaded_cp_textures {
                 self.texture_cache.mark_uploaded(cid, tgt);
             }
             None
         } else {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentCompute {
+            let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentCompute {
                 target,
                 req,
                 reply: reply_tx,
@@ -10433,11 +10581,11 @@ impl VkMaxwell3dSink {
             }
             Some(out)
         };
-        {
+        if let Some(t) = t_wk {
             let cp = compute_sink.perf_mut();
             cp.wk_ns = cp
                 .wk_ns
-                .saturating_add(u64::try_from(t_wk.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
         if any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
@@ -10451,7 +10599,7 @@ impl VkMaxwell3dSink {
             }
         }
 
-        let t_wb = Instant::now();
+        let t_wb = timers_enabled.then(Instant::now);
         let mut wb_ssbo_bytes = 0u64;
         // Mark writable resident compute SSBOs GPU-dirty and arm fastmem producer ownership ONLY
         // on the page-aligned writable subrange `[off_pg..end_pg)` so pure-GPU SSBOs stay in VRAM
@@ -10569,9 +10717,11 @@ impl VkMaxwell3dSink {
             let cp = compute_sink.perf_mut();
             cp.wb_ssbo_bytes = cp.wb_ssbo_bytes.saturating_add(wb_ssbo_bytes);
             cp.wb_img_bytes = cp.wb_img_bytes.saturating_add(wb_img_bytes);
-            cp.wb_ns = cp
-                .wb_ns
-                .saturating_add(u64::try_from(t_wb.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            if let Some(t) = t_wb {
+                cp.wb_ns = cp
+                    .wb_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
             match defer_status {
                 0 => cp.deferred_dispatches = cp.deferred_dispatches.saturating_add(1),
                 1 => cp.sync_wr_ssbo_dispatches = cp.sync_wr_ssbo_dispatches.saturating_add(1),
@@ -10935,20 +11085,14 @@ impl VkMaxwell3dSink {
         let dst_already_dirty = dst_snap.is_some_and(|s| s.dirty_on_gpu);
         if !is_verify && dst_already_dirty {
             self.check_async_error()?;
-            let send_res = self
-                .ensure_worker()?
-                .send(WorkerMsg::ResidentBlit2dAsync { req });
-            if send_res.is_err() {
-                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-            }
+            self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync { req })?;
             self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
             return Ok(true);
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentBlit2d {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentBlit2d {
             req,
             reply: reply_tx,
         });
@@ -11082,6 +11226,7 @@ impl VkMaxwell3dSink {
     pub fn land_handle(&self) -> VkMaxwell3dLandHandle {
         VkMaxwell3dLandHandle {
             worker_tx: Arc::clone(&self.worker_tx_shared),
+            pending_async: Arc::clone(&self.pending_async),
             dirty_surfaces: Arc::clone(&self.dirty_surfaces),
             dirty_ssbos: Arc::clone(&self.dirty_ssbos),
             resident_rt_landings: Arc::clone(&self.resident_rt_landings),
@@ -11103,6 +11248,7 @@ impl VkMaxwell3dSink {
             return Ok((0, 0));
         }
         let t0 = Instant::now();
+        self.flush_pending_async_msgs()?;
         let tx = {
             let guard = self
                 .worker_tx_shared
@@ -11292,6 +11438,7 @@ impl VkMaxwell3dSink {
         }
         self.dirty_surfaces.publish(None);
         if let Some(mut worker) = self.worker.take() {
+            let _ = self.pending_async.flush_with_tx(&worker.tx);
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
             if worker
                 .tx
@@ -11713,7 +11860,7 @@ impl VkMaxwell3dSink {
         {
             let msg = WorkerMsg::RdcCapture(Arc::clone(capture), step);
             // A dead worker is reported by the operation that follows.
-            if let Ok(worker) = self.ensure_worker() {
+            if let Ok(worker) = self.ensure_worker_flushed() {
                 let _ = worker.send(msg);
             }
         }
@@ -11853,7 +12000,7 @@ impl VkMaxwell3dSink {
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::QueryDeviceCaps {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::QueryDeviceCaps {
             target: target.clone(),
             reply: reply_tx,
         });
@@ -11993,7 +12140,7 @@ impl VkMaxwell3dSink {
         clear_rect: Option<Maxwell3dScissor>,
     ) -> Result<Vec<u8>, GpuExecError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::Clear {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::Clear {
             target,
             clear_color,
             initial_rt_pixels,
@@ -12027,6 +12174,7 @@ impl VkMaxwell3dSink {
         let Some(mut worker) = self.worker.take() else {
             return Ok(ValidationReport::default());
         };
+        let _ = self.pending_async.flush_with_tx(&worker.tx);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = worker.tx.send(WorkerMsg::Shutdown { reply: reply_tx });
         let report = if send_res.is_ok() {
@@ -17401,7 +17549,7 @@ impl VkMaxwell3dSink {
                 );
                 let (evict_tx, evict_rx) = mpsc::sync_channel(1);
                 let send_res = self
-                    .ensure_worker()?
+                    .ensure_worker_flushed()?
                     .send(WorkerMsg::EvictResidentSurfaces {
                         keys: victim_keys,
                         reply: evict_tx,
@@ -17463,7 +17611,7 @@ impl VkMaxwell3dSink {
         let _ = self.sync_device_caps(target);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
-            .ensure_worker()?
+            .ensure_worker_flushed()?
             .send(WorkerMsg::QueryResidentSurfaces { reply: reply_tx });
         if send_res.is_err() {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
@@ -17492,7 +17640,7 @@ impl VkMaxwell3dSink {
     ) -> Result<Option<ResidentSurfaceReadbackBytes>, GpuExecError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self
-            .ensure_worker()?
+            .ensure_worker_flushed()?
             .send(WorkerMsg::ReadbackResidentSurface {
                 key: key.clone(),
                 reply: reply_tx,
@@ -17792,21 +17940,17 @@ impl VkMaxwell3dSink {
         });
         if !force_flush && color_already_dirty && zeta_already_dirty {
             self.check_async_error()?;
-            let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClearAsync {
+            self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
                 target: target.clone(),
                 color: color_req,
                 zeta: zeta_req,
-            });
-            if send_res.is_err() {
-                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-            }
+            })?;
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentClear {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentClear {
             target: target.clone(),
             color: color_req,
             zeta: zeta_req,
@@ -18215,7 +18359,7 @@ impl VkMaxwell3dSink {
         let heap_preload_tx = (self.config.residency_mode == GpuResidencyMode::Resident
             && (vs_tr.resources.bindless_heap_bindings | fs_tr.resources.bindless_heap_bindings)
                 != 0)
-            .then(|| self.ensure_worker().ok().cloned())
+            .then(|| self.ensure_worker_flushed().ok().cloned())
             .flatten();
         let land_handle = self.land_handle();
         let snapshot_first_phys = if self.cached_mirror_epoch != 0
@@ -19785,14 +19929,8 @@ impl VkMaxwell3dSink {
             self.scratch_rt_keys = rt_keys;
             let t_send = self.perf.start_timer();
             self.check_async_error()?;
-            let send_res = self
-                .ensure_worker()?
-                .send(WorkerMsg::ResidentDrawAsync { req });
+            self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync { req })?;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
-            if send_res.is_err() {
-                self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
-            }
             for (cid, tgt, is_heap) in uploaded_draw_textures {
                 self.texture_cache.mark_uploaded(cid, tgt);
                 if is_heap {
@@ -19806,7 +19944,7 @@ impl VkMaxwell3dSink {
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::ResidentDraw {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentDraw {
             req,
             force_flush: is_verify,
             reply: reply_tx,
@@ -19885,7 +20023,7 @@ impl VkMaxwell3dSink {
         if let Some(v_req) = verify_req {
             let (v_tx, v_rx) = mpsc::sync_channel(1);
             if self
-                .ensure_worker()?
+                .ensure_worker_flushed()?
                 .send(WorkerMsg::Draw {
                     req: v_req,
                     reply: v_tx,
@@ -20572,7 +20710,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         });
 
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let send_res = self.ensure_worker()?.send(WorkerMsg::Draw {
+        let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::Draw {
             req,
             reply: reply_tx,
         });

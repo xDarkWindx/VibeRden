@@ -5,7 +5,8 @@
 //! ALWAYS executes outside the cache `Mutex`. Per-key `InFlight` slots deduplicate concurrent
 //! prefetch/draw requests and wake draw callers via a per-key `Condvar` (never dropping a draw).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use crate::resident_surfaces::FxHashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -106,7 +107,7 @@ struct QueueState {
 }
 
 struct CacheState {
-    entries: HashMap<Maxwell3dPipelineKey, CacheEntry>,
+    entries: FxHashMap<Maxwell3dPipelineKey, CacheEntry>,
     next_lru_seq: u64,
     ready_count: usize,
     retired: Vec<Arc<Maxwell3dVkPipeline>>,
@@ -115,7 +116,7 @@ struct CacheState {
 impl CacheState {
     fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             next_lru_seq: 0,
             ready_count: 0,
             retired: Vec::new(),

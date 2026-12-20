@@ -1310,6 +1310,17 @@ pub trait IpcBridge {
     /// `KEvent`s in `kernel`).
     fn advance_periodic_events(&mut self, _now_tick: u64, _kernel: &mut KernelState) {}
 
+    /// Returns `true` when at least one async GPU submit is queued or executing on the puller.
+    fn has_async_gpu_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` when an async GPU submit is in flight and at least one `nvhost-ctrl`
+    /// syncpoint `KEvent` wait is armed.
+    fn has_pending_async_gpu_wait(&self) -> bool {
+        false
+    }
+
     /// Polls any newly completed async GPU puller syncpoint updates without blocking.
     fn poll_async_gpu_progress(
         &mut self,
@@ -3503,6 +3514,18 @@ impl IpcBridge for IpcRouter {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .signal_due_events(now_tick, kernel);
         }
+    }
+
+    fn has_async_gpu_in_flight(&self) -> bool {
+        self.nvdrv_syncpoint_notify
+            .as_ref()
+            .is_some_and(|n| n.has_in_flight())
+    }
+
+    fn has_pending_async_gpu_wait(&self) -> bool {
+        self.nvdrv_syncpoint_notify
+            .as_ref()
+            .is_some_and(|n| n.has_in_flight() && n.has_pending_native_waits())
     }
 
     fn poll_async_gpu_progress(

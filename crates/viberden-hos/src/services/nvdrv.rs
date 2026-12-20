@@ -1411,6 +1411,7 @@ pub enum PendingGpfifoEntries {
 pub struct SyncpointNotify {
     generation: AtomicU64,
     in_flight: AtomicUsize,
+    pending_native_waits: AtomicUsize,
     waiters: AtomicUsize,
     lock: Mutex<()>,
     cvar: Condvar,
@@ -1427,6 +1428,10 @@ impl fmt::Debug for SyncpointNotify {
         f.debug_struct("SyncpointNotify")
             .field("generation", &self.generation.load(Ordering::Acquire))
             .field("in_flight", &self.in_flight.load(Ordering::Acquire))
+            .field(
+                "pending_native_waits",
+                &self.pending_native_waits.load(Ordering::Acquire),
+            )
             .field("waiters", &self.waiters.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
@@ -1439,6 +1444,7 @@ impl SyncpointNotify {
         Self {
             generation: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            pending_native_waits: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             lock: Mutex::new(()),
             cvar: Condvar::new(),
@@ -1455,6 +1461,17 @@ impl SyncpointNotify {
     #[must_use]
     pub fn has_in_flight(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Publishes the current count of armed `nvhost-ctrl` / supervisor async syncpoint waits.
+    pub fn set_pending_native_waits(&self, count: usize) {
+        self.pending_native_waits.store(count, Ordering::Release);
+    }
+
+    /// Returns `true` when at least one guest thread has an armed async syncpoint `KEvent` wait.
+    #[must_use]
+    pub fn has_pending_native_waits(&self) -> bool {
+        self.pending_native_waits.load(Ordering::Acquire) > 0
     }
 
     /// Marks one async GPU submit as queued/in-flight before sending it to the puller thread.
@@ -2148,6 +2165,11 @@ impl NvDrvState {
         Arc::clone(&self.syncpoint_notify)
     }
 
+    pub(crate) fn sync_native_waits_count(&self) {
+        self.syncpoint_notify
+            .set_pending_native_waits(self.native_waits.len());
+    }
+
     /// Records the first fatal asynchronous GPU error observed on the puller thread.
     pub fn record_async_gpu_error(&mut self, err: NvResult) {
         if self.async_gpu_error.is_none() {
@@ -2426,6 +2448,7 @@ impl NvDrvState {
                     ctrl.slots.iter().filter_map(|s| s.kevent).collect();
                 if !dead_events.is_empty() {
                     self.native_waits.retain(|w| !dead_events.contains(&w.0));
+                    self.sync_native_waits_count();
                 }
             }
             OpenDevice::Map
@@ -2864,6 +2887,7 @@ impl NvDrvState {
                     };
                     if let Some(ev) = cancel_ev {
                         self.native_waits.retain(|w| w.0 != ev);
+                        self.sync_native_waits_count();
                     }
                     NvResult::Success
                 } else {
@@ -2911,6 +2935,7 @@ impl NvDrvState {
                     };
                     if let Some(ev) = cancel_ev {
                         self.native_waits.retain(|w| w.0 != ev);
+                        self.sync_native_waits_count();
                     }
                     NvResult::Success
                 } else {
@@ -2939,6 +2964,7 @@ impl NvDrvState {
                 }
                 if !cancel_evs.is_empty() {
                     self.native_waits.retain(|w| !cancel_evs.contains(&w.0));
+                    self.sync_native_waits_count();
                 }
                 NvResult::Success
             }
@@ -6657,7 +6683,7 @@ impl NvDrvService {
                 entry.kevent = Some(kevent);
             }
             state.native_waits.retain(|w| w.0 != kevent);
-            match state.syncpoints.slot(id_u32) {
+            let res = match state.syncpoints.slot(id_u32) {
                 Some(slot) if slot.min_val.wrapping_sub(threshold).cast_signed() >= 0 => {
                     Some(slot.min_val)
                 }
@@ -6667,7 +6693,9 @@ impl NvDrvService {
                         .push((kevent, id_u32, u64::from(threshold), false));
                     None
                 }
-            }
+            };
+            state.sync_native_waits_count();
+            res
         };
         if let Some(cur_min) = satisfied_now {
             let _ = ctx.signal_event(kevent);

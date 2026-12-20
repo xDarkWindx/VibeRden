@@ -84,7 +84,7 @@ pub enum AttrId {
 pub enum SysVal {
     /// Vertex index (`ALD` `0x2FC` -> SPIR-V `BuiltIn VertexIndex`).
     VertexIndex,
-    /// Instance index (`ALD` `0x2F8` -> SPIR-V `BuiltIn InstanceIndex`).
+    /// 0-based instance ID (`ALD` `0x2F8` -> SPIR-V `BuiltIn InstanceIndex - BuiltIn BaseInstance`).
     InstanceIndex,
     /// Subgroup lane index (`S2R SR_LANEID` -> SPIR-V `BuiltIn SubgroupLocalInvocationId`).
     SubgroupLocalInvocationId,

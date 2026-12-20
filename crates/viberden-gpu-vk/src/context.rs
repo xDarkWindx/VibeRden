@@ -459,7 +459,8 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_STORAGE_IMAGE_EXTENDED_FORMATS: u32 = 0x400_0000;
     const BINDLESS_TEXTURE_HEAP: u32 = 0x800_0000;
     const SHADER_FLOAT16: u32 = 0x1000_0000;
-    const ALL: Self = Self(0x1FFF_FFFF);
+    const SHADER_DRAW_PARAMETERS: u32 = 0x2000_0000;
+    const ALL: Self = Self(0x3FFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -662,6 +663,7 @@ struct ProbedOptionalFeatures {
     shader_demote_to_helper_invocation: bool,
     bindless_texture_heap: bool,
     shader_float16: bool,
+    shader_draw_parameters: bool,
 }
 
 /// Whether the device can hold the bindless texture heap: non-uniform sampled image indexing,
@@ -702,11 +704,13 @@ fn probe_optional_ssbo_atomic_features(
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_SHADER_ATOMIC_FLOAT);
 
+    let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut f32_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+        .push_next(&mut vk11)
         .push_next(&mut vk12)
         .push_next(&mut vk13);
     if has_robust2_ext {
@@ -746,6 +750,8 @@ fn probe_optional_ssbo_atomic_features(
         && bindless_texture_heap_supported(&vk12, &props12);
     let shader_float16_ok = vk12.shader_float16 == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_FLOAT16);
+    let shader_draw_parameters_ok = vk11.shader_draw_parameters == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DRAW_PARAMETERS);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -755,6 +761,7 @@ fn probe_optional_ssbo_atomic_features(
         shader_demote_to_helper_invocation: shader_demote_ok,
         bindless_texture_heap: bindless_heap_ok,
         shader_float16: shader_float16_ok,
+        shader_draw_parameters: shader_draw_parameters_ok,
     })
 }
 
@@ -821,6 +828,11 @@ fn init_logical_device(
     if opt.shader_float16 {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_FLOAT16;
     }
+    if opt.shader_draw_parameters {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_DRAW_PARAMETERS;
+    }
+    let mut en11 = vk::PhysicalDeviceVulkan11Features::default()
+        .shader_draw_parameters(opt.shader_draw_parameters);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
         .timeline_semaphore(true)
         .shader_float16(opt.shader_float16)
@@ -845,6 +857,7 @@ fn init_logical_device(
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
         .enabled_features(&en10)
+        .push_next(&mut en11)
         .push_next(&mut en12)
         .push_next(&mut en13);
     if enable_maint1 {
@@ -856,7 +869,7 @@ fn init_logical_device(
     if opt.shader_buffer_f32_atomic_add {
         dev_info = dev_info.push_next(&mut en_f32_atomic_feat);
     }
-    // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en12`, `en13`, and `en_maint1` live across the call.
+    // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
     h.physical_device = pdev;

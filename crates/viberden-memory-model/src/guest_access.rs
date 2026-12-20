@@ -292,6 +292,47 @@ pub trait GuestMemoryAccess {
         kind: KernelZeroKind,
     ) -> Result<(), GuestAccessError>;
 
+    /// Atomically loads a 4-byte-aligned little-endian `u32` word at `addr` (requires guest `Read`).
+    ///
+    /// Host backing implementations override this with a true hardware atomic load (`SeqCst`) so
+    /// kernel arbitration SVCs synchronize coherently with concurrent guest CPU cores executing on
+    /// fastmem. Pure single-threaded test doubles inherit the `read_bytes` fallback.
+    fn atomic_load_u32(&mut self, addr: GuestVAddr) -> Result<u32, GuestAccessError> {
+        let mut buf = [0_u8; 4];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    /// Atomically loads an 8-byte-aligned little-endian `u64` word at `addr` (requires guest `Read`).
+    fn atomic_load_u64(&mut self, addr: GuestVAddr) -> Result<u64, GuestAccessError> {
+        let mut buf = [0_u8; 8];
+        self.read_bytes(addr, &mut buf)?;
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    /// Atomically compares the 4-byte-aligned little-endian `u32` word at `addr` against
+    /// `expected` and exchanges it with `desired` (`SeqCst`, requires guest `Read | Write`).
+    ///
+    /// Returns `Ok(Ok(previous))` on CAS success or `Ok(Err(observed))` on mismatch. Host backing
+    /// implementations override this with a true hardware atomic compare-exchange (`lock cmpxchg`)
+    /// so Horizon user-space mutex/condvar SVCs (`svcArbitrateLock`, `svcArbitrateUnlock`,
+    /// `svcWaitProcessWideKeyAtomic`, `svcSignalProcessWideKey`, `svcWaitForAddress`,
+    /// `svcSignalToAddress`) never race with concurrent fastmem guest CPU cores.
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        addr: GuestVAddr,
+        writer: WriterId,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, GuestAccessError> {
+        let current = self.atomic_load_u32(addr)?;
+        if current != expected {
+            return Ok(Err(current));
+        }
+        self.write_bytes(addr, writer, &desired.to_le_bytes())?;
+        Ok(Ok(current))
+    }
+
     /// Telemetry hook invoked when sporadic [`GuestPtr::read`] or [`GuestPtr::write`] calls
     /// allocate a temporary heap buffer for `T::SIZE > 64`.
     ///

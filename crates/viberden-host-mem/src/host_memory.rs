@@ -3348,6 +3348,216 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
     }
 
+    fn atomic_load_u32_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<u32, GuestAccessError> {
+        if (addr.get() & 3) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 4,
+            });
+        }
+        let len = ByteLen::new(4);
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let state = self
+                .lock_gate()
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            let epoch = self.translator.translate_range(addr, len, segments)?;
+            self.validate_segments(addr, len, segments, true, false, false)?;
+            let (land_req, shadow_verify) =
+                scan_read_producers(&state.ledger, state.read_trap_mode, segments)
+                    .map_err(|kind| fault(addr, len, kind))?;
+            if let Some(req) = land_req {
+                drop(state);
+                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
+                self.wait_and_land_outside_gate(req, &mut retries)
+                    .map_err(|err| Self::map_land_err(addr, len, err))?;
+                continue;
+            }
+            if self.translator.current_mapping_epoch() != epoch {
+                drop(state);
+                self.consume_retry_budget(&mut retries)
+                    .map_err(|kind| fault(addr, len, kind))?;
+                self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Some(&seg) = segments.first() else {
+                return Err(fault(addr, len, CoherenceFaultKind::Other));
+            };
+            if segments.len() != 1 || seg.len != len {
+                return Err(fault(addr, len, CoherenceFaultKind::Other));
+            }
+            let value = self
+                .device_memory
+                .atomic_load_u32(seg.paddr)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            drop(state);
+            if shadow_verify {
+                self.verify_shadow_segments(addr, len, segments, &value.to_le_bytes())?;
+            }
+            return Ok(value);
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
+    }
+
+    fn atomic_load_u64_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<u64, GuestAccessError> {
+        if (addr.get() & 7) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 8,
+            });
+        }
+        let len = ByteLen::new(8);
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+        let mut retries: u32 = 0;
+        for _attempt in 0..=self.max_land_revalidation_retries {
+            let state = self
+                .lock_gate()
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            let epoch = self.translator.translate_range(addr, len, segments)?;
+            self.validate_segments(addr, len, segments, true, false, false)?;
+            let (land_req, shadow_verify) =
+                scan_read_producers(&state.ledger, state.read_trap_mode, segments)
+                    .map_err(|kind| fault(addr, len, kind))?;
+            if let Some(req) = land_req {
+                drop(state);
+                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
+                self.wait_and_land_outside_gate(req, &mut retries)
+                    .map_err(|err| Self::map_land_err(addr, len, err))?;
+                continue;
+            }
+            if self.translator.current_mapping_epoch() != epoch {
+                drop(state);
+                self.consume_retry_budget(&mut retries)
+                    .map_err(|kind| fault(addr, len, kind))?;
+                self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Some(&seg) = segments.first() else {
+                return Err(fault(addr, len, CoherenceFaultKind::Other));
+            };
+            if segments.len() != 1 || seg.len != len {
+                return Err(fault(addr, len, CoherenceFaultKind::Other));
+            }
+            let value = self
+                .device_memory
+                .atomic_load_u64(seg.paddr)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            drop(state);
+            if shadow_verify {
+                self.verify_shadow_segments(addr, len, segments, &value.to_le_bytes())?;
+            }
+            return Ok(value);
+        }
+        self.max_revalidation_retries_exceeded
+            .fetch_add(1, Ordering::Relaxed);
+        Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed))
+    }
+
+    fn atomic_compare_exchange_u32_with_scratch(
+        &self,
+        addr: GuestVAddr,
+        writer: WriterId,
+        expected: u32,
+        desired: u32,
+        segments: &mut Vec<GuestMappedSegment>,
+    ) -> Result<Result<u32, u32>, GuestAccessError> {
+        if (addr.get() & 3) != 0 {
+            return Err(GuestAccessError::Alignment {
+                addr,
+                required_align: 4,
+            });
+        }
+        let len = ByteLen::new(4);
+        if addr.checked_add(len).is_none() {
+            return Err(GuestAccessError::AddressOverflow { addr, len });
+        }
+        let Some(_admission) = self.admission.try_enter() else {
+            self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+        let (mut state, _overlaid) =
+            self.prepare_write_phase1(addr, len, writer, true, None, segments)?;
+        self.validate_segments(addr, len, segments, true, true, false)?;
+        let Some(&seg) = segments.first() else {
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        };
+        if segments.len() != 1 || seg.len != len {
+            return Err(fault(addr, len, CoherenceFaultKind::Other));
+        }
+        prevalidate_ledger_range(&state.ledger, seg.paddr, seg.len)
+            .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+        let cas = self
+            .device_memory
+            .atomic_compare_exchange_u32(seg.paddr, expected, desired)
+            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+        let Ok(prev) = cas else {
+            return Ok(cas);
+        };
+        let cleared_pages = self
+            .exclusive_monitor
+            .invalidate_physical_range_returning_cleared(seg.paddr, seg.len);
+        let frame_id = state.current_frame_id;
+        let write_kind = emulator_write_kind_for_writer(writer);
+        let outcome = state
+            .ledger
+            .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
+            .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+        let CpuWriteOutcome::Applied {
+            latest_content_epoch,
+            protection_batch,
+            ..
+        } = outcome
+        else {
+            return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+        };
+        if !protection_batch.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            let reserved_pages = self.trapped_reservation_pages();
+            sync_shared_fastmem_for_physical_range(
+                binding,
+                &self.device_memory,
+                &state.ledger,
+                &reserved_pages,
+                seg.paddr,
+                seg.len,
+                &self.fastmem_vm_failures,
+                &self.fastmem_protection_updates,
+            );
+        }
+        self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        self.bump_region_write_epochs(seg.paddr, seg.len);
+        self.write_epoch.fetch_add(1, Ordering::Release);
+        state
+            .write_log
+            .push(writer, seg.paddr, seg.len, latest_content_epoch)
+            .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+        Ok(Ok(prev))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Shared internal two-phase write path unifying write_bytes, zero_range, and kernel_zero_range."
@@ -3835,6 +4045,46 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
             WritePayload::Zero,
             kind.to_emulator_write_kind(),
             false,
+            &mut slot.segment_scratch,
+        );
+        self.slot = Some(slot);
+        res
+    }
+
+    fn atomic_load_u32(&mut self, addr: GuestVAddr) -> Result<u32, GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self
+            .host
+            .atomic_load_u32_with_scratch(addr, &mut slot.segment_scratch);
+        self.slot = Some(slot);
+        res
+    }
+
+    fn atomic_load_u64(&mut self, addr: GuestVAddr) -> Result<u64, GuestAccessError> {
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self
+            .host
+            .atomic_load_u64_with_scratch(addr, &mut slot.segment_scratch);
+        self.slot = Some(slot);
+        res
+    }
+
+    fn atomic_compare_exchange_u32(
+        &mut self,
+        addr: GuestVAddr,
+        writer: WriterId,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, GuestAccessError> {
+        if writer != self.writer {
+            return Err(fault(addr, ByteLen::new(4), CoherenceFaultKind::UnknownWriter));
+        }
+        let mut slot = self.slot.take().unwrap_or_default();
+        let res = self.host.atomic_compare_exchange_u32_with_scratch(
+            addr,
+            writer,
+            expected,
+            desired,
             &mut slot.segment_scratch,
         );
         self.slot = Some(slot);

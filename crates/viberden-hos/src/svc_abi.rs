@@ -161,11 +161,9 @@ impl<'a> GuestWordMemory<'a> {
 
 impl UserWordMemory for GuestWordMemory<'_> {
     fn load_u32(&mut self, addr: GuestVAddr) -> Result<u32, ResultCode> {
-        let mut buf = [0_u8; 4];
         self.mem
-            .read_bytes(addr, &mut buf)
-            .map_err(map_guest_access_error)?;
-        Ok(u32::from_le_bytes(buf))
+            .atomic_load_u32(addr)
+            .map_err(map_guest_access_error)
     }
 
     fn compare_exchange_u32(
@@ -174,22 +172,15 @@ impl UserWordMemory for GuestWordMemory<'_> {
         expected: u32,
         desired: u32,
     ) -> Result<Result<u32, u32>, ResultCode> {
-        let current = self.load_u32(addr)?;
-        if current != expected {
-            return Ok(Err(current));
-        }
         self.mem
-            .write_bytes(addr, WriterId::HleService(0), &desired.to_le_bytes())
-            .map_err(map_guest_access_error)?;
-        Ok(Ok(current))
+            .atomic_compare_exchange_u32(addr, WriterId::HleService(0), expected, desired)
+            .map_err(map_guest_access_error)
     }
 
     fn load_u64(&mut self, addr: GuestVAddr) -> Result<u64, ResultCode> {
-        let mut buf = [0_u8; 8];
         self.mem
-            .read_bytes(addr, &mut buf)
-            .map_err(map_guest_access_error)?;
-        Ok(u64::from_le_bytes(buf))
+            .atomic_load_u64(addr)
+            .map_err(map_guest_access_error)
     }
 }
 

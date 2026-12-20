@@ -11,7 +11,7 @@ use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(test)]
 static TEST_DROPPED_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -389,6 +389,78 @@ impl DeviceMemory {
 
         if let Some(rs) = run_start_page {
             self.zero_page_run(rs, run_end_page);
+        }
+    }
+
+    /// Atomically loads a 4-byte-aligned little-endian `u32` from physical RAM (`SeqCst`).
+    pub(crate) fn atomic_load_u32(&self, paddr: GuestPAddr) -> Result<u32, HostMemoryError> {
+        if (paddr.get() & 3) != 0 {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(4),
+            });
+        }
+        let (start, _end) = self.validate_physical_range(paddr, ByteLen::new(4))?;
+        let base = self.atomic_slice().as_ptr();
+        // SAFETY: `self` owns a page-aligned (`>= 4096` bytes) live backing allocation of at least
+        // `start + 4` bytes; `start` is 4-byte aligned, so `base.add(start)` is valid, non-null,
+        // 4-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
+        // its backing, and concurrent fastmem/host accesses operate atomically on the same RAM.
+        let atomic = unsafe { AtomicU32::from_ptr(base.add(start).cast::<u32>().cast_mut()) };
+        Ok(u32::from_le(atomic.load(Ordering::SeqCst)))
+    }
+
+    /// Atomically loads an 8-byte-aligned little-endian `u64` from physical RAM (`SeqCst`).
+    pub(crate) fn atomic_load_u64(&self, paddr: GuestPAddr) -> Result<u64, HostMemoryError> {
+        if (paddr.get() & 7) != 0 {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(8),
+            });
+        }
+        let (start, _end) = self.validate_physical_range(paddr, ByteLen::new(8))?;
+        let base = self.atomic_slice().as_ptr();
+        // SAFETY: `self` owns a page-aligned (`>= 4096` bytes) live backing allocation of at least
+        // `start + 8` bytes; `start` is 8-byte aligned, so `base.add(start)` is valid, non-null,
+        // 8-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
+        // its backing, and concurrent fastmem/host accesses operate atomically on the same RAM.
+        let atomic = unsafe { AtomicU64::from_ptr(base.add(start).cast::<u64>().cast_mut()) };
+        Ok(u64::from_le(atomic.load(Ordering::SeqCst)))
+    }
+
+    /// Atomically compares and exchanges a 4-byte-aligned little-endian `u32` in physical RAM
+    /// (`SeqCst`), marking the containing guest page dirty on success.
+    pub(crate) fn atomic_compare_exchange_u32(
+        &self,
+        paddr: GuestPAddr,
+        expected: u32,
+        desired: u32,
+    ) -> Result<Result<u32, u32>, HostMemoryError> {
+        if (paddr.get() & 3) != 0 {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(4),
+            });
+        }
+        let (start, end) = self.validate_physical_range(paddr, ByteLen::new(4))?;
+        let base = self.atomic_slice().as_ptr();
+        // SAFETY: `self` owns a page-aligned (`>= 4096` bytes) live backing allocation of at least
+        // `start + 4` bytes; `start` is 4-byte aligned, so `base.add(start)` is valid, non-null,
+        // 4-byte aligned, and within bounds. `DeviceMemory` never creates `&mut` references over
+        // its backing, so a hardware `AtomicU32::compare_exchange` (`lock cmpxchg`) synchronizes
+        // coherently with concurrent fastmem guest CPU cores.
+        let atomic = unsafe { AtomicU32::from_ptr(base.add(start).cast::<u32>().cast_mut()) };
+        match atomic.compare_exchange(
+            expected.to_le(),
+            desired.to_le(),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(prev) => {
+                self.mark_dirty_range(start, end);
+                Ok(Ok(u32::from_le(prev)))
+            }
+            Err(obs) => Ok(Err(u32::from_le(obs))),
         }
     }
 

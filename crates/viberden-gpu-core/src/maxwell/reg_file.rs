@@ -162,6 +162,42 @@ pub struct RegUndoEntry {
     pub(crate) was_dirty: bool,
 }
 
+/// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
+/// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
+/// explicitly on the draw-state cache fast path).
+#[inline]
+const fn is_draw_volatile_reg(idx: usize) -> bool {
+    matches!(
+        idx,
+        0x0044 // WAIT_FOR_IDLE
+            | 0x008E..=0x008F // AMPERE_INDEX_BUFFER_SIZE_{A,B}
+            | 0x00B2 // SYNC_INFO
+            | 0x0141..=0x0142 // SET_ROOT_TABLE_{SELECTOR,DATA}
+            | 0x035D..=0x035E // VERTEX_BUFFER_{FIRST,COUNT}
+            | 0x0360..=0x0364 // CLEAR_COLOR[0..4], CLEAR_DEPTH
+            | 0x0368 // CLEAR_STENCIL
+            | 0x0378 // FRAGMENT_BARRIER
+            | 0x03DF // TILED_CACHE_BARRIER
+            | 0x043E // CLEAR_CONTROL
+            | 0x0485..=0x0486 // VERTEX_ARRAY_INSTANCE_{FIRST,SUBSEQUENT}
+            | 0x050D..=0x050E // GLOBAL_BASE_{VERTEX,INSTANCE}_INDEX
+            | 0x0585..=0x0586 // DRAW_{END,BEGIN}
+            | 0x05F2..=0x05F8 // INDEX_BUFFER_*
+            | 0x0652 // PRIMITIVE_TOPOLOGY_CONTROL
+            | 0x065C // TOPOLOGY_OVERRIDE
+            | 0x0674 // CLEAR_SURFACE
+            | 0x06C0..=0x06C3 // REPORT_SEMAPHORE_*
+            | 0x08C4 // FALCON_FIRMWARE_CALL4
+            | 0x08E0..=0x08F3 // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
+            | 0x0904
+            | 0x090C
+            | 0x0914
+            | 0x091C
+            | 0x0924 // BIND_GROUPS[0..5].CONSTANT_BUFFER
+            | 0x0D00..=0x0D7F // SHADOW_SCRATCH[0..128]
+    )
+}
+
 /// Pure Maxwell engine register bank with shadow RAM, dirty bitmask, and change generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
@@ -169,6 +205,7 @@ pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
     shadow: [u32; N],
     shadow_control: ShadowRamControl,
     generation: u64,
+    draw_state_gen: u64,
     dirty: DirtyMask<DIRTY_WORDS>,
 }
 
@@ -190,6 +227,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             shadow: [0; N],
             shadow_control: ShadowRamControl::Track,
             generation: 0,
+            draw_state_gen: 1,
             dirty: DirtyMask::new(),
         }
     }
@@ -234,6 +272,21 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         shadow_control: ShadowRamControl,
         generation: u64,
     ) {
+        let next_draw_gen = if entries.is_empty() {
+            self.draw_state_gen
+        } else {
+            self.draw_state_gen.wrapping_add(1)
+        };
+        self.restore_undo_with_draw_gen(entries, shadow_control, generation, next_draw_gen);
+    }
+
+    pub(crate) fn restore_undo_with_draw_gen(
+        &mut self,
+        entries: &[RegUndoEntry],
+        shadow_control: ShadowRamControl,
+        generation: u64,
+        draw_state_gen: u64,
+    ) {
         for entry in entries.iter().rev() {
             if let Some(r) = self.regs.get_mut(entry.idx) {
                 *r = entry.reg;
@@ -245,6 +298,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         }
         self.shadow_control = shadow_control;
         self.generation = generation;
+        self.draw_state_gen = draw_state_gen;
     }
 
     /// Updates the active [`ShadowRamControl`] mode.
@@ -259,6 +313,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         if let (Some(reg_slot), Some(shadow_slot)) =
             (self.regs.get_mut(idx), self.shadow.get_mut(idx))
         {
+            if *reg_slot != value && !is_draw_volatile_reg(idx) {
+                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            }
             *reg_slot = value;
             *shadow_slot = value;
         }
@@ -268,6 +325,13 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Returns the draw-state generation counter, incremented only when a non-volatile register
+    /// value changes.
+    #[must_use]
+    pub const fn draw_state_gen(&self) -> u64 {
+        self.draw_state_gen
     }
 
     /// Returns a shared reference to the dirty bitmask.
@@ -306,6 +370,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             *reg_slot = resolved;
             self.dirty.mark(idx);
             self.generation = self.generation.saturating_add(1);
+            if !is_draw_volatile_reg(idx) {
+                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            }
         }
         Ok(resolved)
     }
@@ -344,6 +411,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             *reg_slot = resolved;
             self.dirty.mark(idx);
             self.generation = self.generation.saturating_add(1);
+            if !is_draw_volatile_reg(idx) {
+                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            }
         }
         Ok(RegUndoEntry {
             idx,
@@ -366,6 +436,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             *reg_slot = value;
             self.dirty.mark(idx);
             self.generation = self.generation.saturating_add(1);
+            if !is_draw_volatile_reg(idx) {
+                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            }
         }
         Ok(())
     }

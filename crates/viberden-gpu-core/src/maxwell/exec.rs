@@ -2449,13 +2449,15 @@ impl MaxwellChannelExecutor {
                 vertex_count,
                 mut state,
             } => {
+                let mut restored = false;
                 let done = build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut state)
                     .and_then(|snap| {
                         let res = sink.draw(&snap, bus);
                         restore_draw_state_scratch(&mut state, snap);
+                        restored = true;
                         res
                     });
-                self.maxwell_3d.recycle_draw_state(state);
+                self.maxwell_3d.recycle_draw_state(state, restored);
                 count_or_skip(done, sink, &mut stats.draws_3d)
             }
             Maxwell3dOpKind::DrawIndexed {
@@ -2465,6 +2467,7 @@ impl MaxwellChannelExecutor {
                 index_buffer,
                 mut state,
             } => {
+                let mut restored = false;
                 let done = build_draw_indexed_snapshot_into(
                     first_index,
                     index_count,
@@ -2475,9 +2478,10 @@ impl MaxwellChannelExecutor {
                 .and_then(|snap| {
                     let res = sink.draw(&snap, bus);
                     restore_draw_state_scratch(&mut state, snap);
+                    restored = true;
                     res
                 });
-                self.maxwell_3d.recycle_draw_state(state);
+                self.maxwell_3d.recycle_draw_state(state, restored);
                 count_or_skip(done, sink, &mut stats.draws_3d)
             }
         }

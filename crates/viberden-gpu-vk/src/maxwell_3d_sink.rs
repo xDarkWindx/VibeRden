@@ -12547,6 +12547,9 @@ impl DirtySsboIndex {
         }
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = std::mem::take(&mut *guard);
+        if !taken.is_empty() {
+            self.mutation_gen.fetch_add(1, Ordering::Release);
+        }
         self.phys_bbox_min.store(u64::MAX, Ordering::Release);
         self.phys_bbox_max.store(0, Ordering::Release);
         self.va_bbox_min.store(u64::MAX, Ordering::Release);
@@ -12554,6 +12557,47 @@ impl DirtySsboIndex {
         self.count.store(0, Ordering::Release);
         self.has_pending_overlays.store(false, Ordering::Release);
         taken
+    }
+
+    /// Restores dirty SSBO records taken by `take_overlapping_phys` or `take_all` when the
+    /// synchronous worker readback fails before completing, preventing silent loss of GPU writes.
+    fn restore_records(&self, records: Vec<DirtySsboRecord>) {
+        if records.is_empty() {
+            return;
+        }
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        for rec in records {
+            if let Some(existing) = guard.iter_mut().find(|r| r.content_id == rec.content_id) {
+                merge_disjoint_dirty_spans(&mut existing.dirty_spans, &rec.dirty_spans);
+                let mut segs: Vec<(u64, u64, u64)> = Vec::with_capacity(
+                    existing
+                        .phys_segments
+                        .len()
+                        .saturating_add(rec.phys_segments.len()),
+                );
+                segs.extend_from_slice(&existing.phys_segments);
+                segs.extend_from_slice(&rec.phys_segments);
+                segs.sort_unstable_by_key(|&(va_off, _, _)| va_off);
+                segs.dedup();
+                let mut ranges: Vec<(u64, u64)> =
+                    segs.iter().map(|&(_, pa, len)| (pa, len)).collect();
+                normalize_phys_ranges(&mut ranges);
+                existing.phys_segments = Arc::from(segs);
+                existing.phys_ranges = Arc::from(ranges);
+                if !rec.pending_overlays.is_empty() {
+                    let mut combined = rec.pending_overlays;
+                    combined.append(&mut existing.pending_overlays);
+                    existing.pending_overlays = combined;
+                }
+            } else {
+                guard.push(rec);
+            }
+        }
+        self.recompute_bboxes(&guard);
+        self.count.store(guard.len() as u64, Ordering::Release);
+        let any_overlays = guard.iter().any(|r| !r.pending_overlays.is_empty());
+        self.has_pending_overlays
+            .store(any_overlays, Ordering::Release);
     }
 
     fn push_host_sync(&self, entry_base: u64, spans: Vec<(usize, Vec<u8>)>) {
@@ -12682,7 +12726,10 @@ impl VkMaxwell3dLandHandle {
             self.dirty_ssbos.bus_lands.fetch_add(1, Ordering::Relaxed);
         }
         let ids: Vec<u64> = matched.iter().map(|r| r.content_id).collect();
-        self.pending_async.flush_with_shared_tx(&self.worker_tx)?;
+        if let Err(err) = self.pending_async.flush_with_shared_tx(&self.worker_tx) {
+            self.dirty_ssbos.restore_records(matched);
+            return Err(err);
+        }
         let tx = {
             let guard = self
                 .worker_tx
@@ -12691,7 +12738,8 @@ impl VkMaxwell3dLandHandle {
             guard.clone()
         };
         let Some(tx) = tx else {
-            return Ok(Vec::new());
+            self.dirty_ssbos.restore_records(matched);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
@@ -12701,12 +12749,20 @@ impl VkMaxwell3dLandHandle {
             })
             .is_err()
         {
-            return Ok(Vec::new());
+            self.dirty_ssbos.restore_records(matched);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let diffs = reply_rx
-            .recv()
-            .map_err(|_| GpuExecError::InvalidSurface("vk_worker_disconnected"))?
-            .map_err(|e| vk_err_to_exec_err(&e))?;
+        let diffs = match reply_rx.recv() {
+            Ok(Ok(diffs)) => diffs,
+            Ok(Err(err)) => {
+                self.dirty_ssbos.restore_records(matched);
+                return Err(vk_err_to_exec_err(&err));
+            }
+            Err(_) => {
+                self.dirty_ssbos.restore_records(matched);
+                return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
+            }
+        };
         let mut out = Vec::with_capacity(matched.len());
         for rec in &matched {
             // Record read history for both CPU host reads (`hl`) and GPU bus reads (`bl`) so
@@ -15430,7 +15486,10 @@ impl VkMaxwell3dSink {
             return Ok((0, 0));
         }
         let t0 = Instant::now();
-        self.flush_pending_async_msgs()?;
+        if let Err(err) = self.flush_pending_async_msgs() {
+            self.dirty_ssbos.restore_records(dirty);
+            return Err(err);
+        }
         let tx = {
             let guard = self
                 .worker_tx_shared
@@ -15439,10 +15498,8 @@ impl VkMaxwell3dSink {
             guard.clone()
         };
         let Some(tx) = tx else {
-            for rec in &dirty {
-                self.ssbo_content_cache.clear_entry_gpu_dirty(rec.entry_base);
-            }
-            return Ok((0, 0));
+            self.dirty_ssbos.restore_records(dirty);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
@@ -15452,12 +15509,16 @@ impl VkMaxwell3dSink {
             })
             .is_err()
         {
-            for rec in &dirty {
-                self.ssbo_content_cache.clear_entry_gpu_dirty(rec.entry_base);
-            }
-            return Ok((0, 0));
+            self.dirty_ssbos.restore_records(dirty);
+            return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let diffs = self.finish_worker_reply(reply_rx.recv())?;
+        let diffs = match self.finish_worker_reply(reply_rx.recv()) {
+            Ok(diffs) => diffs,
+            Err(err) => {
+                self.dirty_ssbos.restore_records(dirty);
+                return Err(err);
+            }
+        };
         let mut wb_bytes = 0u64;
         for rec in &dirty {
             let gpu_spans = diffs

@@ -2402,6 +2402,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .map(|primary| primary.host().global_write_epoch())
     }
 
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        self.guards
+            .first()
+            .map(|primary| primary.host().armed_invalidation_epoch())
+    }
+
     fn arm_ro_gpu_range(
         &mut self,
         gpu_va: GpuVAddr,
@@ -2816,6 +2822,10 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
 
     fn global_write_epoch(&self) -> Option<u64> {
         self.inner.global_write_epoch()
+    }
+
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        self.inner.armed_invalidation_epoch()
     }
 
     fn arm_ro_gpu_range(

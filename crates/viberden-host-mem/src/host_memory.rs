@@ -1173,6 +1173,9 @@ pub struct HostMemory<T, L> {
     /// Global monotonic write-epoch bumped whenever CPU/HLE/fastmem-disarm writes to guest
     /// physical memory or disarms an `Armed` page (`Lote 3B`).
     pub write_epoch: AtomicU64,
+    /// Monotonic mirror of [`PageLedger::armed_invalidation_epoch`], bumped only when a
+    /// `PageProtectionState::Armed` page is written, unwatched, or marked GPU producer.
+    armed_invalidation_epoch: AtomicU64,
     /// Per-2 MiB physical DRAM region write-epoch table (`[O1]`).
     region_write_epochs: Box<[AtomicU64]>,
 }
@@ -1335,6 +1338,7 @@ impl<T, L> HostMemory<T, L> {
             producer_overlay_hits: AtomicU64::new(0),
             producer_overlay_fallbacks: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
+            armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
         })
     }
@@ -1534,6 +1538,21 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn global_write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Returns the monotonic epoch bumped only when a `PageProtectionState::Armed` page is
+    /// invalidated (written, unwatched, or claimed by a GPU producer).
+    #[must_use]
+    pub fn armed_invalidation_epoch(&self) -> u64 {
+        self.armed_invalidation_epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn sync_armed_invalidation_epoch(&self, ledger: &PageLedger) {
+        let next = ledger.armed_invalidation_epoch();
+        if self.armed_invalidation_epoch.load(Ordering::Relaxed) != next {
+            self.armed_invalidation_epoch.store(next, Ordering::Release);
+        }
     }
 
     /// Returns the monotonic write-epoch counter for 2 MiB physical region `region_idx`,
@@ -1830,7 +1849,9 @@ impl<T, L> HostMemory<T, L> {
         F: FnOnce(&mut PageLedger) -> R,
     {
         let mut state = self.lock_gate()?;
-        Ok(f(&mut state.ledger))
+        let res = f(&mut state.ledger);
+        self.sync_armed_invalidation_epoch(&state.ledger);
+        Ok(res)
     }
 
     /// Drains all registered writer queues in deterministic [`WriterId`] order (`Back` consume).
@@ -2120,6 +2141,7 @@ impl<T, L> HostMemory<T, L> {
             },
         )?;
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
+        self.sync_armed_invalidation_epoch(&state.ledger);
         self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(result)
     }
@@ -2216,6 +2238,7 @@ impl<T, L> HostMemory<T, L> {
                 ByteLen::new(end.saturating_sub(start)),
             );
         }
+        self.sync_armed_invalidation_epoch(&state.ledger);
         self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -2388,6 +2411,7 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             )?;
         }
+        self.sync_armed_invalidation_epoch(&state.ledger);
         self.write_epoch.fetch_add(1, Ordering::Release);
         Ok(true)
     }
@@ -2537,6 +2561,7 @@ impl<T, L> HostMemory<T, L> {
                 &self.fastmem_protection_updates,
             )?;
         }
+        self.sync_armed_invalidation_epoch(&state.ledger);
         if non_empty_u64 > 0 {
             self.write_epoch.fetch_add(1, Ordering::Release);
         }
@@ -2821,6 +2846,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(paddr, len);
+            self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -2915,6 +2941,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             };
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(paddr, len);
+            self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log
@@ -3550,6 +3577,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         }
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         self.bump_region_write_epochs(seg.paddr, seg.len);
+        self.sync_armed_invalidation_epoch(&state.ledger);
         self.write_epoch.fetch_add(1, Ordering::Release);
         state
             .write_log
@@ -3794,6 +3822,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 );
             }
             self.bump_region_write_epochs(seg.paddr, seg.len);
+            self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
             state
                 .write_log

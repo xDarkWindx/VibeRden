@@ -339,6 +339,12 @@ pub trait GpuMemoryBus {
         None
     }
 
+    /// Returns the monotonic epoch bumped only when a `PageProtectionState::Armed` guest page is
+    /// written, unwatched, or claimed by a GPU producer.
+    fn armed_invalidation_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Arms all physical guest pages backing `[gpu_va, gpu_va + len)` as read-only (`Armed`) and
     /// snapshots their `(PageIndex, ContentEpoch)` pairs (`Lote 3B`).
     ///

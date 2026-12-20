@@ -9547,6 +9547,7 @@ struct HeapIncrementalPatch {
     new_tic_epoch: Option<u64>,
     new_tsc_epoch: Option<u64>,
     new_global_epoch: Option<u64>,
+    new_armed_epoch: Option<u64>,
     resident: Vec<ResidentTexBinding>,
 }
 
@@ -9640,6 +9641,9 @@ struct CachedBindlessHeapState {
     tsc_region_epochs: RegionEpochs,
     tsc_page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     global_write_epoch: Option<u64>,
+    /// Snapshot of `GpuMemoryBus::armed_invalidation_epoch` when every TIC, TSC, and watched
+    /// texture page in this heap is RO-armed (`None` if any range lacks RO page stamps).
+    armed_invalidation_epoch: Option<u64>,
     /// `(slot, gpu_va, len, region_epoch, page_stamps)` covering resolved static textures.
     watched_ranges: Vec<(u32, GpuVAddr, ByteLen, u64, Arc<[(PageIndex, ContentEpoch)]>)>,
     /// 2 MiB physical region index (`page_idx >> 9`) -> `(last_epoch, watched_ranges indices)`
@@ -9839,6 +9843,7 @@ impl CachedBindlessHeapState {
         const HEAP_SLOT_BITSET_WORDS: usize =
             (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
         let cur_global = bus.global_write_epoch();
+        let cur_armed = bus.armed_invalidation_epoch();
         let mut changed_tics: Vec<(u32, [u32; 8])> = Vec::new();
         let mut changed_tic_bits = [0u64; HEAP_SLOT_BITSET_WORDS];
         let mut changed_tscs: Vec<(u32, [u32; 8])> = Vec::new();
@@ -9858,8 +9863,10 @@ impl CachedBindlessHeapState {
             }
         };
         let static_unchanged = if !mapping_changed
-            && self.global_write_epoch.is_some()
-            && cur_global == self.global_write_epoch
+            && ((self.armed_invalidation_epoch.is_some()
+                && cur_armed == self.armed_invalidation_epoch)
+                || (self.global_write_epoch.is_some()
+                    && cur_global == self.global_write_epoch))
         {
             true
         } else {
@@ -10172,6 +10179,9 @@ impl CachedBindlessHeapState {
             }
             if changed_tics.is_empty() && changed_tscs.is_empty() {
                 self.global_write_epoch = cur_global;
+                if self.armed_invalidation_epoch.is_some() {
+                    self.armed_invalidation_epoch = cur_armed;
+                }
                 if let Some(ep) = new_tic_epoch {
                     self.tic_epoch = ep;
                 }
@@ -10437,6 +10447,7 @@ impl CachedBindlessHeapState {
                 new_tic_epoch,
                 new_tsc_epoch,
                 new_global_epoch: cur_global,
+                new_armed_epoch: cur_armed,
                 resident: bindings,
             });
         }
@@ -22077,6 +22088,9 @@ impl VkMaxwell3dSink {
                                         }
                                     }
                                 }
+                                if stamps.is_empty() {
+                                    cached.armed_invalidation_epoch = None;
+                                }
                                 cached
                                     .watched_ranges
                                     .push((tex.slot, r.gpu_va(), r.len(), ep, stamps));
@@ -22127,6 +22141,16 @@ impl VkMaxwell3dSink {
                                 RegionEpochs::capture(bus, &cached.tsc_page_stamps);
                         }
                         cached.global_write_epoch = patch.new_global_epoch;
+                        if cached.armed_invalidation_epoch.is_some()
+                            && (cmd.tic_pool.address.get() == 0
+                                || !cached.tic_page_stamps.is_empty())
+                            && (cmd.tsc_pool.address.get() == 0
+                                || !cached.tsc_page_stamps.is_empty())
+                        {
+                            cached.armed_invalidation_epoch = patch.new_armed_epoch;
+                        } else {
+                            cached.armed_invalidation_epoch = None;
+                        }
                         if res_tex_ctx.any_clean_resident_hit {
                             cached.all_resident_dirty = false;
                         }
@@ -22229,6 +22253,7 @@ impl VkMaxwell3dSink {
                     let pre_raw_gmmu = bus.gmmu_mapping_generation();
                     let pre_raw_host = bus.host_mapping_epoch();
                     let pre_global = bus.global_write_epoch();
+                    let pre_armed = bus.armed_invalidation_epoch();
                     let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(
                             cmd.tic_pool.address,
@@ -22432,6 +22457,13 @@ impl VkMaxwell3dSink {
                             let has_crop_slots = resident_slots
                                 .iter()
                                 .any(|r: &CachedHeapResidentSlot| r.copy_extent.is_some());
+                            let all_armed = (cmd.tic_pool.address.get() == 0
+                                || !tic_page_stamps.is_empty())
+                                && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty())
+                                && watched_ranges
+                                    .iter()
+                                    .all(|(_, _, _, _, stamps)| !stamps.is_empty());
+                            let armed_invalidation_epoch = all_armed.then_some(pre_armed).flatten();
                             self.cached_bindless_heap = Some(CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
@@ -22451,6 +22483,7 @@ impl VkMaxwell3dSink {
                                 tsc_region_epochs,
                                 tsc_page_stamps,
                                 global_write_epoch: pre_global,
+                                armed_invalidation_epoch,
                                 watched_ranges,
                                 watched_regions,
                                 watched_region_map,

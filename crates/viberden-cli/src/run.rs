@@ -10728,7 +10728,7 @@ pub(crate) fn resolve_run_config(
     if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
         merge_policy_layer(
             &mut merged,
-            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast,feedback_barrier=general",
+            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned,gpu_threading=split,cpu_accuracy=fast,feedback_barrier=general,astc_decode=gpu",
             "--perf-preset",
         )?;
     }
@@ -10828,7 +10828,8 @@ pub(crate) fn resolve_run_config(
             | PolicyId::ReadbackEager
             | PolicyId::FastmemFaultSite
             | PolicyId::PageRewatch
-            | PolicyId::FeedbackBarrier => true,
+            | PolicyId::FeedbackBarrier
+            | PolicyId::AstcDecode => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
             PolicyId::CpuAccuracy => {
                 matches!(selected, "exact" | "fast")

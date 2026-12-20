@@ -1062,6 +1062,65 @@ const FEEDBACK_BARRIER_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::AstcDecode` (`docs/architecture.md` §8.1, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AstcDecodeMode {
+    /// Decodes ASTC textures on the CPU thread pool before upload (`cpu`, exact default).
+    #[default]
+    Cpu,
+    /// Uploads linear deswizzled ASTC blocks and transcodes ASTC -> BC3 via Vulkan compute (`gpu`).
+    Gpu,
+}
+
+impl AstcDecodeMode {
+    /// Every declared `astc_decode` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Cpu, Self::Gpu];
+
+    /// Canonical lowercase mode token matching `PolicyId::AstcDecode`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+
+    /// Parses an `astc_decode` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        match name {
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AstcDecodeMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const ASTC_DECODE_EXACT: PolicyModeSpec = PolicyModeSpec::exact(AstcDecodeMode::Cpu.as_str());
+const ASTC_DECODE_SPEC: PolicySpec = PolicySpec {
+    name: "astc_decode",
+    modes: &[
+        ASTC_DECODE_EXACT,
+        PolicyModeSpec::relaxed(
+            AstcDecodeMode::Gpu.as_str(),
+            "uploads linear deswizzled ASTC blocks and transcodes ASTC to BC3 via Vulkan compute shaders instead of CPU threads",
+            None,
+            false,
+        ),
+    ],
+    default_mode: AstcDecodeMode::Cpu.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -1187,6 +1246,8 @@ define_policy_ids! {
     CpuThreading => (cpu_threading, CPU_THREADING_SPEC, CPU_THREADING_EXACT),
     /// Resident GPU layout and bindless feedback-barrier policy (`exact | general`, §8.2).
     FeedbackBarrier => (feedback_barrier, FEEDBACK_BARRIER_SPEC, FEEDBACK_BARRIER_EXACT),
+    /// ASTC texture decoding execution target (`cpu | gpu`, §8.1).
+    AstcDecode => (astc_decode, ASTC_DECODE_SPEC, ASTC_DECODE_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1455,6 +1516,12 @@ impl PolicySet {
     pub fn feedback_barrier_mode(&self) -> FeedbackBarrierMode {
         FeedbackBarrierMode::from_mode_name(self.mode_name(PolicyId::FeedbackBarrier))
             .unwrap_or_default()
+    }
+
+    /// Returns the typed [`AstcDecodeMode`] selected for `PolicyId::AstcDecode`.
+    #[must_use]
+    pub fn astc_decode_mode(&self) -> AstcDecodeMode {
+        AstcDecodeMode::from_mode_name(self.mode_name(PolicyId::AstcDecode)).unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.

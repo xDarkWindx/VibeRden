@@ -191,6 +191,7 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_range(&mut mask, 0x008E, 0x008F); // AMPERE_INDEX_BUFFER_SIZE_{A,B}
     set_mask_bit(&mut mask, 0x00B2); // SYNC_INFO
     set_mask_range(&mut mask, 0x0141, 0x0142); // SET_ROOT_TABLE_{SELECTOR,DATA}
+    set_mask_range(&mut mask, 0x0180, 0x01BF); // AMPERE_VERTEX_STREAM_SIZES[0..32]
     set_mask_range(&mut mask, 0x035D, 0x035E); // VERTEX_BUFFER_{FIRST,COUNT}
     set_mask_range(&mut mask, 0x0360, 0x0364); // CLEAR_COLOR[0..4], CLEAR_DEPTH
     set_mask_bit(&mut mask, 0x0368); // CLEAR_STENCIL
@@ -205,6 +206,14 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
     set_mask_bit(&mut mask, 0x065C); // TOPOLOGY_OVERRIDE
     set_mask_bit(&mut mask, 0x0674); // CLEAR_SURFACE
     set_mask_range(&mut mask, 0x06C0, 0x06C3); // REPORT_SEMAPHORE_*
+    let mut vs_i = 0usize;
+    while vs_i < 32 {
+        let base = 0x0700usize.wrapping_add(vs_i.wrapping_mul(4));
+        set_mask_bit(&mut mask, base.wrapping_add(1)); // VERTEX_STREAMS[i].START_A
+        set_mask_bit(&mut mask, base.wrapping_add(2)); // VERTEX_STREAMS[i].START_B
+        vs_i = vs_i.wrapping_add(1);
+    }
+    set_mask_range(&mut mask, 0x07C0, 0x07FF); // VERTEX_STREAM_LIMITS[0..32]
     set_mask_bit(&mut mask, 0x08C4); // FALCON_FIRMWARE_CALL4
     set_mask_range(&mut mask, 0x08E0, 0x08F3); // CONST_BUFFER_{SIZE,ADDR_HI,ADDR_LO,OFFSET,DATA[0..16]}
     set_mask_bit(&mut mask, 0x0904); // BIND_GROUPS[0].CONSTANT_BUFFER
@@ -217,6 +226,15 @@ const fn build_draw_volatile_mask() -> [u64; MAXWELL_3D_DIRTY_WORDS] {
 }
 
 static DRAW_VOLATILE_MASK: [u64; MAXWELL_3D_DIRTY_WORDS] = build_draw_volatile_mask();
+
+/// Returns `true` for Maxwell/Ampere 3D registers that carry vertex-stream start addresses or
+/// byte sizes/limits (updated per mesh without altering pipeline/preamble state).
+#[inline(always)]
+const fn is_vertex_stream_range_reg(idx: usize) -> bool {
+    (idx >= 0x0180 && idx <= 0x01BF)
+        || (idx >= 0x07C0 && idx <= 0x07FF)
+        || ((idx & !0x7F) == 0x0700 && ((idx & 3) == 1 || (idx & 3) == 2))
+}
 
 /// Returns `true` for Maxwell 3D registers that do not affect the cached decoded fields of
 /// `Maxwell3dDrawState` (either never read during draw state capture or always refreshed
@@ -237,6 +255,7 @@ pub struct RegisterBank<const N: usize, const DIRTY_WORDS: usize> {
     shadow_control: ShadowRamControl,
     generation: u64,
     draw_state_gen: u64,
+    vertex_stream_range_gen: u64,
     dirty: DirtyMask<DIRTY_WORDS>,
 }
 
@@ -259,6 +278,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             shadow_control: ShadowRamControl::Track,
             generation: 0,
             draw_state_gen: 1,
+            vertex_stream_range_gen: 1,
             dirty: DirtyMask::new(),
         }
     }
@@ -330,6 +350,9 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         self.shadow_control = shadow_control;
         self.generation = generation;
         self.draw_state_gen = draw_state_gen;
+        if !entries.is_empty() {
+            self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+        }
     }
 
     /// Updates the active [`ShadowRamControl`] mode.
@@ -344,8 +367,12 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         if let (Some(reg_slot), Some(shadow_slot)) =
             (self.regs.get_mut(idx), self.shadow.get_mut(idx))
         {
-            if *reg_slot != value && !is_draw_volatile_reg(idx) {
-                self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            if *reg_slot != value {
+                if !is_draw_volatile_reg(idx) {
+                    self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+                } else if is_vertex_stream_range_reg(idx) {
+                    self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
+                }
             }
             *reg_slot = value;
             *shadow_slot = value;
@@ -363,6 +390,19 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     #[must_use]
     pub const fn draw_state_gen(&self) -> u64 {
         self.draw_state_gen
+    }
+
+    /// Returns the vertex-stream address/size/limit generation counter.
+    #[must_use]
+    pub const fn vertex_stream_range_gen(&self) -> u64 {
+        self.vertex_stream_range_gen
+    }
+
+    /// Explicitly advances `draw_state_gen` (e.g. when a volatile stream-range write toggles
+    /// whether a vertex stream is null/active, changing vertex layout).
+    #[inline]
+    pub(crate) fn bump_draw_state_gen(&mut self) {
+        self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
     }
 
     /// Returns a shared reference to the dirty bitmask.
@@ -403,6 +443,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             self.generation = self.generation.saturating_add(1);
             if !is_draw_volatile_reg(idx) {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            } else if is_vertex_stream_range_reg(idx) {
+                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
             }
         }
         Ok(resolved)
@@ -456,6 +498,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             self.generation = self.generation.saturating_add(1);
             if !is_draw_volatile_reg(idx) {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            } else if is_vertex_stream_range_reg(idx) {
+                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
             }
         }
         Ok((
@@ -484,6 +528,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
             self.generation = self.generation.saturating_add(1);
             if !is_draw_volatile_reg(idx) {
                 self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
+            } else if is_vertex_stream_range_reg(idx) {
+                self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
             }
         }
         Ok(())

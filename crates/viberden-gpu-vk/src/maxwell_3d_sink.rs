@@ -3006,7 +3006,7 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
             u64::from(tic.pitch_bytes).checked_mul(u64::from(by))
         }
         TicHeaderVersion::BlockLinear => {
-            let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
+            let (mip_offsets_arr, mip_count, layer_stride) = compute_block_linear_mip_layout_stack(
                 tic.width,
                 tic.height,
                 depth,
@@ -3020,6 +3020,7 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
                 total_mips,
             )
             .ok()?;
+            let mip_offsets = mip_offsets_arr.get(..mip_count)?;
             let mut max_end = 0u64;
             for m in min_mip..=max_mip {
                 let mip = *mip_offsets.get(usize::try_from(m).ok()?)?;
@@ -10248,7 +10249,7 @@ pub struct VkMaxwell3dSink {
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     rt_zeta_memo: Vec<RtZetaMemo>,
     stage_tex_bank_memo: [FxHashMap<u64, StageTexBankMemo>; 2],
-    last_draw_shaders: Option<Box<LastDrawShadersCache>>,
+    draw_shaders_cache: FxHashMap<(u64, u64, u32), LastDrawShadersCache>,
     last_draw_preamble: Option<Box<LastDrawPreambleCache>>,
     local_dirty_ssbo_spans: FxHashMap<u64, (u64, u64)>,
     local_dirty_ssbo_gen: u64,
@@ -12903,7 +12904,7 @@ impl VkMaxwell3dSink {
             scratch_res_tex_ranges: Vec::new(),
             rt_zeta_memo: Vec::new(),
             stage_tex_bank_memo: [FxHashMap::default(), FxHashMap::default()],
-            last_draw_shaders: None,
+            draw_shaders_cache: FxHashMap::default(),
             last_draw_preamble: None,
             local_dirty_ssbo_spans: FxHashMap::default(),
             local_dirty_ssbo_gen: 0,
@@ -14856,7 +14857,7 @@ impl VkMaxwell3dSink {
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
-        self.last_draw_shaders = None;
+        self.draw_shaders_cache.clear();
         self.last_draw_preamble = None;
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
@@ -15413,7 +15414,7 @@ impl VkMaxwell3dSink {
     fn apply_device_caps(&mut self, caps: ShaderDeviceCaps) {
         self.translate_config.device_caps = caps;
         self.device_caps_synced = true;
-        self.last_draw_shaders = None;
+        self.draw_shaders_cache.clear();
         self.last_draw_preamble = None;
     }
 
@@ -15612,7 +15613,7 @@ impl VkMaxwell3dSink {
         self.rt_zeta_memo.clear();
         self.stage_tex_bank_memo[0].clear();
         self.stage_tex_bank_memo[1].clear();
-        self.last_draw_shaders = None;
+        self.draw_shaders_cache.clear();
         self.last_draw_preamble = None;
         if let Some(mut verify_sink) = self.verify_blit_sink.take() {
             let _ = verify_sink.finish();
@@ -15711,7 +15712,7 @@ fn read_native_root_table_word(
 pub(crate) struct CbufReadCache {
     entries: FxHashMap<(u64, usize, usize), CbufCacheEntry>,
     zero_cbufs: FxHashMap<usize, (Arc<[u8]>, u64)>,
-    native_root_cache: Vec<(u32, usize, [u32; NativeRootTables::WORDS_PER_TABLE], Arc<[u8]>, u64)>,
+    native_root_cache: Vec<(u32, usize, [u32; NativeRootTables::WORDS_PER_TABLE], CbufData, u64)>,
     read_scratch: Vec<u8>,
     next_cbuf_id: u64,
     zero_cbuf_16_id: u64,
@@ -15912,12 +15913,11 @@ impl CbufReadCache {
         let data = CbufData::from_slice(fresh_slice);
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
-            let region_write_epoch = if read_usize > 0 {
-                bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
-            } else {
-                Some(0)
-            };
-            if self.entries.len() >= 4096 && !self.entries.contains_key(&key) {
+            // Defer `region_write_epoch_for_gpu_range` until a second access actually re-uses this
+            // entry across a global write epoch, avoiding per-draw page-table lookups on one-shot
+            // ring-buffer UBO allocations.
+            let region_write_epoch = if read_usize == 0 { Some(0) } else { None };
+            if self.entries.len() >= 16_384 && !self.entries.contains_key(&key) {
                 self.entries.clear();
             }
             self.entries.insert(
@@ -16098,7 +16098,7 @@ fn fetch_stage_cbufs_cached(
                     .iter()
                     .find(|(b, l, w, _, _)| *b == cbuf.binding && *l == len && w == words)
             {
-                out.push((stage, cbuf.binding, CbufData::Shared(Arc::clone(cached))));
+                out.push((stage, cbuf.binding, cached.clone()));
                 out_ids.push(*cid);
                 continue;
             }
@@ -16118,7 +16118,7 @@ fn fetch_stage_cbufs_cached(
                     *dst = w.to_le_bytes();
                 }
             }
-            let data: Arc<[u8]> = Arc::from(&cbuf_cache.read_scratch[..len]);
+            let data = CbufData::from_slice(&cbuf_cache.read_scratch[..len]);
             let cid = if let Some(words) = words_opt {
                 let id = cbuf_cache.alloc_id();
                 if let Some(slot) = cbuf_cache
@@ -16128,13 +16128,13 @@ fn fetch_stage_cbufs_cached(
                 {
                     slot.1 = len;
                     slot.2 = *words;
-                    slot.3 = Arc::clone(&data);
+                    slot.3 = data.clone();
                     slot.4 = id;
                     id
                 } else if cbuf_cache.native_root_cache.len() < NativeRootTables::COUNT {
                     cbuf_cache
                         .native_root_cache
-                        .push((cbuf.binding, len, *words, Arc::clone(&data), id));
+                        .push((cbuf.binding, len, *words, data.clone(), id));
                     id
                 } else {
                     0
@@ -16142,7 +16142,7 @@ fn fetch_stage_cbufs_cached(
             } else {
                 0
             };
-            out.push((stage, cbuf.binding, CbufData::Shared(data)));
+            out.push((stage, cbuf.binding, data));
             out_ids.push(cid);
             continue;
         }
@@ -25232,8 +25232,20 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (cur_sh_gmmu, cur_sh_host) = effective_mapping_epochs(bus);
         let cur_sh_global = bus.global_write_epoch();
         let cur_sh_armed = bus.armed_invalidation_epoch();
+        let sh_pair_key = (
+            cmd.vertex_program.gpu_va.get(),
+            if cmd.fragment_program.enabled {
+                cmd.fragment_program.gpu_va.get()
+            } else {
+                0
+            },
+            u32::try_from(ctx.formats.len()).unwrap_or(0)
+                | ((ctx.formats.first().map_or(0u32, |f| f.raw()) & 0xFF) << 8)
+                | (u32::from(cmd.fragment_program.enabled) << 16)
+                | (u32::from(wants_dual_src) << 17),
+        );
         let sh_mru_hit = if let Some(gmmu_gen) = cur_sh_gmmu
-            && let Some(ref mut m) = self.last_draw_shaders
+            && let Some(m) = self.draw_shaders_cache.get_mut(&sh_pair_key)
             && m.vs_va == cmd.vertex_program.gpu_va.get()
             && m.fs_enabled == cmd.fragment_program.enabled
             && (!m.fs_enabled || m.fs_va == cmd.fragment_program.gpu_va.get())
@@ -25260,11 +25272,17 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 && m.global_write_epoch == cur_sh_global)
                 || (m.armed_invalidation_epoch.is_some()
                     && cur_sh_armed == m.armed_invalidation_epoch)
-                || (!m.vs_region_epochs.is_empty()
-                    && m.vs_region_epochs.is_valid(bus)
-                    && (!m.fs_enabled
-                        || (!m.fs_region_epochs.is_empty() && m.fs_region_epochs.is_valid(bus))))
             {
+                true
+            } else if !m.vs_region_epochs.is_empty()
+                && m.vs_region_epochs.is_valid(bus)
+                && (!m.fs_enabled
+                    || (!m.fs_region_epochs.is_empty() && m.fs_region_epochs.is_valid(bus)))
+            {
+                m.global_write_epoch = cur_sh_global;
+                if m.armed_invalidation_epoch.is_some() {
+                    m.armed_invalidation_epoch = cur_sh_armed;
+                }
                 true
             } else {
                 let vs_ok = bus
@@ -25280,6 +25298,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     ) == Some(m.fs_region_epoch);
                 if vs_ok && fs_ok {
                     m.global_write_epoch = cur_sh_global;
+                    if m.armed_invalidation_epoch.is_some() {
+                        m.armed_invalidation_epoch = cur_sh_armed;
+                    }
                     true
                 } else {
                     false
@@ -25410,41 +25431,51 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     for (dst, &src) in formats.iter_mut().zip(ctx.formats.iter()) {
                         *dst = src;
                     }
-                    self.last_draw_shaders = Some(Box::new(LastDrawShadersCache {
-                        vs_va: cmd.vertex_program.gpu_va.get(),
-                        vs_len,
-                        vs_region_epoch: vs_reg_ep,
-                        vs_region_epochs,
-                        fs_enabled: cmd.fragment_program.enabled,
-                        fs_va: cmd.fragment_program.gpu_va.get(),
-                        fs_len,
-                        fs_region_epoch: fs_reg_ep,
-                        fs_region_epochs,
-                        armed_invalidation_epoch,
-                        is_ampere: cmd.is_ampere_shader,
-                        gmmu_gen,
-                        host_epoch: cur_sh_host,
-                        global_write_epoch: cur_sh_global,
-                        formats,
-                        fmt_len,
-                        viewport_swizzle_raw: cmd.viewport_swizzle_raw,
-                        depth_mode_minus_one_to_one: cmd.depth_mode_minus_one_to_one,
-                        y_negate,
-                        invert_point_coord_y,
-                        alpha_test,
-                        mandated_early_z: cmd.mandated_early_z,
-                        user_clip_enable: cmd.user_clip_enable,
-                        wants_dual_src,
-                        linked_tsc: ctx.via_header_index,
-                        demote: self.demote_supported.load(Ordering::Acquire),
-                        dual_src_supported: self.dual_src_blend_supported.load(Ordering::Acquire),
-                        device_caps_synced: self.device_caps_synced,
-                        vertex_input_types: build_vertex_input_types_from_attribs(
-                            &cmd.vertex_attribs,
-                        ),
-                        vs: translated.0.clone(),
-                        fs: translated.1.clone(),
-                    }));
+                    if self.draw_shaders_cache.len() >= 512
+                        && !self.draw_shaders_cache.contains_key(&sh_pair_key)
+                    {
+                        self.draw_shaders_cache.clear();
+                    }
+                    self.draw_shaders_cache.insert(
+                        sh_pair_key,
+                        LastDrawShadersCache {
+                            vs_va: cmd.vertex_program.gpu_va.get(),
+                            vs_len,
+                            vs_region_epoch: vs_reg_ep,
+                            vs_region_epochs,
+                            fs_enabled: cmd.fragment_program.enabled,
+                            fs_va: cmd.fragment_program.gpu_va.get(),
+                            fs_len,
+                            fs_region_epoch: fs_reg_ep,
+                            fs_region_epochs,
+                            armed_invalidation_epoch,
+                            is_ampere: cmd.is_ampere_shader,
+                            gmmu_gen,
+                            host_epoch: cur_sh_host,
+                            global_write_epoch: cur_sh_global,
+                            formats,
+                            fmt_len,
+                            viewport_swizzle_raw: cmd.viewport_swizzle_raw,
+                            depth_mode_minus_one_to_one: cmd.depth_mode_minus_one_to_one,
+                            y_negate,
+                            invert_point_coord_y,
+                            alpha_test,
+                            mandated_early_z: cmd.mandated_early_z,
+                            user_clip_enable: cmd.user_clip_enable,
+                            wants_dual_src,
+                            linked_tsc: ctx.via_header_index,
+                            demote: self.demote_supported.load(Ordering::Acquire),
+                            dual_src_supported: self
+                                .dual_src_blend_supported
+                                .load(Ordering::Acquire),
+                            device_caps_synced: self.device_caps_synced,
+                            vertex_input_types: build_vertex_input_types_from_attribs(
+                                &cmd.vertex_attribs,
+                            ),
+                            vs: translated.0.clone(),
+                            fs: translated.1.clone(),
+                        },
+                    );
                 }
             }
             translated
@@ -25503,7 +25534,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if self.config.residency_mode != GpuResidencyMode::Exact {
             if state_epoch != 0
                 && self.config.residency_mode == GpuResidencyMode::Resident
-                && let Some(ref sh_mru) = self.last_draw_shaders
+                && let Some(sh_mru) = self.draw_shaders_cache.get(&sh_pair_key)
                 && sh_mru.vs_va == cmd.vertex_program.gpu_va.get()
                 && sh_mru.fs_enabled == cmd.fragment_program.enabled
                 && (!sh_mru.fs_enabled || sh_mru.fs_va == cmd.fragment_program.gpu_va.get())

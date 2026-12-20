@@ -2566,6 +2566,19 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 span_last_hit,
                 span_cursor,
             } = &mut *scratch;
+            // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
+            if let Some((phys_start, _, _, _)) = lookup_or_fill_span_tlb(
+                &self.guards,
+                self.as_space,
+                gpu_va.get(),
+                len.get(),
+                span_tlb,
+                span_last_hit,
+                span_cursor,
+            ) {
+                let single = [(GuestPAddr::new(phys_start), len)];
+                return Some(primary.host().region_write_epoch_for_ranges(&single));
+            }
             phys_ranges.clear();
             resolve_backing_ranges_cached(
                 &self.guards,

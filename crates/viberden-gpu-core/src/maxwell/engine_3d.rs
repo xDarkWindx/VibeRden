@@ -1557,6 +1557,7 @@ struct CapturedProgramAndRootTables {
 struct CachedDrawState {
     draw_state_gen: u64,
     const_buffers_gen: u64,
+    vertex_stream_range_gen: u64,
     ampere_mode: bool,
     state: Box<Maxwell3dDrawState>,
 }
@@ -1586,7 +1587,7 @@ pub struct Maxwell3dEngine {
     draw_instance_offset: u32,
     draw_state_pool: Vec<Box<Maxwell3dDrawState>>,
     cached_draw_state: Option<CachedDrawState>,
-    in_flight_fast_draw: Option<(u64, u64, bool)>,
+    in_flight_fast_draw: Option<(u64, u64, u64, bool)>,
     in_flight_fast_draw_count: u32,
     root_tables_pool: Option<Box<NativeRootTables>>,
     fast_draw_capture: bool,
@@ -1803,7 +1804,7 @@ impl Maxwell3dEngine {
     }
 
     #[inline]
-    pub(crate) const fn in_flight_fast_draw_tag(&self) -> Option<(u64, u64, bool)> {
+    pub(crate) const fn in_flight_fast_draw_tag(&self) -> Option<(u64, u64, u64, bool)> {
         self.in_flight_fast_draw
     }
 
@@ -1816,11 +1817,13 @@ impl Maxwell3dEngine {
         let tag = self.in_flight_fast_draw.take();
         if restored
             && self.in_flight_fast_draw_count == 0
-            && let Some((draw_state_gen, const_buffers_gen, ampere_mode)) = tag
+            && let Some((draw_state_gen, const_buffers_gen, vertex_stream_range_gen, ampere_mode)) =
+                tag
         {
             if let Some(prev) = self.cached_draw_state.replace(CachedDrawState {
                 draw_state_gen,
                 const_buffers_gen,
+                vertex_stream_range_gen,
                 ampere_mode,
                 state,
             }) {
@@ -3321,7 +3324,8 @@ impl Maxwell3dEngine {
         &mut self,
         topology: u32,
     ) -> Result<Box<Maxwell3dDrawState>, MaxwellFrontError> {
-        let cur_draw_gen = self.regs.draw_state_gen();
+        let mut cur_draw_gen = self.regs.draw_state_gen();
+        let cur_vs_gen = self.regs.vertex_stream_range_gen();
         let mut pooled = if self.fast_draw_capture {
             if let Some(mut cached) = self.cached_draw_state.take() {
                 if cached.draw_state_gen == cur_draw_gen && cached.ampere_mode == self.ampere_mode {
@@ -3340,6 +3344,33 @@ impl Maxwell3dEngine {
                     cached.state.base_vertex = base_vertex;
                     cached.state.base_instance = base_instance;
                     cached.state.instance_count = 1;
+                    if cached.vertex_stream_range_gen != cur_vs_gen {
+                        let mut prev_meta = [(0u8, 0u16, false, 0u32); NUM_VERTEX_STREAMS];
+                        let prev_len = cached.state.vertex_streams.len().min(NUM_VERTEX_STREAMS);
+                        for (dst, s) in prev_meta
+                            .iter_mut()
+                            .zip(cached.state.vertex_streams.iter().take(prev_len))
+                        {
+                            *dst = (s.index, s.stride, s.instanced, s.divisor);
+                        }
+                        self.decode_vertex_streams_into(&mut cached.state.vertex_streams)?;
+                        let same_layout = cached.state.vertex_streams.len() == prev_len
+                            && cached
+                                .state
+                                .vertex_streams
+                                .iter()
+                                .zip(prev_meta.iter().take(prev_len))
+                                .all(|(s, &(i, st, inst, div))| {
+                                    s.index == i
+                                        && s.stride == st
+                                        && s.instanced == inst
+                                        && s.divisor == div
+                                });
+                        if !same_layout {
+                            self.regs.bump_draw_state_gen();
+                            cur_draw_gen = self.regs.draw_state_gen();
+                        }
+                    }
                     if cached.const_buffers_gen != self.const_buffers_gen {
                         cached.state.const_buffers = self.const_buffers;
                     }
@@ -3354,7 +3385,12 @@ impl Maxwell3dEngine {
                     self.in_flight_fast_draw_count =
                         self.in_flight_fast_draw_count.saturating_add(1);
                     self.in_flight_fast_draw = if self.in_flight_fast_draw_count == 1 {
-                        Some((cur_draw_gen, self.const_buffers_gen, self.ampere_mode))
+                        Some((
+                            cur_draw_gen,
+                            self.const_buffers_gen,
+                            cur_vs_gen,
+                            self.ampere_mode,
+                        ))
                     } else {
                         None
                     };
@@ -3568,7 +3604,12 @@ impl Maxwell3dEngine {
         if self.fast_draw_capture {
             self.in_flight_fast_draw_count = self.in_flight_fast_draw_count.saturating_add(1);
             self.in_flight_fast_draw = if self.in_flight_fast_draw_count == 1 {
-                Some((cur_draw_gen, self.const_buffers_gen, self.ampere_mode))
+                Some((
+                    cur_draw_gen,
+                    self.const_buffers_gen,
+                    cur_vs_gen,
+                    self.ampere_mode,
+                ))
             } else {
                 None
             };

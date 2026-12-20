@@ -1401,6 +1401,7 @@ fn offset_signed_va(base: GpuVAddr, pitch: i32, line: u32) -> Result<GpuVAddr, G
 struct CachedDrawSnap {
     draw_state_gen: u64,
     const_buffers_gen: u64,
+    vertex_stream_range_gen: u64,
     ampere_mode: bool,
     snap: Box<super::Maxwell3dDrawSnapshot>,
 }
@@ -2465,14 +2466,14 @@ impl MaxwellChannelExecutor {
                 mut state,
             } => {
                 let tag = self.maxwell_3d.in_flight_fast_draw_tag();
-                let state_epoch = tag.map_or(0, |(d_gen, _, _)| {
+                let state_epoch = tag.map_or(0, |(d_gen, _, _, _)| {
                     if d_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
                         self.exec_id.wrapping_shl(40) | d_gen
                     } else {
                         0
                     }
                 });
-                if let Some((d_gen, cb_gen, amp)) = tag
+                if let Some((d_gen, cb_gen, vs_gen, amp)) = tag
                     && let Some(ref mut cached) = self.cached_draw_snap
                     && cached.draw_state_gen == d_gen
                     && cached.ampere_mode == amp
@@ -2485,6 +2486,11 @@ impl MaxwellChannelExecutor {
                     snap.base_vertex = state.base_vertex;
                     snap.base_instance = state.base_instance;
                     snap.instance_count = state.instance_count;
+                    if cached.vertex_stream_range_gen != vs_gen {
+                        snap.vertex_streams.clear();
+                        snap.vertex_streams.extend_from_slice(&state.vertex_streams);
+                        cached.vertex_stream_range_gen = vs_gen;
+                    }
                     if cached.const_buffers_gen != cb_gen {
                         snap.const_buffers = state.const_buffers;
                         cached.const_buffers_gen = cb_gen;
@@ -2507,11 +2513,12 @@ impl MaxwellChannelExecutor {
                     .and_then(|snap| {
                         let res = sink.draw_with_state_epoch(&snap, state_epoch, bus);
                         if res.is_ok()
-                            && let Some((d_gen, cb_gen, amp)) = tag
+                            && let Some((d_gen, cb_gen, vs_gen, amp)) = tag
                         {
                             self.cached_draw_snap = Some(CachedDrawSnap {
                                 draw_state_gen: d_gen,
                                 const_buffers_gen: cb_gen,
+                                vertex_stream_range_gen: vs_gen,
                                 ampere_mode: amp,
                                 snap: Box::new(snap.clone()),
                             });
@@ -2531,14 +2538,14 @@ impl MaxwellChannelExecutor {
                 mut state,
             } => {
                 let tag = self.maxwell_3d.in_flight_fast_draw_tag();
-                let state_epoch = tag.map_or(0, |(d_gen, _, _)| {
+                let state_epoch = tag.map_or(0, |(d_gen, _, _, _)| {
                     if d_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
                         self.exec_id.wrapping_shl(40) | d_gen
                     } else {
                         0
                     }
                 });
-                if let Some((d_gen, cb_gen, amp)) = tag
+                if let Some((d_gen, cb_gen, vs_gen, amp)) = tag
                     && let Some(ref mut cached) = self.cached_draw_snap
                     && cached.draw_state_gen == d_gen
                     && cached.ampere_mode == amp
@@ -2559,6 +2566,11 @@ impl MaxwellChannelExecutor {
                     snap.base_vertex = state.base_vertex;
                     snap.base_instance = state.base_instance;
                     snap.instance_count = state.instance_count;
+                    if cached.vertex_stream_range_gen != vs_gen {
+                        snap.vertex_streams.clear();
+                        snap.vertex_streams.extend_from_slice(&state.vertex_streams);
+                        cached.vertex_stream_range_gen = vs_gen;
+                    }
                     if cached.const_buffers_gen != cb_gen {
                         snap.const_buffers = state.const_buffers;
                         cached.const_buffers_gen = cb_gen;
@@ -2587,11 +2599,12 @@ impl MaxwellChannelExecutor {
                 .and_then(|snap| {
                     let res = sink.draw_with_state_epoch(&snap, state_epoch, bus);
                     if res.is_ok()
-                        && let Some((d_gen, cb_gen, amp)) = tag
+                        && let Some((d_gen, cb_gen, vs_gen, amp)) = tag
                     {
                         self.cached_draw_snap = Some(CachedDrawSnap {
                             draw_state_gen: d_gen,
                             const_buffers_gen: cb_gen,
+                            vertex_stream_range_gen: vs_gen,
                             ampere_mode: amp,
                             snap: Box::new(snap.clone()),
                         });

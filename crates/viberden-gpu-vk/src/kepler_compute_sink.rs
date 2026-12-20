@@ -6407,6 +6407,7 @@ mod tests {
             guest_ranges: Vec::new(),
             pixels: Arc::from(vec![0u8; 16]),
             content_id: 0,
+            astc_gpu_block_dims: None,
         };
         let base_decoded = make_decoded();
         assert!(validate_compute_tic_view(&base_tic, &base_decoded).is_ok());

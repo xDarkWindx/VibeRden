@@ -802,6 +802,9 @@ pub struct Maxwell3dTextureUpload<'a> {
     pub mip_regions: std::sync::Arc<[Maxwell3dMipCopyRegion]>,
     pub data: &'a [u8],
     pub sampler: Maxwell3dSamplerConfig,
+    /// When `Some((block_w, block_h))`, `data` holds linear deswizzled 16-byte ASTC blocks to be
+    /// transcoded to `vk_format` (`BC3_UNORM_BLOCK` / `BC3_SRGB_BLOCK`) via Vulkan compute.
+    pub astc_gpu_block_dims: Option<(u32, u32)>,
 }
 
 /// Borrowed 2D RGBA/BGRA texture upload descriptor for [`crate::Maxwell3dVkSession::upload_texture_2d`].

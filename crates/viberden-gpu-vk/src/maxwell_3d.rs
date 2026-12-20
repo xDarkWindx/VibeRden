@@ -7625,6 +7625,7 @@ struct FusedTexUpload {
     mip_levels: u32,
     array_layers: u32,
     mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
+    astc_gpu_block_dims: Option<(u32, u32)>,
 }
 
 struct FusedReadbackPlan {
@@ -8130,6 +8131,8 @@ pub struct Maxwell3dVkSession {
     bound_textures: BTreeMap<(u8, u32), BoundTextureSlot>,
     /// Bindless texture heap (set 1), created on the first draw whose pipeline reads it.
     bindless_heap: Option<BindlessHeap>,
+    /// Lazily-created Vulkan compute ASTC -> BC3 transcoder (`astc_decode=gpu`).
+    astc_gpu: Option<crate::astc_gpu::AstcGpuTranscoder>,
     /// Zero 1x1 textures behind the heap's empty slots (one per heap target) and its sampler.
     heap_null_textures: Vec<ResidentTextureImage>,
     heap_null_sampler: vk::Sampler,
@@ -8437,6 +8440,7 @@ impl Maxwell3dVkSession {
             device_limits,
             bound_textures: BTreeMap::new(),
             bindless_heap: None,
+            astc_gpu: None,
             heap_null_textures: Vec::new(),
             heap_null_sampler: vk::Sampler::null(),
             heap_sampler_pins: FxHashSet::default(),
@@ -9460,7 +9464,15 @@ impl Maxwell3dVkSession {
                             dev.clone()
                         };
                         self.end_active_render_pass(&dev, cb);
-                        Self::record_fused_tex_uploads(&dev, cb, &uploads, &mut transient)?;
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        Self::record_fused_tex_uploads(
+                            &mut self.astc_gpu,
+                            ctx,
+                            &dev,
+                            cb,
+                            &uploads,
+                            &mut transient,
+                        )?;
                     }
                     uploads.clear();
                     chunk_bytes = 0;
@@ -9474,6 +9486,12 @@ impl Maxwell3dVkSession {
                     self.pending_transient
                         .retired_textures
                         .append(&mut transient.retired_textures);
+                    self.pending_transient
+                        .feedback_images
+                        .append(&mut transient.feedback_images);
+                    self.pending_transient
+                        .extra_desc_pools
+                        .append(&mut transient.extra_desc_pools);
                     self.submit_pending_batch_async()?;
                 }
                 let (tex, staging_pair, owned_staging) = {
@@ -9494,7 +9512,7 @@ impl Maxwell3dVkSession {
                             let buf = match VkBufferEntry::create(
                                 ctx,
                                 data_len,
-                                BufUse::TRANSFER_SRC,
+                                BufUse::TRANSFER_SRC.bitor(BufUse::STORAGE_BUFFER),
                                 host_flags,
                                 false,
                             ) {
@@ -9527,16 +9545,27 @@ impl Maxwell3dVkSession {
                     mip_levels: upload.mip_levels,
                     array_layers: upload.array_layers,
                     mip_regions: upload.mip_regions.clone(),
+                    astc_gpu_block_dims: upload.astc_gpu_block_dims,
                 });
             }
             if !uploads.is_empty() {
                 let cb = self.acquire_batched_command_buffer()?;
                 {
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let (_, dev) = dev_handles(ctx)?;
-                    let dev = dev.clone();
+                    let dev = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        dev.clone()
+                    };
                     self.end_active_render_pass(&dev, cb);
-                    Self::record_fused_tex_uploads(&dev, cb, &uploads, &mut transient)?;
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    Self::record_fused_tex_uploads(
+                        &mut self.astc_gpu,
+                        ctx,
+                        &dev,
+                        cb,
+                        &uploads,
+                        &mut transient,
+                    )?;
                 }
                 let pending_now = std::mem::take(&mut transient.pending_textures);
                 for (k, img) in pending_now {
@@ -9548,6 +9577,12 @@ impl Maxwell3dVkSession {
                 self.pending_transient
                     .retired_textures
                     .append(&mut transient.retired_textures);
+                self.pending_transient
+                    .feedback_images
+                    .append(&mut transient.feedback_images);
+                self.pending_transient
+                    .extra_desc_pools
+                    .append(&mut transient.extra_desc_pools);
                 self.submit_pending_batch_async()?;
             } else if !transient.retired_textures.is_empty() {
                 self.pending_transient
@@ -9766,6 +9801,7 @@ impl Maxwell3dVkSession {
                 }]),
                 data: &data,
                 sampler: Maxwell3dSamplerConfig::default(),
+                astc_gpu_block_dims: None,
             };
             let (_, view_type, _) = tex_target_to_vk_types(target);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -12835,7 +12871,14 @@ impl Maxwell3dVkSession {
             let (_, dev) = dev_handles(ctx)?;
             let mut cur_depth_layout =
                 self.record_fused_rt_and_ds_uploads(dev, cb, rt_uploads, ds_upload)?;
-            Self::record_fused_tex_uploads(dev, cb, &tex_uploads, transient)?;
+            Self::record_fused_tex_uploads(
+                &mut self.astc_gpu,
+                ctx,
+                dev,
+                cb,
+                &tex_uploads,
+                transient,
+            )?;
             if let Some(ref p) = pipe {
                 self.record_fused_rendering_pass(
                     dev,
@@ -13148,11 +13191,21 @@ impl Maxwell3dVkSession {
             {
                 let cb = self.acquire_batched_command_buffer()?;
                 {
-                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                    let (_, dev) = dev_handles(ctx)?;
-                    let dev = dev.clone();
+                    let dev = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        dev.clone()
+                    };
                     self.end_active_render_pass(&dev, cb);
-                    Self::record_fused_tex_uploads(&dev, cb, &uploads, transient)?;
+                    let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                    Self::record_fused_tex_uploads(
+                        &mut self.astc_gpu,
+                        ctx,
+                        &dev,
+                        cb,
+                        &uploads,
+                        transient,
+                    )?;
                 }
                 uploads.clear();
                 chunk_bytes = 0;
@@ -13166,6 +13219,12 @@ impl Maxwell3dVkSession {
                 self.pending_transient
                     .retired_textures
                     .append(&mut transient.retired_textures);
+                self.pending_transient
+                    .feedback_images
+                    .append(&mut transient.feedback_images);
+                self.pending_transient
+                    .extra_desc_pools
+                    .append(&mut transient.extra_desc_pools);
                 self.submit_pending_batch_async()?;
             }
             let (tex, view, staging_pair, owned_staging) = {
@@ -13194,7 +13253,7 @@ impl Maxwell3dVkSession {
                         let buf = match VkBufferEntry::create(
                             ctx,
                             data_len,
-                            BufUse::TRANSFER_SRC,
+                            BufUse::TRANSFER_SRC.bitor(BufUse::STORAGE_BUFFER),
                             host_flags,
                             false,
                         ) {
@@ -13243,6 +13302,7 @@ impl Maxwell3dVkSession {
                 mip_levels: upload.mip_levels,
                 array_layers: upload.array_layers,
                 mip_regions: upload.mip_regions.clone(),
+                astc_gpu_block_dims: upload.astc_gpu_block_dims,
             });
         }
         Ok(uploads)
@@ -13519,11 +13579,14 @@ impl Maxwell3dVkSession {
     }
 
     fn record_fused_tex_uploads(
+        astc_gpu: &mut Option<crate::astc_gpu::AstcGpuTranscoder>,
+        ctx: &VkHeadlessContext,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         tex_uploads: &[FusedTexUpload],
-        transient: &DrawTransient,
+        transient: &mut DrawTransient,
     ) -> Res<()> {
+        let mut astc_items: Vec<crate::astc_gpu::AstcGpuUploadItem<'_>> = Vec::new();
         for up in tex_uploads {
             let full_range = vk::ImageSubresourceRange {
                 aspect_mask: up.aspect,
@@ -13544,7 +13607,19 @@ impl Maxwell3dVkSession {
                 );
                 continue;
             };
-            let _ = transient;
+            if let Some(block_dims) = up.astc_gpu_block_dims {
+                astc_items.push(crate::astc_gpu::AstcGpuUploadItem {
+                    dst_image: up.image,
+                    staging_buf,
+                    staging_off,
+                    aspect: up.aspect,
+                    mip_levels: up.mip_levels,
+                    array_layers: up.array_layers,
+                    block_dims,
+                    mip_regions: &up.mip_regions,
+                });
+                continue;
+            }
             cmd_image_barrier_range(
                 dev,
                 cb,
@@ -13585,6 +13660,21 @@ impl Maxwell3dVkSession {
                 );
             }
             cmd_tex_to_shader_read_range(dev, cb, up.image, full_range);
+        }
+        if !astc_items.is_empty() {
+            let transcoder = match astc_gpu {
+                Some(t) => t,
+                None => astc_gpu.insert(crate::astc_gpu::AstcGpuTranscoder::new(ctx)?),
+            };
+            transcoder.record_batch(
+                ctx,
+                dev,
+                cb,
+                &astc_items,
+                &mut transient.feedback_images,
+                &mut transient.tex_stagings,
+                &mut transient.extra_desc_pools,
+            )?;
         }
         Ok(())
     }
@@ -16763,7 +16853,17 @@ impl Maxwell3dVkSession {
             }
 
             // 2. Upload normal textures.
-            Self::record_fused_tex_uploads(&dev, cb, &tex_uploads, transient)?;
+            if !tex_uploads.is_empty() {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                Self::record_fused_tex_uploads(
+                    &mut self.astc_gpu,
+                    ctx,
+                    &dev,
+                    cb,
+                    &tex_uploads,
+                    transient,
+                )?;
+            }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
             for &(h, fb_img, aspect_all, w, h_px, old_fb_layout, target_layout) in feedback_copies.iter() {
@@ -18733,6 +18833,7 @@ impl Maxwell3dVkSession {
                     mip_regions: tex.mip_regions.clone(),
                     data: &tex.pixels,
                     sampler: tex.sampler,
+                    astc_gpu_block_dims: None,
                 };
                 // Metadata-only (`TXQ`) images carry no texels (`content_id == 0`); key them under
                 // sentinel `address = u64::MAX` so they never collide with real uploaded textures
@@ -18782,7 +18883,7 @@ impl Maxwell3dVkSession {
                         let st = match VkBufferEntry::create(
                             ctx,
                             data_len,
-                            BufUse::TRANSFER_SRC,
+                            BufUse::TRANSFER_SRC.bitor(BufUse::STORAGE_BUFFER),
                             host_flags,
                             false,
                         ) {
@@ -18831,6 +18932,7 @@ impl Maxwell3dVkSession {
                     mip_levels: tex.mip_levels,
                     array_layers: tex.array_layers,
                     mip_regions,
+                    astc_gpu_block_dims: None,
                 });
                 let _ = img.image;
                 self.insert_resident_texture(res_key, img, &mut transient.retired_textures);
@@ -19724,7 +19826,15 @@ impl Maxwell3dVkSession {
 
             // Upload any newly-cached static read-only compute sampled textures.
             if !cp_static_tex_uploads.is_empty() {
-                Self::record_fused_tex_uploads(dev, cb, &cp_static_tex_uploads, &transient)?;
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                Self::record_fused_tex_uploads(
+                    &mut self.astc_gpu,
+                    ctx,
+                    dev,
+                    cb,
+                    &cp_static_tex_uploads,
+                    &mut transient,
+                )?;
             }
 
             // Transition resident VRAM sampled textures into their sampled layout (zero landing!).
@@ -20774,6 +20884,9 @@ impl Maxwell3dVkSession {
         self.bound_textures.clear();
         if let Some(heap) = self.bindless_heap.take() {
             heap.destroy(dev);
+        }
+        if let Some(astc_gpu) = self.astc_gpu.take() {
+            astc_gpu.destroy(ctx);
         }
         for tex in std::mem::take(&mut self.heap_null_textures) {
             tex.destroy(ctx);
@@ -26930,6 +27043,7 @@ mod tests {
             mip_regions: reg,
             sampler: Maxwell3dSamplerConfig::default(),
             data: &px,
+            astc_gpu_block_dims: None,
         };
         let val = Maxwell3dVkSession::validate_texture_upload;
         assert!(val(ShaderStage::Fragment, 0, &base_up, &lim).is_ok());
@@ -28454,6 +28568,7 @@ mod tests {
             mip_regions: Arc::from(mip_regions),
             sampler,
             data,
+            astc_gpu_block_dims: None,
         }
     }
 
@@ -30230,6 +30345,7 @@ mod tests {
                 buffer_image_height: 0,
             }]),
             data: &[0u8; 4],
+            astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
         assert!(
@@ -31907,6 +32023,7 @@ mod tests {
                 buffer_image_height: 0,
             }]),
             data: &pixels,
+            astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
 
@@ -32132,6 +32249,7 @@ mod tests {
                 buffer_image_height: 0,
             }]),
             data: &tex_pixels,
+            astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
         let desc = Maxwell3dDrawDesc {
@@ -32376,6 +32494,7 @@ mod tests {
                 buffer_image_height: 0,
             }]),
             data: &tex_pixels,
+            astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
         let init_color = vec![0u8; 2 * 2 * 4];
@@ -32480,6 +32599,7 @@ mod tests {
                 buffer_image_height: 0,
             }]),
             data: &tex_pixels,
+            astc_gpu_block_dims: None,
             sampler: Maxwell3dSamplerConfig::default(),
         };
 

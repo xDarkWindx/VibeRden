@@ -36,7 +36,7 @@ use viberden_hw_spec::maxwell::{
     TextureFormat, TextureHandle, TextureMipmapFilter, TextureType, TicDescriptor,
     TicHeaderVersion, TscDescriptor, WrapMode,
 };
-use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode, PolicySet};
+use viberden_policy::{AstcDecodeMode, FeedbackBarrierMode, GpuResidencyMode, PolicySet};
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::frontend::ampere::{
     AMPERE_INSN_BYTES, AmpereInsn, AmpereOpKind, classify as classify_ampere,
@@ -184,6 +184,7 @@ pub struct DecodedTexture2d {
     pub guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub content_id: u64,
     pub pixels: Arc<[u8]>,
+    pub astc_gpu_block_dims: Option<(u32, u32)>,
     pub sampler: Maxwell3dSamplerConfig,
 }
 
@@ -2049,6 +2050,7 @@ pub(crate) struct TicDecodedData {
     pub(crate) guest_ranges: Arc<[viberden_gpu_core::GpuVAddrRange]>,
     pub(crate) content_id: u64,
     pub(crate) pixels: Arc<[u8]>,
+    pub(crate) astc_gpu_block_dims: Option<(u32, u32)>,
 }
 
 type PitchChainDecoded = (
@@ -2515,9 +2517,13 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
     bus: &mut dyn GpuMemoryBus,
     last_err: Option<&mut Option<String>>,
 ) -> Result<TicDecodedData, GpuExecError> {
-    let res = read_tic_texture_data_with_reader(tic, turing_gob_swap, false, &mut |va, dst| {
-        bus.read_gpu(va, dst)
-    });
+    let res = read_tic_texture_data_with_reader(
+        tic,
+        turing_gob_swap,
+        false,
+        false,
+        &mut |va, dst| bus.read_gpu(va, dst),
+    );
     if matches!(
         res,
         Err(GpuExecError::UnsupportedOp {
@@ -2601,6 +2607,7 @@ pub(crate) fn decode_tic_metadata_only(
         guest_ranges: Arc::from([]),
         content_id: 0,
         pixels: Arc::from([]),
+        astc_gpu_block_dims: None,
     })
 }
 
@@ -2637,15 +2644,24 @@ fn read_tic_texture_data_with_reader(
     tic: &TicDescriptor,
     turing_gob_swap: bool,
     recompress_astc_bc3: bool,
+    gpu_astc_decode: bool,
     read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<TicDecodedData, GpuExecError> {
-    read_tic_texture_data_with_reader_ex(tic, turing_gob_swap, recompress_astc_bc3, true, read_gpu)
+    read_tic_texture_data_with_reader_ex(
+        tic,
+        turing_gob_swap,
+        recompress_astc_bc3,
+        gpu_astc_decode,
+        true,
+        read_gpu,
+    )
 }
 
 fn read_tic_texture_data_with_reader_ex(
     tic: &TicDescriptor,
     turing_gob_swap: bool,
     recompress_astc_bc3: bool,
+    gpu_astc_decode: bool,
     allow_astc_pool: bool,
     read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<TicDecodedData, GpuExecError> {
@@ -2770,8 +2786,18 @@ fn read_tic_texture_data_with_reader_ex(
         _ => {}
     }
     let use_astc_bc3 = is_astc && recompress_astc_bc3 && !is_3d;
-    let (pixels, mip_regions) = if is_astc {
-        decode_astc_2d_mip_chain(
+    let use_gpu_astc_bc3 = use_astc_bc3
+        && gpu_astc_decode
+        && raw_pixels.len().is_multiple_of(16)
+        && raw_regions.iter().all(|r| r.buffer_offset.is_multiple_of(16));
+    let (pixels, mip_regions, astc_gpu_block_dims) = if use_gpu_astc_bc3 {
+        (
+            raw_pixels,
+            raw_regions,
+            Some((u32::from(fmt_info.block_w), u32::from(fmt_info.block_h))),
+        )
+    } else if is_astc {
+        let (p, r) = decode_astc_2d_mip_chain(
             &raw_pixels,
             &raw_regions,
             array_layers,
@@ -2780,9 +2806,10 @@ fn read_tic_texture_data_with_reader_ex(
             tic.srgb,
             use_astc_bc3,
             allow_astc_pool,
-        )?
+        )?;
+        (p, r, None)
     } else {
-        (raw_pixels, raw_regions)
+        (raw_pixels, raw_regions, None)
     };
     let (final_vk_format, final_is_bc) = if use_astc_bc3 {
         let fmt = if tic.srgb {
@@ -2810,6 +2837,7 @@ fn read_tic_texture_data_with_reader_ex(
         guest_ranges: Arc::from(guest_ranges),
         content_id: 0,
         pixels: Arc::from(pixels),
+        astc_gpu_block_dims,
     })
 }
 
@@ -3216,6 +3244,7 @@ impl DrawScratchBuffers {
 struct TextureDecodeCache {
     residency_mode: GpuResidencyMode,
     turing_gob_swap: bool,
+    gpu_astc_decode: bool,
     dirty_ssbos: Arc<DirtySsboIndex>,
     entries: FxHashMap<TextureDecodeCacheKey, TextureDecodeCacheEntry>,
     content_id_to_key: FxHashMap<u64, TextureDecodeCacheKey>,
@@ -3257,6 +3286,7 @@ impl TextureDecodeCache {
         Self {
             residency_mode,
             turing_gob_swap,
+            gpu_astc_decode: false,
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             entries: FxHashMap::default(),
             content_id_to_key: FxHashMap::default(),
@@ -3288,6 +3318,11 @@ impl TextureDecodeCache {
     #[inline]
     const fn should_recompress_astc_bc3(&self) -> bool {
         matches!(self.residency_mode, GpuResidencyMode::Resident)
+    }
+
+    #[inline]
+    const fn should_gpu_decode_astc(&self) -> bool {
+        self.should_recompress_astc_bc3() && self.gpu_astc_decode
     }
 
     fn take_pending_evictions(&mut self) -> Vec<u64> {
@@ -3672,10 +3707,12 @@ impl TextureDecodeCache {
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
                 let recompress_bc3 = self.should_recompress_astc_bc3();
+                let gpu_astc = self.should_gpu_decode_astc();
                 let mut decoded = read_tic_texture_data_with_reader(
                     tic,
                     self.turing_gob_swap,
                     recompress_bc3,
+                    gpu_astc,
                     &mut |va, dst| read_from_snapshot(base, raw_guest, va, dst),
                 )?;
                 self.misses = self.misses.saturating_add(1);
@@ -3697,10 +3734,12 @@ impl TextureDecodeCache {
             }
         }
         let recompress_bc3 = self.should_recompress_astc_bc3();
+        let gpu_astc = self.should_gpu_decode_astc();
         let decoded = read_tic_texture_data_with_reader(
             tic,
             self.turing_gob_swap,
             recompress_bc3,
+            gpu_astc,
             &mut |va, dst| bus.read_gpu(va, dst),
         )?;
         self.misses = self.misses.saturating_add(1);
@@ -4077,6 +4116,7 @@ fn make_null_decoded_texture_2d(
         guest_ranges,
         content_id: 0,
         pixels,
+        astc_gpu_block_dims: None,
         sampler,
     }
 }
@@ -5792,6 +5832,7 @@ fn heap_texture_uploads(
                         swizzle: tex.swizzle,
                         mip_regions: tex.mip_regions.clone(),
                         data: &tex.pixels,
+                        astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
                     },
                     tex.content_id,
@@ -5912,6 +5953,7 @@ fn finalize_heap_decoded_tex(
         guest_ranges: decoded.guest_ranges,
         content_id: decoded.content_id,
         pixels: decoded.pixels,
+        astc_gpu_block_dims: decoded.astc_gpu_block_dims,
         sampler: Maxwell3dSamplerConfig::default(),
     }))
 }
@@ -5934,6 +5976,7 @@ fn flush_heap_decode_batch(
     let items = std::mem::take(batch);
     *batch_raw_bytes = 0;
     let recompress_bc3 = cache.should_recompress_astc_bc3();
+    let gpu_astc = cache.should_gpu_decode_astc();
     let decoded_results: Vec<Result<TicDecodedData, GpuExecError>> = if items.len() == 1 {
         items
             .iter()
@@ -5944,6 +5987,7 @@ fn flush_heap_decode_batch(
                     &item.pending.tic,
                     turing_gob_swap,
                     recompress_bc3,
+                    gpu_astc,
                     true,
                     &mut |va, dst| read_from_snapshot(base, raw, va, dst),
                 )
@@ -5981,6 +6025,7 @@ fn flush_heap_decode_batch(
                         &item.pending.tic,
                         turing_gob_swap,
                         recompress_bc3,
+                        gpu_astc,
                         false,
                         &mut |va, dst| read_from_snapshot(base, raw, va, dst),
                     );
@@ -6556,6 +6601,7 @@ fn resolve_tic_texture(
             guest_ranges: Arc::from([]),
             content_id: 0,
             pixels: Arc::from([]),
+            astc_gpu_block_dims: None,
             sampler,
         }));
     }
@@ -6705,6 +6751,7 @@ fn resolve_tic_texture(
         guest_ranges: decoded.guest_ranges,
         content_id: decoded.content_id,
         pixels: decoded.pixels,
+        astc_gpu_block_dims: decoded.astc_gpu_block_dims,
         sampler,
     }))
 }
@@ -8291,6 +8338,7 @@ impl WorkerState {
                         swizzle: tex.swizzle,
                         mip_regions: tex.mip_regions.clone(),
                         data: &tex.pixels,
+                        astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
                     },
                     tex.content_id,
@@ -8510,6 +8558,7 @@ impl WorkerState {
                         swizzle: tex.swizzle,
                         mip_regions: tex.mip_regions.clone(),
                         data: &tex.pixels,
+                        astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
                     },
                     tex.content_id,
@@ -9073,6 +9122,7 @@ impl WorkerState {
                                 swizzle: tex.swizzle,
                                 mip_regions: tex.mip_regions.clone(),
                                 data: &tex.pixels,
+                                astc_gpu_block_dims: tex.astc_gpu_block_dims,
                                 sampler: tex.sampler,
                             },
                             tex.content_id,
@@ -11866,6 +11916,7 @@ impl VkMaxwell3dSink {
         cbuf_read_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
         let mut texture_cache =
             TextureDecodeCache::with_residency_and_gob_swap(residency_mode, turing_gob_swap);
+        texture_cache.gpu_astc_decode = config.policies.astc_decode_mode() == AstcDecodeMode::Gpu;
         texture_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
         let worker_tx_shared = Arc::new(Mutex::new(None));
         let pending_async = Arc::new(PendingAsyncMsgs::default());
@@ -23325,6 +23376,7 @@ impl VkMaxwell3dSink {
                 guest_ranges: Arc::from([]),
                 content_id: 0,
                 pixels: Arc::from(primary_bytes),
+                astc_gpu_block_dims: None,
                 sampler: rtex.sampler,
             });
         }
@@ -37443,6 +37495,7 @@ mod tests {
             guest_range: None,
             guest_ranges: std::sync::Arc::from([]),
             content_id: 0,
+            astc_gpu_block_dims: None,
             normalized_coords,
         };
         let (vs_m, fs_m) = super::compute_unnormalized_tex_masks(&[

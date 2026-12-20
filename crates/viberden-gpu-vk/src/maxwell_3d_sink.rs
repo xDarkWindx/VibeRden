@@ -48,7 +48,9 @@ use viberden_shader::{
     TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, texture_2d_descriptor_binding,
     translate_to_spirv,
 };
-use viberden_types::{ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, WorkSeq};
+use viberden_types::{
+    ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT, WorkSeq,
+};
 
 use crate::fermi_2d_sink::{
     compute_fermi2d_blit_regions, map_fermi2d_format_to_vk, read_fermi2d_surface_layer,
@@ -2961,13 +2963,13 @@ enum RegionEpochs {
 }
 
 impl RegionEpochs {
-    const MAX_TRACKED_REGIONS: usize = 32;
+    const MAX_TRACKED_REGIONS: usize = 128;
 
     fn capture(bus: &dyn GpuMemoryBus, stamps: &[(PageIndex, ContentEpoch)]) -> Self {
         let mut regs = [0usize; Self::MAX_TRACKED_REGIONS];
         let mut len = 0usize;
         for &(page, _) in stamps {
-            let Ok(reg) = usize::try_from(page.get() >> 9) else {
+            let Ok(reg) = usize::try_from(page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT) else {
                 return Self::None;
             };
             if len > 0 && regs[len - 1] == reg {
@@ -5015,7 +5017,7 @@ impl DescriptorPoolCache {
             return None;
         }
         let stamp = stamps[0];
-        let reg_idx = usize::try_from(stamp.0.get() >> 9).ok()?;
+        let reg_idx = usize::try_from(stamp.0.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT).ok()?;
         let reg_ep = bus.physical_region_write_epoch(reg_idx)?;
         Some((reg_idx, reg_ep, stamp))
     }
@@ -9470,6 +9472,7 @@ pub struct VkMaxwell3dSink {
     resident_batch_flushes: Arc<AtomicU64>,
     verify_blit_sink: Option<Box<crate::fermi_2d_sink::VkFermi2dSink>>,
     phys_range_cache: PhysRangeCache,
+    rt_alias_valid_cache: Vec<RtAliasValidKey>,
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
     land_epoch: Arc<AtomicU64>,
@@ -11996,6 +11999,7 @@ impl VkMaxwell3dSink {
             resident_batch_flushes: Arc::new(AtomicU64::new(0)),
             verify_blit_sink: None,
             phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
+            rt_alias_valid_cache: Vec::with_capacity(8),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
             land_epoch: Arc::new(AtomicU64::new(1)),
@@ -14855,6 +14859,7 @@ impl CbufReadCache {
         let overlaps_dirty_ssbo = self
             .dirty_ssbos
             .overlaps_va(address.get(), read_usize as u64);
+        let mut checked_reg_ep: Option<Option<u64>> = None;
         if !overlaps_dirty_ssbo
             && let (Some(inval_gmmu), Some(global_ep)) = (cur_gmmu, cur_global)
             && let Some(entry) = self.entries.get_mut(&key)
@@ -14871,11 +14876,14 @@ impl CbufReadCache {
                 }
                 if read_usize > 0
                     && let Some(reg_ep) = entry.region_write_epoch
-                    && bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
-                        == Some(reg_ep)
                 {
-                    entry.global_write_epoch = global_ep;
-                    return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                    let cur_reg =
+                        bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64));
+                    checked_reg_ep = Some(cur_reg);
+                    if cur_reg == Some(reg_ep) {
+                        entry.global_write_epoch = global_ep;
+                        return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                    }
                 }
             }
         }
@@ -14915,7 +14923,9 @@ impl CbufReadCache {
         {
             entry.global_write_epoch = global_ep;
             entry.region_write_epoch = if read_usize > 0 {
-                bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                checked_reg_ep.unwrap_or_else(|| {
+                    bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                })
             } else {
                 Some(0)
             };
@@ -14928,7 +14938,16 @@ impl CbufReadCache {
             }
             let cid = self.alloc_id();
             let region_write_epoch = if read_usize > 0 {
-                bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                if !overlaps_dirty_ssbo {
+                    checked_reg_ep.unwrap_or_else(|| {
+                        bus.region_write_epoch_for_gpu_range(
+                            address,
+                            ByteLen::new(read_usize as u64),
+                        )
+                    })
+                } else {
+                    bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                }
             } else {
                 Some(0)
             };
@@ -20061,12 +20080,21 @@ struct ValidatedDrawContext {
     stencil_state: StencilState,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RtAliasValidKey {
+    gmmu_gen: u64,
+    host_epoch: Option<u64>,
+    rt_count: usize,
+    rt_ranges: [Option<viberden_gpu_core::GpuVAddrRange>; MAX_COLOR_ATTACHMENTS],
+    zeta_range: Option<viberden_gpu_core::GpuVAddrRange>,
+}
+
 #[cfg(test)]
 fn validate_draw_preconditions(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
-    validate_draw_preconditions_into(cmd, bus, Vec::new(), Vec::new())
+    validate_draw_preconditions_into(cmd, bus, Vec::new(), Vec::new(), None)
 }
 
 fn validate_draw_preconditions_into(
@@ -20074,6 +20102,7 @@ fn validate_draw_preconditions_into(
     bus: &dyn GpuMemoryBus,
     mut rts: Vec<Maxwell3dRenderTarget>,
     mut formats: Vec<MaxwellRtFormat>,
+    mut alias_cache: Option<(&mut Vec<RtAliasValidKey>, &mut PhysRangeCache)>,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
     rts.clear();
     formats.clear();
@@ -20127,11 +20156,6 @@ fn validate_draw_preconditions_into(
             None => (w, rt.height),
             Some((w0, h0)) => (w0.min(w), h0.min(rt.height)),
         });
-        for prev in &rts {
-            if gpu_ranges_alias(prev.range, rt.range, bus)? {
-                return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
-            }
-        }
         rts.push(rt);
         formats.push(format);
     }
@@ -20156,22 +20180,93 @@ fn validate_draw_preconditions_into(
         || cmd.depth_state.write_enable
         || cmd.depth_state.bounds_test_enable;
     let need_stencil = stencil_state.enable;
-    if need_depth || need_stencil {
-        validate_zeta_matches(
-            cmd.zeta,
-            pixel_width,
-            height,
-            rts.first().map(|rt| rt.range),
-            need_depth,
-            need_stencil,
-            bus,
-        )?;
-        if let Some(z) = cmd.zeta {
-            pixel_width = pixel_width.min(z.width);
-            height = height.min(z.height);
-            for rt in rts.iter().skip(1) {
-                if gpu_ranges_alias(rt.range, z.range, bus)? {
-                    return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+    let zeta_checked = if need_depth || need_stencil {
+        let z = cmd
+            .zeta
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+        let _ = validate_zeta_capabilities(z.format, need_depth, need_stencil)?;
+        if z.width == 0 || z.height == 0 {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_dims_mismatch"));
+        }
+        pixel_width = pixel_width.min(z.width);
+        height = height.min(z.height);
+        Some(z)
+    } else {
+        None
+    };
+
+    // Check pairwise physical aliasing among active RTs and ZETA. When mapping epochs are
+    // available, memoize validated `(rt_ranges, zeta_range)` tuples (8-entry LRU) and resolve
+    // each unique range at most once through `PhysRangeCache` on a miss.
+    let need_alias_check = rts.len() > 1 || (!rts.is_empty() && zeta_checked.is_some());
+    if need_alias_check {
+        let mut cache_hit = false;
+        let cache_key = if let Some((ref mut cache, _)) = alias_cache
+            && rts.len() <= MAX_COLOR_ATTACHMENTS
+            && let (Some(gmmu_gen), host_epoch) = effective_mapping_epochs(bus)
+        {
+            let mut rt_ranges = [None; MAX_COLOR_ATTACHMENTS];
+            for (dst, rt) in rt_ranges.iter_mut().zip(rts.iter()) {
+                *dst = Some(rt.range);
+            }
+            let key = RtAliasValidKey {
+                gmmu_gen,
+                host_epoch,
+                rt_count: rts.len(),
+                rt_ranges,
+                zeta_range: zeta_checked.map(|z| z.range),
+            };
+            if let Some(pos) = cache.iter().position(|k| *k == key) {
+                if pos > 0 {
+                    let entry = cache.remove(pos);
+                    cache.insert(0, entry);
+                }
+                cache_hit = true;
+            }
+            Some(key)
+        } else {
+            None
+        };
+        if !cache_hit {
+            if let Some((ref mut cache, ref mut phys_cache)) = alias_cache {
+                let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(rts.len());
+                for rt in &rts {
+                    let phys = phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
+                    for prev_phys in &rt_phys {
+                        if ranges_overlap(prev_phys, &phys) {
+                            return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
+                        }
+                    }
+                    rt_phys.push(phys);
+                }
+                if let Some(z) = zeta_checked {
+                    let z_phys = phys_cache.resolve(z.range.gpu_va(), z.range.len(), bus)?;
+                    for rt_p in &rt_phys {
+                        if ranges_overlap(rt_p, &z_phys) {
+                            return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+                        }
+                    }
+                }
+                if let Some(key) = cache_key {
+                    cache.insert(0, key);
+                    if cache.len() > 8 {
+                        cache.truncate(8);
+                    }
+                }
+            } else {
+                for (i, rt) in rts.iter().enumerate() {
+                    for prev in rts.get(..i).unwrap_or(&[]) {
+                        if gpu_ranges_alias(prev.range, rt.range, bus)? {
+                            return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
+                        }
+                    }
+                }
+                if let Some(z) = zeta_checked {
+                    for rt in &rts {
+                        if gpu_ranges_alias(rt.range, z.range, bus)? {
+                            return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+                        }
+                    }
                 }
             }
         }
@@ -22117,19 +22212,16 @@ impl VkMaxwell3dSink {
                                     .texture_cache
                                     .page_stamps_for_content_id(tex.content_id);
                                 let w_idx = cached.watched_ranges.len();
-                                let mut seen_reg = [usize::MAX; 8];
-                                let mut seen_len = 0usize;
+                                let mut prev_reg = usize::MAX;
                                 for &(page, _) in stamps.iter() {
-                                    let reg_idx = usize::try_from(page.get() >> 9).unwrap_or(usize::MAX);
-                                    if reg_idx == usize::MAX
-                                        || seen_reg[..seen_len].contains(&reg_idx)
-                                    {
+                                    let reg_idx = usize::try_from(
+                                        page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT,
+                                    )
+                                    .unwrap_or(usize::MAX);
+                                    if reg_idx == usize::MAX || reg_idx == prev_reg {
                                         continue;
                                     }
-                                    if seen_len < seen_reg.len() {
-                                        seen_reg[seen_len] = reg_idx;
-                                        seen_len += 1;
-                                    }
+                                    prev_reg = reg_idx;
                                     if let Some(reg_ep) = bus.physical_region_write_epoch(reg_idx) {
                                         if let Some(&pos) = cached.watched_region_map.get(&reg_idx) {
                                             if let Some(slot_entry) = cached.watched_regions.get_mut(pos) {
@@ -22472,8 +22564,10 @@ impl VkMaxwell3dSink {
                                     }
                                     let mut prev_reg = usize::MAX;
                                     for &(page, _) in stamps.iter() {
-                                        let reg_idx =
-                                            usize::try_from(page.get() >> 9).unwrap_or(usize::MAX);
+                                        let reg_idx = usize::try_from(
+                                            page.get() >> REGION_WRITE_EPOCH_PAGE_SHIFT,
+                                        )
+                                        .unwrap_or(usize::MAX);
                                         if reg_idx == prev_reg {
                                             continue;
                                         }
@@ -23571,6 +23665,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             bus,
             std::mem::take(&mut self.scratch_ctx_rts),
             std::mem::take(&mut self.scratch_ctx_formats),
+            Some((&mut self.rt_alias_valid_cache, &mut self.phys_range_cache)),
         )?;
 
         let topology = map_maxwell_topology(cmd.topology)?;

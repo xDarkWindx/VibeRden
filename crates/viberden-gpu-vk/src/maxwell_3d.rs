@@ -513,6 +513,10 @@ pub struct Maxwell3dDeviceLimits {
     pub max_vertex_input_attribute_offset: u32,
     pub max_vertex_input_binding_stride: u32,
     pub max_uniform_buffer_range: u32,
+    /// Host `VkPhysicalDeviceLimits::maxDescriptorSetUniformBuffersDynamic`.
+    pub max_descriptor_set_uniform_buffers_dynamic: u32,
+    /// Host `VkPhysicalDeviceLimits::minUniformBufferOffsetAlignment` (normalized to `<= 256` B).
+    pub min_uniform_buffer_offset_alignment: u32,
     pub max_framebuffer_width: u32,
     pub max_framebuffer_height: u32,
     pub max_image_dimension_1d: u32,
@@ -690,12 +694,20 @@ impl Maxwell3dDeviceLimits {
         } else {
             limits.min_storage_buffer_offset_alignment as u32
         };
+        let ubo_align = if limits.min_uniform_buffer_offset_alignment > 256 {
+            256
+        } else {
+            limits.min_uniform_buffer_offset_alignment as u32
+        };
         Self {
             max_vertex_input_attributes: limits.max_vertex_input_attributes,
             max_vertex_input_bindings: limits.max_vertex_input_bindings,
             max_vertex_input_attribute_offset: limits.max_vertex_input_attribute_offset,
             max_vertex_input_binding_stride: limits.max_vertex_input_binding_stride,
             max_uniform_buffer_range: limits.max_uniform_buffer_range,
+            max_descriptor_set_uniform_buffers_dynamic: limits
+                .max_descriptor_set_uniform_buffers_dynamic,
+            min_uniform_buffer_offset_alignment: ubo_align,
             max_framebuffer_width: limits.max_framebuffer_width,
             max_framebuffer_height: limits.max_framebuffer_height,
             max_image_dimension_1d: limits.max_image_dimension1_d,
@@ -759,6 +771,17 @@ impl Maxwell3dDeviceLimits {
             self.min_storage_buffer_offset_alignment
         };
         clamped.next_power_of_two()
+    }
+
+    /// Effective power-of-two UBO dynamic-offset alignment (`>= 256` B).
+    #[must_use]
+    pub const fn effective_ubo_offset_align(&self) -> u64 {
+        let min_align = self.min_uniform_buffer_offset_alignment as u64;
+        if min_align > UBO_RING_ALIGN {
+            min_align.next_power_of_two()
+        } else {
+            UBO_RING_ALIGN
+        }
     }
 
     /// Converts physical-device SSBO/atomic capabilities into [`ShaderDeviceCaps`] for translation.
@@ -2402,6 +2425,8 @@ pub struct Maxwell3dVkPipeline {
     /// Set 1 layout when a stage reads the bindless texture heap, else null.
     pub(crate) heap_set_layout: vk::DescriptorSetLayout,
     pub(crate) cbuf_bindings: Vec<CbufBindingSpec>,
+    /// True when set 0 UBO bindings use `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC`.
+    pub(crate) use_dynamic_ubos: bool,
     pub(crate) ssbo_bindings: Vec<SsboBindingSpec>,
     pub(crate) tex2d_bindings: Vec<Tex2dBindingSpec>,
     pub(crate) storage_image_bindings: Vec<StorageImageBindingSpec>,
@@ -3814,6 +3839,7 @@ fn merge_storage_image_bindings(
 fn create_set0_descriptor_layout(
     dev: &ash::Device,
     cbuf_bindings: &[CbufBindingSpec],
+    use_dynamic_ubos: bool,
     ssbo_bindings: &[SsboBindingSpec],
     tex2d_bindings: &[Tex2dBindingSpec],
     storage_image_bindings: &[StorageImageBindingSpec],
@@ -3885,11 +3911,14 @@ fn create_set0_descriptor_layout(
         .entries
         .iter()
         .map(|entry| {
+            let desc_ty = if use_dynamic_ubos && entry.class == BindingClass::Ubo {
+                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::from_raw(entry.class.vk_descriptor_type_raw())
+            };
             vk::DescriptorSetLayoutBinding::default()
                 .binding(entry.binding)
-                .descriptor_type(vk::DescriptorType::from_raw(
-                    entry.class.vk_descriptor_type_raw(),
-                ))
+                .descriptor_type(desc_ty)
                 .descriptor_count(1)
                 .stage_flags(stage_to_vk_flags(entry.stage))
         })
@@ -3905,11 +3934,13 @@ fn create_set0_descriptor_layout(
 fn create_graphics_set_layouts(
     dev: &ash::Device,
     merged: &MergedStageBindings,
+    use_dynamic_ubos: bool,
     uses_heap: bool,
 ) -> Res<(vk::DescriptorSetLayout, vk::DescriptorSetLayout)> {
     let mut set0 = create_set0_descriptor_layout(
         dev,
         &merged.cbuf,
+        use_dynamic_ubos,
         &merged.ssbo,
         &merged.tex2d,
         &merged.storage_img,
@@ -4417,7 +4448,14 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     .into_iter()
     .flatten()
     .any(|r| r.bindless_heap_bindings != 0);
-    let (desc_set_layout, heap_set_layout) = create_graphics_set_layouts(dev, &merged, uses_heap)?;
+    let use_dynamic_ubos = !merged.cbuf.is_empty()
+        && merged.cbuf.len() <= MAX_DYNAMIC_UBOS
+        && u32::try_from(merged.cbuf.len()).unwrap_or(u32::MAX)
+            <= inputs
+                .device_limits
+                .max_descriptor_set_uniform_buffers_dynamic;
+    let (desc_set_layout, heap_set_layout) =
+        create_graphics_set_layouts(dev, &merged, use_dynamic_ubos, uses_heap)?;
     let set_layouts: Vec<vk::DescriptorSetLayout> = [desc_set_layout, heap_set_layout]
         .into_iter()
         .filter(|l| *l != vk::DescriptorSetLayout::null())
@@ -4452,6 +4490,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         descriptor_set_layout: desc_set_layout,
         heap_set_layout,
         cbuf_bindings: merged.cbuf,
+        use_dynamic_ubos,
         ssbo_bindings: merged.ssbo,
         tex2d_bindings: merged.tex2d,
         storage_image_bindings: merged.storage_img,
@@ -4965,6 +5004,42 @@ fn validate_cbuf_upload_range(
     let min_usize =
         usize::try_from(min_bytes).map_err(|_| E::RecorderStateViolation("cbuf_size_overflow"))?;
     Ok((min_bytes, min_usize))
+}
+
+fn validate_cbufs_small(cbufs: &[(ShaderStage, u32, &[u8])]) -> Res<()> {
+    for (i, &(stage, slot, _)) in cbufs.iter().enumerate() {
+        if matches!(stage, ShaderStage::Compute) {
+            return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
+        }
+        let _ = usize::try_from(slot)
+            .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
+        if let Some(prev) = cbufs.get(..i) {
+            for &(s2, sl2, _) in prev {
+                if s2 == stage && sl2 == slot {
+                    return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn lookup_cbuf_small<'a>(
+    cbufs: &[(ShaderStage, u32, &'a [u8])],
+    cbuf_ids: &[u64],
+    stage: ShaderStage,
+    slot: u32,
+) -> Option<(&'a [u8], u64)> {
+    if matches!(stage, ShaderStage::Compute) {
+        return None;
+    }
+    for (idx, &(s, sl, bytes)) in cbufs.iter().enumerate() {
+        if s == stage && sl == slot {
+            return Some((bytes, cbuf_ids.get(idx).copied().unwrap_or(0)));
+        }
+    }
+    None
 }
 
 fn validate_cbufs_into_stack<'a>(
@@ -5676,6 +5751,9 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
             .ty(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(32_768),
+        vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(16_384),
         vk::DescriptorPoolSize::default()
@@ -5691,6 +5769,33 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
     // SAFETY: `dev` is live and `pool_sizes` lives across `vkCreateDescriptorPool`.
     unsafe { dev.create_descriptor_pool(&pool_info, None) }
         .map_err(|e| vk_err("vkCreateDescriptorPool", e))
+}
+
+const MAX_DYNAMIC_UBOS: usize = 16;
+
+#[derive(Clone, Copy, Eq)]
+struct PreparedSet0 {
+    set: vk::DescriptorSet,
+    dyn_offset_count: u8,
+    dyn_offsets: [u32; MAX_DYNAMIC_UBOS],
+}
+
+impl PartialEq for PreparedSet0 {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let n = usize::from(self.dyn_offset_count);
+        self.set == other.set
+            && self.dyn_offset_count == other.dyn_offset_count
+            && self.dyn_offsets.get(..n) == other.dyn_offsets.get(..n)
+    }
+}
+
+impl PreparedSet0 {
+    #[inline]
+    fn dynamic_offsets(&self) -> &[u32] {
+        let n = usize::from(self.dyn_offset_count).min(MAX_DYNAMIC_UBOS);
+        &self.dyn_offsets[..n]
+    }
 }
 
 #[derive(Clone, Copy, Eq)]
@@ -5729,6 +5834,47 @@ impl std::hash::Hash for DescSetCacheKey {
 }
 
 impl DescSetCacheKey {
+    #[inline]
+    fn matches_infos(
+        &self,
+        pipe_layout: vk::PipelineLayout,
+        buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
+        ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
+        image_infos: &[(u32, vk::DescriptorImageInfo)],
+        storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
+    ) -> bool {
+        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
+        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
+        if self.pipe_layout_raw != vk::Handle::as_raw(pipe_layout)
+            || usize::from(self.buf_len) != total_bufs
+            || usize::from(self.img_len) != total_imgs
+        {
+            return false;
+        }
+        let mut bi = 0usize;
+        for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
+            if self.bufs[bi] != (binding, vk::Handle::as_raw(info.buffer), info.offset, info.range) {
+                return false;
+            }
+            bi += 1;
+        }
+        let mut ii = 0usize;
+        for &(binding, info) in image_infos.iter().chain(storage_img_infos.iter()) {
+            if self.imgs[ii]
+                != (
+                    binding,
+                    vk::Handle::as_raw(info.image_view),
+                    vk::Handle::as_raw(info.sampler),
+                    info.image_layout.as_raw(),
+                )
+            {
+                return false;
+            }
+            ii += 1;
+        }
+        true
+    }
+
     fn from_infos(
         pipe_layout: vk::PipelineLayout,
         buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
@@ -5784,6 +5930,7 @@ fn prepare_descriptors(
     resident_storage_views: &[(ShaderStage, u32, vk::ImageView)],
     bound_textures: &BTreeMap<(u8, u32), BoundTextureSlot>,
     max_uniform_buffer_range: u32,
+    ubo_offset_align: u64,
     min_ssbo_offset_align: u64,
     ring: &mut VkUploadStreamRing,
     reusable_pool: vk::DescriptorPool,
@@ -5791,11 +5938,17 @@ fn prepare_descriptors(
     resident_ssbos: &mut ResidentSsboBuffers,
     mut uniform_keep_cache: Option<&mut FxHashMap<(u64, u64), (vk::Buffer, u64)>>,
     desc_set_cache: Option<&mut FxHashMap<DescSetCacheKey, vk::DescriptorSet>>,
+    mut last_desc_set: Option<&mut Option<(DescSetCacheKey, vk::DescriptorSet)>>,
     perf: Option<&Vk3dPerfAtomics>,
-) -> Res<Option<vk::DescriptorSet>> {
+) -> Res<Option<PreparedSet0>> {
     let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
     let t_cb = timing_on.then(Instant::now);
-    let provided = validate_cbufs_into_stack(cbufs, cbuf_ids)?;
+    let provided_large = if cbufs.len() <= 8 {
+        validate_cbufs_small(cbufs)?;
+        None
+    } else {
+        Some(validate_cbufs_into_stack(cbufs, cbuf_ids)?)
+    };
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -5804,6 +5957,9 @@ fn prepare_descriptors(
         return Ok(None);
     }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+    let use_dynamic_ubos = pipe.use_dynamic_ubos;
+    let mut dyn_offsets = [0u32; MAX_DYNAMIC_UBOS];
+    let mut dyn_offset_count = 0u8;
 
     let mut alloc_or_keep_cbuf =
         |data: &[u8], cbuf_id: u64, upload_u64: u64, upload_usize: usize, transient: &mut DrawTransient|
@@ -5821,33 +5977,45 @@ fn prepare_descriptors(
                 ctx,
                 ring,
                 upload_slice,
-                UBO_RING_ALIGN,
+                ubo_offset_align,
                 BufUse::UNIFORM_BUFFER,
                 host_flags,
                 transient,
             )?;
             if cbuf_id != 0
                 && let Some(cache) = uniform_keep_cache.as_deref_mut()
+                && cache.len() < 2048
             {
                 cache.insert((cbuf_id, upload_u64), pair);
             }
             Ok(pair)
         };
-    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 32];
+    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
-    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 32 {
+    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
         let mut n = 0usize;
         for spec in &pipe.cbuf_bindings {
-            let (data, cbuf_id) =
-                lookup_validated_cbuf(&provided, cbufs, cbuf_ids, spec.stage, spec.slot)
-                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (data, cbuf_id) = match provided_large.as_ref() {
+                Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
+                None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
+            }
+            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
             let (upload_u64, upload_usize) =
                 validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
             let (buf, offset) =
                 alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+            let desc_offset = if use_dynamic_ubos {
+                let off_u32 = u32::try_from(offset)
+                    .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
+                dyn_offsets[usize::from(dyn_offset_count)] = off_u32;
+                dyn_offset_count += 1;
+                0
+            } else {
+                offset
+            };
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buf)
-                .offset(offset)
+                .offset(desc_offset)
                 .range(upload_u64);
             buf_stack[n] = (spec.descriptor_binding, info);
             n += 1;
@@ -5856,16 +6024,27 @@ fn prepare_descriptors(
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for spec in &pipe.cbuf_bindings {
-            let (data, cbuf_id) =
-                lookup_validated_cbuf(&provided, cbufs, cbuf_ids, spec.stage, spec.slot)
-                    .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (data, cbuf_id) = match provided_large.as_ref() {
+                Some(table) => lookup_validated_cbuf(table, cbufs, cbuf_ids, spec.stage, spec.slot),
+                None => lookup_cbuf_small(cbufs, cbuf_ids, spec.stage, spec.slot),
+            }
+            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
             let (upload_u64, upload_usize) =
                 validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
             let (buf, offset) =
                 alloc_or_keep_cbuf(data, cbuf_id, upload_u64, upload_usize, transient)?;
+            let desc_offset = if use_dynamic_ubos {
+                let off_u32 = u32::try_from(offset)
+                    .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
+                dyn_offsets[usize::from(dyn_offset_count)] = off_u32;
+                dyn_offset_count += 1;
+                0
+            } else {
+                offset
+            };
             let info = vk::DescriptorBufferInfo::default()
                 .buffer(buf)
-                .offset(offset)
+                .offset(desc_offset)
                 .range(upload_u64);
             buf_heap.push((spec.descriptor_binding, info));
         }
@@ -5875,25 +6054,36 @@ fn prepare_descriptors(
         Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
     }
 
-    let t_ssbo = timing_on.then(Instant::now);
-    let ssbo_infos = prepare_ssbo_descriptors(
-        ctx,
-        &pipe.ssbo_bindings,
-        ssbos,
-        shared_ssbos,
-        min_ssbo_offset_align,
-        host_flags,
-        ring,
-        transient,
-        resident_ssbos,
-    )?;
-    if let (Some(p), Some(t)) = (perf, t_ssbo) {
-        Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
-    }
+    let ssbo_infos = if pipe.ssbo_bindings.is_empty() && shared_ssbos.is_empty() {
+        if !resident_ssbos.draw_contents.is_empty() {
+            resident_ssbos.draw_contents.clear();
+        }
+        if !resident_ssbos.draw_resident_bindings.is_empty() {
+            resident_ssbos.draw_resident_bindings.clear();
+        }
+        Vec::new()
+    } else {
+        let t_ssbo = timing_on.then(Instant::now);
+        let infos = prepare_ssbo_descriptors(
+            ctx,
+            &pipe.ssbo_bindings,
+            ssbos,
+            shared_ssbos,
+            min_ssbo_offset_align,
+            host_flags,
+            ring,
+            transient,
+            resident_ssbos,
+        )?;
+        if let (Some(p), Some(t)) = (perf, t_ssbo) {
+            Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
+        }
+        infos
+    };
 
-    let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 32];
+    let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 8];
     let mut img_heap: Vec<(u32, vk::DescriptorImageInfo)>;
-    let image_infos: &[(u32, vk::DescriptorImageInfo)] = if pipe.tex2d_bindings.len() <= 32 {
+    let image_infos: &[(u32, vk::DescriptorImageInfo)] = if pipe.tex2d_bindings.len() <= 8 {
         let mut n = 0usize;
         for spec in &pipe.tex2d_bindings {
             let tex = bound_textures
@@ -5921,20 +6111,44 @@ fn prepare_descriptors(
         }
         &img_heap
     };
-    let t_simg = timing_on.then(Instant::now);
-    let storage_img_infos = prepare_graphics_storage_images(
-        ctx,
-        dev,
-        &pipe.storage_image_bindings,
-        storage_images,
-        resident_storage_views,
-        host_flags,
-        transient,
-    )?;
-    if let (Some(p), Some(t)) = (perf, t_simg) {
-        Vk3dPerfAtomics::add_ns(&p.wk_simg_ns, t);
-    }
+    let storage_img_infos = if pipe.storage_image_bindings.is_empty() && storage_images.is_empty() {
+        Vec::new()
+    } else {
+        let t_simg = timing_on.then(Instant::now);
+        let infos = prepare_graphics_storage_images(
+            ctx,
+            dev,
+            &pipe.storage_image_bindings,
+            storage_images,
+            resident_storage_views,
+            host_flags,
+            transient,
+        )?;
+        if let (Some(p), Some(t)) = (perf, t_simg) {
+            Vk3dPerfAtomics::add_ns(&p.wk_simg_ns, t);
+        }
+        infos
+    };
     let t_dset = timing_on.then(Instant::now);
+    if reusable_pool != vk::DescriptorPool::null()
+        && let Some(Some((last_key, last_set))) = last_desc_set.as_deref()
+        && last_key.matches_infos(
+            pipe.pipeline_layout,
+            buffer_infos,
+            &ssbo_infos,
+            image_infos,
+            &storage_img_infos,
+        )
+    {
+        if let (Some(p), Some(t)) = (perf, t_dset) {
+            Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
+        }
+        return Ok(Some(PreparedSet0 {
+            set: *last_set,
+            dyn_offset_count,
+            dyn_offsets,
+        }));
+    }
     let cache_key = if reusable_pool != vk::DescriptorPool::null() && desc_set_cache.is_some() {
         DescSetCacheKey::from_infos(
             pipe.pipeline_layout,
@@ -5949,10 +6163,17 @@ fn prepare_descriptors(
     if let (Some(key), Some(cache)) = (cache_key, desc_set_cache.as_deref())
         && let Some(&cached_set) = cache.get(&key)
     {
+        if let Some(last) = last_desc_set.as_deref_mut() {
+            *last = Some((key, cached_set));
+        }
         if let (Some(p), Some(t)) = (perf, t_dset) {
             Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
         }
-        return Ok(Some(cached_set));
+        return Ok(Some(PreparedSet0 {
+            set: cached_set,
+            dyn_offset_count,
+            dyn_offsets,
+        }));
     }
     let res = allocate_and_write_set0_descriptor_set(
         dev,
@@ -5968,8 +6189,17 @@ fn prepare_descriptors(
         && transient.desc_pool == vk::DescriptorPool::null()
     {
         cache.insert(key, *set);
+        if let Some(last) = last_desc_set.as_deref_mut() {
+            *last = Some((key, *set));
+        }
     }
-    let res = res.map(Some);
+    let res = res.map(|set| {
+        Some(PreparedSet0 {
+            set,
+            dyn_offset_count,
+            dyn_offsets,
+        })
+    });
     if let (Some(p), Some(t)) = (perf, t_dset) {
         Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
     }
@@ -6006,6 +6236,11 @@ fn allocate_and_write_set0_descriptor_set(
         (alloc_res == vk::Result::SUCCESS).then_some(set)
     };
 
+    let ubo_desc_type = if pipe.use_dynamic_ubos {
+        vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+    } else {
+        vk::DescriptorType::UNIFORM_BUFFER
+    };
     let desc_set = if let Some(set) = reusable_set {
         set
     } else {
@@ -6013,7 +6248,7 @@ fn allocate_and_write_set0_descriptor_set(
         for (count, ty, err_tag) in [
             (
                 pipe.cbuf_bindings.len(),
-                vk::DescriptorType::UNIFORM_BUFFER,
+                ubo_desc_type,
                 "cbuf_count_overflow",
             ),
             (
@@ -6071,7 +6306,7 @@ fn allocate_and_write_set0_descriptor_set(
                     vk::WriteDescriptorSet::default()
                         .dst_set(desc_set)
                         .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .descriptor_type(ubo_desc_type)
                         .buffer_info(std::slice::from_ref(buf_info)),
                 );
             }
@@ -8162,11 +8397,12 @@ pub struct Maxwell3dVkSession {
     reusable_desc_pool: vk::DescriptorPool,
     uniform_keep_cache: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
     desc_set_cache: FxHashMap<DescSetCacheKey, vk::DescriptorSet>,
+    last_desc_set: Option<(DescSetCacheKey, vk::DescriptorSet)>,
     active_batch_cb: Option<vk::CommandBuffer>,
     pending_cb: Option<vk::CommandBuffer>,
     active_render_pass: Option<ActiveRenderPassKey>,
     bound_graphics_pipeline: vk::Pipeline,
-    bound_set0: (vk::PipelineLayout, vk::DescriptorSet),
+    bound_set0: Option<(vk::PipelineLayout, PreparedSet0)>,
     bound_heap_set: (vk::PipelineLayout, vk::DescriptorSet),
     bound_viewport: Option<[u32; 6]>,
     bound_scissor: Option<vk::Rect2D>,
@@ -8467,11 +8703,12 @@ impl Maxwell3dVkSession {
             reusable_desc_pool,
             uniform_keep_cache: FxHashMap::default(),
             desc_set_cache: FxHashMap::default(),
+            last_desc_set: None,
             active_batch_cb: None,
             pending_cb: None,
             active_render_pass: None,
             bound_graphics_pipeline: vk::Pipeline::null(),
-            bound_set0: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
+            bound_set0: None,
             bound_heap_set: (vk::PipelineLayout::null(), vk::DescriptorSet::null()),
             bound_viewport: None,
             bound_scissor: None,
@@ -9595,6 +9832,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
+            self.last_desc_set = None;
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }
@@ -10325,7 +10563,7 @@ impl Maxwell3dVkSession {
         self.pending_cb = Some(cb);
         self.active_render_pass = None;
         self.bound_graphics_pipeline = vk::Pipeline::null();
-        self.bound_set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_viewport = None;
         self.bound_scissor = None;
@@ -10386,7 +10624,7 @@ impl Maxwell3dVkSession {
             }
         }
         self.bound_graphics_pipeline = vk::Pipeline::null();
-        self.bound_set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+        self.bound_set0 = None;
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
     }
 
@@ -10867,6 +11105,7 @@ impl Maxwell3dVkSession {
         let old_ring = self.upload_ring.take();
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
+        self.last_desc_set = None;
         let old_transient = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
         self.pending_ops = 0;
         self.in_flight_batches.push_back(InFlightBatch {
@@ -12438,16 +12677,16 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
             // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
             unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
-            if let Some(set) = desc_set {
-                // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
+            if let Some(prep) = desc_set {
+                // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
                 unsafe {
                     dev.cmd_bind_descriptor_sets(
                         cb,
                         vk::PipelineBindPoint::GRAPHICS,
                         pipe.pipeline_layout,
                         0,
-                        &[set],
-                        &[],
+                        &[prep.set],
+                        prep.dynamic_offsets(),
                     );
                 }
             }
@@ -12498,9 +12737,10 @@ impl Maxwell3dVkSession {
         prepared_ib: Option<&[u8]>,
         pipe: &Maxwell3dVkPipeline,
         transient: &mut DrawTransient,
-    ) -> Res<Option<vk::DescriptorSet>> {
+    ) -> Res<Option<PreparedSet0>> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+        let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
         let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
         let reusable_pool = self.reusable_desc_pool;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -12538,11 +12778,13 @@ impl Maxwell3dVkSession {
             &[],
             &self.bound_textures,
             max_ubo_range,
+            ubo_offset_align,
             min_ssbo_align,
             ring,
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,
@@ -12932,6 +13174,7 @@ impl Maxwell3dVkSession {
     fn reset_transient_draw_pools(&mut self) {
         self.uniform_keep_cache.clear();
         self.desc_set_cache.clear();
+        self.last_desc_set = None;
         if let Some(ring) = self.upload_ring.as_mut() {
             ring.reset_idle();
         }
@@ -13407,12 +13650,13 @@ impl Maxwell3dVkSession {
         pipe: Option<&Maxwell3dVkPipeline>,
         prepared_ib: Option<&[u8]>,
         transient: &mut DrawTransient,
-    ) -> Res<Option<vk::DescriptorSet>> {
+    ) -> Res<Option<PreparedSet0>> {
         let Some(p) = pipe else {
             return Ok(None);
         };
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+        let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
         let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
         let reusable_pool = self.reusable_desc_pool;
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -13450,11 +13694,13 @@ impl Maxwell3dVkSession {
             &[],
             &self.bound_textures,
             max_ubo_range,
+            ubo_offset_align,
             min_ssbo_align,
             ring,
             reusable_pool,
             transient,
             &mut self.resident_ssbos,
+            None,
             None,
             None,
             None,
@@ -13689,7 +13935,7 @@ impl Maxwell3dVkSession {
         cb: vk::CommandBuffer,
         req: &FusedDrawRequest<'_>,
         pipe: &Maxwell3dVkPipeline,
-        desc_set: Option<vk::DescriptorSet>,
+        desc_set: Option<PreparedSet0>,
         transient: &DrawTransient,
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
@@ -13755,16 +14001,16 @@ impl Maxwell3dVkSession {
         unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
         // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
         unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
-        if let Some(set) = desc_set {
-            // SAFETY: `set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
+        if let Some(prep) = desc_set {
+            // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
             unsafe {
                 dev.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
                     pipe.pipeline_layout,
                     0,
-                    &[set],
-                    &[],
+                    &[prep.set],
+                    prep.dynamic_offsets(),
                 );
             }
         }
@@ -15851,6 +16097,7 @@ impl Maxwell3dVkSession {
             let _ = self.flush_pending_batch();
             self.uniform_keep_cache.clear();
             self.desc_set_cache.clear();
+            self.last_desc_set = None;
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }
@@ -16501,6 +16748,7 @@ impl Maxwell3dVkSession {
         };
         let desc_set = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
+            let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
             let min_ssbo_align = u64::from(self.device_limits.effective_ssbo_offset_align());
             let reusable_pool = self.reusable_desc_pool;
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -16577,6 +16825,7 @@ impl Maxwell3dVkSession {
                 &resident_storage_views,
                 &self.bound_textures,
                 max_ubo_range,
+                ubo_offset_align,
                 min_ssbo_align,
                 ring,
                 reusable_pool,
@@ -16584,6 +16833,7 @@ impl Maxwell3dVkSession {
                 &mut self.resident_ssbos,
                 Some(&mut self.uniform_keep_cache),
                 Some(&mut self.desc_set_cache),
+                Some(&mut self.last_desc_set),
                 Some(&self.perf),
             )?
         } else {
@@ -17381,25 +17631,26 @@ impl Maxwell3dVkSession {
                     unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
                     self.bound_depth_bias = Some(db_bits);
                 }
-                if let Some(set) = desc_set {
+                if let Some(prep) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {
                         self.bound_heap_set =
                             (vk::PipelineLayout::null(), vk::DescriptorSet::null());
                     }
-                    let want_set0 = (p.pipeline_layout, set);
-                    if self.bound_set0 != want_set0 {
-                        // SAFETY: `set` was allocated from `transient.desc_pool` / `reusable_desc_pool` matching `p.pipeline_layout`.
+                    let want_set0 = (p.pipeline_layout, prep);
+                    if self.bound_set0 != Some(want_set0) {
+                        // SAFETY: `prep.set` was allocated from `transient.desc_pool` / `reusable_desc_pool`
+                        // matching `p.pipeline_layout`, and `prep.dynamic_offsets()` matches all dynamic UBO bindings.
                         unsafe {
                             dev.cmd_bind_descriptor_sets(
                                 cb,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 p.pipeline_layout,
                                 0,
-                                &[set],
-                                &[],
+                                &[prep.set],
+                                prep.dynamic_offsets(),
                             );
                         }
-                        self.bound_set0 = want_set0;
+                        self.bound_set0 = Some(want_set0);
                     }
                 }
                 if p.uses_bindless_heap()
@@ -17407,9 +17658,8 @@ impl Maxwell3dVkSession {
                 {
                     let want = (p.pipeline_layout, heap.set);
                     if self.bound_heap_set != want {
-                        if self.bound_set0.0 != p.pipeline_layout {
-                            self.bound_set0 =
-                                (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+                        if self.bound_set0.is_some_and(|(pl, _)| pl != p.pipeline_layout) {
+                            self.bound_set0 = None;
                         }
                         bind_bindless_heap(&dev, cb, p, Some(heap));
                         self.bound_heap_set = want;
@@ -22005,6 +22255,8 @@ mod tests {
             max_vertex_input_attribute_offset: 2047,
             max_vertex_input_binding_stride: 2048,
             max_uniform_buffer_range: 65_536,
+            max_descriptor_set_uniform_buffers_dynamic: 8,
+            min_uniform_buffer_offset_alignment: 256,
             max_framebuffer_width: 4096,
             max_framebuffer_height: 4096,
             max_image_dimension_1d: 4096,

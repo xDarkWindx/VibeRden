@@ -783,6 +783,7 @@ mod tests {
             descriptor_set_layout: vk::DescriptorSetLayout::null(),
             heap_set_layout: vk::DescriptorSetLayout::null(),
             cbuf_bindings: Vec::new(),
+            use_dynamic_ubos: false,
             ssbo_bindings: Vec::new(),
             tex2d_bindings: Vec::new(),
             storage_image_bindings: Vec::new(),

@@ -25,7 +25,8 @@ pub mod handle;
 
 pub use addr::{
     ByteLen, DeviceAddr, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuVAddr, GuestPAddr,
-    GuestVAddr, HostPageIndex, HostPageSize, PageIndex, SpanSegment, WORD_BYTES, WordCount,
+    GuestVAddr, HostPageIndex, HostPageSize, PageIndex, REGION_WRITE_EPOCH_BYTES,
+    REGION_WRITE_EPOCH_PAGE_SHIFT, REGION_WRITE_EPOCH_SHIFT, SpanSegment, WORD_BYTES, WordCount,
 };
 pub use cache_padded::CachePadded;
 pub use cpu::{

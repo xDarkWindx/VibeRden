@@ -20,6 +20,15 @@ pub const GUEST_PAGE_SIZE: u64 = 1_u64 << GUEST_PAGE_SHIFT;
 /// Bitmask for the byte offset within a 4 KiB guest page (`0xFFF`).
 pub const GUEST_PAGE_MASK: u64 = GUEST_PAGE_SIZE - 1;
 
+/// Log2 of the physical region write-epoch bucket size (2 MiB = 512 guest 4 KiB pages).
+pub const REGION_WRITE_EPOCH_SHIFT: u32 = 21;
+
+/// Physical region write-epoch bucket size in bytes (2 MiB).
+pub const REGION_WRITE_EPOCH_BYTES: u64 = 1_u64 << REGION_WRITE_EPOCH_SHIFT;
+
+/// Right-shift converting a 4 KiB [`PageIndex`] into a physical region write-epoch bucket index.
+pub const REGION_WRITE_EPOCH_PAGE_SHIFT: u32 = REGION_WRITE_EPOCH_SHIFT - GUEST_PAGE_SHIFT;
+
 /// Size of a 32-bit command/register word in bytes.
 pub const WORD_BYTES: u64 = 4;
 

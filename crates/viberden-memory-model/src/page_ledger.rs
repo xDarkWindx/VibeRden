@@ -485,6 +485,23 @@ pub enum DisarmOutcome {
 }
 
 /// Result of [`PageLedger::record_guest_ram_write`].
+/// Outcome of [`PageLedger::arm_ro_and_snapshot_pages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmRoPagesOutcome {
+    /// All pages are armed as `Armed`; returns pages whose protection state changed and all
+    /// `(PageIndex, ContentEpoch)` snapshots.
+    Armed {
+        /// Pages that transitioned into `Armed` and require fastmem protection synchronization.
+        changed_pages: Vec<PageIndex>,
+        /// Snapshot of `(PageIndex, ContentEpoch)` for every input page.
+        stamps: Vec<(PageIndex, ContentEpoch)>,
+    },
+    /// At least one page is `Volatile`; no pages were mutated.
+    Volatile,
+    /// At least one page is `Producer` or `Landing`; no pages were mutated.
+    ProducerBlocked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpuWriteOutcome {
     /// Write recorded, `ContentEpoch` bumped, and host transitions computed.
@@ -1518,6 +1535,84 @@ impl PageLedger {
         recompute_ranges.extend_from_slice(&new_ranges);
         let _ = self.watch_owners.insert(owner, new_ranges);
         Ok(self.recompute_host_page_ranges(&recompute_ranges))
+    }
+
+    /// Outcome of batch-arming a set of pages in [`PageLedger::arm_ro_and_snapshot_pages`].
+    pub fn arm_ro_and_snapshot_pages(
+        &mut self,
+        pages: &[PageIndex],
+    ) -> Result<ArmRoPagesOutcome, PageLedgerError> {
+        for &page in pages {
+            self.validate_page(page)?;
+            let rec = self.read_record_or_default(page);
+            match rec.protection_state {
+                PageProtectionState::Volatile => return Ok(ArmRoPagesOutcome::Volatile),
+                PageProtectionState::Producer | PageProtectionState::Landing(_) => {
+                    return Ok(ArmRoPagesOutcome::ProducerBlocked);
+                }
+                PageProtectionState::Armed => {}
+                PageProtectionState::Quiet if rec.has_any_watch() => {}
+                PageProtectionState::Untracked | PageProtectionState::Quiet => {
+                    if rec.watch_images.checked_add(1).is_none() {
+                        return Err(PageLedgerError::RefCountOverflow { page });
+                    }
+                    let Ok(raw_idx) = u32::try_from(page.get()) else {
+                        return Err(PageLedgerError::PageOutOfBounds {
+                            page,
+                            total_pages: self.total_guest_pages,
+                        });
+                    };
+                    if ImageHandle::from_raw_parts(raw_idx, u32::MAX).is_none() {
+                        return Err(PageLedgerError::PageOutOfBounds {
+                            page,
+                            total_pages: self.total_guest_pages,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut changed_pages = Vec::new();
+        let mut stamps = Vec::with_capacity(pages.len());
+        for &page in pages {
+            if let Some(rec) = self.ensure_record_mut(page) {
+                match rec.protection_state {
+                    PageProtectionState::Armed => {
+                        stamps.push((page, rec.content_epoch));
+                    }
+                    PageProtectionState::Quiet if rec.has_any_watch() => {
+                        rec.protection_state = PageProtectionState::Armed;
+                        let epoch = rec.content_epoch;
+                        changed_pages.push(page);
+                        stamps.push((page, epoch));
+                    }
+                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
+                        let epoch = rec.content_epoch;
+                        rec.watch_images = rec.watch_images.saturating_add(1);
+                        rec.protection_state = PageProtectionState::Armed;
+                        if let Ok(raw_idx) = u32::try_from(page.get())
+                            && let Some(handle) = ImageHandle::from_raw_parts(raw_idx, u32::MAX)
+                        {
+                            let owner = ResourceOwner::Image(handle);
+                            let next_page = PageIndex::new(page.get().saturating_add(1));
+                            let _ = self.watch_owners.insert(owner, vec![(page, next_page)]);
+                        }
+                        changed_pages.push(page);
+                        stamps.push((page, epoch));
+                    }
+                    PageProtectionState::Volatile
+                    | PageProtectionState::Producer
+                    | PageProtectionState::Landing(_) => {}
+                }
+            }
+        }
+        if !changed_pages.is_empty() {
+            let _ = self.recompute_host_pages_slice(&changed_pages);
+        }
+        Ok(ArmRoPagesOutcome::Armed {
+            changed_pages,
+            stamps,
+        })
     }
 
     /// Revalidates `span` against `space` (`§7.1`) and registers an idempotent multi-segment

@@ -8,18 +8,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use viberden_memory_model::{
-    CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite, CpuWriteAction,
-    CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome, DrainStats,
-    EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr, KernelZeroKind,
-    PageLedger, PageLedgerError, PageProtectionState, ProducerDiscardReason,
-    ProducerOwner,
-    ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket, ResourceOwner,
-    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
-    decide_cpu_write,
+    ArmRoPagesOutcome, CoherenceFaultKind, CpuReadAction, CpuReadDecisionInput, CpuSubrangeWrite,
+    CpuWriteAction, CpuWriteDecisionInput, CpuWriteLogBank, CpuWriteOutcome, DisarmOutcome,
+    DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
+    KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, ProducerDiscardReason,
+    ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket,
+    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
-    GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, WorkSeq, WriterId,
+    GuestVAddr, HostPageIndex, ImageHandle, MappingEpoch, PageIndex, REGION_WRITE_EPOCH_BYTES,
+    REGION_WRITE_EPOCH_SHIFT, WorkSeq, WriterId,
 };
 
 use crate::admission::{AdmissionGate, AdmissionState};
@@ -39,8 +38,6 @@ use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
 
 const DEFAULT_EXCLUSIVE_PROCESSORS: u32 = 8;
-const REGION_WRITE_EPOCH_SHIFT: u32 = 21; // 2 MiB = 1 << 21
-const REGION_WRITE_EPOCH_BYTES: u64 = 1_u64 << REGION_WRITE_EPOCH_SHIFT;
 
 #[derive(Clone, Copy)]
 enum WritePayload<'a> {
@@ -2712,8 +2709,10 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
         if unique_pages.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        unique_pages.sort_unstable();
-        unique_pages.dedup();
+        if non_empty_spans.len() > 1 {
+            unique_pages.sort_unstable();
+            unique_pages.dedup();
+        }
 
         let mut retries: u32 = 0;
         for _attempt in 0..=self.max_land_revalidation_retries {
@@ -2736,57 +2735,19 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 continue;
             }
 
-            // Pre-check for `Volatile` pages before mutating any sibling pages so a volatile
-            // range cleanly declines RO arming without partially arming or desyncing fastmem.
-            for &page in &unique_pages {
-                let snap = state.ledger.page_snapshot(page)?;
-                if snap.protection_state == PageProtectionState::Volatile {
-                    return Ok(None);
-                }
-            }
-
-            let mut changed_pages = Vec::new();
-            for &page in &unique_pages {
-                let snap = state.ledger.page_snapshot(page)?;
-                let page_paddr = GuestPAddr::new(page.get().saturating_mul(GUEST_PAGE_SIZE));
-                let page_len = ByteLen::new(GUEST_PAGE_SIZE);
-                match snap.protection_state {
-                    PageProtectionState::Armed => {}
-                    PageProtectionState::Quiet if snap.has_any_watch() => {
-                        let _ = state.ledger.rearm_write_watch(page_paddr, page_len)?;
-                        changed_pages.push(page);
-                    }
-                    PageProtectionState::Untracked | PageProtectionState::Quiet => {
-                        let raw_idx = u32::try_from(page.get()).map_err(|_| {
-                            HostMemoryError::PhysicalRangeOverflow {
-                                paddr: page_paddr,
-                                len: page_len,
-                            }
-                        })?;
-                        let handle = ImageHandle::from_raw_parts(raw_idx, u32::MAX).ok_or(
-                            HostMemoryError::CoherenceFault(CoherenceFaultKind::LedgerError),
-                        )?;
-                        let _ = state.ledger.watch_write_ranges(
-                            ResourceOwner::Image(handle),
-                            &[(page_paddr, page_len)],
-                        )?;
-                        changed_pages.push(page);
-                    }
-                    PageProtectionState::Volatile
-                    | PageProtectionState::Producer
-                    | PageProtectionState::Landing(_) => {
+            let (changed_pages, stamps) =
+                match state.ledger.arm_ro_and_snapshot_pages(&unique_pages)? {
+                    ArmRoPagesOutcome::Armed {
+                        changed_pages,
+                        stamps,
+                    } => (changed_pages, stamps),
+                    ArmRoPagesOutcome::Volatile => return Ok(None),
+                    ArmRoPagesOutcome::ProducerBlocked => {
                         return Err(HostMemoryError::CoherenceFault(
                             CoherenceFaultKind::LedgerError,
                         ));
                     }
-                }
-                if state.ledger.page_snapshot(page)?.protection_state != PageProtectionState::Armed
-                {
-                    return Err(HostMemoryError::CoherenceFault(
-                        CoherenceFaultKind::LedgerError,
-                    ));
-                }
-            }
+                };
 
             if !changed_pages.is_empty()
                 && let Some(binding) = &self.fastmem
@@ -2803,11 +2764,6 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 )?;
             }
 
-            let mut stamps = Vec::with_capacity(unique_pages.len());
-            for &page in &unique_pages {
-                let snap = state.ledger.page_snapshot(page)?;
-                stamps.push((page, snap.content_epoch));
-            }
             return Ok(Some(stamps));
         }
         self.max_revalidation_retries_exceeded

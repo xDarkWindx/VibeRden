@@ -4,9 +4,9 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{FpMods, LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower::{FLAG_O, FLAG_S, FLAG_Z, FpMods, LowerCtx, PRED_PT, reg_field};
 use crate::frontend::maxwell::lower_int::{IaddCarry, IaddMods};
-use crate::ir::{Inst, IrType, ValueId};
+use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 impl LowerCtx<'_> {
     pub(super) fn lower_mufu(
@@ -340,24 +340,28 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 || ((raw >> 47) & 1) != 0 {
+        let x = ((raw >> 43) & 1) != 0;
+        let cc = ((raw >> 47) & 1) != 0;
+        if x && cc {
             return Err(ShaderError::UnsupportedFeature {
                 offset,
-                detail: "ISET X/CC not supported",
+                detail: "ISET X+CC not supported",
             });
         }
         let dest = reg_field(raw, 0);
         let src_a = self.read_u32(reg_field(raw, 8));
         let is_signed = ((raw >> 48) & 1) != 0;
-        let cmp = self.eval_int_cmp(src_a, src_b, (raw >> 49) & 7, is_signed);
+        let compare_op = (raw >> 49) & 7;
+        let cmp = if x {
+            self.eval_ext_int_cmp(src_a, src_b, compare_op, is_signed)
+        } else {
+            self.eval_int_cmp(src_a, src_b, compare_op, is_signed)
+        };
         let bop = (raw >> 45) & 3;
         let pred = self.read_pred_field(raw, 39, 42);
         let cond = self.combine_pred(cmp, pred, bop, offset)?;
-        let pass_bits = if ((raw >> 44) & 1) != 0 {
-            0x3F80_0000u32
-        } else {
-            u32::MAX
-        };
+        let bf = ((raw >> 44) & 1) != 0;
+        let pass_bits = if bf { 0x3F80_0000u32 } else { u32::MAX };
         let pass_val = self.const_u32(pass_bits);
         let zero = self.const_u32(0);
         let res = self.emit(
@@ -370,6 +374,27 @@ impl LowerCtx<'_> {
             },
         );
         self.write_u32(dest, res, guard);
+        if cc {
+            let is_zero = self.emit(
+                Some(IrType::U1),
+                Inst::CmpU32 {
+                    op: CmpOp::Eq,
+                    signed: false,
+                    lhs: res,
+                    rhs: zero,
+                },
+            );
+            self.write_pred(FLAG_Z, is_zero, guard);
+            let sign = if bf {
+                self.const_bool(false)
+            } else {
+                self.emit(Some(IrType::U1), Inst::LogicalNot(is_zero))
+            };
+            self.write_pred(FLAG_S, sign, guard);
+            let clear = self.const_bool(false);
+            self.write_cc_carry(clear, guard);
+            self.write_pred(FLAG_O, clear, guard);
+        }
         Ok(())
     }
 
@@ -984,10 +1009,20 @@ mod tests {
         )));
         assert!(ii.iter().any(|i| matches!(i, Inst::LogicalXor(_, _))));
 
-        // ISET fail-closed: x (bit 43), cc (bit 47), bop=3.
+        // ISET.X (bit 43) and ISET.CC (bit 47) now lower; X+CC and bop=3 stay fail-closed.
+        let ix = lower_fs(&[iset_cbuf | (1u64 << 43), EXIT]).unwrap();
+        assert!(ix.iter().any(|i| matches!(i, Inst::LogicalAnd(_, _))));
+        let icc = lower_fs(&[iset_cbuf | (1u64 << 47), EXIT]).unwrap();
+        assert!(icc.iter().any(|i| matches!(
+            i,
+            Inst::CmpU32 {
+                op: CmpOp::Eq,
+                signed: false,
+                ..
+            }
+        )));
         for bad in [
-            iset_cbuf | (1u64 << 43),
-            iset_cbuf | (1u64 << 47),
+            iset_cbuf | (1u64 << 43) | (1u64 << 47),
             iset_cbuf | (3u64 << 45),
         ] {
             assert!(matches!(

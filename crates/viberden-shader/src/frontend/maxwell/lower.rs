@@ -31,9 +31,9 @@ pub struct MaxwellLowerOutput {
 pub(super) const REG_RZ: usize = 255;
 pub(super) const PRED_PT: u8 = 7;
 /// Condition-code zero flag, kept as one more predicate so it crosses blocks like the others.
-const FLAG_Z: u8 = 8;
+pub(super) const FLAG_Z: u8 = 8;
 /// Condition-code sign flag.
-const FLAG_S: u8 = 9;
+pub(super) const FLAG_S: u8 = 9;
 /// Condition-code overflow flag.
 pub(super) const FLAG_O: u8 = 10;
 /// Predicates `P0..=P6`, `PT` and the flags above.

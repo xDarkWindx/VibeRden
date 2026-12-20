@@ -4,7 +4,7 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{FLAG_O, LowerCtx, PRED_PT, SrcForm, reg_field};
+use crate::frontend::maxwell::lower::{FLAG_O, FLAG_Z, LowerCtx, PRED_PT, SrcForm, reg_field};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 
 #[derive(Debug, Clone, Copy)]
@@ -413,6 +413,116 @@ impl LowerCtx<'_> {
         }
     }
 
+    /// Evaluates an extended-precision integer comparison (`ISET.X` / `ISETP.X`) incorporating
+    /// incoming `CC.C` (carry/no-borrow) and `CC.Z` (low-word equality) from a prior `.CC` op.
+    pub(super) fn eval_ext_int_cmp(
+        &mut self,
+        op_a: ValueId,
+        op_b: ValueId,
+        compare_op: u64,
+        signed: bool,
+    ) -> ValueId {
+        match compare_op {
+            0 => self.const_bool(false),
+            7 => self.const_bool(true),
+            _ => {
+                let carry = self.read_cc_carry();
+                let z_flag = self.read_pred(FLAG_Z, false);
+                let eq_hi = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Eq,
+                        signed: false,
+                        lhs: op_a,
+                        rhs: op_b,
+                    },
+                );
+                match compare_op {
+                    1 => {
+                        // LT: (a < b) || (a == b && !C)
+                        let lt = self.emit(
+                            Some(IrType::U1),
+                            Inst::CmpU32 {
+                                op: CmpOp::Lt,
+                                signed,
+                                lhs: op_a,
+                                rhs: op_b,
+                            },
+                        );
+                        let not_c = self.emit(Some(IrType::U1), Inst::LogicalNot(carry));
+                        let eq_and = self.emit(Some(IrType::U1), Inst::LogicalAnd(eq_hi, not_c));
+                        self.emit(Some(IrType::U1), Inst::LogicalOr(lt, eq_and))
+                    }
+                    2 => {
+                        // EQ: (a == b) && Z
+                        self.emit(Some(IrType::U1), Inst::LogicalAnd(eq_hi, z_flag))
+                    }
+                    3 => {
+                        // LE: (a < b) || (a == b && (!C || Z))
+                        let lt = self.emit(
+                            Some(IrType::U1),
+                            Inst::CmpU32 {
+                                op: CmpOp::Lt,
+                                signed,
+                                lhs: op_a,
+                                rhs: op_b,
+                            },
+                        );
+                        let not_c = self.emit(Some(IrType::U1), Inst::LogicalNot(carry));
+                        let lo_le = self.emit(Some(IrType::U1), Inst::LogicalOr(not_c, z_flag));
+                        let eq_and = self.emit(Some(IrType::U1), Inst::LogicalAnd(eq_hi, lo_le));
+                        self.emit(Some(IrType::U1), Inst::LogicalOr(lt, eq_and))
+                    }
+                    4 => {
+                        // GT: (a > b) || (a == b && C && !Z)
+                        let gt = self.emit(
+                            Some(IrType::U1),
+                            Inst::CmpU32 {
+                                op: CmpOp::Gt,
+                                signed,
+                                lhs: op_a,
+                                rhs: op_b,
+                            },
+                        );
+                        let not_z = self.emit(Some(IrType::U1), Inst::LogicalNot(z_flag));
+                        let lo_gt = self.emit(Some(IrType::U1), Inst::LogicalAnd(carry, not_z));
+                        let eq_and = self.emit(Some(IrType::U1), Inst::LogicalAnd(eq_hi, lo_gt));
+                        self.emit(Some(IrType::U1), Inst::LogicalOr(gt, eq_and))
+                    }
+                    5 => {
+                        // NE: (a != b) || !Z
+                        let ne = self.emit(
+                            Some(IrType::U1),
+                            Inst::CmpU32 {
+                                op: CmpOp::Ne,
+                                signed: false,
+                                lhs: op_a,
+                                rhs: op_b,
+                            },
+                        );
+                        let not_z = self.emit(Some(IrType::U1), Inst::LogicalNot(z_flag));
+                        self.emit(Some(IrType::U1), Inst::LogicalOr(ne, not_z))
+                    }
+                    6 => {
+                        // GE: (a > b) || (a == b && C)
+                        let gt = self.emit(
+                            Some(IrType::U1),
+                            Inst::CmpU32 {
+                                op: CmpOp::Gt,
+                                signed,
+                                lhs: op_a,
+                                rhs: op_b,
+                            },
+                        );
+                        let eq_and = self.emit(Some(IrType::U1), Inst::LogicalAnd(eq_hi, carry));
+                        self.emit(Some(IrType::U1), Inst::LogicalOr(gt, eq_and))
+                    }
+                    _ => self.const_bool(true),
+                }
+            }
+        }
+    }
+
     fn lower_isetp(
         &mut self,
         raw: u64,
@@ -420,17 +530,17 @@ impl LowerCtx<'_> {
         guard: Option<ValueId>,
         offset: u32,
     ) -> Result<(), ShaderError> {
-        if ((raw >> 43) & 1) != 0 {
-            return Err(ShaderError::UnsupportedFeature {
-                offset,
-                detail: "ISETP extended carry not supported",
-            });
-        }
+        let x = ((raw >> 43) & 1) != 0;
         let dest_b = u8::try_from(raw & 7).unwrap_or(PRED_PT);
         let dest_a = u8::try_from((raw >> 3) & 7).unwrap_or(PRED_PT);
         let op_a = self.read_u32(reg_field(raw, 8));
         let signed = ((raw >> 48) & 1) != 0;
-        let cmp_val = self.eval_int_cmp(op_a, op_b, (raw >> 49) & 7, signed);
+        let compare_op = (raw >> 49) & 7;
+        let cmp_val = if x {
+            self.eval_ext_int_cmp(op_a, op_b, compare_op, signed)
+        } else {
+            self.eval_int_cmp(op_a, op_b, compare_op, signed)
+        };
 
         let bop_pred_idx = u8::try_from((raw >> 39) & 7).unwrap_or(PRED_PT);
         let bop_pred_neg = ((raw >> 42) & 1) != 0;

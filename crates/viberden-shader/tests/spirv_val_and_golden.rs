@@ -904,7 +904,7 @@ fn lower_rejects_unsupported_stages_and_unmodeled_flags() {
         (0x5C40u64 << 48) | (1u64 << 43) | PRED_PT,                 // LOP X
         (0x5BE0u64 << 48) | (1u64 << 38) | PRED_PT,                 // LOP3 X
         (0x5BB0u64 << 48) | (3u64 << 45) | PRED_PT,                 // FSETP invalid bop=3
-        (0x5B60u64 << 48) | (1u64 << 43) | PRED_PT,                 // ISETP X
+        (0x5B50u64 << 48) | (1u64 << 43) | (1u64 << 47) | PRED_PT,  // ISET X+CC
         (0x4C58u64 << 48) | (20u64 << 34) | PRED_PT,                // cbuf binding >= 18
         enc_bra_rel(-32, 7, false),                                 // OOB negative BRA target
         enc_bra_rel(200, 7, false),                                 // unmatched BRA target
@@ -5364,4 +5364,68 @@ fn spirv_val_validates_demote_to_helper_invocation_and_is_helper_ext() {
     assert!(!has_builtin(&res_ff_kill.spirv, 23));
     assert!(has_builtin(&res_cond_kill.spirv, 23));
     assert!(!has_builtin(&res_cond_kill.spirv, 17));
+}
+
+#[test]
+fn maxwell_iset_cc_x_and_isetp_x_validate_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let cfg = TranslateConfig::default();
+
+    let mov32i = |dst: u64, val: u32| {
+        (0x0100u64 << 48) | (u64::from(val) << 20) | PRED_PT | (0xFu64 << 12) | dst
+    };
+    let iadd_cc = (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT | (1u64 << 20) | 2;
+    let iset_reg = |dst: u64, src_a: u64, src_b: u64, cmp: u64, signed: bool, x: bool, cc: bool, bf: bool| {
+        (0x5B50u64 << 48)
+            | (cmp << 49)
+            | (u64::from(signed) << 48)
+            | (u64::from(cc) << 47)
+            | (u64::from(bf) << 44)
+            | (u64::from(x) << 43)
+            | (7u64 << 39)
+            | (src_b << 20)
+            | PRED_PT
+            | (src_a << 8)
+            | dst
+    };
+    let isetp_reg_x = |pa: u64, pb: u64, src_a: u64, src_b: u64, cmp: u64, signed: bool| {
+        (0x5B60u64 << 48)
+            | (cmp << 49)
+            | (u64::from(signed) << 48)
+            | (1u64 << 43)
+            | (7u64 << 39)
+            | (src_b << 20)
+            | PRED_PT
+            | (src_a << 8)
+            | (pa << 3)
+            | pb
+    };
+
+    let mut insns = vec![
+        mov32i(0, 10),
+        mov32i(1, 20),
+        iadd_cc,
+        // ISET.CC (int mask and .BF float 1.0)
+        iset_reg(3, 0, 1, 1, true, false, true, false),
+        iset_reg(4, 0, 1, 4, false, false, true, true),
+    ];
+    for cmp in 0..=7u64 {
+        insns.push(iset_reg(5, 0, 1, cmp, cmp & 1 != 0, true, false, false));
+        insns.push(isetp_reg_x(0, 1, 0, 1, cmp, cmp & 1 != 0));
+    }
+    insns.push(enc_exit());
+
+    let stream = build_stream(fs_hdr, &insns);
+    let res = translate_maxwell_to_spirv(&stream, &cfg).expect("ISET.CC/X + ISETP.X translate");
+    assert_spirv_val_ok("maxwell_iset_cc_x_and_isetp_x", &res.spirv);
+
+    // ISET with both X and CC remains fail-closed.
+    let bad = build_stream(
+        fs_hdr,
+        &[iset_reg(3, 0, 1, 2, false, true, true, false), enc_exit()],
+    );
+    assert!(matches!(
+        translate_maxwell_to_spirv(&bad, &cfg),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
 }

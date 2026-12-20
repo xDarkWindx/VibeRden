@@ -31,7 +31,9 @@ use crate::coherence::{
 use crate::device_memory::DeviceMemory;
 use crate::error::HostMemoryError;
 use crate::exclusive::PhysicalExclusiveMonitor;
-use crate::fastmem::{FastmemAccessCause, FastmemArena, HostPageProtectionTable};
+use crate::fastmem::{
+    FastmemAccessCause, FastmemArena, HostPageProtectionTable, HostPageRangeTransition,
+};
 use crate::os_vm::VmProtect;
 use crate::run_map::{RunMap, RunValue};
 use crate::scratch::{ProducerScratchPool, ProducerScratchSlot};
@@ -748,53 +750,180 @@ fn sync_shared_fastmem_for_physical_pages(
         .map_err(|_| HostMemoryError::GatePoisoned)?;
     let hp_bytes = binding.arena.host_page_size().get();
     let gran = binding.arena.view_granularity();
-    let mut updated_vas = Vec::new();
+
+    // Zero-allocation fast path for single-page updates (CPU fastmem write/read faults).
+    if let [pa_page] = pages {
+        let Some(vas) = mirror.pa_to_vas.get(pa_page.get()) else {
+            return Ok(());
+        };
+        if let [single_va] = vas.0.as_slice() {
+            let vpage = PageIndex::new(*single_va);
+            let Some(target) = mirror.va_mappings.get(vpage.get()) else {
+                return Ok(());
+            };
+            let mapped_pa = GuestPAddr::new(target.pa_page.saturating_mul(GUEST_PAGE_SIZE));
+            let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, target.perms);
+            if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
+                && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
+            {
+                let gran_va = off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
+                if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
+                    if binding
+                        .arena
+                        .protect_range(off, hp_bytes, tr.new_protect)
+                        .is_ok()
+                    {
+                        protection_updates.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        binding.faulted.store(true, Ordering::Release);
+                        vm_failures.fetch_add(1, Ordering::Relaxed);
+                        return Err(HostMemoryError::CoherenceFault(CoherenceFaultKind::Other));
+                    }
+                    if tr.new_protect == VmProtect::ReadWrite {
+                        device_memory.mark_physical_dirty(
+                            GuestPAddr::new(
+                                mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
+                            ),
+                            ByteLen::new(GUEST_PAGE_SIZE),
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let mut updated_vas = Vec::with_capacity(pages.len());
+    let mut cached_pa_run: Option<(u64, u64, VaAliases)> = None;
     for &pa_page in pages {
-        if let Some(vas) = mirror.pa_to_vas.get(pa_page.get()) {
+        let p = pa_page.get();
+        let vas_opt = if let Some((rs, re, ref rv)) = cached_pa_run
+            && p >= rs
+            && p < re
+        {
+            Some(rv.advance(p.saturating_sub(rs)))
+        } else if let Some((rs, rl, rv)) = mirror.pa_to_vas.get_run(p) {
+            let val = rv.advance(p.saturating_sub(rs));
+            cached_pa_run = Some((rs, rs.saturating_add(rl), rv.clone()));
+            Some(val)
+        } else {
+            None
+        };
+        if let Some(vas) = vas_opt {
             updated_vas.extend(vas.0.into_iter().map(PageIndex::new));
         }
     }
+    if updated_vas.is_empty() {
+        return Ok(());
+    }
     updated_vas.sort_unstable();
     updated_vas.dedup();
-    let mut protect_ops: Vec<(u64, VmProtect)> = Vec::new();
-    let mut dirty_pas: Vec<GuestPAddr> = Vec::new();
+
+    // Coalesce contiguous `(vpage, eff, contiguous_pa)` runs so bulk arm/disarm (e.g. 16 MiB SSBO)
+    // updates `HostPageProtectionTable` in O(runs) instead of 4096 single-page BTreeMap mutations.
+    let mut va_runs: Vec<(u64, u64, VmProtect, u64)> = Vec::new();
+    let mut cached_va_run: Option<(u64, u64, VaTarget)> = None;
     for vpage in updated_vas {
-        let Some(target) = mirror.va_mappings.get(vpage.get()) else {
+        let vp = vpage.get();
+        let target_opt = if let Some((rs, re, rv)) = cached_va_run
+            && vp >= rs
+            && vp < re
+        {
+            Some(rv.advance(vp.saturating_sub(rs)))
+        } else if let Some((rs, rl, rv)) = mirror.va_mappings.get_run(vp) {
+            let rv_copy = *rv;
+            cached_va_run = Some((rs, rs.saturating_add(rl), rv_copy));
+            Some(rv_copy.advance(vp.saturating_sub(rs)))
+        } else {
+            None
+        };
+        let Some(target) = target_opt else {
             continue;
         };
         let mapped_pa = GuestPAddr::new(target.pa_page.saturating_mul(GUEST_PAGE_SIZE));
-        let perms = target.perms;
-        let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, perms);
-        if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
-            && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
+        let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, target.perms);
+        if let Some(last) = va_runs.last_mut()
+            && last.0.saturating_add(last.1) == vp
+            && last.2 == eff
+            && last.3.saturating_add(last.1) == target.pa_page
         {
-            let gran_va = off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
-            if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
-                protect_ops.push((off, tr.new_protect));
-                if tr.new_protect == VmProtect::ReadWrite {
-                    dirty_pas.push(GuestPAddr::new(
-                        mapped_pa.page_index().get().saturating_mul(GUEST_PAGE_SIZE),
-                    ));
+            last.1 = last.1.saturating_add(1);
+        } else {
+            va_runs.push((vp, 1, eff, target.pa_page));
+        }
+    }
+
+    let mut runs: Vec<(u64, u64, VmProtect)> = Vec::new();
+    let mut dirty_pa_runs: Vec<(u64, u64)> = Vec::new();
+    let mut transitions: Vec<HostPageRangeTransition> = Vec::new();
+    let per = mirror.prot_table.host_page_size().guest_pages_per_host_page().max(1);
+    for (va_start, va_len, eff, pa_start) in va_runs {
+        transitions.clear();
+        mirror.prot_table.set_range_transitions_into(
+            PageIndex::new(va_start),
+            va_len,
+            Some(eff),
+            &mut transitions,
+        );
+        for tr in &transitions {
+            let Some(tr_off) = tr.first.get().checked_mul(hp_bytes) else {
+                continue;
+            };
+            let Some(tr_bytes) = tr.count.checked_mul(hp_bytes) else {
+                continue;
+            };
+            let mut cur_off = tr_off;
+            let end_off = tr_off.saturating_add(tr_bytes);
+            while cur_off < end_off {
+                let gran_va = cur_off.checked_div(gran).unwrap_or(0).saturating_mul(gran);
+                let chunk_end = gran_va.saturating_add(gran).min(end_off);
+                let chunk_len = chunk_end.saturating_sub(cur_off);
+                if chunk_len == 0 {
+                    break;
                 }
+                if binding.arena.mapped_paddr_for_granule(gran_va).is_some() {
+                    if let Some(last) = runs.last_mut()
+                        && last.0.saturating_add(last.1) == cur_off
+                        && last.2 == tr.new_protect
+                    {
+                        last.1 = last.1.saturating_add(chunk_len);
+                    } else {
+                        runs.push((cur_off, chunk_len, tr.new_protect));
+                    }
+                    if tr.new_protect == VmProtect::ReadWrite && per == 1 {
+                        let sub_pages_off = cur_off
+                            .checked_div(GUEST_PAGE_SIZE)
+                            .unwrap_or(0)
+                            .saturating_sub(va_start);
+                        let sub_pages = chunk_len.checked_div(GUEST_PAGE_SIZE).unwrap_or(0);
+                        let dirty_pa = pa_start
+                            .saturating_add(sub_pages_off)
+                            .saturating_mul(GUEST_PAGE_SIZE);
+                        let dirty_len = sub_pages.saturating_mul(GUEST_PAGE_SIZE);
+                        if dirty_len > 0 {
+                            if let Some(last) = dirty_pa_runs.last_mut()
+                                && last.0.saturating_add(last.1) == dirty_pa
+                            {
+                                last.1 = last.1.saturating_add(dirty_len);
+                            } else {
+                                dirty_pa_runs.push((dirty_pa, dirty_len));
+                            }
+                        }
+                    } else if tr.new_protect == VmProtect::ReadWrite {
+                        let dirty_pa = pa_start.saturating_mul(GUEST_PAGE_SIZE);
+                        let dirty_len = va_len.saturating_mul(GUEST_PAGE_SIZE);
+                        if dirty_len > 0 {
+                            dirty_pa_runs.push((dirty_pa, dirty_len));
+                        }
+                    }
+                }
+                cur_off = chunk_end;
             }
         }
     }
 
-    if protect_ops.is_empty() {
+    if runs.is_empty() {
         return Ok(());
-    }
-
-    protect_ops.sort_by_key(|&(off, _)| off);
-    let mut runs: Vec<(u64, u64, VmProtect)> = Vec::new();
-    for (off, prot) in protect_ops {
-        if let Some(last) = runs.last_mut()
-            && last.0.saturating_add(last.1) == off
-            && last.2 == prot
-        {
-            last.1 = last.1.saturating_add(hp_bytes);
-        } else {
-            runs.push((off, hp_bytes, prot));
-        }
     }
 
     for (run_start, run_len, prot) in runs {
@@ -811,8 +940,8 @@ fn sync_shared_fastmem_for_physical_pages(
         }
     }
 
-    for pa_aligned in dirty_pas {
-        device_memory.mark_physical_dirty(pa_aligned, ByteLen::new(GUEST_PAGE_SIZE));
+    for (pa_aligned, dirty_len) in dirty_pa_runs {
+        device_memory.mark_physical_dirty(GuestPAddr::new(pa_aligned), ByteLen::new(dirty_len));
     }
     Ok(())
 }

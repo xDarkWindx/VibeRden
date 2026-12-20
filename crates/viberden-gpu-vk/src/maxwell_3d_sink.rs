@@ -1277,8 +1277,8 @@ impl ShaderBytecodeCache {
         gpu_va: GpuVAddr,
         bus: &dyn GpuMemoryBus,
     ) -> Option<(Arc<[u8]>, bool, Option<ShaderBytecodeDigest>, u64)> {
-        let gmmu_gen = bus.gmmu_mapping_generation()?;
-        let host_epoch = bus.host_mapping_epoch();
+        let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
+        let gmmu_gen = cur_gmmu?;
         let cur_global = bus.global_write_epoch();
         let entry = self.entries.get_mut(&key)?;
         let len = ByteLen::new(entry.guest_byte_len);
@@ -1350,14 +1350,14 @@ impl ShaderBytecodeCache {
         has_brx: bool,
         bus: &mut dyn GpuMemoryBus,
     ) {
-        let Some(gmmu_gen) = bus.gmmu_mapping_generation() else {
+        let (cur_gmmu, host_epoch) = effective_mapping_epochs(bus);
+        let Some(gmmu_gen) = cur_gmmu else {
             return;
         };
         let len = ByteLen::new(guest_byte_len);
         let Some(region_write_epoch) = bus.region_write_epoch_for_gpu_range(gpu_va, len) else {
             return;
         };
-        let host_epoch = bus.host_mapping_epoch();
         let global_write_epoch = bus.global_write_epoch();
         let page_stamps: Arc<[(PageIndex, ContentEpoch)]> = bus
             .arm_ro_gpu_range(gpu_va, len)
@@ -1413,8 +1413,7 @@ impl ShaderBytecodeCache {
         if !has_brx {
             return Ok((base_arc, base_digest));
         }
-        let cur_gmmu = bus.gmmu_mapping_generation();
-        let cur_host = bus.host_mapping_epoch();
+        let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         let cur_global = bus.global_write_epoch();
         if let (Some(gmmu_gen), Some(entry)) = (cur_gmmu, self.entries.get_mut(&key)) {
             let mut hit_idx = None;
@@ -3257,6 +3256,14 @@ impl TextureDecodeCache {
         self.budget = CacheBudget::textures_from_device_local(device_local_bytes);
     }
 
+    /// Recompress decoded ASTC textures to BC3 in `Resident` mode (`4x` VRAM reduction, matching
+    /// Vibeden `AstcRecompression::Bc3`, required so large bindless heaps with 6k+ ASTC textures
+    /// stay comfortably inside 8–16 GiB VRAM budgets).
+    #[inline]
+    const fn should_recompress_astc_bc3(&self) -> bool {
+        matches!(self.residency_mode, GpuResidencyMode::Resident)
+    }
+
     fn take_pending_evictions(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_evictions)
     }
@@ -3468,8 +3475,7 @@ impl TextureDecodeCache {
         //    look up `entries` using the cached `footprint` before `compute_tic_cache_footprint`,
         //    and check `physical_region_write_epoch` in O(1) for single-region surfaces.
         if allow_resident_fast_path {
-            let cur_gmmu_gen = bus.gmmu_mapping_generation();
-            let cur_host_epoch = bus.host_mapping_epoch();
+            let (cur_gmmu_gen, cur_host_epoch) = effective_mapping_epochs(bus);
             let mut hit_invalidated = false;
             if let Some(entry) = self.entries.get_mut(&key)
                 && !entry.volatile
@@ -3585,8 +3591,7 @@ impl TextureDecodeCache {
                     let pre_epoch = bus
                         .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
                         .or_else(|| bus.global_write_epoch());
-                    let pre_gmmu_gen = bus.gmmu_mapping_generation();
-                    let pre_host_epoch = bus.host_mapping_epoch();
+                    let (pre_gmmu_gen, pre_host_epoch) = effective_mapping_epochs(bus);
                     let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
                         Ok(stamps) => stamps,
                         Err(GpuExecError::UnmappedGpuVa { .. }) => None,
@@ -3640,7 +3645,7 @@ impl TextureDecodeCache {
                 }
                 let base = tic.address.get();
                 let raw_guest = scratch.tex_raw_scratch.as_slice();
-                let recompress_bc3 = self.residency_mode == GpuResidencyMode::Resident;
+                let recompress_bc3 = self.should_recompress_astc_bc3();
                 let mut decoded = read_tic_texture_data_with_reader(
                     tic,
                     self.turing_gob_swap,
@@ -3665,7 +3670,7 @@ impl TextureDecodeCache {
                 return Ok(decoded);
             }
         }
-        let recompress_bc3 = self.residency_mode == GpuResidencyMode::Resident;
+        let recompress_bc3 = self.should_recompress_astc_bc3();
         let decoded = read_tic_texture_data_with_reader(
             tic,
             self.turing_gob_swap,
@@ -3903,6 +3908,7 @@ struct ResidentTexLookupCtx<'a> {
 struct CachedHeapCandidateSlot {
     slot: u32,
     tic: TicDescriptor,
+    footprint: u64,
     vk_format: vk::Format,
     swizzle: [vk::ComponentSwizzle; 4],
     view_type: vk::ImageViewType,
@@ -4655,12 +4661,43 @@ impl DescriptorPoolCache {
     const MAX_TIC_PAGES: usize = 512;
 
     fn sync_mapping(&mut self, bus: &dyn GpuMemoryBus) -> Option<u64> {
-        let cur_gmmu = bus.gmmu_mapping_generation()?;
-        let cur_host = bus.host_mapping_epoch();
+        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
+        let cur_gmmu = cur_gmmu_opt?;
         let cur_global = bus.global_write_epoch()?;
         if self.gmmu_gen != Some(cur_gmmu) || self.host_epoch != cur_host {
-            self.tsc_pages.clear();
-            self.tic_pages.clear();
+            let mut incrementally_retained = false;
+            if let Some(prev_gmmu) = self.gmmu_gen
+                && (!self.tsc_pages.is_empty() || !self.tic_pages.is_empty())
+            {
+                let mut inval_vas = Vec::new();
+                let mut inval_phys = Vec::new();
+                if bus.invalidated_ranges_since(
+                    prev_gmmu,
+                    self.host_epoch.unwrap_or(0),
+                    &mut inval_vas,
+                    &mut inval_phys,
+                ) {
+                    self.tsc_pages.retain(|&page_va, page| {
+                        !va_range_overlaps_any(page_va, 4096, &inval_vas)
+                            && !page_stamps_overlap_phys(
+                                std::slice::from_ref(&page.page_stamp),
+                                &inval_phys,
+                            )
+                    });
+                    self.tic_pages.retain(|&page_va, page| {
+                        !va_range_overlaps_any(page_va, 4096, &inval_vas)
+                            && !page_stamps_overlap_phys(
+                                std::slice::from_ref(&page.page_stamp),
+                                &inval_phys,
+                            )
+                    });
+                    incrementally_retained = true;
+                }
+            }
+            if !incrementally_retained {
+                self.tsc_pages.clear();
+                self.tic_pages.clear();
+            }
             self.gmmu_gen = Some(cur_gmmu);
             self.host_epoch = cur_host;
         }
@@ -5471,6 +5508,9 @@ pub(crate) struct BindlessHeapFetch {
     /// When true, only `resident` / changed `textures` / `cleared_tics` / `samplers` are patched
     /// on the existing heap.
     pub(crate) resident_only: bool,
+    /// True if any non-null TIC header failed with `UnmappedGpuVa` during this heap walk,
+    /// requiring pure-map generation checks instead of invalidation-only epochs.
+    pub(crate) has_unmapped_tic: bool,
 }
 
 /// Upload views of the heap's decoded textures, keyed by TIC index.
@@ -5630,6 +5670,7 @@ fn fetch_bindless_heap(
                 res_ctx.out_heap_candidates.push(CachedHeapCandidateSlot {
                     slot: index,
                     tic: decoded_tic,
+                    footprint,
                     vk_format,
                     swizzle,
                     view_type,
@@ -5705,6 +5746,10 @@ fn fetch_bindless_heap(
                     }
                 }
                 Ok(None) => {}
+                Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                    out.has_unmapped_tic = true;
+                    out.skipped = out.skipped.saturating_add(1);
+                }
                 Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
             }
         }
@@ -8838,12 +8883,75 @@ enum HeapCacheOutcome {
     Miss(HeapMissReason),
 }
 
+#[inline]
+fn effective_mapping_epochs(bus: &dyn GpuMemoryBus) -> (Option<u64>, Option<u64>) {
+    if let Some((gmmu_inval, host_inval)) = bus.mapping_invalidation_epoch() {
+        (Some(gmmu_inval), Some(host_inval))
+    } else {
+        (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+    }
+}
+
+#[inline]
+fn va_range_overlaps_any(va: u64, len: u64, ranges: &[(u64, u64)]) -> bool {
+    if ranges.is_empty() || len == 0 {
+        return false;
+    }
+    let end = va.saturating_add(len);
+    ranges.iter().any(|&(s, e)| va < e && s < end)
+}
+
+#[inline]
+fn page_stamps_overlap_phys(
+    stamps: &[(PageIndex, ContentEpoch)],
+    phys_start_end: &[(u64, u64)],
+) -> bool {
+    if phys_start_end.is_empty() || stamps.is_empty() {
+        return false;
+    }
+    stamps.iter().any(|&(pg, _)| {
+        let s = pg.get().saturating_mul(4096);
+        let e = s.saturating_add(4096);
+        phys_start_end.iter().any(|&(ps, pe)| s < pe && ps < e)
+    })
+}
+
+#[inline]
+fn region_idx_overlaps_phys(region_idx: usize, phys_start_end: &[(u64, u64)]) -> bool {
+    if phys_start_end.is_empty() {
+        return false;
+    }
+    let Ok(r_u64) = u64::try_from(region_idx) else {
+        return true;
+    };
+    let s = r_u64.saturating_mul(1u64 << 21);
+    let e = s.saturating_add(1u64 << 21);
+    phys_start_end.iter().any(|&(ps, pe)| s < pe && ps < e)
+}
+
+#[inline]
+fn phys_len_ranges_overlap_end_ranges(
+    phys_start_len: &[(u64, u64)],
+    inval_start_end: &[(u64, u64)],
+) -> bool {
+    if phys_start_len.is_empty() || inval_start_end.is_empty() {
+        return false;
+    }
+    phys_start_len.iter().any(|&(s, len)| {
+        len > 0 && {
+            let e = s.saturating_add(len);
+            inval_start_end.iter().any(|&(is, ie)| s < ie && is < e)
+        }
+    })
+}
+
 /// Validates that the worker's currently-synced bindless heap still matches the guest TIC/TSC
 /// pools and texture backing epochs so subsequent bindless draws skip re-walking all TIC slots.
 struct CachedBindlessHeapState {
     header_pool: Maxwell3dDescriptorPool,
     sampler_pool: Maxwell3dDescriptorPool,
     via_header_index: bool,
+    has_unmapped_tic: bool,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
     mirror_epoch: u64,
@@ -8998,11 +9106,25 @@ impl CachedBindlessHeapState {
         {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         }
-        let Some(cur_gmmu_val) = bus.gmmu_mapping_generation() else {
+        let (cur_gmmu_opt, cur_host) = if self.has_unmapped_tic {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        } else {
+            effective_mapping_epochs(bus)
+        };
+        let Some(cur_gmmu_val) = cur_gmmu_opt else {
             return HeapCacheOutcome::Miss(HeapMissReason::Other);
         };
-        let cur_host = bus.host_mapping_epoch();
         let mapping_changed = cur_gmmu_val != self.gmmu_gen || cur_host != self.host_epoch;
+        let mut inval_gpu_vas: Vec<(u64, u64)> = Vec::new();
+        let mut inval_phys: Vec<(u64, u64)> = Vec::new();
+        let incremental_inval = mapping_changed
+            && !self.has_unmapped_tic
+            && bus.invalidated_ranges_since(
+                self.gmmu_gen,
+                self.host_epoch.unwrap_or(0),
+                &mut inval_gpu_vas,
+                &mut inval_phys,
+            );
         const MAX_INCREMENTAL_HEAP_PATCH: usize = 2048;
         const HEAP_SLOT_BITSET_WORDS: usize =
             (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
@@ -9036,15 +9158,23 @@ impl CachedBindlessHeapState {
                 .saturating_add(1)
                 .min(viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT);
             let tic_bytes = u64::from(tic_count).saturating_mul(32);
+            let tic_mapping_changed = mapping_changed
+                && (!incremental_inval
+                    || va_range_overlaps_any(
+                        header_pool.address.get(),
+                        tic_bytes,
+                        &inval_gpu_vas,
+                    )
+                    || page_stamps_overlap_phys(&self.tic_page_stamps, &inval_phys));
             if header_pool.address.get() != 0 {
-                if !mapping_changed && self.tic_region_epochs.is_valid(bus) {
+                if !tic_mapping_changed && self.tic_region_epochs.is_valid(bus) {
                     // TIC pool 2 MiB region(s) untouched: skip GMMU range walk.
                 } else {
                     let cur_tic = bus.region_write_epoch_for_gpu_range(
                         header_pool.address,
                         ByteLen::new(tic_bytes),
                     );
-                    if mapping_changed || cur_tic != Some(self.tic_epoch) {
+                    if tic_mapping_changed || cur_tic != Some(self.tic_epoch) {
                         if !self.tic_page_stamps.is_empty()
                             && bus.validate_gpu_page_epochs_for_range(
                                 header_pool.address,
@@ -9111,15 +9241,23 @@ impl CachedBindlessHeapState {
                 .saturating_add(1)
                 .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT);
             let tsc_bytes = u64::from(tsc_count).saturating_mul(32);
+            let tsc_mapping_changed = mapping_changed
+                && (!incremental_inval
+                    || va_range_overlaps_any(
+                        sampler_pool.address.get(),
+                        tsc_bytes,
+                        &inval_gpu_vas,
+                    )
+                    || page_stamps_overlap_phys(&self.tsc_page_stamps, &inval_phys));
             if sampler_pool.address.get() != 0 {
-                if !mapping_changed && self.tsc_region_epochs.is_valid(bus) {
+                if !tsc_mapping_changed && self.tsc_region_epochs.is_valid(bus) {
                     // TSC pool 2 MiB region(s) untouched: skip GMMU range walk.
                 } else {
                     let cur_tsc = bus.region_write_epoch_for_gpu_range(
                         sampler_pool.address,
                         ByteLen::new(tsc_bytes),
                     );
-                    if mapping_changed || cur_tsc != Some(self.tsc_epoch) {
+                    if tsc_mapping_changed || cur_tsc != Some(self.tsc_epoch) {
                         if !self.tsc_page_stamps.is_empty()
                             && bus.validate_gpu_page_epochs_for_range(
                                 sampler_pool.address,
@@ -9178,24 +9316,27 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
-            if !mapping_changed
+            if (!mapping_changed || incremental_inval)
                 && bus.physical_region_write_epoch(0).is_some()
                 && !self.watched_regions.is_empty()
             {
-                // Fast path: `gmmu_gen` and `host_epoch` are unchanged, so every texture's
-                // physical `page_stamps` are immutable. Check each unique 2 MiB physical region
-                // with a single atomic load; only inspect textures inside regions that changed.
+                // Fast path: either mappings are unchanged or we have exact invalidated VA/PA
+                // ranges. Check each unique 2 MiB physical region with a single atomic load (plus
+                // range overlap on `inval_phys`), then scan `watched_ranges` only by integer
+                // overlap against `inval_gpu_vas` (zero GMMU walks for unaffected textures).
                 let mut invalidated_watch_indices: Vec<usize> = Vec::new();
                 for (region_idx, last_epoch, entry_indices) in &mut self.watched_regions {
                     let Some(cur_ep) = bus.physical_region_write_epoch(*region_idx) else {
                         return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                     };
-                    if cur_ep == *last_epoch {
+                    let phys_inval = incremental_inval
+                        && region_idx_overlaps_phys(*region_idx, &inval_phys);
+                    if cur_ep == *last_epoch && !phys_inval {
                         continue;
                     }
                     *last_epoch = cur_ep;
                     for &w_idx in entry_indices.iter() {
-                        let Some(&(slot, _va, _len, _ep, ref page_stamps)) =
+                        let Some(&(slot, va, len, _ep, ref page_stamps)) =
                             self.watched_ranges.get(w_idx)
                         else {
                             continue;
@@ -9203,7 +9344,14 @@ impl CachedBindlessHeapState {
                         if slot == u32::MAX {
                             continue;
                         }
-                        if page_stamps.is_empty() || !bus.validate_gpu_page_epochs(page_stamps) {
+                        let still_valid = if page_stamps.is_empty() {
+                            false
+                        } else if phys_inval {
+                            bus.validate_gpu_page_epochs_for_range(va, len, page_stamps)
+                        } else {
+                            bus.validate_gpu_page_epochs(page_stamps)
+                        };
+                        if !still_valid {
                             if let Some(&words) = new_tic_words
                                 .as_ref()
                                 .unwrap_or(&self.tic_words)
@@ -9225,6 +9373,37 @@ impl CachedBindlessHeapState {
                 for w_idx in invalidated_watch_indices {
                     if let Some(entry) = self.watched_ranges.get_mut(w_idx) {
                         entry.0 = u32::MAX;
+                    }
+                }
+                if incremental_inval && !inval_gpu_vas.is_empty() {
+                    for (slot, va, len, expected_epoch, page_stamps) in &mut self.watched_ranges {
+                        if *slot == u32::MAX
+                            || !va_range_overlaps_any(va.get(), len.get(), &inval_gpu_vas)
+                        {
+                            continue;
+                        }
+                        if !page_stamps.is_empty()
+                            && bus.validate_gpu_page_epochs_for_range(*va, *len, page_stamps)
+                        {
+                            if let Some(ep) = bus.region_write_epoch_for_gpu_range(*va, *len) {
+                                *expected_epoch = ep;
+                            }
+                        } else if let Some(&words) = new_tic_words
+                            .as_ref()
+                            .unwrap_or(&self.tic_words)
+                            .get(usize::try_from(*slot).unwrap_or(usize::MAX))
+                        {
+                            let s = *slot;
+                            if mark_changed_tic(&mut changed_tic_bits, s) {
+                                changed_tics.push((s, words));
+                            }
+                            if changed_tics.len() > MAX_INCREMENTAL_HEAP_PATCH {
+                                return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+                            }
+                            *slot = u32::MAX;
+                        } else {
+                            return HeapCacheOutcome::Miss(HeapMissReason::Watch);
+                        }
                     }
                 }
             } else {
@@ -9295,41 +9474,88 @@ impl CachedBindlessHeapState {
         if !static_unchanged {
             return HeapCacheOutcome::Miss(HeapMissReason::Watch);
         }
+        let mut any_cand_changed = false;
         if mapping_changed {
-            let mut phys_scratch = Vec::new();
-            self.candidates_by_first_phys.clear();
-            for (idx, cand) in self.resident_candidates.iter_mut().enumerate() {
-                if cand.phys_ranges.is_empty() {
-                    continue;
+            if incremental_inval {
+                let mut phys_scratch = Vec::new();
+                for cand in &mut self.resident_candidates {
+                    if cand.phys_ranges.is_empty() {
+                        continue;
+                    }
+                    if !va_range_overlaps_any(
+                        cand.tic.address.get(),
+                        cand.footprint,
+                        &inval_gpu_vas,
+                    ) && !phys_len_ranges_overlap_end_ranges(&cand.phys_ranges, &inval_phys)
+                    {
+                        continue;
+                    }
+                    phys_scratch.clear();
+                    let resolved = bus
+                        .resolve_gpu_physical_ranges(
+                            cand.tic.address,
+                            ByteLen::new(cand.footprint),
+                            &mut phys_scratch,
+                        )
+                        .is_ok();
+                    if resolved && !phys_scratch.is_empty() {
+                        normalize_phys_ranges(&mut phys_scratch);
+                        if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
+                            cand.phys_ranges = Arc::from(phys_scratch.as_slice());
+                            any_cand_changed = true;
+                        }
+                    } else {
+                        cand.phys_ranges = Arc::from([]);
+                        any_cand_changed = true;
+                    }
                 }
-                phys_scratch.clear();
-                let resolved = compute_tic_cache_footprint(&cand.tic).is_some_and(|fp| {
-                    bus.resolve_gpu_physical_ranges(
-                        cand.tic.address,
-                        ByteLen::new(fp),
-                        &mut phys_scratch,
-                    )
-                    .is_ok()
-                });
-                if resolved && !phys_scratch.is_empty() {
-                    normalize_phys_ranges(&mut phys_scratch);
-                    if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
-                        cand.phys_ranges = Arc::from(phys_scratch.as_slice());
+                if any_cand_changed {
+                    self.candidates_by_first_phys.clear();
+                    for (idx, cand) in self.resident_candidates.iter().enumerate() {
+                        if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
+                            self.candidates_by_first_phys
+                                .entry(first_phys)
+                                .or_default()
+                                .push(idx);
+                        }
                     }
-                    if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
-                        self.candidates_by_first_phys
-                            .entry(first_phys)
-                            .or_default()
-                            .push(idx);
+                }
+            } else {
+                any_cand_changed = true;
+                let mut phys_scratch = Vec::new();
+                self.candidates_by_first_phys.clear();
+                for (idx, cand) in self.resident_candidates.iter_mut().enumerate() {
+                    if cand.phys_ranges.is_empty() {
+                        continue;
                     }
-                } else {
-                    cand.phys_ranges = Arc::from([]);
+                    phys_scratch.clear();
+                    let resolved = bus
+                        .resolve_gpu_physical_ranges(
+                            cand.tic.address,
+                            ByteLen::new(cand.footprint),
+                            &mut phys_scratch,
+                        )
+                        .is_ok();
+                    if resolved && !phys_scratch.is_empty() {
+                        normalize_phys_ranges(&mut phys_scratch);
+                        if cand.phys_ranges.as_ref() != phys_scratch.as_slice() {
+                            cand.phys_ranges = Arc::from(phys_scratch.as_slice());
+                        }
+                        if let Some(&(first_phys, _)) = cand.phys_ranges.first() {
+                            self.candidates_by_first_phys
+                                .entry(first_phys)
+                                .or_default()
+                                .push(idx);
+                        }
+                    } else {
+                        cand.phys_ranges = Arc::from([]);
+                    }
                 }
             }
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
         }
-        if mapping_changed
+        if any_cand_changed
             || self.topology_epoch != topology_epoch
             || self.land_epoch != land_epoch
             || ((!self.all_resident_dirty || self.skipped_stale_resident)
@@ -9492,15 +9718,35 @@ impl PhysRangeCache {
         len: ByteLen,
         bus: &dyn GpuMemoryBus,
     ) -> Result<Arc<[(u64, u64)]>, GpuExecError> {
-        let cur_gmmu = bus.gmmu_mapping_generation();
-        let cur_host = bus.host_mapping_epoch();
+        let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         if self.gmmu_gen != cur_gmmu || self.host_epoch != cur_host {
-            if !self.entries.is_empty()
-                && let Some(perf) = &self.perf
+            let mut incrementally_retained = false;
+            if let Some(prev_gmmu) = self.gmmu_gen
+                && !self.entries.is_empty()
             {
-                perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
+                let mut inval_vas = Vec::new();
+                let mut inval_phys = Vec::new();
+                if bus.invalidated_ranges_since(
+                    prev_gmmu,
+                    self.host_epoch.unwrap_or(0),
+                    &mut inval_vas,
+                    &mut inval_phys,
+                ) {
+                    self.entries.retain(|&(va, entry_len), phys| {
+                        !va_range_overlaps_any(va, entry_len, &inval_vas)
+                            && !phys_len_ranges_overlap_end_ranges(phys, &inval_phys)
+                    });
+                    incrementally_retained = true;
+                }
             }
-            self.entries.clear();
+            if !incrementally_retained {
+                if !self.entries.is_empty()
+                    && let Some(perf) = &self.perf
+                {
+                    perf.phys_range_clears.fetch_add(1, Ordering::Relaxed);
+                }
+                self.entries.clear();
+            }
             self.gmmu_gen = cur_gmmu;
             self.host_epoch = cur_host;
         }
@@ -13761,29 +14007,34 @@ impl CbufReadCache {
         len_usize: usize,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(Arc<[u8]>, u64, bool), GpuExecError> {
-        let cur_gmmu = bus.gmmu_mapping_generation();
-        let cur_host = bus.host_mapping_epoch();
+        let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         let cur_global = bus.global_write_epoch();
         let key = (address.get(), read_usize, len_usize);
         let overlaps_dirty_ssbo = self
             .dirty_ssbos
             .overlaps_va(address.get(), read_usize as u64);
         if !overlaps_dirty_ssbo
-            && let (Some(gmmu), Some(global_ep)) = (cur_gmmu, cur_global)
+            && let (Some(inval_gmmu), Some(global_ep)) = (cur_gmmu, cur_global)
             && let Some(entry) = self.entries.get_mut(&key)
-            && entry.gmmu_mapping_gen == gmmu
-            && entry.host_mapping_epoch == cur_host
         {
-            if entry.global_write_epoch == global_ep {
-                return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
-            }
-            if read_usize > 0
-                && let Some(reg_ep) = entry.region_write_epoch
-                && bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
-                    == Some(reg_ep)
-            {
-                entry.global_write_epoch = global_ep;
-                return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+            let map_ok = if entry.zeroed_any {
+                bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen)
+                    && bus.host_mapping_epoch() == entry.host_mapping_epoch
+            } else {
+                entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == cur_host
+            };
+            if map_ok {
+                if entry.global_write_epoch == global_ep {
+                    return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                }
+                if read_usize > 0
+                    && let Some(reg_ep) = entry.region_write_epoch
+                    && bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                        == Some(reg_ep)
+                {
+                    entry.global_write_epoch = global_ep;
+                    return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                }
             }
         }
         if self.read_scratch.len() < len_usize {
@@ -13798,6 +14049,11 @@ impl CbufReadCache {
                 bus.read_gpu_zero_unmapped(address, &mut self.read_scratch[..read_usize])?;
             zeroed_any = zeroed > 0;
         }
+        let (store_gmmu, store_host) = if zeroed_any {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        } else {
+            (cur_gmmu, cur_host)
+        };
         let post_global = if overlaps_dirty_ssbo {
             bus.global_write_epoch()
         } else {
@@ -13808,10 +14064,10 @@ impl CbufReadCache {
         // identical bytes, reuse its `Arc<[u8]>` and stable `cbuf_id` with zero heap allocation so
         // the Vulkan worker keeps its `uniform_keep_cache` and `desc_set_cache` hot.
         if !overlaps_dirty_ssbo
-            && let (Some(gmmu), Some(global_ep)) = (cur_gmmu, post_global)
+            && let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global)
             && let Some(entry) = self.entries.get_mut(&key)
             && entry.gmmu_mapping_gen == gmmu
-            && entry.host_mapping_epoch == cur_host
+            && entry.host_mapping_epoch == store_host
             && entry.zeroed_any == zeroed_any
             && entry.bytes.as_ref() == fresh_slice
         {
@@ -13824,7 +14080,7 @@ impl CbufReadCache {
             return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
         }
         let arc: Arc<[u8]> = Arc::from(fresh_slice);
-        let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (cur_gmmu, post_global) {
+        let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             if self.entries.len() >= 4096 && !self.entries.contains_key(&key) {
                 self.entries.clear();
             }
@@ -13843,7 +14099,7 @@ impl CbufReadCache {
                     global_write_epoch: global_ep,
                     region_write_epoch,
                     gmmu_mapping_gen: gmmu,
-                    host_mapping_epoch: cur_host,
+                    host_mapping_epoch: store_host,
                 },
             );
             cid
@@ -14302,12 +14558,10 @@ impl GeomBufferCache {
         {
             return Ok(None);
         }
-        let (Some(cur_gmmu), Some(cur_global)) =
-            (bus.gmmu_mapping_generation(), bus.global_write_epoch())
-        else {
+        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
+        let (Some(cur_gmmu), Some(cur_global)) = (cur_gmmu_opt, bus.global_write_epoch()) else {
             return Ok(None);
         };
-        let cur_host = bus.host_mapping_epoch();
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
 
@@ -14593,12 +14847,10 @@ impl GeomBufferCache {
         {
             return Ok(Err(buf));
         }
-        let (Some(cur_gmmu), Some(cur_global)) =
-            (bus.gmmu_mapping_generation(), bus.global_write_epoch())
-        else {
+        let (cur_gmmu_opt, cur_host) = effective_mapping_epochs(bus);
+        let (Some(cur_gmmu), Some(cur_global)) = (cur_gmmu_opt, bus.global_write_epoch()) else {
             return Ok(Err(buf));
         };
-        let cur_host = bus.host_mapping_epoch();
         let cur_reg = bus
             .region_write_epoch_for_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(len))
             .unwrap_or(cur_global);
@@ -14821,8 +15073,6 @@ impl SsboContentCache {
             self.dirty_ssbos.sole_overlapping_record(gpu_va, len)?;
         let rel_off = gpu_va.checked_sub(entry_base)?;
         let rel_end = rel_off.checked_add(len)?;
-        let cur_gmmu = bus.gmmu_mapping_generation()?;
-        let cur_host = bus.host_mapping_epoch();
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
         let entry = self.entries.get_mut(&entry_base)?;
@@ -14830,6 +15080,12 @@ impl SsboContentCache {
         if entry.content_id != content_id || rel_end > entry_len_u64 {
             return None;
         }
+        let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+            effective_mapping_epochs(bus)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
+        let cur_gmmu = cur_gmmu_opt?;
         if entry.gmmu_mapping_gen != cur_gmmu || entry.host_mapping_epoch != cur_host {
             if entry.page_stamps.is_empty()
                 || !bus.validate_gpu_page_mapping(
@@ -15092,8 +15348,11 @@ impl SsboContentCache {
             let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
-            let cur_gmmu_opt = bus.gmmu_mapping_generation();
-            let cur_host = bus.host_mapping_epoch();
+            let (cur_gmmu_opt, cur_host) = if entry.cap_hit {
+                effective_mapping_epochs(bus)
+            } else {
+                (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+            };
             let mut same_gmmu = cur_gmmu_opt == Some(entry.gmmu_mapping_gen);
             let mut same_host = cur_host == entry.host_mapping_epoch;
             if (!same_gmmu || !same_host)
@@ -15505,8 +15764,11 @@ impl SsboContentCache {
         let pre_epoch = bus
             .region_write_epoch_for_gpu_range(base, len)
             .or_else(|| bus.global_write_epoch());
-        let pre_gen = bus.gmmu_mapping_generation();
-        let pre_host_epoch = bus.host_mapping_epoch();
+        let (pre_gen, pre_host_epoch) = if cap_hit {
+            effective_mapping_epochs(bus)
+        } else {
+            (bus.gmmu_mapping_generation(), bus.host_mapping_epoch())
+        };
         let stamps = match bus.arm_ro_gpu_range(base, len) {
             Ok(stamps) => stamps,
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
@@ -20003,8 +20265,7 @@ impl VkMaxwell3dSink {
                 || (ctx.stencil_state.enable
                     && ((ctx.stencil_state.front.write_mask & 0xFF) != 0
                         || (ctx.stencil_state.back.write_mask & 0xFF) != 0)));
-        let cur_gmmu_for_memo = bus.gmmu_mapping_generation();
-        let cur_host_for_memo = bus.host_mapping_epoch();
+        let (cur_gmmu_for_memo, cur_host_for_memo) = effective_mapping_epochs(bus);
         let cur_mirror_for_memo = self.cached_mirror_epoch;
         let cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
         let cur_land_for_memo = self.land_epoch.load(Ordering::Acquire);
@@ -20535,6 +20796,7 @@ impl VkMaxwell3dSink {
                         tsc_words: Vec::new(),
                         cleared_tics: Vec::new(),
                         resident_only: true,
+                        has_unmapped_tic: false,
                     })
                 }
                 HeapCacheOutcome::IncrementalPatch(patch) => {
@@ -20543,6 +20805,7 @@ impl VkMaxwell3dSink {
                     let mut patch_samplers = Vec::with_capacity(patch.changed_tscs.len());
                     let mut cleared_tics: Vec<u32> = Vec::new();
                     let mut patch_ok = true;
+                    let mut patch_saw_unmapped_tic = false;
                     let tic_pool_changed = patch.new_tic_words.is_some();
                     let res_base = res_tex_ctx.out_bindings.len();
                     res_tex_ctx.any_clean_resident_hit = false;
@@ -20593,6 +20856,7 @@ impl VkMaxwell3dSink {
                             new_candidates.push(CachedHeapCandidateSlot {
                                 slot,
                                 tic: decoded_tic,
+                                footprint,
                                 vk_format,
                                 swizzle,
                                 view_type,
@@ -20627,6 +20891,10 @@ impl VkMaxwell3dSink {
                                 patch_textures.push(tex);
                             }
                             Ok(None) => {}
+                            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                patch_saw_unmapped_tic = true;
+                                cleared_tics.push(slot);
+                            }
                             Ok(Some(_)) | Err(_) => {
                                 cleared_tics.push(slot);
                             }
@@ -20849,6 +21117,13 @@ impl VkMaxwell3dSink {
                         if res_tex_ctx.any_clean_resident_hit {
                             cached.all_resident_dirty = false;
                         }
+                        if patch_saw_unmapped_tic && !cached.has_unmapped_tic {
+                            cached.has_unmapped_tic = true;
+                            if let Some(raw_gmmu) = bus.gmmu_mapping_generation() {
+                                cached.gmmu_gen = raw_gmmu;
+                            }
+                            cached.host_epoch = bus.host_mapping_epoch();
+                        }
                         self.perf.heap_res_hits.fetch_add(1, Ordering::Relaxed);
                         self.bindless_heap_null_slots
                             .fetch_add(cached.skipped, Ordering::Relaxed);
@@ -20865,6 +21140,7 @@ impl VkMaxwell3dSink {
                             tsc_words: Vec::new(),
                             cleared_tics,
                             resident_only: true,
+                            has_unmapped_tic: patch_saw_unmapped_tic,
                         })
                     } else {
                         // Fall back to full bindless heap rebuild.
@@ -20933,8 +21209,9 @@ impl VkMaxwell3dSink {
                             .min(viberden_shader::BINDLESS_HEAP_SAMPLER_COUNT),
                     )
                     .saturating_mul(32);
-                    let pre_gmmu = bus.gmmu_mapping_generation();
-                    let pre_host = bus.host_mapping_epoch();
+                    let (pre_inval_gmmu, pre_inval_host) = effective_mapping_epochs(bus);
+                    let pre_raw_gmmu = bus.gmmu_mapping_generation();
+                    let pre_raw_host = bus.host_mapping_epoch();
                     let pre_global = bus.global_write_epoch();
                     let (pre_tic_ep, tic_page_stamps) = if cmd.tic_pool.address.get() != 0 {
                         let ep = bus.region_write_epoch_for_gpu_range(
@@ -20984,6 +21261,11 @@ impl VkMaxwell3dSink {
                     self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
                     self.bindless_heap_textures
                         .fetch_add(tex_count, Ordering::Relaxed);
+                    let (pre_gmmu, pre_host) = if fetch.has_unmapped_tic {
+                        (pre_raw_gmmu, pre_raw_host)
+                    } else {
+                        (pre_inval_gmmu, pre_inval_host)
+                    };
                     if let (Some(gmmu_gen), Some(tic_epoch), Some(tsc_epoch)) =
                         (pre_gmmu, pre_tic_ep, pre_tsc_ep)
                     {
@@ -21131,6 +21413,7 @@ impl VkMaxwell3dSink {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
                                 via_header_index: ctx.via_header_index,
+                                has_unmapped_tic: fetch.has_unmapped_tic,
                                 gmmu_gen,
                                 host_epoch: pre_host,
                                 mirror_epoch: post_mirror_epoch,

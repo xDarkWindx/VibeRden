@@ -66,6 +66,83 @@ impl<V: RunValue> RunMap<V> {
         (off < *len).then(|| value.advance(off))
     }
 
+    /// Covering run `(run_start, run_len, &run_value)` containing `key`, if any.
+    pub(crate) fn get_run(&self, key: u64) -> Option<(u64, u64, &V)> {
+        let (&start, (len, value)) = self.runs.range(..=key).next_back()?;
+        let off = key.checked_sub(start)?;
+        (off < *len).then_some((start, *len, value))
+    }
+
+    /// Returns `true` when every page in `[start, start + len)` already holds `value` (or is
+    /// absent when `value` is `None`).
+    pub(crate) fn is_uniform(&self, start: u64, len: u64, value: Option<&V>) -> bool {
+        let end = start.saturating_add(len);
+        if start >= end {
+            return true;
+        }
+        match value {
+            Some(expected) => {
+                let Some((&run_start, (run_len, run_value))) = self.runs.range(..=start).next_back()
+                else {
+                    return false;
+                };
+                if run_start.saturating_add(*run_len) < end {
+                    return false;
+                }
+                let off = start.saturating_sub(run_start);
+                run_value.advance(off) == *expected
+            }
+            None => {
+                if let Some((&run_start, (run_len, _))) = self.runs.range(..start).next_back()
+                    && run_start.saturating_add(*run_len) > start
+                {
+                    return false;
+                }
+                self.runs.range(start..end).next().is_none()
+            }
+        }
+    }
+
+    /// Zero-allocation single-page update. Returns `None` when page `key` already held `value`
+    /// (no-op), or `Some(previous_value)` when changed.
+    pub(crate) fn set_single(&mut self, key: u64, value: Option<V>) -> Option<Option<V>> {
+        let end = key.saturating_add(1);
+        if end == key {
+            return None;
+        }
+        let prev = self.get(key);
+        if prev == value {
+            return None;
+        }
+        if let Some((&run_start, (run_len, run_value))) = self.runs.range(..=key).next_back() {
+            let run_end = run_start.saturating_add(*run_len);
+            if run_end > key {
+                let run_value = run_value.clone();
+                if run_start == key {
+                    let _ = self.runs.remove(&key);
+                    if run_end > end {
+                        let tail = run_value.advance(1);
+                        self.runs.insert(end, (run_end.saturating_sub(end), tail));
+                    }
+                } else {
+                    if let Some((len_slot, _)) = self.runs.get_mut(&run_start) {
+                        *len_slot = key.saturating_sub(run_start);
+                    }
+                    if run_end > end {
+                        let tail = run_value.advance(end.saturating_sub(run_start));
+                        self.runs.insert(end, (run_end.saturating_sub(end), tail));
+                    }
+                }
+            }
+        }
+        if let Some(v) = value {
+            self.runs.insert(key, (1, v));
+        }
+        self.coalesce_into_previous(end);
+        self.coalesce_into_previous(key);
+        Some(prev)
+    }
+
     /// Maximal pieces covering `[start, start + len)`, holes included, in ascending order.
     pub(crate) fn pieces(&self, start: u64, len: u64) -> Vec<RunPiece<V>> {
         let end = start.saturating_add(len);
@@ -105,23 +182,54 @@ impl<V: RunValue> RunMap<V> {
         if start >= end {
             return Vec::new();
         }
+        if self.is_uniform(start, len, value.as_ref()) {
+            return vec![(start, end.saturating_sub(start), value)];
+        }
         let old = self.pieces(start, len);
+        self.assign_raw(start, end, value);
+        old
+    }
+
+    /// Sets `[start, end)` to `value` without building the prior-pieces vector.
+    pub(crate) fn assign_raw(&mut self, start: u64, end: u64, value: Option<V>) {
         // Cut the run straddling `start`, keeping both outer parts.
         if let Some((&run_start, (run_len, run_value))) = self.runs.range(..start).next_back() {
             let run_end = run_start.saturating_add(*run_len);
             if run_end.checked_sub(start).is_some_and(|over| over != 0) {
                 let run_value = run_value.clone();
+                if let Some((len_slot, _)) = self.runs.get_mut(&run_start) {
+                    *len_slot = start.saturating_sub(run_start);
+                }
                 if run_end > end {
                     let tail = run_value.advance(end.saturating_sub(run_start));
                     self.runs.insert(end, (run_end.saturating_sub(end), tail));
                 }
-                self.runs
-                    .insert(run_start, (start.saturating_sub(run_start), run_value));
             }
         }
         // Drop runs starting inside the range, keeping any part past `end`.
-        let inside: Vec<u64> = self.runs.range(start..end).map(|(&k, _)| k).collect();
-        for key in inside {
+        let mut stack_inside = [0_u64; 16];
+        let mut stack_len = 0_usize;
+        let mut spill_inside: Vec<u64> = Vec::new();
+        for (&k, _) in self.runs.range(start..end) {
+            if stack_len < stack_inside.len() {
+                if let Some(slot) = stack_inside.get_mut(stack_len) {
+                    *slot = k;
+                }
+                stack_len = stack_len.saturating_add(1);
+            } else {
+                spill_inside.push(k);
+            }
+        }
+        for &key in stack_inside.get(..stack_len).unwrap_or(&[]) {
+            if let Some((run_len, run_value)) = self.runs.remove(&key) {
+                let run_end = key.saturating_add(run_len);
+                if run_end > end {
+                    let tail = run_value.advance(end.saturating_sub(key));
+                    self.runs.insert(end, (run_end.saturating_sub(end), tail));
+                }
+            }
+        }
+        for key in spill_inside {
             if let Some((run_len, run_value)) = self.runs.remove(&key) {
                 let run_end = key.saturating_add(run_len);
                 if run_end > end {
@@ -135,7 +243,6 @@ impl<V: RunValue> RunMap<V> {
         }
         self.coalesce_into_previous(end);
         self.coalesce_into_previous(start);
-        old
     }
 
     /// Merges the run starting at `key` into the run ending there when it continues it.
@@ -143,17 +250,21 @@ impl<V: RunValue> RunMap<V> {
         let Some((next_len, next_value)) = self.runs.get(&key).cloned() else {
             return;
         };
-        let Some((&prev_start, (prev_len, prev_value))) = self.runs.range(..key).next_back() else {
-            return;
-        };
-        if prev_start.saturating_add(*prev_len) != key
-            || prev_value.advance(*prev_len) != next_value
-        {
+        let can_merge = self
+            .runs
+            .range(..key)
+            .next_back()
+            .is_some_and(|(&prev_start, (prev_len, prev_value))| {
+                prev_start.saturating_add(*prev_len) == key
+                    && prev_value.advance(*prev_len) == next_value
+            });
+        if !can_merge {
             return;
         }
-        let merged = (prev_len.saturating_add(next_len), prev_value.clone());
-        self.runs.insert(prev_start, merged);
-        self.runs.remove(&key);
+        if let Some((_, (prev_len, _))) = self.runs.range_mut(..key).next_back() {
+            *prev_len = prev_len.saturating_add(next_len);
+        }
+        let _ = self.runs.remove(&key);
     }
 }
 

@@ -797,24 +797,24 @@ fn infill_weights(
     let grid_n = usize::try_from(grid_w.saturating_mul(grid_h)).unwrap_or(0);
     let gw_u = usize::try_from(grid_w).unwrap_or(0);
     let bw_u = usize::try_from(block_w).unwrap_or(0);
+    let gw_m1 = grid_w.saturating_sub(1);
+    let gh_m1 = grid_h.saturating_sub(1);
+    let mut s_coords = [(0usize, 0u32); 12];
+    for (s_idx, slot) in s_coords.iter_mut().enumerate().take(bw_u) {
+        let s = u32::try_from(s_idx).unwrap_or(0);
+        let gs = ds.saturating_mul(s).saturating_mul(gw_m1).saturating_add(32) >> 6;
+        *slot = (usize::try_from(gs >> 4).unwrap_or(0), gs & 0xF);
+    }
     for (out_plane, src_plane) in out.iter_mut().zip(unq.iter()).take(planes) {
+        let src = src_plane.get(..grid_n).unwrap_or(&[]);
         for t in 0..block_h {
-            let ct = dt.saturating_mul(t);
-            let gt = ct
-                .saturating_mul(grid_h.saturating_sub(1))
-                .saturating_add(32)
-                >> 6;
+            let gt = dt.saturating_mul(t).saturating_mul(gh_m1).saturating_add(32) >> 6;
             let jt = usize::try_from(gt >> 4).unwrap_or(0);
             let ft = gt & 0xF;
-            let t_u = usize::try_from(t).unwrap_or(0);
-            for s in 0..block_w {
-                let cs = ds.saturating_mul(s);
-                let gs = cs
-                    .saturating_mul(grid_w.saturating_sub(1))
-                    .saturating_add(32)
-                    >> 6;
-                let js = usize::try_from(gs >> 4).unwrap_or(0);
-                let fs = gs & 0xF;
+            let row_base = usize::try_from(t).unwrap_or(0).saturating_mul(bw_u);
+            let jt_row = jt.saturating_mul(gw_u);
+            let jt_next = jt_row.saturating_add(gw_u);
+            for (s_idx, &(js, fs)) in s_coords.iter().enumerate().take(bw_u) {
                 let w11 = fs.saturating_mul(ft).saturating_add(8) >> 4;
                 let w10 = ft.saturating_sub(w11);
                 let w01 = fs.saturating_sub(w11);
@@ -822,18 +822,12 @@ fn infill_weights(
                     .saturating_add(w11)
                     .saturating_sub(fs)
                     .saturating_sub(ft);
-                let v0 = js.saturating_add(jt.saturating_mul(gw_u));
-                let sample = |idx: usize| -> u32 {
-                    src_plane
-                        .get(..grid_n)
-                        .and_then(|s| s.get(idx))
-                        .copied()
-                        .unwrap_or(0)
-                };
-                let p00 = sample(v0);
-                let p01 = sample(v0.saturating_add(1));
-                let p10 = sample(v0.saturating_add(gw_u));
-                let p11 = sample(v0.saturating_add(gw_u).saturating_add(1));
+                let v0 = js.saturating_add(jt_row);
+                let v1 = js.saturating_add(jt_next);
+                let p00 = src.get(v0).copied().unwrap_or(0);
+                let p01 = src.get(v0.saturating_add(1)).copied().unwrap_or(0);
+                let p10 = src.get(v1).copied().unwrap_or(0);
+                let p11 = src.get(v1.saturating_add(1)).copied().unwrap_or(0);
                 let val = p00
                     .saturating_mul(w00)
                     .saturating_add(p01.saturating_mul(w01))
@@ -841,10 +835,7 @@ fn infill_weights(
                     .saturating_add(p11.saturating_mul(w11))
                     .saturating_add(8)
                     >> 4;
-                let dst = t_u
-                    .saturating_mul(bw_u)
-                    .saturating_add(usize::try_from(s).unwrap_or(0));
-                if let Some(slot) = out_plane.get_mut(dst) {
+                if let Some(slot) = out_plane.get_mut(row_base.saturating_add(s_idx)) {
                     *slot = val;
                 }
             }
@@ -853,9 +844,13 @@ fn infill_weights(
     out
 }
 
-fn interpolate_channel(ep0: u8, ep1: u8, weight: u32, is_srgb: bool) -> u8 {
-    let c0 = (u32::from(ep0) << 8).saturating_add(if is_srgb { 0x80 } else { u32::from(ep0) });
-    let c1 = (u32::from(ep1) << 8).saturating_add(if is_srgb { 0x80 } else { u32::from(ep1) });
+#[inline]
+fn extend_endpoint_channel(ep: u8, is_srgb: bool) -> u32 {
+    (u32::from(ep) << 8).saturating_add(if is_srgb { 0x80 } else { u32::from(ep) })
+}
+
+#[inline]
+fn interpolate_extended(c0: u32, c1: u32, weight: u32, is_srgb: bool) -> u8 {
     let c = c0
         .saturating_mul(64u32.saturating_sub(weight))
         .saturating_add(c1.saturating_mul(weight))
@@ -868,6 +863,16 @@ fn interpolate_channel(ep0: u8, ep1: u8, weight: u32, is_srgb: bool) -> u8 {
     } else {
         u8_low(c.saturating_mul(255).saturating_add(32768) >> 16)
     }
+}
+
+#[inline]
+fn interpolate_channel(ep0: u8, ep1: u8, weight: u32, is_srgb: bool) -> u8 {
+    interpolate_extended(
+        extend_endpoint_channel(ep0, is_srgb),
+        extend_endpoint_channel(ep1, is_srgb),
+        weight,
+        is_srgb,
+    )
 }
 
 type PartitionEndpoints = [([u8; 4], [u8; 4]); 4];
@@ -1051,14 +1056,55 @@ pub fn decode_astc_2d_block(
             *slot = unquantize_weight(elem, weight_range);
         }
     }
-    let weights = infill_weights(
-        &unq_weights,
-        wp.grid_w,
-        wp.grid_h,
-        planes_u,
-        block_w,
-        block_h,
-    );
+    let infilled;
+    let (w_plane0, w_plane1): (&[u32], &[u32]) = if wp.grid_w == block_w && wp.grid_h == block_h {
+        (&unq_weights[0], &unq_weights[1])
+    } else {
+        infilled = infill_weights(
+            &unq_weights,
+            wp.grid_w,
+            wp.grid_h,
+            planes_u,
+            block_w,
+            block_h,
+        );
+        (&infilled[0], &infilled[1])
+    };
+    if n_parts == 1 && !wp.dual_plane {
+        let (ep0, ep1) = endpoints[0];
+        let c0 = [
+            extend_endpoint_channel(ep0[0], is_srgb),
+            extend_endpoint_channel(ep0[1], is_srgb),
+            extend_endpoint_channel(ep0[2], is_srgb),
+            extend_endpoint_channel(ep0[3], false),
+        ];
+        let c1 = [
+            extend_endpoint_channel(ep1[0], is_srgb),
+            extend_endpoint_channel(ep1[1], is_srgb),
+            extend_endpoint_channel(ep1[2], is_srgb),
+            extend_endpoint_channel(ep1[3], false),
+        ];
+        if is_srgb {
+            for (dst, &w) in out.iter_mut().zip(w_plane0.iter()).take(texel_count) {
+                *dst = [
+                    interpolate_extended(c0[0], c1[0], w, true),
+                    interpolate_extended(c0[1], c1[1], w, true),
+                    interpolate_extended(c0[2], c1[2], w, true),
+                    interpolate_extended(c0[3], c1[3], w, false),
+                ];
+            }
+        } else {
+            for (dst, &w) in out.iter_mut().zip(w_plane0.iter()).take(texel_count) {
+                *dst = [
+                    interpolate_extended(c0[0], c1[0], w, false),
+                    interpolate_extended(c0[1], c1[1], w, false),
+                    interpolate_extended(c0[2], c1[2], w, false),
+                    interpolate_extended(c0[3], c1[3], w, false),
+                ];
+            }
+        }
+        return;
+    }
     let small_block = block_w.saturating_mul(block_h) <= 30;
     let bw_u = usize::try_from(block_w).unwrap_or(0);
     for y in 0..block_h {
@@ -1069,26 +1115,574 @@ pub fn decode_astc_2d_block(
             let t_idx = y_u
                 .saturating_mul(bw_u)
                 .saturating_add(usize::try_from(x).unwrap_or(0));
-            let mut rgba = [0u8; 4];
-            for (c, ch) in rgba.iter_mut().enumerate() {
-                let plane =
-                    usize::from(wp.dual_plane && u32::try_from(c).unwrap_or(4) == plane_idx);
-                let w = weights
-                    .get(plane)
-                    .and_then(|pl| pl.get(t_idx))
-                    .copied()
-                    .unwrap_or(0);
-                *ch = interpolate_channel(
-                    ep0.get(c).copied().unwrap_or(0),
-                    ep1.get(c).copied().unwrap_or(0),
-                    w,
-                    is_srgb && c < 3,
-                );
-            }
+            let w0 = w_plane0.get(t_idx).copied().unwrap_or(0);
+            let w1 = if wp.dual_plane {
+                w_plane1.get(t_idx).copied().unwrap_or(0)
+            } else {
+                w0
+            };
+            let rgba = [
+                interpolate_channel(
+                    ep0[0],
+                    ep1[0],
+                    if wp.dual_plane && plane_idx == 0 { w1 } else { w0 },
+                    is_srgb,
+                ),
+                interpolate_channel(
+                    ep0[1],
+                    ep1[1],
+                    if wp.dual_plane && plane_idx == 1 { w1 } else { w0 },
+                    is_srgb,
+                ),
+                interpolate_channel(
+                    ep0[2],
+                    ep1[2],
+                    if wp.dual_plane && plane_idx == 2 { w1 } else { w0 },
+                    is_srgb,
+                ),
+                interpolate_channel(
+                    ep0[3],
+                    ep1[3],
+                    if wp.dual_plane && plane_idx == 3 { w1 } else { w0 },
+                    false,
+                ),
+            ];
             if let Some(dst) = out.get_mut(t_idx) {
                 *dst = rgba;
             }
         }
+    }
+}
+
+enum AstcJob {
+    DecodeRgba {
+        src: std::sync::Arc<[u8]>,
+        w_u: usize,
+        h_u: usize,
+        block_w: u32,
+        block_h: u32,
+        block_w_u: usize,
+        block_h_u: usize,
+        blocks_x_u: usize,
+        blocks_y_u: usize,
+        rows_per_chunk: usize,
+        is_srgb: bool,
+    },
+    Transcode4x4Bc3 {
+        src: std::sync::Arc<[u8]>,
+        w_u: usize,
+        h_u: usize,
+        bc_bx_u: usize,
+        bc_by_u: usize,
+        rows_per_chunk: usize,
+        is_srgb: bool,
+    },
+    TranscodeGeneralBc3 {
+        src: std::sync::Arc<[u8]>,
+        w_u: usize,
+        h_u: usize,
+        block_w: u32,
+        block_h: u32,
+        block_w_u: usize,
+        block_h_u: usize,
+        blocks_x_u: usize,
+        blocks_y_u: usize,
+        bc_bx_u: usize,
+        bc_by_u: usize,
+        rows_per_chunk: usize,
+        is_srgb: bool,
+    },
+}
+
+struct AstcPoolState {
+    generation: u64,
+    next_chunk: usize,
+    total_chunks: usize,
+    finished_chunks: usize,
+    job: Option<(std::sync::Arc<AstcJob>, std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>>)>,
+}
+
+struct AstcParallelPool {
+    num_threads: usize,
+    dispatch_lock: std::sync::Mutex<()>,
+    shared: std::sync::Arc<(std::sync::Mutex<AstcPoolState>, std::sync::Condvar, std::sync::Condvar)>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ASTC strip decoder shared between single-thread fast path and persistent worker pool"
+)]
+fn decode_astc_rgba_strip(
+    src: &[u8],
+    w_u: usize,
+    h_u: usize,
+    block_w: u32,
+    block_h: u32,
+    block_w_u: usize,
+    block_h_u: usize,
+    blocks_x_u: usize,
+    is_srgb: bool,
+    by_start: usize,
+    by_end: usize,
+    out_strip: &mut [u8],
+    y_base: usize,
+) {
+    let mut block_px = [[0u8; 4]; 144];
+    for block_row in by_start..by_end {
+        let py0 = block_row.saturating_mul(block_h_u);
+        for block_col in 0..blocks_x_u {
+            let src_off = block_row
+                .saturating_mul(blocks_x_u)
+                .saturating_add(block_col)
+                .saturating_mul(16);
+            let mut raw = [0u8; 16];
+            if let Some(slice) = src.get(src_off..src_off.saturating_add(16)) {
+                raw.copy_from_slice(slice);
+            }
+            decode_astc_2d_block(&raw, block_w, block_h, is_srgb, &mut block_px);
+            let px0 = block_col.saturating_mul(block_w_u);
+            for ty_u in 0..block_h_u {
+                let py_u = py0.saturating_add(ty_u);
+                if py_u >= h_u {
+                    break;
+                }
+                let rel_y = py_u.saturating_sub(y_base);
+                let row_off = rel_y.saturating_mul(w_u).saturating_add(px0).saturating_mul(4);
+                let cols = block_w_u.min(w_u.saturating_sub(px0));
+                let src_row = ty_u.saturating_mul(block_w_u);
+                for tx_u in 0..cols {
+                    let dst_off = row_off.saturating_add(tx_u.saturating_mul(4));
+                    if let (Some(rgba), Some(dst)) = (
+                        block_px.get(src_row.saturating_add(tx_u)),
+                        out_strip.get_mut(dst_off..dst_off.saturating_add(4)),
+                    ) {
+                        dst.copy_from_slice(rgba);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "4x4 ASTC-to-BC3 strip transcoder shared between single-thread fast path and worker pool"
+)]
+fn transcode_astc_4x4_bc3_strip(
+    src: &[u8],
+    w_u: usize,
+    h_u: usize,
+    bc_bx_u: usize,
+    is_srgb: bool,
+    by_start: usize,
+    by_end: usize,
+    out_slice: &mut [u8],
+) {
+    let mut block_px = [[0u8; 4]; 144];
+    let mut bc_in = [[0u8; 4]; 16];
+    for by in by_start..by_end {
+        let rel_by = by.saturating_sub(by_start);
+        let py0 = by.saturating_mul(4);
+        for bx in 0..bc_bx_u {
+            let blk_idx = by.saturating_mul(bc_bx_u).saturating_add(bx);
+            let src_off = blk_idx.saturating_mul(16);
+            let mut raw = [0u8; 16];
+            if let Some(s) = src.get(src_off..src_off.saturating_add(16)) {
+                raw.copy_from_slice(s);
+            }
+            decode_astc_2d_block(&raw, 4, 4, is_srgb, &mut block_px);
+            let px0 = bx.saturating_mul(4);
+            if px0.saturating_add(4) <= w_u && py0.saturating_add(4) <= h_u {
+                if let Some(first16) = block_px.get(..16) {
+                    bc_in.copy_from_slice(first16);
+                }
+            } else {
+                let max_x = w_u.saturating_sub(1).saturating_sub(px0).min(3);
+                let max_y = h_u.saturating_sub(1).saturating_sub(py0).min(3);
+                for ty in 0..4usize {
+                    let sy = ty.min(max_y);
+                    for tx in 0..4usize {
+                        let sx = tx.min(max_x);
+                        if let (Some(dst), Some(&px)) = (
+                            bc_in.get_mut(ty.saturating_mul(4).saturating_add(tx)),
+                            block_px.get(sy.saturating_mul(4).saturating_add(sx)),
+                        ) {
+                            *dst = px;
+                        }
+                    }
+                }
+            }
+            let encoded = encode_bc3_block(&bc_in);
+            let dst_off = rel_by
+                .saturating_mul(bc_bx_u)
+                .saturating_add(bx)
+                .saturating_mul(16);
+            if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
+                dst.copy_from_slice(&encoded);
+            }
+        }
+    }
+}
+
+fn encode_rgba_bc3_strip(
+    rgba_ref: &[u8],
+    rgba_y_base: usize,
+    w_u: usize,
+    h_u: usize,
+    bc_bx_u: usize,
+    by_start: usize,
+    by_end: usize,
+    out_slice: &mut [u8],
+) {
+    let mut bc_in = [[0u8; 4]; 16];
+    let max_y = h_u.saturating_sub(1);
+    let max_x = w_u.saturating_sub(1);
+    for by in by_start..by_end {
+        let rel_by = by.saturating_sub(by_start);
+        let py0 = by.saturating_mul(4);
+        for bx in 0..bc_bx_u {
+            let px0 = bx.saturating_mul(4);
+            for ty in 0..4usize {
+                let py = py0.saturating_add(ty).min(max_y).saturating_sub(rgba_y_base);
+                let row_off = py.saturating_mul(w_u);
+                for tx in 0..4usize {
+                    let px = px0.saturating_add(tx).min(max_x);
+                    let off = row_off.saturating_add(px).saturating_mul(4);
+                    if let (Some(dst), Some(p)) = (
+                        bc_in.get_mut(ty.saturating_mul(4).saturating_add(tx)),
+                        rgba_ref.get(off..off.saturating_add(4)),
+                    ) && let (Some(&r), Some(&g), Some(&b), Some(&a)) =
+                        (p.first(), p.get(1), p.get(2), p.get(3))
+                    {
+                        *dst = [r, g, b, a];
+                    }
+                }
+            }
+            let encoded = encode_bc3_block(&bc_in);
+            let dst_off = rel_by
+                .saturating_mul(bc_bx_u)
+                .saturating_add(bx)
+                .saturating_mul(16);
+            if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
+                dst.copy_from_slice(&encoded);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fused ASTC-decode + BC3-encode strip avoids full-surface RGBA8 allocation"
+)]
+fn transcode_general_bc3_strip(
+    src: &[u8],
+    w_u: usize,
+    h_u: usize,
+    block_w: u32,
+    block_h: u32,
+    block_w_u: usize,
+    block_h_u: usize,
+    blocks_x_u: usize,
+    blocks_y_u: usize,
+    bc_bx_u: usize,
+    is_srgb: bool,
+    by_start: usize,
+    by_end: usize,
+    out_slice: &mut [u8],
+) {
+    let y_start = by_start.saturating_mul(4).min(h_u);
+    let y_end = by_end.saturating_mul(4).min(h_u);
+    if y_start >= y_end {
+        return;
+    }
+    let astc_by_start = y_start.checked_div(block_h_u).unwrap_or(0);
+    let astc_by_end = y_end.div_ceil(block_h_u).min(blocks_y_u);
+    let strip_y_base = astc_by_start.saturating_mul(block_h_u);
+    let strip_y_end = astc_by_end.saturating_mul(block_h_u).min(h_u);
+    let strip_bytes = strip_y_end
+        .saturating_sub(strip_y_base)
+        .saturating_mul(w_u)
+        .saturating_mul(4);
+    let mut strip_rgba = vec![0u8; strip_bytes];
+    decode_astc_rgba_strip(
+        src,
+        w_u,
+        h_u,
+        block_w,
+        block_h,
+        block_w_u,
+        block_h_u,
+        blocks_x_u,
+        is_srgb,
+        astc_by_start,
+        astc_by_end,
+        &mut strip_rgba,
+        strip_y_base,
+    );
+    encode_rgba_bc3_strip(
+        &strip_rgba,
+        strip_y_base,
+        w_u,
+        h_u,
+        bc_bx_u,
+        by_start,
+        by_end,
+        out_slice,
+    );
+}
+
+fn run_astc_job_chunk(job: &AstcJob, chunk_idx: usize) -> Vec<u8> {
+    match job {
+        AstcJob::DecodeRgba {
+            src,
+            w_u,
+            h_u,
+            block_w,
+            block_h,
+            block_w_u,
+            block_h_u,
+            blocks_x_u,
+            blocks_y_u,
+            rows_per_chunk,
+            is_srgb,
+        } => {
+            let by_start = chunk_idx.saturating_mul(*rows_per_chunk).min(*blocks_y_u);
+            let by_end = by_start.saturating_add(*rows_per_chunk).min(*blocks_y_u);
+            let y_start = by_start.saturating_mul(*block_h_u).min(*h_u);
+            let y_end = by_end.saturating_mul(*block_h_u).min(*h_u);
+            let chunk_bytes = y_end
+                .saturating_sub(y_start)
+                .saturating_mul(*w_u)
+                .saturating_mul(4);
+            let mut strip = vec![0u8; chunk_bytes];
+            if by_start < by_end && !strip.is_empty() {
+                decode_astc_rgba_strip(
+                    src,
+                    *w_u,
+                    *h_u,
+                    *block_w,
+                    *block_h,
+                    *block_w_u,
+                    *block_h_u,
+                    *blocks_x_u,
+                    *is_srgb,
+                    by_start,
+                    by_end,
+                    &mut strip,
+                    y_start,
+                );
+            }
+            strip
+        }
+        AstcJob::Transcode4x4Bc3 {
+            src,
+            w_u,
+            h_u,
+            bc_bx_u,
+            bc_by_u,
+            rows_per_chunk,
+            is_srgb,
+        } => {
+            let by_start = chunk_idx.saturating_mul(*rows_per_chunk).min(*bc_by_u);
+            let by_end = by_start.saturating_add(*rows_per_chunk).min(*bc_by_u);
+            let chunk_bytes = by_end
+                .saturating_sub(by_start)
+                .saturating_mul(*bc_bx_u)
+                .saturating_mul(16);
+            let mut strip = vec![0u8; chunk_bytes];
+            if by_start < by_end && !strip.is_empty() {
+                transcode_astc_4x4_bc3_strip(
+                    src, *w_u, *h_u, *bc_bx_u, *is_srgb, by_start, by_end, &mut strip,
+                );
+            }
+            strip
+        }
+        AstcJob::TranscodeGeneralBc3 {
+            src,
+            w_u,
+            h_u,
+            block_w,
+            block_h,
+            block_w_u,
+            block_h_u,
+            blocks_x_u,
+            blocks_y_u,
+            bc_bx_u,
+            bc_by_u,
+            rows_per_chunk,
+            is_srgb,
+        } => {
+            let by_start = chunk_idx.saturating_mul(*rows_per_chunk).min(*bc_by_u);
+            let by_end = by_start.saturating_add(*rows_per_chunk).min(*bc_by_u);
+            let chunk_bytes = by_end
+                .saturating_sub(by_start)
+                .saturating_mul(*bc_bx_u)
+                .saturating_mul(16);
+            let mut strip = vec![0u8; chunk_bytes];
+            if by_start < by_end && !strip.is_empty() {
+                transcode_general_bc3_strip(
+                    src,
+                    *w_u,
+                    *h_u,
+                    *block_w,
+                    *block_h,
+                    *block_w_u,
+                    *block_h_u,
+                    *blocks_x_u,
+                    *blocks_y_u,
+                    *bc_bx_u,
+                    *is_srgb,
+                    by_start,
+                    by_end,
+                    &mut strip,
+                );
+            }
+            strip
+        }
+    }
+}
+
+impl AstcParallelPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<AstcParallelPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let num_threads = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .clamp(1, 12);
+            let shared = std::sync::Arc::new((
+                std::sync::Mutex::new(AstcPoolState {
+                    generation: 0,
+                    next_chunk: 0,
+                    total_chunks: 0,
+                    finished_chunks: 0,
+                    job: None,
+                }),
+                std::sync::Condvar::new(),
+                std::sync::Condvar::new(),
+            ));
+            let helpers = num_threads.saturating_sub(1);
+            for worker_id in 0..helpers {
+                let worker_shared = std::sync::Arc::clone(&shared);
+                let _ = std::thread::Builder::new()
+                    .name(format!("viberden-astc-{worker_id}"))
+                    .spawn(move || {
+                        let (lock, work_cv, done_cv) = &*worker_shared;
+                        let mut seen_gen = 0u64;
+                        loop {
+                            let (job, results, chunk_idx) = {
+                                let Ok(mut st) = lock.lock() else {
+                                    return;
+                                };
+                                while st.generation == seen_gen || st.next_chunk >= st.total_chunks {
+                                    if st.generation != seen_gen && st.next_chunk >= st.total_chunks
+                                    {
+                                        seen_gen = st.generation;
+                                    }
+                                    let Ok(next_st) = work_cv.wait(st) else {
+                                        return;
+                                    };
+                                    st = next_st;
+                                }
+                                let Some((job, results)) = st
+                                    .job
+                                    .as_ref()
+                                    .map(|(j, r)| (std::sync::Arc::clone(j), std::sync::Arc::clone(r)))
+                                else {
+                                    seen_gen = st.generation;
+                                    continue;
+                                };
+                                let idx = st.next_chunk;
+                                st.next_chunk = st.next_chunk.saturating_add(1);
+                                (job, results, idx)
+                            };
+                            let strip = run_astc_job_chunk(&job, chunk_idx);
+                            if let Some(slot) = results.get(chunk_idx)
+                                && let Ok(mut guard) = slot.lock()
+                            {
+                                *guard = strip;
+                            }
+                            if let Ok(mut st) = lock.lock() {
+                                st.finished_chunks = st.finished_chunks.saturating_add(1);
+                                if st.finished_chunks >= st.total_chunks {
+                                    done_cv.notify_one();
+                                }
+                            }
+                        }
+                    });
+            }
+            Self {
+                num_threads,
+                dispatch_lock: std::sync::Mutex::new(()),
+                shared,
+            }
+        })
+    }
+
+    fn execute_into(&self, total_chunks: usize, job: AstcJob, out: &mut Vec<u8>) -> bool {
+        if self.num_threads <= 1 || total_chunks <= 1 {
+            return false;
+        }
+        let Ok(_dispatch_guard) = self.dispatch_lock.lock() else {
+            return false;
+        };
+        let job_arc = std::sync::Arc::new(job);
+        let results: std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>> = std::sync::Arc::new(
+            (0..total_chunks)
+                .map(|_| std::sync::Mutex::new(Vec::new()))
+                .collect(),
+        );
+        let (lock, work_cv, done_cv) = &*self.shared;
+        {
+            let Ok(mut st) = lock.lock() else {
+                return false;
+            };
+            st.next_chunk = 0;
+            st.total_chunks = total_chunks;
+            st.finished_chunks = 0;
+            st.job = Some((std::sync::Arc::clone(&job_arc), std::sync::Arc::clone(&results)));
+            st.generation = st.generation.wrapping_add(1).max(1);
+            work_cv.notify_all();
+        }
+        // Caller thread participates as a worker until all chunks are claimed.
+        loop {
+            let chunk_idx = {
+                let Ok(mut st) = lock.lock() else {
+                    break;
+                };
+                if st.next_chunk >= st.total_chunks {
+                    break;
+                }
+                let idx = st.next_chunk;
+                st.next_chunk = st.next_chunk.saturating_add(1);
+                idx
+            };
+            let strip = run_astc_job_chunk(&job_arc, chunk_idx);
+            if let Some(slot) = results.get(chunk_idx)
+                && let Ok(mut guard) = slot.lock()
+            {
+                *guard = strip;
+            }
+            if let Ok(mut st) = lock.lock() {
+                st.finished_chunks = st.finished_chunks.saturating_add(1);
+            }
+        }
+        if let Ok(mut st) = lock.lock() {
+            while st.finished_chunks < st.total_chunks {
+                let Ok(next_st) = done_cv.wait(st) else {
+                    return false;
+                };
+                st = next_st;
+            }
+            st.job = None;
+        }
+        out.clear();
+        for slot in results.iter() {
+            if let Ok(guard) = slot.lock() {
+                out.extend_from_slice(&guard);
+            }
+        }
+        true
     }
 }
 
@@ -1120,7 +1714,6 @@ pub fn decode_astc_2d_surface(
         .and_then(|w| w.checked_mul(usize::try_from(height).ok()?))
         .and_then(|n| n.checked_mul(4))
         .ok_or("maxwell3d_astc_size_overflow")?;
-    let mut out = vec![0u8; out_len];
     let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let block_w_u = usize::try_from(block_w).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let block_h_u = usize::try_from(block_h).map_err(|_| "maxwell3d_astc_size_overflow")?;
@@ -1128,78 +1721,41 @@ pub fn decode_astc_2d_surface(
     let blocks_y_u = usize::try_from(blocks_y).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
 
-    let decode_strip = |by_start: usize, by_end: usize, out_strip: &mut [u8], y_base: usize| {
-        let mut block_px = [[0u8; 4]; 144];
-        for block_row in by_start..by_end {
-            let py0 = block_row.saturating_mul(block_h_u);
-            for block_col in 0..blocks_x_u {
-                let src_off = block_row
-                    .saturating_mul(blocks_x_u)
-                    .saturating_add(block_col)
-                    .saturating_mul(16);
-                let mut raw = [0u8; 16];
-                if let Some(slice) = src.get(src_off..src_off.saturating_add(16)) {
-                    raw.copy_from_slice(slice);
-                }
-                decode_astc_2d_block(&raw, block_w, block_h, is_srgb, &mut block_px);
-                let px0 = block_col.saturating_mul(block_w_u);
-                for ty_u in 0..block_h_u {
-                    let py_u = py0.saturating_add(ty_u);
-                    if py_u >= h_u {
-                        break;
-                    }
-                    let rel_y = py_u.saturating_sub(y_base);
-                    let row_off = rel_y.saturating_mul(w_u).saturating_add(px0).saturating_mul(4);
-                    let cols = block_w_u.min(w_u.saturating_sub(px0));
-                    let src_row = ty_u.saturating_mul(block_w_u);
-                    for tx_u in 0..cols {
-                        let dst_off = row_off.saturating_add(tx_u.saturating_mul(4));
-                        if let (Some(rgba), Some(dst)) = (
-                            block_px.get(src_row.saturating_add(tx_u)),
-                            out_strip.get_mut(dst_off..dst_off.saturating_add(4)),
-                        ) {
-                            dst.copy_from_slice(rgba);
-                        }
-                    }
-                }
-            }
-        }
-    };
-
     let total_blocks = blocks_x_u.saturating_mul(blocks_y_u);
-    let num_threads = if total_blocks >= 2048 && blocks_y_u >= 8 {
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(blocks_y_u)
-    } else {
-        1
-    };
-
-    if num_threads <= 1 {
-        decode_strip(0, blocks_y_u, &mut out, 0);
-    } else {
-        let rows_per_chunk = blocks_y_u.div_ceil(num_threads);
-        let row_bytes = w_u.saturating_mul(4);
-        std::thread::scope(|scope| {
-            let mut rem = out.as_mut_slice();
-            let mut by = 0usize;
-            while by < blocks_y_u && !rem.is_empty() {
-                let by_end = by.saturating_add(rows_per_chunk).min(blocks_y_u);
-                let y_start = by.saturating_mul(block_h_u).min(h_u);
-                let y_end = by_end.saturating_mul(block_h_u).min(h_u);
-                let chunk_bytes = y_end
-                    .saturating_sub(y_start)
-                    .saturating_mul(row_bytes)
-                    .min(rem.len());
-                let (strip, rest) = rem.split_at_mut(chunk_bytes);
-                rem = rest;
-                scope.spawn(move || decode_strip(by, by_end, strip, y_start));
-                by = by_end;
-            }
-        });
+    let pool = AstcParallelPool::global();
+    if total_blocks >= 256 && blocks_y_u >= 4 && pool.num_threads > 1 {
+        let target_chunks = pool.num_threads.saturating_mul(2).min(blocks_y_u);
+        let rows_per_chunk = blocks_y_u.div_ceil(target_chunks);
+        let total_chunks = blocks_y_u.div_ceil(rows_per_chunk);
+        let src_arc: std::sync::Arc<[u8]> =
+            std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
+        let mut out = Vec::with_capacity(out_len);
+        if pool.execute_into(
+            total_chunks,
+            AstcJob::DecodeRgba {
+                src: src_arc,
+                w_u,
+                h_u,
+                block_w,
+                block_h,
+                block_w_u,
+                block_h_u,
+                blocks_x_u,
+                blocks_y_u,
+                rows_per_chunk,
+                is_srgb,
+            },
+            &mut out,
+        ) && out.len() == out_len
+        {
+            return Ok(out);
+        }
     }
+    let mut out = vec![0u8; out_len];
+    decode_astc_rgba_strip(
+        src, w_u, h_u, block_w, block_h, block_w_u, block_h_u, blocks_x_u, is_srgb, 0, blocks_y_u,
+        &mut out, 0,
+    );
     Ok(out)
 }
 
@@ -1237,17 +1793,23 @@ fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
     let alpha_u64: u64 = if a_hi == a_lo {
         u64::from(a_hi) | (u64::from(a_lo) << 8)
     } else {
-        let diff = u32::from(a_hi - a_lo);
+        let diff = u32::from(a_hi.saturating_sub(a_lo));
         let half = diff >> 1;
+        // `diff in 1..=255`, max numerator `255*7 + 127 = 1912`; `ceil(2^20 / diff)` makes
+        // `(num * recip) >> 20` bit-exact with `num / diff` without per-texel division.
+        let recip = (1u32 << 20).div_ceil(diff);
         let mut bits = u64::from(a_hi) | (u64::from(a_lo) << 8);
         for (i, px) in texels.iter().enumerate() {
-            let q = ((u32::from(px[3] - a_lo) * 7 + half) / diff).min(7);
+            let num = u32::from(px[3].saturating_sub(a_lo))
+                .saturating_mul(7)
+                .saturating_add(half);
+            let q = (num.saturating_mul(recip) >> 20).min(7);
             let idx: u64 = match q {
                 7 => 0,
                 0 => 1,
-                _ => u64::from(8 - q),
+                _ => u64::from(8u32.saturating_sub(q)),
             };
-            bits |= idx << (16 + i * 3);
+            bits |= idx << (16usize.saturating_add(i.saturating_mul(3)));
         }
         bits
     };
@@ -1310,36 +1872,31 @@ fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
         if q0 == q1 {
             u64::from(q0) | (u64::from(q1) << 16)
         } else {
+            // All 4 BC3 palette colors lie collinearly on `[p1..p0]` at `0, 1/3, 2/3, 1`.
+            // Projecting each texel along `dir = p0 - p1` against exact `1/6, 3/6, 5/6`
+            // midpoints finds the closest palette entry in 3 multiplies + 3 compares.
             let p0 = unpack_rgb565(q0);
             let p1 = unpack_rgb565(q1);
-            let p2 = [
-                (2 * p0[0] + p1[0] + 1) / 3,
-                (2 * p0[1] + p1[1] + 1) / 3,
-                (2 * p0[2] + p1[2] + 1) / 3,
-            ];
-            let p3 = [
-                (p0[0] + 2 * p1[0] + 1) / 3,
-                (p0[1] + 2 * p1[1] + 1) / 3,
-                (p0[2] + 2 * p1[2] + 1) / 3,
-            ];
-            let pal = [p0, p1, p2, p3];
+            let dr = p0[0] - p1[0];
+            let dg = p0[1] - p1[1];
+            let db = p0[2] - p1[2];
+            let base6 = (p1[0] * dr + p1[1] * dg + p1[2] * db) * 6;
+            let len2 = dr * dr + dg * dg + db * db;
+            let t1 = base6 + len2;
+            let t2 = base6 + len2 * 3;
+            let t3 = base6 + len2 * 5;
             let mut indices = 0u32;
             for (i, px) in texels.iter().enumerate() {
-                let r = i32::from(px[0]);
-                let g = i32::from(px[1]);
-                let b = i32::from(px[2]);
-                let mut best = 0u32;
-                let mut best_d = i32::MAX;
-                for (p_idx, p) in pal.iter().enumerate() {
-                    let dr = r - p[0];
-                    let dg = g - p[1];
-                    let db = b - p[2];
-                    let d = dr * dr + dg * dg + db * db;
-                    if d < best_d {
-                        best_d = d;
-                        best = p_idx as u32;
-                    }
-                }
+                let d6 = (i32::from(px[0]) * dr + i32::from(px[1]) * dg + i32::from(px[2]) * db) * 6;
+                let best: u32 = if d6 >= t3 {
+                    0
+                } else if d6 >= t2 {
+                    2
+                } else if d6 >= t1 {
+                    3
+                } else {
+                    1
+                };
                 indices |= best << (i * 2);
             }
             u64::from(q0) | (u64::from(q1) << 16) | (u64::from(indices) << 32)
@@ -1376,152 +1933,121 @@ pub fn decode_astc_2d_surface_to_bc3(
         .ok_or("maxwell3d_astc_size_overflow")?;
 
     // Fast 1-to-1 path for 4x4 ASTC: zero intermediate RGBA8 buffer!
+    let pool = AstcParallelPool::global();
     if block_w == 4 && block_h == 4 {
         if src.len() < out_len {
             return Err("maxwell3d_astc_truncated_input");
         }
-        let mut out = vec![0u8; out_len];
         let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
         let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
-        let transcode_rows = |by_start: usize, by_end: usize, out_slice: &mut [u8]| {
-            let mut block_px = [[0u8; 4]; 144];
-            let mut bc_in = [[0u8; 4]; 16];
-            for by in by_start..by_end {
-                let rel_by = by.saturating_sub(by_start);
-                let py0 = by.saturating_mul(4);
-                for bx in 0..bc_bx_u {
-                    let blk_idx = by.saturating_mul(bc_bx_u).saturating_add(bx);
-                    let src_off = blk_idx.saturating_mul(16);
-                    let mut raw = [0u8; 16];
-                    if let Some(s) = src.get(src_off..src_off.saturating_add(16)) {
-                        raw.copy_from_slice(s);
-                    }
-                    decode_astc_2d_block(&raw, 4, 4, is_srgb, &mut block_px);
-                    let px0 = bx.saturating_mul(4);
-                    if px0.saturating_add(4) <= w_u && py0.saturating_add(4) <= h_u {
-                        bc_in.copy_from_slice(&block_px[..16]);
-                    } else {
-                        let max_x = w_u.saturating_sub(1).saturating_sub(px0).min(3);
-                        let max_y = h_u.saturating_sub(1).saturating_sub(py0).min(3);
-                        for ty in 0..4 {
-                            let sy = ty.min(max_y);
-                            for tx in 0..4 {
-                                let sx = tx.min(max_x);
-                                bc_in[ty * 4 + tx] = block_px[sy * 4 + sx];
-                            }
-                        }
-                    }
-                    let encoded = encode_bc3_block(&bc_in);
-                    let dst_off = rel_by
-                        .saturating_mul(bc_bx_u)
-                        .saturating_add(bx)
-                        .saturating_mul(16);
-                    if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
-                        dst.copy_from_slice(&encoded);
-                    }
-                }
-            }
-        };
         let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
-        let num_threads = if total_blocks >= 2048 && bc_by_u >= 8 {
-            std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .clamp(1, 8)
-                .min(bc_by_u)
-        } else {
-            1
-        };
-        if num_threads <= 1 {
-            transcode_rows(0, bc_by_u, &mut out);
-        } else {
-            let rows_per_chunk = bc_by_u.div_ceil(num_threads);
-            let bc_row_bytes = bc_bx_u.saturating_mul(16);
-            std::thread::scope(|scope| {
-                let mut rem = out.as_mut_slice();
-                let mut by = 0usize;
-                while by < bc_by_u && !rem.is_empty() {
-                    let by_end = by.saturating_add(rows_per_chunk).min(bc_by_u);
-                    let chunk_bytes = by_end
-                        .saturating_sub(by)
-                        .saturating_mul(bc_row_bytes)
-                        .min(rem.len());
-                    let (strip, rest) = rem.split_at_mut(chunk_bytes);
-                    rem = rest;
-                    scope.spawn(move || transcode_rows(by, by_end, strip));
-                    by = by_end;
-                }
-            });
+        if total_blocks >= 256 && bc_by_u >= 4 && pool.num_threads > 1 {
+            let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
+            let rows_per_chunk = bc_by_u.div_ceil(target_chunks);
+            let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
+            let src_arc: std::sync::Arc<[u8]> =
+                std::sync::Arc::from(src.get(..out_len).unwrap_or(src));
+            let mut out = Vec::with_capacity(out_len);
+            if pool.execute_into(
+                total_chunks,
+                AstcJob::Transcode4x4Bc3 {
+                    src: src_arc,
+                    w_u,
+                    h_u,
+                    bc_bx_u,
+                    bc_by_u,
+                    rows_per_chunk,
+                    is_srgb,
+                },
+                &mut out,
+            ) && out.len() == out_len
+            {
+                return Ok(out);
+            }
         }
+        let mut out = vec![0u8; out_len];
+        transcode_astc_4x4_bc3_strip(src, w_u, h_u, bc_bx_u, is_srgb, 0, bc_by_u, &mut out);
         return Ok(out);
     }
 
-    // General path for non-4x4 ASTC footprints: parallel decode to RGBA8, then parallel BC3 encode.
-    let rgba = decode_astc_2d_surface(src, width, height, block_w, block_h, is_srgb)?;
-    let mut out = vec![0u8; out_len];
+    // General path for non-4x4 ASTC footprints: fused L2-cache-hot strip ASTC decode + BC3 encode
+    // with zero full-surface RGBA8 allocation and a single persistent-pool dispatch.
+    let blocks_x = width.div_ceil(block_w);
+    let blocks_y = height.div_ceil(block_h);
+    let expected_src = usize::try_from(blocks_x)
+        .ok()
+        .and_then(|bx| bx.checked_mul(usize::try_from(blocks_y).ok()?))
+        .and_then(|n| n.checked_mul(16))
+        .ok_or("maxwell3d_astc_size_overflow")?;
+    if src.len() < expected_src {
+        return Err("maxwell3d_astc_truncated_input");
+    }
     let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
-    let rgba_ref = rgba.as_slice();
-    let encode_rows = |by_start: usize, by_end: usize, out_slice: &mut [u8]| {
-        let mut bc_in = [[0u8; 4]; 16];
-        for by in by_start..by_end {
-            let rel_by = by.saturating_sub(by_start);
-            let py0 = by.saturating_mul(4);
-            for bx in 0..bc_bx_u {
-                let px0 = bx.saturating_mul(4);
-                for ty in 0..4 {
-                    let py = py0.saturating_add(ty).min(h_u.saturating_sub(1));
-                    let row_off = py.saturating_mul(w_u);
-                    for tx in 0..4 {
-                        let px = px0.saturating_add(tx).min(w_u.saturating_sub(1));
-                        let off = row_off.saturating_add(px).saturating_mul(4);
-                        if let Some(p) = rgba_ref.get(off..off.saturating_add(4)) {
-                            bc_in[ty * 4 + tx] = [p[0], p[1], p[2], p[3]];
-                        }
-                    }
-                }
-                let encoded = encode_bc3_block(&bc_in);
-                let dst_off = rel_by
-                    .saturating_mul(bc_bx_u)
-                    .saturating_add(bx)
-                    .saturating_mul(16);
-                if let Some(dst) = out_slice.get_mut(dst_off..dst_off.saturating_add(16)) {
-                    dst.copy_from_slice(&encoded);
-                }
+    let block_w_u = usize::try_from(block_w).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let block_h_u = usize::try_from(block_h).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let blocks_x_u = usize::try_from(blocks_x).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let blocks_y_u = usize::try_from(blocks_y).map_err(|_| "maxwell3d_astc_size_overflow")?;
+    let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
+    if total_blocks >= 256 && bc_by_u >= 4 && pool.num_threads > 1 {
+        // Align chunk row count to `lcm(block_h, 4) / 4` BC3 rows so adjacent chunks never decode
+        // overlapping ASTC block rows.
+        let bc_row_align: usize = match block_h {
+            4 => 1,
+            8 => 2,
+            6 | 12 => 3,
+            5 | 10 => 5,
+            _ => 1,
+        };
+        let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
+        let raw_rows = bc_by_u.div_ceil(target_chunks);
+        let rows_per_chunk = raw_rows.div_ceil(bc_row_align).saturating_mul(bc_row_align);
+        let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
+        if total_chunks > 1 {
+            let src_arc: std::sync::Arc<[u8]> =
+                std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
+            let mut out = Vec::with_capacity(out_len);
+            if pool.execute_into(
+                total_chunks,
+                AstcJob::TranscodeGeneralBc3 {
+                    src: src_arc,
+                    w_u,
+                    h_u,
+                    block_w,
+                    block_h,
+                    block_w_u,
+                    block_h_u,
+                    blocks_x_u,
+                    blocks_y_u,
+                    bc_bx_u,
+                    bc_by_u,
+                    rows_per_chunk,
+                    is_srgb,
+                },
+                &mut out,
+            ) && out.len() == out_len
+            {
+                return Ok(out);
             }
         }
-    };
-    let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
-    let num_threads = if total_blocks >= 2048 && bc_by_u >= 8 {
-        std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(bc_by_u)
-    } else {
-        1
-    };
-    if num_threads <= 1 {
-        encode_rows(0, bc_by_u, &mut out);
-    } else {
-        let rows_per_chunk = bc_by_u.div_ceil(num_threads);
-        let bc_row_bytes = bc_bx_u.saturating_mul(16);
-        std::thread::scope(|scope| {
-            let mut rem = out.as_mut_slice();
-            let mut by = 0usize;
-            while by < bc_by_u && !rem.is_empty() {
-                let by_end = by.saturating_add(rows_per_chunk).min(bc_by_u);
-                let chunk_bytes = by_end
-                    .saturating_sub(by)
-                    .saturating_mul(bc_row_bytes)
-                    .min(rem.len());
-                let (strip, rest) = rem.split_at_mut(chunk_bytes);
-                rem = rest;
-                scope.spawn(move || encode_rows(by, by_end, strip));
-                by = by_end;
-            }
-        });
     }
+    let mut out = vec![0u8; out_len];
+    transcode_general_bc3_strip(
+        src,
+        w_u,
+        h_u,
+        block_w,
+        block_h,
+        block_w_u,
+        block_h_u,
+        blocks_x_u,
+        blocks_y_u,
+        bc_bx_u,
+        is_srgb,
+        0,
+        bc_by_u,
+        &mut out,
+    );
     Ok(out)
 }
 

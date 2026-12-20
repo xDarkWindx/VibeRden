@@ -369,6 +369,27 @@ pub trait GpuMemoryBus {
         None
     }
 
+    /// Returns `(gmmu_invalidation_gen, host_invalidation_epoch)` which ONLY advance when an
+    /// existing valid VA->PA mapping is unmapped, overwritten, or loses read permission (never on
+    /// pure maps into previously unmapped VA space).
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// Appends GPU VA ranges `(va_start, va_end)` and physical ranges `(pa_start, pa_end)`
+    /// unmapped/overwritten since `(prev_gmmu_inval, prev_host_inval)`. Returns `true` when every
+    /// invalidation fit in the bounded journal, or `false` if the caller must fall back to a full
+    /// scan.
+    fn invalidated_ranges_since(
+        &self,
+        _prev_gmmu_inval: u64,
+        _prev_host_inval: u64,
+        _out_gpu_vas: &mut Vec<(u64, u64)>,
+        _out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        false
+    }
+
     /// Returns a 64-bit digest mixing the touched 2 MiB physical region indices and their
     /// per-region write-epochs for `[gpu_va, gpu_va + len)`, or `None` when not backed by a
     /// coherent host-memory session (`#378 [D3]`).

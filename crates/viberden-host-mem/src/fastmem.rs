@@ -1292,7 +1292,40 @@ impl HostPageProtectionTable {
         count: u64,
         protect: Option<VmProtect>,
     ) -> (Vec<HostPageRangeTransition>, Vec<SubpageProtectionRun>) {
+        if count == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let per = self.subpages_per_host_page();
+        if per == 1 {
+            if self.subpages.is_uniform(start.get(), count, protect.as_ref()) {
+                return (Vec::new(), vec![(start, count, protect)]);
+            }
+            let old_raw = self.subpages.assign(start.get(), count, protect);
+            let new_prot = protect.unwrap_or(VmProtect::NoAccess);
+            let mut transitions: Vec<HostPageRangeTransition> = Vec::new();
+            let mut old: Vec<SubpageProtectionRun> = Vec::with_capacity(old_raw.len());
+            for (p, n, old_opt) in old_raw {
+                let old_prot = old_opt.unwrap_or(VmProtect::NoAccess);
+                if old_prot != new_prot {
+                    if let Some(last) = transitions.last_mut()
+                        && last.first.get().saturating_add(last.count) == p
+                        && last.old_protect == old_prot
+                        && last.new_protect == new_prot
+                    {
+                        last.count = last.count.saturating_add(n);
+                    } else {
+                        transitions.push(HostPageRangeTransition {
+                            first: HostPageIndex::new(p),
+                            count: n,
+                            old_protect: old_prot,
+                            new_protect: new_prot,
+                        });
+                    }
+                }
+                old.push((PageIndex::new(p), n, old_opt));
+            }
+            return (transitions, old);
+        }
         let first_host = start.get().checked_div(per).unwrap_or(0);
         let end_host = start.get().saturating_add(count).div_ceil(per);
         let host_count = end_host.saturating_sub(first_host);
@@ -1306,11 +1339,65 @@ impl HostPageProtectionTable {
         (diff_protect_runs(&before, &after), old)
     }
 
+    /// Updates `[start, start + count)` and appends only changed host-page protection transitions
+    /// to `out` (avoiding `old` vector allocation on 4 KiB hosts).
+    pub fn set_range_transitions_into(
+        &mut self,
+        start: PageIndex,
+        count: u64,
+        protect: Option<VmProtect>,
+        out: &mut Vec<HostPageRangeTransition>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let per = self.subpages_per_host_page();
+        if per == 1 {
+            if self.subpages.is_uniform(start.get(), count, protect.as_ref()) {
+                return;
+            }
+            let new_prot = protect.unwrap_or(VmProtect::NoAccess);
+            let old_raw = self.subpages.assign(start.get(), count, protect);
+            for (p, n, old_opt) in old_raw {
+                let old_prot = old_opt.unwrap_or(VmProtect::NoAccess);
+                if old_prot != new_prot {
+                    if let Some(last) = out.last_mut()
+                        && last.first.get().saturating_add(last.count) == p
+                        && last.old_protect == old_prot
+                        && last.new_protect == new_prot
+                    {
+                        last.count = last.count.saturating_add(n);
+                    } else {
+                        out.push(HostPageRangeTransition {
+                            first: HostPageIndex::new(p),
+                            count: n,
+                            old_protect: old_prot,
+                            new_protect: new_prot,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+        let (transitions, _) = self.set_range(start, count, protect);
+        out.extend(transitions);
+    }
+
     fn single_transition(
         &mut self,
         guest_page: PageIndex,
         protect: Option<VmProtect>,
     ) -> Option<HostPageTransition> {
+        if self.subpages_per_host_page() == 1 {
+            let old_opt = self.subpages.set_single(guest_page.get(), protect)?;
+            let old_protect = old_opt.unwrap_or(VmProtect::NoAccess);
+            let new_protect = protect.unwrap_or(VmProtect::NoAccess);
+            return (old_protect != new_protect).then_some(HostPageTransition {
+                host_page_index: HostPageIndex::new(guest_page.get()),
+                old_protect,
+                new_protect,
+            });
+        }
         let (transitions, _) = self.set_range(guest_page, 1, protect);
         transitions.first().map(|t| HostPageTransition {
             host_page_index: t.first,

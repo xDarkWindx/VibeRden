@@ -1315,6 +1315,60 @@ struct ResolvedGpuMapping {
     size: u64,
 }
 
+/// Bounded ring buffer of recently unmapped or overwritten GPU VA ranges (`(gen, va_start, va_end)`).
+const GPU_INVALIDATION_LOG_CAP: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GpuInvalidationLog {
+    generation: u64,
+    ring: [(u64, u64, u64); GPU_INVALIDATION_LOG_CAP],
+}
+
+impl Default for GpuInvalidationLog {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            ring: [(0, 0, 0); GPU_INVALIDATION_LOG_CAP],
+        }
+    }
+}
+
+impl GpuInvalidationLog {
+    fn record_range(&mut self, va_start: u64, va_end: u64) {
+        if va_end <= va_start {
+            return;
+        }
+        self.generation = self.generation.saturating_add(1);
+        let slot = usize::try_from(self.generation).unwrap_or(0) & (GPU_INVALIDATION_LOG_CAP - 1);
+        if let Some(entry) = self.ring.get_mut(slot) {
+            *entry = (self.generation, va_start, va_end);
+        }
+    }
+
+    fn record_full_reset(&mut self) {
+        self.generation = self
+            .generation
+            .saturating_add(GPU_INVALIDATION_LOG_CAP as u64 + 1);
+    }
+
+    fn collect_since(&self, prev_gen: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        if prev_gen == self.generation {
+            return true;
+        }
+        if prev_gen > self.generation
+            || self.generation.saturating_sub(prev_gen) > GPU_INVALIDATION_LOG_CAP as u64
+        {
+            return false;
+        }
+        for &(g, s, e) in &self.ring {
+            if g > prev_gen && g <= self.generation && e > s {
+                out.push((s, e));
+            }
+        }
+        true
+    }
+}
+
 /// Owned, immutable snapshot of a GPU channel's bound `/dev/nvhost-as-gpu` mappings with
 /// resolved `/dev/nvmap` guest virtual addresses.
 ///
@@ -1324,6 +1378,7 @@ struct ResolvedGpuMapping {
 pub struct OwnedNvGpuAsView {
     mappings: Option<Arc<[(u64, ResolvedGpuMapping)]>>,
     mapping_generation: u64,
+    invalidation_log: GpuInvalidationLog,
     syncpoint_shim_va: Option<u64>,
 }
 
@@ -1352,6 +1407,10 @@ impl OwnedNvGpuAsView {
         Self {
             mappings: None,
             mapping_generation: 0,
+            invalidation_log: GpuInvalidationLog {
+                generation: 1,
+                ring: [(0, 0, 0); GPU_INVALIDATION_LOG_CAP],
+            },
             syncpoint_shim_va: None,
         }
     }
@@ -1366,6 +1425,19 @@ impl OwnedNvGpuAsView {
     #[must_use]
     pub const fn mapping_generation(&self) -> u64 {
         self.mapping_generation
+    }
+
+    /// Returns the monotonic GMMU unmap/overwrite generation (does NOT advance on pure maps into
+    /// previously unmapped GPU VA space).
+    #[must_use]
+    pub const fn invalidation_generation(&self) -> u64 {
+        self.invalidation_log.generation
+    }
+
+    /// Appends GPU VA ranges `(va_start, va_end)` unmapped or overwritten since `prev_gen`.
+    /// Returns `false` if more than 32 invalidations occurred (caller must fall back to full scan).
+    pub fn invalidated_ranges_since(&self, prev_gen: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        self.invalidation_log.collect_since(prev_gen, out)
     }
 
     /// Resolves the full contiguous GMMU mapping entry `(map_va, map_size, map_guest_va)` covering `gpu_va`.
@@ -2041,6 +2113,7 @@ pub struct NvDrvState {
     nvdec_errors: u64,
     vic_errors: u64,
     mapping_generation: AtomicU64,
+    invalidation_log: GpuInvalidationLog,
 }
 
 impl fmt::Debug for NvDrvState {
@@ -2106,6 +2179,7 @@ impl NvDrvState {
             nvdec_errors: 0,
             vic_errors: 0,
             mapping_generation: AtomicU64::new(1),
+            invalidation_log: GpuInvalidationLog::default(),
         }
     }
 
@@ -2446,6 +2520,18 @@ impl NvDrvState {
                 }
             }
             OpenDevice::HostAsGpu(as_gpu) => {
+                if !as_gpu.mapping_map.is_empty() {
+                    if as_gpu.mapping_map.len() > GPU_INVALIDATION_LOG_CAP {
+                        self.invalidation_log.record_full_reset();
+                    } else {
+                        for mapping in as_gpu.mapping_map.values() {
+                            self.invalidation_log.record_range(
+                                mapping.gpu_va,
+                                mapping.gpu_va.saturating_add(mapping.size),
+                            );
+                        }
+                    }
+                }
                 for mapping in as_gpu.mapping_map.values() {
                     self.nvmap.unpin(mapping.handle);
                 }
@@ -3845,9 +3931,25 @@ impl NvDrvState {
             (staged, pin_deltas, selected_kinds)
         };
 
+        let mut inval_ranges: Vec<(u64, u64)> = Vec::new();
         if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+            for (&va, old) in &as_gpu.mapping_map {
+                let unchanged = staged
+                    .get(&va)
+                    .is_some_and(|n| n.guest_va == old.guest_va && n.size == old.size);
+                if !unchanged {
+                    inval_ranges.push((va, va.saturating_add(old.size)));
+                }
+            }
             as_gpu.mapping_map = staged;
             as_gpu.bump_mapping_generation();
+        }
+        if inval_ranges.len() > GPU_INVALIDATION_LOG_CAP {
+            self.invalidation_log.record_full_reset();
+        } else {
+            for (s, e) in inval_ranges {
+                self.invalidation_log.record_range(s, e);
+            }
         }
         self.mapping_generation.fetch_add(1, Ordering::Release);
         for (handle, delta) in pin_deltas {
@@ -4150,6 +4252,7 @@ impl NvDrvState {
         };
 
         let mut handles_to_unpin = Vec::new();
+        let mut inval_ranges: Vec<(u64, u64)> = Vec::new();
         let res = {
             let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) else {
                 return NvResult::FileNotFound;
@@ -4175,6 +4278,7 @@ impl NvDrvState {
                 .collect();
             for mapping_offset in mapping_keys {
                 if let Some(m) = as_gpu.mapping_map.remove(&mapping_offset) {
+                    inval_ranges.push((m.gpu_va, m.gpu_va.saturating_add(m.size)));
                     handles_to_unpin.push(m.handle);
                 }
             }
@@ -4200,6 +4304,15 @@ impl NvDrvState {
         };
 
         let bumped = !handles_to_unpin.is_empty();
+        if !inval_ranges.is_empty() {
+            if inval_ranges.len() > GPU_INVALIDATION_LOG_CAP {
+                self.invalidation_log.record_full_reset();
+            } else {
+                for (s, e) in inval_ranges {
+                    self.invalidation_log.record_range(s, e);
+                }
+            }
+        }
         for handle in handles_to_unpin {
             self.nvmap.unpin(handle);
         }
@@ -4452,13 +4565,18 @@ impl NvDrvState {
                     }
                 }
                 as_gpu.bump_mapping_generation();
-                Some(mapping.handle)
+                Some((
+                    mapping.handle,
+                    mapping.gpu_va,
+                    mapping.gpu_va.saturating_add(mapping.size),
+                ))
             } else {
                 None
             }
         };
 
-        if let Some(handle) = unpinned_handle {
+        if let Some((handle, va_start, va_end)) = unpinned_handle {
+            self.invalidation_log.record_range(va_start, va_end);
             self.nvmap.unpin(handle);
             self.mapping_generation.fetch_add(1, Ordering::Release);
         }
@@ -4612,9 +4730,25 @@ impl NvDrvState {
         };
 
         // Pass 2 (infallible commit): replace `mapping_map` and apply exact pin deltas.
+        let mut inval_ranges: Vec<(u64, u64)> = Vec::new();
         if let Some(OpenDevice::HostAsGpu(as_gpu)) = self.open_fds.get_mut(&fd) {
+            for (&va, old) in &as_gpu.mapping_map {
+                let unchanged = staged
+                    .get(&va)
+                    .is_some_and(|n| n.guest_va == old.guest_va && n.size == old.size);
+                if !unchanged {
+                    inval_ranges.push((va, va.saturating_add(old.size)));
+                }
+            }
             as_gpu.mapping_map = staged;
             as_gpu.bump_mapping_generation();
+        }
+        if inval_ranges.len() > GPU_INVALIDATION_LOG_CAP {
+            self.invalidation_log.record_full_reset();
+        } else {
+            for (s, e) in inval_ranges {
+                self.invalidation_log.record_range(s, e);
+            }
         }
         self.mapping_generation.fetch_add(1, Ordering::Release);
         for (handle, delta) in pin_deltas {
@@ -5255,6 +5389,7 @@ impl NvDrvState {
             return OwnedNvGpuAsView {
                 mappings: Some(Arc::clone(arc)),
                 mapping_generation: eff_gen,
+                invalidation_log: self.invalidation_log,
                 syncpoint_shim_va,
             };
         }
@@ -5294,6 +5429,7 @@ impl NvDrvState {
         OwnedNvGpuAsView {
             mappings: Some(arc),
             mapping_generation: eff_gen,
+            invalidation_log: self.invalidation_log,
             syncpoint_shim_va,
         }
     }

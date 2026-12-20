@@ -490,6 +490,53 @@ impl ProducerLander for DynamicGpuProducerLander {
 
 type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;
 
+const HOST_INVALIDATION_LOG_CAP: usize = 32;
+
+#[derive(Debug, Clone, Copy)]
+struct HostInvalidationLog {
+    epoch: u64,
+    ring: [(u64, u64, u64); HOST_INVALIDATION_LOG_CAP],
+}
+
+impl Default for HostInvalidationLog {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            ring: [(0, 0, 0); HOST_INVALIDATION_LOG_CAP],
+        }
+    }
+}
+
+impl HostInvalidationLog {
+    fn record_range(&mut self, pa_start: u64, pa_end: u64) {
+        if pa_end <= pa_start {
+            return;
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        let slot = usize::try_from(self.epoch).unwrap_or(0) & (HOST_INVALIDATION_LOG_CAP - 1);
+        if let Some(entry) = self.ring.get_mut(slot) {
+            *entry = (self.epoch, pa_start, pa_end);
+        }
+    }
+
+    fn collect_since(&self, prev_epoch: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        if prev_epoch == self.epoch {
+            return true;
+        }
+        if prev_epoch > self.epoch
+            || self.epoch.saturating_sub(prev_epoch) > HOST_INVALIDATION_LOG_CAP as u64
+        {
+            return false;
+        }
+        for &(ep, s, e) in &self.ring {
+            if ep > prev_epoch && ep <= self.epoch && e > s {
+                out.push((s, e));
+            }
+        }
+        true
+    }
+}
+
 /// Leaf `RwLock<PublishedPageTable>` translator implementing [`GuestAddressTranslator`]
 /// (strict lock rank `3a`, never acquires `KernelLock` or `SessionCoherenceGate`).
 #[derive(Debug)]
@@ -498,6 +545,10 @@ struct PublishedTranslator {
     /// Lock-free mirror of `table.current_epoch()`, updated under `table.write()` right after
     /// `PublishedPageTable::apply_batch` succeeds.
     epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped ONLY when an existing valid mapping is unmapped, overwritten with a
+    /// different physical address, or loses read permission (never on pure maps into free space).
+    invalidation_epoch: std::sync::atomic::AtomicU64,
+    invalidation_log: RwLock<HostInvalidationLog>,
 }
 
 impl PublishedTranslator {
@@ -505,6 +556,8 @@ impl PublishedTranslator {
         Self {
             table: RwLock::new(PublishedPageTable::new(initial_epoch)),
             epoch: std::sync::atomic::AtomicU64::new(initial_epoch.get()),
+            invalidation_epoch: std::sync::atomic::AtomicU64::new(1),
+            invalidation_log: RwLock::new(HostInvalidationLog::default()),
         }
     }
 
@@ -514,8 +567,97 @@ impl PublishedTranslator {
     }
 
     #[inline]
+    fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch.load(Ordering::Acquire)
+    }
+
+    fn invalidated_phys_since(&self, prev_epoch: u64, out: &mut Vec<(u64, u64)>) -> bool {
+        if prev_epoch == self.invalidation_epoch.load(Ordering::Acquire) {
+            return true;
+        }
+        self.invalidation_log
+            .read()
+            .is_ok_and(|log| log.collect_since(prev_epoch, out))
+    }
+
+    #[inline]
     fn set_epoch(&self, epoch: MappingEpoch) {
         self.epoch.store(epoch.get(), Ordering::Release);
+    }
+
+    /// Scans `batch.va_updates` against `guard.runs()` BEFORE `apply_batch` mutates the table
+    /// and records every invalidated physical range `(pa_start, pa_end)` (unmap, PA change, or
+    /// read-permission removal) so existing mapped GPU caches survive pure maps into free space.
+    fn record_batch_invalidations(&self, guard: &PublishedPageTable, batch: &MappingChangeBatch) {
+        if batch.va_updates.is_empty() {
+            return;
+        }
+        let runs = guard.runs();
+        if runs.is_empty() {
+            return;
+        }
+        let mut invalidated_phys: Vec<(u64, u64)> = Vec::new();
+        for &update in &batch.va_updates {
+            let (u_start, u_len, new_map) = match update {
+                VaMappingUpdate::Unmap { va_start, len } => (va_start.get(), len.get(), None),
+                VaMappingUpdate::Map {
+                    va_start,
+                    len,
+                    paddr,
+                    perms,
+                } => (
+                    va_start.get(),
+                    len.get(),
+                    Some((paddr.get(), perms.contains(MemoryPermission::READ))),
+                ),
+            };
+            if u_len == 0 {
+                continue;
+            }
+            let u_end = u_start.saturating_add(u_len);
+            let mut idx =
+                runs.partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= u_start);
+            while let Some(r) = runs.get(idx) {
+                let r_start = r.va_start.get();
+                if r_start >= u_end {
+                    break;
+                }
+                let r_end = r_start.saturating_add(r.len.get());
+                let ov_start = u_start.max(r_start);
+                let ov_end = u_end.min(r_end);
+                if ov_end > ov_start {
+                    let old_pa_start = r.paddr.get().saturating_add(ov_start.saturating_sub(r_start));
+                    let old_pa_end = old_pa_start.saturating_add(ov_end.saturating_sub(ov_start));
+                    let still_valid_readable = match new_map {
+                        None => false,
+                        Some((new_pa_base, new_readable)) => {
+                            let new_pa_at_ov =
+                                new_pa_base.saturating_add(ov_start.saturating_sub(u_start));
+                            new_pa_at_ov == old_pa_start
+                                && (new_readable || !r.perms.contains(MemoryPermission::READ))
+                        }
+                    };
+                    if !still_valid_readable {
+                        if let Some(last) = invalidated_phys.last_mut()
+                            && last.1 == old_pa_start
+                        {
+                            last.1 = old_pa_end;
+                        } else {
+                            invalidated_phys.push((old_pa_start, old_pa_end));
+                        }
+                    }
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+        if !invalidated_phys.is_empty()
+            && let Ok(mut log) = self.invalidation_log.write()
+        {
+            for (s, e) in invalidated_phys {
+                log.record_range(s, e);
+            }
+            self.invalidation_epoch.store(log.epoch, Ordering::Release);
+        }
     }
 
     /// Resolves the single contiguous host page-table run covering `addr`, returning
@@ -845,6 +987,7 @@ fn publish_batch_to_host(
             batch.new_epoch,
             |tr| tr.prepare_batch(batch),
             |tr, mut guard| {
+                tr.record_batch_invalidations(&guard, batch);
                 if let Err(err) = guard.apply_batch(batch) {
                     apply_err = Some(err);
                 } else {
@@ -859,6 +1002,7 @@ fn publish_batch_to_host(
             batch.new_epoch,
             |tr| tr.prepare_batch(batch),
             |tr, mut guard| {
+                tr.record_batch_invalidations(&guard, batch);
                 if let Err(err) = guard.apply_batch(batch) {
                     apply_err = Some(err);
                 } else {
@@ -1351,28 +1495,28 @@ fn lookup_or_fill_span_tlb(
     }
     let gpu_end = gpu_va.checked_add(len)?;
     let primary = guards.first()?;
-    let gmmu_gen = as_space.mapping_generation();
-    let host_epoch = primary.host().translator().current_epoch()?.get();
+    let gmmu_inval = as_space.invalidation_generation();
+    let host_inval = primary.host().translator().invalidation_epoch();
 
     // Check MRU slot first.
     let mru = *last_hit;
     if mru < CLI_BUS_SPAN_TLB_ENTRIES {
         let e = span_tlb[mru];
-        if e.gmmu_gen == gmmu_gen
-            && e.host_epoch == host_epoch
+        if e.gmmu_gen == gmmu_inval
+            && e.host_epoch == host_inval
             && gpu_va >= e.gpu_start
             && gpu_end <= e.gpu_end
         {
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
-                host_epoch,
+                host_inval,
             ));
         }
     }
     for (idx, e) in span_tlb.iter().enumerate() {
-        if e.gmmu_gen == gmmu_gen
-            && e.host_epoch == host_epoch
+        if e.gmmu_gen == gmmu_inval
+            && e.host_epoch == host_inval
             && gpu_va >= e.gpu_start
             && gpu_end <= e.gpu_end
         {
@@ -1380,7 +1524,7 @@ fn lookup_or_fill_span_tlb(
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
-                host_epoch,
+                host_inval,
             ));
         }
     }
@@ -1390,10 +1534,15 @@ fn lookup_or_fill_span_tlb(
     let off_in_map = gpu_va.checked_sub(map_va)?;
     let guest_at_va = map_guest_va.get().checked_add(off_in_map)?;
     let map_guest_end = map_guest_va.get().checked_add(map_size)?;
-    let (run_va_start, run_len, run_paddr, readable, run_epoch) = primary
+    let pre_host_inval = primary.host().translator().invalidation_epoch();
+    let (run_va_start, run_len, run_paddr, readable, _run_epoch) = primary
         .host()
         .translator()
         .translate_single_run(GuestVAddr::new(guest_at_va))?;
+    let post_host_inval = primary.host().translator().invalidation_epoch();
+    if post_host_inval != pre_host_inval {
+        return None;
+    }
     let run_va_end = run_va_start.checked_add(run_len)?;
     let inter_guest_start = map_guest_va.get().max(run_va_start);
     let inter_guest_end = map_guest_end.min(run_va_end);
@@ -1409,8 +1558,8 @@ fn lookup_or_fill_span_tlb(
         gpu_start: span_gpu_start,
         gpu_end: span_gpu_end,
         phys_start: span_phys_start,
-        gmmu_gen,
-        host_epoch: run_epoch.get(),
+        gmmu_gen: gmmu_inval,
+        host_epoch: post_host_inval,
         readable,
     };
     *last_hit = slot;
@@ -1418,7 +1567,7 @@ fn lookup_or_fill_span_tlb(
         Some((
             span_phys_start.wrapping_add(gpu_va.wrapping_sub(span_gpu_start)),
             readable,
-            run_epoch.get(),
+            post_host_inval,
         ))
     } else {
         None
@@ -1852,7 +2001,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     &mut scratch.span_cursor,
                 )
             };
-            if let Some((phys_start, true, host_epoch)) = span_hit {
+            if let Some((phys_start, true, host_inval)) = span_hit {
                 let needs_land = self.land_handle.as_ref().is_some_and(|h| {
                     let single = [(phys_start, len_u64)];
                     (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
@@ -1865,8 +2014,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                     && primary
                         .read_physical_bytes(GuestPAddr::new(phys_start), dst)
                         .is_ok()
-                    && primary.host().translator().current_epoch()
-                        == Some(MappingEpoch::new(host_epoch))
+                    && primary.host().translator().invalidation_epoch() == host_inval
                 {
                     return Ok(());
                 }
@@ -2124,6 +2272,32 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
             .first()
             .and_then(|primary| primary.host().translator().current_epoch())
             .map(MappingEpoch::get)
+    }
+
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        let primary = self.guards.first()?;
+        Some((
+            self.as_space.invalidation_generation(),
+            primary.host().translator().invalidation_epoch(),
+        ))
+    }
+
+    fn invalidated_ranges_since(
+        &self,
+        prev_gmmu_inval: u64,
+        prev_host_inval: u64,
+        out_gpu_vas: &mut Vec<(u64, u64)>,
+        out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        self.as_space
+            .invalidated_ranges_since(prev_gmmu_inval, out_gpu_vas)
+            && primary
+                .host()
+                .translator()
+                .invalidated_phys_since(prev_host_inval, out_phys)
     }
 
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
@@ -2466,6 +2640,25 @@ impl GpuMemoryBus for RecordingGpuBus<'_> {
 
     fn host_mapping_epoch(&self) -> Option<u64> {
         self.inner.host_mapping_epoch()
+    }
+
+    fn mapping_invalidation_epoch(&self) -> Option<(u64, u64)> {
+        self.inner.mapping_invalidation_epoch()
+    }
+
+    fn invalidated_ranges_since(
+        &self,
+        prev_gmmu_inval: u64,
+        prev_host_inval: u64,
+        out_gpu_vas: &mut Vec<(u64, u64)>,
+        out_phys: &mut Vec<(u64, u64)>,
+    ) -> bool {
+        self.inner.invalidated_ranges_since(
+            prev_gmmu_inval,
+            prev_host_inval,
+            out_gpu_vas,
+            out_phys,
+        )
     }
 
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {

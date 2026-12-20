@@ -155,6 +155,31 @@ impl Puller {
         self.native_ampere_mode
     }
 
+    pub(crate) fn set_native_ampere_mode(&mut self, enabled: bool) {
+        self.native_ampere_mode = enabled;
+    }
+
+    pub(crate) fn placeholder() -> Self {
+        Self {
+            limits: PullerLimits::default(),
+            counters: PullerCounters::default(),
+            subchannels: [None; 8],
+            pending: None,
+            active_work_seq: None,
+            next_ordinal: 0,
+            semaphore_addr_high: 0,
+            semaphore_addr_low: 0,
+            semaphore_sequence: 0,
+            syncpoint_payload: 0,
+            i2m: MaxwellI2mState::default(),
+            dma: MaxwellDmaState::default(),
+            subdevice_mask: ALL_SUBDEVICES,
+            stored_subdevice_mask: ALL_SUBDEVICES,
+            native_ampere_mode: false,
+            faulted: false,
+        }
+    }
+
     /// Returns `true` if a prior error faulted this channel and [`Self::reset`] has not yet been
     /// called.
     #[must_use]
@@ -838,6 +863,291 @@ impl Puller {
             kind,
         });
         Ok(())
+    }
+
+    /// Streams pushbuffer words directly to `on_event` without allocating intermediate
+    /// [`MaxwellOp`]s for contiguous 3D engine bursts or inline 3D methods.
+    ///
+    /// On [`StreamControl::ParkSemaphore`], decodes any remaining words of `words` into
+    /// `parked_tail` and returns the unmet semaphore op so the executor can park the channel
+    /// with bit-identical ordering to [`Self::push_words`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "hot streaming puller loop keeps burst fast paths inline without per-word op allocation"
+    )]
+    pub(crate) fn stream_words<E>(
+        &mut self,
+        channel: ChannelHandle,
+        work_seq: WorkSeq,
+        words: &[u32],
+        parked_tail: &mut Vec<MaxwellOp>,
+        mut on_event: impl FnMut(PullerStreamEvent<'_>) -> Result<StreamControl, E>,
+    ) -> Result<Option<MaxwellOp>, StreamWordsError<E>> {
+        if self.faulted {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(StreamWordsError::Front(MaxwellFrontError::ChannelFaulted));
+        }
+        if let Some(previous) = self.active_work_seq {
+            if work_seq < previous {
+                self.faulted = true;
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                return Err(StreamWordsError::Front(
+                    MaxwellFrontError::NonMonotonicWorkSeq {
+                        actual: work_seq,
+                        previous,
+                    },
+                ));
+            }
+            if work_seq > previous {
+                self.active_work_seq = Some(work_seq);
+                self.next_ordinal = 0;
+            }
+        } else {
+            self.active_work_seq = Some(work_seq);
+            self.next_ordinal = 0;
+        }
+
+        let mut emitted_this_push: usize = 0;
+        let mut single_op: Vec<MaxwellOp> = Vec::with_capacity(1);
+        let mut idx: usize = 0;
+
+        while idx < words.len() {
+            // Fast path 1: active multi-word packet.
+            if let Some(mut pending) = self.pending {
+                let remaining_slice = words.len().saturating_sub(idx);
+                let take = usize::from(pending.remaining_words).min(remaining_slice);
+                if take > 0 {
+                    if self.subdevice_mask & 1 == 0 {
+                        let ends_packet = take == usize::from(pending.remaining_words);
+                        if !advance_pending_burst_checked(&mut pending, take, ends_packet) {
+                            // Fall through to single-word path so error reporting matches exactly.
+                        } else {
+                            let take_u64 = u64::try_from(take).unwrap_or(u64::MAX);
+                            self.counters.words_consumed =
+                                self.counters.words_consumed.saturating_add(take_u64);
+                            self.counters.methods_masked =
+                                self.counters.methods_masked.saturating_add(take_u64);
+                            self.pending = if ends_packet { None } else { Some(pending) };
+                            idx = idx.saturating_add(take);
+                            continue;
+                        }
+                    } else if pending.method >= puller_method::NON_PULLER_METHODS
+                        && let Ok(Some(class)) = self.subchannel_class(pending.subchannel)
+                        && class.is_3d()
+                    {
+                        let ends_packet = take == usize::from(pending.remaining_words);
+                        let orig_method = pending.method;
+                        let orig_inc_once = pending.incremented_once;
+                        let next_emitted = emitted_this_push.saturating_add(take);
+                        let take_u64 = u64::try_from(take).unwrap_or(u64::MAX);
+                        if next_emitted <= self.limits.max_ops_per_push
+                            && let Ok(take_u32) = u32::try_from(take)
+                            && let Some(next_ord) = self.next_ordinal.checked_add(take_u32)
+                            && advance_pending_burst_checked(&mut pending, take, ends_packet)
+                            && let Some(slice) = words.get(idx..idx.saturating_add(take))
+                        {
+                            let first_pos = WritePos::new(work_seq, self.next_ordinal);
+                            self.next_ordinal = next_ord;
+                            emitted_this_push = next_emitted;
+                            self.counters.words_consumed =
+                                self.counters.words_consumed.saturating_add(take_u64);
+                            self.counters.methods_dispatched =
+                                self.counters.methods_dispatched.saturating_add(take_u64);
+                            self.pending = if ends_packet { None } else { Some(pending) };
+                            idx = idx.saturating_add(take);
+                            let ctrl = on_event(PullerStreamEvent::Engine3dBurst {
+                                first_pos,
+                                channel,
+                                class,
+                                mode: pending.mode,
+                                method: orig_method,
+                                incremented_once: orig_inc_once,
+                                ends_packet,
+                                words: slice,
+                            })
+                            .map_err(StreamWordsError::Callback)?;
+                            if let StreamControl::ParkSemaphore(op) = ctrl {
+                                if let Some(rest) = words.get(idx..)
+                                    && !rest.is_empty()
+                                {
+                                    self.push_words(channel, work_seq, rest, parked_tail)
+                                        .map_err(StreamWordsError::Front)?;
+                                }
+                                return Ok(Some(op));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            } else if let Some(&word) = words.get(idx)
+                && SubDeviceMaskOp::decode(word).is_none()
+                && let Ok(header) = MethodHeader::decode(word)
+                && header.mode == SubmissionMode::Inline
+                && self.subdevice_mask & 1 != 0
+                && header.method >= puller_method::NON_PULLER_METHODS
+                && let Ok(Some(class)) = self.subchannel_class(header.subchannel)
+                && class.is_3d()
+            {
+                let next_emitted = emitted_this_push.saturating_add(1);
+                if next_emitted <= self.limits.max_ops_per_push
+                    && let Some(next_ord) = self.next_ordinal.checked_add(1)
+                {
+                    let pos = WritePos::new(work_seq, self.next_ordinal);
+                    self.next_ordinal = next_ord;
+                    emitted_this_push = next_emitted;
+                    self.counters.words_consumed = self.counters.words_consumed.saturating_add(1);
+                    self.counters.methods_dispatched =
+                        self.counters.methods_dispatched.saturating_add(1);
+                    idx = idx.saturating_add(1);
+                    let ctrl = on_event(PullerStreamEvent::Engine3dSingle {
+                        pos,
+                        channel,
+                        class,
+                        method: header.method,
+                        argument: u32::from(header.arg_or_count),
+                        is_last_call: true,
+                    })
+                    .map_err(StreamWordsError::Callback)?;
+                    if let StreamControl::ParkSemaphore(op) = ctrl {
+                        if let Some(rest) = words.get(idx..)
+                            && !rest.is_empty()
+                        {
+                            self.push_words(channel, work_seq, rest, parked_tail)
+                                .map_err(StreamWordsError::Front)?;
+                        }
+                        return Ok(Some(op));
+                    }
+                    continue;
+                }
+            }
+
+            // General single-word path (headers, subdevice masks, puller methods, non-3D engines,
+            // and error/limit edge cases).
+            let Some(&word) = words.get(idx) else {
+                break;
+            };
+            single_op.clear();
+            if let Err(err) = self.process_word(channel, work_seq, word, 0, &mut single_op) {
+                self.faulted = true;
+                self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                return Err(StreamWordsError::Front(err));
+            }
+            idx = idx.saturating_add(1);
+            if let Some(op) = single_op.pop() {
+                emitted_this_push = emitted_this_push.saturating_add(1);
+                if emitted_this_push > self.limits.max_ops_per_push {
+                    self.faulted = true;
+                    self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+                    return Err(StreamWordsError::Front(MaxwellFrontError::LimitExceeded {
+                        field: "max_ops_per_push",
+                        actual: emitted_this_push,
+                        limit: self.limits.max_ops_per_push,
+                    }));
+                }
+                let ctrl = on_event(PullerStreamEvent::Op {
+                    op,
+                    native_ampere_mode: self.native_ampere_mode,
+                })
+                .map_err(StreamWordsError::Callback)?;
+                if let StreamControl::ParkSemaphore(unmet) = ctrl {
+                    if let Some(rest) = words.get(idx..)
+                        && !rest.is_empty()
+                    {
+                        self.push_words(channel, work_seq, rest, parked_tail)
+                            .map_err(StreamWordsError::Front)?;
+                    }
+                    return Ok(Some(unmet));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) enum PullerStreamEvent<'a> {
+    Op {
+        op: MaxwellOp,
+        native_ampere_mode: bool,
+    },
+    Engine3dSingle {
+        pos: WritePos,
+        channel: ChannelHandle,
+        class: MaxwellEngineClass,
+        method: u16,
+        argument: u32,
+        is_last_call: bool,
+    },
+    Engine3dBurst {
+        first_pos: WritePos,
+        channel: ChannelHandle,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        ends_packet: bool,
+        words: &'a [u32],
+    },
+}
+
+pub(crate) enum StreamControl {
+    Continue,
+    ParkSemaphore(MaxwellOp),
+}
+
+pub(crate) enum StreamWordsError<E> {
+    Front(MaxwellFrontError),
+    Callback(E),
+}
+
+fn advance_pending_burst_checked(
+    pending: &mut PendingMethod,
+    take: usize,
+    ends_packet: bool,
+) -> bool {
+    let Ok(take_u16) = u16::try_from(take) else {
+        return false;
+    };
+    if take_u16 == 0 || take_u16 > pending.remaining_words {
+        return false;
+    }
+    let next_rem = pending.remaining_words.saturating_sub(take_u16);
+    match pending.mode {
+        SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
+            let steps = if ends_packet {
+                take_u16.saturating_sub(1)
+            } else {
+                take_u16
+            };
+            let Some(next_m) = pending.method.checked_add(steps) else {
+                return false;
+            };
+            if next_m > MAX_METHOD_OFFSET {
+                return false;
+            }
+            pending.method = next_m;
+            pending.remaining_words = next_rem;
+            true
+        }
+        SubmissionMode::NonIncreasing
+        | SubmissionMode::NonIncreasingOld
+        | SubmissionMode::Inline => {
+            pending.remaining_words = next_rem;
+            true
+        }
+        SubmissionMode::IncreasingOnce => {
+            if !pending.incremented_once && (take_u16 > 1 || !ends_packet) {
+                let Some(next_m) = pending.method.checked_add(1) else {
+                    return false;
+                };
+                if next_m > MAX_METHOD_OFFSET {
+                    return false;
+                }
+                pending.method = next_m;
+                pending.incremented_once = true;
+            }
+            pending.remaining_words = next_rem;
+            true
+        }
     }
 }
 

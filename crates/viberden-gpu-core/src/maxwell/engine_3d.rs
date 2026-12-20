@@ -6,7 +6,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError, ampere_3d_reg, i2m_reg};
+use viberden_hw_spec::maxwell::{
+    MaxwellEngineClass, MaxwellSpecError, SubmissionMode, ampere_3d_reg, i2m_reg,
+};
 use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, ImageHandle};
 
@@ -375,6 +377,37 @@ impl NativeRootTables {
 
     pub(crate) fn selected_offset(&self) -> (usize, usize) {
         (self.selected, self.offset)
+    }
+
+    pub(crate) fn load_slice(&mut self, words: &[u32]) -> bool {
+        if words.is_empty() {
+            return true;
+        }
+        let byte_len = words.len().saturating_mul(4);
+        if !self.offset.is_multiple_of(4)
+            || self.offset.saturating_add(byte_len) > Self::SIZE_BYTES
+        {
+            return false;
+        }
+        let start_word = self.offset / 4;
+        let end_word = start_word.saturating_add(words.len());
+        if let Some(table) = self.tables.get_mut(self.selected)
+            && let Some(dst_slice) = table.get_mut(start_word..end_word)
+        {
+            let mut changed = false;
+            for (dst, &val) in dst_slice.iter_mut().zip(words.iter()) {
+                if *dst != val {
+                    *dst = val;
+                    changed = true;
+                }
+            }
+            if changed && let Some(gen_slot) = self.generations.get_mut(self.selected) {
+                *gen_slot = gen_slot.wrapping_add(1);
+            }
+            self.offset = self.offset.saturating_add(byte_len);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn load_with_undo(
@@ -1776,6 +1809,228 @@ impl Maxwell3dEngine {
         res
     }
 
+    /// Fast path for a single direct non-macro or macro 3D method from the streaming puller.
+    ///
+    /// Pure register writes (no side effects or triggers) take 1 register write and zero
+    /// `Maxwell3dOp` buffer touches.
+    #[inline]
+    pub(crate) fn call_single_3d_fast(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        class: MaxwellEngineClass,
+        method: u16,
+        argument: u32,
+        is_last_call: bool,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
+        self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+        if method < maxwell3d_reg::MACRO_REGISTERS_START
+            && self.pending_macro.is_none()
+            && !is_special_3d_method(method)
+        {
+            let _ = self.regs.write(method, argument)?;
+            return Ok(());
+        }
+        self.fast_draw_capture = true;
+        let res = if method >= maxwell3d_reg::MACRO_REGISTERS_START {
+            self.process_macro_dispatch(
+                pos,
+                channel,
+                EngineMethodDispatch {
+                    subchannel: 0,
+                    class,
+                    method,
+                    argument,
+                    is_last_call,
+                },
+                bus,
+                out,
+            )
+        } else if self.pending_macro.is_some() {
+            Err(MaxwellFrontError::InvalidEngineConfig(
+                "non-macro method arrived while macro call was pending",
+            ))
+        } else {
+            self.apply_non_macro_method(pos, channel, method, argument, out, None, None)
+        };
+        self.fast_draw_capture = false;
+        res
+    }
+
+    /// Attempts to apply a contiguous `CONST_BUFFER_DATA` (`0x08E4..=0x08F3`) burst directly,
+    /// returning `Some((write_va, byte_len))` if all `words` fit the configured constant buffer
+    /// and shadow RAM is not in `Replay` mode. On `None`, caller falls back word-by-word.
+    pub(crate) fn try_apply_const_buffer_burst(
+        &mut self,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        words: &[u32],
+    ) -> Option<GpuVAddr> {
+        if words.is_empty()
+            || self.pending_macro.is_some()
+            || self.regs.shadow_control() == ShadowRamControl::Replay
+        {
+            return None;
+        }
+        let is_cbuf_range = match mode {
+            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld => {
+                (maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST)
+                    .contains(&method)
+            }
+            SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
+                let last_step = u16::try_from(words.len().saturating_sub(1)).ok()?;
+                let end_method = method.checked_add(last_step)?;
+                method >= maxwell3d_reg::CONST_BUFFER_DATA_FIRST
+                    && end_method <= maxwell3d_reg::CONST_BUFFER_DATA_LAST
+            }
+            SubmissionMode::IncreasingOnce | SubmissionMode::Inline => false,
+        };
+        if !is_cbuf_range {
+            return None;
+        }
+        self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+        let base_addr = combine_gpu_va_40(
+            self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+            self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+            "maxwell3d_const_buffer",
+        )
+        .ok()?;
+        if base_addr.get() == 0 {
+            return None;
+        }
+        let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+        let offset = self.regs.read(maxwell3d_reg::CONST_BUFFER_OFFSET);
+        let byte_len_u32 = u32::try_from(words.len().checked_mul(4)?).ok()?;
+        let end_offset = offset.checked_add(byte_len_u32)?;
+        if end_offset > size {
+            return None;
+        }
+        let write_va = base_addr.get().checked_add(u64::from(offset))?;
+        match mode {
+            SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld => {
+                if let Some(&last_word) = words.last() {
+                    let _ = self.regs.write(method, last_word).ok()?;
+                }
+            }
+            SubmissionMode::Increasing | SubmissionMode::IncreasingOld => {
+                for (i, &w) in words.iter().enumerate() {
+                    let step = u16::try_from(i).ok()?;
+                    let _ = self.regs.write(method.wrapping_add(step), w).ok()?;
+                }
+            }
+            SubmissionMode::IncreasingOnce | SubmissionMode::Inline => return None,
+        }
+        self.regs
+            .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, end_offset)
+            .ok()?;
+        Some(GpuVAddr::new(write_va))
+    }
+
+    /// Attempts to apply a contiguous `NonIncreasing` `SET_ROOT_TABLE_DATA` burst on Ampere 3D.
+    pub(crate) fn try_apply_root_table_burst(
+        &mut self,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        words: &[u32],
+    ) -> bool {
+        if words.is_empty()
+            || class != MaxwellEngineClass::Ampere3d
+            || method != maxwell3d_reg::SET_ROOT_TABLE_DATA
+            || !matches!(
+                mode,
+                SubmissionMode::NonIncreasing | SubmissionMode::NonIncreasingOld
+            )
+            || self.pending_macro.is_some()
+            || self.regs.shadow_control() == ShadowRamControl::Replay
+        {
+            return false;
+        }
+        self.ampere_mode = true;
+        if !self.native_root_tables.load_slice(words) {
+            return false;
+        }
+        if let Some(&last_word) = words.last() {
+            let _ = self.regs.write(method, last_word);
+        }
+        true
+    }
+
+    /// Processes a contiguous MME macro argument burst (`method >= MACRO_REGISTERS_START`) in one
+    /// slice append instead of per-word dispatch.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched macro parameter ingestion avoids per-argument puller and engine round-trips"
+    )]
+    pub(crate) fn call_macro_burst_fast(
+        &mut self,
+        last_pos: WritePos,
+        channel: ChannelHandle,
+        class: MaxwellEngineClass,
+        mode: SubmissionMode,
+        method: u16,
+        incremented_once: bool,
+        ends_packet: bool,
+        words: &[u32],
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<bool, MaxwellFrontError> {
+        if words.is_empty() || method < maxwell3d_reg::MACRO_REGISTERS_START {
+            return Ok(false);
+        }
+        self.ampere_mode = class == MaxwellEngineClass::Ampere3d;
+        // Standard NVN macro invocation packets:
+        // - `IncreasingOnce` starting on even method (`!incremented_once`): word 0 starts macro,
+        //   words 1.. go to `method + 1`.
+        // - `NonIncreasing` / `IncreasingOnce` already on odd method (`active + 1`): continuation.
+        // - Single word on even method (`words.len() == 1`).
+        let macro_method = match (self.pending_macro, mode) {
+            (None, SubmissionMode::IncreasingOnce)
+                if !incremented_once && (method & 1) == 0 =>
+            {
+                self.pending_macro = Some(method);
+                method
+            }
+            (None, _) if words.len() == 1 && (method & 1) == 0 => {
+                self.pending_macro = Some(method);
+                method
+            }
+            (
+                Some(active),
+                SubmissionMode::NonIncreasing
+                | SubmissionMode::NonIncreasingOld
+                | SubmissionMode::IncreasingOnce,
+            ) if (mode != SubmissionMode::IncreasingOnce || incremented_once)
+                && method == active.wrapping_add(1) =>
+            {
+                active
+            }
+            _ => return Ok(false),
+        };
+        let new_len = self.macro_params.len().saturating_add(words.len());
+        if new_len > MAX_MACRO_PARAMS {
+            self.pending_macro = None;
+            self.macro_params.clear();
+            return Err(MaxwellFrontError::LimitExceeded {
+                field: "max_macro_params",
+                actual: MAX_MACRO_PARAMS.saturating_add(1),
+                limit: MAX_MACRO_PARAMS,
+            });
+        }
+        self.macro_params.extend_from_slice(words);
+        if !ends_packet {
+            return Ok(true);
+        }
+        self.fast_draw_capture = true;
+        let res = self.finish_macro_dispatch(last_pos, channel, macro_method, bus, out);
+        self.fast_draw_capture = false;
+        res?;
+        Ok(true)
+    }
+
     /// Processes a single forwarded [`EngineMethodDispatch`] for class `0xB197` or `0xC797`,
     /// supplying an optional [`GpuMemoryBus`] for Ampere MME64 FIFO DMA reads (`op 7`).
     pub fn call_method_with_bus(
@@ -1818,6 +2073,10 @@ impl Maxwell3dEngine {
         cb_undo: Option<&mut Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>>,
         rt_undo: Option<&mut Vec<(usize, usize, u32, u64)>>,
     ) -> Result<(), MaxwellFrontError> {
+        if !is_special_3d_method(method) {
+            let _ = self.regs.write(method, argument)?;
+            return Ok(());
+        }
         let next_shadow_control = if method == MAXWELL_3D_SHADOW_RAM_CONTROL {
             Some(ShadowRamControl::decode(argument)?)
         } else {
@@ -1877,6 +2136,17 @@ impl Maxwell3dEngine {
             return Ok(());
         }
 
+        self.finish_macro_dispatch(pos, channel, macro_method, bus, out)
+    }
+
+    fn finish_macro_dispatch(
+        &mut self,
+        pos: WritePos,
+        channel: ChannelHandle,
+        macro_method: u16,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<Maxwell3dOp>,
+    ) -> Result<(), MaxwellFrontError> {
         self.pending_macro = None;
         let mut params = std::mem::take(&mut self.macro_params);
         let offset = usize::from(macro_method.wrapping_sub(maxwell3d_reg::MACRO_REGISTERS_START));
@@ -1886,11 +2156,11 @@ impl Maxwell3dEngine {
         emitted.clear();
         let exec_res = if self.ampere_mode {
             let cur_ver = self.turing_version.load(Ordering::Acquire);
-            let snap = if let Some((cached_ver, ref cached_snap)) = self.turing_snapshot_cache
-                && cached_ver == cur_ver
-            {
-                Arc::clone(cached_snap)
-            } else {
+            let cache_stale = !matches!(
+                self.turing_snapshot_cache,
+                Some((cached_ver, _)) if cached_ver == cur_ver
+            );
+            if cache_stale {
                 let mut ctx = self.turing_shared.lock().map_err(|_| {
                     MaxwellFrontError::InvalidEngineConfig(
                         "Turing MME64 shared context lock poisoned",
@@ -1898,22 +2168,27 @@ impl Maxwell3dEngine {
                 })?;
                 let (ver, s) = ctx.graphics_snapshot();
                 drop(ctx);
-                self.turing_snapshot_cache = Some((ver, Arc::clone(&s)));
-                s
-            };
-            let mut provisional_view =
-                FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
-            self.turing_mme
-                .execute_snapshot(
-                    &snap,
-                    macro_index,
-                    &params,
-                    &mut provisional_view,
-                    bus,
-                    &mut emitted,
-                )
-                .map(|_| ())
-                .map_err(MaxwellFrontError::from)
+                self.turing_snapshot_cache = Some((ver, s));
+            }
+            if let Some((_, ref snap)) = self.turing_snapshot_cache {
+                let mut provisional_view =
+                    FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
+                self.turing_mme
+                    .execute_snapshot(
+                        snap,
+                        macro_index,
+                        &params,
+                        &mut provisional_view,
+                        bus,
+                        &mut emitted,
+                    )
+                    .map(|_| ())
+                    .map_err(MaxwellFrontError::from)
+            } else {
+                Err(MaxwellFrontError::InvalidEngineConfig(
+                    "Turing MME64 snapshot missing",
+                ))
+            }
         } else {
             let mut provisional_view =
                 FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
@@ -3781,6 +4056,83 @@ const fn low_u16(word: u32) -> u16 {
 const fn high_u16(word: u32) -> u16 {
     let [_, _, b2, b3] = word.to_le_bytes();
     u16::from_le_bytes([b2, b3])
+}
+
+const SPECIAL_3D_METHOD_MASK_WORDS: usize = 64;
+
+const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "const bitset builder checks method < 4096 before indexing 64-word array"
+    )]
+    const fn mark(mask: &mut [u64; SPECIAL_3D_METHOD_MASK_WORDS], method: u16) {
+        let idx = method as usize;
+        let word = idx >> 6;
+        let bit = (idx & 63) as u32;
+        if word < SPECIAL_3D_METHOD_MASK_WORDS {
+            mask[word] |= 1_u64 << bit;
+        }
+    }
+    const fn mark_range(mask: &mut [u64; SPECIAL_3D_METHOD_MASK_WORDS], start: u16, end: u16) {
+        let mut m = start;
+        while m <= end {
+            mark(mask, m);
+            if m == u16::MAX {
+                break;
+            }
+            m = m.wrapping_add(1);
+        }
+    }
+
+    let mut mask = [0_u64; SPECIAL_3D_METHOD_MASK_WORDS];
+    mark(&mut mask, MAXWELL_3D_SHADOW_RAM_CONTROL);
+    mark(&mut mask, maxwell3d_reg::FALCON_FIRMWARE_CALL4);
+    mark_range(
+        &mut mask,
+        maxwell3d_reg::CONST_BUFFER_DATA_FIRST,
+        maxwell3d_reg::CONST_BUFFER_DATA_LAST,
+    );
+    mark(&mut mask, 0x0904);
+    mark(&mut mask, 0x090C);
+    mark(&mut mask, 0x0914);
+    mark(&mut mask, 0x091C);
+    mark(&mut mask, 0x0924);
+    mark(&mut mask, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR);
+    mark(&mut mask, maxwell3d_reg::SET_ROOT_TABLE_DATA);
+    mark(&mut mask, LOAD_MME_INSTRUCTION_RAM_POINTER);
+    mark(&mut mask, LOAD_MME_INSTRUCTION_RAM);
+    mark(&mut mask, LOAD_MME_START_ADDRESS_RAM_POINTER);
+    mark(&mut mask, LOAD_MME_START_ADDRESS_RAM);
+    mark_range(
+        &mut mask,
+        i2m_reg::LINE_LENGTH_IN,
+        i2m_reg::LOAD_INLINE_DATA,
+    );
+    mark(&mut mask, maxwell3d_reg::INDEX_BUFFER_COUNT);
+    mark(&mut mask, maxwell3d_reg::DRAW_BEGIN);
+    mark(&mut mask, maxwell3d_reg::CLEAR_SURFACE);
+    mark(&mut mask, maxwell3d_reg::DRAW_END);
+    mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST);
+    mark(&mut mask, maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT);
+    mark(&mut mask, maxwell3d_reg::REPORT_SEMAPHORE_QUERY);
+    mark(&mut mask, maxwell3d_reg::SYNC_INFO);
+    mark(&mut mask, maxwell3d_reg::WAIT_FOR_IDLE);
+    mark(&mut mask, maxwell3d_reg::FRAGMENT_BARRIER);
+    mark(&mut mask, maxwell3d_reg::TILED_CACHE_BARRIER);
+    mask
+}
+
+static SPECIAL_3D_METHOD_MASK: [u64; SPECIAL_3D_METHOD_MASK_WORDS] =
+    build_special_3d_method_mask();
+
+#[inline]
+pub(crate) fn is_special_3d_method(method: u16) -> bool {
+    let idx = usize::from(method);
+    let word_idx = idx.wrapping_shr(6);
+    let bit = u32::from(method) & 63;
+    SPECIAL_3D_METHOD_MASK
+        .get(word_idx)
+        .is_some_and(|&w| (w & 1_u64.wrapping_shl(bit)) != 0)
 }
 
 #[cfg(test)]

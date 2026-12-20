@@ -17,7 +17,10 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use viberden_hw_spec::maxwell::{DmaRemapSwizzle, MaxwellEngineClass, turing_gob_offset};
+use viberden_hw_spec::maxwell::{
+    DmaRemapSwizzle, MaxwellEngineClass, SubmissionMode, turing_gob_offset,
+};
+use viberden_memory_model::WritePos;
 use viberden_types::{ByteLen, ChannelHandle, ContentEpoch, GpuVAddr, PageIndex, WorkSeq};
 
 use super::{
@@ -34,6 +37,7 @@ use super::{
         restore_draw_state_scratch,
         execute_const_buffer_update,
     },
+    puller::{PullerStreamEvent, StreamControl, StreamWordsError},
     render_target_format_bpp,
 };
 
@@ -657,6 +661,39 @@ impl PendingCbufWrite {
         self.flush(bus)?;
         self.base_va = write_va;
         self.bytes.extend_from_slice(&word.to_le_bytes());
+        Ok(())
+    }
+
+    fn push_words(
+        &mut self,
+        write_va: GpuVAddr,
+        words: &[u32],
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        let byte_len = words.len().saturating_mul(4);
+        let cur_len = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
+        if !self.bytes.is_empty()
+            && self.base_va.checked_add(cur_len) == Some(write_va.get())
+            && self.bytes.len().saturating_add(byte_len) <= 65_536
+        {
+            self.bytes.reserve(byte_len);
+            for &w in words {
+                self.bytes.extend_from_slice(&w.to_le_bytes());
+            }
+            return Ok(());
+        }
+        self.flush(bus)?;
+        self.base_va = write_va.get();
+        self.bytes.reserve(byte_len);
+        for &w in words {
+            self.bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        if self.bytes.len() >= 65_536 {
+            self.flush(bus)?;
+        }
         Ok(())
     }
 }
@@ -1654,6 +1691,9 @@ impl MaxwellChannelExecutor {
         ops_3d.clear();
         let mut decoded = std::mem::take(&mut self.decoded_scratch);
         decoded.clear();
+        let mut words_scratch = std::mem::take(&mut self.words_scratch);
+        words_scratch.clear();
+        let mut puller = std::mem::replace(&mut self.puller, Puller::placeholder());
         let mut pending_cbuf = PendingCbufWrite::default();
         let res = (|| -> Result<usize, GpuExecError> {
             loop {
@@ -1691,6 +1731,8 @@ impl MaxwellChannelExecutor {
                                 return Ok(completed);
                             }
                         }
+                        self.puller
+                            .set_native_ampere_mode(puller.is_native_ampere_mode());
                         self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
                     }
                     pending_cbuf.flush(bus)?;
@@ -1714,67 +1756,269 @@ impl MaxwellChannelExecutor {
                         return Ok(completed);
                     }
                     Some(QueuedWork::SubmitEnd) => {
-                        self.puller.finish_submit()?;
+                        puller.finish_submit()?;
                         completed = completed.saturating_add(1);
                     }
                     Some(QueuedWork::Entry(work_seq, raw_entry)) => {
                         let t_fe = self.timing_enabled.then(std::time::Instant::now);
-                        decoded.clear();
-                        self.fetch_entry(work_seq, raw_entry, bus, stats, &mut decoded)?;
+                        words_scratch.clear();
+                        self.fetch_entry_words(
+                            &mut puller,
+                            raw_entry,
+                            bus,
+                            stats,
+                            &mut words_scratch,
+                        )?;
                         if let Some(tfe) = t_fe {
                             stats.fetch_ns = stats.fetch_ns.saturating_add(
                                 u64::try_from(tfe.elapsed().as_nanos()).unwrap_or(u64::MAX),
                             );
                         }
-                        if !decoded.is_empty() {
+                        if !words_scratch.is_empty() {
                             let t_batch = self.timing_enabled.then(std::time::Instant::now);
                             let pre_sub = stats
                                 .m3d_op_ns
                                 .saturating_add(stats.m2d_ns)
                                 .saturating_add(stats.mcomp_ns);
-                            let mut iter = decoded.drain(..);
-                            while let Some(op) = iter.next() {
-                                if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
-                                    addr,
-                                    payload,
-                                    op: compare,
-                                }) = &op.kind
-                                {
-                                    pending_cbuf.flush(bus)?;
-                                    self.last_op_tag = "puller_semaphore_acquire";
-                                    if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)?
-                                    {
-                                        if let Some(tb) = t_batch {
-                                            let post_sub = stats
-                                                .m3d_op_ns
-                                                .saturating_add(stats.m2d_ns)
-                                                .saturating_add(stats.mcomp_ns);
-                                            let batch_ns =
-                                                u64::try_from(tb.elapsed().as_nanos())
-                                                    .unwrap_or(u64::MAX);
-                                            stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
-                                                batch_ns
-                                                    .saturating_sub(post_sub.saturating_sub(pre_sub)),
-                                            );
+                            decoded.clear();
+                            let channel = self.channel;
+                            let stream_res = puller.stream_words(
+                                channel,
+                                work_seq,
+                                &words_scratch,
+                                &mut decoded,
+                                |event| -> Result<StreamControl, GpuExecError> {
+                                    match event {
+                                        PullerStreamEvent::Engine3dSingle {
+                                            pos,
+                                            channel,
+                                            class,
+                                            method,
+                                            argument,
+                                            is_last_call,
+                                        } => {
+                                            if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
+                                            {
+                                                pending_cbuf.flush(bus)?;
+                                            }
+                                            self.last_op_tag = "engine_3d_method";
+                                            ops_3d.clear();
+                                            self.maxwell_3d.call_single_3d_fast(
+                                                pos,
+                                                channel,
+                                                class,
+                                                method,
+                                                argument,
+                                                is_last_call,
+                                                Some(bus),
+                                                &mut ops_3d,
+                                            )?;
+                                            if !ops_3d.is_empty() {
+                                                self.drain_3d_ops(
+                                                    &mut ops_3d,
+                                                    &mut pending_cbuf,
+                                                    bus,
+                                                    sinks.sink_3d,
+                                                    stats,
+                                                )?;
+                                            }
+                                            Ok(StreamControl::Continue)
                                         }
-                                        work.ops.push_back(op);
-                                        work.ops.extend(iter);
-                                        stats.acquire_suspensions =
-                                            stats.acquire_suspensions.saturating_add(1);
-                                        self.parked = Some(work);
-                                        return Ok(completed);
+                                        PullerStreamEvent::Engine3dBurst {
+                                            first_pos,
+                                            channel,
+                                            class,
+                                            mode,
+                                            method,
+                                            incremented_once,
+                                            ends_packet,
+                                            words,
+                                        } => {
+                                            // Fast path 1: contiguous CONST_BUFFER_DATA burst.
+                                            if let Some(write_va) = self
+                                                .maxwell_3d
+                                                .try_apply_const_buffer_burst(
+                                                    class, mode, method, words,
+                                                )
+                                            {
+                                                self.last_op_tag = "3d_cbuf_update";
+                                                pending_cbuf.push_words(write_va, words, bus)?;
+                                                stats.cbuf_updates = stats
+                                                    .cbuf_updates
+                                                    .saturating_add(
+                                                        u64::try_from(words.len()).unwrap_or(0),
+                                                    );
+                                                return Ok(StreamControl::Continue);
+                                            }
+                                            // Fast path 2: contiguous Ampere SET_ROOT_TABLE_DATA burst.
+                                            if self.maxwell_3d.try_apply_root_table_burst(
+                                                class, mode, method, words,
+                                            ) {
+                                                self.last_op_tag = "engine_3d_method";
+                                                return Ok(StreamControl::Continue);
+                                            }
+                                            // Fast path 3: batched MME macro parameter burst.
+                                            if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
+                                            {
+                                                pending_cbuf.flush(bus)?;
+                                                self.last_op_tag = "engine_3d_method";
+                                                ops_3d.clear();
+                                                let last_ord = first_pos
+                                                    .op_ordinal
+                                                    .saturating_add(
+                                                        u32::try_from(
+                                                            words.len().saturating_sub(1),
+                                                        )
+                                                        .unwrap_or(u32::MAX),
+                                                    );
+                                                let last_pos = WritePos::new(
+                                                    first_pos.work_seq,
+                                                    last_ord,
+                                                );
+                                                if self.maxwell_3d.call_macro_burst_fast(
+                                                    last_pos,
+                                                    channel,
+                                                    class,
+                                                    mode,
+                                                    method,
+                                                    incremented_once,
+                                                    ends_packet,
+                                                    words,
+                                                    Some(bus),
+                                                    &mut ops_3d,
+                                                )? {
+                                                    if !ops_3d.is_empty() {
+                                                        self.drain_3d_ops(
+                                                            &mut ops_3d,
+                                                            &mut pending_cbuf,
+                                                            bus,
+                                                            sinks.sink_3d,
+                                                            stats,
+                                                        )?;
+                                                    }
+                                                    return Ok(StreamControl::Continue);
+                                                }
+                                            }
+                                            // General 3D burst loop (pure register writes still
+                                            // bypass side-effect matching via SPECIAL_3D_METHOD_MASK).
+                                            self.last_op_tag = "engine_3d_method";
+                                            let mut cur_method = method;
+                                            let mut inc_once = incremented_once;
+                                            let last_idx = words.len().saturating_sub(1);
+                                            for (i, &w) in words.iter().enumerate() {
+                                                let pos = WritePos::new(
+                                                    first_pos.work_seq,
+                                                    first_pos.op_ordinal.saturating_add(
+                                                        u32::try_from(i).unwrap_or(u32::MAX),
+                                                    ),
+                                                );
+                                                let is_last = ends_packet && i == last_idx;
+                                                if cur_method
+                                                    >= crate::maxwell3d_reg::MACRO_REGISTERS_START
+                                                {
+                                                    pending_cbuf.flush(bus)?;
+                                                }
+                                                ops_3d.clear();
+                                                self.maxwell_3d.call_single_3d_fast(
+                                                    pos,
+                                                    channel,
+                                                    class,
+                                                    cur_method,
+                                                    w,
+                                                    is_last,
+                                                    Some(bus),
+                                                    &mut ops_3d,
+                                                )?;
+                                                if !ops_3d.is_empty() {
+                                                    self.drain_3d_ops(
+                                                        &mut ops_3d,
+                                                        &mut pending_cbuf,
+                                                        bus,
+                                                        sinks.sink_3d,
+                                                        stats,
+                                                    )?;
+                                                }
+                                                match mode {
+                                                    SubmissionMode::Increasing
+                                                    | SubmissionMode::IncreasingOld => {
+                                                        cur_method = cur_method.wrapping_add(1);
+                                                    }
+                                                    SubmissionMode::IncreasingOnce => {
+                                                        if !inc_once {
+                                                            cur_method = cur_method.wrapping_add(1);
+                                                            inc_once = true;
+                                                        }
+                                                    }
+                                                    SubmissionMode::NonIncreasing
+                                                    | SubmissionMode::NonIncreasingOld
+                                                    | SubmissionMode::Inline => {}
+                                                }
+                                            }
+                                            Ok(StreamControl::Continue)
+                                        }
+                                        PullerStreamEvent::Op {
+                                            op,
+                                            native_ampere_mode,
+                                        } => {
+                                            if let MaxwellOpKind::Semaphore(
+                                                SemaphoreAction::Acquire {
+                                                    addr,
+                                                    payload,
+                                                    op: compare,
+                                                },
+                                            ) = &op.kind
+                                            {
+                                                pending_cbuf.flush(bus)?;
+                                                self.last_op_tag = "puller_semaphore_acquire";
+                                                if !evaluate_semaphore_acquire(
+                                                    bus, *addr, *payload, *compare,
+                                                )? {
+                                                    return Ok(StreamControl::ParkSemaphore(op));
+                                                }
+                                            }
+                                            self.puller
+                                                .set_native_ampere_mode(native_ampere_mode);
+                                            self.execute_op(
+                                                op,
+                                                &mut ops_3d,
+                                                &mut pending_cbuf,
+                                                bus,
+                                                sinks,
+                                                stats,
+                                            )?;
+                                            Ok(StreamControl::Continue)
+                                        }
                                     }
+                                },
+                            );
+                            match stream_res {
+                                Ok(Some(unmet_op)) => {
+                                    if let Some(tb) = t_batch {
+                                        let post_sub = stats
+                                            .m3d_op_ns
+                                            .saturating_add(stats.m2d_ns)
+                                            .saturating_add(stats.mcomp_ns);
+                                        let batch_ns = u64::try_from(tb.elapsed().as_nanos())
+                                            .unwrap_or(u64::MAX);
+                                        stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                                            batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                        );
+                                    }
+                                    work.ops.push_back(unmet_op);
+                                    work.ops.extend(decoded.drain(..));
+                                    stats.acquire_suspensions =
+                                        stats.acquire_suspensions.saturating_add(1);
+                                    self.parked = Some(work);
+                                    return Ok(completed);
                                 }
-                                self.execute_op(
-                                    op,
-                                    &mut ops_3d,
-                                    &mut pending_cbuf,
-                                    bus,
-                                    sinks,
-                                    stats,
-                                )?;
+                                Ok(None) => {}
+                                Err(StreamWordsError::Front(err)) => {
+                                    return Err(GpuExecError::from(err));
+                                }
+                                Err(StreamWordsError::Callback(err)) => {
+                                    return Err(err);
+                                }
                             }
-                            drop(iter);
                             pending_cbuf.flush(bus)?;
                             if let Some(tb) = t_batch {
                                 let post_sub = stats
@@ -1792,23 +2036,70 @@ impl MaxwellChannelExecutor {
                 }
             }
         })();
+        self.puller = puller;
         ops_3d.clear();
         self.ops_3d_scratch = ops_3d;
         decoded.clear();
         self.decoded_scratch = decoded;
+        words_scratch.clear();
+        self.words_scratch = words_scratch;
         res
     }
 
-    /// Fetches and decodes one GPFIFO entry into `ops`.
-    fn fetch_entry(
+    fn drain_3d_ops(
         &mut self,
-        work_seq: WorkSeq,
+        ops_3d: &mut Vec<Maxwell3dOp>,
+        pending_cbuf: &mut PendingCbufWrite,
+        bus: &mut dyn GpuMemoryBus,
+        sink_3d: &mut dyn Maxwell3dDrawSink,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        for op_3d in ops_3d.drain(..) {
+            if let Maxwell3dOpKind::ConstBufferUpdate {
+                base_addr,
+                size,
+                offset,
+                word,
+            } = op_3d.kind
+            {
+                self.last_op_tag = "3d_cbuf_update";
+                pending_cbuf.push(base_addr, size, offset, word, bus)?;
+                stats.cbuf_updates = stats.cbuf_updates.saturating_add(1);
+                continue;
+            }
+            pending_cbuf.flush(bus)?;
+            self.last_op_tag = match &op_3d.kind {
+                Maxwell3dOpKind::InlineUpload(_) => "3d_inline_upload",
+                Maxwell3dOpKind::ConstBufferUpdate { .. } => "3d_cbuf_update",
+                Maxwell3dOpKind::Syncpoint { .. } => "3d_syncpoint",
+                Maxwell3dOpKind::SemaphoreReport { .. } => "3d_semaphore_report",
+                Maxwell3dOpKind::Barrier { .. } => "3d_barrier",
+                Maxwell3dOpKind::ClearSurface { .. } => "3d_clear",
+                Maxwell3dOpKind::DrawArrays { .. } => "3d_draw_arrays",
+                Maxwell3dOpKind::DrawIndexed { .. } => "3d_draw_indexed",
+            };
+            let t_3o = self.timing_enabled.then(std::time::Instant::now);
+            let res = self.execute_3d_op(op_3d, bus, sink_3d, stats);
+            if let Some(t) = t_3o {
+                stats.m3d_op_ns = stats
+                    .m3d_op_ns
+                    .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+            }
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Fetches one GPFIFO entry's raw 32-bit pushbuffer words into `out_words`.
+    fn fetch_entry_words(
+        &mut self,
+        puller: &mut Puller,
         raw_entry: u64,
         bus: &mut dyn GpuMemoryBus,
         stats: &mut SubmitStats,
-        ops: &mut Vec<MaxwellOp>,
+        out_words: &mut Vec<u32>,
     ) -> Result<(), GpuExecError> {
-        let entry = self.puller.validate_gpfifo_entry(raw_entry)?;
+        let entry = puller.validate_gpfifo_entry(raw_entry)?;
         stats.gpfifo_entries = stats.gpfifo_entries.saturating_add(1);
 
         let word_count_u64 = entry.word_count.get();
@@ -1837,12 +2128,10 @@ impl MaxwellChannelExecutor {
         bus.read_gpu(entry.addr, &mut self.raw_bytes_scratch[..byte_len])?;
 
         let (word_chunks, _) = self.raw_bytes_scratch[..byte_len].as_chunks::<4>();
-        self.words_scratch.clear();
-        self.words_scratch
-            .extend(word_chunks.iter().copied().map(u32::from_le_bytes));
+        out_words.clear();
+        out_words.reserve(word_count);
+        out_words.extend(word_chunks.iter().copied().map(u32::from_le_bytes));
         stats.pushbuffer_words = stats.pushbuffer_words.saturating_add(word_count_u64);
-        self.puller
-            .push_words(self.channel, work_seq, &self.words_scratch, ops)?;
         Ok(())
     }
 

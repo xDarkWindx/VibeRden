@@ -3493,7 +3493,6 @@ fn try_resolve_resident_tex_binding(
     ) || tic.msaa_mode != MsaaMode::Msaa1x1
         || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
         || (is_3d != (tic.texture_type == TextureType::Texture3D))
-        || (!is_3d && expected_layers == 1 && tic.depth != 1)
     {
         return Ok((false, None));
     }
@@ -8022,9 +8021,10 @@ const fn ssbo_producer_id(content_id: u64) -> u64 {
     (0x8000_0000u64 << 32) | (content_id & 0xFFFF_FFFF)
 }
 
-#[derive(Default)]
 struct DirtySsboIndex {
     count: AtomicU64,
+    phys_bbox_min: AtomicU64,
+    phys_bbox_max: AtomicU64,
     bus_lands: AtomicU64,
     host_lands: AtomicU64,
     has_pending_syncs: AtomicBool,
@@ -8037,7 +8037,51 @@ struct DirtySsboIndex {
     read_history_bases: Mutex<HashSet<u64>>,
 }
 
+impl Default for DirtySsboIndex {
+    fn default() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+            phys_bbox_min: AtomicU64::new(u64::MAX),
+            phys_bbox_max: AtomicU64::new(0),
+            bus_lands: AtomicU64::new(0),
+            host_lands: AtomicU64::new(0),
+            has_pending_syncs: AtomicBool::new(false),
+            has_pending_overlays: AtomicBool::new(false),
+            has_read_history: AtomicBool::new(false),
+            overlay_hits: AtomicU64::new(0),
+            overlay_fallbacks: AtomicU64::new(0),
+            records: Mutex::new(Vec::new()),
+            pending_host_syncs: Mutex::new(Vec::new()),
+            read_history_bases: Mutex::new(HashSet::new()),
+        }
+    }
+}
+
 impl DirtySsboIndex {
+    fn recompute_phys_bbox(&self, records: &[DirtySsboRecord]) {
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for rec in records {
+            for &(pa, len) in rec.phys_ranges.iter() {
+                if len > 0 {
+                    lo = lo.min(pa);
+                    hi = hi.max(pa.saturating_add(len));
+                }
+            }
+        }
+        self.phys_bbox_min.store(lo, Ordering::Release);
+        self.phys_bbox_max.store(hi, Ordering::Release);
+    }
+
+    fn widen_phys_bbox(&self, phys_ranges: &[(u64, u64)]) {
+        for &(pa, len) in phys_ranges {
+            if len > 0 {
+                self.phys_bbox_min.fetch_min(pa, Ordering::AcqRel);
+                self.phys_bbox_max
+                    .fetch_max(pa.saturating_add(len), Ordering::AcqRel);
+            }
+        }
+    }
     fn count(&self) -> u64 {
         self.count.load(Ordering::Acquire)
     }
@@ -8207,8 +8251,10 @@ impl DirtySsboIndex {
             rec.dirty_offset = dirty_offset;
             rec.dirty_len = dirty_len;
             rec.phys_ranges = phys_ranges;
+            self.widen_phys_bbox(&rec.phys_ranges);
             return;
         }
+        self.widen_phys_bbox(&phys_ranges);
         guard.push(DirtySsboRecord {
             entry_base,
             dirty_offset,
@@ -8257,6 +8303,15 @@ impl DirtySsboIndex {
         if phys_ranges.is_empty() || self.count.load(Ordering::Acquire) == 0 {
             return false;
         }
+        let lo = self.phys_bbox_min.load(Ordering::Acquire);
+        let hi = self.phys_bbox_max.load(Ordering::Acquire);
+        if lo >= hi
+            || !phys_ranges
+                .iter()
+                .any(|&(s, l)| l > 0 && s < hi && s.saturating_add(l) > lo)
+        {
+            return false;
+        }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .iter()
@@ -8277,6 +8332,9 @@ impl DirtySsboIndex {
                 i += 1;
             }
         }
+        if !matched.is_empty() {
+            self.recompute_phys_bbox(&guard);
+        }
         self.count.store(guard.len() as u64, Ordering::Release);
         let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
         self.has_pending_overlays.store(any_left, Ordering::Release);
@@ -8289,6 +8347,8 @@ impl DirtySsboIndex {
         }
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = std::mem::take(&mut *guard);
+        self.phys_bbox_min.store(u64::MAX, Ordering::Release);
+        self.phys_bbox_max.store(0, Ordering::Release);
         self.count.store(0, Ordering::Release);
         self.has_pending_overlays.store(false, Ordering::Release);
         taken

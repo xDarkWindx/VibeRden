@@ -2013,23 +2013,36 @@ impl<T, L> HostMemory<T, L> {
 
         let mut state = self.lock_gate()?;
         let owner = ProducerOwner::Image(image_handle);
+        let guest_per_host = (state.ledger.host_page_size().get() / GUEST_PAGE_SIZE).max(1);
+        let mut changed_pages: Vec<PageIndex> = Vec::new();
         for &(start, end) in &merged {
-            let _ = state.ledger.mark_gpu_producer(
+            let (_tokens, batch) = state.ledger.mark_gpu_producer(
                 owner,
                 GuestPAddr::new(start),
                 ByteLen::new(end.saturating_sub(start)),
                 work_seq,
                 fence_seq,
             )?;
+            for tr in batch.transitions() {
+                let p0 = tr.start_host_page.get().saturating_mul(guest_per_host);
+                let count = tr.host_page_count.saturating_mul(guest_per_host);
+                for idx in p0..p0.saturating_add(count) {
+                    changed_pages.push(PageIndex::new(idx));
+                }
+            }
         }
-        if let Some(binding) = &self.fastmem {
+        if !changed_pages.is_empty()
+            && let Some(binding) = &self.fastmem
+        {
+            changed_pages.sort_unstable();
+            changed_pages.dedup();
             let reserved_pages = self.trapped_reservation_pages();
             sync_shared_fastmem_for_physical_pages(
                 binding,
                 &self.device_memory,
                 &state.ledger,
                 &reserved_pages,
-                &unique_pages,
+                &changed_pages,
                 &self.fastmem_vm_failures,
                 &self.fastmem_protection_updates,
             )?;
@@ -2515,6 +2528,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 continue;
             }
 
+            let mut changed_pages = Vec::new();
             for &page in &unique_pages {
                 let snap = state.ledger.page_snapshot(page)?;
                 let page_paddr = GuestPAddr::new(page.get().saturating_mul(GUEST_PAGE_SIZE));
@@ -2523,6 +2537,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     PageProtectionState::Armed => {}
                     PageProtectionState::Quiet if snap.has_any_watch() => {
                         let _ = state.ledger.rearm_write_watch(page_paddr, page_len)?;
+                        changed_pages.push(page);
                     }
                     PageProtectionState::Untracked | PageProtectionState::Quiet => {
                         let raw_idx = u32::try_from(page.get()).map_err(|_| {
@@ -2538,6 +2553,7 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                             ResourceOwner::Image(handle),
                             &[(page_paddr, page_len)],
                         )?;
+                        changed_pages.push(page);
                     }
                     PageProtectionState::Volatile
                     | PageProtectionState::Producer
@@ -2555,14 +2571,16 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                 }
             }
 
-            if let Some(binding) = &self.fastmem {
+            if !changed_pages.is_empty()
+                && let Some(binding) = &self.fastmem
+            {
                 let reserved_pages = self.trapped_reservation_pages();
                 sync_shared_fastmem_for_physical_pages(
                     binding,
                     &self.device_memory,
                     &state.ledger,
                     &reserved_pages,
-                    &unique_pages,
+                    &changed_pages,
                     &self.fastmem_vm_failures,
                     &self.fastmem_protection_updates,
                 )?;

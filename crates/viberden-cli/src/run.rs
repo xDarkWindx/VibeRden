@@ -1178,11 +1178,96 @@ const fn map_guest_access_error(
     }
 }
 
-#[derive(Default)]
+const CLI_BUS_TLB_ENTRIES: usize = 64;
+
+#[derive(Clone, Copy)]
+struct CliBusTlbEntry {
+    gpu_va: u64,
+    len: u64,
+    gmmu_gen: u64,
+    host_epoch: u64,
+    phys_start: u64,
+}
+
+impl Default for CliBusTlbEntry {
+    fn default() -> Self {
+        Self {
+            gpu_va: 0,
+            len: 0,
+            gmmu_gen: u64::MAX,
+            host_epoch: u64::MAX,
+            phys_start: 0,
+        }
+    }
+}
+
 struct CliBusScratch {
     phys_ranges: Vec<(u64, u64)>,
     phys_segs: Vec<GuestMappedSegment>,
     epoch_ranges: Vec<(GuestPAddr, ByteLen)>,
+    tlb: [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
+}
+
+impl Default for CliBusScratch {
+    fn default() -> Self {
+        Self {
+            phys_ranges: Vec::new(),
+            phys_segs: Vec::new(),
+            epoch_ranges: Vec::new(),
+            tlb: [CliBusTlbEntry::default(); CLI_BUS_TLB_ENTRIES],
+        }
+    }
+}
+
+#[inline]
+fn cli_bus_tlb_slot(gpu_va: u64, len: u64) -> usize {
+    let h = (gpu_va >> GUEST_PAGE_SHIFT)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((h ^ (h >> 32)) as usize) & (CLI_BUS_TLB_ENTRIES - 1)
+}
+
+#[inline]
+fn resolve_backing_ranges_cached(
+    guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
+    as_space: &OwnedNvGpuAsView,
+    gpu_va: GpuVAddr,
+    len: u64,
+    phys_segs: &mut Vec<GuestMappedSegment>,
+    tlb: &mut [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
+    out: &mut Vec<(u64, u64)>,
+) -> Result<(), GpuExecError> {
+    let gmmu_gen = as_space.mapping_generation();
+    let host_epoch = guards
+        .first()
+        .and_then(|p| p.host().translator().current_epoch())
+        .map(MappingEpoch::get);
+    let slot = cli_bus_tlb_slot(gpu_va.get(), len);
+    if len > 0
+        && let Some(he) = host_epoch
+    {
+        let e = tlb[slot];
+        if e.len == len && e.gpu_va == gpu_va.get() && e.gmmu_gen == gmmu_gen && e.host_epoch == he
+        {
+            out.push((e.phys_start, len));
+            return Ok(());
+        }
+    }
+    let start_len = out.len();
+    resolve_backing_ranges_into(guards, as_space, gpu_va, len, phys_segs, out)?;
+    if let Some(he) = host_epoch
+        && out.len() == start_len + 1
+        && out[start_len].1 == len
+    {
+        tlb[slot] = CliBusTlbEntry {
+            gpu_va: gpu_va.get(),
+            len,
+            gmmu_gen,
+            host_epoch: he,
+            phys_start: out[start_len].0,
+        };
+    }
+    Ok(())
 }
 
 /// Stack-local [`GpuMemoryBus`] bridging [`OwnedNvGpuAsView`] GPU VA translations and
@@ -1288,12 +1373,13 @@ impl CliGpuMemoryBus<'_> {
         let to_land: Option<(Vec<(u64, u64)>, bool, bool)> = {
             let scratch = self.scratch.get_mut();
             scratch.phys_ranges.clear();
-            if resolve_backing_ranges_into(
+            if resolve_backing_ranges_cached(
                 &self.guards,
                 self.as_space,
                 gpu_va,
                 len_u64,
                 &mut scratch.phys_segs,
+                &mut scratch.tlb,
                 &mut scratch.phys_ranges,
             )
             .is_ok()
@@ -1546,12 +1632,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), GpuExecError> {
         if let Ok(mut scratch) = self.scratch.try_borrow_mut() {
-            resolve_backing_ranges_into(
+            let CliBusScratch {
+                phys_segs, tlb, ..
+            } = &mut *scratch;
+            resolve_backing_ranges_cached(
                 &self.guards,
                 self.as_space,
                 gpu_va,
                 len,
-                &mut scratch.phys_segs,
+                phys_segs,
+                tlb,
                 out,
             )
         } else {
@@ -1626,14 +1716,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_> {
                 phys_ranges,
                 phys_segs,
                 epoch_ranges,
+                tlb,
             } = &mut *scratch;
             phys_ranges.clear();
-            resolve_backing_ranges_into(
+            resolve_backing_ranges_cached(
                 &self.guards,
                 self.as_space,
                 gpu_va,
                 len.get(),
                 phys_segs,
+                tlb,
                 phys_ranges,
             )
             .ok()?;

@@ -993,6 +993,7 @@ struct NvHostAsGpuState {
     allocation_map: BTreeMap<u64, AsAllocation>,
     mapping_map: BTreeMap<u64, AsMapping>,
     mapping_generation: AtomicU64,
+    cached_view: Mutex<Option<(u64, u64, Option<u64>, Arc<BTreeMap<u64, ResolvedGpuMapping>>)>>,
 }
 
 impl Clone for NvHostAsGpuState {
@@ -1012,6 +1013,7 @@ impl Clone for NvHostAsGpuState {
             allocation_map: self.allocation_map.clone(),
             mapping_map: self.mapping_map.clone(),
             mapping_generation: AtomicU64::new(self.mapping_generation.load(Ordering::Acquire)),
+            cached_view: Mutex::new(None),
         }
     }
 }
@@ -1057,6 +1059,7 @@ impl Default for NvHostAsGpuState {
             allocation_map: BTreeMap::new(),
             mapping_map: BTreeMap::new(),
             mapping_generation: AtomicU64::new(1),
+            cached_view: Mutex::new(None),
         }
     }
 }
@@ -1282,7 +1285,7 @@ struct ResolvedGpuMapping {
 /// can execute GPU pushbuffers outside `KernelLock` and `Mutex<NvDrvState>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnedNvGpuAsView {
-    mappings: Option<BTreeMap<u64, ResolvedGpuMapping>>,
+    mappings: Option<Arc<BTreeMap<u64, ResolvedGpuMapping>>>,
     mapping_generation: u64,
     syncpoint_shim_va: Option<u64>,
 }
@@ -4683,10 +4686,38 @@ impl NvDrvState {
         }) else {
             return OwnedNvGpuAsView::unbound();
         };
-        let mut mappings = BTreeMap::new();
+        let global_gen = self.mapping_generation.load(Ordering::Acquire);
+        let as_gen = as_gpu.mapping_generation();
         let group = as_gpu.shared_group;
-        let mut has_shared_peer = false;
         let mut syncpoint_shim_va = as_gpu.syncpoint_shim_va;
+        let mut has_shared_peer = false;
+        if group != 0 {
+            for dev in self.open_fds.values() {
+                let OpenDevice::HostAsGpu(peer) = dev else {
+                    continue;
+                };
+                if peer.shared_group == group && !std::ptr::eq(peer.as_ref(), as_gpu) {
+                    has_shared_peer = true;
+                    if syncpoint_shim_va.is_none() {
+                        syncpoint_shim_va = peer.syncpoint_shim_va;
+                    }
+                }
+            }
+        }
+        let eff_gen = if has_shared_peer { global_gen } else { as_gen };
+        if let Ok(guard) = as_gpu.cached_view.lock()
+            && let Some((cg, cag, cshim, ref arc)) = *guard
+            && cg == global_gen
+            && cag == as_gen
+            && cshim == syncpoint_shim_va
+        {
+            return OwnedNvGpuAsView {
+                mappings: Some(Arc::clone(arc)),
+                mapping_generation: eff_gen,
+                syncpoint_shim_va,
+            };
+        }
+        let mut mappings = BTreeMap::new();
         for dev in self.open_fds.values() {
             let OpenDevice::HostAsGpu(peer) = dev else {
                 continue;
@@ -4698,12 +4729,6 @@ impl NvDrvState {
             };
             if !include {
                 continue;
-            }
-            if !std::ptr::eq(peer.as_ref(), as_gpu) {
-                has_shared_peer = true;
-            }
-            if syncpoint_shim_va.is_none() {
-                syncpoint_shim_va = peer.syncpoint_shim_va;
             }
             for (&map_va, mapping) in &peer.mapping_map {
                 if let Some(handle) = self.nvmap.get(mapping.handle)
@@ -4719,13 +4744,13 @@ impl NvDrvState {
                 }
             }
         }
+        let arc = Arc::new(mappings);
+        if let Ok(mut guard) = as_gpu.cached_view.lock() {
+            *guard = Some((global_gen, as_gen, syncpoint_shim_va, Arc::clone(&arc)));
+        }
         OwnedNvGpuAsView {
-            mappings: Some(mappings),
-            mapping_generation: if has_shared_peer {
-                self.mapping_generation.load(Ordering::Acquire)
-            } else {
-                as_gpu.mapping_generation()
-            },
+            mappings: Some(arc),
+            mapping_generation: eff_gen,
             syncpoint_shim_va,
         }
     }

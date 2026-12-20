@@ -2117,7 +2117,7 @@ impl MaxwellChannelExecutor {
                     op: "maxwell3d_semaphore_non_release",
                 }),
             },
-            Maxwell3dOpKind::Barrier { .. } => Ok(()),
+            Maxwell3dOpKind::Barrier { method } => sink.barrier(method),
             Maxwell3dOpKind::ClearSurface {
                 rt_index,
                 layer,

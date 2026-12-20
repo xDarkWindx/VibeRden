@@ -1005,6 +1005,63 @@ const CPU_THREADING_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::FeedbackBarrier` (`docs/architecture.md` §8.2, §10.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeedbackBarrierMode {
+    /// Per-usage optimal image layouts with `FeedbackCopy` snapshots on any active RT/ZETA overlap (`exact`).
+    #[default]
+    Exact,
+    /// Keeps resident GPU surfaces in `VK_IMAGE_LAYOUT_GENERAL`, eliminating per-draw bindless
+    /// `FeedbackCopy` copies and layout thrashing while emitting post-pass and guest engine barriers (`general`).
+    General,
+}
+
+impl FeedbackBarrierMode {
+    /// Every declared `feedback_barrier` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Exact, Self::General];
+
+    /// Canonical lowercase mode token matching `PolicyId::FeedbackBarrier`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::General => "general",
+        }
+    }
+
+    /// Parses a `feedback_barrier` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for FeedbackBarrierMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const FEEDBACK_BARRIER_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(FeedbackBarrierMode::Exact.as_str());
+const FEEDBACK_BARRIER_SPEC: PolicySpec = PolicySpec {
+    name: "feedback_barrier",
+    modes: &[
+        FEEDBACK_BARRIER_EXACT,
+        PolicyModeSpec::relaxed(
+            FeedbackBarrierMode::General.as_str(),
+            "keeps resident GPU surfaces in VK_IMAGE_LAYOUT_GENERAL and binds non-cropped bindless heap slots directly without per-draw FeedbackCopy",
+            None,
+            false,
+        ),
+    ],
+    default_mode: FeedbackBarrierMode::Exact.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -1128,6 +1185,8 @@ define_policy_ids! {
     CpuAccuracy => (cpu_accuracy, CPU_ACCURACY_SPEC, CPU_ACCURACY_EXACT),
     /// Guest CPU host-threading policy (`exact | multicore`, §5.1–§5.3).
     CpuThreading => (cpu_threading, CPU_THREADING_SPEC, CPU_THREADING_EXACT),
+    /// Resident GPU layout and bindless feedback-barrier policy (`exact | general`, §8.2).
+    FeedbackBarrier => (feedback_barrier, FEEDBACK_BARRIER_SPEC, FEEDBACK_BARRIER_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1389,6 +1448,13 @@ impl PolicySet {
     #[must_use]
     pub fn cpu_threading_mode(&self) -> CpuThreadingMode {
         CpuThreadingMode::from_mode_name(self.mode_name(PolicyId::CpuThreading)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`FeedbackBarrierMode`] selected for `PolicyId::FeedbackBarrier`.
+    #[must_use]
+    pub fn feedback_barrier_mode(&self) -> FeedbackBarrierMode {
+        FeedbackBarrierMode::from_mode_name(self.mode_name(PolicyId::FeedbackBarrier))
+            .unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.

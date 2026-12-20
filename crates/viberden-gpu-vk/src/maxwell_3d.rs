@@ -2046,6 +2046,9 @@ pub struct Maxwell3dSessionConfig {
     pub max_compiled_pipelines: usize,
     pub initial_pipeline_cache: Option<Vec<u8>>,
     pub residency_mode: GpuResidencyMode,
+    /// Keep all resident GPU surfaces in `VK_IMAGE_LAYOUT_GENERAL` and emit post-pass / guest
+    /// barriers (`feedback_barrier=general`), eliminating bindless `FeedbackCopy` thrashing.
+    pub use_general_resident_layout: bool,
 }
 
 impl Maxwell3dSessionConfig {
@@ -2076,6 +2079,7 @@ impl Maxwell3dSessionConfig {
             max_compiled_pipelines: DEFAULT_MAX_COMPILED_PIPELINES,
             initial_pipeline_cache: None,
             residency_mode: GpuResidencyMode::Exact,
+            use_general_resident_layout: false,
         }
     }
 
@@ -6477,10 +6481,17 @@ fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlag
             vk::PipelineStageFlags2::COMPUTE_SHADER
                 | vk::PipelineStageFlags2::FRAGMENT_SHADER
                 | vk::PipelineStageFlags2::VERTEX_SHADER
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
                 | vk::PipelineStageFlags2::TRANSFER,
             vk::AccessFlags2::SHADER_STORAGE_READ
                 | vk::AccessFlags2::SHADER_STORAGE_WRITE
                 | vk::AccessFlags2::SHADER_SAMPLED_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
                 | vk::AccessFlags2::TRANSFER_READ
                 | vk::AccessFlags2::TRANSFER_WRITE,
         ),
@@ -6489,6 +6500,42 @@ fn resident_layout_sync(layout: Lay) -> (vk::PipelineStageFlags2, vk::AccessFlag
             vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
         ),
     }
+}
+
+fn cmd_post_render_pass_general_barrier(dev: &ash::Device, cb: vk::CommandBuffer) {
+    let mem_barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+        )
+        .src_access_mask(
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags2::VERTEX_SHADER
+                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::COMPUTE_SHADER
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::TRANSFER,
+        )
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_SAMPLED_READ
+                | vk::AccessFlags2::SHADER_STORAGE_READ
+                | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+                | vk::AccessFlags2::TRANSFER_READ
+                | vk::AccessFlags2::TRANSFER_WRITE,
+        )];
+    let dep_info = vk::DependencyInfo::default().memory_barriers(&mem_barrier);
+    // SAFETY: `dev` enables Vulkan 1.3 `synchronization2` and `cb` is outside dynamic rendering.
+    unsafe { dev.cmd_pipeline_barrier2(cb, &dep_info) };
 }
 
 fn cmd_resident_surface_barrier(
@@ -8074,6 +8121,10 @@ pub struct Maxwell3dVkSession {
     sample_count: Maxwell3dSampleCount,
     #[expect(dead_code, reason = "retained for sink session inspection parity")]
     residency_mode: GpuResidencyMode,
+    use_general_resident_layout: bool,
+    /// Resident handles currently bound in the bindless heap, protected from LRU eviction even
+    /// when `HitNone` skips resending unchanged heap resident bindings.
+    heap_resident_handles: Vec<ImageHandle>,
     vk_pipeline_cache: vk::PipelineCache,
     device_limits: Maxwell3dDeviceLimits,
     bound_textures: BTreeMap<(u8, u32), BoundTextureSlot>,
@@ -8380,6 +8431,8 @@ impl Maxwell3dVkSession {
             resolution_scale: config.resolution_scale,
             sample_count: config.sample_count,
             residency_mode: config.residency_mode,
+            use_general_resident_layout: config.use_general_resident_layout,
+            heap_resident_handles: Vec::new(),
             vk_pipeline_cache,
             device_limits,
             bound_textures: BTreeMap::new(),
@@ -10292,10 +10345,64 @@ impl Maxwell3dVkSession {
         if self.active_render_pass.take().is_some() {
             // SAFETY: `cb` is recording with an open dynamic rendering pass started by `cmd_begin_rendering`.
             unsafe { dev.cmd_end_rendering(cb) };
+            if self.use_general_resident_layout {
+                cmd_post_render_pass_general_barrier(dev, cb);
+            }
         }
         self.bound_graphics_pipeline = vk::Pipeline::null();
         self.bound_set0 = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
         self.bound_heap_set = (vk::PipelineLayout::null(), vk::DescriptorSet::null());
+    }
+
+    fn restore_resident_to_general_if_needed(
+        &mut self,
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        key: &ResidentSurfaceKey,
+    ) {
+        if !self.use_general_resident_layout {
+            return;
+        }
+        if let Some(entry) = self.resident_surfaces.get_mut(key)
+            && entry.current_layout != Lay::GENERAL
+        {
+            let aspect = if entry.key.is_depth_stencil {
+                if entry.base_format == vk::Format::D32_SFLOAT {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                }
+            } else {
+                vk::ImageAspectFlags::COLOR
+            };
+            cmd_resident_surface_barrier_layers(
+                dev,
+                cb,
+                entry.image,
+                aspect,
+                entry.key.array_layers.max(1),
+                entry.current_layout,
+                Lay::GENERAL,
+            );
+            entry.current_layout = Lay::GENERAL;
+        }
+    }
+
+    /// Honors a guest 3D barrier (`WAIT_FOR_IDLE`, `FRAGMENT_BARRIER`, `TILED_CACHE_BARRIER`) by
+    /// ending any active render pass so subsequent draws observe prior attachment writes.
+    pub(crate) fn record_graphics_barrier(&mut self) -> Res<()> {
+        if self.active_render_pass.is_none() {
+            return Ok(());
+        }
+        if let Some(cb) = self.pending_cb {
+            let dev = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                dev.clone()
+            };
+            self.end_active_render_pass(&dev, cb);
+        }
+        Ok(())
     }
 
     fn apply_coherence_with_rollback(
@@ -14456,6 +14563,15 @@ impl Maxwell3dVkSession {
         if let Some(entry) = self.resident_surfaces.get_mut(key) {
             entry.current_layout = layout;
         }
+        if present_res.is_ok() && self.use_general_resident_layout && layout != Lay::GENERAL {
+            let cb = self.acquire_batched_command_buffer()?;
+            let dev = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                dev.clone()
+            };
+            self.restore_resident_to_general_if_needed(&dev, cb, key);
+        }
         present_res
     }
 
@@ -15280,15 +15396,22 @@ impl Maxwell3dVkSession {
                     }
                     entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
                 }
-                cmd_resident_surface_barrier(
-                    dev,
-                    cb,
-                    entry.image,
-                    vk::ImageAspectFlags::COLOR,
-                    entry.current_layout,
-                    Lay::COLOR_ATTACHMENT_OPTIMAL,
-                );
-                entry.current_layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                let clear_color_layout = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::COLOR_ATTACHMENT_OPTIMAL
+                };
+                if entry.current_layout != clear_color_layout || !self.use_general_resident_layout {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        vk::ImageAspectFlags::COLOR,
+                        entry.current_layout,
+                        clear_color_layout,
+                    );
+                    entry.current_layout = clear_color_layout;
+                }
                 if let Some(sc) = rect {
                     let vk_rect = vk::Rect2D {
                         offset: vk::Offset2D { x: sc.x, y: sc.y },
@@ -15300,7 +15423,7 @@ impl Maxwell3dVkSession {
                     color_att_storage = Some(
                         vk::RenderingAttachmentInfo::default()
                             .image_view(view)
-                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .image_layout(clear_color_layout)
                             .load_op(vk::AttachmentLoadOp::LOAD)
                             .store_op(vk::AttachmentStoreOp::STORE),
                     );
@@ -15309,7 +15432,7 @@ impl Maxwell3dVkSession {
                     color_att_storage = Some(
                         vk::RenderingAttachmentInfo::default()
                             .image_view(view)
-                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .image_layout(clear_color_layout)
                             .load_op(vk::AttachmentLoadOp::CLEAR)
                             .store_op(vk::AttachmentStoreOp::STORE)
                             .clear_value(vk::ClearValue { color: vk_cc }),
@@ -15395,15 +15518,22 @@ impl Maxwell3dVkSession {
                     }
                     entry.current_layout = Lay::TRANSFER_DST_OPTIMAL;
                 }
-                cmd_resident_surface_barrier(
-                    dev,
-                    cb,
-                    entry.image,
-                    aspect,
-                    entry.current_layout,
-                    Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                );
-                entry.current_layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                let clear_zeta_layout = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                };
+                if entry.current_layout != clear_zeta_layout || !self.use_general_resident_layout {
+                    cmd_resident_surface_barrier(
+                        dev,
+                        cb,
+                        entry.image,
+                        aspect,
+                        entry.current_layout,
+                        clear_zeta_layout,
+                    );
+                    entry.current_layout = clear_zeta_layout;
+                }
 
                 let d_val = clear_d.unwrap_or(1.0);
                 let s_val = u32::from(clear_s.unwrap_or(0));
@@ -15425,7 +15555,7 @@ impl Maxwell3dVkSession {
                         depth_att_storage = Some(
                             vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .image_layout(clear_zeta_layout)
                                 .load_op(vk::AttachmentLoadOp::LOAD)
                                 .store_op(vk::AttachmentStoreOp::STORE),
                         );
@@ -15434,7 +15564,7 @@ impl Maxwell3dVkSession {
                         stencil_att_storage = Some(
                             vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .image_layout(clear_zeta_layout)
                                 .load_op(vk::AttachmentLoadOp::LOAD)
                                 .store_op(vk::AttachmentStoreOp::STORE),
                         );
@@ -15445,7 +15575,7 @@ impl Maxwell3dVkSession {
                         depth_att_storage = Some(
                             vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .image_layout(clear_zeta_layout)
                                 .load_op(vk::AttachmentLoadOp::CLEAR)
                                 .store_op(vk::AttachmentStoreOp::STORE)
                                 .clear_value(clear_val),
@@ -15455,7 +15585,7 @@ impl Maxwell3dVkSession {
                         stencil_att_storage = Some(
                             vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                .image_layout(clear_zeta_layout)
                                 .load_op(vk::AttachmentLoadOp::CLEAR)
                                 .store_op(vk::AttachmentStoreOp::STORE)
                                 .clear_value(clear_val),
@@ -15525,6 +15655,9 @@ impl Maxwell3dVkSession {
             }
             // SAFETY: Dynamic rendering pass was opened immediately above.
             unsafe { dev.cmd_end_rendering(cb) };
+            if self.use_general_resident_layout {
+                cmd_post_render_pass_general_barrier(dev, cb);
+            }
             Ok(())
         })();
 
@@ -15739,6 +15872,33 @@ impl Maxwell3dVkSession {
                 protected_handles.push(h);
             }
         }
+        if let Some(ref heap_in) = req.heap
+            && (!heap_in.resident_bindings.is_empty() || !heap_in.resident_only)
+        {
+            self.heap_resident_handles.clear();
+            for rtex in &heap_in.resident_bindings {
+                match &rtex.source {
+                    ResidentTexSource::Direct {
+                        handle,
+                        surface_key,
+                        ..
+                    }
+                    | ResidentTexSource::FeedbackCopy {
+                        handle,
+                        surface_key,
+                        ..
+                    } => {
+                        if let Some(h) = (*handle)
+                            .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        {
+                            self.heap_resident_handles.push(h);
+                        }
+                    }
+                    ResidentTexSource::MipChainAssemble { .. } => {}
+                }
+            }
+        }
+        protected_handles.extend_from_slice(&self.heap_resident_handles);
 
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let rt_handles = &mut scratch.rt_handles;
@@ -15857,7 +16017,9 @@ impl Maxwell3dVkSession {
                     let view = entry
                         .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
                     let image = entry.image;
-                    let tex_layout = if entry.key.is_depth_stencil {
+                    let tex_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                     } else {
                         Lay::SHADER_READ_ONLY_OPTIMAL
@@ -16350,7 +16512,9 @@ impl Maxwell3dVkSession {
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
                 self.resident_surfaces.get_by_handle(h).is_some_and(|entry| {
-                    let target_layout = if entry.key.is_depth_stencil {
+                    let target_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                     } else {
                         Lay::SHADER_READ_ONLY_OPTIMAL
@@ -16603,19 +16767,31 @@ impl Maxwell3dVkSession {
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
             for &(h, fb_img, aspect_all, w, h_px, old_fb_layout, target_layout) in feedback_copies.iter() {
-                let entry = self
-                    .resident_surfaces
-                    .get_mut_by_handle(h)
-                    .ok_or_else(finished_err)?;
-                cmd_resident_surface_barrier(
-                    &dev,
-                    cb,
-                    entry.image,
-                    aspect_all,
-                    entry.current_layout,
-                    Lay::TRANSFER_SRC_OPTIMAL,
-                );
-                entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                let (src_img, src_layout) = {
+                    let entry = self
+                        .resident_surfaces
+                        .get_mut_by_handle(h)
+                        .ok_or_else(finished_err)?;
+                    if self.use_general_resident_layout && entry.current_layout == Lay::GENERAL {
+                        (entry.image, Lay::GENERAL)
+                    } else {
+                        let dst_src_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else {
+                            Lay::TRANSFER_SRC_OPTIMAL
+                        };
+                        cmd_resident_surface_barrier(
+                            &dev,
+                            cb,
+                            entry.image,
+                            aspect_all,
+                            entry.current_layout,
+                            dst_src_layout,
+                        );
+                        entry.current_layout = dst_src_layout;
+                        (entry.image, dst_src_layout)
+                    }
+                };
                 cmd_resident_surface_barrier(
                     &dev,
                     cb,
@@ -16638,12 +16814,12 @@ impl Maxwell3dVkSession {
                         height: h_px,
                         depth: 1,
                     })];
-                // SAFETY: `entry.image` is `TRANSFER_SRC_OPTIMAL`, `fb_img` is `TRANSFER_DST_OPTIMAL`, matching format/extent.
+                // SAFETY: `src_img` is `src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`), `fb_img` is `TRANSFER_DST_OPTIMAL`, matching format/extent.
                 unsafe {
                     dev.cmd_copy_image(
                         cb,
-                        entry.image,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        src_img,
+                        src_layout,
                         fb_img,
                         Lay::TRANSFER_DST_OPTIMAL,
                         &region,
@@ -16752,7 +16928,9 @@ impl Maxwell3dVkSession {
                     .resident_surfaces
                     .get_mut_by_handle(h)
                     .ok_or_else(finished_err)?;
-                let target_layout = if entry.key.is_depth_stencil {
+                let target_layout = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else if entry.key.is_depth_stencil {
                     Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 } else {
                     Lay::SHADER_READ_ONLY_OPTIMAL
@@ -16806,15 +16984,19 @@ impl Maxwell3dVkSession {
                             vk::ImageViewType::TYPE_2D,
                         ),
                     )?;
-                    if entry.current_layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
+                    let rt_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else {
+                        Lay::COLOR_ATTACHMENT_OPTIMAL
+                    };
+                    if entry.current_layout != rt_layout {
                         all_layouts_ready = false;
                     }
                     if color_att_count < MAX_COLOR_ATTACHMENTS {
-                        color_view_keys[color_att_count] =
-                            (view, Lay::COLOR_ATTACHMENT_OPTIMAL, true);
+                        color_view_keys[color_att_count] = (view, rt_layout, true);
                         color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
                             .image_view(view)
-                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .image_layout(rt_layout)
                             .load_op(vk::AttachmentLoadOp::LOAD)
                             .store_op(vk::AttachmentStoreOp::STORE);
                         color_att_count += 1;
@@ -16866,7 +17048,9 @@ impl Maxwell3dVkSession {
                                 && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
                                     || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
                         let zeta_read_only = !zeta_writes;
-                        let zeta_layout = if zeta_read_only {
+                        let zeta_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else if zeta_read_only {
                             Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                         } else {
                             Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
@@ -16963,20 +17147,27 @@ impl Maxwell3dVkSession {
                     && all_layouts_ready;
                 if !reuse_pass {
                     self.end_active_render_pass(&dev, cb);
+                    let rt_layout = if self.use_general_resident_layout {
+                        Lay::GENERAL
+                    } else {
+                        Lay::COLOR_ATTACHMENT_OPTIMAL
+                    };
                     for &h in rt_handles.iter().flatten() {
                         let entry = self
                             .resident_surfaces
                             .get_mut_by_handle(h)
                             .ok_or_else(finished_err)?;
-                        cmd_resident_surface_barrier(
-                            &dev,
-                            cb,
-                            entry.image,
-                            vk::ImageAspectFlags::COLOR,
-                            entry.current_layout,
-                            Lay::COLOR_ATTACHMENT_OPTIMAL,
-                        );
-                        entry.current_layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                        if !self.use_general_resident_layout || entry.current_layout != rt_layout {
+                            cmd_resident_surface_barrier(
+                                &dev,
+                                cb,
+                                entry.image,
+                                vk::ImageAspectFlags::COLOR,
+                                entry.current_layout,
+                                rt_layout,
+                            );
+                            entry.current_layout = rt_layout;
+                        }
                     }
                     if req.rts.is_empty() {
                         let t = self.targets.first_mut().ok_or_else(finished_err)?;
@@ -16997,7 +17188,9 @@ impl Maxwell3dVkSession {
                                 .resident_surfaces
                                 .get_mut_by_handle(h)
                                 .ok_or_else(finished_err)?;
-                            if !zeta_read_only || entry.current_layout != zeta_layout {
+                            if (!self.use_general_resident_layout && !zeta_read_only)
+                                || entry.current_layout != zeta_layout
+                            {
                                 cmd_resident_surface_barrier(
                                     &dev,
                                     cb,
@@ -18037,6 +18230,16 @@ impl Maxwell3dVkSession {
             Ok(())
         })();
 
+        if rec_res.is_ok() && self.use_general_resident_layout {
+            let dev = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                dev.clone()
+            };
+            self.restore_resident_to_general_if_needed(&dev, cb, &req.src_key);
+            self.restore_resident_to_general_if_needed(&dev, cb, &req.dst_key);
+        }
+
         if let Err(e) = rec_res {
             let _ = self.flush_pending_batch();
             if let Some(ctx) = self.context.as_ref() {
@@ -18881,7 +19084,7 @@ impl Maxwell3dVkSession {
                     let is_also_storage = resident_storage_views
                         .iter()
                         .any(|(_, k, _, _)| k == surface_key);
-                    let layout = if is_also_storage {
+                    let layout = if is_also_storage || self.use_general_resident_layout {
                         Lay::GENERAL
                     } else if entry.key.is_depth_stencil {
                         Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -20122,13 +20325,18 @@ impl Maxwell3dVkSession {
             let copy_res = (|| -> Res<()> {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
+                let read_src_layout = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::TRANSFER_SRC_OPTIMAL
+                };
                 cmd_resident_surface_barrier(
                     dev,
                     cb,
                     image,
                     aspect,
                     old_layout,
-                    Lay::TRANSFER_SRC_OPTIMAL,
+                    read_src_layout,
                 );
                 let d_copy = [vk::BufferImageCopy::default()
                     .image_subresource(DEPTH_LAYERS)
@@ -20137,12 +20345,12 @@ impl Maxwell3dVkSession {
                         height,
                         depth: 1,
                     })];
-                // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `d_staging` fits `d_u64`.
+                // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `d_staging` fits `d_u64`.
                 unsafe {
                     dev.cmd_copy_image_to_buffer(
                         cb,
                         image,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        read_src_layout,
                         d_staging.buffer,
                         &d_copy,
                     );
@@ -20156,12 +20364,12 @@ impl Maxwell3dVkSession {
                             height,
                             depth: 1,
                         })];
-                    // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `ss` fits `s_u64`.
+                    // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `ss` fits `s_u64`.
                     unsafe {
                         dev.cmd_copy_image_to_buffer(
                             cb,
                             image,
-                            Lay::TRANSFER_SRC_OPTIMAL,
+                            read_src_layout,
                             ss.buffer,
                             &s_copy,
                         );
@@ -20185,7 +20393,11 @@ impl Maxwell3dVkSession {
             let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
                 Ok(()) => {
                     if let Some(entry) = self.resident_surfaces.get_mut(key) {
-                        entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                        entry.current_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else {
+                            Lay::TRANSFER_SRC_OPTIMAL
+                        };
                     }
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     let mut depth_bytes = d_staging.read_host(ctx, d_usize)?;
@@ -20243,6 +20455,11 @@ impl Maxwell3dVkSession {
             let copy_res = (|| -> Res<()> {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
+                let read_src_layout = if self.use_general_resident_layout {
+                    Lay::GENERAL
+                } else {
+                    Lay::TRANSFER_SRC_OPTIMAL
+                };
                 cmd_resident_surface_barrier_layers(
                     dev,
                     cb,
@@ -20250,7 +20467,7 @@ impl Maxwell3dVkSession {
                     vk::ImageAspectFlags::COLOR,
                     layers,
                     old_layout,
-                    Lay::TRANSFER_SRC_OPTIMAL,
+                    read_src_layout,
                 );
                 let copy = [vk::BufferImageCopy::default()
                     .image_subresource(vk::ImageSubresourceLayers {
@@ -20264,12 +20481,12 @@ impl Maxwell3dVkSession {
                         height,
                         depth,
                     })];
-                // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL` and `staging` fits `rb_u64`.
+                // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `staging` fits `rb_u64`.
                 unsafe {
                     dev.cmd_copy_image_to_buffer(
                         cb,
                         image,
-                        Lay::TRANSFER_SRC_OPTIMAL,
+                        read_src_layout,
                         staging.buffer,
                         &copy,
                     );
@@ -20292,7 +20509,11 @@ impl Maxwell3dVkSession {
             let read_res = match copy_res.and_then(|()| self.submit_and_wait(cb)) {
                 Ok(()) => {
                     if let Some(entry) = self.resident_surfaces.get_mut(key) {
-                        entry.current_layout = Lay::TRANSFER_SRC_OPTIMAL;
+                        entry.current_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else {
+                            Lay::TRANSFER_SRC_OPTIMAL
+                        };
                     }
                     let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                     staging.read_host(ctx, rb_usize)

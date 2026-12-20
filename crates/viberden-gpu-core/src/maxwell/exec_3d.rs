@@ -48,6 +48,13 @@ pub trait Maxwell3dDrawSink {
     fn skip_failed(&mut self, _err: &GpuExecError) -> bool {
         false
     }
+
+    /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE`, `FRAGMENT_BARRIER`,
+    /// `TILED_CACHE_BARRIER`). Backends keeping render targets in `VK_IMAGE_LAYOUT_GENERAL`
+    /// end any active render pass and publish attachment writes to subsequent shader reads.
+    fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
+        Ok(())
+    }
 }
 
 /// Default fail-closed [`Maxwell3dDrawSink`] rejecting all Maxwell 3D clears and draws with

@@ -36,7 +36,7 @@ use viberden_hw_spec::maxwell::{
     TextureFormat, TextureHandle, TextureMipmapFilter, TextureType, TicDescriptor,
     TicHeaderVersion, TscDescriptor, WrapMode,
 };
-use viberden_policy::{GpuResidencyMode, PolicySet};
+use viberden_policy::{FeedbackBarrierMode, GpuResidencyMode, PolicySet};
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::frontend::ampere::{
     AMPERE_INSN_BYTES, AmpereInsn, AmpereOpKind, classify as classify_ampere,
@@ -7872,6 +7872,9 @@ enum WorkerMsg {
         evict_content_ids: Vec<u64>,
         clear_heap_bindings: bool,
     },
+    /// Guest 3D engine synchronization barrier (`WAIT_FOR_IDLE` / `FRAGMENT_BARRIER` /
+    /// `TILED_CACHE_BARRIER`) — closes any active render pass so subsequent draws see writes.
+    GraphicsBarrier,
     FlushPendingBatch {
         reply: SyncSender<Result<(), VkBackendError>>,
     },
@@ -8184,6 +8187,10 @@ impl WorkerState {
             };
             session_cfg.sample_count = target.sample_count;
             session_cfg.residency_mode = self.config.residency_mode;
+            session_cfg.use_general_resident_layout =
+                self.config.residency_mode == GpuResidencyMode::Resident
+                    && self.config.policies.feedback_barrier_mode()
+                        == FeedbackBarrierMode::General;
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             session.set_perf_atomics(Arc::clone(&self.perf));
             if let Some(wp) = self.config.window_present.as_ref() {
@@ -9089,6 +9096,19 @@ impl WorkerState {
                     }
                 }
             }
+            WorkerMsg::GraphicsBarrier => {
+                if let Some(session) = self.session.as_mut()
+                    && let Err(err) = session.record_graphics_barrier()
+                {
+                    let mut slot = self
+                        .async_error
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(err.to_string());
+                    }
+                }
+            }
             WorkerMsg::FlushPendingBatch { reply } => {
                 let _ = reply.send(self.handle_flush_pending_batch());
             }
@@ -9506,6 +9526,9 @@ struct CachedHeapResidentSlot {
     view_type: vk::ImageViewType,
     sampler: Maxwell3dSamplerConfig,
     copy_extent: Option<(u32, u32)>,
+    /// True when `copy_extent.is_some()` and the underlying resident surface has been written
+    /// since the last `FeedbackCopy` sync to the worker (`feedback_barrier=general`).
+    crop_dirty: bool,
 }
 
 enum HeapMissReason {
@@ -9626,6 +9649,8 @@ struct CachedBindlessHeapState {
     watched_region_map: FxHashMap<usize, usize>,
     /// Resident RT slots currently bound in the heap (`Direct` vs `FeedbackCopy` re-evaluated per draw).
     resident_slots: Vec<CachedHeapResidentSlot>,
+    /// True when at least one entry in `resident_slots` carries `copy_extent.is_some()`.
+    has_crop_slots: bool,
     /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
     resident_candidates: Vec<CachedHeapCandidateSlot>,
     candidates_by_first_phys: FxHashMap<u64, Vec<usize>>,
@@ -9735,10 +9760,43 @@ fn match_candidate_against_snapshot(
         view_type: c.view_type,
         sampler,
         copy_extent,
+        crop_dirty: copy_extent.is_some(),
     }))
 }
 
 impl CachedBindlessHeapState {
+    #[inline]
+    fn refresh_has_crop_slots(&mut self) {
+        self.has_crop_slots = self.resident_slots.iter().any(|r| r.copy_extent.is_some());
+    }
+
+    #[inline]
+    fn mark_crop_dirty_for_ranges(&mut self, written: &[(u64, u64)]) {
+        if !self.has_crop_slots || written.is_empty() {
+            return;
+        }
+        for r in &mut self.resident_slots {
+            if r.copy_extent.is_some()
+                && !r.crop_dirty
+                && ranges_overlap(&r.surface_key.phys_ranges, written)
+            {
+                r.crop_dirty = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn mark_all_crop_dirty(&mut self) {
+        if !self.has_crop_slots {
+            return;
+        }
+        for r in &mut self.resident_slots {
+            if r.copy_extent.is_some() {
+                r.crop_dirty = true;
+            }
+        }
+    }
+
     fn check_cache(
         &mut self,
         header_pool: Maxwell3dDescriptorPool,
@@ -9749,6 +9807,7 @@ impl CachedBindlessHeapState {
         land_epoch: u64,
         snapshots: &[ResidentSurfaceSnapshot],
         active_write_ranges: &[(u64, u64)],
+        general_feedback: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> HeapCacheOutcome {
         if self.header_pool != header_pool
@@ -10206,12 +10265,14 @@ impl CachedBindlessHeapState {
             self.gmmu_gen = cur_gmmu_val;
             self.host_epoch = cur_host;
         }
+        let mut resident_slots_changed = false;
         if any_cand_changed
             || self.topology_epoch != topology_epoch
             || self.land_epoch != land_epoch
             || ((!self.all_resident_dirty || self.skipped_stale_resident)
                 && self.mirror_epoch != mirror_epoch)
         {
+            resident_slots_changed = true;
             // Static TIC/TSC entries and watched textures are unchanged; re-resolve ONLY the
             // resident surface slots in O(resident_surfaces) instead of walking the full TIC pool.
             let mut new_resident_slots: Vec<CachedHeapResidentSlot> =
@@ -10283,18 +10344,63 @@ impl CachedBindlessHeapState {
                 });
             }
             self.resident_slots = new_resident_slots;
+            self.refresh_has_crop_slots();
             self.topology_epoch = topology_epoch;
             self.land_epoch = land_epoch;
             self.mirror_epoch = mirror_epoch;
             self.all_resident_dirty = new_all_resident_dirty;
             self.skipped_stale_resident = new_skipped_stale;
         }
+        if general_feedback
+            && !resident_slots_changed
+            && changed_tics.is_empty()
+            && changed_tscs.is_empty()
+        {
+            if !self.has_crop_slots {
+                return HeapCacheOutcome::HitNone;
+            }
+            // Only re-emit cropped resident slots whose backing surface was written since their
+            // last FeedbackCopy and is NOT currently an active render target (deferring the copy
+            // until the pass writing that surface finishes).
+            let mut crop_bindings: Vec<ResidentTexBinding> = Vec::new();
+            for r in &mut self.resident_slots {
+                if r.copy_extent.is_some() {
+                    if ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges) {
+                        r.crop_dirty = true;
+                    } else if r.crop_dirty {
+                        r.crop_dirty = false;
+                        crop_bindings.push(ResidentTexBinding {
+                            stage: ShaderStage::Fragment,
+                            slot: r.slot,
+                            sampler: r.sampler,
+                            source: ResidentTexSource::FeedbackCopy {
+                                handle: r.handle,
+                                surface_key: r.surface_key.clone(),
+                                vk_format: r.vk_format,
+                                aspect: r.aspect,
+                                swizzle: r.swizzle,
+                                copy_extent: r.copy_extent,
+                            },
+                            view_type: r.view_type,
+                        });
+                    }
+                }
+            }
+            if crop_bindings.is_empty() {
+                return HeapCacheOutcome::HitNone;
+            }
+            return HeapCacheOutcome::HitResidentOnly(crop_bindings);
+        }
         let bindings: Vec<ResidentTexBinding> = self
             .resident_slots
-            .iter()
+            .iter_mut()
             .map(|r| {
-                let is_feedback =
+                let overlaps_active =
                     ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges);
+                if r.copy_extent.is_some() {
+                    r.crop_dirty = overlaps_active;
+                }
+                let is_feedback = !general_feedback && overlaps_active;
                 let source = if is_feedback || r.copy_extent.is_some() {
                     ResidentTexSource::FeedbackCopy {
                         handle: r.handle,
@@ -11916,6 +12022,12 @@ impl VkMaxwell3dSink {
         })
     }
 
+    #[inline]
+    fn use_general_resident_layout(&self) -> bool {
+        self.config.residency_mode == GpuResidencyMode::Resident
+            && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General
+    }
+
     fn ensure_worker_flushed(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         self.flush_pending_async_msgs()?;
         self.ensure_worker()
@@ -12922,6 +13034,9 @@ impl VkMaxwell3dSink {
         }
         if any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            if let Some(ref mut heap) = self.cached_bindless_heap {
+                heap.mark_all_crop_dirty();
+            }
         }
         if let Some(ref out) = out_opt
             && !out.newly_dirty_surfaces.is_empty()
@@ -13428,6 +13543,9 @@ impl VkMaxwell3dSink {
             self.send_async_worker_msg(WorkerMsg::ResidentBlit2dAsync { req })?;
             self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            if let Some(ref mut heap) = self.cached_bindless_heap {
+                heap.mark_crop_dirty_for_ranges(&dst_phys);
+            }
             Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
             return Ok(true);
         }
@@ -13460,6 +13578,9 @@ impl VkMaxwell3dSink {
         };
         self.resident_2d_blits.fetch_add(1, Ordering::Relaxed);
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+        if let Some(ref mut heap) = self.cached_bindless_heap {
+            heap.mark_crop_dirty_for_ranges(&dst_phys);
+        }
         Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rblit_w);
         Vk3dPerfAtomics::add_ns(&self.perf.rblit_ns, t_rblit);
         if newly_dirty {
@@ -20673,6 +20794,14 @@ impl VkMaxwell3dSink {
                 zeta: zeta_req,
             })?;
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            if let Some(ref mut heap) = self.cached_bindless_heap {
+                if let Some(ref phys) = color_phys {
+                    heap.mark_crop_dirty_for_ranges(phys);
+                }
+                if let Some(ref phys) = zeta_phys {
+                    heap.mark_crop_dirty_for_ranges(phys);
+                }
+            }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
             return Ok(());
         }
@@ -20691,6 +20820,14 @@ impl VkMaxwell3dSink {
         let t_rclear_w = self.perf.start_timer();
         let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+        if let Some(ref mut heap) = self.cached_bindless_heap {
+            if let Some(ref phys) = color_phys {
+                heap.mark_crop_dirty_for_ranges(phys);
+            }
+            if let Some(ref phys) = zeta_phys {
+                heap.mark_crop_dirty_for_ranges(phys);
+            }
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
         Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
@@ -21420,6 +21557,8 @@ impl VkMaxwell3dSink {
         let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
         let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
         let cur_land_epoch = self.land_epoch.load(Ordering::Acquire);
+        let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
+            && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
         let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
             | fs_tr.resources.bindless_heap_bindings)
             != 0
@@ -21435,10 +21574,17 @@ impl VkMaxwell3dSink {
                     cur_land_epoch,
                     &snapshots,
                     &active_write_ranges,
+                    general_feedback,
                     bus,
                 ),
                 None => HeapCacheOutcome::Miss(HeapMissReason::Other),
             };
+            if general_feedback {
+                // Direct (non-bindless) textures already resolved with the real `active_write_ranges`;
+                // bindless heap slots keep `VK_IMAGE_LAYOUT_GENERAL` and only use `FeedbackCopy`
+                // for cropped extents (`needs_crop_copy`), never for overlapping active RTs.
+                res_tex_ctx.active_write_ranges = &[];
+            }
             match outcome {
                 HeapCacheOutcome::HitNone => {
                     self.perf.heap_hits.fetch_add(1, Ordering::Relaxed);
@@ -21846,8 +21992,10 @@ impl VkMaxwell3dSink {
                                 view_type: r.view_type,
                                 sampler: r.sampler,
                                 copy_extent,
+                                crop_dirty: copy_extent.is_some(),
                             });
                         }
+                        cached.refresh_has_crop_slots();
                         patch_resident.extend(newly_bound_res);
                         if tic_pool_changed {
                             for &cleared_slot in &cleared_tics {
@@ -22162,7 +22310,7 @@ impl VkMaxwell3dSink {
                             }
                         }
                         if all_trackable {
-                            let resident_slots = fetch
+                            let resident_slots: Vec<CachedHeapResidentSlot> = fetch
                                 .resident
                                 .iter()
                                 .filter_map(|r| {
@@ -22211,6 +22359,7 @@ impl VkMaxwell3dSink {
                                         view_type: r.view_type,
                                         sampler: r.sampler,
                                         copy_extent,
+                                        crop_dirty: copy_extent.is_some(),
                                     })
                                 })
                                 .collect();
@@ -22280,6 +22429,9 @@ impl VkMaxwell3dSink {
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
+                            let has_crop_slots = resident_slots
+                                .iter()
+                                .any(|r: &CachedHeapResidentSlot| r.copy_extent.is_some());
                             self.cached_bindless_heap = Some(CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
@@ -22303,6 +22455,7 @@ impl VkMaxwell3dSink {
                                 watched_regions,
                                 watched_region_map,
                                 resident_slots,
+                                has_crop_slots,
                                 resident_candidates,
                                 candidates_by_first_phys,
                                 tic_words: fetch.tic_words.clone(),
@@ -22907,6 +23060,14 @@ impl VkMaxwell3dSink {
         let has_any_resident_write =
             !rt_keys.is_empty() || zeta_key_info.is_some() || !writable_rsi_phys.is_empty();
         self.scratch_active_write_ranges = active_write_ranges;
+        if has_any_resident_write
+            && let Some(ref mut heap) = self.cached_bindless_heap
+        {
+            heap.mark_crop_dirty_for_ranges(&self.scratch_active_write_ranges);
+            for phys in &writable_rsi_phys {
+                heap.mark_crop_dirty_for_ranges(phys);
+            }
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
         if !is_verify
             && fetched_ssbos.writebacks.is_empty()
@@ -23283,6 +23444,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             return self.resident_clear(cmd, bus);
         }
         self.exact_clear(cmd, bus)
+    }
+
+    fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {
+        if self.use_general_resident_layout() && self.worker.is_some() {
+            self.send_async_worker_msg(WorkerMsg::GraphicsBarrier)?;
+        }
+        Ok(())
     }
 
     #[expect(

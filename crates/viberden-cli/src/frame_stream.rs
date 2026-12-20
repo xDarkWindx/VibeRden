@@ -48,6 +48,8 @@ pub(crate) const FRAME_WRITE_BUDGET: Duration = Duration::from_millis(25);
 pub(crate) const PIXEL_FORMAT_RGBA8888: u32 = 1;
 /// Android/HOS pixel format: `RGBX_8888` (`2`).
 pub(crate) const PIXEL_FORMAT_RGBX8888: u32 = 2;
+/// Android/HOS pixel format: `RGB_565` (`4`, used by `libnx` console framebuffers).
+pub(crate) const PIXEL_FORMAT_RGB565: u32 = 4;
 /// Android/HOS pixel format: `BGRA_8888` (`5`).
 pub(crate) const PIXEL_FORMAT_BGRA8888: u32 = 5;
 /// Android/HOS pixel format: `RGBA_1010102` (`43`, Switch 2 HDR / 10-bit swapchain).
@@ -116,8 +118,21 @@ const fn effective_pixel_format(info: PresentedFrameInfo) -> Option<u32> {
     match raw {
         PIXEL_FORMAT_RGBA8888
         | PIXEL_FORMAT_RGBX8888
+        | PIXEL_FORMAT_RGB565
         | PIXEL_FORMAT_BGRA8888
         | PIXEL_FORMAT_RGBA1010102 => Some(raw),
+        _ => None,
+    }
+}
+
+#[must_use]
+const fn pixel_format_bpp(pixel_format: u32) -> Option<u32> {
+    match pixel_format {
+        PIXEL_FORMAT_RGB565 => Some(2),
+        PIXEL_FORMAT_RGBA8888
+        | PIXEL_FORMAT_RGBX8888
+        | PIXEL_FORMAT_BGRA8888
+        | PIXEL_FORMAT_RGBA1010102 => Some(4),
         _ => None,
     }
 }
@@ -153,12 +168,13 @@ pub(crate) fn presented_frame_tiled_size(info: PresentedFrameInfo) -> Option<usi
     {
         return None;
     }
-    let _ = effective_pixel_format(info)?;
+    let fmt = effective_pixel_format(info)?;
+    let bpp = pixel_format_bpp(fmt)?;
     if (info.transform & !TRANSFORM_SUPPORTED_MASK) != 0 {
         return None;
     }
     let _ = validate_crop_rect(info.width, info.height, info.crop)?;
-    let stride_bytes = info.stride.checked_mul(4)?;
+    let stride_bytes = info.stride.checked_mul(bpp)?;
     let footprint = block_linear_footprint_bytes(
         stride_bytes,
         info.height,
@@ -192,18 +208,12 @@ pub(crate) fn normalize_linear_to_rgba8_into(
     {
         return None;
     }
-    if !matches!(
-        pixel_format,
-        PIXEL_FORMAT_RGBA8888
-            | PIXEL_FORMAT_RGBX8888
-            | PIXEL_FORMAT_BGRA8888
-            | PIXEL_FORMAT_RGBA1010102
-    ) {
-        return None;
-    }
+    let src_bpp = usize::try_from(pixel_format_bpp(pixel_format)?).ok()?;
     let width_usize = usize::try_from(width).ok()?;
     let height_usize = usize::try_from(height).ok()?;
-    let expected_in = width_usize.checked_mul(height_usize)?.checked_mul(4)?;
+    let expected_in = width_usize
+        .checked_mul(height_usize)?
+        .checked_mul(src_bpp)?;
     if linear.len() < expected_in {
         return None;
     }
@@ -216,6 +226,7 @@ pub(crate) fn normalize_linear_to_rgba8_into(
     let flip_h = (transform & TRANSFORM_FLIP_H) != 0;
     let flip_v = (transform & TRANSFORM_FLIP_V) != 0;
     let row_bytes = out_width.checked_mul(4)?;
+    let src_row_bytes = out_width.checked_mul(src_bpp)?;
     for (dst_y, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
         let rel_y = if flip_v {
             out_height.checked_sub(1)?.checked_sub(dst_y)?
@@ -226,8 +237,26 @@ pub(crate) fn normalize_linear_to_rgba8_into(
             .checked_add(rel_y)?
             .checked_mul(width_usize)?
             .checked_add(crop_x)?
-            .checked_mul(4)?;
-        let src_row = linear.get(src_off..src_off.checked_add(row_bytes)?)?;
+            .checked_mul(src_bpp)?;
+        let src_row = linear.get(src_off..src_off.checked_add(src_row_bytes)?)?;
+        if pixel_format == PIXEL_FORMAT_RGB565 {
+            let (pixels, _) = dst_row.as_chunks_mut::<4>();
+            let (src_pxs, _) = src_row.as_chunks::<2>();
+            for (dst_px, &[lo, hi]) in pixels.iter_mut().zip(src_pxs.iter()) {
+                let raw = u16::from_le_bytes([lo, hi]);
+                let [r5, _] = (raw.wrapping_shr(11) & 0x1F).to_le_bytes();
+                let [g6, _] = (raw.wrapping_shr(5) & 0x3F).to_le_bytes();
+                let [b5, _] = (raw & 0x1F).to_le_bytes();
+                let r = r5.wrapping_shl(3) | r5.wrapping_shr(2);
+                let g = g6.wrapping_shl(2) | g6.wrapping_shr(4);
+                let b = b5.wrapping_shl(3) | b5.wrapping_shr(2);
+                *dst_px = [r, g, b, 0xFF];
+            }
+            if flip_h {
+                pixels.reverse();
+            }
+            continue;
+        }
         dst_row.copy_from_slice(src_row);
         let (pixels, _) = dst_row.as_chunks_mut::<4>();
         if flip_h {
@@ -313,8 +342,9 @@ pub(crate) fn decode_presented_rgba8_with_gob_swap_into(
         return None;
     }
     let pixel_format = effective_pixel_format(info)?;
-    let width_bytes = info.width.checked_mul(4)?;
-    let stride_bytes = info.stride.checked_mul(4)?;
+    let bpp = pixel_format_bpp(pixel_format)?;
+    let width_bytes = info.width.checked_mul(bpp)?;
+    let stride_bytes = info.stride.checked_mul(bpp)?;
     let linear_len = usize::try_from(width_bytes)
         .ok()?
         .checked_mul(usize::try_from(info.height).ok()?)?;

@@ -3565,12 +3565,21 @@ impl Maxwell3dDrawSink for SharedMaxwell3dSink<'_> {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
+        self.draw_with_state_epoch(cmd, 0, bus)
+    }
+
+    fn draw_with_state_epoch(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        state_epoch: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
         let t0 = self.timing_enabled.then(Instant::now);
         let res = self
             .sink
             .try_borrow_mut()
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_sink_reentrant_borrow"))?
-            .draw(cmd, bus);
+            .draw_with_state_epoch(cmd, state_epoch, bus);
         if let Some(t) = t0 {
             let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
             self.sink3d_ns = self.sink3d_ns.saturating_add(ns);

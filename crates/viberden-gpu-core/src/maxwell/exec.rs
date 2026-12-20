@@ -1397,9 +1397,20 @@ fn offset_signed_va(base: GpuVAddr, pitch: i32, line: u32) -> Result<GpuVAddr, G
     Ok(GpuVAddr::new(raw))
 }
 
+#[derive(Debug)]
+struct CachedDrawSnap {
+    draw_state_gen: u64,
+    const_buffers_gen: u64,
+    ampere_mode: bool,
+    snap: Box<super::Maxwell3dDrawSnapshot>,
+}
+
+static NEXT_CHANNEL_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Pure Layer 1 synchronous software reference executor for a single Maxwell GPU channel.
 #[derive(Debug)]
 pub struct MaxwellChannelExecutor {
+    exec_id: u64,
     channel: ChannelHandle,
     limits: GpuExecLimits,
     puller: Puller,
@@ -1416,6 +1427,7 @@ pub struct MaxwellChannelExecutor {
     words_scratch: Vec<u32>,
     work_queue_scratch: VecDeque<QueuedWork>,
     work_ops_scratch: VecDeque<MaxwellOp>,
+    cached_draw_snap: Option<CachedDrawSnap>,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
     timing_enabled: bool,
 }
@@ -1444,7 +1456,9 @@ impl MaxwellChannelExecutor {
         let mut maxwell_compute = MaxwellComputeEngine::new();
         maxwell_compute.set_shared_turing_context(turing_ctx);
         maxwell_compute.set_shared_qmd_scheduler(qmd_sched);
+        let exec_id = NEXT_CHANNEL_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
+            exec_id,
             channel,
             limits,
             puller,
@@ -1459,6 +1473,7 @@ impl MaxwellChannelExecutor {
             words_scratch: Vec::new(),
             work_queue_scratch: VecDeque::new(),
             work_ops_scratch: VecDeque::new(),
+            cached_draw_snap: None,
             timing_enabled: true,
         })
     }
@@ -2449,10 +2464,58 @@ impl MaxwellChannelExecutor {
                 vertex_count,
                 mut state,
             } => {
+                let tag = self.maxwell_3d.in_flight_fast_draw_tag();
+                let state_epoch = tag.map_or(0, |(d_gen, _, _)| {
+                    if d_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
+                        self.exec_id.wrapping_shl(40) | d_gen
+                    } else {
+                        0
+                    }
+                });
+                if let Some((d_gen, cb_gen, amp)) = tag
+                    && let Some(ref mut cached) = self.cached_draw_snap
+                    && cached.draw_state_gen == d_gen
+                    && cached.ampere_mode == amp
+                {
+                    let snap = &mut cached.snap;
+                    snap.topology = state.topology;
+                    snap.vertex_first = first_vertex;
+                    snap.vertex_count = vertex_count;
+                    snap.index_buffer = None;
+                    snap.base_vertex = state.base_vertex;
+                    snap.base_instance = state.base_instance;
+                    snap.instance_count = state.instance_count;
+                    if cached.const_buffers_gen != cb_gen {
+                        snap.const_buffers = state.const_buffers;
+                        cached.const_buffers_gen = cb_gen;
+                    }
+                    if amp {
+                        match (
+                            snap.native_root_tables.as_deref_mut(),
+                            state.native_root_tables.as_deref(),
+                        ) {
+                            (Some(dst), Some(src)) => dst.sync_from(src),
+                            _ => snap.native_root_tables = state.native_root_tables.clone(),
+                        }
+                    }
+                    let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
+                    self.maxwell_3d.recycle_draw_state(state, true);
+                    return count_or_skip(done, sink, &mut stats.draws_3d);
+                }
                 let mut restored = false;
                 let done = build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut state)
                     .and_then(|snap| {
-                        let res = sink.draw(&snap, bus);
+                        let res = sink.draw_with_state_epoch(&snap, state_epoch, bus);
+                        if res.is_ok()
+                            && let Some((d_gen, cb_gen, amp)) = tag
+                        {
+                            self.cached_draw_snap = Some(CachedDrawSnap {
+                                draw_state_gen: d_gen,
+                                const_buffers_gen: cb_gen,
+                                ampere_mode: amp,
+                                snap: Box::new(snap.clone()),
+                            });
+                        }
                         restore_draw_state_scratch(&mut state, snap);
                         restored = true;
                         res
@@ -2467,6 +2530,52 @@ impl MaxwellChannelExecutor {
                 index_buffer,
                 mut state,
             } => {
+                let tag = self.maxwell_3d.in_flight_fast_draw_tag();
+                let state_epoch = tag.map_or(0, |(d_gen, _, _)| {
+                    if d_gen < (1_u64 << 40) && self.exec_id < (1_u64 << 24) {
+                        self.exec_id.wrapping_shl(40) | d_gen
+                    } else {
+                        0
+                    }
+                });
+                if let Some((d_gen, cb_gen, amp)) = tag
+                    && let Some(ref mut cached) = self.cached_draw_snap
+                    && cached.draw_state_gen == d_gen
+                    && cached.ampere_mode == amp
+                {
+                    let limit = GpuVAddr::new(index_buffer.end_exclusive().get().wrapping_sub(1));
+                    let snap = &mut cached.snap;
+                    snap.topology = state.topology;
+                    snap.vertex_first = 0;
+                    snap.vertex_count = 0;
+                    snap.index_buffer = Some(super::Maxwell3dIndexBufferSnapshot {
+                        gpu_va: index_buffer.gpu_va(),
+                        limit,
+                        format_bytes: index_format_bytes,
+                        first: first_index,
+                        count: index_count,
+                        range: index_buffer,
+                    });
+                    snap.base_vertex = state.base_vertex;
+                    snap.base_instance = state.base_instance;
+                    snap.instance_count = state.instance_count;
+                    if cached.const_buffers_gen != cb_gen {
+                        snap.const_buffers = state.const_buffers;
+                        cached.const_buffers_gen = cb_gen;
+                    }
+                    if amp {
+                        match (
+                            snap.native_root_tables.as_deref_mut(),
+                            state.native_root_tables.as_deref(),
+                        ) {
+                            (Some(dst), Some(src)) => dst.sync_from(src),
+                            _ => snap.native_root_tables = state.native_root_tables.clone(),
+                        }
+                    }
+                    let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
+                    self.maxwell_3d.recycle_draw_state(state, true);
+                    return count_or_skip(done, sink, &mut stats.draws_3d);
+                }
                 let mut restored = false;
                 let done = build_draw_indexed_snapshot_into(
                     first_index,
@@ -2476,7 +2585,17 @@ impl MaxwellChannelExecutor {
                     &mut state,
                 )
                 .and_then(|snap| {
-                    let res = sink.draw(&snap, bus);
+                    let res = sink.draw_with_state_epoch(&snap, state_epoch, bus);
+                    if res.is_ok()
+                        && let Some((d_gen, cb_gen, amp)) = tag
+                    {
+                        self.cached_draw_snap = Some(CachedDrawSnap {
+                            draw_state_gen: d_gen,
+                            const_buffers_gen: cb_gen,
+                            ampere_mode: amp,
+                            snap: Box::new(snap.clone()),
+                        });
+                    }
                     restore_draw_state_scratch(&mut state, snap);
                     restored = true;
                     res

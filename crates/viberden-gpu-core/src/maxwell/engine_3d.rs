@@ -1802,6 +1802,11 @@ impl Maxwell3dEngine {
         self.call_method_with_bus(pos, channel, dispatch, None, out)
     }
 
+    #[inline]
+    pub(crate) const fn in_flight_fast_draw_tag(&self) -> Option<(u64, u64, bool)> {
+        self.in_flight_fast_draw
+    }
+
     pub(crate) fn recycle_draw_state(
         &mut self,
         mut state: Box<Maxwell3dDrawState>,

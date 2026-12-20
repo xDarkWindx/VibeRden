@@ -43,6 +43,18 @@ pub trait Maxwell3dDrawSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError>;
 
+    /// Executes a draw like [`Self::draw`], optionally supplying a process-unique monotonic
+    /// `state_epoch` (`0` = uncached) that remains unchanged while all non-volatile Maxwell 3D
+    /// draw-state registers are unchanged.
+    fn draw_with_state_epoch(
+        &mut self,
+        cmd: &Maxwell3dDrawSnapshot,
+        _state_epoch: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.draw(cmd, bus)
+    }
+
     /// Called when this operation failed. Returning `true` means the failure was recorded and only
     /// this operation is lost; the default `false` rejects the rest of the submission.
     fn skip_failed(&mut self, _err: &GpuExecError) -> bool {

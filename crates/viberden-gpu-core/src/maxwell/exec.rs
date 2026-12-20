@@ -460,6 +460,16 @@ pub trait GpuMemoryBus {
         false
     }
 
+    /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends their
+    /// indices to `out_dirty_indices`. Returns `false` when unsupported.
+    fn refresh_dirty_gpu_page_epochs(
+        &self,
+        _stamps: &mut [(PageIndex, ContentEpoch)],
+        _out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        false
+    }
+
     /// Resolves `[gpu_va, gpu_va + len)` into ordered non-empty physical `(paddr, len)` intervals.
     fn resolve_gpu_physical_ranges(
         &self,

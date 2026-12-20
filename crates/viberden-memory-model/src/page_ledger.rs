@@ -1410,6 +1410,49 @@ impl PageLedger {
         }
     }
 
+    /// Compares each `(page, expected_epoch)` in `stamps` against the current ledger epoch,
+    /// updating changed entries in place and appending their indices to `out_dirty_indices`.
+    pub fn refresh_dirty_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) {
+        let mut cached_raw_chunk = u64::MAX;
+        let mut cached_chunk: Option<&[PageRecord]> = None;
+        for (idx, (page, expected_epoch)) in stamps.iter_mut().enumerate() {
+            let p = page.get();
+            if p >= self.total_guest_pages {
+                out_dirty_indices.push(idx);
+                continue;
+            }
+            let raw_chunk = p / CHUNK_PAGES_U64;
+            if raw_chunk != cached_raw_chunk {
+                cached_raw_chunk = raw_chunk;
+                cached_chunk = usize::try_from(raw_chunk)
+                    .ok()
+                    .and_then(|cidx| self.chunks.get(cidx))
+                    .and_then(Option::as_deref);
+            }
+            let (cur_epoch, producer_blocked) = if let Some(chunk) = cached_chunk {
+                let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
+                chunk.get(in_chunk).map_or((ContentEpoch::ZERO, false), |rec| {
+                    (
+                        rec.content_epoch,
+                        rec.has_any_producer() || rec.protection_state.is_producer_or_landing(),
+                    )
+                })
+            } else {
+                (ContentEpoch::ZERO, false)
+            };
+            if producer_blocked || cur_epoch != *expected_epoch {
+                if !producer_blocked {
+                    *expected_epoch = cur_epoch;
+                }
+                out_dirty_indices.push(idx);
+            }
+        }
+    }
+
     /// Validates that `[paddr, paddr + len)` is non-empty, non-overflowing, and within ledger
     /// bounds without touching chunk storage or copying page metadata.
     pub fn validate_physical_range(

@@ -1750,6 +1750,22 @@ impl<T, L> HostMemory<T, L> {
         true
     }
 
+    /// Updates changed `(PageIndex, ContentEpoch)` entries in `stamps` in place and appends
+    /// their indices to `out_dirty_indices`.
+    pub fn refresh_dirty_physical_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        let Ok(state) = self.lock_gate() else {
+            return false;
+        };
+        state
+            .ledger
+            .refresh_dirty_page_epochs(stamps, out_dirty_indices);
+        true
+    }
+
     /// Returns a lock-free snapshot of all [`HostMemoryCounters`].
     #[must_use]
     pub fn counters(&self) -> HostMemoryCounters {

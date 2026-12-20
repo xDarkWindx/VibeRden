@@ -2946,6 +2946,19 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .find_dirty_physical_pages(stamps, out_dirty_pages)
     }
 
+    fn refresh_dirty_gpu_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        let Some(primary) = self.guards.first() else {
+            return false;
+        };
+        primary
+            .host()
+            .refresh_dirty_physical_page_epochs(stamps, out_dirty_indices)
+    }
+
     fn resolve_gpu_physical_ranges(
         &self,
         gpu_va: GpuVAddr,
@@ -3275,6 +3288,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         out_dirty_pages: &mut Vec<PageIndex>,
     ) -> bool {
         self.inner.find_dirty_gpu_pages(stamps, out_dirty_pages)
+    }
+
+    fn refresh_dirty_gpu_page_epochs(
+        &self,
+        stamps: &mut [(PageIndex, ContentEpoch)],
+        out_dirty_indices: &mut Vec<usize>,
+    ) -> bool {
+        self.inner
+            .refresh_dirty_gpu_page_epochs(stamps, out_dirty_indices)
     }
 
     fn resolve_gpu_physical_ranges(

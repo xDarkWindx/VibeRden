@@ -21089,7 +21089,7 @@ impl VkMaxwell3dSink {
         let heap_preload_tx = (self.config.residency_mode == GpuResidencyMode::Resident
             && (vs_tr.resources.bindless_heap_bindings | fs_tr.resources.bindless_heap_bindings)
                 != 0)
-            .then(|| self.ensure_worker_flushed().ok().cloned())
+            .then(|| self.ensure_worker().ok().cloned())
             .flatten();
         let land_handle = &self.cached_land_handle;
         let snapshot_first_phys = if self.cached_mirror_epoch != 0
@@ -22011,6 +22011,9 @@ impl VkMaxwell3dSink {
                         // Fall back to full bindless heap rebuild.
                         self.cached_bindless_heap = None;
                         self.perf.heap_misses_tic.fetch_add(1, Ordering::Relaxed);
+                        if let Some(ref tx) = heap_preload_tx {
+                            self.pending_async.flush_with_tx(tx)?;
+                        }
                         let fetch = fetch_bindless_heap(
                             cmd.tic_pool,
                             cmd.tsc_pool,
@@ -22106,6 +22109,9 @@ impl VkMaxwell3dSink {
                     } else {
                         (Some(0), Arc::from([]))
                     };
+                    if let Some(ref tx) = heap_preload_tx {
+                        self.pending_async.flush_with_tx(tx)?;
+                    }
                     let fetch = fetch_bindless_heap(
                         cmd.tic_pool,
                         cmd.tsc_pool,

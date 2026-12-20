@@ -270,6 +270,16 @@ pub trait GpuMemoryBus {
     /// Writes `src` bytes starting at `gpu_va`.
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError>;
 
+    /// Writes multiple `(gpu_va, src)` buffers in order. Implementations may batch coherence-gate
+    /// locking and write-epoch updates across non-overlapping runs while preserving exact write
+    /// semantics.
+    fn write_gpu_batch(&mut self, writes: &[(GpuVAddr, &[u8])]) -> Result<(), GpuExecError> {
+        for &(gpu_va, src) in writes {
+            self.write_gpu(gpu_va, src)?;
+        }
+        Ok(())
+    }
+
     /// Reads like [`Self::read_gpu`], but GPU pages that are not mapped read as zero instead of
     /// failing, as the GPU memory manager does for unmapped VA (Vibeden `ReadBlockImpl`).
     ///
@@ -634,21 +644,68 @@ pub struct SubmitStats {
     pub mcomp_ns: u64,
 }
 
-/// Work a channel holds behind an unmet semaphore acquire, in guest order.
-#[derive(Default)]
+const MAX_PENDING_CBUF_RUNS: usize = 64;
+const MAX_PENDING_CBUF_BYTES: usize = 65_536;
+
+/// Batched inline `CONST_BUFFER_DATA` writes accumulated across non-memory register updates and
+/// macros before flushing in one `write_gpu_batch` call at draw/memory-read boundaries.
+#[derive(Debug, Default)]
 struct PendingCbufWrite {
-    base_va: u64,
+    /// Non-overlapping `(gpu_va, byte_offset_in_bytes, byte_len)` runs in push order.
+    runs: Vec<(u64, usize, usize)>,
     bytes: Vec<u8>,
 }
 
 impl PendingCbufWrite {
-    fn flush(&mut self, bus: &mut dyn GpuMemoryBus) -> Result<(), GpuExecError> {
-        if !self.bytes.is_empty() {
-            let res = bus.write_gpu(GpuVAddr::new(self.base_va), &self.bytes);
-            self.bytes.clear();
-            res?;
+    fn clear(&mut self) {
+        self.runs.clear();
+        self.bytes.clear();
+    }
+
+    fn overlaps_prefix(&self, count: usize, start_va: u64, end_va: u64) -> bool {
+        let Some(slice) = self.runs.get(..count) else {
+            return true;
+        };
+        for &(va, _, len) in slice {
+            let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+            let run_end = va.saturating_add(len_u64);
+            if start_va < run_end && va < end_va {
+                return true;
+            }
         }
-        Ok(())
+        false
+    }
+
+    fn flush(&mut self, bus: &mut dyn GpuMemoryBus) -> Result<(), GpuExecError> {
+        let count = self.runs.len();
+        if count == 0 {
+            self.bytes.clear();
+            return Ok(());
+        }
+        let res = if count == 1 {
+            if let Some(&(va, off, len)) = self.runs.first()
+                && let Some(slice) = self.bytes.get(off..off.saturating_add(len))
+            {
+                bus.write_gpu(GpuVAddr::new(va), slice)
+            } else {
+                Ok(())
+            }
+        } else {
+            let mut batch = [(GpuVAddr::new(0), &[][..]); MAX_PENDING_CBUF_RUNS];
+            let mut n = 0_usize;
+            for &(va, off, len) in &self.runs {
+                if let Some(slice) = self.bytes.get(off..off.saturating_add(len))
+                    && let Some(slot) = batch.get_mut(n)
+                {
+                    *slot = (GpuVAddr::new(va), slice);
+                    n = n.saturating_add(1);
+                }
+            }
+            bus.write_gpu_batch(batch.get(..n).unwrap_or(&[]))
+        };
+        self.runs.clear();
+        self.bytes.clear();
+        res
     }
 
     fn push(
@@ -682,18 +739,7 @@ impl PendingCbufWrite {
                 gpu_va: base_addr,
                 len: ByteLen::new(4),
             })?;
-        let cur_len = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
-        if !self.bytes.is_empty()
-            && self.base_va.checked_add(cur_len) == Some(write_va)
-            && self.bytes.len() < 65_536
-        {
-            self.bytes.extend_from_slice(&word.to_le_bytes());
-            return Ok(());
-        }
-        self.flush(bus)?;
-        self.base_va = write_va;
-        self.bytes.extend_from_slice(&word.to_le_bytes());
-        Ok(())
+        self.push_words(GpuVAddr::new(write_va), &[word], bus)
     }
 
     fn push_words(
@@ -706,27 +752,113 @@ impl PendingCbufWrite {
             return Ok(());
         }
         let byte_len = words.len().saturating_mul(4);
-        let cur_len = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
-        if !self.bytes.is_empty()
-            && self.base_va.checked_add(cur_len) == Some(write_va.get())
-            && self.bytes.len().saturating_add(byte_len) <= 65_536
-        {
-            self.bytes.reserve(byte_len);
-            for &w in words {
-                self.bytes.extend_from_slice(&w.to_le_bytes());
+        let byte_len_u64 = u64::try_from(byte_len).unwrap_or(u64::MAX);
+        let start_va = write_va.get();
+        let Some(end_va) = start_va.checked_add(byte_len_u64) else {
+            self.flush(bus)?;
+            return Err(GpuExecError::UnmappedGpuVa {
+                gpu_va: write_va,
+                len: ByteLen::new(byte_len_u64),
+            });
+        };
+
+        // Fast path: extend contiguous tail run if it fits and does not overlap earlier runs.
+        if let Some(&(last_va, _, last_len)) = self.runs.last() {
+            let last_len_u64 = u64::try_from(last_len).unwrap_or(u64::MAX);
+            if last_va.checked_add(last_len_u64) == Some(start_va)
+                && self.bytes.len().saturating_add(byte_len) <= MAX_PENDING_CBUF_BYTES
+                && !self.overlaps_prefix(self.runs.len().saturating_sub(1), start_va, end_va)
+            {
+                self.bytes.reserve(byte_len);
+                for &w in words {
+                    self.bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                if let Some(last) = self.runs.last_mut() {
+                    last.2 = last.2.saturating_add(byte_len);
+                }
+                return Ok(());
             }
-            return Ok(());
         }
-        self.flush(bus)?;
-        self.base_va = write_va.get();
+
+        // Flush when batch is full or the new run overlaps any pending run.
+        if self.runs.len() >= MAX_PENDING_CBUF_RUNS
+            || self.bytes.len().saturating_add(byte_len) > MAX_PENDING_CBUF_BYTES
+            || (!self.runs.is_empty() && self.overlaps_prefix(self.runs.len(), start_va, end_va))
+        {
+            self.flush(bus)?;
+        }
+
+        let off = self.bytes.len();
         self.bytes.reserve(byte_len);
         for &w in words {
             self.bytes.extend_from_slice(&w.to_le_bytes());
         }
-        if self.bytes.len() >= 65_536 {
+        self.runs.push((start_va, off, byte_len));
+        if self.bytes.len() >= MAX_PENDING_CBUF_BYTES || self.runs.len() >= MAX_PENDING_CBUF_RUNS {
             self.flush(bus)?;
         }
         Ok(())
+    }
+}
+
+/// Bus wrapper passed into Maxwell 3D macro execution that flushes `PendingCbufWrite` lazily only
+/// when a macro actually touches GPU memory (e.g. `ConditionalRender` or MME64 DMA `op 7`),
+/// letting pure register/binding macros keep constant-buffer writes batched until the draw.
+struct LazyFlushMacroBus<'a> {
+    bus: &'a mut dyn GpuMemoryBus,
+    pending: &'a mut PendingCbufWrite,
+    flush_err: Option<GpuExecError>,
+}
+
+impl<'a> LazyFlushMacroBus<'a> {
+    fn new(bus: &'a mut dyn GpuMemoryBus, pending: &'a mut PendingCbufWrite) -> Self {
+        Self {
+            bus,
+            pending,
+            flush_err: None,
+        }
+    }
+
+    fn ensure_flushed(&mut self) -> Result<(), GpuExecError> {
+        if let Err(err) = self.pending.flush(self.bus) {
+            self.flush_err = Some(err);
+            return Err(GpuExecError::InvalidSurface("pending cbuf flush failed"));
+        }
+        Ok(())
+    }
+}
+
+impl GpuMemoryBus for LazyFlushMacroBus<'_> {
+    fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
+        self.ensure_flushed()?;
+        self.bus.read_gpu(gpu_va, dst)
+    }
+
+    fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
+        self.ensure_flushed()?;
+        self.bus.write_gpu(gpu_va, src)
+    }
+
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        self.ensure_flushed()?;
+        self.bus.read_gpu_zero_unmapped(gpu_va, dst)
+    }
+
+    fn dma_segment(&self, va: GpuVAddr, len: usize) -> Option<(usize, bool)> {
+        self.bus.dma_segment(va, len)
+    }
+
+    fn increment_syncpoint(&mut self, id: u32) -> Result<(), GpuExecError> {
+        self.ensure_flushed()?;
+        self.bus.increment_syncpoint(id)
+    }
+
+    fn timestamp_ns(&self) -> u64 {
+        self.bus.timestamp_ns()
     }
 }
 
@@ -1461,6 +1593,7 @@ pub struct MaxwellChannelExecutor {
     words_scratch: Vec<u32>,
     work_queue_scratch: VecDeque<QueuedWork>,
     work_ops_scratch: VecDeque<MaxwellOp>,
+    pending_cbuf_scratch: PendingCbufWrite,
     cached_draw_snap: Option<CachedDrawSnap>,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
     timing_enabled: bool,
@@ -1508,6 +1641,7 @@ impl MaxwellChannelExecutor {
             words_scratch: Vec::new(),
             work_queue_scratch: VecDeque::new(),
             work_ops_scratch: VecDeque::new(),
+            pending_cbuf_scratch: PendingCbufWrite::default(),
             cached_draw_snap: None,
             timing_enabled: true,
         })
@@ -1746,7 +1880,8 @@ impl MaxwellChannelExecutor {
         let mut words_scratch = std::mem::take(&mut self.words_scratch);
         words_scratch.clear();
         let mut puller = std::mem::replace(&mut self.puller, Puller::placeholder());
-        let mut pending_cbuf = PendingCbufWrite::default();
+        let mut pending_cbuf = std::mem::take(&mut self.pending_cbuf_scratch);
+        pending_cbuf.clear();
         let res = (|| -> Result<usize, GpuExecError> {
             loop {
                 if !work.ops.is_empty() {
@@ -1850,22 +1985,28 @@ impl MaxwellChannelExecutor {
                                             argument,
                                             is_last_call,
                                         } => {
-                                            if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
-                                            {
-                                                pending_cbuf.flush(bus)?;
-                                            }
                                             self.last_op_tag = "engine_3d_method";
                                             ops_3d.clear();
-                                            self.maxwell_3d.call_single_3d_fast(
-                                                pos,
-                                                channel,
-                                                class,
-                                                method,
-                                                argument,
-                                                is_last_call,
-                                                Some(bus),
-                                                &mut ops_3d,
-                                            )?;
+                                            let call_res = {
+                                                let mut lazy_bus =
+                                                    LazyFlushMacroBus::new(bus, &mut pending_cbuf);
+                                                let r = self.maxwell_3d.call_single_3d_fast(
+                                                    pos,
+                                                    channel,
+                                                    class,
+                                                    method,
+                                                    argument,
+                                                    is_last_call,
+                                                    Some(&mut lazy_bus),
+                                                    &mut ops_3d,
+                                                );
+                                                if let Some(err) = lazy_bus.flush_err {
+                                                    Err(err)
+                                                } else {
+                                                    r.map_err(GpuExecError::from)
+                                                }
+                                            };
+                                            call_res?;
                                             if !ops_3d.is_empty() {
                                                 self.drain_3d_ops(
                                                     &mut ops_3d,
@@ -1920,7 +2061,6 @@ impl MaxwellChannelExecutor {
                                             // Fast path 3: batched MME macro parameter burst.
                                             if method >= crate::maxwell3d_reg::MACRO_REGISTERS_START
                                             {
-                                                pending_cbuf.flush(bus)?;
                                                 self.last_op_tag = "engine_3d_method";
                                                 ops_3d.clear();
                                                 let last_ord = first_pos
@@ -1935,18 +2075,30 @@ impl MaxwellChannelExecutor {
                                                     first_pos.work_seq,
                                                     last_ord,
                                                 );
-                                                if self.maxwell_3d.call_macro_burst_fast(
-                                                    last_pos,
-                                                    channel,
-                                                    class,
-                                                    mode,
-                                                    method,
-                                                    incremented_once,
-                                                    ends_packet,
-                                                    words,
-                                                    Some(bus),
-                                                    &mut ops_3d,
-                                                )? {
+                                                let handled = {
+                                                    let mut lazy_bus = LazyFlushMacroBus::new(
+                                                        bus,
+                                                        &mut pending_cbuf,
+                                                    );
+                                                    let r = self.maxwell_3d.call_macro_burst_fast(
+                                                        last_pos,
+                                                        channel,
+                                                        class,
+                                                        mode,
+                                                        method,
+                                                        incremented_once,
+                                                        ends_packet,
+                                                        words,
+                                                        Some(&mut lazy_bus),
+                                                        &mut ops_3d,
+                                                    );
+                                                    if let Some(err) = lazy_bus.flush_err {
+                                                        Err(err)
+                                                    } else {
+                                                        r.map_err(GpuExecError::from)
+                                                    }
+                                                }?;
+                                                if handled {
                                                     if !ops_3d.is_empty() {
                                                         self.drain_3d_ops(
                                                             &mut ops_3d,
@@ -1973,22 +2125,27 @@ impl MaxwellChannelExecutor {
                                                     ),
                                                 );
                                                 let is_last = ends_packet && i == last_idx;
-                                                if cur_method
-                                                    >= crate::maxwell3d_reg::MACRO_REGISTERS_START
-                                                {
-                                                    pending_cbuf.flush(bus)?;
-                                                }
                                                 ops_3d.clear();
-                                                self.maxwell_3d.call_single_3d_fast(
-                                                    pos,
-                                                    channel,
-                                                    class,
-                                                    cur_method,
-                                                    w,
-                                                    is_last,
-                                                    Some(bus),
-                                                    &mut ops_3d,
-                                                )?;
+                                                {
+                                                    let mut lazy_bus = LazyFlushMacroBus::new(
+                                                        bus,
+                                                        &mut pending_cbuf,
+                                                    );
+                                                    let r = self.maxwell_3d.call_single_3d_fast(
+                                                        pos,
+                                                        channel,
+                                                        class,
+                                                        cur_method,
+                                                        w,
+                                                        is_last,
+                                                        Some(&mut lazy_bus),
+                                                        &mut ops_3d,
+                                                    );
+                                                    if let Some(err) = lazy_bus.flush_err {
+                                                        return Err(err);
+                                                    }
+                                                    r?;
+                                                }
                                                 if !ops_3d.is_empty() {
                                                     self.drain_3d_ops(
                                                         &mut ops_3d,
@@ -2105,6 +2262,8 @@ impl MaxwellChannelExecutor {
         self.single_op_scratch = single_op;
         words_scratch.clear();
         self.words_scratch = words_scratch;
+        pending_cbuf.clear();
+        self.pending_cbuf_scratch = pending_cbuf;
         res
     }
 
@@ -2323,52 +2482,24 @@ impl MaxwellChannelExecutor {
                     Ok(())
                 }
                 MaxwellEngineClass::Maxwell3d | MaxwellEngineClass::Ampere3d => {
-                    if dispatch.method >= crate::maxwell3d_reg::MACRO_REGISTERS_START {
-                        pending_cbuf.flush(bus)?;
-                    }
                     self.last_op_tag = "engine_3d_method";
                     ops_3d.clear();
-                    self.maxwell_3d.call_method_with_bus_fast(
-                        op.pos,
-                        op.channel,
-                        dispatch,
-                        Some(bus),
-                        ops_3d,
-                    )?;
-                    if !ops_3d.is_empty() {
-                        for op_3d in ops_3d.drain(..) {
-                            if let Maxwell3dOpKind::ConstBufferUpdate {
-                                base_addr,
-                                size,
-                                offset,
-                                word,
-                            } = op_3d.kind
-                            {
-                                self.last_op_tag = "3d_cbuf_update";
-                                pending_cbuf.push(base_addr, size, offset, word, bus)?;
-                                stats.cbuf_updates = stats.cbuf_updates.saturating_add(1);
-                                continue;
-                            }
-                            pending_cbuf.flush(bus)?;
-                            self.last_op_tag = match &op_3d.kind {
-                                Maxwell3dOpKind::InlineUpload(_) => "3d_inline_upload",
-                                Maxwell3dOpKind::ConstBufferUpdate { .. } => "3d_cbuf_update",
-                                Maxwell3dOpKind::Syncpoint { .. } => "3d_syncpoint",
-                                Maxwell3dOpKind::SemaphoreReport { .. } => "3d_semaphore_report",
-                                Maxwell3dOpKind::Barrier { .. } => "3d_barrier",
-                                Maxwell3dOpKind::ClearSurface { .. } => "3d_clear",
-                                Maxwell3dOpKind::DrawArrays { .. } => "3d_draw_arrays",
-                                Maxwell3dOpKind::DrawIndexed { .. } => "3d_draw_indexed",
-                            };
-                            let t_3o = self.timing_enabled.then(std::time::Instant::now);
-                            let res = self.execute_3d_op(op_3d, bus, sinks.sink_3d, stats);
-                            if let Some(t) = t_3o {
-                                stats.m3d_op_ns = stats.m3d_op_ns.saturating_add(
-                                    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
-                                );
-                            }
-                            res?;
+                    {
+                        let mut lazy_bus = LazyFlushMacroBus::new(bus, pending_cbuf);
+                        let r = self.maxwell_3d.call_method_with_bus_fast(
+                            op.pos,
+                            op.channel,
+                            dispatch,
+                            Some(&mut lazy_bus),
+                            ops_3d,
+                        );
+                        if let Some(err) = lazy_bus.flush_err {
+                            return Err(err);
                         }
+                        r?;
+                    }
+                    if !ops_3d.is_empty() {
+                        self.drain_3d_ops(ops_3d, pending_cbuf, bus, sinks.sink_3d, stats)?;
                     }
                     Ok(())
                 }

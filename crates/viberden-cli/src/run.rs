@@ -2538,6 +2538,102 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         Ok(zeroed)
     }
 
+    fn write_gpu_batch(&mut self, writes: &[(GpuVAddr, &[u8])]) -> Result<(), GpuExecError> {
+        const MAX_BATCH: usize = 64;
+        if writes.len() <= 1 {
+            for &(gpu_va, src) in writes {
+                self.write_gpu(gpu_va, src)?;
+            }
+            return Ok(());
+        }
+        if self.guards.len() == 1 && writes.len() <= MAX_BATCH {
+            let shim_va = self.as_space.syncpoint_shim_va();
+            let mut phys_writes = [(GuestPAddr::new(0), &[][..]); MAX_BATCH];
+            let mut phys_ranges = [(0_u64, 0_u64); MAX_BATCH];
+            let mut n = 0_usize;
+            let mut common_host_inval: Option<u64> = None;
+            let mut fast_ok = true;
+            {
+                let scratch = self.scratch.get_mut();
+                for &(gpu_va, src) in writes {
+                    if src.is_empty() {
+                        continue;
+                    }
+                    if src.len() == 4
+                        && let Some(shim) = shim_va
+                        && gpu_va.get() >= shim
+                        && gpu_va.get().wrapping_sub(shim).trailing_zeros() >= 2
+                    {
+                        fast_ok = false;
+                        break;
+                    }
+                    let Ok(len_u64) = u64::try_from(src.len()) else {
+                        fast_ok = false;
+                        break;
+                    };
+                    let Some((phys_start, _, true, host_inval)) = lookup_or_fill_span_tlb(
+                        &self.guards,
+                        self.as_space,
+                        gpu_va.get(),
+                        len_u64,
+                        &mut scratch.span,
+                    ) else {
+                        fast_ok = false;
+                        break;
+                    };
+                    match common_host_inval {
+                        None => common_host_inval = Some(host_inval),
+                        Some(prev) if prev == host_inval => {}
+                        _ => {
+                            fast_ok = false;
+                            break;
+                        }
+                    }
+                    if let (Some(pw), Some(pr)) =
+                        (phys_writes.get_mut(n), phys_ranges.get_mut(n))
+                    {
+                        *pw = (GuestPAddr::new(phys_start), src);
+                        *pr = (phys_start, len_u64);
+                        n = n.saturating_add(1);
+                    } else {
+                        fast_ok = false;
+                        break;
+                    }
+                }
+            }
+            if fast_ok {
+                if n == 0 {
+                    return Ok(());
+                }
+                if let (Some(host_inval), Some(pr_slice), Some(pw_slice)) = (
+                    common_host_inval,
+                    phys_ranges.get(..n),
+                    phys_writes.get(..n),
+                ) {
+                    let needs_land = self.land_handle.as_ref().is_some_and(|h| {
+                        (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(pr_slice))
+                            || (h.dirty_ssbo_count() > 0
+                                && h.overlaps_dirty_ssbo_phys_ranges(pr_slice))
+                    });
+                    if !needs_land
+                        && let Some(primary) = self.guards.first()
+                        && let Ok(true) = primary.try_write_physical_gpu_inline_batch(
+                            pw_slice,
+                            true,
+                            || primary.host().translator().invalidation_epoch() == host_inval,
+                        )
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        for &(gpu_va, src) in writes {
+            self.write_gpu(gpu_va, src)?;
+        }
+        Ok(())
+    }
+
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         if src.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
@@ -3166,6 +3262,14 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
             }
         }
         Ok(zeroed)
+    }
+
+    fn write_gpu_batch(&mut self, writes: &[(GpuVAddr, &[u8])]) -> Result<(), GpuExecError> {
+        self.inner.write_gpu_batch(writes)?;
+        for &(gpu_va, src) in writes {
+            self.sync_gpu_access(gpu_va, src, true);
+        }
+        Ok(())
     }
 
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {

@@ -575,7 +575,7 @@ fn build_draw_snapshot_common(
         topology: state.topology,
         vertex_first,
         vertex_count,
-        instance_count: 1,
+        instance_count: state.instance_count,
         base_vertex: state.base_vertex,
         base_instance: state.base_instance,
         cull_test_enable: state.cull_test_enable,

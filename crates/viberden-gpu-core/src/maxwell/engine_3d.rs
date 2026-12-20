@@ -1290,6 +1290,8 @@ pub struct Maxwell3dDrawState {
     pub base_vertex: i32,
     /// Unsigned base instance offset (`GLOBAL_BASE_INSTANCE_INDEX`, `0x050E`).
     pub base_instance: u32,
+    /// Number of consecutive instances coalesced into this draw (`>= 1`).
+    pub instance_count: u32,
     /// Whether face culling is enabled (`GL_CULL_TEST_ENABLED`, `0x0646`).
     pub cull_test_enable: bool,
     /// Raw Maxwell/GL front-face winding (`GL_FRONT_FACE`, `0x0647`).
@@ -1984,10 +1986,13 @@ impl Maxwell3dEngine {
         let mme_snapshot = touches_mme.then(|| Box::new(self.mme.clone()));
         let upload_snapshot = touches_upload.then(|| Box::new(self.upload.clone()));
         let start_out = out.len();
-        for &item in &emitted {
+        let mut emit_idx = 0usize;
+        while let Some(&item) = emitted.get(emit_idx) {
+            emit_idx = emit_idx.saturating_add(1);
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
                 continue;
             }
+            let prev_out_len = out.len();
             if let Err(err) = self.apply_non_macro_method(
                 pos,
                 channel,
@@ -2031,12 +2036,261 @@ impl Maxwell3dEngine {
                 self.macro_rt_undo_scratch = rt_undo;
                 return Err(err);
             }
+            if out.len() > prev_out_len
+                && let Some(tail) = emitted.get(emit_idx..)
+                && !tail.is_empty()
+            {
+                let consumed = self.coalesce_instanced_macro_draws(item.method, tail, out);
+                emit_idx = emit_idx.saturating_add(consumed);
+            }
         }
         self.macro_emitted_scratch = emitted;
         self.macro_reg_undo_scratch = reg_undo;
         self.macro_cb_undo_scratch = cb_undo;
         self.macro_rt_undo_scratch = rt_undo;
         Ok(())
+    }
+
+    /// Coalesces consecutive identical MME instanced-draw loop iterations (`DRAW_BEGIN(Subsequent)`
+    /// + matching count + `DRAW_END`, or `VERTEX_ARRAY_INSTANCE_SUBSEQUENT`) into a single draw op
+    /// with `state.instance_count > 1`, preserving exact final register state and overflow checks.
+    fn coalesce_instanced_macro_draws(
+        &mut self,
+        trigger_method: u16,
+        rem: &[MmeEmittedMethod],
+        out: &mut [Maxwell3dOp],
+    ) -> usize {
+        if matches!(self.regs.shadow_control(), ShadowRamControl::Replay) {
+            return 0;
+        }
+        let Some(last_op) = out.last_mut() else {
+            return 0;
+        };
+        let topo_overridden = self.regs.read(maxwell3d_reg::PRIMITIVE_TOPOLOGY_CONTROL) == 1
+            && self.regs.read(maxwell3d_reg::TOPOLOGY_OVERRIDE) != 0;
+
+        match &mut last_op.kind {
+            Maxwell3dOpKind::DrawIndexed {
+                first_index,
+                index_count,
+                state,
+                ..
+            } if trigger_method == maxwell3d_reg::DRAW_END => {
+                let expected_topo = state.topology;
+                let expected_first = *first_index;
+                let expected_count = *index_count;
+                let index_first_reg = maxwell3d_reg::INDEX_BUFFER_BASE.wrapping_add(5);
+                let mut pos = 0usize;
+                let mut extra: u32 = 0;
+                let mut last_begin_arg: u32 = 0;
+                let mut last_end_arg: u32 = 0;
+                let mut wrote_first = false;
+
+                while pos < rem.len() {
+                    let Some(m0) = rem.get(pos) else {
+                        break;
+                    };
+                    if m0.method != maxwell3d_reg::DRAW_BEGIN
+                        || (m0.arg.wrapping_shr(26) & 0x3) != 1
+                        || (!topo_overridden && (m0.arg & 0xFFFF) != expected_topo)
+                    {
+                        break;
+                    }
+                    let step = if let (Some(m1), Some(m2)) = (
+                        rem.get(pos.saturating_add(1)),
+                        rem.get(pos.saturating_add(2)),
+                    ) && m1.method == maxwell3d_reg::INDEX_BUFFER_COUNT
+                        && m1.arg == expected_count
+                        && m2.method == maxwell3d_reg::DRAW_END
+                    {
+                        last_begin_arg = m0.arg;
+                        last_end_arg = m2.arg;
+                        3usize
+                    } else if let (Some(m1), Some(m2), Some(m3)) = (
+                        rem.get(pos.saturating_add(1)),
+                        rem.get(pos.saturating_add(2)),
+                        rem.get(pos.saturating_add(3)),
+                    ) && m1.method == index_first_reg
+                        && m1.arg == expected_first
+                        && m2.method == maxwell3d_reg::INDEX_BUFFER_COUNT
+                        && m2.arg == expected_count
+                        && m3.method == maxwell3d_reg::DRAW_END
+                    {
+                        last_begin_arg = m0.arg;
+                        last_end_arg = m3.arg;
+                        wrote_first = true;
+                        4usize
+                    } else {
+                        break;
+                    };
+                    let Some(next_extra) = extra.checked_add(1) else {
+                        break;
+                    };
+                    if self.draw_instance_offset.checked_add(next_extra).is_none()
+                        || state.base_instance.checked_add(next_extra).is_none()
+                        || state.instance_count.checked_add(next_extra).is_none()
+                    {
+                        break;
+                    }
+                    extra = next_extra;
+                    pos = pos.saturating_add(step);
+                }
+
+                if extra > 0 {
+                    let _ = self.regs.write(maxwell3d_reg::DRAW_BEGIN, last_begin_arg);
+                    if wrote_first {
+                        let _ = self.regs.write(index_first_reg, expected_first);
+                    }
+                    let _ = self
+                        .regs
+                        .write(maxwell3d_reg::INDEX_BUFFER_COUNT, expected_count);
+                    let _ = self.regs.write(maxwell3d_reg::DRAW_END, last_end_arg);
+                    self.draw_instance_offset = self.draw_instance_offset.saturating_add(extra);
+                    self.draw_indexed = false;
+                    state.instance_count = state.instance_count.saturating_add(extra);
+                }
+                pos
+            }
+            Maxwell3dOpKind::DrawArrays {
+                first_vertex,
+                vertex_count,
+                state,
+            } if trigger_method == maxwell3d_reg::DRAW_END => {
+                let expected_topo = state.topology;
+                let expected_first = *first_vertex;
+                let expected_count = *vertex_count;
+                let mut pos = 0usize;
+                let mut extra: u32 = 0;
+                let mut last_begin_arg: u32 = 0;
+                let mut last_end_arg: u32 = 0;
+                let mut wrote_first = false;
+                let mut wrote_count = false;
+
+                while pos < rem.len() {
+                    let Some(m0) = rem.get(pos) else {
+                        break;
+                    };
+                    if m0.method != maxwell3d_reg::DRAW_BEGIN
+                        || (m0.arg.wrapping_shr(26) & 0x3) != 1
+                        || (!topo_overridden && (m0.arg & 0xFFFF) != expected_topo)
+                    {
+                        break;
+                    }
+                    let step = if let (Some(m1), Some(m2)) = (
+                        rem.get(pos.saturating_add(1)),
+                        rem.get(pos.saturating_add(2)),
+                    ) && m1.method == maxwell3d_reg::VERTEX_BUFFER_COUNT
+                        && m1.arg == expected_count
+                        && m2.method == maxwell3d_reg::DRAW_END
+                    {
+                        last_begin_arg = m0.arg;
+                        last_end_arg = m2.arg;
+                        wrote_count = true;
+                        3usize
+                    } else if let Some(m1) = rem.get(pos.saturating_add(1))
+                        && m1.method == maxwell3d_reg::DRAW_END
+                    {
+                        last_begin_arg = m0.arg;
+                        last_end_arg = m1.arg;
+                        2usize
+                    } else if let (Some(m1), Some(m2), Some(m3)) = (
+                        rem.get(pos.saturating_add(1)),
+                        rem.get(pos.saturating_add(2)),
+                        rem.get(pos.saturating_add(3)),
+                    ) && m1.method == maxwell3d_reg::VERTEX_BUFFER_FIRST
+                        && m1.arg == expected_first
+                        && m2.method == maxwell3d_reg::VERTEX_BUFFER_COUNT
+                        && m2.arg == expected_count
+                        && m3.method == maxwell3d_reg::DRAW_END
+                    {
+                        last_begin_arg = m0.arg;
+                        last_end_arg = m3.arg;
+                        wrote_first = true;
+                        wrote_count = true;
+                        4usize
+                    } else {
+                        break;
+                    };
+                    let Some(next_extra) = extra.checked_add(1) else {
+                        break;
+                    };
+                    if self.draw_instance_offset.checked_add(next_extra).is_none()
+                        || state.base_instance.checked_add(next_extra).is_none()
+                        || state.instance_count.checked_add(next_extra).is_none()
+                    {
+                        break;
+                    }
+                    extra = next_extra;
+                    pos = pos.saturating_add(step);
+                }
+
+                if extra > 0 {
+                    let _ = self.regs.write(maxwell3d_reg::DRAW_BEGIN, last_begin_arg);
+                    if wrote_first {
+                        let _ = self
+                            .regs
+                            .write(maxwell3d_reg::VERTEX_BUFFER_FIRST, expected_first);
+                    }
+                    if wrote_count {
+                        let _ = self
+                            .regs
+                            .write(maxwell3d_reg::VERTEX_BUFFER_COUNT, expected_count);
+                    }
+                    let _ = self.regs.write(maxwell3d_reg::DRAW_END, last_end_arg);
+                    self.draw_instance_offset = self.draw_instance_offset.saturating_add(extra);
+                    state.instance_count = state.instance_count.saturating_add(extra);
+                }
+                pos
+            }
+            Maxwell3dOpKind::DrawArrays {
+                first_vertex,
+                vertex_count,
+                state,
+            } if trigger_method == maxwell3d_reg::VERTEX_ARRAY_INSTANCE_FIRST
+                || trigger_method == maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT =>
+            {
+                let expected_first = *first_vertex;
+                let expected_count = *vertex_count;
+                let expected_topo = state.topology;
+                let mut pos = 0usize;
+                let mut extra: u32 = 0;
+                let mut last_arg: u32 = 0;
+
+                while let Some(m0) = rem.get(pos) {
+                    if m0.method != maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT {
+                        break;
+                    }
+                    let f = m0.arg & 0xFFFF;
+                    let c = m0.arg.wrapping_shr(16) & 0x0FFF;
+                    let t = m0.arg.wrapping_shr(28) & 0x7;
+                    if f != expected_first || c != expected_count || t != expected_topo {
+                        break;
+                    }
+                    let Some(next_extra) = extra.checked_add(1) else {
+                        break;
+                    };
+                    if self.draw_instance_offset.checked_add(next_extra).is_none()
+                        || state.base_instance.checked_add(next_extra).is_none()
+                        || state.instance_count.checked_add(next_extra).is_none()
+                    {
+                        break;
+                    }
+                    extra = next_extra;
+                    last_arg = m0.arg;
+                    pos = pos.saturating_add(1);
+                }
+
+                if extra > 0 {
+                    let _ = self
+                        .regs
+                        .write(maxwell3d_reg::VERTEX_ARRAY_INSTANCE_SUBSEQUENT, last_arg);
+                    self.draw_instance_offset = self.draw_instance_offset.saturating_add(extra);
+                    state.instance_count = state.instance_count.saturating_add(extra);
+                }
+                pos
+            }
+            _ => 0,
+        }
     }
 
     #[expect(
@@ -2821,6 +3075,7 @@ impl Maxwell3dEngine {
             shader_offsets,
             base_vertex,
             base_instance,
+            instance_count: 1,
             cull_test_enable,
             front_face,
             cull_face,

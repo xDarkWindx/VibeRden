@@ -68,6 +68,10 @@ param(
 
     [string]$Trace = '',
     [string]$Policy = '',
+    [ValidateSet('', 'exact', 'fast')]
+    [string]$PerfPreset = '',
+    [ValidateSet('', 'interp', 'dynarmic', 'dynarmic-base', 'dynarmic-fast', 'verify-base')]
+    [string]$Cpu = '',
     [ValidateSet('exact', 'resident', 'verify')]
     [string]$Residency = 'exact',
     [string]$Profile = 'play',
@@ -1243,9 +1247,16 @@ function Invoke-Run {
         $cliArgs.Add($script:ResolvedGame)
         # Omitted `--max-steps` runs without a step limit; pass `--cpu dynarmic` only when no
         # saved `viberden-gui.cfg` exists yet (otherwise `viberden-cli` honors the config file).
-        if (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
+        if ($Cpu) {
+            $cliArgs.Add('--cpu')
+            $cliArgs.Add($Cpu)
+        } elseif (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
             $cliArgs.Add('--cpu')
             $cliArgs.Add('dynarmic')
+        }
+        if ($PerfPreset) {
+            $cliArgs.Add('--perf-preset')
+            $cliArgs.Add($PerfPreset)
         }
         if ($script:ResolvedSdDir) {
             $cliArgs.Add('--sd-dir')
@@ -1462,8 +1473,13 @@ function Invoke-Perf {
             }
             # Recording time is the limit; omit `--max-steps` and honor saved `viberden-gui.cfg` when present.
             $cliArgs = @('run', $script:ResolvedGame)
-            if (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
+            if ($Cpu) {
+                $cliArgs += @('--cpu', $Cpu)
+            } elseif (-not (Test-HasSavedGuiConfig -ExePath $exePath)) {
                 $cliArgs += @('--cpu', 'dynarmic')
+            }
+            if ($PerfPreset) {
+                $cliArgs += @('--perf-preset', $PerfPreset)
             }
             if ($script:ResolvedKeys) { $cliArgs += @('--keys', $script:ResolvedKeys) }
             if ($script:ResolvedSdDir) { $cliArgs += @('--sd-dir', $script:ResolvedSdDir) }

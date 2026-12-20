@@ -101,6 +101,19 @@ def evaluate_condition(status_result: dict[str, Any], step: dict[str, Any]) -> b
     raise RouteAbortError("condition step requires one of `equals`, `gte`, or `lte`")
 
 
+def wait_for_server(client: ControlClient, timeout_s: float, poll_ms: int = 250) -> None:
+    """Poll `status` until the local control endpoint accepts connections."""
+    deadline = time.monotonic() + max(timeout_s, 0.0)
+    while True:
+        try:
+            client.call("status")
+            return
+        except ControlTransportError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(max(poll_ms, 50) / 1000.0)
+
+
 def run_route(
     client: ControlClient,
     route: dict[str, Any],
@@ -156,6 +169,14 @@ def run_route(
                 raise RouteAbortError(
                     f"step {idx} expectation failed for field {step.get('field')!r}"
                 )
+        elif kind == "sleep_s":
+            seconds = float(step.get("seconds", 0.0))
+            if seconds < 0.0 or seconds > 600.0:
+                raise RouteAbortError(f"step {idx} sleep_s `seconds` must be in [0, 600]")
+            time.sleep(seconds)
+            check_guest_health(client.call("status"), allow_invalid=allow_invalid)
+        elif kind == "quit":
+            client.call("quit")
         else:
             raise RouteAbortError(f"step {idx} has unknown type {kind!r}")
 
@@ -190,6 +211,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Status poll interval in milliseconds",
     )
     parser.add_argument(
+        "--wait-server",
+        type=float,
+        default=0.0,
+        help="Seconds to wait for the local control pipe/socket before starting (default: 0)",
+    )
+    parser.add_argument(
         "--self-test",
         action="store_true",
         help="Run built-in end-to-end self-test and exit",
@@ -208,6 +235,8 @@ def run_cli(argv: list[str]) -> int:
     try:
         route = json.loads(Path(args.route).read_text(encoding="utf-8"))
         client = ControlClient(args.pipe)
+        if args.wait_server > 0.0:
+            wait_for_server(client, args.wait_server, poll_ms=args.poll_ms)
         summary = run_route(client, route, Path(args.out_dir), poll_ms=args.poll_ms)
         print(json.dumps(summary, sort_keys=True))
         return 0
@@ -269,6 +298,9 @@ def run_self_test() -> int:
             return {"id": req_id, "ok": True, "result": {"queued": state["inputs"]}}
         if method == "screenshot":
             return {"id": req_id, "ok": True, "result": {"png_base64": fake_b64}}
+        if method == "quit":
+            state["quit"] = True
+            return {"id": req_id, "ok": True, "result": {"quitting": True}}
         return {
             "id": req_id,
             "ok": False,
@@ -280,8 +312,10 @@ def run_self_test() -> int:
         "steps": [
             {"type": "wait_condition", "field": "draws_last_frame", "gte": 2, "timeout_ms": 2000},
             {"type": "input_sequence", "steps": [{"buttons": ["A"], "frames": 4}]},
+            {"type": "sleep_s", "seconds": 0.01},
             {"type": "screenshot", "name": "title"},
             {"type": "expect", "field": "state", "equals": "Running"},
+            {"type": "quit"},
         ],
     }
     route_input_first = {
@@ -293,9 +327,11 @@ def run_self_test() -> int:
 
     with MockControlServer(handler) as srv, tempfile.TemporaryDirectory() as tmp:
         client = ControlClient(srv.endpoint)
+        wait_for_server(client, 1.0, poll_ms=10)
         summary = run_route(client, route_ok, Path(tmp), poll_ms=5)
         assert summary["ok"] is True
-        assert summary["steps_executed"] == 4
+        assert summary["steps_executed"] == 6
+        assert state.get("quit") is True
         assert (Path(tmp) / "title.png").read_bytes() == fake_png
 
         # (a) Missing required health field aborts BEFORE any input is sent.

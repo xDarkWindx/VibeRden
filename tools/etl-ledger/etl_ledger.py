@@ -160,7 +160,7 @@ class Ledger:
         return self.events.processes.get(owner, 'another process')
 
 
-def report(events, process, count=4, from_s=None, to_s=None):
+def report(events, process, count=4, from_s=None, to_s=None, frames=None):
     ledger = Ledger(events)
     pid = ledger.pick_process(process)
     second = events.frequency
@@ -168,6 +168,8 @@ def report(events, process, count=4, from_s=None, to_s=None):
               ledger.start + int(to_s * second) if to_s is not None else 1 << 62)
     if window[0] >= window[1]:
         raise ValueError('--to-s must be after --from-s')
+    if frames is not None and frames <= 0:
+        raise ValueError('--frames must be > 0')
     busy = {t: clip(ledger.busy[t], window) for t, (owner, _) in events.threads.items() if owner == pid}
     busy = {t: spans for t, spans in busy.items() if spans}
     if not busy:
@@ -182,9 +184,15 @@ def report(events, process, count=4, from_s=None, to_s=None):
         life = max(1, end - begin)
         inside = clip(waits[tid], (begin, end))
         waited = sum(e - s for s, e, _ in inside)
+        pf = (
+            f' ({1000.0 * cpu[tid] / second / frames:.2f} ms/f CPU, '
+            f'{1000.0 * waited / second / frames:.2f} ms/f wait)'
+            if frames
+            else ''
+        )
         lines.append(f'{ledger.label(tid, pid)} (tid {tid}): {life / second:.2f} s from '
                      f'{(begin - ledger.start) / second:.2f} s; on the CPU {100 * cpu[tid] / life:.1f}%, '
-                     f'waiting {100 * waited / life:.1f}% in {len(inside)} waits')
+                     f'waiting {100 * waited / life:.1f}% in {len(inside)} waits{pf}')
         by_waker = collections.defaultdict(lambda: [0, 0])
         for s, e, waker in inside:
             entry = by_waker[ledger.label(waker, pid)]
@@ -231,13 +239,14 @@ def main(argv=None):
     parser.add_argument('--threads', type=int, default=4, help='list at most this many threads, of those with 1%% or more of the CPU time (default: %(default)s)')
     parser.add_argument('--from-s', type=float, help='only from this second of the capture')
     parser.add_argument('--to-s', type=float, help='only up to this second of the capture')
+    parser.add_argument('--frames', type=float, help='also print CPU and wait ms/frame divided by this frame count')
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error('--threads must be >= 1')
     try:
         with open(args.etl, 'rb') as f:
             data = f.read()
-        print(report(read_events(data), args.process, args.threads, args.from_s, args.to_s))
+        print(report(read_events(data), args.process, args.threads, args.from_s, args.to_s, args.frames))
     except (OSError, ValueError) as error:
         print(f'etl-ledger: {error}', file=sys.stderr)
         return 1

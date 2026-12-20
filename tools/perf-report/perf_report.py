@@ -33,6 +33,8 @@ HEALTH_KEYS = (
 class FrameSample:
     timestamp_s: float
     frametime_ms: float
+    draws_3d: Optional[float] = None
+    clears_3d: Optional[float] = None
 
 
 @dataclass
@@ -41,6 +43,9 @@ class ReportData:
     draws_per_frame: List[float] = field(default_factory=list)
     clears_per_frame: List[float] = field(default_factory=list)
     stages_ms: Dict[str, List[float]] = field(default_factory=dict)
+    gpu_timing_ms: Dict[str, float] = field(default_factory=dict)
+    gpu_totals: Dict[str, int] = field(default_factory=dict)
+    elapsed_ms: Optional[float] = None
     health: Dict[str, int] = field(
         default_factory=lambda: {k: 0 for k in HEALTH_KEYS}
     )
@@ -108,6 +113,8 @@ def parse_frametimes_csv(
         reader = csv.reader(fh)
         ts_idx: Optional[int] = None
         ft_idx: Optional[int] = None
+        draws_idx: Optional[int] = None
+        clears_idx: Optional[int] = None
         cumulative_s = 0.0
 
         for row in reader:
@@ -125,6 +132,10 @@ def parse_frametimes_csv(
                             ts_idx = idx
                         elif col in ("frametime_ms", "frame_ms", "dt_ms", "ms"):
                             ft_idx = idx
+                        elif col in ("draws_3d", "draws", "draws_per_frame"):
+                            draws_idx = idx
+                        elif col in ("clears_3d", "clears", "clears_per_frame"):
+                            clears_idx = idx
                     if ft_idx is None:
                         ft_idx = 1 if len(lower) > 1 else 0
                     continue
@@ -148,8 +159,26 @@ def parse_frametimes_csv(
                 cumulative_s += ft_val / 1000.0
                 ts_val = cumulative_s
 
+            draws_val = (
+                _parse_float(row[draws_idx].strip())
+                if draws_idx is not None and draws_idx < len(row)
+                else None
+            )
+            clears_val = (
+                _parse_float(row[clears_idx].strip())
+                if clears_idx is not None and clears_idx < len(row)
+                else None
+            )
+
             if _in_window(ts_val, t_from, t_to):
-                samples.append(FrameSample(timestamp_s=ts_val, frametime_ms=ft_val))
+                samples.append(
+                    FrameSample(
+                        timestamp_s=ts_val,
+                        frametime_ms=ft_val,
+                        draws_3d=draws_val,
+                        clears_3d=clears_val,
+                    )
+                )
 
     return samples
 
@@ -266,6 +295,89 @@ def parse_log_file(
                         prev = data.shaders.get(k, 0.0)
                         data.shaders[k] = max(prev, fv)
 
+            if "[Stats][perf]" in line:
+                if "elapsed_ms" in kvs:
+                    fv = _parse_float(kvs["elapsed_ms"])
+                    if fv is not None:
+                        data.elapsed_ms = fv
+                if "timing_ms:" in line:
+                    for key in ("gpfifo", "compute", "blit2d", "present"):
+                        if key in kvs:
+                            fv = _parse_float(kvs[key])
+                            if fv is not None:
+                                data.gpu_timing_ms[key] = fv
+                    m_core = re.search(
+                        r"core=fe:([0-9.]+)/3f:([0-9.]+)/3o:([0-9.]+)/2d:([0-9.]+)/cp:([0-9.]+)",
+                        line,
+                    )
+                    if m_core:
+                        for name, grp in zip(("fe", "3f", "3o", "2d", "cp"), m_core.groups()):
+                            fv = _parse_float(grp)
+                            if fv is not None:
+                                data.gpu_timing_ms[f"core_{name}"] = fv
+                elif "vk3d_ms:" in line:
+                    lhs, _, rhs = line.partition("| wk_ms:")
+                    # Keep the first occurrence of each key so sub-fields later on the line
+                    # (e.g. `vk_land=(n=86 pre=36 ...)`) do not overwrite `draw=(pre=8060.6 ...)`.
+                    lhs_kvs: Dict[str, str] = {}
+                    for k, v in KV_RE.findall(lhs):
+                        lhs_kvs.setdefault(k, v)
+                    for src_k, dst_k in (
+                        ("draw", "vk3d_draw"),
+                        ("pre", "vk3d_pre"),
+                        ("cb", "vk3d_cb"),
+                        ("gm", "vk3d_gm"),
+                        ("sh", "vk3d_sh"),
+                        ("rt", "vk3d_rt"),
+                        ("tex", "vk3d_tex"),
+                        ("heap", "vk3d_heap"),
+                        ("ssbo", "vk3d_ssbo"),
+                        ("wwait", "vk3d_wwait"),
+                        ("vk_wait", "vk_wait"),
+                    ):
+                        if src_k in lhs_kvs:
+                            fv = _parse_float(lhs_kvs[src_k])
+                            if fv is not None:
+                                data.gpu_timing_ms[dst_k] = fv
+                    if rhs:
+                        rhs_kvs = dict(KV_RE.findall(rhs))
+                        for src_k, dst_k in (
+                            ("draw", "wk_draw"),
+                            ("desc", "wk_desc"),
+                            ("rec", "wk_rec"),
+                            ("pipe", "wk_pipe"),
+                            ("blit", "wk_blit"),
+                        ):
+                            if src_k in rhs_kvs:
+                                fv = _parse_float(rhs_kvs[src_k])
+                                if fv is not None:
+                                    data.gpu_timing_ms[dst_k] = fv
+                elif "cp_ms:" in line:
+                    for src_k, dst_k in (
+                        ("cb", "cp_cb"),
+                        ("wb", "cp_wb"),
+                        ("ssbo", "cp_ssbo"),
+                        ("tex", "cp_tex"),
+                    ):
+                        if src_k in kvs:
+                            fv = _parse_float(kvs[src_k])
+                            if fv is not None:
+                                data.gpu_timing_ms[dst_k] = fv
+
+            if "[Stats][gpu]" in line:
+                for key in (
+                    "submits_ok",
+                    "draws_3d",
+                    "clears_3d",
+                    "blits_2d",
+                    "compute_dispatches",
+                    "ssbo_alias_rejects",
+                ):
+                    if key in kvs:
+                        iv = _parse_int(kvs[key])
+                        if iv is not None:
+                            data.gpu_totals[key] = iv
+
     return data
 
 
@@ -274,6 +386,9 @@ class PerfMetrics:
     frame_count: int
     duration_s: float
     mean_frametime_ms: float
+    median_frametime_ms: float
+    p95_frametime_ms: float
+    p99_frametime_ms: float
     mean_fps: float
     one_pct_low_fps: float
     gt40_per_min: float
@@ -282,6 +397,9 @@ class PerfMetrics:
     mean_draws: Optional[float]
     mean_clears: Optional[float]
     stage_means_ms: Dict[str, float]
+    gpu_timing_ms: Dict[str, float]
+    gpu_totals: Dict[str, int]
+    elapsed_ms: Optional[float]
     health: Dict[str, int]
     shaders: Dict[str, float]
     benchmark_valid: bool
@@ -290,6 +408,13 @@ class PerfMetrics:
     benchmark_clean: bool
     dirty_tree: bool
     disqualifiers: List[str]
+
+
+def _percentile(sorted_asc: List[float], pct: float) -> float:
+    if not sorted_asc:
+        return 0.0
+    idx = min(len(sorted_asc) - 1, max(0, math.ceil((pct / 100.0) * len(sorted_asc)) - 1))
+    return sorted_asc[idx]
 
 
 def compute_metrics(data: ReportData) -> PerfMetrics:
@@ -303,7 +428,17 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         mean_ft = sum(frametimes) / frame_count
         mean_fps = 1000.0 / mean_ft if mean_ft > 0.0 else 0.0
 
-        sorted_desc = sorted(frametimes, reverse=True)
+        sorted_asc = sorted(frametimes)
+        mid = frame_count // 2
+        median_ft = (
+            sorted_asc[mid]
+            if (frame_count % 2 == 1)
+            else 0.5 * (sorted_asc[mid - 1] + sorted_asc[mid])
+        )
+        p95_ft = _percentile(sorted_asc, 95.0)
+        p99_ft = _percentile(sorted_asc, 99.0)
+
+        sorted_desc = list(reversed(sorted_asc))
         worst_n = max(1, math.ceil(frame_count * 0.01))
         worst_mean = sum(sorted_desc[:worst_n]) / worst_n
         one_pct_low = 1000.0 / worst_mean if worst_mean > 0.0 else 0.0
@@ -332,6 +467,9 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
             if data.log_perf_fps
             else (1000.0 / mean_ft if mean_ft > 0.0 else 0.0)
         )
+        median_ft = 0.0
+        p95_ft = 0.0
+        p99_ft = 0.0
         one_pct_low = 0.0
         gt40_pm = 0.0
         gt50_pm = 0.0
@@ -340,22 +478,21 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         frame_count = 0
         duration_s = 0.0
         mean_ft = 0.0
+        median_ft = 0.0
+        p95_ft = 0.0
+        p99_ft = 0.0
         mean_fps = 0.0
         one_pct_low = 0.0
         gt40_pm = 0.0
         gt50_pm = 0.0
         gt100_pm = 0.0
 
-    mean_draws = (
-        sum(data.draws_per_frame) / len(data.draws_per_frame)
-        if data.draws_per_frame
-        else None
-    )
-    mean_clears = (
-        sum(data.clears_per_frame) / len(data.clears_per_frame)
-        if data.clears_per_frame
-        else None
-    )
+    csv_draws = [s.draws_3d for s in data.samples if s.draws_3d is not None]
+    csv_clears = [s.clears_3d for s in data.samples if s.clears_3d is not None]
+    draws_src = data.draws_per_frame if data.draws_per_frame else csv_draws
+    clears_src = data.clears_per_frame if data.clears_per_frame else csv_clears
+    mean_draws = (sum(draws_src) / len(draws_src)) if draws_src else None
+    mean_clears = (sum(clears_src) / len(clears_src)) if clears_src else None
     stage_means = {
         k: (sum(vals) / len(vals))
         for k, vals in sorted(data.stages_ms.items())
@@ -399,6 +536,9 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         frame_count=frame_count,
         duration_s=duration_s,
         mean_frametime_ms=mean_ft,
+        median_frametime_ms=median_ft,
+        p95_frametime_ms=p95_ft,
+        p99_frametime_ms=p99_ft,
         mean_fps=mean_fps,
         one_pct_low_fps=one_pct_low,
         gt40_per_min=gt40_pm,
@@ -407,6 +547,9 @@ def compute_metrics(data: ReportData) -> PerfMetrics:
         mean_draws=mean_draws,
         mean_clears=mean_clears,
         stage_means_ms=stage_means,
+        gpu_timing_ms=dict(data.gpu_timing_ms),
+        gpu_totals=dict(data.gpu_totals),
+        elapsed_ms=data.elapsed_ms,
         health=dict(data.health),
         shaders=dict(sorted(data.shaders.items())),
         benchmark_valid=bench_ok,
@@ -451,13 +594,20 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
         "=== VibeRden Perf Report ===",
         f"Frames          : {metrics.frame_count} (duration={metrics.duration_s:.2f}s)",
         f"Mean FPS / FT   : {metrics.mean_fps:.2f} FPS / {metrics.mean_frametime_ms:.2f} ms",
+    ]
+    if metrics.median_frametime_ms > 0.0:
+        lines.append(
+            f"Percentiles     : median={metrics.median_frametime_ms:.2f}ms  "
+            f"p95={metrics.p95_frametime_ms:.2f}ms  p99={metrics.p99_frametime_ms:.2f}ms"
+        )
+    lines.extend([
         f"1% Low FPS      : {metrics.one_pct_low_fps:.2f} FPS",
         (
             f"Spikes (/min)   : >40ms={metrics.gt40_per_min:.2f}  "
             f">50ms={metrics.gt50_per_min:.2f}  >100ms={metrics.gt100_per_min:.2f}"
         ),
         f"Benchmark Valid : {valid_str} (session_healthy={str(metrics.session_healthy).lower()}, clean={str(metrics.benchmark_clean).lower()}, dirty={dirty_str})",
-    ]
+    ])
     if metrics.mean_draws is not None or metrics.mean_clears is not None:
         d_txt = f"{metrics.mean_draws:.2f}" if metrics.mean_draws is not None else "n/a"
         c_txt = f"{metrics.mean_clears:.2f}" if metrics.mean_clears is not None else "n/a"
@@ -465,6 +615,24 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
     if metrics.stage_means_ms:
         stage_txt = "  ".join(f"{k}={v:.2f}ms" for k, v in metrics.stage_means_ms.items())
         lines.append(f"Stages (mean)   : {stage_txt}")
+    if metrics.gpu_timing_ms:
+        gt = metrics.gpu_timing_ms
+        parts: List[str] = []
+        if "gpfifo" in gt:
+            parts.append(f"gpfifo={gt['gpfifo']:.1f}ms")
+        core_keys = [(k, gt[f"core_{k}"]) for k in ("fe", "3f", "3o", "2d", "cp") if f"core_{k}" in gt]
+        if core_keys:
+            parts.append("core=(" + " ".join(f"{k}={v:.1f}" for k, v in core_keys) + ")")
+        for k in ("vk3d_pre", "vk3d_cb", "vk3d_gm", "vk3d_tex", "vk3d_heap", "vk3d_ssbo", "vk3d_wwait", "cp_cb", "cp_wb", "wk_draw", "vk_wait"):
+            if k in gt and gt[k] > 0.0:
+                parts.append(f"{k}={gt[k]:.1f}ms")
+        if metrics.elapsed_ms:
+            parts.append(f"elapsed={metrics.elapsed_ms:.1f}ms")
+        if parts:
+            lines.append("GPU Timing      : " + "  ".join(parts))
+    if metrics.gpu_totals:
+        tot_txt = "  ".join(f"{k}={v}" for k, v in metrics.gpu_totals.items())
+        lines.append(f"[Stats][gpu]    : {tot_txt}")
     lines.append(f"[Health]        : {health_str}")
     if metrics.shaders:
         shader_txt = "  ".join(f"{k}={v:g}" for k, v in metrics.shaders.items())
@@ -476,7 +644,13 @@ def format_report(metrics: PerfMetrics, summary_only: bool = False) -> str:
 
 def _auto_csv_path(log_path: Path) -> Path:
     if log_path.suffix.lower() == ".log":
-        return log_path.with_suffix(".frametimes.csv")
+        primary = log_path.with_suffix(".frametimes.csv")
+        if primary.is_file():
+            return primary
+        fallback = log_path.with_suffix(".csv")
+        if fallback.is_file():
+            return fallback
+        return primary
     return Path(f"{log_path}.frametimes.csv")
 
 
@@ -885,6 +1059,41 @@ def run_self_test() -> int:
         assert m_slice.frame_count == 3
         assert abs(m_slice.duration_s - 0.152) < 1e-9
         assert abs(m_slice.gt100_per_min - (60.0 / 0.152)) < 0.01
+        assert m_slice.mean_draws is not None and abs(m_slice.mean_draws - 10.0) < 0.01
+        assert m_slice.mean_clears is not None and abs(m_slice.mean_clears - 2.0) < 0.01
+        assert abs(m_slice.median_frametime_ms - 16.0) < 0.01
+        assert abs(m_slice.p95_frametime_ms - 120.0) < 0.01
+
+        # 12. Sibling <stem>.csv auto-discovery + [Stats][perf]/[Stats][gpu] breakdown parsing.
+        sib_log = root / "sibling.log"
+        sib_csv = root / "sibling.csv"
+        sib_log.write_text(
+            "[0.00s] build commit=abc1234 benchmark_valid=true benchmark_clean=true\n"
+            "[Stats][perf] steps=0 ticks=100 elapsed_ms=1000.0\n"
+            "[Stats][gpu] submits_ok=10 clears_3d=20 draws_3d=500 blits_2d=5 compute_dispatches=30 ssbo_alias_rejects=0\n"
+            "[Stats][perf] timing_ms: gpfifo=400.0 (calls=10 core=fe:5.0/3f:100.0/3o:200.0/2d:15.0/cp:80.0)\n"
+            "[Stats][perf] vk3d_ms: draw=180.0 (pre=90.0 cb=40.0 gm=20.0) tex=30.0 heap=25.0 ssbo=15.0 wwait=10.0 vk_wait=50.0 | wk_ms: draw=60.0 (desc=20.0 rec=15.0)\n"
+            "[Stats][perf] cp_ms: n=30 cb=25.0 wb=35.0 ssbo=10.0\n"
+            + full_health_zero
+            + clean_exit,
+            encoding="utf-8",
+        )
+        sib_csv.write_text(
+            "timestamp_s,frametime_ms,draws_3d,clears_3d\n"
+            "1.016,16.0,50,2\n"
+            "1.032,16.0,70,4\n",
+            encoding="utf-8",
+        )
+        m_sib = analyze_run(sib_log)
+        assert m_sib.frame_count == 2
+        assert m_sib.mean_draws is not None and abs(m_sib.mean_draws - 60.0) < 0.01
+        assert m_sib.gpu_timing_ms["gpfifo"] == 400.0
+        assert m_sib.gpu_timing_ms["core_3f"] == 100.0
+        assert m_sib.gpu_timing_ms["wk_draw"] == 60.0
+        assert m_sib.gpu_timing_ms["cp_wb"] == 35.0
+        assert m_sib.gpu_totals["draws_3d"] == 500
+        sib_txt = format_report(m_sib, summary_only=False)
+        assert "GPU Timing" in sib_txt and "Percentiles" in sib_txt
 
     print("perf_report.py --self-test: OK (all assertions passed)")
     return 0

@@ -10775,6 +10775,8 @@ struct DirtySsboIndex {
     count: AtomicU64,
     phys_bbox_min: AtomicU64,
     phys_bbox_max: AtomicU64,
+    va_bbox_min: AtomicU64,
+    va_bbox_max: AtomicU64,
     bus_lands: AtomicU64,
     host_lands: AtomicU64,
     has_pending_syncs: AtomicBool,
@@ -10793,6 +10795,8 @@ impl Default for DirtySsboIndex {
             count: AtomicU64::new(0),
             phys_bbox_min: AtomicU64::new(u64::MAX),
             phys_bbox_max: AtomicU64::new(0),
+            va_bbox_min: AtomicU64::new(u64::MAX),
+            va_bbox_max: AtomicU64::new(0),
             bus_lands: AtomicU64::new(0),
             host_lands: AtomicU64::new(0),
             has_pending_syncs: AtomicBool::new(false),
@@ -10808,19 +10812,36 @@ impl Default for DirtySsboIndex {
 }
 
 impl DirtySsboIndex {
-    fn recompute_phys_bbox(&self, records: &[DirtySsboRecord]) {
-        let mut lo = u64::MAX;
-        let mut hi = 0u64;
+    fn recompute_bboxes(&self, records: &[DirtySsboRecord]) {
+        let mut p_lo = u64::MAX;
+        let mut p_hi = 0u64;
+        let mut v_lo = u64::MAX;
+        let mut v_hi = 0u64;
         for rec in records {
+            if rec.dirty_len > 0 {
+                let va = rec.entry_base.saturating_add(rec.dirty_offset);
+                v_lo = v_lo.min(va);
+                v_hi = v_hi.max(va.saturating_add(rec.dirty_len));
+            }
             for &(pa, len) in rec.phys_ranges.iter() {
                 if len > 0 {
-                    lo = lo.min(pa);
-                    hi = hi.max(pa.saturating_add(len));
+                    p_lo = p_lo.min(pa);
+                    p_hi = p_hi.max(pa.saturating_add(len));
                 }
             }
         }
-        self.phys_bbox_min.store(lo, Ordering::Release);
-        self.phys_bbox_max.store(hi, Ordering::Release);
+        self.phys_bbox_min.store(p_lo, Ordering::Release);
+        self.phys_bbox_max.store(p_hi, Ordering::Release);
+        self.va_bbox_min.store(v_lo, Ordering::Release);
+        self.va_bbox_max.store(v_hi, Ordering::Release);
+    }
+
+    fn widen_va_bbox(&self, va: u64, len: u64) {
+        if len > 0 {
+            self.va_bbox_min.fetch_min(va, Ordering::AcqRel);
+            self.va_bbox_max
+                .fetch_max(va.saturating_add(len), Ordering::AcqRel);
+        }
     }
 
     fn widen_phys_bbox(&self, phys_ranges: &[(u64, u64)]) {
@@ -10997,14 +11018,17 @@ impl DirtySsboIndex {
         phys_ranges: Arc<[(u64, u64)]>,
     ) {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let va_start = entry_base.saturating_add(dirty_offset);
         if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
             rec.dirty_offset = dirty_offset;
             rec.dirty_len = dirty_len;
             rec.phys_ranges = phys_ranges;
             self.widen_phys_bbox(&rec.phys_ranges);
+            self.widen_va_bbox(va_start, dirty_len);
             return;
         }
         self.widen_phys_bbox(&phys_ranges);
+        self.widen_va_bbox(va_start, dirty_len);
         guard.push(DirtySsboRecord {
             entry_base,
             dirty_offset,
@@ -11021,6 +11045,11 @@ impl DirtySsboIndex {
             return false;
         }
         let end = va.saturating_add(len);
+        let lo = self.va_bbox_min.load(Ordering::Acquire);
+        let hi = self.va_bbox_max.load(Ordering::Acquire);
+        if lo >= hi || end <= lo || va >= hi {
+            return false;
+        }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         guard.iter().any(|r| {
             let r_start = r.entry_base.saturating_add(r.dirty_offset);
@@ -11034,6 +11063,11 @@ impl DirtySsboIndex {
             return None;
         }
         let end = va.saturating_add(len);
+        let lo = self.va_bbox_min.load(Ordering::Acquire);
+        let hi = self.va_bbox_max.load(Ordering::Acquire);
+        if lo >= hi || end <= lo || va >= hi {
+            return None;
+        }
         let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found: Option<(u64, u64, u64, u64)> = None;
         for r in guard.iter() {
@@ -11083,7 +11117,7 @@ impl DirtySsboIndex {
             }
         }
         if !matched.is_empty() {
-            self.recompute_phys_bbox(&guard);
+            self.recompute_bboxes(&guard);
         }
         self.count.store(guard.len() as u64, Ordering::Release);
         let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
@@ -11099,6 +11133,8 @@ impl DirtySsboIndex {
         let taken = std::mem::take(&mut *guard);
         self.phys_bbox_min.store(u64::MAX, Ordering::Release);
         self.phys_bbox_max.store(0, Ordering::Release);
+        self.va_bbox_min.store(u64::MAX, Ordering::Release);
+        self.va_bbox_max.store(0, Ordering::Release);
         self.count.store(0, Ordering::Release);
         self.has_pending_overlays.store(false, Ordering::Release);
         taken
@@ -12174,8 +12210,23 @@ impl VkMaxwell3dSink {
         compute_sink.sync_caps_from_3d(self.translate_config.device_caps, synced_cl);
 
         let timers_enabled = self.perf.timing_enabled();
-        let (code, code_hash, isa, tr, mut cbufs) =
+        let (code, code_hash, isa, tr) =
             compute_sink.prepare_shader_for_resident(snapshot, bus, timers_enabled)?;
+        let t_cb = timers_enabled.then(Instant::now);
+        let cbufs = fetch_compute_cbufs_cached(
+            &tr.resources,
+            snapshot.bindless_cb_slot,
+            &snapshot.qmd.constant_buffers,
+            bus,
+            &mut self.cbuf_read_cache,
+            Some(compute_sink.zero_cbuf_counter_mut()),
+        )?;
+        if let Some(t) = t_cb {
+            let cp = compute_sink.perf_mut();
+            cp.cbuf_ns = cp
+                .cbuf_ns
+                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
 
         // 1. Fetch SSBOs via the 3D sink's unified SsboContentCache (caching both RO and RW SSBOs!).
         self.ssbo_content_cache.sync_landed_ssbos(bus);
@@ -12192,7 +12243,7 @@ impl VkMaxwell3dSink {
             let cbuf_bytes = cbufs
                 .iter()
                 .find(|(st, slot, _)| *st == ShaderStage::Compute && *slot == ssbo.cbuf_binding)
-                .map(|(_, _, data)| data.as_slice())
+                .map(|(_, _, data)| data.as_ref())
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_ssbo_cbuf"))?;
             let off = usize::try_from(ssbo.cbuf_byte_offset)
                 .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_cbuf_oob"))?;
@@ -12928,13 +12979,13 @@ impl VkMaxwell3dSink {
                 op: "maxwell3d_ssbo_overlapping_writable_alias",
             });
         }
-        let ubos: Vec<(u32, Vec<u8>)> = tr
+        let ubos: Vec<(u32, Arc<[u8]>)> = tr
             .resources
             .cbufs
             .iter()
             .filter_map(|cb| {
                 cbufs
-                    .iter_mut()
+                    .iter()
                     .find(|(_, slot, _)| *slot == cb.binding)
                     .map(|(_, _, data)| {
                         (
@@ -12942,7 +12993,7 @@ impl VkMaxwell3dSink {
                                 ShaderStage::Compute,
                                 cb.binding,
                             ),
-                            std::mem::take(data),
+                            Arc::clone(data),
                         )
                     })
             })
@@ -14969,6 +15020,90 @@ impl CbufReadCache {
         };
         Ok((arc, cbuf_id, zeroed_any))
     }
+
+    fn zero_slice(&mut self, len_usize: usize) -> (Arc<[u8]>, u64) {
+        static ZERO_CBUF_16: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+        if len_usize == 16 {
+            let arc = Arc::clone(ZERO_CBUF_16.get_or_init(|| Arc::from(vec![0u8; 16])));
+            return (arc, self.zero_16_id());
+        }
+        if let Some((cached, id)) = self.zero_cbufs.get(&len_usize) {
+            return (Arc::clone(cached), *id);
+        }
+        let arc: Arc<[u8]> = Arc::from(vec![0u8; len_usize]);
+        let id = if self.zero_cbufs.len() < 16 {
+            let id = self.alloc_id();
+            self.zero_cbufs.insert(len_usize, (Arc::clone(&arc), id));
+            id
+        } else {
+            0
+        };
+        (arc, id)
+    }
+}
+
+fn fetch_compute_cbufs_cached(
+    resources: &viberden_shader::ResourceInfo,
+    bindless_cb_slot: u32,
+    qmd_cbufs: &[viberden_gpu_core::maxwell::QmdConstBuffer; 8],
+    bus: &mut dyn GpuMemoryBus,
+    cbuf_cache: &mut CbufReadCache,
+    mut zero_cbuf_counter: Option<&mut u64>,
+) -> Result<Vec<(ShaderStage, u32, Arc<[u8]>)>, GpuExecError> {
+    let needed = crate::kepler_compute_sink::collect_required_compute_cbuf_slots(
+        &resources.cbufs,
+        &resources.ssbos,
+        &resources.textures_2d,
+        &resources.storage_images,
+        bindless_cb_slot,
+    );
+    let dynamic_mask = resources.dynamic_cbuf_mask;
+    let max_cb = crate::kepler_compute_sink::MAX_COMPUTE_CBUF_BYTES;
+    let mut out = Vec::with_capacity(needed.len());
+    for (slot, min_bytes) in needed {
+        let min_aligned = min_bytes.max(16).div_ceil(16).saturating_mul(16);
+        let bound = usize::try_from(slot)
+            .ok()
+            .and_then(|idx| qmd_cbufs.get(idx))
+            .filter(|cb| cb.valid && cb.address.get() != 0 && cb.size > 0);
+        let Some(cb) = bound else {
+            if let Some(c) = zero_cbuf_counter.as_deref_mut() {
+                *c = c.saturating_add(1);
+            }
+            let clamped_len = usize::try_from(min_aligned)
+                .unwrap_or(max_cb)
+                .clamp(16, max_cb);
+            let (data, _) = cbuf_cache.zero_slice(clamped_len);
+            out.push((ShaderStage::Compute, slot, data));
+            continue;
+        };
+        let is_dynamic = 1u32
+            .checked_shl(slot)
+            .is_some_and(|bit| (dynamic_mask & bit) != 0);
+        let requested = if is_dynamic {
+            u64::from(cb.size).min(65536)
+        } else {
+            u64::from(min_aligned).min(u64::from(cb.size))
+        };
+        let buf_len = if is_dynamic {
+            requested.max(u64::from(min_aligned))
+        } else {
+            u64::from(min_aligned)
+        };
+        let clamped_len = usize::try_from(buf_len)
+            .unwrap_or(max_cb)
+            .clamp(16, max_cb);
+        let read_len = usize::try_from(requested)
+            .unwrap_or(clamped_len)
+            .min(clamped_len);
+        let (data, _, zeroed_any) =
+            cbuf_cache.read_cached(cb.address, read_len, clamped_len, bus)?;
+        if zeroed_any && let Some(c) = zero_cbuf_counter.as_deref_mut() {
+            *c = c.saturating_add(1);
+        }
+        out.push((ShaderStage::Compute, slot, data));
+    }
+    Ok(out)
 }
 
 #[expect(

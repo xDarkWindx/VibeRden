@@ -60,7 +60,7 @@ use crate::maxwell_3d_state::{
 use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
 use crate::shaders::validate_spirv_words;
 
-const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
+pub(crate) const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
 const MAX_CACHED_COMPUTE_PIPELINES: usize = 4096;
 
 // Combined Vulkan bitmask constants (raw spec bits to avoid equivalent `|` vs `^` mutants):
@@ -656,7 +656,7 @@ fn handle_end(cbuf_byte_offset: u32) -> u32 {
     first.max(second.unwrap_or(0)).saturating_add(4)
 }
 
-fn collect_required_compute_cbuf_slots(
+pub(crate) fn collect_required_compute_cbuf_slots(
     cbufs: &[CbufBinding],
     ssbos: &[viberden_shader::SsboBinding],
     textures: &[Texture2dBinding],
@@ -768,15 +768,15 @@ pub(crate) fn fetch_compute_cbufs_with_counter(
     Ok(out)
 }
 
-fn read_u32_from_cbufs(
-    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+fn read_u32_from_cbufs<B: AsRef<[u8]>>(
+    cbufs: &[(ShaderStage, u32, B)],
     slot: u32,
     byte_offset: u32,
 ) -> Result<u32, GpuExecError> {
     let data = cbufs
         .iter()
         .find(|(_, s, _)| *s == slot)
-        .map(|(_, _, b)| b.as_slice())
+        .map(|(_, _, b)| b.as_ref())
         .ok_or(GpuExecError::InvalidSurface("kepler_compute_missing_cbuf"))?;
     let off = usize::try_from(byte_offset)
         .map_err(|_| GpuExecError::InvalidSurface("kepler_compute_cbuf_oob"))?;
@@ -1050,9 +1050,9 @@ fn fetch_compute_storage_images_inner(
     clippy::too_many_arguments,
     reason = "fetches compute storage images with optional resident VRAM surface matcher"
 )]
-pub(crate) fn fetch_compute_storage_images_with_resident(
+pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     bindings: &[StorageImageBinding],
-    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    cbufs: &[(ShaderStage, u32, B)],
     snapshot: &KeplerComputeDispatchSnapshot,
     extended_formats_supported: bool,
     bus: &mut dyn GpuMemoryBus,
@@ -1535,9 +1535,9 @@ pub(crate) fn fetch_compute_textures_2d_inner(
     clippy::too_many_lines,
     reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, resident VRAM matching, and per-layer alias ranges"
 )]
-pub(crate) fn fetch_compute_textures_2d_with_resident(
+pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
     bindings: &[Texture2dBinding],
-    cbufs: &[(ShaderStage, u32, Vec<u8>)],
+    cbufs: &[(ShaderStage, u32, B)],
     snapshot: &KeplerComputeDispatchSnapshot,
     limits: &ComputeDeviceLimits,
     bus: &mut dyn GpuMemoryBus,
@@ -4385,16 +4385,7 @@ error={err_msg}
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
         timers_enabled: bool,
-    ) -> Result<
-        (
-            Arc<[u8]>,
-            u64,
-            ShaderIsa,
-            CachedComputeTranslation,
-            Vec<(ShaderStage, u32, Vec<u8>)>,
-        ),
-        GpuExecError,
-    > {
+    ) -> Result<(Arc<[u8]>, u64, ShaderIsa, CachedComputeTranslation), GpuExecError> {
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
@@ -4453,21 +4444,7 @@ error={err_msg}
                 .shader_ns
                 .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
         }
-        let t_cb = timers_enabled.then(std::time::Instant::now);
-        let cbufs = fetch_compute_cbufs_with_counter(
-            &tr.resources,
-            snapshot.bindless_cb_slot,
-            &snapshot.qmd.constant_buffers,
-            bus,
-            Some(&mut self.zero_cbuf_bindings),
-        )?;
-        if let Some(t) = t_cb {
-            self.perf.cbuf_ns = self
-                .perf
-                .cbuf_ns
-                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
-        }
-        Ok((final_arc, code_hash, isa, tr, cbufs))
+        Ok((final_arc, code_hash, isa, tr))
     }
 
     pub(crate) fn retranslate_for_resident(
@@ -4504,6 +4481,10 @@ error={err_msg}
 
     pub(crate) fn null_tex_counter_mut(&mut self) -> &mut u64 {
         &mut self.null_texture_bindings
+    }
+
+    pub(crate) fn zero_cbuf_counter_mut(&mut self) -> &mut u64 {
+        &mut self.zero_cbuf_bindings
     }
 
     pub(crate) fn last_vk_error_mut(&mut self) -> &mut Option<String> {

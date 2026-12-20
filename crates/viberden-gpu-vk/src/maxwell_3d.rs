@@ -6713,8 +6713,8 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) view_type: vk::ImageViewType,
 }
 
-const SOFT_BATCHED_RESIDENT_OPS: u32 = 256;
-const MAX_BATCHED_RESIDENT_OPS: u32 = 1024;
+const SOFT_BATCHED_RESIDENT_OPS: u32 = 2048;
+const MAX_BATCHED_RESIDENT_OPS: u32 = 4096;
 const MAX_IN_FLIGHT_BATCHES: usize = 8;
 const MAX_EAGER_STAGING_POOL: usize = 8;
 
@@ -7023,7 +7023,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) spirv_hash: [u8; 32],
     pub(crate) grid: [u32; 3],
     pub(crate) uses_bindless_heap: bool,
-    pub(crate) ubos: Vec<(u32, Vec<u8>)>,
+    pub(crate) ubos: Vec<(u32, Arc<[u8]>)>,
     pub(crate) ssbos: Vec<(u32, ResidentComputeSsboSlice, bool)>,
     pub(crate) ssbo_updates: Vec<ResidentSsboUpdate>,
     pub(crate) shared_ssbos: Vec<crate::kepler_compute_sink::ComputeSharedSsboGroup>,
@@ -18950,7 +18950,7 @@ impl Maxwell3dVkSession {
                 for (binding, data) in &req.ubos {
                     let padded;
                     let src: &[u8] = if data.len() >= 16 {
-                        data.as_slice()
+                        data.as_ref()
                     } else {
                         let mut p = vec![0u8; 16];
                         p[..data.len()].copy_from_slice(data);

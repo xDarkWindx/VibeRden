@@ -310,6 +310,49 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
         Ok(resolved)
     }
 
+    /// Saves a [`RegUndoEntry`] and writes `arg` to `method` in one indexed lookup for macro
+    /// replay fast paths.
+    #[inline]
+    pub(crate) fn save_undo_and_write(
+        &mut self,
+        method: u16,
+        arg: u32,
+    ) -> Result<RegUndoEntry, MaxwellFrontError> {
+        let idx = usize::from(method);
+        let Some(shadow_slot) = self.shadow.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        let Some(reg_slot) = self.regs.get_mut(idx) else {
+            return Err(MaxwellFrontError::InvalidEngineConfig(
+                "register method out of bounds",
+            ));
+        };
+        let prev_reg = *reg_slot;
+        let prev_shadow = *shadow_slot;
+        let was_dirty = self.dirty.is_dirty(idx);
+        let resolved = match self.shadow_control {
+            ShadowRamControl::Track | ShadowRamControl::TrackWithFilter => {
+                *shadow_slot = arg;
+                arg
+            }
+            ShadowRamControl::Passthrough => arg,
+            ShadowRamControl::Replay => prev_shadow,
+        };
+        if prev_reg != resolved {
+            *reg_slot = resolved;
+            self.dirty.mark(idx);
+            self.generation = self.generation.saturating_add(1);
+        }
+        Ok(RegUndoEntry {
+            idx,
+            reg: prev_reg,
+            shadow: prev_shadow,
+            was_dirty,
+        })
+    }
+
     /// Writes `value` directly to `regs[method]` bypassing shadow RAM control, marking dirty and
     /// advancing `generation` only if the value changed.
     pub fn write_direct(&mut self, method: u16, value: u32) -> Result<(), MaxwellFrontError> {

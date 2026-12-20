@@ -2208,17 +2208,44 @@ impl Maxwell3dEngine {
             return Err(err);
         }
 
-        let mut touches_mme = false;
-        let mut touches_upload = false;
+        // Fast path: when every emitted method is an in-bounds pure register write (no side
+        // effects or triggers), `regs.write` is infallible so zero undo logging is needed.
+        let all_infallible_plain_regs = emitted.iter().all(|item| {
+            usize::from(item.method) < MAXWELL_3D_REG_COUNT && !is_special_3d_method(item.method)
+        });
+        if all_infallible_plain_regs {
+            for item in &emitted {
+                let _ = self.regs.write(item.method, item.arg);
+            }
+            self.macro_emitted_scratch = emitted;
+            return Ok(());
+        }
+
         let mut reg_undo = std::mem::take(&mut self.macro_reg_undo_scratch);
         reg_undo.clear();
         let mut cb_undo = std::mem::take(&mut self.macro_cb_undo_scratch);
         cb_undo.clear();
         let mut rt_undo = std::mem::take(&mut self.macro_rt_undo_scratch);
         rt_undo.clear();
-        for item in &emitted {
+        let prev_shadow_ctrl = self.regs.shadow_control();
+        let prev_gen = self.regs.generation();
+        let draw_indexed_snapshot = self.draw_indexed;
+        let draw_instance_offset_snapshot = self.draw_instance_offset;
+        let (prev_rt_sel, prev_rt_off) = self.native_root_tables.selected_offset();
+        let mut mme_snapshot: Option<Box<MaxwellMmeState>> = None;
+        let mut upload_snapshot: Option<Box<MaxwellI2mState>> = None;
+        let start_out = out.len();
+        let mut emit_idx = 0usize;
+        while let Some(&item) = emitted.get(emit_idx) {
+            emit_idx = emit_idx.saturating_add(1);
             let m = item.method;
             if usize::from(m) >= MAXWELL_3D_REG_COUNT {
+                continue;
+            }
+            if !is_special_3d_method(m) {
+                if let Ok(entry) = self.regs.save_undo_and_write(m, item.arg) {
+                    reg_undo.push(entry);
+                }
                 continue;
             }
             if let Some(entry) = self.regs.save_undo(m) {
@@ -2239,7 +2266,9 @@ impl Maxwell3dEngine {
                 | LOAD_MME_INSTRUCTION_RAM
                 | LOAD_MME_START_ADDRESS_RAM_POINTER
                 | LOAD_MME_START_ADDRESS_RAM => {
-                    touches_mme = !self.ampere_mode;
+                    if !self.ampere_mode && mme_snapshot.is_none() {
+                        mme_snapshot = Some(Box::new(self.mme.clone()));
+                    }
                     if let Some(entry) = self.regs.save_undo(LOAD_MME_INSTRUCTION_RAM_POINTER) {
                         reg_undo.push(entry);
                     }
@@ -2248,30 +2277,17 @@ impl Maxwell3dEngine {
                     }
                 }
                 i2m_reg::LINE_LENGTH_IN..=i2m_reg::LOAD_INLINE_DATA => {
-                    touches_upload = true;
+                    if upload_snapshot.is_none() {
+                        upload_snapshot = Some(Box::new(self.upload.clone()));
+                    }
                 }
                 _ => {}
-            }
-        }
-        let prev_shadow_ctrl = self.regs.shadow_control();
-        let prev_gen = self.regs.generation();
-        let draw_indexed_snapshot = self.draw_indexed;
-        let draw_instance_offset_snapshot = self.draw_instance_offset;
-        let (prev_rt_sel, prev_rt_off) = self.native_root_tables.selected_offset();
-        let mme_snapshot = touches_mme.then(|| Box::new(self.mme.clone()));
-        let upload_snapshot = touches_upload.then(|| Box::new(self.upload.clone()));
-        let start_out = out.len();
-        let mut emit_idx = 0usize;
-        while let Some(&item) = emitted.get(emit_idx) {
-            emit_idx = emit_idx.saturating_add(1);
-            if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
-                continue;
             }
             let prev_out_len = out.len();
             if let Err(err) = self.apply_non_macro_method(
                 pos,
                 channel,
-                item.method,
+                m,
                 item.arg,
                 out,
                 Some(&mut cb_undo),
@@ -2315,7 +2331,7 @@ impl Maxwell3dEngine {
                 && let Some(tail) = emitted.get(emit_idx..)
                 && !tail.is_empty()
             {
-                let consumed = self.coalesce_instanced_macro_draws(item.method, tail, out);
+                let consumed = self.coalesce_instanced_macro_draws(m, tail, out);
                 emit_idx = emit_idx.saturating_add(consumed);
             }
         }

@@ -1329,7 +1329,10 @@ pub(crate) fn image_barrier_range_sync(old_layout: Lay, new_layout: Lay) -> (Stg
     };
     let (dst_stage, dst_access) = match new_layout {
         Lay::TRANSFER_DST_OPTIMAL => (Stg::TRANSFER, Acc::TRANSFER_WRITE),
-        Lay::SHADER_READ_ONLY_OPTIMAL => (Stg::ALL_GRAPHICS, Acc::SHADER_READ),
+        Lay::SHADER_READ_ONLY_OPTIMAL => (
+            Stg::ALL_GRAPHICS.bitor(Stg::COMPUTE_SHADER),
+            Acc::SHADER_READ,
+        ),
         _ => (Stg::ALL_COMMANDS, Acc::MEMORY_READ.bitor(Acc::MEMORY_WRITE)),
     };
     (src_stage, src_access, dst_stage, dst_access)

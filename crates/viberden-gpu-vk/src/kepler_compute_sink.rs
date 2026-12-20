@@ -1417,7 +1417,7 @@ fn make_null_compute_texture(
         sampler,
         resident_surface: None,
         resident_assemble: None,
-        content_id: 0,
+        content_id: fnv1a64(b"viberden_null_compute_tex") | 1,
     }
 }
 
@@ -3194,8 +3194,8 @@ impl TransientDispatchState {
         img_upload_staging_pool: &mut Vec<VkBufferEntry>,
         img_readback_staging_pool: &mut Vec<VkBufferEntry>,
     ) {
-        const MAX_POOL: usize = 8;
-        const MAX_IMG_POOL: usize = 16;
+        const MAX_POOL: usize = 128;
+        const MAX_IMG_POOL: usize = 256;
         if let Ok((_, dev)) = dev_handles(ctx)
             && self.pool != vk::DescriptorPool::null()
         {

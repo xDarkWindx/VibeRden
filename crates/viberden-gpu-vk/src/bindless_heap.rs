@@ -10,6 +10,8 @@
 //! submissions of work that bound the heap (the caller flushes first), so update-after-bind only
 //! serves to lift the descriptor count limits.
 
+use std::collections::HashMap;
+
 use ash::vk;
 use viberden_shader::{
     BINDLESS_HEAP_SAMPLER_BINDING, BINDLESS_HEAP_SAMPLER_COUNT, BINDLESS_HEAP_TARGETS,
@@ -98,6 +100,8 @@ struct HeapRingSlot {
     set: vk::DescriptorSet,
     /// Populated image slots, sorted by TIC index.
     images: Vec<HeapImageSlot>,
+    /// Reference counts of live `vk::ImageView`s in `images` for O(1) compute hazard queries.
+    view_counts: HashMap<vk::ImageView, u32>,
     /// Populated sampler slots, sorted by TSC index.
     samplers: Vec<(u32, vk::Sampler)>,
     /// True while the currently open (not yet submitted) command buffer bound this set.
@@ -184,6 +188,7 @@ impl BindlessHeap {
             .map(|set| HeapRingSlot {
                 set,
                 images: Vec::new(),
+                view_counts: HashMap::new(),
                 samplers: Vec::new(),
                 used_in_pending: false,
                 last_fence_seq: 0,
@@ -203,6 +208,12 @@ impl BindlessHeap {
             heap.write_all_null_set(dev, s.set);
         }
         Ok(heap)
+    }
+
+    pub(crate) fn active_contains_view(&self, view: vk::ImageView) -> bool {
+        self.slots
+            .get(self.active)
+            .is_some_and(|slot| slot.view_counts.contains_key(&view))
     }
 
     pub(crate) fn mark_pending_used(&mut self) {
@@ -462,6 +473,10 @@ impl BindlessHeap {
         if let Some(slot) = self.slots.get_mut(self.active) {
             slot.images.clear();
             slot.images.extend_from_slice(images);
+            slot.view_counts.clear();
+            for s in images {
+                *slot.view_counts.entry(s.view).or_insert(0) += 1;
+            }
             slot.samplers.clear();
             slot.samplers.extend_from_slice(samplers);
         }
@@ -576,21 +591,36 @@ impl BindlessHeap {
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
         }
         if let Some(cur) = self.slots.get_mut(self.active) {
+            let dec_view = |counts: &mut HashMap<vk::ImageView, u32>, v: vk::ImageView| {
+                if let Some(c) = counts.get_mut(&v) {
+                    if *c <= 1 {
+                        counts.remove(&v);
+                    } else {
+                        *c -= 1;
+                    }
+                }
+            };
             for &u in updates {
                 match cur.images.binary_search_by_key(&u.tic, |s| s.tic) {
                     Ok(idx) => {
                         if let Some(slot) = cur.images.get_mut(idx) {
+                            if slot.view != u.view {
+                                dec_view(&mut cur.view_counts, slot.view);
+                                *cur.view_counts.entry(u.view).or_insert(0) += 1;
+                            }
                             *slot = u;
                         }
                     }
                     Err(idx) => {
+                        *cur.view_counts.entry(u.view).or_insert(0) += 1;
                         cur.images.insert(idx, u);
                     }
                 }
             }
             for &tic in cleared_tics {
                 if let Ok(idx) = cur.images.binary_search_by_key(&tic, |s| s.tic) {
-                    cur.images.remove(idx);
+                    let removed = cur.images.remove(idx);
+                    dec_view(&mut cur.view_counts, removed.view);
                 }
             }
             for &(tsc, sampler) in sampler_updates {
@@ -648,6 +678,10 @@ mod tests {
             null_sampler: vk::Sampler::from_raw(999),
             slots: vec![HeapRingSlot {
                 set: vk::DescriptorSet::null(),
+                view_counts: images.iter().fold(HashMap::new(), |mut m, s| {
+                    *m.entry(s.view).or_insert(0) += 1;
+                    m
+                }),
                 images,
                 samplers,
                 used_in_pending: false,

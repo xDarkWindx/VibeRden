@@ -226,6 +226,57 @@ impl AmpereLowerCtx<'_> {
         }
     }
 
+    /// Returns `raw_lane & !31` on Wave64+ hosts so 32-lane guest warp shuffles stay inside their
+    /// active 32-lane partition; returns `None` on Wave32 hosts.
+    pub(super) fn warp_partition_base(&mut self) -> Option<ValueId> {
+        if self.config.device_caps.subgroup_size > 32 {
+            let raw = self.emit(
+                Some(IrType::U32),
+                Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+            );
+            let mask = self.const_u32(!31u32);
+            Some(self.emit(Some(IrType::U32), Inst::BitAnd(raw, mask)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the 0..31 guest warp lane ID (`raw_lane & 31` on Wave64+ hosts).
+    pub(super) fn guest_lane_id(&mut self) -> ValueId {
+        let raw = self.emit(
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        if self.config.device_caps.subgroup_size > 32 {
+            let c31 = self.const_u32(31);
+            self.emit(Some(IrType::U32), Inst::BitAnd(raw, c31))
+        } else {
+            raw
+        }
+    }
+
+    /// Emits `SubgroupShuffle(Idx)` for a 0..31 guest lane, offsetting into the active 32-lane
+    /// partition on Wave64+ hosts when `part_base` is `Some`.
+    pub(super) fn shuffle_idx_in_warp(
+        &mut self,
+        value: ValueId,
+        guest_lane: ValueId,
+        part_base: Option<ValueId>,
+    ) -> ValueId {
+        let host_lane = match part_base {
+            Some(base) => self.emit(Some(IrType::U32), Inst::IAdd(guest_lane, base)),
+            None => guest_lane,
+        };
+        self.emit(
+            Some(IrType::U32),
+            Inst::SubgroupShuffle {
+                mode: ShuffleMode::Idx,
+                value,
+                lane_or_delta: host_lane,
+            },
+        )
+    }
+
     pub(super) fn lower_s2r(
         &mut self,
         insn: &AmpereInsn,
@@ -235,10 +286,7 @@ impl AmpereLowerCtx<'_> {
         let dst = u8::try_from(insn.bits(16, if uniform { 6 } else { 8 })).unwrap_or(REG_RZ);
         let special = insn.bits(72, 8);
         let val = match special {
-            0 => self.emit(
-                Some(IrType::U32),
-                Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
-            ),
+            0 => self.guest_lane_id(),
             17 => self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::InvocationId)),
             18 => {
                 let bits = if self.config.y_negate {
@@ -330,14 +378,8 @@ impl AmpereLowerCtx<'_> {
         let lowest = self.emit(Some(IrType::U32), Inst::BitAnd(ballot, neg_ballot));
         let lane = self.emit(Some(IrType::U32), Inst::FindUMsb(lowest));
         let src_val = self.read_u32(src);
-        let val = self.emit(
-            Some(IrType::U32),
-            Inst::SubgroupShuffle {
-                mode: ShuffleMode::Idx,
-                value: src_val,
-                lane_or_delta: lane,
-            },
-        );
+        let part_base = self.warp_partition_base();
+        let val = self.shuffle_idx_in_warp(src_val, lane, part_base);
         let orig = self.reg_origins.get(&src).copied();
         self.write_ur_with_origin(dst, val, None, orig);
     }
@@ -469,6 +511,12 @@ impl AmpereLowerCtx<'_> {
         let reg_lane = insn.op12() == 0x589;
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(REG_RZ);
         let src = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
+        let mask_imm = insn.bits(40, 13);
+        let clamp_imm = mask_imm & 0x1F;
+        let seg_mask_imm = (mask_imm >> 8) & 0x1F;
+        let not_seg_mask_imm = !seg_mask_imm;
+        let clamp_masked_imm = clamp_imm & not_seg_mask_imm;
+
         let lane_val = if reg_lane {
             let r = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
             self.read_u32(r)
@@ -483,18 +531,109 @@ impl AmpereLowerCtx<'_> {
         };
         let pred_dst = u8::try_from(insn.bits(81, 3)).unwrap_or(PRED_PT);
         let val = self.read_u32(src);
-        let res = self.emit(
+
+        let c31 = self.const_u32(31);
+        let seg_mask = self.const_u32(seg_mask_imm);
+        let not_seg_mask = self.const_u32(not_seg_mask_imm);
+        let clamp_masked = self.const_u32(clamp_masked_imm);
+        let raw_lane_id = self.emit(
+            Some(IrType::U32),
+            Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
+        );
+        let guest_lane = if self.config.device_caps.subgroup_size > 32 {
+            self.emit(Some(IrType::U32), Inst::BitAnd(raw_lane_id, c31))
+        } else {
+            raw_lane_id
+        };
+        let min_tid = self.emit(Some(IrType::U32), Inst::BitAnd(guest_lane, seg_mask));
+        let max_tid = self.emit(Some(IrType::U32), Inst::BitOr(min_tid, clamp_masked));
+        let lane_arg = self.emit(Some(IrType::U32), Inst::BitAnd(lane_val, c31));
+
+        let (in_range, shuffle_arg) = match mode {
+            ShuffleMode::Idx => {
+                let lhs = self.emit(Some(IrType::U32), Inst::BitAnd(lane_arg, not_seg_mask));
+                let src_tid = self.emit(Some(IrType::U32), Inst::BitOr(lhs, min_tid));
+                let ok = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Le,
+                        signed: true,
+                        lhs: src_tid,
+                        rhs: max_tid,
+                    },
+                );
+                // On Wave64+ hosts, offset guest lane into the active 32-lane partition.
+                let host_tid = if self.config.device_caps.subgroup_size > 32 {
+                    let c_part_mask = self.const_u32(!31u32);
+                    let part_base =
+                        self.emit(Some(IrType::U32), Inst::BitAnd(raw_lane_id, c_part_mask));
+                    self.emit(Some(IrType::U32), Inst::IAdd(src_tid, part_base))
+                } else {
+                    src_tid
+                };
+                (ok, host_tid)
+            }
+            ShuffleMode::Up => {
+                let src_tid = self.emit(Some(IrType::U32), Inst::ISub(guest_lane, lane_arg));
+                let ok = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Ge,
+                        signed: true,
+                        lhs: src_tid,
+                        rhs: max_tid,
+                    },
+                );
+                (ok, lane_arg)
+            }
+            ShuffleMode::Down => {
+                let src_tid = self.emit(Some(IrType::U32), Inst::IAdd(guest_lane, lane_arg));
+                let ok = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Le,
+                        signed: true,
+                        lhs: src_tid,
+                        rhs: max_tid,
+                    },
+                );
+                (ok, lane_arg)
+            }
+            ShuffleMode::Bfly => {
+                let src_tid = self.emit(Some(IrType::U32), Inst::BitXor(guest_lane, lane_arg));
+                let ok = self.emit(
+                    Some(IrType::U1),
+                    Inst::CmpU32 {
+                        op: CmpOp::Le,
+                        signed: true,
+                        lhs: src_tid,
+                        rhs: max_tid,
+                    },
+                );
+                (ok, lane_arg)
+            }
+        };
+
+        let shuffled = self.emit(
             Some(IrType::U32),
             Inst::SubgroupShuffle {
                 mode,
                 value: val,
-                lane_or_delta: lane_val,
+                lane_or_delta: shuffle_arg,
+            },
+        );
+        let res = self.emit(
+            Some(IrType::U32),
+            Inst::Select {
+                cond: in_range,
+                if_true: shuffled,
+                if_false: val,
+                ty: IrType::U32,
             },
         );
         self.write_u32(dst, res, guard);
         if pred_dst != PRED_PT {
-            let t = self.const_bool(true);
-            self.write_pred(pred_dst, t, guard);
+            self.write_pred(pred_dst, in_range, guard);
         }
     }
 
@@ -525,6 +664,7 @@ impl AmpereLowerCtx<'_> {
         let mut acc = self.const_u32(init_val);
         let c1 = self.const_u32(1);
         let c0 = self.const_u32(0);
+        let part_base = self.warp_partition_base();
         for lane in 0..32u32 {
             let l_const = self.const_u32(lane);
             let shifted = self.emit(Some(IrType::U32), Inst::ShrU(active, l_const));
@@ -538,14 +678,7 @@ impl AmpereLowerCtx<'_> {
                     rhs: c0,
                 },
             );
-            let other = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: val,
-                    lane_or_delta: l_const,
-                },
-            );
+            let other = self.shuffle_idx_in_warp(val, l_const, part_base);
             let combined = match op {
                 0 => self.emit(Some(IrType::U32), Inst::BitAnd(acc, other)),
                 1 => self.emit(Some(IrType::U32), Inst::BitOr(acc, other)),
@@ -590,15 +723,9 @@ impl AmpereLowerCtx<'_> {
         let neg_act = self.emit(Some(IrType::U32), Inst::ISub(zero, active));
         let lowest = self.emit(Some(IrType::U32), Inst::BitAnd(active, neg_act));
         let first_lane = self.emit(Some(IrType::U32), Inst::FindUMsb(lowest));
+        let part_base = self.warp_partition_base();
         let v0 = self.read_u32(src);
-        let ref0 = self.emit(
-            Some(IrType::U32),
-            Inst::SubgroupShuffle {
-                mode: ShuffleMode::Idx,
-                value: v0,
-                lane_or_delta: first_lane,
-            },
-        );
+        let ref0 = self.shuffle_idx_in_warp(v0, first_lane, part_base);
         let mut eq = self.emit(
             Some(IrType::U1),
             Inst::CmpU32 {
@@ -610,14 +737,7 @@ impl AmpereLowerCtx<'_> {
         );
         if wide && src < 254 {
             let v1 = self.read_u32(src.saturating_add(1));
-            let ref1 = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: v1,
-                    lane_or_delta: first_lane,
-                },
-            );
+            let ref1 = self.shuffle_idx_in_warp(v1, first_lane, part_base);
             let eq1 = self.emit(
                 Some(IrType::U1),
                 Inst::CmpU32 {
@@ -940,10 +1060,7 @@ impl AmpereLowerCtx<'_> {
         }
         if access == 3 {
             if skew {
-                let lane = self.emit(
-                    Some(IrType::U32),
-                    Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
-                );
+                let lane = self.guest_lane_id();
                 let c2 = self.const_u32(2);
                 let scaled = self.emit(Some(IrType::U32), Inst::Shl(lane, c2));
                 entry = self.emit(Some(IrType::U32), Inst::IAdd(entry, scaled));
@@ -962,10 +1079,7 @@ impl AmpereLowerCtx<'_> {
         }
         let base = self.read_u32(offset_reg);
         let val = if skew {
-            let lane = self.emit(
-                Some(IrType::U32),
-                Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId),
-            );
+            let lane = self.guest_lane_id();
             self.emit(Some(IrType::U32), Inst::IAdd(base, lane))
         } else {
             base

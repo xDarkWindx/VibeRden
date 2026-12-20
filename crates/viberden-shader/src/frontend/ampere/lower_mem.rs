@@ -9,7 +9,7 @@
 use crate::contract::{MAX_UBOS_PER_STAGE, ShaderError};
 use crate::frontend::ampere::decode::{AmpereGuard, AmpereInsn, PRED_PT, REG_RZ, UREG_URZ};
 use crate::frontend::ampere::lower::{AmpereLowerCtx, CbufOrigin};
-use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ShuffleMode, SysVal, ValueId};
+use crate::ir::{AtomicOp, BarrierScope, CmpOp, Inst, IrType, ValueId};
 
 fn sign_extend_24(raw: u32) -> i32 {
     ((raw << 8).cast_signed()) >> 8
@@ -1176,7 +1176,8 @@ impl AmpereLowerCtx<'_> {
     /// Matches `Vibeden/src/shader_recompiler/frontend/ampere/ops_half.cpp` `TransposeB16`:
     /// lane `l` (`r = l / 4`, `q = l % 4`) gathers elements `(2q, r)` and `(2q + 1, r)`.
     fn transpose_b16(&mut self, value: ValueId) -> ValueId {
-        let lane = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId));
+        let lane = self.guest_lane_id();
+        let part_base = self.warp_partition_base();
         let c3 = self.const_u32(3);
         let c4 = self.const_u32(4);
         let c2 = self.const_u32(2);
@@ -1192,25 +1193,11 @@ impl AmpereLowerCtx<'_> {
         let lane_bit2 = self.emit(Some(IrType::U32), Inst::BitAnd(lane, c4));
         let shift = self.emit(Some(IrType::U32), Inst::Shl(lane_bit2, c2));
 
-        let shuf0 = self.emit(
-            Some(IrType::U32),
-            Inst::SubgroupShuffle {
-                mode: ShuffleMode::Idx,
-                value,
-                lane_or_delta: low_lane,
-            },
-        );
+        let shuf0 = self.shuffle_idx_in_warp(value, low_lane, part_base);
         let first_shifted = self.emit(Some(IrType::U32), Inst::ShrU(shuf0, shift));
         let first = self.emit(Some(IrType::U32), Inst::BitAnd(first_shifted, mask16));
 
-        let shuf1 = self.emit(
-            Some(IrType::U32),
-            Inst::SubgroupShuffle {
-                mode: ShuffleMode::Idx,
-                value,
-                lane_or_delta: high_lane,
-            },
-        );
+        let shuf1 = self.shuffle_idx_in_warp(value, high_lane, part_base);
         let second_shifted = self.emit(Some(IrType::U32), Inst::ShrU(shuf1, shift));
         let second = self.emit(Some(IrType::U32), Inst::BitAnd(second_shifted, mask16));
         let second_hi = self.emit(Some(IrType::U32), Inst::Shl(second, c16));
@@ -1298,7 +1285,8 @@ impl AmpereLowerCtx<'_> {
             address = self.emit(Some(IrType::U32), Inst::IAdd(address, u_val));
         }
 
-        let lane = self.emit(Some(IrType::U32), Inst::LoadSysVal(SysVal::SubgroupLocalInvocationId));
+        let lane = self.guest_lane_id();
+        let part_base = self.warp_partition_base();
         let c2 = self.const_u32(2);
         let c3 = self.const_u32(3);
         let row = self.emit(Some(IrType::U32), Inst::ShrU(lane, c2));
@@ -1313,14 +1301,7 @@ impl AmpereLowerCtx<'_> {
                 let d = self.const_u32(u32::from(matrix).saturating_mul(8));
                 self.emit(Some(IrType::U32), Inst::IAdd(row, d))
             };
-            let row_addr = self.emit(
-                Some(IrType::U32),
-                Inst::SubgroupShuffle {
-                    mode: ShuffleMode::Idx,
-                    value: address,
-                    lane_or_delta: src_lane,
-                },
-            );
+            let row_addr = self.shuffle_idx_in_warp(address, src_lane, part_base);
             let with_col = self.emit(Some(IrType::U32), Inst::IAdd(row_addr, col_bytes));
             let byte_addr = if offset24 == 0 {
                 with_col

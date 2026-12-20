@@ -8530,7 +8530,7 @@ struct LastDrawPreambleCache {
     fixed_point_size_bits: Option<u32>,
     base_rasterizer_state: RasterizerState,
     depth_bias: DepthBiasParams,
-    payload: Arc<CachedDrawPreamblePayload>,
+    payload: Option<Arc<CachedDrawPreamblePayload>>,
 }
 
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
@@ -8748,12 +8748,30 @@ const MAX_RECYCLED_DRAW_REQS: usize = 256;
 const DRAW_REQ_BATCH_XFER: usize = 32;
 const MAX_RECYCLED_COMPUTE_REQS: usize = 128;
 const COMPUTE_REQ_BATCH_XFER: usize = 16;
+const MAX_RECYCLED_CBUF_ARCS: usize = 512;
+const MAX_RECYCLED_CBUF_LEN: usize = 65_536;
+const MAX_LOCAL_CBUF_ARCS_PER_LEN: usize = 64;
+const MAX_LOCAL_CBUF_ARCS_TOTAL: usize = 512;
+const MAX_RECYCLED_PREAMBLE_ARCS: usize = 64;
 
 type DrawReqPool = Arc<Mutex<Vec<Box<WorkerResidentDrawReq>>>>;
 type ComputeReqPool = Arc<Mutex<Vec<Box<ResidentComputeReq>>>>;
+type CbufArcPool = Arc<Mutex<Vec<Arc<[u8]>>>>;
+type PreambleArcPool = Arc<Mutex<Vec<Arc<CachedDrawPreamblePayload>>>>;
 
-fn reset_compute_req_for_pool(req: &mut ResidentComputeReq) {
-    req.ubos.clear();
+fn reset_compute_req_for_pool(
+    req: &mut ResidentComputeReq,
+    local_cbuf_arcs: &mut Vec<Arc<[u8]>>,
+) {
+    for (_, ubo) in req.ubos.drain(..) {
+        if let ResidentComputeUbo::Inline(CbufData::Shared(mut arc)) = ubo
+            && arc.len() <= MAX_RECYCLED_CBUF_LEN
+            && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
+            && Arc::get_mut(&mut arc).is_some()
+        {
+            local_cbuf_arcs.push(arc);
+        }
+    }
     req.ssbos.clear();
     req.ssbo_updates.clear();
     req.shared_ssbos.clear();
@@ -8761,6 +8779,33 @@ fn reset_compute_req_for_pool(req: &mut ResidentComputeReq) {
     req.sampled_textures.clear();
     req.evict_texture_content_ids.clear();
     req.eager_readback_ids.clear();
+}
+
+fn flush_recycled_cbuf_arcs(pool: &CbufArcPool, local: &mut Vec<Arc<[u8]>>) {
+    if local.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = pool.lock() {
+        let avail = MAX_RECYCLED_CBUF_ARCS.saturating_sub(guard.len());
+        let take = local.len().min(avail);
+        guard.extend(local.drain(..take));
+    }
+    local.clear();
+}
+
+fn flush_recycled_preambles(
+    pool: &PreambleArcPool,
+    local: &mut Vec<Arc<CachedDrawPreamblePayload>>,
+) {
+    if local.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = pool.lock() {
+        let avail = MAX_RECYCLED_PREAMBLE_ARCS.saturating_sub(guard.len());
+        let take = local.len().min(avail);
+        guard.extend(local.drain(..take));
+    }
+    local.clear();
 }
 
 fn flush_recycled_compute_reqs(pool: &ComputeReqPool, local: &mut Vec<Box<ResidentComputeReq>>) {
@@ -8775,10 +8820,26 @@ fn flush_recycled_compute_reqs(pool: &ComputeReqPool, local: &mut Vec<Box<Reside
     local.clear();
 }
 
-fn reset_draw_req_for_pool(req: &mut WorkerResidentDrawReq) {
+fn reset_draw_req_for_pool(
+    req: &mut WorkerResidentDrawReq,
+    local_cbuf_arcs: &mut Vec<Arc<[u8]>>,
+    local_preambles: &mut Vec<Arc<CachedDrawPreamblePayload>>,
+) {
     req.target.format_len = 0;
     req.heap = None;
-    req.cached_preamble = None;
+    if let Some(mut arc) = req.cached_preamble.take()
+        && local_preambles.len() < MAX_RECYCLED_PREAMBLE_ARCS
+        && let Some(p) = Arc::get_mut(&mut arc)
+    {
+        p.vs_key = None;
+        p.fs_key = None;
+        p.vs_bytecode = empty_bytes_arc();
+        p.fs_bytecode = empty_bytes_arc();
+        p.vertex_layout.streams.clear();
+        p.vertex_layout.attributes.clear();
+        p.blend_states.clear();
+        local_preambles.push(arc);
+    }
     req.cached_rt_zeta = None;
     req.rts.clear();
     req.zeta = None;
@@ -8794,7 +8855,15 @@ fn reset_draw_req_for_pool(req: &mut WorkerResidentDrawReq) {
     req.resident_vbs.clear();
     req.resident_ib = None;
     req.cached_max_index = None;
-    req.cbufs.clear();
+    for (_, _, data) in req.cbufs.drain(..) {
+        if let CbufData::Shared(mut arc) = data
+            && arc.len() <= MAX_RECYCLED_CBUF_LEN
+            && local_cbuf_arcs.len() < MAX_RECYCLED_CBUF_ARCS
+            && Arc::get_mut(&mut arc).is_some()
+        {
+            local_cbuf_arcs.push(arc);
+        }
+    }
     req.cbuf_ids.clear();
     req.resident_ubos.clear();
     req.ssbos.clear();
@@ -8856,6 +8925,10 @@ struct WorkerState {
     local_recycled_reqs: Vec<Box<WorkerResidentDrawReq>>,
     compute_req_pool: ComputeReqPool,
     local_recycled_compute_reqs: Vec<Box<ResidentComputeReq>>,
+    cbuf_arc_pool: CbufArcPool,
+    local_recycled_cbuf_arcs: Vec<Arc<[u8]>>,
+    preamble_arc_pool: PreambleArcPool,
+    local_recycled_preambles: Vec<Arc<CachedDrawPreamblePayload>>,
     pending_async: Arc<PendingAsyncMsgs>,
     /// Fast local flag set when a compute dispatch records a history-predicted dirty SSBO so we
     /// flush the eager DMA copy at compute->graphics phase boundaries or before blocking on `rx`.
@@ -9317,21 +9390,28 @@ impl WorkerState {
     }
 
     fn recycle_draw_req_local(&mut self, mut req: Box<WorkerResidentDrawReq>, flush_now: bool) {
-        reset_draw_req_for_pool(&mut req);
+        reset_draw_req_for_pool(
+            &mut req,
+            &mut self.local_recycled_cbuf_arcs,
+            &mut self.local_recycled_preambles,
+        );
         self.local_recycled_reqs.push(req);
         if flush_now || self.local_recycled_reqs.len() >= DRAW_REQ_BATCH_XFER {
             flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
+            flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+            flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
         }
     }
 
     fn recycle_compute_req_local(&mut self, mut req: Box<ResidentComputeReq>, flush_now: bool) {
-        reset_compute_req_for_pool(&mut req);
+        reset_compute_req_for_pool(&mut req, &mut self.local_recycled_cbuf_arcs);
         self.local_recycled_compute_reqs.push(req);
         if flush_now || self.local_recycled_compute_reqs.len() >= COMPUTE_REQ_BATCH_XFER {
             flush_recycled_compute_reqs(
                 &self.compute_req_pool,
                 &mut self.local_recycled_compute_reqs,
             );
+            flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
         }
     }
 
@@ -9914,6 +9994,8 @@ impl WorkerState {
             &self.compute_req_pool,
             &mut self.local_recycled_compute_reqs,
         );
+        flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+        flush_recycled_preambles(&self.preamble_arc_pool, &mut self.local_recycled_preambles);
         self.has_eager_ssbo_pending = false;
         if let Some(session) = self.session.as_mut() {
             if let Err(err) = session.maybe_submit_idle_batch() {
@@ -10281,6 +10363,11 @@ impl WorkerState {
                     &self.compute_req_pool,
                     &mut self.local_recycled_compute_reqs,
                 );
+                flush_recycled_cbuf_arcs(&self.cbuf_arc_pool, &mut self.local_recycled_cbuf_arcs);
+                flush_recycled_preambles(
+                    &self.preamble_arc_pool,
+                    &mut self.local_recycled_preambles,
+                );
                 self.pending_async.recycle_batch(msgs);
                 if !keep_running {
                     return false;
@@ -10579,6 +10666,10 @@ pub struct VkMaxwell3dSink {
     local_draw_req_pool: Vec<Box<WorkerResidentDrawReq>>,
     compute_req_pool: ComputeReqPool,
     local_compute_req_pool: Vec<Box<ResidentComputeReq>>,
+    cbuf_arc_pool: CbufArcPool,
+    preamble_arc_pool: PreambleArcPool,
+    local_preamble_arc_pool: Vec<Arc<CachedDrawPreamblePayload>>,
+    recycled_preamble_box: Option<Box<LastDrawPreambleCache>>,
     compute_dummy_target: ActiveSessionKey,
     scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     scratch_compute_cbufs: Vec<(ShaderStage, u32, CbufData)>,
@@ -13422,8 +13513,11 @@ impl VkMaxwell3dSink {
         ssbo_content_cache.retain_host_bytes = residency_mode != GpuResidencyMode::Resident;
         let mut geom_buffer_cache = GeomBufferCache::default();
         geom_buffer_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        let cbuf_arc_pool: CbufArcPool =
+            Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_CBUF_ARCS)));
         let mut cbuf_read_cache = CbufReadCache::default();
         cbuf_read_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
+        cbuf_read_cache.shared_arc_pool = Some(Arc::clone(&cbuf_arc_pool));
         let mut texture_cache =
             TextureDecodeCache::with_residency_and_gob_swap(residency_mode, turing_gob_swap);
         texture_cache.gpu_astc_decode = config.policies.astc_decode_mode() == AstcDecodeMode::Gpu;
@@ -13530,6 +13624,10 @@ impl VkMaxwell3dSink {
             local_draw_req_pool: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
             compute_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_COMPUTE_REQS))),
             local_compute_req_pool: Vec::with_capacity(COMPUTE_REQ_BATCH_XFER),
+            cbuf_arc_pool,
+            preamble_arc_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS))),
+            local_preamble_arc_pool: Vec::with_capacity(MAX_RECYCLED_PREAMBLE_ARCS),
+            recycled_preamble_box: None,
             compute_dummy_target: ActiveSessionKey::single(
                 1,
                 1,
@@ -16189,6 +16287,8 @@ impl VkMaxwell3dSink {
             let worker_async_error = Arc::clone(&self.async_error);
             let worker_draw_req_pool = Arc::clone(&self.draw_req_pool);
             let worker_compute_req_pool = Arc::clone(&self.compute_req_pool);
+            let worker_cbuf_arc_pool = Arc::clone(&self.cbuf_arc_pool);
+            let worker_preamble_arc_pool = Arc::clone(&self.preamble_arc_pool);
             let worker_pending_async = Arc::clone(&self.pending_async);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
@@ -16229,6 +16329,10 @@ impl VkMaxwell3dSink {
                         local_recycled_reqs: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
                         compute_req_pool: worker_compute_req_pool,
                         local_recycled_compute_reqs: Vec::with_capacity(COMPUTE_REQ_BATCH_XFER),
+                        cbuf_arc_pool: worker_cbuf_arc_pool,
+                        local_recycled_cbuf_arcs: Vec::with_capacity(64),
+                        preamble_arc_pool: worker_preamble_arc_pool,
+                        local_recycled_preambles: Vec::with_capacity(16),
                         pending_async: worker_pending_async,
                         has_eager_ssbo_pending: false,
                     };
@@ -16550,6 +16654,53 @@ fn read_native_root_table_word(
     Ok(native_root_tables.map_or(0, |rt| rt.read(bank, byte_offset)))
 }
 
+#[inline(never)]
+fn alloc_shared_cbuf_arc_cold(
+    shared_arc_pool: &Option<CbufArcPool>,
+    local_arc_pool: &mut FxHashMap<usize, Vec<Arc<[u8]>>>,
+    local_arc_count: &mut usize,
+    slice: &[u8],
+) -> CbufData {
+    let len = slice.len();
+    if len <= MAX_RECYCLED_CBUF_LEN {
+        let popped = local_arc_pool.get_mut(&len).and_then(Vec::pop).or_else(|| {
+            if let Some(pool) = shared_arc_pool
+                && let Ok(mut guard) = pool.try_lock()
+            {
+                for mut arc in guard.drain(..) {
+                    let alen = arc.len();
+                    if alen <= INLINE_CBUF_CAP
+                        || alen > MAX_RECYCLED_CBUF_LEN
+                        || *local_arc_count >= MAX_LOCAL_CBUF_ARCS_TOTAL
+                        || Arc::get_mut(&mut arc).is_none()
+                    {
+                        continue;
+                    }
+                    if !local_arc_pool.contains_key(&alen) && local_arc_pool.len() >= 64 {
+                        continue;
+                    }
+                    let bucket = local_arc_pool.entry(alen).or_default();
+                    if bucket.len() < MAX_LOCAL_CBUF_ARCS_PER_LEN {
+                        bucket.push(arc);
+                        *local_arc_count = local_arc_count.saturating_add(1);
+                    }
+                }
+            }
+            local_arc_pool.get_mut(&len).and_then(Vec::pop)
+        });
+        if let Some(mut arc) = popped {
+            *local_arc_count = local_arc_count.saturating_sub(1);
+            if let Some(dst) = Arc::get_mut(&mut arc)
+                && dst.len() == len
+            {
+                dst.copy_from_slice(slice);
+                return CbufData::Shared(arc);
+            }
+        }
+    }
+    CbufData::Shared(Arc::from(slice))
+}
+
 #[derive(Default)]
 pub(crate) struct CbufReadCache {
     entries: FxHashMap<(u64, usize, usize), CbufCacheEntry>,
@@ -16561,6 +16712,9 @@ pub(crate) struct CbufReadCache {
     dirty_ssbos: Arc<DirtySsboIndex>,
     local_dirty_va_spans: Vec<(u64, u64)>,
     local_dirty_va_gen: u64,
+    shared_arc_pool: Option<CbufArcPool>,
+    local_arc_pool: FxHashMap<usize, Vec<Arc<[u8]>>>,
+    local_arc_count: usize,
 }
 
 struct CbufCacheEntry {
@@ -16610,6 +16764,35 @@ impl CbufReadCache {
             self.zero_cbuf_16_id = self.alloc_id();
         }
         self.zero_cbuf_16_id
+    }
+
+    fn recycle_local_arc(&mut self, mut arc: Arc<[u8]>) {
+        let len = arc.len();
+        if len <= INLINE_CBUF_CAP
+            || len > MAX_RECYCLED_CBUF_LEN
+            || self.local_arc_count >= MAX_LOCAL_CBUF_ARCS_TOTAL
+            || Arc::get_mut(&mut arc).is_none()
+        {
+            return;
+        }
+        if !self.local_arc_pool.contains_key(&len) && self.local_arc_pool.len() >= 64 {
+            return;
+        }
+        let bucket = self.local_arc_pool.entry(len).or_default();
+        if bucket.len() < MAX_LOCAL_CBUF_ARCS_PER_LEN {
+            bucket.push(arc);
+            self.local_arc_count = self.local_arc_count.saturating_add(1);
+        }
+    }
+
+    #[inline(never)]
+    fn alloc_shared_scratch_from_pool(&mut self, len: usize) -> CbufData {
+        alloc_shared_cbuf_arc_cold(
+            &self.shared_arc_pool,
+            &mut self.local_arc_pool,
+            &mut self.local_arc_count,
+            self.read_scratch.get(..len).unwrap_or(&[]),
+        )
     }
 
     #[inline]
@@ -16776,23 +16959,31 @@ impl CbufReadCache {
                 }
                 let next_miss = entry.consecutive_misses.saturating_add(1);
                 // Reuse the existing `Arc<[u8]>` backing in place when the worker has already
-                // dropped the previous ref, avoiding Windows backend-heap (>16 KiB) alloc/free churn.
-                let data = match &mut entry.bytes {
-                    CbufData::Shared(arc) if arc.len() == fresh_slice.len() => {
-                        if let Some(dst) = Arc::get_mut(arc) {
-                            dst.copy_from_slice(fresh_slice);
-                            entry.bytes.clone()
-                        } else {
-                            let fresh = CbufData::from_slice(fresh_slice);
-                            entry.bytes = fresh.clone();
-                            fresh
-                        }
-                    }
-                    _ => {
-                        let fresh = CbufData::from_slice(fresh_slice);
-                        entry.bytes = fresh.clone();
-                        fresh
-                    }
+                // dropped the previous ref, or pull a recycled exact-size `Arc<[u8]>` returned by
+                // the worker to eliminate Windows backend-heap alloc/free churn.
+                let mut reused: Option<CbufData> = None;
+                if let CbufData::Shared(arc) = &mut entry.bytes
+                    && arc.len() == fresh_slice.len()
+                    && let Some(dst) = Arc::get_mut(arc)
+                {
+                    dst.copy_from_slice(fresh_slice);
+                    reused = Some(entry.bytes.clone());
+                }
+                let data = if let Some(r) = reused {
+                    r
+                } else {
+                    let fresh = if len_usize <= INLINE_CBUF_CAP {
+                        CbufData::from_slice(fresh_slice)
+                    } else {
+                        alloc_shared_cbuf_arc_cold(
+                            &self.shared_arc_pool,
+                            &mut self.local_arc_pool,
+                            &mut self.local_arc_count,
+                            fresh_slice,
+                        )
+                    };
+                    entry.bytes = fresh.clone();
+                    fresh
                 };
                 self.next_cbuf_id = self.next_cbuf_id.wrapping_add(1);
                 if self.next_cbuf_id == 0 {
@@ -16852,8 +17043,11 @@ impl CbufReadCache {
         } else {
             cur_global
         };
-        let fresh_slice = &self.read_scratch[..len_usize];
-        let data = CbufData::from_slice(fresh_slice);
+        let data = if len_usize <= INLINE_CBUF_CAP {
+            CbufData::from_slice(&self.read_scratch[..len_usize])
+        } else {
+            self.alloc_shared_scratch_from_pool(len_usize)
+        };
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
             // Capture `region_write_epoch` immediately for large cbufs (>= 512 B) so 4 KiB-64 KiB
@@ -16874,7 +17068,13 @@ impl CbufReadCache {
                 None
             };
             if self.entries.len() >= 16_384 && !self.entries.contains_key(&key) {
-                self.entries.clear();
+                let drained: Vec<CbufCacheEntry> =
+                    self.entries.drain().map(|(_, entry)| entry).collect();
+                for entry in drained {
+                    if let CbufData::Shared(arc) = entry.bytes {
+                        self.recycle_local_arc(arc);
+                    }
+                }
             }
             self.entries.insert(
                 key,
@@ -17133,7 +17333,11 @@ fn fetch_stage_cbufs_cached(
                     *dst = w.to_le_bytes();
                 }
             }
-            let data = CbufData::from_slice(&cbuf_cache.read_scratch[..len]);
+            let data = if len <= INLINE_CBUF_CAP {
+                CbufData::from_slice(&cbuf_cache.read_scratch[..len])
+            } else {
+                cbuf_cache.alloc_shared_scratch_from_pool(len)
+            };
             let cid = if let Some(words) = words_opt {
                 let id = cbuf_cache.alloc_id();
                 if let Some(slot) = cbuf_cache
@@ -26689,6 +26893,47 @@ fn build_fermi2d_resident_key(
     ))
 }
 
+impl VkMaxwell3dSink {
+    fn recycle_missed_preamble(&mut self, mut cached: Box<LastDrawPreambleCache>) {
+        cached.ctx.rts.clear();
+        if cached.ctx.rts.capacity() > self.scratch_ctx_rts.capacity() {
+            std::mem::swap(&mut self.scratch_ctx_rts, &mut cached.ctx.rts);
+        }
+        cached.ctx.formats.clear();
+        if cached.ctx.formats.capacity() > self.scratch_ctx_formats.capacity() {
+            std::mem::swap(&mut self.scratch_ctx_formats, &mut cached.ctx.formats);
+        }
+        if let Some(mut arc) = cached.payload.take()
+            && self.local_preamble_arc_pool.len() < MAX_RECYCLED_PREAMBLE_ARCS
+            && let Some(p) = Arc::get_mut(&mut arc)
+        {
+            p.vs_key = None;
+            p.fs_key = None;
+            p.vs_bytecode = empty_bytes_arc();
+            p.fs_bytecode = empty_bytes_arc();
+            p.vertex_layout.streams.clear();
+            p.vertex_layout.attributes.clear();
+            p.blend_states.clear();
+            self.local_preamble_arc_pool.push(arc);
+        }
+        if self.recycled_preamble_box.is_none() {
+            self.recycled_preamble_box = Some(cached);
+        }
+    }
+
+    fn take_recycled_preamble_arc(&mut self) -> Option<Arc<CachedDrawPreamblePayload>> {
+        if let Some(arc) = self.local_preamble_arc_pool.pop() {
+            return Some(arc);
+        }
+        if let Ok(mut guard) = self.preamble_arc_pool.try_lock()
+            && !guard.is_empty()
+        {
+            self.local_preamble_arc_pool.extend(guard.drain(..));
+        }
+        self.local_preamble_arc_pool.pop()
+    }
+}
+
 impl Maxwell3dDrawSink for VkMaxwell3dSink {
     fn clear(
         &mut self,
@@ -26793,7 +27038,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             } else {
                 false
             };
-            if mem_ok {
+            if mem_ok
+                && let Some(payload_arc) = cached.payload.as_ref().map(Arc::clone)
+            {
                 if cmd.instance_count == 0 {
                     self.last_draw_preamble = Some(cached);
                     return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
@@ -26809,7 +27056,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     let fp = resolve_fixed_point_size_bits(
                         topology,
                         cmd,
-                        &cached.payload.vs_tr.resources.output_attrs,
+                        &payload_arc.vs_tr.resources.output_attrs,
                     );
                     match resolve_draw_rasterizer_and_bias(
                         cmd,
@@ -26839,8 +27086,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 let mut cbuf_ids = std::mem::take(&mut self.scratch_cbuf_ids);
                 let mut resident_ubos = std::mem::take(&mut self.scratch_resident_ubos);
                 let cbuf_res = fetch_all_draw_cbufs_cached(
-                    &cached.payload.vs_tr,
-                    &cached.payload.fs_tr,
+                    &payload_arc.vs_tr,
+                    &payload_arc.fs_tr,
                     cmd,
                     bus,
                     &mut self.cbuf_read_cache,
@@ -26862,8 +27109,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     return Err(e);
                 }
                 let fetched_ssbos = match self.fetch_draw_ssbos_recorded(
-                    &cached.payload.vs_tr.resources.ssbos,
-                    &cached.payload.fs_tr.resources.ssbos,
+                    &payload_arc.vs_tr.resources.ssbos,
+                    &payload_arc.fs_tr.resources.ssbos,
                     &cbufs,
                     cmd.native_root_tables.as_deref(),
                     bus,
@@ -26892,7 +27139,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     cached.scissor,
                     cached.depth_state,
                     ResidentDrawInputs::Cached {
-                        payload: Arc::clone(&cached.payload),
+                        payload: payload_arc,
                         base_rasterizer_state: cached.base_rasterizer_state,
                         depth_bias: cached.depth_bias,
                     },
@@ -26908,6 +27155,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 self.last_draw_preamble = Some(cached);
                 return res;
             }
+            self.recycle_missed_preamble(cached);
         }
         let ctx = validate_draw_preconditions_into(
             cmd,
@@ -27296,37 +27544,72 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     lower_left_frag_coord_height_bits,
                 )
             {
-                let payload = Arc::new(CachedDrawPreamblePayload {
-                    vs_key,
-                    vs_tr,
-                    vs_bytecode,
-                    vs_digest,
-                    fs_key,
-                    fs_tr,
-                    fs_bytecode,
-                    fs_digest,
-                    vertex_layout,
-                    blend_states,
-                });
-                let cached = Box::new(LastDrawPreambleCache {
+                let sh_gmmu_gen = sh_mru.gmmu_gen;
+                let sh_host_epoch = sh_mru.host_epoch;
+                let sh_global_write_epoch = sh_mru.global_write_epoch;
+                let sh_armed_invalidation_epoch = sh_mru.armed_invalidation_epoch;
+                let sh_vs_va = sh_mru.vs_va;
+                let sh_vs_len = sh_mru.vs_len;
+                let sh_vs_region_epoch = sh_mru.vs_region_epoch;
+                let sh_vs_region_epochs = sh_mru.vs_region_epochs.clone();
+                let sh_fs_enabled = sh_mru.fs_enabled;
+                let sh_fs_va = sh_mru.fs_va;
+                let sh_fs_len = sh_mru.fs_len;
+                let sh_fs_region_epoch = sh_mru.fs_region_epoch;
+                let sh_fs_region_epochs = sh_mru.fs_region_epochs.clone();
+                let sh_device_caps_synced = sh_mru.device_caps_synced;
+                let sh_demote = sh_mru.demote;
+                let sh_dual_src_supported = sh_mru.dual_src_supported;
+                let payload = if let Some(mut arc) = self.take_recycled_preamble_arc()
+                    && let Some(p) = Arc::get_mut(&mut arc)
+                {
+                    p.vs_key = vs_key;
+                    p.vs_tr = vs_tr;
+                    p.vs_bytecode = vs_bytecode;
+                    p.vs_digest = vs_digest;
+                    p.fs_key = fs_key;
+                    p.fs_tr = fs_tr;
+                    p.fs_bytecode = fs_bytecode;
+                    p.fs_digest = fs_digest;
+                    std::mem::swap(&mut p.vertex_layout, &mut vertex_layout);
+                    self.scratch_vertex_layout = vertex_layout;
+                    std::mem::swap(&mut p.blend_states, &mut blend_states);
+                    self.scratch_blend_states = blend_states;
+                    arc
+                } else {
+                    Arc::new(CachedDrawPreamblePayload {
+                        vs_key,
+                        vs_tr,
+                        vs_bytecode,
+                        vs_digest,
+                        fs_key,
+                        fs_tr,
+                        fs_bytecode,
+                        fs_digest,
+                        vertex_layout,
+                        blend_states,
+                    })
+                };
+                let payload_for_draw = Arc::clone(&payload);
+                let new_cache = LastDrawPreambleCache {
                     state_epoch,
                     is_ampere: cmd.is_ampere_shader,
-                    gmmu_gen: sh_mru.gmmu_gen,
-                    host_epoch: sh_mru.host_epoch,
-                    global_write_epoch: sh_mru.global_write_epoch,
-                    armed_invalidation_epoch: sh_mru.armed_invalidation_epoch,
-                    vs_va: sh_mru.vs_va,
-                    vs_len: sh_mru.vs_len,
-                    vs_region_epoch: sh_mru.vs_region_epoch,
-                    vs_region_epochs: sh_mru.vs_region_epochs.clone(),
-                    fs_enabled: sh_mru.fs_enabled,
-                    fs_va: sh_mru.fs_va,
-                    fs_len: sh_mru.fs_len,
-                    fs_region_epoch: sh_mru.fs_region_epoch,
-                    fs_region_epochs: sh_mru.fs_region_epochs.clone(),
-                    device_caps_synced: sh_mru.device_caps_synced,
-                    demote: sh_mru.demote,
-                    dual_src_supported: sh_mru.dual_src_supported,
+                    gmmu_gen: sh_gmmu_gen,
+                    host_epoch: sh_host_epoch,
+                    global_write_epoch: sh_global_write_epoch,
+                    armed_invalidation_epoch: sh_armed_invalidation_epoch,
+                    vs_va: sh_vs_va,
+                    vs_len: sh_vs_len,
+                    vs_region_epoch: sh_vs_region_epoch,
+                    vs_region_epochs: sh_vs_region_epochs,
+                    fs_enabled: sh_fs_enabled,
+                    fs_va: sh_fs_va,
+                    fs_len: sh_fs_len,
+                    fs_region_epoch: sh_fs_region_epoch,
+                    fs_region_epochs: sh_fs_region_epochs,
+                    device_caps_synced: sh_device_caps_synced,
+                    demote: sh_demote,
+                    dual_src_supported: sh_dual_src_supported,
                     ctx,
                     viewport,
                     scissor,
@@ -27338,8 +27621,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     fixed_point_size_bits,
                     base_rasterizer_state,
                     depth_bias,
-                    payload,
-                });
+                    payload: Some(payload),
+                };
+                let cached = if let Some(mut slot) = self.recycled_preamble_box.take() {
+                    *slot = new_cache;
+                    slot
+                } else {
+                    Box::new(new_cache)
+                };
                 Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
                 let res = self.resident_draw(
                     cmd,
@@ -27349,7 +27638,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     cached.scissor,
                     cached.depth_state,
                     ResidentDrawInputs::Cached {
-                        payload: Arc::clone(&cached.payload),
+                        payload: payload_for_draw,
                         base_rasterizer_state: cached.base_rasterizer_state,
                         depth_bias: cached.depth_bias,
                     },

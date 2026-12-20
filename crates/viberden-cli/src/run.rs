@@ -3023,6 +3023,7 @@ impl CliMaxwellGpuBackend {
         trace_recorder: Option<SharedLiveTraceRecorder>,
         window_present: Option<VkMaxwell3dWindowPresentConfig>,
         turing_gob_swap: bool,
+        perf_timing_enabled: bool,
     ) -> Result<Self, String> {
         if hosts.is_empty() {
             return Err(String::from(
@@ -3068,6 +3069,7 @@ impl CliMaxwellGpuBackend {
                 ));
             }
         }
+        sink_3d.set_perf_timing_enabled(perf_timing_enabled);
         sink_3d.set_shader_dump(shader_dump.clone());
         sink_3d.set_rdc_capture(
             live_control
@@ -3130,6 +3132,7 @@ impl CliMaxwellGpuBackend {
             None,
             None,
             false,
+            true,
         )
     }
 
@@ -3440,6 +3443,7 @@ fn attach_maxwell_gpu_backend_with_options(
     trace_recorder: Option<SharedLiveTraceRecorder>,
     window_present: Option<VkMaxwell3dWindowPresentConfig>,
     turing_gob_swap: bool,
+    perf_timing_enabled: bool,
 ) -> Result<
     (
         Arc<Mutex<CliGpuExecDiagnostics>>,
@@ -3459,6 +3463,7 @@ fn attach_maxwell_gpu_backend_with_options(
         trace_recorder,
         window_present,
         turing_gob_swap,
+        perf_timing_enabled,
     )?;
     let diag = backend.diagnostics();
     let present_handle = backend.present_handle();
@@ -3497,6 +3502,7 @@ fn attach_maxwell_gpu_backend(
         None,
         None,
         false,
+        true,
     )
     .map(|(diag, _)| diag)
 }
@@ -7247,6 +7253,10 @@ where
         .ok_or_else(|| String::from("internal error: missing A32 initial context"))?;
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
+    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
+        l.lock()
+            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
+    });
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -7260,6 +7270,7 @@ where
         opts.trace_recorder.clone(),
         opts.window_present.take(),
         turing_gob_swap,
+        perf_timing_enabled,
     )?;
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
@@ -7458,6 +7469,10 @@ where
     )?;
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
+    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
+        l.lock()
+            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
+    });
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host)],
@@ -7471,6 +7486,7 @@ where
         opts.trace_recorder.clone(),
         opts.window_present.take(),
         turing_gob_swap,
+        perf_timing_enabled,
     )?;
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
@@ -8786,6 +8802,10 @@ where
     )?;
     let platform_facts = booted.kernel.platform();
     let turing_gob_swap = platform_facts.platform == Platform::Switch2;
+    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
+        l.lock()
+            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
+    });
     let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
         &booted.nvdrv_state,
         vec![Arc::clone(host_a), Arc::clone(host_b)],
@@ -8799,6 +8819,7 @@ where
         opts.trace_recorder.clone(),
         opts.window_present.take(),
         turing_gob_swap,
+        perf_timing_enabled,
     )?;
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
@@ -21107,6 +21128,7 @@ mod tests {
             None,
             None,
             false,
+            true,
         )
         .unwrap();
         let as_view = viberden_hos::services::nvdrv::OwnedNvGpuAsView::unbound();
@@ -23985,6 +24007,7 @@ mod tests {
             Some(std::sync::Arc::clone(&recorder)),
             None,
             false,
+            true,
         )
         .unwrap();
         super::install_vi_present_hook(
@@ -24217,6 +24240,7 @@ mod tests {
                 Some(std::sync::Arc::clone(&recorder)),
                 None,
                 false,
+                true,
             )?;
             let base_va = 0x2000_0000_u64;
             super::map_fresh_region(
@@ -26038,6 +26062,7 @@ mod tests {
                 None,
                 None,
                 false,
+                true,
             )?;
 
             let base_va = booted.plan.stack_base_va.get();
@@ -26610,6 +26635,7 @@ mod tests {
                 None,
                 None,
                 false,
+                true,
             )?;
 
             let base_va = booted.plan.stack_base_va.get();
@@ -27059,6 +27085,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    true,
                 )?;
                 let base_va = booted.plan.stack_base_va.get();
                 let gpu_mem_guest_va = base_va + 0x1000;
@@ -29235,6 +29262,7 @@ mod tests {
             None,
             None,
             None,
+            true,
             true,
         )
         .unwrap();

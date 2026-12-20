@@ -4115,6 +4115,13 @@ pub struct ComputePerfSnapshot {
     pub host_ssbo_lands: u64,
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedComputeTranslation {
+    pub(crate) spirv: Arc<[u32]>,
+    pub(crate) spirv_hash: [u8; 32],
+    pub(crate) resources: Arc<viberden_shader::ResourceInfo>,
+}
+
 pub struct VkKeplerComputeSink {
     config: VkKeplerComputeSinkConfig,
     translate_config: TranslateConfig,
@@ -4131,7 +4138,7 @@ pub struct VkKeplerComputeSink {
     null_texture_bindings: u64,
     zero_cbuf_bindings: u64,
     translation_cache:
-        HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, viberden_shader::TranslateResult)>,
+        HashMap<ComputeTranslateCacheKey, (u64, Vec<u8>, CachedComputeTranslation)>,
     translation_cache_seq: u64,
     translation_cache_hits: u64,
     translation_cache_misses: u64,
@@ -4376,7 +4383,7 @@ error={err_msg}
         &mut self,
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(Vec<u8>, ShaderIsa, viberden_shader::TranslateResult, Vec<(ShaderStage, u32, Vec<u8>)>), GpuExecError> {
+    ) -> Result<(Vec<u8>, ShaderIsa, CachedComputeTranslation, Vec<(ShaderStage, u32, Vec<u8>)>), GpuExecError> {
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
@@ -4447,7 +4454,7 @@ error={err_msg}
         isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
-    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_tex_masks(qmd, code, isa, uint_tex_mask, sint_tex_mask, 0)
     }
 
@@ -4528,7 +4535,7 @@ error={err_msg}
         qmd: &viberden_gpu_core::QmdDescriptor,
         code: &[u8],
         isa: ShaderIsa,
-    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_tex_masks(qmd, code, isa, 0, 0, 0)
     }
 
@@ -4540,7 +4547,7 @@ error={err_msg}
         uint_tex_mask: u128,
         sint_tex_mask: u128,
         sampled_buffer_tex_mask: u128,
-    ) -> Result<viberden_shader::TranslateResult, GpuExecError> {
+    ) -> Result<CachedComputeTranslation, GpuExecError> {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
             .saturating_add(u64::from(qmd.shader_local_memory_high_size));
         let key = ComputeTranslateCacheKey {
@@ -4630,9 +4637,18 @@ error={err_msg}
         {
             self.translation_cache.remove(&evict_key);
         }
+        let spirv_hash = viberden_shader::hash_spirv_words(
+            &tr.spirv,
+            viberden_shader::TRANSLATOR_REVISION,
+        );
+        let cached = CachedComputeTranslation {
+            spirv: Arc::from(tr.spirv),
+            spirv_hash,
+            resources: Arc::new(tr.resources),
+        };
         self.translation_cache
-            .insert(key, (seq, code.to_vec(), tr.clone()));
-        Ok(tr)
+            .insert(key, (seq, code.to_vec(), cached.clone()));
+        Ok(cached)
     }
 
     fn ensure_worker(&mut self) -> Result<&mpsc::Sender<ComputeWorkerMsg>, GpuExecError> {
@@ -5022,7 +5038,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .collect();
 
         let req = Box::new(WorkerDispatchReq {
-            spirv: tr.spirv,
+            spirv: tr.spirv.to_vec(),
             grid: snapshot.qmd.cta_raster_dim,
             ubos,
             ssbos: fetched_ssbos.ssbos,

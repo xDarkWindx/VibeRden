@@ -2642,10 +2642,35 @@ struct TextureDecodeCacheEntry {
     uploaded_target: Option<TexTarget>,
     write_epoch: Option<u64>,
     gmmu_mapping_gen: Option<u64>,
+    host_mapping_epoch: Option<u64>,
+    single_region_epoch: Option<(usize, u64)>,
     page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     cpu_invalidation_count: u32,
     unchanged_hits: u32,
     volatile: bool,
+}
+
+#[inline]
+fn single_region_from_stamps(stamps: &[(PageIndex, ContentEpoch)]) -> Option<usize> {
+    let first = stamps.first()?;
+    let reg = usize::try_from(first.0.get() >> 9).ok()?;
+    for &(page, _) in &stamps[1..] {
+        let cur = usize::try_from(page.get() >> 9).ok()?;
+        if cur != reg {
+            return None;
+        }
+    }
+    Some(reg)
+}
+
+#[inline]
+fn capture_single_region_epoch(
+    bus: &dyn GpuMemoryBus,
+    stamps: &[(PageIndex, ContentEpoch)],
+) -> Option<(usize, u64)> {
+    let reg = single_region_from_stamps(stamps)?;
+    let ep = bus.physical_region_write_epoch(reg)?;
+    Some((reg, ep))
 }
 
 const DRAW_SCRATCH_BUFFER_CAP_BYTES: usize = 16_777_216;
@@ -2921,6 +2946,8 @@ impl TextureDecodeCache {
         decoded: &mut TicDecodedData,
         write_epoch: Option<u64>,
         gmmu_mapping_gen: Option<u64>,
+        host_mapping_epoch: Option<u64>,
+        single_region_epoch: Option<(usize, u64)>,
         page_stamps: Vec<(PageIndex, ContentEpoch)>,
         cpu_invalidation_count: u32,
         volatile: bool,
@@ -2987,6 +3014,8 @@ impl TextureDecodeCache {
                 uploaded_target: None,
                 write_epoch,
                 gmmu_mapping_gen,
+                host_mapping_epoch,
+                single_region_epoch,
                 page_stamps: stamps_arc,
                 cpu_invalidation_count,
                 unchanged_hits: 0,
@@ -3009,30 +3038,37 @@ impl TextureDecodeCache {
         };
         self.seq = self.seq.saturating_add(1);
         let seq = self.seq;
-        // 1) Fast-path & page-epoch fallback for resident RO textures (`Lote 3B` / `#375`):
-        //    when `region_write_epoch_for_gpu_range` (or `global_write_epoch`) and
-        //    `gmmu_mapping_generation` match (O(1)), or `validate_gpu_page_epochs` +
-        //    `gmmu_mapping_generation` confirm no write or remap touched this surface, return
-        //    cached `TicDecodedData` with zero guest RAM reads and zero hashing.
-        if let Some(footprint) = compute_tic_cache_footprint(tic)
-            && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
-        {
-            let allow_resident_fast_path = allow_resident_fast_path
-                && !self.dirty_ssbos.overlaps_va(tic.address.get(), footprint);
-            if allow_resident_fast_path {
-                // Read epoch and GMMU generation BEFORE any page-epoch check (`[D3]`).
-                let cur_epoch = bus
-                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
-                    .or_else(|| bus.global_write_epoch());
-                let cur_gmmu_gen = bus.gmmu_mapping_generation();
-                if let Some(entry) = self.entries.get_mut(&key)
-                    && entry.footprint == footprint
-                    && !entry.volatile
-                    && let Some(cur_epoch) = cur_epoch
-                    && let Some(cached_epoch) = entry.write_epoch
-                    && let Some(cur_gen) = cur_gmmu_gen
-                    && entry.gmmu_mapping_gen == Some(cur_gen)
+        // 1) Hit-first fast path & page-epoch fallback for resident RO textures (`Lote 3B` / `#375`):
+        //    look up `entries` using the cached `footprint` before `compute_tic_cache_footprint`,
+        //    and check `physical_region_write_epoch` in O(1) for single-region surfaces.
+        if allow_resident_fast_path {
+            let cur_gmmu_gen = bus.gmmu_mapping_generation();
+            let cur_host_epoch = bus.host_mapping_epoch();
+            let mut hit_invalidated = false;
+            if let Some(entry) = self.entries.get_mut(&key)
+                && !entry.volatile
+                && !self.dirty_ssbos.overlaps_va(tic.address.get(), entry.footprint)
+                && let Some(cur_gen) = cur_gmmu_gen
+                && entry.gmmu_mapping_gen == Some(cur_gen)
+                && entry.host_mapping_epoch == cur_host_epoch
+            {
+                if let Some((reg_idx, cached_reg_ep)) = entry.single_region_epoch
+                    && bus.physical_region_write_epoch(reg_idx) == Some(cached_reg_ep)
                 {
+                    entry.last_used = seq;
+                    entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                    if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                        entry.cpu_invalidation_count = 0;
+                    }
+                    self.hits = self.hits.saturating_add(1);
+                    self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                    return Ok(entry.decoded.clone());
+                }
+                let cached_fp = entry.footprint;
+                let cur_epoch = bus
+                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
+                    .or_else(|| bus.global_write_epoch());
+                if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
                     if cur_epoch == cached_epoch {
                         entry.last_used = seq;
                         entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
@@ -3043,14 +3079,17 @@ impl TextureDecodeCache {
                         self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
                         return Ok(entry.decoded.clone());
                     }
+                    let pre_single = single_region_from_stamps(&entry.page_stamps)
+                        .and_then(|r| bus.physical_region_write_epoch(r).map(|ep| (r, ep)));
                     if !entry.page_stamps.is_empty()
                         && bus.validate_gpu_page_epochs_for_range(
                             tic.address,
-                            ByteLen::new(footprint),
+                            ByteLen::new(cached_fp),
                             &entry.page_stamps,
                         )
                     {
                         entry.write_epoch = Some(cur_epoch);
+                        entry.single_region_epoch = pre_single;
                         entry.last_used = seq;
                         entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
                         if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
@@ -3060,41 +3099,57 @@ impl TextureDecodeCache {
                         self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
                         return Ok(entry.decoded.clone());
                     }
-                    entry.unchanged_hits = 0;
-                    entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
-                    entry.write_epoch = None;
-                    entry.gmmu_mapping_gen = None;
-                    entry.page_stamps = Arc::from([]);
-                    self.content_stamps.remove(&entry.decoded.content_id);
-                    if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
-                        entry.volatile = true;
-                        self.volatile_promotions = self.volatile_promotions.saturating_add(1);
-                    }
+                    hit_invalidated = true;
                 }
             }
+            if hit_invalidated
+                && let Some(entry) = self.entries.get_mut(&key)
+            {
+                entry.unchanged_hits = 0;
+                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
+                entry.write_epoch = None;
+                entry.gmmu_mapping_gen = None;
+                entry.host_mapping_epoch = None;
+                entry.single_region_epoch = None;
+                entry.page_stamps = Arc::from([]);
+                self.content_stamps.remove(&entry.decoded.content_id);
+                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+                    entry.volatile = true;
+                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                }
+            }
+        }
+        if let Some(footprint) = compute_tic_cache_footprint(tic)
+            && usize::try_from(footprint).is_ok_and(is_cacheable_texture_footprint)
+        {
+            let allow_resident_fast_path = allow_resident_fast_path
+                && !self.dirty_ssbos.overlaps_va(tic.address.get(), footprint);
 
             let (prev_invalidation_count, is_volatile) = self
                 .entries
                 .get(&key)
                 .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
-            let (armed_stamps, armed_epoch, armed_gmmu_gen) =
+            let (armed_stamps, armed_epoch, armed_gmmu_gen, armed_host_epoch, armed_single_region) =
                 if !allow_resident_fast_path || is_volatile {
-                    (None, None, None)
+                    (None, None, None, None, None)
                 } else {
-                    // Read epoch and GMMU generation BEFORE `arm_ro_gpu_range` (`[D3]`).
+                    // Read epoch, GMMU generation, and host epoch BEFORE `arm_ro_gpu_range` (`[D3]`).
                     let pre_epoch = bus
                         .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
                         .or_else(|| bus.global_write_epoch());
                     let pre_gmmu_gen = bus.gmmu_mapping_generation();
+                    let pre_host_epoch = bus.host_mapping_epoch();
                     let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
                         Ok(stamps) => stamps,
                         Err(GpuExecError::UnmappedGpuVa { .. }) => None,
                         Err(err) => return Err(err),
                     };
-                    if stamps.is_some() {
-                        (stamps, pre_epoch, pre_gmmu_gen)
+                    if let Some(ref st) = stamps {
+                        // Read single-region epoch after arming and BEFORE `read_and_hash_guest_bytes`.
+                        let single_reg = capture_single_region_epoch(bus, st);
+                        (stamps, pre_epoch, pre_gmmu_gen, pre_host_epoch, single_reg)
                     } else {
-                        (None, None, None)
+                        (None, None, None, None, None)
                     }
                 };
 
@@ -3128,6 +3183,8 @@ impl TextureDecodeCache {
                             entry.page_stamps = stamps_arc;
                             entry.write_epoch = Some(epoch);
                             entry.gmmu_mapping_gen = Some(gmmu_gen);
+                            entry.host_mapping_epoch = armed_host_epoch;
+                            entry.single_region_epoch = armed_single_region;
                         }
                     }
                     self.hits = self.hits.saturating_add(1);
@@ -3151,6 +3208,8 @@ impl TextureDecodeCache {
                     &mut decoded,
                     armed_epoch,
                     armed_gmmu_gen,
+                    armed_host_epoch,
+                    armed_single_region,
                     armed_stamps.unwrap_or_default(),
                     prev_invalidation_count,
                     is_volatile,
@@ -5965,6 +6024,38 @@ fn map_worker_storage_images(
         .collect()
 }
 
+const MAX_RECYCLED_DRAW_REQS: usize = 16;
+
+type DrawReqPool = Arc<Mutex<Vec<Box<WorkerResidentDrawReq>>>>;
+
+fn recycle_draw_req(pool: &DrawReqPool, mut req: Box<WorkerResidentDrawReq>) {
+    req.target.formats.clear();
+    req.heap = None;
+    req.rts.clear();
+    req.zeta = None;
+    req.resident_textures.clear();
+    req.normal_textures.clear();
+    req.evict_texture_content_ids.clear();
+    req.vs_pretranslated = None;
+    req.fs_pretranslated = None;
+    req.vertex_buffers.clear();
+    req.resident_vbs.clear();
+    req.resident_ib = None;
+    req.cached_max_index = None;
+    req.cbufs.clear();
+    req.ssbos.clear();
+    req.ssbo_updates.clear();
+    req.shared_ssbo_groups.clear();
+    req.storage_images.clear();
+    req.resident_storage_images.clear();
+    req.blend_states.clear();
+    if let Ok(mut guard) = pool.lock()
+        && guard.len() < MAX_RECYCLED_DRAW_REQS
+    {
+        guard.push(req);
+    }
+}
+
 struct WorkerState {
     /// The capture `RenderDoc` is recording, so the end of the session still closes it.
     recording: Option<Arc<RdcCapture>>,
@@ -5999,6 +6090,7 @@ struct WorkerState {
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
+    draw_req_pool: DrawReqPool,
 }
 
 fn session_needs_recreate_for_samples(
@@ -6910,6 +7002,7 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+                recycle_draw_req(&self.draw_req_pool, req);
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
@@ -6962,6 +7055,7 @@ impl WorkerState {
                     }
                 }
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+                recycle_draw_req(&self.draw_req_pool, req);
             }
             WorkerMsg::ResidentBlit2dAsync { req } => {
                 let before_rev = self.current_snapshot_rev();
@@ -7264,6 +7358,16 @@ pub struct VkMaxwell3dSink {
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
+    draw_req_pool: DrawReqPool,
+    scratch_target_formats: Vec<MaxwellRtFormat>,
+    scratch_cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
+    scratch_blend_states: Vec<BlendState>,
+    scratch_resident_rts: Vec<ResidentRtAttachmentReq>,
+    scratch_resident_textures: Vec<ResidentTexBinding>,
+    scratch_normal_textures: Vec<DecodedTexture2d>,
+    scratch_vertex_buffers: Vec<(u32, Vec<u8>)>,
+    scratch_resident_vbs: Vec<(u32, u64, u64, u64)>,
+    scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     resident_write_seq: u64,
     cached_bindless_heap: Option<CachedBindlessHeapState>,
 }
@@ -7834,7 +7938,7 @@ impl PhysRangeCache {
             }
             return Ok(Arc::clone(cached));
         }
-        let t0 = Instant::now();
+        let t0 = self.perf.as_ref().and_then(|p| p.start_timer());
         let mut phys_ranges = Vec::new();
         bus.resolve_gpu_physical_ranges(gpu_va, len, &mut phys_ranges)?;
         normalize_phys_ranges(&mut phys_ranges);
@@ -7850,7 +7954,7 @@ impl PhysRangeCache {
         }
         if let Some(perf) = &self.perf {
             perf.phys_range_misses.fetch_add(1, Ordering::Relaxed);
-            Vk3dPerfAtomics::add_ns(&perf.phys_range_ns, t0);
+            Vk3dPerfAtomics::add_ns_opt(&perf.phys_range_ns, t0);
         }
         Ok(arc)
     }
@@ -9107,6 +9211,7 @@ impl VkMaxwell3dSink {
             .as_ref()
             .map_or(VSyncMode::Fifo, |wp| wp.display.vsync);
         let perf = Arc::new(Vk3dPerfAtomics::default());
+        perf.set_timing_enabled(true);
         let dirty_ssbos = Arc::new(DirtySsboIndex::default());
         let mut ssbo_content_cache = SsboContentCache::default();
         ssbo_content_cache.dirty_ssbos = Arc::clone(&dirty_ssbos);
@@ -9191,6 +9296,16 @@ impl VkMaxwell3dSink {
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             perf,
             async_error: Arc::new(Mutex::new(None)),
+            draw_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_DRAW_REQS))),
+            scratch_target_formats: Vec::new(),
+            scratch_cbufs: Vec::new(),
+            scratch_blend_states: Vec::new(),
+            scratch_resident_rts: Vec::new(),
+            scratch_resident_textures: Vec::new(),
+            scratch_normal_textures: Vec::new(),
+            scratch_vertex_buffers: Vec::new(),
+            scratch_resident_vbs: Vec::new(),
+            scratch_worker_ssbos: Vec::new(),
             resident_write_seq: 0,
             cached_bindless_heap: None,
         };
@@ -10065,6 +10180,7 @@ impl VkMaxwell3dSink {
         };
         let req = Box::new(ResidentComputeReq {
             spirv: tr.spirv,
+            spirv_hash: tr.spirv_hash,
             grid: snapshot.qmd.cta_raster_dim,
             uses_bindless_heap: tr.resources.bindless_heap_bindings != 0,
             ubos,
@@ -11072,7 +11188,7 @@ impl VkMaxwell3dSink {
             .translate_config
             .device_caps
             .effective_ssbo_offset_align();
-        let t_ssbo = Instant::now();
+        let t_ssbo = self.perf.start_timer();
         let res = fetch_all_draw_ssbos_recorded(
             vs_ssbos,
             fs_ssbos,
@@ -11087,7 +11203,7 @@ impl VkMaxwell3dSink {
             Some(&self.dirty_surfaces),
             Some(&self.perf),
         );
-        Vk3dPerfAtomics::add_ns(&self.perf.ssbo_fetch_ns, t_ssbo);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.ssbo_fetch_ns, t_ssbo);
         res
     }
 
@@ -11112,6 +11228,11 @@ impl VkMaxwell3dSink {
     /// Configures (or clears) the host directory where failed shader binaries are dumped.
     pub fn set_failed_shader_dump_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.shader_dump = dir.map(|dir| ShaderDumpTarget { dir, all: false });
+    }
+
+    /// Enables or disables `Instant::now()` instrumentation inside `Vk3dPerfAtomics`.
+    pub fn set_perf_timing_enabled(&self, enabled: bool) {
+        self.perf.set_timing_enabled(enabled);
     }
 
     /// Configures (or clears) where guest shaders are dumped: failed translations always, every
@@ -11246,7 +11367,7 @@ impl VkMaxwell3dSink {
                 digest,
             ));
         }
-        let t_tr = Instant::now();
+        let t_tr = self.perf.start_timer();
         self.perf.shader_tr_misses.fetch_add(1, Ordering::Relaxed);
         let res = translate_to_spirv(bytecode, config).map_err(|err| {
             let err_msg = err.to_string();
@@ -11288,7 +11409,7 @@ impl VkMaxwell3dSink {
             self.last_failed_shader_dump_error = Some(dump_err);
         }
         let arc_res = Arc::new(res);
-        Vk3dPerfAtomics::add_ns(&self.perf.shader_tr_ns, t_tr);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.shader_tr_ns, t_tr);
         let arc_bytecode: Arc<[u8]> = bytecode_arc.map_or_else(|| Arc::from(bytecode), Arc::clone);
         if let Some(key) = cache_key {
             if !self.shader_translation_cache.contains_key(&key) {
@@ -11435,6 +11556,7 @@ impl VkMaxwell3dSink {
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_perf = Arc::clone(&self.perf);
             let worker_async_error = Arc::clone(&self.async_error);
+            let worker_draw_req_pool = Arc::clone(&self.draw_req_pool);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -11469,6 +11591,7 @@ impl VkMaxwell3dSink {
                         swapchain_stats: worker_swapchain_stats,
                         perf: worker_perf,
                         async_error: worker_async_error,
+                        draw_req_pool: worker_draw_req_pool,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -11773,6 +11896,8 @@ fn read_native_root_table_word(
 #[derive(Default)]
 struct CbufReadCache {
     entries: HashMap<(u64, usize, usize), CbufCacheEntry>,
+    zero_cbufs: HashMap<usize, Arc<[u8]>>,
+    native_root_cache: Vec<(u32, usize, [u32; NativeRootTables::WORDS_PER_TABLE], Arc<[u8]>)>,
     dirty_ssbos: Arc<DirtySsboIndex>,
 }
 
@@ -11885,8 +12010,35 @@ fn fetch_stage_cbufs_cached(
                     actual: usize::MAX,
                     limit: DEFAULT_MAX_SURFACE_BYTES,
                 })?;
-            let data = read_native_root_table_bytes(native_root_tables, cbuf.binding, min_usize)?;
-            out.push((stage, cbuf.binding, Arc::from(data)));
+            let len = min_usize.max(NativeRootTables::SIZE_BYTES);
+            let words_opt = native_root_tables.and_then(|rt| rt.data(cbuf.binding));
+            if let Some(words) = words_opt
+                && let Some((_, _, _, cached)) = cbuf_cache
+                    .native_root_cache
+                    .iter()
+                    .find(|(b, l, w, _)| *b == cbuf.binding && *l == len && w == words)
+            {
+                out.push((stage, cbuf.binding, Arc::clone(cached)));
+                continue;
+            }
+            let data: Arc<[u8]> =
+                Arc::from(read_native_root_table_bytes(native_root_tables, cbuf.binding, min_usize)?);
+            if let Some(words) = words_opt {
+                if let Some(slot) = cbuf_cache
+                    .native_root_cache
+                    .iter_mut()
+                    .find(|(b, _, _, _)| *b == cbuf.binding)
+                {
+                    slot.1 = len;
+                    slot.2 = *words;
+                    slot.3 = Arc::clone(&data);
+                } else if cbuf_cache.native_root_cache.len() < NativeRootTables::COUNT {
+                    cbuf_cache
+                        .native_root_cache
+                        .push((cbuf.binding, len, *words, Arc::clone(&data)));
+                }
+            }
+            out.push((stage, cbuf.binding, data));
             continue;
         }
         let bound = usize::try_from(cbuf.binding)
@@ -11906,8 +12058,14 @@ fn fetch_stage_cbufs_cached(
             check_surface_limit(len_usize)?;
             let data = if len_usize == 16 {
                 Arc::clone(ZERO_CBUF_CACHE.get_or_init(|| Arc::from(vec![0u8; 16])))
+            } else if let Some(cached) = cbuf_cache.zero_cbufs.get(&len_usize) {
+                Arc::clone(cached)
             } else {
-                Arc::from(vec![0u8; len_usize])
+                let arc: Arc<[u8]> = Arc::from(vec![0u8; len_usize]);
+                if cbuf_cache.zero_cbufs.len() < 16 {
+                    cbuf_cache.zero_cbufs.insert(len_usize, Arc::clone(&arc));
+                }
+                arc
             };
             out.push((stage, cbuf.binding, data));
             continue;
@@ -12664,6 +12822,7 @@ struct SsboContentEntry {
     write_epoch: u64,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
+    single_region_epoch: Option<(usize, u64)>,
     page_stamps: Vec<(PageIndex, ContentEpoch)>,
     last_used: u64,
 }
@@ -12840,6 +12999,7 @@ impl SsboContentCache {
             return Ok(());
         };
         entry.gpu_dirty = false;
+        entry.single_region_epoch = None;
         if spans.is_empty() {
             return Ok(());
         }
@@ -12997,11 +13157,38 @@ impl SsboContentCache {
             let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);
             let len = ByteLen::new(entry_len_u64);
+            let same_gmmu = bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen);
+            let same_host = bus.host_mapping_epoch() == entry.host_mapping_epoch;
+            if same_gmmu
+                && same_host
+                && let Some((reg_idx, cached_reg_ep)) = entry.single_region_epoch
+                && bus.physical_region_write_epoch(reg_idx) == Some(cached_reg_ep)
+            {
+                if need_host_cached && !entry.host_cached {
+                    let upload_bytes = if let Some(ref arc) = entry.bytes {
+                        Arc::clone(arc)
+                    } else {
+                        let mut b = vec![0u8; entry.byte_len];
+                        bus.read_gpu(base, &mut b)?;
+                        Arc::new(b)
+                    };
+                    entry.host_cached = true;
+                    self.pending_updates.push(ResidentSsboUpdate::Upload {
+                        content_id: entry.content_id,
+                        bytes: upload_bytes,
+                        host_cached: true,
+                    });
+                }
+                entry.last_used = seq;
+                self.hits = self.hits.saturating_add(1);
+                if let Some(p) = perf {
+                    p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+            }
             let cur_epoch = bus
                 .region_write_epoch_for_gpu_range(base, len)
                 .or_else(|| bus.global_write_epoch());
-            let same_gmmu = bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen);
-            let same_host = bus.host_mapping_epoch() == entry.host_mapping_epoch;
             if same_gmmu && cur_epoch == Some(entry.write_epoch) {
                 if need_host_cached && !entry.host_cached {
                     let upload_bytes = if let Some(ref arc) = entry.bytes {
@@ -13026,6 +13213,7 @@ impl SsboContentCache {
                 return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
             }
             if same_gmmu && same_host && !entry.page_stamps.is_empty() {
+                let pre_single = capture_single_region_epoch(bus, &entry.page_stamps);
                 let mut dirty_pages = Vec::new();
                 if bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dirty_pages) {
                     if dirty_pages.is_empty() {
@@ -13047,6 +13235,7 @@ impl SsboContentCache {
                         if let Some(epoch) = cur_epoch {
                             entry.write_epoch = epoch;
                         }
+                        entry.single_region_epoch = pre_single;
                         entry.last_used = seq;
                         self.hits = self.hits.saturating_add(1);
                         if let Some(p) = perf {
@@ -13155,6 +13344,7 @@ impl SsboContentCache {
                                     {
                                         entry.write_epoch = ep;
                                     }
+                                    entry.single_region_epoch = None;
                                     if need_host_cached && !entry.host_cached {
                                         let upload_bytes = if let Some(ref arc) = entry.bytes {
                                             Arc::clone(arc)
@@ -13191,10 +13381,13 @@ impl SsboContentCache {
                         // Bulk dirty (>50% of pages modified): refresh in-place into the existing
                         // `content_id` (`VkBuffer`) via `Patch` instead of evicting and reallocating
                         // a new `DEVICE_LOCAL` buffer (`vkAllocateMemory` + `vkFreeMemory` stall).
+                        // Read single-region epoch after arming and BEFORE `bus.read_gpu` (`[D3]`).
+                        let pre_bulk_single = capture_single_region_epoch(bus, &new_stamps);
                         let full_len = entry.byte_len;
                         let mut full_buf = vec![0u8; full_len];
                         if bus.read_gpu(base, &mut full_buf).is_ok() {
                             entry.page_stamps = new_stamps;
+                            entry.single_region_epoch = pre_bulk_single;
                             if let Some(ep) = bus
                                 .region_write_epoch_for_gpu_range(base, len)
                                 .or_else(|| bus.global_write_epoch())
@@ -13249,6 +13442,7 @@ impl SsboContentCache {
                     if let Some(epoch) = cur_epoch {
                         entry.write_epoch = epoch;
                     }
+                    entry.single_region_epoch = pre_single;
                     entry.last_used = seq;
                     self.hits = self.hits.saturating_add(1);
                     if let Some(p) = perf {
@@ -13299,6 +13493,9 @@ impl SsboContentCache {
             Err(GpuExecError::UnmappedGpuVa { .. }) => None,
             Err(err) => return Err(err),
         };
+        let pre_single_region = stamps
+            .as_deref()
+            .and_then(|st| capture_single_region_epoch(bus, st));
         let total_usize = usize::try_from(len_u64)
             .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_ssbo_size_overflow"))?;
         let rel_off = usize::try_from(prefix_u64)
@@ -13391,6 +13588,7 @@ impl SsboContentCache {
                 write_epoch,
                 gmmu_mapping_gen,
                 host_mapping_epoch: pre_host_epoch,
+                single_region_epoch: pre_single_region,
                 page_stamps,
                 last_used: seq,
             },
@@ -16820,7 +17018,7 @@ impl VkMaxwell3dSink {
         {
             return Ok(Vec::new());
         }
-        let t_pre_land = Instant::now();
+        let t_pre_land = self.perf.start_timer();
         let mut landed_any = false;
         let mut superseded_image_ids: Vec<u64> = Vec::new();
         let land_handle = self.land_handle();
@@ -16938,7 +17136,7 @@ impl VkMaxwell3dSink {
         } else {
             self.last_pre_land_mirror_epoch = 0;
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.pre_land_ns, t_pre_land);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.pre_land_ns, t_pre_land);
         Ok(superseded_image_ids)
     }
 
@@ -16953,7 +17151,7 @@ impl VkMaxwell3dSink {
         {
             return Ok(Arc::clone(&self.cached_snapshots));
         }
-        let t_q = Instant::now();
+        let t_q = self.perf.start_timer();
         self.perf
             .res_query_roundtrips
             .fetch_add(1, Ordering::Relaxed);
@@ -16978,7 +17176,7 @@ impl VkMaxwell3dSink {
             }
             self.cached_mirror_epoch = cur_epoch;
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.res_query_ns, t_q);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(snaps)
     }
 
@@ -17009,7 +17207,7 @@ impl VkMaxwell3dSink {
         cmd: &Maxwell3dClearSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_rclear = Instant::now();
+        let t_rclear = self.perf.start_timer();
         let req_mask = clear_color_mask(cmd);
         let any_color = req_mask != 0;
         let any_ds = cmd.clear_z || cmd.clear_s;
@@ -17298,7 +17496,7 @@ impl VkMaxwell3dSink {
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
-            Vk3dPerfAtomics::add_ns(&self.perf.clear_ns, t_rclear);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -17313,11 +17511,11 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let t_rclear_w = Instant::now();
+        let t_rclear_w = self.perf.start_timer();
         let (color_id, zeta_id, _) = self.finish_worker_reply(reply_rx.recv())?;
         self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
-        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rclear_w);
-        Vk3dPerfAtomics::add_ns(&self.perf.clear_ns, t_rclear);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rclear_w);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
 
         let work_seq = self.next_work_seq();
         if let (Some((img_id, _, true)), Some(phys)) = (color_id, color_phys) {
@@ -17521,7 +17719,7 @@ impl VkMaxwell3dSink {
         viewport: Maxwell3dViewport,
         scissor: Maxwell3dScissor,
         depth_state: DepthState,
-        blend_states: Vec<BlendState>,
+        mut blend_states: Vec<BlendState>,
         (vs_key, vs_tr, vs_bytecode, vs_digest): CachedStageTranslation,
         (fs_key, fs_tr, fs_bytecode, fs_digest): CachedStageTranslation,
         vertex_layout: Maxwell3dVertexLayout,
@@ -17529,12 +17727,12 @@ impl VkMaxwell3dSink {
         fixed_point_size_bits: Option<u32>,
         invert_point_coord_y: bool,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
-        cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
+        mut cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
         mut fetched_ssbos: FetchedDrawSsbos,
         ext_si_formats: bool,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_rdraw = Instant::now();
+        let t_rdraw = self.perf.start_timer();
         let need_depth =
             depth_state.test_enable || depth_state.write_enable || depth_state.bounds_test_enable;
         let need_ds = need_depth || ctx.stencil_state.enable;
@@ -17548,10 +17746,13 @@ impl VkMaxwell3dSink {
             MaxwellDepthFormat::D32SfloatS8Uint
         };
 
-        let target = ActiveSessionKey {
+        let mut target_formats = std::mem::take(&mut self.scratch_target_formats);
+        target_formats.clear();
+        target_formats.extend_from_slice(&ctx.formats);
+        let mut target = ActiveSessionKey {
             width: ctx.pixel_width,
             height: ctx.height,
-            formats: ctx.formats.clone(),
+            formats: target_formats,
             depth_format: Some(depth_format),
             sample_count: Maxwell3dSampleCount::S1,
         };
@@ -17597,7 +17798,7 @@ impl VkMaxwell3dSink {
         }
 
         let is_verify_mode = self.config.residency_mode == GpuResidencyMode::Verify;
-        let t_simg = Instant::now();
+        let t_simg = self.perf.start_timer();
         let mut simg_acc = ResidentStorageImageAcc::default();
         if !vs_tr.resources.storage_images.is_empty() || !fs_tr.resources.storage_images.is_empty() {
             let root_tables = cmd.native_root_tables.as_deref();
@@ -17636,7 +17837,7 @@ impl VkMaxwell3dSink {
                 Some(&mut self.last_vk_error),
             )?;
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_simg_ns, t_simg);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_simg_ns, t_simg);
         let storage_images = simg_acc.images;
         let resident_storage_images = simg_acc.resident;
         let storage_img_writebacks = simg_acc.writebacks;
@@ -17680,7 +17881,7 @@ impl VkMaxwell3dSink {
             skipped_stale_resident: false,
             out_heap_candidates: Vec::new(),
         };
-        let t_tex = Instant::now();
+        let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
         let mut normal_textures = fetch_maxwell_textures_2d_inner_diag(
             ShaderStage::Vertex,
@@ -17717,14 +17918,14 @@ impl VkMaxwell3dSink {
             Some(&mut self.last_vk_error),
         )?;
         normal_textures.append(&mut fs_normal_textures);
-        Vk3dPerfAtomics::add_ns(&self.perf.tex_fetch_ns, t_tex);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
         let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
         let heap_fetch = if (vs_tr.resources.bindless_heap_bindings
             | fs_tr.resources.bindless_heap_bindings)
             != 0
         {
-            let t_heap = Instant::now();
+            let t_heap = self.perf.start_timer();
             let outcome = match self.cached_bindless_heap.as_mut() {
                 Some(cached) => cached.check_cache(
                     cmd.tic_pool,
@@ -17748,7 +17949,7 @@ impl VkMaxwell3dSink {
                         self.bindless_heap_textures
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
                     }
-                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     None
                 }
                 HeapCacheOutcome::HitResidentOnly(resident) => {
@@ -17760,7 +17961,7 @@ impl VkMaxwell3dSink {
                         self.bindless_heap_textures
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
                     }
-                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     Some(BindlessHeapFetch {
                         textures: Vec::new(),
                         resident,
@@ -18066,7 +18267,7 @@ impl VkMaxwell3dSink {
                         self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
                         self.bindless_heap_textures
                             .fetch_add(cached.texture_count, Ordering::Relaxed);
-                        Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                        Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                         Some(BindlessHeapFetch {
                             textures: patch_textures,
                             resident: patch_resident,
@@ -18101,7 +18302,7 @@ impl VkMaxwell3dSink {
                         self.bindless_heap_draws.fetch_add(1, Ordering::Relaxed);
                         self.bindless_heap_textures
                             .fetch_add(tex_count, Ordering::Relaxed);
-                        Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                        Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                         Some(fetch)
                     }
                 }
@@ -18359,7 +18560,7 @@ impl VkMaxwell3dSink {
                     } else {
                         self.cached_bindless_heap = None;
                     }
-                    Vk3dPerfAtomics::add_ns(&self.perf.bindless_heap_ns, t_heap);
+                    Vk3dPerfAtomics::add_ns_opt(&self.perf.bindless_heap_ns, t_heap);
                     Some(fetch)
                 }
             }
@@ -18399,7 +18600,7 @@ impl VkMaxwell3dSink {
             Some(&mut self.last_vk_error),
         )?;
 
-        let t_geom = Instant::now();
+        let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
             cmd,
@@ -18407,7 +18608,7 @@ impl VkMaxwell3dSink {
             allow_resident_geom,
             bus,
         )?;
-        let (vertex_buffers, resident_vbs) = fetch_draw_vertex_buffers_cached(
+        let (mut vertex_buffers, mut resident_vbs) = fetch_draw_vertex_buffers_cached(
             &vertex_layout,
             cmd,
             vertex_end,
@@ -18416,7 +18617,7 @@ impl VkMaxwell3dSink {
             allow_resident_geom,
             bus,
         )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_geom_ns, t_geom);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_geom_ns, t_geom);
 
         let (mut rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
             cmd,
@@ -18467,7 +18668,7 @@ impl VkMaxwell3dSink {
         rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
         rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
 
-        let t_rt_prep = Instant::now();
+        let t_rt_prep = self.perf.start_timer();
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut verify_pre_rt_pixels: Vec<Vec<u8>> = Vec::new();
         if is_verify && rt_keys.is_empty() {
@@ -18480,7 +18681,8 @@ impl VkMaxwell3dSink {
                 ))?;
             verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
         }
-        let mut resident_rts = Vec::with_capacity(rt_keys.len());
+        let mut resident_rts = std::mem::take(&mut self.scratch_resident_rts);
+        resident_rts.clear();
 
         for (key, footprint, rt, fmt) in &rt_keys {
             let snap = snapshots.iter().find(|s| s.key == *key);
@@ -18658,25 +18860,24 @@ impl VkMaxwell3dSink {
             None
         };
 
-        let resident_textures: Vec<ResidentTexBinding> =
-            resident_tex_with_norm.into_iter().map(|(b, _)| b).collect();
+        let mut resident_textures = std::mem::take(&mut self.scratch_resident_textures);
+        resident_textures.clear();
+        resident_textures.extend(resident_tex_with_norm.into_iter().map(|(b, _)| b));
 
-        let worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)> = fetched_ssbos
-            .slices
-            .into_iter()
-            .map(|(stage, binding, sb)| {
-                let slice = if sb.content_id != 0 {
-                    WorkerSsboSlice::Resident {
-                        content_id: sb.content_id,
-                        offset: sb.offset as u64,
-                        len: sb.len(),
-                    }
-                } else {
-                    WorkerSsboSlice::Inline(sb)
-                };
-                (stage, binding, slice)
-            })
-            .collect();
+        let mut worker_ssbos = std::mem::take(&mut self.scratch_worker_ssbos);
+        worker_ssbos.clear();
+        worker_ssbos.extend(fetched_ssbos.slices.into_iter().map(|(stage, binding, sb)| {
+            let slice = if sb.content_id != 0 {
+                WorkerSsboSlice::Resident {
+                    content_id: sb.content_id,
+                    offset: sb.offset as u64,
+                    len: sb.len(),
+                }
+            } else {
+                WorkerSsboSlice::Inline(sb)
+            };
+            (stage, binding, slice)
+        }));
         let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
         let writable_rsi_phys: Vec<Arc<[(u64, u64)]>> = resident_storage_images
@@ -18702,44 +18903,102 @@ impl VkMaxwell3dSink {
             }
         }
         let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
-        let req = Box::new(WorkerResidentDrawReq {
-            heap: heap_fetch,
-            target,
-            rts: resident_rts,
-            zeta: resident_zeta,
-            resident_textures,
-            normal_textures,
-            evict_texture_content_ids,
-            vs_bytecode,
-            fs_bytecode,
-            vs_digest,
-            fs_digest,
-            vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
-            fs_pretranslated: fs_key.map(|k| (k, fs_tr)),
-            topology,
-            vertex_layout,
-            vertex_buffers,
-            resident_vbs,
-            resident_ib,
-            cached_max_index,
-            cbufs,
-            ssbos: worker_ssbos,
-            ssbo_updates,
-            shared_ssbo_groups: fetched_ssbos.shared_groups,
-            storage_images,
-            resident_storage_images,
-            viewport,
-            scissor,
-            depth_state,
-            stencil_state: ctx.stencil_state,
-            blend_states,
-            blend_constants: cmd.blend_color_bits.map(f32::from_bits),
-            depth_bias,
-            rasterizer_state,
-            instance_count: cmd.instance_count,
-            first_instance: cmd.base_instance,
-            kind,
-        });
+        let recycled_req = self
+            .draw_req_pool
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop());
+        let req = if let Some(mut req) = recycled_req {
+            std::mem::swap(&mut req.target.formats, &mut target.formats);
+            self.scratch_target_formats = target.formats;
+            req.target.width = target.width;
+            req.target.height = target.height;
+            req.target.depth_format = target.depth_format;
+            req.target.sample_count = target.sample_count;
+            req.heap = heap_fetch;
+            std::mem::swap(&mut req.rts, &mut resident_rts);
+            self.scratch_resident_rts = resident_rts;
+            req.zeta = resident_zeta;
+            std::mem::swap(&mut req.resident_textures, &mut resident_textures);
+            self.scratch_resident_textures = resident_textures;
+            std::mem::swap(&mut req.normal_textures, &mut normal_textures);
+            self.scratch_normal_textures = normal_textures;
+            req.evict_texture_content_ids = evict_texture_content_ids;
+            req.vs_bytecode = vs_bytecode;
+            req.fs_bytecode = fs_bytecode;
+            req.vs_digest = vs_digest;
+            req.fs_digest = fs_digest;
+            req.vs_pretranslated = vs_key.map(|k| (k, vs_tr));
+            req.fs_pretranslated = fs_key.map(|k| (k, fs_tr));
+            req.topology = topology;
+            req.vertex_layout = vertex_layout;
+            std::mem::swap(&mut req.vertex_buffers, &mut vertex_buffers);
+            self.scratch_vertex_buffers = vertex_buffers;
+            std::mem::swap(&mut req.resident_vbs, &mut resident_vbs);
+            self.scratch_resident_vbs = resident_vbs;
+            req.resident_ib = resident_ib;
+            req.cached_max_index = cached_max_index;
+            std::mem::swap(&mut req.cbufs, &mut cbufs);
+            self.scratch_cbufs = cbufs;
+            std::mem::swap(&mut req.ssbos, &mut worker_ssbos);
+            self.scratch_worker_ssbos = worker_ssbos;
+            req.ssbo_updates = ssbo_updates;
+            req.shared_ssbo_groups = fetched_ssbos.shared_groups;
+            req.storage_images = storage_images;
+            req.resident_storage_images = resident_storage_images;
+            req.viewport = viewport;
+            req.scissor = scissor;
+            req.depth_state = depth_state;
+            req.stencil_state = ctx.stencil_state;
+            std::mem::swap(&mut req.blend_states, &mut blend_states);
+            self.scratch_blend_states = blend_states;
+            req.blend_constants = cmd.blend_color_bits.map(f32::from_bits);
+            req.depth_bias = depth_bias;
+            req.rasterizer_state = rasterizer_state;
+            req.instance_count = cmd.instance_count;
+            req.first_instance = cmd.base_instance;
+            req.kind = kind;
+            req
+        } else {
+            Box::new(WorkerResidentDrawReq {
+                heap: heap_fetch,
+                target,
+                rts: resident_rts,
+                zeta: resident_zeta,
+                resident_textures,
+                normal_textures,
+                evict_texture_content_ids,
+                vs_bytecode,
+                fs_bytecode,
+                vs_digest,
+                fs_digest,
+                vs_pretranslated: vs_key.map(|k| (k, vs_tr)),
+                fs_pretranslated: fs_key.map(|k| (k, fs_tr)),
+                topology,
+                vertex_layout,
+                vertex_buffers,
+                resident_vbs,
+                resident_ib,
+                cached_max_index,
+                cbufs,
+                ssbos: worker_ssbos,
+                ssbo_updates,
+                shared_ssbo_groups: fetched_ssbos.shared_groups,
+                storage_images,
+                resident_storage_images,
+                viewport,
+                scissor,
+                depth_state,
+                stencil_state: ctx.stencil_state,
+                blend_states,
+                blend_constants: cmd.blend_color_bits.map(f32::from_bits),
+                depth_bias,
+                rasterizer_state,
+                instance_count: cmd.instance_count,
+                first_instance: cmd.base_instance,
+                kind,
+            })
+        };
 
         let all_rts_already_dirty = rt_keys
             .iter()
@@ -18747,7 +19006,7 @@ impl VkMaxwell3dSink {
         let zeta_already_dirty = zeta_key_info
             .as_ref()
             .is_none_or(|(zk, ..)| snapshots.iter().any(|s| s.key == *zk && s.dirty_on_gpu));
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_rt_ns, t_rt_prep);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
         let has_any_resident_write =
             !rt_keys.is_empty() || zeta_key_info.is_some() || !writable_rsi_phys.is_empty();
         if !is_verify
@@ -18757,12 +19016,12 @@ impl VkMaxwell3dSink {
             && zeta_already_dirty
             && all_simgs_already_dirty
         {
-            let t_send = Instant::now();
+            let t_send = self.perf.start_timer();
             self.check_async_error()?;
             let send_res = self
                 .ensure_worker()?
                 .send(WorkerMsg::ResidentDrawAsync { req });
-            Vk3dPerfAtomics::add_ns(&self.perf.draw_send_ns, t_send);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
@@ -18776,7 +19035,7 @@ impl VkMaxwell3dSink {
             if has_any_resident_write {
                 self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             }
-            Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -18789,7 +19048,7 @@ impl VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let t_rdraw_w = Instant::now();
+        let t_rdraw_w = self.perf.start_timer();
         let out = self.finish_worker_reply(reply_rx.recv());
         let out = match out {
             Ok(v) => v,
@@ -18807,9 +19066,9 @@ impl VkMaxwell3dSink {
         if has_any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.worker_wait_ns, t_rdraw_w);
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_ns, t_rdraw);
-        let t_post = Instant::now();
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.worker_wait_ns, t_rdraw_w);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
+        let t_post = self.perf.start_timer();
 
         let work_seq = self.next_work_seq();
         for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
@@ -18854,7 +19113,7 @@ impl VkMaxwell3dSink {
             self.config.turing_gob_swap,
             bus,
         )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_post_ns, t_post);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_post_ns, t_post);
 
         if let Some(v_req) = verify_req {
             let (v_tx, v_rx) = mpsc::sync_channel(1);
@@ -19139,7 +19398,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
-        let t_draw_entry = Instant::now();
+        let t_draw_entry = self.perf.start_timer();
         self.step_rdc_capture();
         let device_local_bytes = self.device_local_bytes.load(Ordering::Acquire);
         self.texture_cache.set_device_local_bytes(device_local_bytes);
@@ -19159,16 +19418,18 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             ctx.height,
         )?;
         let depth_state = map_draw_depth_state(cmd.depth_state)?;
-        let blend_states = if ctx.rts.is_empty() {
-            vec![BlendState {
+        let mut blend_states = std::mem::take(&mut self.scratch_blend_states);
+        blend_states.clear();
+        if ctx.rts.is_empty() {
+            blend_states.push(BlendState {
                 color_write_mask: 0,
                 ..BlendState::default()
-            }]
+            });
         } else {
-            map_draw_blend_states(cmd, ctx.rts.len())?
-        };
+            blend_states.extend(map_draw_blend_states(cmd, ctx.rts.len())?);
+        }
 
-        let t_sh = Instant::now();
+        let t_sh = self.perf.start_timer();
         let (vs_bytecode, vs_digest, fs_bytecode, fs_digest): (
             Arc<[u8]>,
             Option<ShaderBytecodeDigest>,
@@ -19267,7 +19528,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             alpha_test,
             wants_dual_src,
         )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_sh_ns, t_sh);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_sh_ns, t_sh);
         let vertex_layout = map_maxwell_vertex_layout_for_inputs(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,
@@ -19281,7 +19542,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let fixed_point_size_bits =
             resolve_fixed_point_size_bits(topology, cmd, &vs_tr.resources.output_attrs);
 
-        let t_cbuf = Instant::now();
+        let t_cbuf = self.perf.start_timer();
         let cbufs = fetch_all_draw_cbufs_cached(
             &vs_tr,
             &fs_tr,
@@ -19290,7 +19551,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &mut self.cbuf_read_cache,
             &self.zero_cbuf_bindings,
         )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_cbuf_ns, t_cbuf);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_cbuf_ns, t_cbuf);
         let mut fetched_ssbos = self.fetch_draw_ssbos_recorded(
             &vs_tr.resources.ssbos,
             &fs_tr.resources.ssbos,
@@ -19312,7 +19573,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             });
         }
         if self.config.residency_mode != GpuResidencyMode::Exact {
-            Vk3dPerfAtomics::add_ns(&self.perf.draw_pre_ns, t_draw_entry);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
             return self.resident_draw(
                 cmd,
                 &ctx,
@@ -19334,7 +19595,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 bus,
             );
         }
-        let t_simg = Instant::now();
+        let t_simg = self.perf.start_timer();
         let (storage_images, storage_img_writebacks, storage_img_ranges) =
             fetch_all_draw_storage_images_with_gob_swap(
                 &vs_tr.resources.storage_images,
@@ -19345,8 +19606,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 bus,
                 Some(&mut self.last_vk_error),
             )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_simg_ns, t_simg);
-        Vk3dPerfAtomics::add_ns(&self.perf.draw_pre_ns, t_draw_entry);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_simg_ns, t_simg);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_pre_ns, t_draw_entry);
         let textures_2d = fetch_all_draw_textures_2d(
             &vs_tr.resources.textures_2d,
             &fs_tr.resources.textures_2d,

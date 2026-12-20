@@ -12,7 +12,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::ops::BitOr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ash::vk::{
@@ -4943,6 +4943,74 @@ fn validate_cbuf_upload_range(
     Ok((min_bytes, min_usize))
 }
 
+fn validate_cbufs_into_stack<'a>(
+    cbufs: &[(ShaderStage, u32, &'a [u8])],
+) -> Res<[[Option<&'a [u8]>; 18]; 7]> {
+    let mut table = [[None; 18]; 7];
+    for &(stage, slot, bytes) in cbufs {
+        let stage_idx = match stage {
+            ShaderStage::Vertex => 0,
+            ShaderStage::TessControl => 1,
+            ShaderStage::TessEval => 2,
+            ShaderStage::Geometry => 3,
+            ShaderStage::Fragment => 4,
+            ShaderStage::Task => 5,
+            ShaderStage::Mesh => 6,
+            ShaderStage::Compute => {
+                return Err(E::RecorderStateViolation("unsupported_cbuf_stage"));
+            }
+        };
+        let slot_idx = usize::try_from(slot)
+            .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
+        if slot_idx < 18 {
+            if table[stage_idx][slot_idx].replace(bytes).is_some() {
+                return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
+            }
+        } else {
+            // Rare slot >= 18 fallback: verify uniqueness linearly over `cbufs`.
+            let mut seen = 0usize;
+            for &(s2, sl2, _) in cbufs {
+                if s2 == stage && sl2 == slot {
+                    seen += 1;
+                }
+            }
+            if seen > 1 {
+                return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
+            }
+        }
+    }
+    Ok(table)
+}
+
+#[inline]
+fn lookup_validated_cbuf<'a>(
+    table: &[[Option<&'a [u8]>; 18]; 7],
+    cbufs: &[(ShaderStage, u32, &'a [u8])],
+    stage: ShaderStage,
+    slot: u32,
+) -> Option<&'a [u8]> {
+    let stage_idx = match stage {
+        ShaderStage::Vertex => 0,
+        ShaderStage::TessControl => 1,
+        ShaderStage::TessEval => 2,
+        ShaderStage::Geometry => 3,
+        ShaderStage::Fragment => 4,
+        ShaderStage::Task => 5,
+        ShaderStage::Mesh => 6,
+        ShaderStage::Compute => return None,
+    };
+    if let Ok(slot_idx) = usize::try_from(slot)
+        && slot_idx < 18
+    {
+        return table[stage_idx][slot_idx];
+    }
+    cbufs
+        .iter()
+        .find(|&&(s, sl, _)| s == stage && sl == slot)
+        .map(|&(_, _, bytes)| bytes)
+}
+
+#[cfg(test)]
 fn validate_and_index_cbufs<'a>(
     cbufs: &[(ShaderStage, u32, &'a [u8])],
 ) -> Res<BTreeMap<(u8, u32), &'a [u8]>> {
@@ -5594,8 +5662,9 @@ fn prepare_descriptors(
     resident_ssbos: &mut ResidentSsboBuffers,
     perf: Option<&Vk3dPerfAtomics>,
 ) -> Res<Option<vk::DescriptorSet>> {
-    let t_cb = Instant::now();
-    let provided = validate_and_index_cbufs(cbufs)?;
+    let timing_on = perf.is_some_and(Vk3dPerfAtomics::timing_enabled);
+    let t_cb = timing_on.then(Instant::now);
+    let provided = validate_cbufs_into_stack(cbufs)?;
     if pipe.cbuf_bindings.is_empty()
         && pipe.ssbo_bindings.is_empty()
         && pipe.tex2d_bindings.is_empty()
@@ -5605,37 +5674,67 @@ fn prepare_descriptors(
     }
     let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
 
-    let mut buffer_infos = Vec::with_capacity(pipe.cbuf_bindings.len());
-    for spec in &pipe.cbuf_bindings {
-        let data = provided
-            .get(&(spec.stage.as_u8(), spec.slot))
-            .copied()
-            .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
-        let (upload_u64, upload_usize) =
-            validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
-        let upload_slice = data
-            .get(..upload_usize)
-            .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-        let (buf, offset) = alloc_transient_buffer(
-            ctx,
-            ring,
-            upload_slice,
-            UBO_RING_ALIGN,
-            BufUse::UNIFORM_BUFFER,
-            host_flags,
-            transient,
-        )?;
-        let info = vk::DescriptorBufferInfo::default()
-            .buffer(buf)
-            .offset(offset)
-            .range(upload_u64);
-        buffer_infos.push((spec.descriptor_binding, info));
-    }
-    if let Some(p) = perf {
-        Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t_cb);
+    let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 32];
+    let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
+    let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 32 {
+        let mut n = 0usize;
+        for spec in &pipe.cbuf_bindings {
+            let data = lookup_validated_cbuf(&provided, cbufs, spec.stage, spec.slot)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (upload_u64, upload_usize) =
+                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+            let upload_slice = data
+                .get(..upload_usize)
+                .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
+            let (buf, offset) = alloc_transient_buffer(
+                ctx,
+                ring,
+                upload_slice,
+                UBO_RING_ALIGN,
+                BufUse::UNIFORM_BUFFER,
+                host_flags,
+                transient,
+            )?;
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(buf)
+                .offset(offset)
+                .range(upload_u64);
+            buf_stack[n] = (spec.descriptor_binding, info);
+            n += 1;
+        }
+        &buf_stack[..n]
+    } else {
+        buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
+        for spec in &pipe.cbuf_bindings {
+            let data = lookup_validated_cbuf(&provided, cbufs, spec.stage, spec.slot)
+                .ok_or(E::RecorderStateViolation("missing_cbuf_binding"))?;
+            let (upload_u64, upload_usize) =
+                validate_cbuf_upload_range(data.len(), spec.min_bytes, max_uniform_buffer_range)?;
+            let upload_slice = data
+                .get(..upload_usize)
+                .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
+            let (buf, offset) = alloc_transient_buffer(
+                ctx,
+                ring,
+                upload_slice,
+                UBO_RING_ALIGN,
+                BufUse::UNIFORM_BUFFER,
+                host_flags,
+                transient,
+            )?;
+            let info = vk::DescriptorBufferInfo::default()
+                .buffer(buf)
+                .offset(offset)
+                .range(upload_u64);
+            buf_heap.push((spec.descriptor_binding, info));
+        }
+        &buf_heap
+    };
+    if let (Some(p), Some(t)) = (perf, t_cb) {
+        Vk3dPerfAtomics::add_ns(&p.wk_cb_ns, t);
     }
 
-    let t_ssbo = Instant::now();
+    let t_ssbo = timing_on.then(Instant::now);
     let ssbo_infos = prepare_ssbo_descriptors(
         ctx,
         &pipe.ssbo_bindings,
@@ -5647,22 +5746,41 @@ fn prepare_descriptors(
         transient,
         resident_ssbos,
     )?;
-    if let Some(p) = perf {
-        Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t_ssbo);
+    if let (Some(p), Some(t)) = (perf, t_ssbo) {
+        Vk3dPerfAtomics::add_ns(&p.wk_ssbo_ns, t);
     }
 
-    let mut image_infos = Vec::with_capacity(pipe.tex2d_bindings.len());
-    for spec in &pipe.tex2d_bindings {
-        let tex = bound_textures
-            .get(&(spec.stage.as_u8(), spec.slot))
-            .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
-        let info = vk::DescriptorImageInfo::default()
-            .sampler(tex.sampler)
-            .image_view(tex.view)
-            .image_layout(tex.layout);
-        image_infos.push((spec.descriptor_binding, info));
-    }
-    let t_simg = Instant::now();
+    let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 32];
+    let mut img_heap: Vec<(u32, vk::DescriptorImageInfo)>;
+    let image_infos: &[(u32, vk::DescriptorImageInfo)] = if pipe.tex2d_bindings.len() <= 32 {
+        let mut n = 0usize;
+        for spec in &pipe.tex2d_bindings {
+            let tex = bound_textures
+                .get(&(spec.stage.as_u8(), spec.slot))
+                .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
+            let info = vk::DescriptorImageInfo::default()
+                .sampler(tex.sampler)
+                .image_view(tex.view)
+                .image_layout(tex.layout);
+            img_stack[n] = (spec.descriptor_binding, info);
+            n += 1;
+        }
+        &img_stack[..n]
+    } else {
+        img_heap = Vec::with_capacity(pipe.tex2d_bindings.len());
+        for spec in &pipe.tex2d_bindings {
+            let tex = bound_textures
+                .get(&(spec.stage.as_u8(), spec.slot))
+                .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
+            let info = vk::DescriptorImageInfo::default()
+                .sampler(tex.sampler)
+                .image_view(tex.view)
+                .image_layout(tex.layout);
+            img_heap.push((spec.descriptor_binding, info));
+        }
+        &img_heap
+    };
+    let t_simg = timing_on.then(Instant::now);
     let storage_img_infos = prepare_graphics_storage_images(
         ctx,
         dev,
@@ -5672,23 +5790,23 @@ fn prepare_descriptors(
         host_flags,
         transient,
     )?;
-    if let Some(p) = perf {
-        Vk3dPerfAtomics::add_ns(&p.wk_simg_ns, t_simg);
+    if let (Some(p), Some(t)) = (perf, t_simg) {
+        Vk3dPerfAtomics::add_ns(&p.wk_simg_ns, t);
     }
-    let t_dset = Instant::now();
+    let t_dset = timing_on.then(Instant::now);
     let res = allocate_and_write_set0_descriptor_set(
         dev,
         pipe,
-        &buffer_infos,
+        buffer_infos,
         &ssbo_infos,
-        &image_infos,
+        image_infos,
         &storage_img_infos,
         reusable_pool,
         transient,
     )
     .map(Some);
-    if let Some(p) = perf {
-        Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t_dset);
+    if let (Some(p), Some(t)) = (perf, t_dset) {
+        Vk3dPerfAtomics::add_ns(&p.wk_dset_ns, t);
     }
     res
 }
@@ -5773,51 +5891,66 @@ fn allocate_and_write_set0_descriptor_set(
         })?
     };
 
-    let mut writes: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(
-        buffer_infos
-            .len()
-            .saturating_add(ssbo_infos.len())
-            .saturating_add(image_infos.len())
-            .saturating_add(storage_img_infos.len()),
-    );
-    for (binding, buf_info) in buffer_infos {
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(*binding)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(std::slice::from_ref(buf_info)),
-        );
+    let total_writes = buffer_infos
+        .len()
+        .saturating_add(ssbo_infos.len())
+        .saturating_add(image_infos.len())
+        .saturating_add(storage_img_infos.len());
+    macro_rules! fill_writes {
+        ($push:expr) => {
+            for (binding, buf_info) in buffer_infos {
+                $push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(std::slice::from_ref(buf_info)),
+                );
+            }
+            for (binding, sb_info) in ssbo_infos {
+                $push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(std::slice::from_ref(sb_info)),
+                );
+            }
+            for (binding, img_info) in image_infos {
+                $push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(std::slice::from_ref(img_info)),
+                );
+            }
+            for (binding, si_info) in storage_img_infos {
+                $push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                        .image_info(std::slice::from_ref(si_info)),
+                );
+            }
+        };
     }
-    for (binding, sb_info) in ssbo_infos {
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(*binding)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(sb_info)),
-        );
+    if total_writes <= 64 {
+        let mut writes_arr = [vk::WriteDescriptorSet::default(); 64];
+        let mut write_len = 0usize;
+        fill_writes!(|w| {
+            writes_arr[write_len] = w;
+            write_len += 1;
+        });
+        // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
+        unsafe { dev.update_descriptor_sets(&writes_arr[..write_len], &[]) };
+    } else {
+        let mut writes: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(total_writes);
+        fill_writes!(|w| writes.push(w));
+        // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
+        unsafe { dev.update_descriptor_sets(&writes, &[]) };
     }
-    for (binding, img_info) in image_infos {
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(*binding)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(std::slice::from_ref(img_info)),
-        );
-    }
-    for (binding, si_info) in storage_img_infos {
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(desc_set)
-                .dst_binding(*binding)
-                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .image_info(std::slice::from_ref(si_info)),
-        );
-    }
-    // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
-    unsafe { dev.update_descriptor_sets(&writes, &[]) };
     Ok(desc_set)
 }
 
@@ -6676,7 +6809,8 @@ pub(crate) struct ResidentComputeSsboDiff {
 
 /// Request payload for executing a compute dispatch directly on [`Maxwell3dVkSession`].
 pub(crate) struct ResidentComputeReq {
-    pub(crate) spirv: Vec<u32>,
+    pub(crate) spirv: Arc<[u32]>,
+    pub(crate) spirv_hash: [u8; 32],
     pub(crate) grid: [u32; 3],
     pub(crate) uses_bindless_heap: bool,
     pub(crate) ubos: Vec<(u32, Vec<u8>)>,
@@ -7418,6 +7552,7 @@ enum LastPresentedSource {
 /// Zero-allocation atomic performance counters shared across `VkMaxwell3dSink` and its worker.
 #[derive(Debug, Default)]
 pub(crate) struct Vk3dPerfAtomics {
+    pub(crate) timing_enabled: AtomicBool,
     pub(crate) draw_ns: AtomicU64,
     pub(crate) clear_ns: AtomicU64,
     pub(crate) rblit_ns: AtomicU64,
@@ -7496,6 +7631,29 @@ pub(crate) struct Vk3dPerfAtomics {
 }
 
 impl Vk3dPerfAtomics {
+    #[inline]
+    pub(crate) fn timing_enabled(&self) -> bool {
+        self.timing_enabled.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn set_timing_enabled(&self, enabled: bool) {
+        self.timing_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn start_timer(&self) -> Option<Instant> {
+        self.timing_enabled().then(Instant::now)
+    }
+
+    #[inline]
+    pub(crate) fn add_ns_opt(counter: &AtomicU64, started: Option<Instant>) {
+        if let Some(t) = started {
+            let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            counter.fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn add_ns(counter: &AtomicU64, started: Instant) {
         let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         counter.fetch_add(ns, Ordering::Relaxed);
@@ -14798,7 +14956,7 @@ impl Maxwell3dVkSession {
         req: &ResidentDrawRequest<'_>,
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
-        let t_draw = Instant::now();
+        let t_draw = self.perf.start_timer();
         let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
             req.desc.viewport,
             req.desc.scissor,
@@ -14833,7 +14991,7 @@ impl Maxwell3dVkSession {
             if let Some(ctx) = self.context.as_ref() {
                 transient.destroy(ctx);
             }
-            let t_ret = Instant::now();
+            let t_ret = self.perf.start_timer();
             let live: HashSet<vk::Image> = self
                 .resident_textures
                 .values()
@@ -14841,15 +14999,15 @@ impl Maxwell3dVkSession {
                 .chain(self.resident_surfaces.values().map(|s| s.image))
                 .collect();
             self.bound_textures.retain(|_, b| live.contains(&b.image));
-            Vk3dPerfAtomics::add_ns(&self.perf.wk_retain_ns, t_ret);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retain_ns, t_ret);
         } else if !transient_bound_keys.is_empty() {
-            let t_ret = Instant::now();
+            let t_ret = self.perf.start_timer();
             for key in transient_bound_keys {
                 self.bound_textures.remove(&key);
             }
-            Vk3dPerfAtomics::add_ns(&self.perf.wk_retain_ns, t_ret);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_retain_ns, t_ret);
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_draw_ns, t_draw);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_draw_ns, t_draw);
         res
     }
 
@@ -14871,7 +15029,7 @@ impl Maxwell3dVkSession {
         transient_bound_keys: &mut Vec<(u8, u32)>,
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
-        let t_tex = Instant::now();
+        let t_tex = self.perf.start_timer();
         if !req.evict_texture_content_ids.is_empty() {
             self.evict_resident_textures_by_content_ids(
                 req.evict_texture_content_ids,
@@ -14885,7 +15043,7 @@ impl Maxwell3dVkSession {
             Some(transient_bound_keys),
             true,
         )?;
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_tex_ns, t_tex);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_tex_ns, t_tex);
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
         let mut protected_keys = Vec::with_capacity(
@@ -14990,7 +15148,7 @@ impl Maxwell3dVkSession {
         }
 
         // Prepare resident RT-as-texture and feedback-copy bindings before descriptor creation.
-        let t_fb = Instant::now();
+        let t_fb = self.perf.start_timer();
         let mut feedback_copies: Vec<(
             ResidentSurfaceKey,
             vk::Image,
@@ -15252,9 +15410,9 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_fb_ns, t_fb);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_fb_ns, t_fb);
 
-        let t_pipe = Instant::now();
+        let t_pipe = self.perf.start_timer();
         let (pipe, eff_vp) = if zero_draw {
             (None, vk_vp)
         } else {
@@ -15279,16 +15437,26 @@ impl Maxwell3dVkSession {
             if req.zeta.is_none() {
                 self.ensure_dummy_depth_at_least(render_w, render_h)?;
             }
-            let target_formats = if req.rts.is_empty() {
+            let mut target_formats_stack =
+                [(MaxwellRtFormat::A8B8G8R8Unorm, false); MAX_COLOR_ATTACHMENTS];
+            let mut target_formats_heap: Vec<(MaxwellRtFormat, bool)>;
+            let target_formats: &[(MaxwellRtFormat, bool)] = if req.rts.is_empty() {
                 let t0 = self.targets.first().ok_or_else(finished_err)?;
-                vec![(t0.rt_format, t0.supports_blend)]
+                target_formats_stack[0] = (t0.rt_format, t0.supports_blend);
+                &target_formats_stack[..1]
+            } else if req.rts.len() <= MAX_COLOR_ATTACHMENTS {
+                for (i, rt) in req.rts.iter().enumerate() {
+                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                    target_formats_stack[i] = (rt.rt_format, supports_blend);
+                }
+                &target_formats_stack[..req.rts.len()]
             } else {
-                let mut fmts = Vec::with_capacity(req.rts.len());
+                target_formats_heap = Vec::with_capacity(req.rts.len());
                 for rt in &req.rts {
                     let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                    fmts.push((rt.rt_format, supports_blend));
+                    target_formats_heap.push((rt.rt_format, supports_blend));
                 }
-                fmts
+                &target_formats_heap
             };
             let (depth_format, emulated_d24) = if let Some(ref z) = req.zeta {
                 let (_, emu) = resolve_host_depth_vk_format(
@@ -15301,12 +15469,20 @@ impl Maxwell3dVkSession {
                 let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
                 (d.format, d.emulated_d24_via_d32)
             };
-            let mut blend_states =
-                Vec::with_capacity(req.extra_blend_states.len().saturating_add(1));
-            blend_states.push(req.desc.blend_state);
-            blend_states.extend_from_slice(req.extra_blend_states);
+            let blend_len = req.extra_blend_states.len().saturating_add(1);
+            let mut blend_stack = [req.desc.blend_state; MAX_COLOR_ATTACHMENTS];
+            let mut blend_heap: Vec<BlendState>;
+            let blend_states: &[BlendState] = if blend_len <= MAX_COLOR_ATTACHMENTS {
+                blend_stack[1..blend_len].copy_from_slice(req.extra_blend_states);
+                &blend_stack[..blend_len]
+            } else {
+                blend_heap = Vec::with_capacity(blend_len);
+                blend_heap.push(req.desc.blend_state);
+                blend_heap.extend_from_slice(req.extra_blend_states);
+                &blend_heap
+            };
             let p = self.get_or_compile_pipeline_for_formats(
-                &target_formats,
+                target_formats,
                 depth_format,
                 emulated_d24,
                 req.desc.vs_bytecode,
@@ -15319,7 +15495,7 @@ impl Maxwell3dVkSession {
                 req.desc.vertex_layout,
                 req.desc.depth_state,
                 req.desc.stencil_state,
-                &blend_states,
+                blend_states,
                 req.desc.rasterizer_state,
             )?;
             let eff_vp = effective_vk_viewport_for_depth_clamp(
@@ -15329,7 +15505,7 @@ impl Maxwell3dVkSession {
             );
             (Some(p), eff_vp)
         };
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_pipe_ns, t_pipe);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
 
         if let Some(ref p) = pipe
             && p.uses_bindless_heap()
@@ -15389,9 +15565,9 @@ impl Maxwell3dVkSession {
             resident_storage_views.push((rsi.stage, rsi.descriptor_binding, view));
         }
 
-        let t_desc = Instant::now();
+        let t_desc = self.perf.start_timer();
         let ssbo_patch_copies = if !req.ssbo_updates.is_empty() {
-            let t_ss_upd = Instant::now();
+            let t_ss_upd = self.perf.start_timer();
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
             let copies = self.resident_ssbos.apply_updates(
@@ -15401,7 +15577,7 @@ impl Maxwell3dVkSession {
                 req.ssbo_updates,
                 transient,
             )?;
-            Vk3dPerfAtomics::add_ns(&self.perf.wk_ssbo_ns, t_ss_upd);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
             copies
         } else {
             Vec::new()
@@ -15413,7 +15589,7 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (_, dev) = dev_handles(ctx)?;
             let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-            let t_vb = Instant::now();
+            let t_vb = self.perf.start_timer();
             let mut vb_ib_bytes = 0u64;
             if !req.desc.vertex_layout.attributes.is_empty() {
                 for stream in &req.desc.vertex_layout.streams {
@@ -15468,7 +15644,7 @@ impl Maxwell3dVkSession {
                 )?;
                 transient.ib = Some((buf, offset));
             }
-            Vk3dPerfAtomics::add_ns(&self.perf.wk_vb_ns, t_vb);
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_vb_ns, t_vb);
             self.perf
                 .wk_vb_bytes
                 .fetch_add(vb_ib_bytes, Ordering::Relaxed);
@@ -15493,9 +15669,9 @@ impl Maxwell3dVkSession {
         } else {
             None
         };
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_desc_ns, t_desc);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_desc_ns, t_desc);
 
-        let t_rec = Instant::now();
+        let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
         let dev = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -16374,7 +16550,7 @@ impl Maxwell3dVkSession {
         if any_newly_dirty {
             self.resident_surfaces.mark_snapshot_changed();
         }
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_rec_ns, t_rec);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_rec_ns, t_rec);
 
         Ok(ResidentDrawOutput {
             rt_ids,
@@ -16394,9 +16570,9 @@ impl Maxwell3dVkSession {
         req: &ResidentBlit2dReq<'_>,
         force_flush: bool,
     ) -> Res<Option<ResidentBlit2dResult>> {
-        let t_blit = Instant::now();
+        let t_blit = self.perf.start_timer();
         let res = self.resident_blit_2d_inner(req, force_flush);
-        Vk3dPerfAtomics::add_ns(&self.perf.wk_blit_ns, t_blit);
+        Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_blit_ns, t_blit);
         res
     }
 
@@ -17397,10 +17573,7 @@ impl Maxwell3dVkSession {
         bindings.sort_by_key(|&(b, _)| b);
 
         let pipe_key = ComputePipelineKey {
-            spirv_hash: viberden_shader::hash_spirv_words(
-                &req.spirv,
-                viberden_shader::TRANSLATOR_REVISION,
-            ),
+            spirv_hash: req.spirv_hash,
             bindings: bindings.iter().map(|&(b, ty)| (b, ty.as_raw())).collect(),
             uses_bindless_heap: req.uses_bindless_heap,
         };

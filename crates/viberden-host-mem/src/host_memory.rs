@@ -1428,6 +1428,40 @@ impl<T, L> HostMemory<T, L> {
             return 0;
         }
         let max_idx = self.region_write_epochs.len().saturating_sub(1);
+        if let &[(paddr, len)] = ranges {
+            if len.get() == 0 {
+                return 0;
+            }
+            let start = paddr.get();
+            let end_inclusive = start.saturating_add(len.get()).saturating_sub(1);
+            let start_region =
+                usize::try_from(start >> REGION_WRITE_EPOCH_SHIFT).unwrap_or(usize::MAX);
+            if start_region > max_idx {
+                return 0;
+            }
+            let end_region = usize::try_from(end_inclusive >> REGION_WRITE_EPOCH_SHIFT)
+                .unwrap_or(max_idx)
+                .min(max_idx);
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for region_idx in start_region..=end_region {
+                let Some(slot) = self.region_write_epochs.get(region_idx) else {
+                    continue;
+                };
+                let epoch = slot.load(Ordering::Acquire);
+                hash ^= (region_idx as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+                hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                hash ^= epoch;
+                hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+                hash ^= hash >> 31;
+            }
+            let range_len = start.saturating_add(len.get()).saturating_sub(start);
+            hash ^= start.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            hash = hash.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            hash ^= range_len;
+            hash = hash.wrapping_mul(0x94d0_49bb_1331_11eb);
+            hash ^= hash >> 31;
+            return hash;
+        }
         let mut regions: Vec<usize> = Vec::new();
         let mut intervals: Vec<(u64, u64)> = Vec::new();
         for &(paddr, len) in ranges {

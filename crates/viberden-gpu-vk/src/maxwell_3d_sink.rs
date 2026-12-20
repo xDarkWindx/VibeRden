@@ -5426,9 +5426,19 @@ fn read_stage_tex_handles(
     bus: &mut dyn GpuMemoryBus,
     out_handles: &mut Vec<(u32, u32)>,
 ) -> Result<(), GpuExecError> {
+    const STACK_BATCH_CAP: usize = 256;
+    enum CachedTexCbSlice<'a> {
+        Borrowed(&'a [u8]),
+        Stack {
+            base_off: u32,
+            len: u16,
+            buf: [u8; STACK_BATCH_CAP],
+        },
+        None,
+    }
     out_handles.clear();
     out_handles.reserve(bindings.len());
-    let mut cached_slot: Option<(u32, Maxwell3dConstBufferBinding, Option<&[u8]>)> = None;
+    let mut cached_slot: Option<(u32, Maxwell3dConstBufferBinding, CachedTexCbSlice<'_>)> = None;
     for tex in bindings {
         let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
         let handle = if NativeRootTables::is_bank(cb_slot) {
@@ -5441,11 +5451,8 @@ fn read_stage_tex_handles(
                 )
             })?
         } else {
-            let (tex_cb, cached_slice) = if let Some((s, cb, sl)) = cached_slot
-                && s == cb_slot
-            {
-                (cb, sl)
-            } else {
+            let need_refresh = !matches!(cached_slot, Some((s, _, _)) if s == cb_slot);
+            if need_refresh {
                 let cb_idx = usize::try_from(cb_slot)
                     .ok()
                     .filter(|&i| i < stage_cbufs.len())
@@ -5456,25 +5463,107 @@ fn read_stage_tex_handles(
                     .get(cb_idx)
                     .and_then(|c| *c)
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"))?;
-                let slice = already_fetched_cbufs
+                let borrowed = already_fetched_cbufs
                     .iter()
                     .find(|(st, s, _)| *st == stage && *s == cb_slot)
                     .map(|(_, _, data)| data.as_ref());
-                cached_slot = Some((cb_slot, tex_cb, slice));
-                (tex_cb, slice)
+                let mut min_off = u32::MAX;
+                let mut max_end = 0u32;
+                let mut word_reads = 0usize;
+                for b in bindings {
+                    if b.cbuf_binding.unwrap_or(tex_cb_index) == cb_slot {
+                        let (w0, w1_opt) =
+                            viberden_shader::ir::handle_word_offsets(b.cbuf_byte_offset);
+                        min_off = min_off.min(w0);
+                        max_end = max_end.max(w0.saturating_add(4));
+                        word_reads = word_reads.saturating_add(1);
+                        if let Some(w1) = w1_opt {
+                            min_off = min_off.min(w1);
+                            max_end = max_end.max(w1.saturating_add(4));
+                            word_reads = word_reads.saturating_add(1);
+                        }
+                    }
+                }
+                let slice_kind = if let Some(sl) = borrowed
+                    && max_end <= tex_cb.size
+                    && usize::try_from(max_end).is_ok_and(|end| end <= sl.len())
+                {
+                    CachedTexCbSlice::Borrowed(sl)
+                } else if word_reads >= 2
+                    && min_off < max_end
+                    && max_end <= tex_cb.size
+                    && tex_cb.address.get() != 0
+                {
+                    let span = max_end.saturating_sub(min_off);
+                    if let Ok(span_usize) = usize::try_from(span)
+                        && span_usize <= STACK_BATCH_CAP
+                        && let Ok(len_u16) = u16::try_from(span_usize)
+                        && let Some(addr) =
+                            tex_cb.address.checked_add(ByteLen::new(u64::from(min_off)))
+                    {
+                        let mut buf = [0u8; STACK_BATCH_CAP];
+                        if let Some(dst) = buf.get_mut(..span_usize)
+                            && bus.read_gpu(addr, dst).is_ok()
+                        {
+                            CachedTexCbSlice::Stack {
+                                base_off: min_off,
+                                len: len_u16,
+                                buf,
+                            }
+                        } else if let Some(sl) = borrowed {
+                            CachedTexCbSlice::Borrowed(sl)
+                        } else {
+                            CachedTexCbSlice::None
+                        }
+                    } else if let Some(sl) = borrowed {
+                        CachedTexCbSlice::Borrowed(sl)
+                    } else {
+                        CachedTexCbSlice::None
+                    }
+                } else if let Some(sl) = borrowed {
+                    CachedTexCbSlice::Borrowed(sl)
+                } else {
+                    CachedTexCbSlice::None
+                };
+                cached_slot = Some((cb_slot, tex_cb, slice_kind));
+            }
+            let Some((_, tex_cb, ref slice_kind)) = cached_slot else {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_missing_tex_cbuf"));
             };
             viberden_shader::ir::read_handle(tex.cbuf_byte_offset, |offset| {
                 let end_u64 = u64::from(offset)
                     .checked_add(4)
                     .ok_or(GpuExecError::InvalidSurface("maxwell3d_tex_handle_oob"))?;
-                if end_u64 <= u64::from(tex_cb.size)
-                    && let Some(data) = cached_slice
-                    && let (Ok(start), Ok(end)) = (usize::try_from(offset), usize::try_from(end_u64))
-                    && let Some(chunk) = data.get(start..end)
-                {
-                    let mut raw = [0u8; 4];
-                    raw.copy_from_slice(chunk);
-                    return Ok(u32::from_le_bytes(raw));
+                if end_u64 <= u64::from(tex_cb.size) {
+                    match slice_kind {
+                        CachedTexCbSlice::Borrowed(data) => {
+                            if let (Ok(start), Ok(end)) =
+                                (usize::try_from(offset), usize::try_from(end_u64))
+                                && let Some(chunk) = data.get(start..end)
+                            {
+                                let mut raw = [0u8; 4];
+                                raw.copy_from_slice(chunk);
+                                return Ok(u32::from_le_bytes(raw));
+                            }
+                        }
+                        CachedTexCbSlice::Stack { base_off, len, buf } => {
+                            if offset >= *base_off
+                                && let (Ok(start), Ok(end)) = (
+                                    usize::try_from(offset.saturating_sub(*base_off)),
+                                    usize::try_from(
+                                        offset.saturating_sub(*base_off).saturating_add(4),
+                                    ),
+                                )
+                                && end <= usize::from(*len)
+                                && let Some(chunk) = buf.get(start..end)
+                            {
+                                let mut raw = [0u8; 4];
+                                raw.copy_from_slice(chunk);
+                                return Ok(u32::from_le_bytes(raw));
+                            }
+                        }
+                        CachedTexCbSlice::None => {}
+                    }
                 }
                 read_cbuf_word(&tex_cb, offset, "maxwell3d_tex_handle_oob", bus)
             })?
@@ -10472,6 +10561,11 @@ pub struct VkMaxwell3dSink {
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_snap_by_key: FxHashMap<ResidentSurfaceKey, usize>,
     cached_snapshot_first_phys: FxHashMap<u64, Vec<usize>>,
+    /// Sorted, merged physical ranges across all surfaces in `cached_snapshots` for O(log N)
+    /// overlap checks in `StageTexBankMemo` topology revalidation.
+    cached_snapshot_phys_ranges: Vec<(u64, u64)>,
+    cached_snapshot_phys_min: u64,
+    cached_snapshot_phys_max: u64,
     cached_dirty_snap_indices: Vec<usize>,
     cached_snapshot_total_bytes: u64,
     cached_mirror_epoch: u64,
@@ -10632,6 +10726,14 @@ struct StageTexBankMemo {
     /// Last `DirtySsboIndex::mutation_gen()` at which `watched_ranges` was proven disjoint from
     /// all live dirty SSBO spans (`u64::MAX` = unverified).
     clean_dirty_ssbo_gen: u64,
+    /// Normalized physical address ranges of all static textures in `normal_textures`, used to
+    /// revalidate `topology_epoch` bumps without evicting the memo when no resident surface
+    /// overlaps any static texture.
+    normal_tex_phys_ranges: Box<[(u64, u64)]>,
+    normal_tex_phys_min: u64,
+    normal_tex_phys_max: u64,
+    /// True when `normal_tex_phys_ranges` covers every non-null texture in `normal_textures`.
+    normal_tex_phys_valid: bool,
     global_write_epoch: u64,
     normal_textures: Arc<[DecodedTexture2d]>,
     unnorm_mask: u128,
@@ -13356,6 +13458,9 @@ impl VkMaxwell3dSink {
             cached_snapshots: Arc::from([]),
             cached_snap_by_key: FxHashMap::default(),
             cached_snapshot_first_phys: FxHashMap::default(),
+            cached_snapshot_phys_ranges: Vec::new(),
+            cached_snapshot_phys_min: u64::MAX,
+            cached_snapshot_phys_max: 0,
             cached_dirty_snap_indices: Vec::new(),
             cached_snapshot_total_bytes: 0,
             cached_mirror_epoch: 0,
@@ -23069,6 +23174,7 @@ impl VkMaxwell3dSink {
             self.cached_snapshots = Arc::clone(&snaps);
             self.cached_snap_by_key.clear();
             self.cached_snapshot_first_phys.clear();
+            self.cached_snapshot_phys_ranges.clear();
             self.cached_dirty_snap_indices.clear();
             let mut total_bytes = 0u64;
             for (idx, s) in snaps.iter().enumerate() {
@@ -23078,6 +23184,8 @@ impl VkMaxwell3dSink {
                     self.cached_dirty_snap_indices.push(idx);
                 }
                 self.cached_snap_by_key.insert(s.key.clone(), idx);
+                self.cached_snapshot_phys_ranges
+                    .extend_from_slice(&s.key.phys_ranges);
                 if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
                     self.cached_snapshot_first_phys
                         .entry(first_phys)
@@ -23085,6 +23193,16 @@ impl VkMaxwell3dSink {
                         .push(idx);
                 }
             }
+            normalize_phys_ranges(&mut self.cached_snapshot_phys_ranges);
+            let (smin, smax) = match (
+                self.cached_snapshot_phys_ranges.first(),
+                self.cached_snapshot_phys_ranges.last(),
+            ) {
+                (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+                _ => (u64::MAX, 0),
+            };
+            self.cached_snapshot_phys_min = smin;
+            self.cached_snapshot_phys_max = smax;
             self.cached_snapshot_total_bytes = total_bytes;
             self.cached_mirror_epoch = cur_epoch;
         }
@@ -23904,6 +24022,27 @@ impl VkMaxwell3dSink {
         } else {
             0
         };
+        let use_snap_map_tex =
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(&snapshots, &self.cached_snapshots);
+        let snap_phys_ranges = self.cached_snapshot_phys_ranges.as_slice();
+        let snap_phys_min = self.cached_snapshot_phys_min;
+        let snap_phys_max = self.cached_snapshot_phys_max;
+        let overlaps_cached_snaps = |ranges: &[(u64, u64)], rmin: u64, rmax: u64| -> bool {
+            if ranges.is_empty() || rmin >= snap_phys_max || rmax <= snap_phys_min {
+                return false;
+            }
+            ranges.iter().any(|&(s, l)| {
+                if l == 0 {
+                    return false;
+                }
+                let e = s.saturating_add(l);
+                if s >= snap_phys_max || e <= snap_phys_min {
+                    return false;
+                }
+                let idx = snap_phys_ranges.partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
+                snap_phys_ranges.get(idx).is_some_and(|&(rs, _)| rs < e)
+            })
+        };
         for (stage_idx, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
                 0usize,
@@ -23950,18 +24089,7 @@ impl VkMaxwell3dSink {
                     (shader_key_opt, stage_memo_hash, cur_gmmu_for_memo, cur_global_tex)
                 && let Some(m) = self.stage_tex_bank_memo[stage_idx].get_mut(&mh)
             {
-                let res_epochs_ok = if m.resident_bindings.is_empty() {
-                    m.topology_epoch == cur_topology_for_memo
-                } else if m.all_resident_dirty {
-                    m.topology_epoch == cur_topology_for_memo
-                        && m.land_epoch == cur_land_for_memo
-                        && m.active_write_ranges == active_write_ranges
-                } else {
-                    m.mirror_epoch == cur_mirror_for_memo
-                        && m.active_write_ranges == active_write_ranges
-                };
-                let key_ok = res_epochs_ok
-                    && m.shader_key == *sk
+                let base_key_ok = m.shader_key == *sk
                     && m.handles.as_ref() == stage_handles.as_slice()
                     && m.tic_pool == cmd.tic_pool
                     && m.tsc_pool == cmd.tsc_pool
@@ -23969,6 +24097,99 @@ impl VkMaxwell3dSink {
                     && m.gmmu_gen == gmmu_gen
                     && m.host_epoch == cur_host_for_memo
                     && m.tex_cache_eviction_gen == cur_evict_gen;
+                let res_epochs_ok = if !base_key_ok {
+                    false
+                } else if m.resident_bindings.is_empty() {
+                    if m.topology_epoch == cur_topology_for_memo {
+                        true
+                    } else if use_snap_map_tex
+                        && m.normal_tex_phys_valid
+                        && !overlaps_cached_snaps(
+                            &m.normal_tex_phys_ranges,
+                            m.normal_tex_phys_min,
+                            m.normal_tex_phys_max,
+                        )
+                    {
+                        m.topology_epoch = cur_topology_for_memo;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let feedback_ok = if m.fb_copies == 0 {
+                        active_write_ranges.is_empty()
+                            || m.resident_bindings.iter().all(|(rb, _)| match &rb.source {
+                                ResidentTexSource::Direct { surface_key, .. } => {
+                                    !ranges_overlap(&surface_key.phys_ranges, &active_write_ranges)
+                                }
+                                ResidentTexSource::MipChainAssemble { mips, .. } => {
+                                    mips.iter().all(|(k, ..)| {
+                                        !ranges_overlap(&k.phys_ranges, &active_write_ranges)
+                                    })
+                                }
+                                ResidentTexSource::FeedbackCopy { .. } => false,
+                            })
+                    } else {
+                        m.active_write_ranges == active_write_ranges
+                    };
+                    if !feedback_ok {
+                        false
+                    } else if (m.all_resident_dirty
+                        && m.topology_epoch == cur_topology_for_memo
+                        && m.land_epoch == cur_land_for_memo)
+                        || (!m.all_resident_dirty && m.mirror_epoch == cur_mirror_for_memo)
+                    {
+                        true
+                    } else if use_snap_map_tex && m.normal_tex_phys_valid {
+                        let mut all_dirty_now = true;
+                        let rbs_still_valid =
+                            m.resident_bindings.iter().all(|(rb, _)| match &rb.source {
+                                ResidentTexSource::Direct {
+                                    handle,
+                                    surface_key,
+                                    ..
+                                }
+                                | ResidentTexSource::FeedbackCopy {
+                                    handle,
+                                    surface_key,
+                                    ..
+                                } => self
+                                    .cached_snap_by_key
+                                    .get(surface_key)
+                                    .and_then(|&idx| snapshots.get(idx))
+                                    .is_some_and(|s| {
+                                        if s.handle != *handle {
+                                            return false;
+                                        }
+                                        if s.dirty_on_gpu {
+                                            return true;
+                                        }
+                                        all_dirty_now = false;
+                                        !s.page_stamps.is_empty()
+                                            && bus.validate_gpu_page_epochs(&s.page_stamps)
+                                    }),
+                                ResidentTexSource::MipChainAssemble { .. } => false,
+                            });
+                        let normal_disjoint = m.topology_epoch == cur_topology_for_memo
+                            || !overlaps_cached_snaps(
+                                &m.normal_tex_phys_ranges,
+                                m.normal_tex_phys_min,
+                                m.normal_tex_phys_max,
+                            );
+                        if rbs_still_valid && normal_disjoint {
+                            m.topology_epoch = cur_topology_for_memo;
+                            m.land_epoch = cur_land_for_memo;
+                            m.mirror_epoch = cur_mirror_for_memo;
+                            m.all_resident_dirty = all_dirty_now;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                let key_ok = base_key_ok && res_epochs_ok;
                 let uploaded_ok = if key_ok {
                     if m.all_uploaded {
                         true
@@ -24284,6 +24505,44 @@ impl VkMaxwell3dSink {
                     } else {
                         u64::MAX
                     };
+                    let mut normal_tex_phys_vec: Vec<(u64, u64)> = Vec::new();
+                    let mut normal_tex_phys_valid = true;
+                    for t in &fetched_stage {
+                        let gr_iter = if !t.guest_ranges.is_empty() {
+                            t.guest_ranges.as_ref()
+                        } else if let Some(ref gr) = t.guest_range {
+                            std::slice::from_ref(gr)
+                        } else {
+                            &[]
+                        };
+                        if t.content_id != 0 && gr_iter.is_empty() {
+                            normal_tex_phys_valid = false;
+                            break;
+                        }
+                        for gr in gr_iter {
+                            match res_tex_ctx.phys_range_cache.resolve(gr.gpu_va(), gr.len(), bus) {
+                                Ok(pr) => normal_tex_phys_vec.extend_from_slice(&pr),
+                                Err(_) => {
+                                    normal_tex_phys_valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !normal_tex_phys_valid {
+                            break;
+                        }
+                    }
+                    if normal_tex_phys_valid {
+                        normalize_phys_ranges(&mut normal_tex_phys_vec);
+                    } else {
+                        normal_tex_phys_vec.clear();
+                    }
+                    let (normal_tex_phys_min, normal_tex_phys_max) =
+                        match (normal_tex_phys_vec.first(), normal_tex_phys_vec.last()) {
+                            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+                            _ => (u64::MAX, 0),
+                        };
+                    let normal_tex_phys_ranges = Box::from(normal_tex_phys_vec.as_slice());
                     let memo_entry = StageTexBankMemo {
                         shader_key: sk.clone(),
                         tic_pool: cmd.tic_pool,
@@ -24311,6 +24570,10 @@ impl VkMaxwell3dSink {
                         watched_va_min,
                         watched_va_max,
                         clean_dirty_ssbo_gen,
+                        normal_tex_phys_ranges,
+                        normal_tex_phys_min,
+                        normal_tex_phys_max,
+                        normal_tex_phys_valid,
                         global_write_epoch: cg,
                         normal_textures: stripped_norm,
                         unnorm_mask,

@@ -114,9 +114,11 @@ use viberden_types::{HaltReason, InterruptMask};
 
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
-    CoreExecutionMode, DYNARMIC_MAX_BLOCK_INSTRUCTIONS, DynarmicA32, DynarmicA64,
+    CoreExecutionMode, DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS, DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+    DynarmicA32, DynarmicA64,
     DynarmicImageKind, ExclusiveMonitor, FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION,
-    ViberdenCpuConfig, base_library_path, fastmem_arena_owner, process_image_registry,
+    ViberdenCpuConfig, base_library_path, fast_library_path, fastmem_arena_owner,
+    process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
@@ -193,6 +195,10 @@ const DYNARMIC_FLAG_PAUTH: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
+/// `CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS` bit (`1 << 5`, `dynarmic-fast` + `cpu_accuracy=unsafe` only).
+#[cfg(feature = "dynarmic")]
+const DYNARMIC_FLAG_ALLOW_UNSAFE: u32 =
+    viberden_cpu_dynarmic::abi::CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS;
 
 type ProducerLandCallback =
     dyn Fn(LandRequest) -> Result<LandOutcome, CoherenceFaultKind> + Send + Sync;
@@ -5823,9 +5829,11 @@ fn create_dynarmic_base_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     mode: CoreExecutionMode,
 ) -> Result<DynarmicA64<E>, String> {
-    create_dynarmic_base_core_opt_fastmem(
+    create_dynarmic_core_opt_fastmem(
         platform_facts,
+        DynarmicImageKind::Base,
         mode,
+        false,
         None,
         GpuResidencyMode::Exact,
         viberden_policy::FastmemFaultSiteMode::Recompile,
@@ -5834,17 +5842,27 @@ fn create_dynarmic_base_core<E: CpuEnv>(
 }
 
 #[cfg(feature = "dynarmic")]
-fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threads image variant, mode, unsafe flag, fastmem arena, and fault policy explicitly"
+)]
+fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
     platform_facts: PlatformFacts,
+    image_kind: DynarmicImageKind,
     mode: CoreExecutionMode,
+    allow_unsafe: bool,
     fastmem_arena: Option<Arc<FastmemArena>>,
     gpu_residency_mode: GpuResidencyMode,
     fault_site_policy: viberden_policy::FastmemFaultSiteMode,
     fault_site_is_default: bool,
 ) -> Result<DynarmicA64<E>, String> {
+    let lib_path = match image_kind {
+        DynarmicImageKind::Fast => fast_library_path(),
+        _ => base_library_path(),
+    };
     let image = process_image_registry()
-        .load_from_path(DynarmicImageKind::Base, base_library_path())
-        .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
+        .load_from_path(image_kind, lib_path)
+        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
     // A callback per `LDXR`/`STXR` takes four locks and a page-table walk; lock-heavy engines spend
@@ -5858,6 +5876,7 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     // directly to inline fastmem 128-bit zero stores (preserving fastmem write-watch / producer traps).
     let hook_dc_ops = !fast_mode;
     let regalloc_guard = !fast_mode || cfg!(debug_assertions);
+    let enable_unsafe = allow_unsafe && fast_mode && image_kind == DynarmicImageKind::Fast;
     let config = ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
@@ -5907,6 +5926,11 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
                 DYNARMIC_FLAG_FASTMEM_EXCLUSIVES
             } else {
                 0
+            }
+            | if enable_unsafe {
+                DYNARMIC_FLAG_ALLOW_UNSAFE
+            } else {
+                0
             },
     };
     if let Some(arena) = fastmem_arena {
@@ -5923,11 +5947,16 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
 #[cfg(feature = "dynarmic")]
 fn create_dynarmic_a32_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
+    image_kind: DynarmicImageKind,
     mode: CoreExecutionMode,
 ) -> Result<DynarmicA32<E>, String> {
+    let lib_path = match image_kind {
+        DynarmicImageKind::Fast => fast_library_path(),
+        _ => base_library_path(),
+    };
     let image = process_image_registry()
-        .load_from_path(DynarmicImageKind::Base, base_library_path())
-        .map_err(|err| format!("failed to load dynarmic-base image: {err}"))?;
+        .load_from_path(image_kind, lib_path)
+        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
     let config = ViberdenCpuConfig {
@@ -10043,6 +10072,7 @@ const fn cpu_backend_to_policy_mode(cpu: CpuBackend) -> &'static str {
     match cpu {
         CpuBackend::Interp => "interp",
         CpuBackend::Dynarmic => "dynarmic-base",
+        CpuBackend::DynarmicFast => "dynarmic-fast",
         CpuBackend::VerifyBase => "verify-base",
     }
 }
@@ -10051,9 +10081,10 @@ fn policy_mode_to_cpu_backend(mode: &str) -> Result<CpuBackend, String> {
     match mode {
         "interp" => Ok(CpuBackend::Interp),
         "dynarmic-base" => Ok(CpuBackend::Dynarmic),
+        "dynarmic-fast" => Ok(CpuBackend::DynarmicFast),
         "verify-base" => Ok(CpuBackend::VerifyBase),
         other => Err(format!(
-            "VIBERDEN_POLICY: cpu_backend={other} is not supported by Phase 1 `viberden-cli run` (supported: interp | dynarmic-base | verify-base)"
+            "VIBERDEN_POLICY: cpu_backend={other} is not supported by `viberden-cli run` (supported: interp | dynarmic-base | dynarmic-fast | verify-base)"
         )),
     }
 }
@@ -10198,7 +10229,10 @@ pub(crate) fn resolve_run_config(
         let default = id.spec().default_mode;
         let supported = match id {
             PolicyId::CpuBackend => {
-                matches!(selected, "interp" | "dynarmic-base" | "verify-base")
+                matches!(
+                    selected,
+                    "interp" | "dynarmic-base" | "dynarmic-fast" | "verify-base"
+                )
             }
             PolicyId::PresentFilter => {
                 if args.log.frame_tcp.is_some() || args.log.present_hwnd.is_some() {
@@ -10218,7 +10252,11 @@ pub(crate) fn resolve_run_config(
             | PolicyId::FastmemFaultSite
             | PolicyId::PageRewatch => true,
             PolicyId::GpuThreading => matches!(selected, "exact" | "split"),
-            PolicyId::CpuAccuracy => matches!(selected, "exact" | "fast"),
+            PolicyId::CpuAccuracy => {
+                matches!(selected, "exact" | "fast")
+                    || (selected == "unsafe"
+                        && policies.mode_name(PolicyId::CpuBackend) == "dynarmic-fast")
+            }
             _ => selected == default,
         };
         if !supported {
@@ -10232,7 +10270,10 @@ pub(crate) fn resolve_run_config(
     }
 
     #[cfg(not(feature = "dynarmic"))]
-    if matches!(cpu, CpuBackend::Dynarmic | CpuBackend::VerifyBase) {
+    if matches!(
+        cpu,
+        CpuBackend::Dynarmic | CpuBackend::DynarmicFast | CpuBackend::VerifyBase
+    ) {
         return Err(format!(
             "`--cpu {}` requires building `viberden-cli` with the `dynarmic` feature enabled",
             cpu.as_str()
@@ -10545,7 +10586,11 @@ fn json_escape(raw: &str) -> String {
 }
 
 const fn resolved_uses_fastmem(resolved: &ResolvedRunConfig) -> bool {
-    cfg!(feature = "dynarmic") && matches!(resolved.cpu, CpuBackend::Dynarmic)
+    cfg!(feature = "dynarmic")
+        && matches!(
+            resolved.cpu,
+            CpuBackend::Dynarmic | CpuBackend::DynarmicFast
+        )
 }
 
 const fn fastmem_label(enabled: bool) -> &'static str {
@@ -13321,9 +13366,14 @@ fn execute_run_guest_backend_a32(
             producer_access_diag: None,
         })
         .map_err(|e| (e, 0)),
-        CpuBackend::Dynarmic => {
+        CpuBackend::Dynarmic | CpuBackend::DynarmicFast => {
             #[cfg(feature = "dynarmic")]
             {
+                let image_kind = if resolved.cpu == CpuBackend::DynarmicFast {
+                    DynarmicImageKind::Fast
+                } else {
+                    DynarmicImageKind::Base
+                };
                 run_with_single_host(dram_bytes, |host| {
                     execute_single_cpu_a32_on_host_with_resources(
                         host,
@@ -13337,7 +13387,7 @@ fn execute_run_guest_backend_a32(
                         sd_fs,
                         resources,
                         runtime,
-                        |facts| create_dynarmic_a32_core(facts, CoreExecutionMode::Exact),
+                        |facts| create_dynarmic_a32_core(facts, image_kind, CoreExecutionMode::Exact),
                     )
                 })
                 .map(|(r, g, s)| GuestBackendRunOutput {
@@ -13422,9 +13472,14 @@ fn execute_run_guest_backend(
             producer_access_diag: None,
         })
         .map_err(|e| (e, 0)),
-        CpuBackend::Dynarmic => {
+        CpuBackend::Dynarmic | CpuBackend::DynarmicFast => {
             #[cfg(feature = "dynarmic")]
             {
+                let image_kind = if resolved.cpu == CpuBackend::DynarmicFast {
+                    DynarmicImageKind::Fast
+                } else {
+                    DynarmicImageKind::Base
+                };
                 let rewatch = match resolved.policies.page_rewatch_mode() {
                     PageRewatchMode::Always => PageRewatchConfig::Always,
                     PageRewatchMode::Learned => PageRewatchConfig::Learned {
@@ -13442,14 +13497,19 @@ fn execute_run_guest_backend(
                         &resolved.policies,
                         args.argv.as_deref(),
                         args.max_steps.map(std::num::NonZeroU64::get),
-                        DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                        if image_kind == DynarmicImageKind::Fast {
+                            DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS
+                        } else {
+                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS
+                        },
                         sd_fs,
                         resources,
                         runtime,
                         |facts| {
                             // `cpu_accuracy=fast` enables `A64GetSetElimination`, inline fastmem
                             // `DC ZVA` / exclusives, and omits per-access halt checks & release
-                            // regalloc guards while keeping `cpu_accuracy=exact` bit-faithful.
+                            // regalloc guards; `cpu_accuracy=unsafe` additionally enables
+                            // `ALLOW_UNSAFE_OPTIMIZATIONS` on `dynarmic-fast`.
                             let residency = resolved.policies.gpu_residency_mode();
                             let cpu_accuracy = resolved.policies.cpu_accuracy_mode();
                             let mode = if cpu_accuracy == CpuAccuracyMode::Exact {
@@ -13457,15 +13517,18 @@ fn execute_run_guest_backend(
                             } else {
                                 CoreExecutionMode::Fast
                             };
+                            let allow_unsafe = cpu_accuracy == CpuAccuracyMode::Unsafe;
                             let fault_site_policy = resolved.policies.fastmem_fault_site_mode();
                             let fault_site_is_default = resolved
                                 .policies
                                 .selection(PolicyId::FastmemFaultSite)
                                 .origin
                                 == PolicyOrigin::Default;
-                            create_dynarmic_base_core_opt_fastmem(
+                            create_dynarmic_core_opt_fastmem(
                                 facts,
+                                image_kind,
                                 mode,
+                                allow_unsafe,
                                 arena,
                                 residency,
                                 fault_site_policy,
@@ -16928,9 +16991,9 @@ mod tests {
 
         // 3. Unimplemented `cpu_backend` and Phase 2 GPU policies rejected fail-closed.
         for bad_policy in [
-            "cpu_backend=dynarmic-fast",
             "cpu_backend=dynarmic-arm64",
             "cpu_backend=verify-fast",
+            "cpu_accuracy=unsafe",
             "gpu_threading=verify",
             "read_trap=verify",
             "present_filter=lanczos",
@@ -25934,6 +25997,7 @@ mod tests {
                 |facts| {
                     super::create_dynarmic_a32_core(
                         facts,
+                        viberden_cpu_dynarmic::DynarmicImageKind::Base,
                         viberden_cpu_dynarmic::CoreExecutionMode::Exact,
                     )
                 },

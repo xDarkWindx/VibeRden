@@ -78,6 +78,7 @@ pub(crate) struct ShaderSweepArgs {
 pub(crate) enum CpuBackend {
     Interp,
     Dynarmic,
+    DynarmicFast,
     VerifyBase,
 }
 
@@ -86,6 +87,7 @@ impl CpuBackend {
         match self {
             Self::Interp => "interp",
             Self::Dynarmic => "dynarmic",
+            Self::DynarmicFast => "dynarmic-fast",
             Self::VerifyBase => "verify-base",
         }
     }
@@ -254,7 +256,7 @@ pub(crate) struct ReplayArgs {
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
-     [--cpu interp|dynarmic|verify-base] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
+     [--cpu interp|dynarmic|dynarmic-fast|verify-base] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
      [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
@@ -337,10 +339,11 @@ fn parse_dim(raw: &str, flag: &str) -> Result<NonZeroU32, String> {
 fn parse_cpu_backend(raw: &str) -> Result<CpuBackend, String> {
     match raw {
         "interp" => Ok(CpuBackend::Interp),
-        "dynarmic" => Ok(CpuBackend::Dynarmic),
+        "dynarmic" | "dynarmic-base" => Ok(CpuBackend::Dynarmic),
+        "dynarmic-fast" => Ok(CpuBackend::DynarmicFast),
         "verify-base" => Ok(CpuBackend::VerifyBase),
         other => Err(format!(
-            "invalid `--cpu` `{other}` (expected interp | dynarmic | verify-base)"
+            "invalid `--cpu` `{other}` (expected interp | dynarmic | dynarmic-fast | verify-base)"
         )),
     }
 }

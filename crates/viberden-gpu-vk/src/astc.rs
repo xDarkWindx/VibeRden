@@ -1696,6 +1696,31 @@ pub fn decode_astc_2d_surface(
     block_h: u32,
     is_srgb: bool,
 ) -> Result<Vec<u8>, &'static str> {
+    decode_astc_2d_surface_inner(src, width, height, block_w, block_h, is_srgb, true)
+}
+
+/// Single-threaded variant of [`decode_astc_2d_surface`] for callers already running across
+/// multiple textures in parallel (avoids inner pool contention and extra copies).
+pub fn decode_astc_2d_surface_single_thread(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+) -> Result<Vec<u8>, &'static str> {
+    decode_astc_2d_surface_inner(src, width, height, block_w, block_h, is_srgb, false)
+}
+
+fn decode_astc_2d_surface_inner(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+    allow_pool: bool,
+) -> Result<Vec<u8>, &'static str> {
     if width == 0 || height == 0 || !is_valid_astc_2d_footprint(block_w, block_h) {
         return Err("maxwell3d_astc_invalid_footprint");
     }
@@ -1722,33 +1747,35 @@ pub fn decode_astc_2d_surface(
     let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
 
     let total_blocks = blocks_x_u.saturating_mul(blocks_y_u);
-    let pool = AstcParallelPool::global();
-    if total_blocks >= 256 && blocks_y_u >= 4 && pool.num_threads > 1 {
-        let target_chunks = pool.num_threads.saturating_mul(2).min(blocks_y_u);
-        let rows_per_chunk = blocks_y_u.div_ceil(target_chunks);
-        let total_chunks = blocks_y_u.div_ceil(rows_per_chunk);
-        let src_arc: std::sync::Arc<[u8]> =
-            std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
-        let mut out = Vec::with_capacity(out_len);
-        if pool.execute_into(
-            total_chunks,
-            AstcJob::DecodeRgba {
-                src: src_arc,
-                w_u,
-                h_u,
-                block_w,
-                block_h,
-                block_w_u,
-                block_h_u,
-                blocks_x_u,
-                blocks_y_u,
-                rows_per_chunk,
-                is_srgb,
-            },
-            &mut out,
-        ) && out.len() == out_len
-        {
-            return Ok(out);
+    if allow_pool && total_blocks >= 256 && blocks_y_u >= 4 {
+        let pool = AstcParallelPool::global();
+        if pool.num_threads > 1 {
+            let target_chunks = pool.num_threads.saturating_mul(2).min(blocks_y_u);
+            let rows_per_chunk = blocks_y_u.div_ceil(target_chunks);
+            let total_chunks = blocks_y_u.div_ceil(rows_per_chunk);
+            let src_arc: std::sync::Arc<[u8]> =
+                std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
+            let mut out = Vec::with_capacity(out_len);
+            if pool.execute_into(
+                total_chunks,
+                AstcJob::DecodeRgba {
+                    src: src_arc,
+                    w_u,
+                    h_u,
+                    block_w,
+                    block_h,
+                    block_w_u,
+                    block_h_u,
+                    blocks_x_u,
+                    blocks_y_u,
+                    rows_per_chunk,
+                    is_srgb,
+                },
+                &mut out,
+            ) && out.len() == out_len
+            {
+                return Ok(out);
+            }
         }
     }
     let mut out = vec![0u8; out_len];
@@ -1920,6 +1947,31 @@ pub fn decode_astc_2d_surface_to_bc3(
     block_h: u32,
     is_srgb: bool,
 ) -> Result<Vec<u8>, &'static str> {
+    decode_astc_2d_surface_to_bc3_inner(src, width, height, block_w, block_h, is_srgb, true)
+}
+
+/// Single-threaded variant of [`decode_astc_2d_surface_to_bc3`] for callers parallelizing across
+/// multiple textures simultaneously.
+pub fn decode_astc_2d_surface_to_bc3_single_thread(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+) -> Result<Vec<u8>, &'static str> {
+    decode_astc_2d_surface_to_bc3_inner(src, width, height, block_w, block_h, is_srgb, false)
+}
+
+fn decode_astc_2d_surface_to_bc3_inner(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    block_w: u32,
+    block_h: u32,
+    is_srgb: bool,
+    allow_pool: bool,
+) -> Result<Vec<u8>, &'static str> {
     if width == 0 || height == 0 || !is_valid_astc_2d_footprint(block_w, block_h) {
         return Err("maxwell3d_astc_invalid_footprint");
     }
@@ -1933,7 +1985,6 @@ pub fn decode_astc_2d_surface_to_bc3(
         .ok_or("maxwell3d_astc_size_overflow")?;
 
     // Fast 1-to-1 path for 4x4 ASTC: zero intermediate RGBA8 buffer!
-    let pool = AstcParallelPool::global();
     if block_w == 4 && block_h == 4 {
         if src.len() < out_len {
             return Err("maxwell3d_astc_truncated_input");
@@ -1941,28 +1992,31 @@ pub fn decode_astc_2d_surface_to_bc3(
         let w_u = usize::try_from(width).map_err(|_| "maxwell3d_astc_size_overflow")?;
         let h_u = usize::try_from(height).map_err(|_| "maxwell3d_astc_size_overflow")?;
         let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
-        if total_blocks >= 256 && bc_by_u >= 4 && pool.num_threads > 1 {
-            let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
-            let rows_per_chunk = bc_by_u.div_ceil(target_chunks);
-            let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
-            let src_arc: std::sync::Arc<[u8]> =
-                std::sync::Arc::from(src.get(..out_len).unwrap_or(src));
-            let mut out = Vec::with_capacity(out_len);
-            if pool.execute_into(
-                total_chunks,
-                AstcJob::Transcode4x4Bc3 {
-                    src: src_arc,
-                    w_u,
-                    h_u,
-                    bc_bx_u,
-                    bc_by_u,
-                    rows_per_chunk,
-                    is_srgb,
-                },
-                &mut out,
-            ) && out.len() == out_len
-            {
-                return Ok(out);
+        if allow_pool && total_blocks >= 256 && bc_by_u >= 4 {
+            let pool = AstcParallelPool::global();
+            if pool.num_threads > 1 {
+                let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
+                let rows_per_chunk = bc_by_u.div_ceil(target_chunks);
+                let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
+                let src_arc: std::sync::Arc<[u8]> =
+                    std::sync::Arc::from(src.get(..out_len).unwrap_or(src));
+                let mut out = Vec::with_capacity(out_len);
+                if pool.execute_into(
+                    total_chunks,
+                    AstcJob::Transcode4x4Bc3 {
+                        src: src_arc,
+                        w_u,
+                        h_u,
+                        bc_bx_u,
+                        bc_by_u,
+                        rows_per_chunk,
+                        is_srgb,
+                    },
+                    &mut out,
+                ) && out.len() == out_len
+                {
+                    return Ok(out);
+                }
             }
         }
         let mut out = vec![0u8; out_len];
@@ -1989,45 +2043,48 @@ pub fn decode_astc_2d_surface_to_bc3(
     let blocks_x_u = usize::try_from(blocks_x).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let blocks_y_u = usize::try_from(blocks_y).map_err(|_| "maxwell3d_astc_size_overflow")?;
     let total_blocks = bc_bx_u.saturating_mul(bc_by_u);
-    if total_blocks >= 256 && bc_by_u >= 4 && pool.num_threads > 1 {
-        // Align chunk row count to `lcm(block_h, 4) / 4` BC3 rows so adjacent chunks never decode
-        // overlapping ASTC block rows.
-        let bc_row_align: usize = match block_h {
-            4 => 1,
-            8 => 2,
-            6 | 12 => 3,
-            5 | 10 => 5,
-            _ => 1,
-        };
-        let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
-        let raw_rows = bc_by_u.div_ceil(target_chunks);
-        let rows_per_chunk = raw_rows.div_ceil(bc_row_align).saturating_mul(bc_row_align);
-        let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
-        if total_chunks > 1 {
-            let src_arc: std::sync::Arc<[u8]> =
-                std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
-            let mut out = Vec::with_capacity(out_len);
-            if pool.execute_into(
-                total_chunks,
-                AstcJob::TranscodeGeneralBc3 {
-                    src: src_arc,
-                    w_u,
-                    h_u,
-                    block_w,
-                    block_h,
-                    block_w_u,
-                    block_h_u,
-                    blocks_x_u,
-                    blocks_y_u,
-                    bc_bx_u,
-                    bc_by_u,
-                    rows_per_chunk,
-                    is_srgb,
-                },
-                &mut out,
-            ) && out.len() == out_len
-            {
-                return Ok(out);
+    if allow_pool && total_blocks >= 256 && bc_by_u >= 4 {
+        let pool = AstcParallelPool::global();
+        if pool.num_threads > 1 {
+            // Align chunk row count to `lcm(block_h, 4) / 4` BC3 rows so adjacent chunks never decode
+            // overlapping ASTC block rows.
+            let bc_row_align: usize = match block_h {
+                4 => 1,
+                8 => 2,
+                6 | 12 => 3,
+                5 | 10 => 5,
+                _ => 1,
+            };
+            let target_chunks = pool.num_threads.saturating_mul(2).min(bc_by_u);
+            let raw_rows = bc_by_u.div_ceil(target_chunks);
+            let rows_per_chunk = raw_rows.div_ceil(bc_row_align).saturating_mul(bc_row_align);
+            let total_chunks = bc_by_u.div_ceil(rows_per_chunk);
+            if total_chunks > 1 {
+                let src_arc: std::sync::Arc<[u8]> =
+                    std::sync::Arc::from(src.get(..expected_src).unwrap_or(src));
+                let mut out = Vec::with_capacity(out_len);
+                if pool.execute_into(
+                    total_chunks,
+                    AstcJob::TranscodeGeneralBc3 {
+                        src: src_arc,
+                        w_u,
+                        h_u,
+                        block_w,
+                        block_h,
+                        block_w_u,
+                        block_h_u,
+                        blocks_x_u,
+                        blocks_y_u,
+                        bc_bx_u,
+                        bc_by_u,
+                        rows_per_chunk,
+                        is_srgb,
+                    },
+                    &mut out,
+                ) && out.len() == out_len
+                {
+                    return Ok(out);
+                }
             }
         }
     }

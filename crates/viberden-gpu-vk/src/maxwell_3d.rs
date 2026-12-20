@@ -5993,10 +5993,13 @@ fn allocate_and_write_set0_descriptor_set(
         let alloc_info = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(reusable_pool)
             .set_layouts(&set_layouts);
-        // SAFETY: `dev`, `reusable_pool`, and `pipe.descriptor_set_layout` are valid handles.
-        unsafe { dev.allocate_descriptor_sets(&alloc_info) }
-            .ok()
-            .and_then(|sets| sets.first().copied())
+        let mut set = vk::DescriptorSet::null();
+        // SAFETY: `dev`, `reusable_pool`, and `pipe.descriptor_set_layout` are valid handles and
+        // `alloc_info.descriptor_set_count == 1`, so writing one handle into `set` is sound.
+        let alloc_res = unsafe {
+            (dev.fp_v1_0().allocate_descriptor_sets)(dev.handle(), &alloc_info, &mut set)
+        };
+        (alloc_res == vk::Result::SUCCESS).then_some(set)
     };
 
     let desc_set = if let Some(set) = reusable_set {
@@ -8042,6 +8045,23 @@ impl ResidentDrawScratch {
     }
 }
 
+struct LocalPipelineCacheEntry {
+    vs_digest: ShaderBytecodeDigest,
+    fs_digest: ShaderBytecodeDigest,
+    target_formats: [MaxwellRtFormat; MAX_COLOR_ATTACHMENTS],
+    target_format_len: u8,
+    depth_format: MaxwellDepthFormat,
+    emulated_d24: bool,
+    topology: Maxwell3dTopology,
+    vertex_layout: Maxwell3dVertexLayout,
+    depth_state: DepthState,
+    stencil_state: StencilState,
+    blend_states: [BlendState; MAX_COLOR_ATTACHMENTS],
+    blend_state_len: u8,
+    rasterizer_state: RasterizerState,
+    pipe: Arc<Maxwell3dVkPipeline>,
+}
+
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     swapchain: Option<WindowSwapchainCore>,
@@ -8132,6 +8152,12 @@ pub struct Maxwell3dVkSession {
     /// the next compute write to a resident storage image in this command buffer.
     general_transfer_read_pending: bool,
     pool: PipelineCompilePool,
+    /// Single-owner zero-alloc pipeline lookup cache mirroring `pool` for standard VS+FS draws
+    /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
+    local_pipeline_cache: FxHashMap<u64, Vec<LocalPipelineCacheEntry>>,
+    local_pipe_count: usize,
+    local_pipe_hits: u64,
+    local_pipe_evicted_seen: u64,
     fence_seq: GpuFenceSeq,
     depth_reconfigure_count: u64,
     d24_emulated_via_d32_count: u64,
@@ -8421,6 +8447,10 @@ impl Maxwell3dVkSession {
             gfx_read_ssbo_as_geom: false,
             general_transfer_read_pending: false,
             pool,
+            local_pipeline_cache: FxHashMap::default(),
+            local_pipe_count: 0,
+            local_pipe_hits: 0,
+            local_pipe_evicted_seen: 0,
             fence_seq: GpuFenceSeq::ZERO,
             depth_reconfigure_count: 0,
             d24_emulated_via_d32_count,
@@ -8508,7 +8538,7 @@ impl Maxwell3dVkSession {
 
     #[must_use]
     pub fn pipeline_cache_hits(&self) -> u64 {
-        self.pool.cache_hits()
+        self.pool.cache_hits().saturating_add(self.local_pipe_hits)
     }
 
     #[must_use]
@@ -8931,12 +8961,93 @@ impl Maxwell3dVkSession {
         if blend_states.len() != target_formats.len() {
             return Err(E::RecorderStateViolation("mrt_blend_state_count_mismatch"));
         }
-        let mut formats_only = Vec::with_capacity(target_formats.len());
-        for (&(rt_format, supports_blend), &blend) in target_formats.iter().zip(blend_states.iter())
+        let mut formats_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
+        let mut norm_blends_arr = [BlendState::default(); MAX_COLOR_ATTACHMENTS];
+        let fmt_len = target_formats.len();
+        for (idx, (&(rt_format, supports_blend), &blend)) in
+            target_formats.iter().zip(blend_states.iter()).enumerate()
         {
             validate_rt_blend_support(blend.enable, rt_format, supports_blend)?;
-            formats_only.push(rt_format);
+            if let Some(slot) = formats_arr.get_mut(idx) {
+                *slot = rt_format;
+            }
+            if let Some(slot) = norm_blends_arr.get_mut(idx) {
+                *slot = blend.normalized_for_key();
+            }
         }
+        let formats_only = &formats_arr[..fmt_len];
+        let norm_blends = &norm_blends_arr[..fmt_len];
+
+        // Zero-alloc session-local pipeline lookup fast path for standard VS+FS draws with
+        // precomputed digests: avoids 7 per-draw Vec allocations, TranslateConfig builds,
+        // ShaderCacheKey hashing, and the shared pool mutex on hits.
+        let fast_lookup_meta = if tessellation.is_none()
+            && gs_bytecode.is_none()
+            && let (Some(vs_d), Some(fs_d)) = (vs_digest, fs_digest)
+            && vs_d.stage == ShaderStage::Vertex
+            && fs_d.stage == ShaderStage::Fragment
+        {
+            let cur_evicted = self.pool.pipelines_evicted();
+            if cur_evicted != self.local_pipe_evicted_seen {
+                self.local_pipeline_cache.clear();
+                self.local_pipe_count = 0;
+                self.local_pipe_evicted_seen = cur_evicted;
+            }
+            let norm_depth = depth_state.normalized_for_key();
+            let norm_stencil = stencil_state.normalized_for_key();
+            let norm_rast = RasterizerState {
+                polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
+                alpha_test: canonical_alpha_test(rasterizer_state.alpha_test),
+                ..rasterizer_state
+            };
+            let hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = crate::resident_surfaces::FxHasher::default();
+                vs_d.hash(&mut h);
+                fs_d.hash(&mut h);
+                formats_only.hash(&mut h);
+                depth_format.hash(&mut h);
+                emulated_d24.hash(&mut h);
+                topology.hash(&mut h);
+                vertex_layout.hash(&mut h);
+                norm_depth.hash(&mut h);
+                norm_stencil.hash(&mut h);
+                norm_blends.hash(&mut h);
+                norm_rast.hash(&mut h);
+                h.finish()
+            };
+            if let Some(bucket) = self.local_pipeline_cache.get(&hash)
+                && let Some(entry) = bucket.iter().find(|e| {
+                    e.vs_digest == vs_d
+                        && e.fs_digest == fs_d
+                        && usize::from(e.target_format_len) == fmt_len
+                        && e.target_formats[..fmt_len] == *formats_only
+                        && e.depth_format == depth_format
+                        && e.emulated_d24 == emulated_d24
+                        && e.topology == topology
+                        && e.depth_state == norm_depth
+                        && e.stencil_state == norm_stencil
+                        && usize::from(e.blend_state_len) == fmt_len
+                        && e.blend_states[..fmt_len] == *norm_blends
+                        && e.rasterizer_state == norm_rast
+                        && e.vertex_layout == *vertex_layout
+                })
+            {
+                self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
+                record_d24_early_z_unquantized_fallback(
+                    emulated_d24,
+                    depth_state,
+                    rasterizer_state,
+                    &mut self.d24_early_z_unquantized_fallback_count,
+                    &mut self.depth_fallback_logs,
+                );
+                return Ok(Arc::clone(&entry.pipe));
+            }
+            Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast))
+        } else {
+            None
+        };
+
         let pipe = self.pool.get_or_compile_with_digests(
             vs_bytecode,
             vs_digest,
@@ -8945,7 +9056,7 @@ impl Maxwell3dVkSession {
             gs_bytecode,
             fs_bytecode,
             fs_digest,
-            &formats_only,
+            formats_only,
             depth_format,
             topology,
             vertex_layout,
@@ -8954,6 +9065,35 @@ impl Maxwell3dVkSession {
             blend_states,
             rasterizer_state,
         )?;
+        if let Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast)) = fast_lookup_meta {
+            const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
+            if self.local_pipe_count >= MAX_LOCAL_PIPE_CACHE_ENTRIES {
+                self.local_pipeline_cache.clear();
+                self.local_pipe_count = 0;
+            }
+            if let Ok(len_u8) = u8::try_from(fmt_len) {
+                self.local_pipeline_cache
+                    .entry(hash)
+                    .or_default()
+                    .push(LocalPipelineCacheEntry {
+                        vs_digest: vs_d,
+                        fs_digest: fs_d,
+                        target_formats: formats_arr,
+                        target_format_len: len_u8,
+                        depth_format,
+                        emulated_d24,
+                        topology,
+                        vertex_layout: vertex_layout.clone(),
+                        depth_state: norm_depth,
+                        stencil_state: norm_stencil,
+                        blend_states: norm_blends_arr,
+                        blend_state_len: len_u8,
+                        rasterizer_state: norm_rast,
+                        pipe: Arc::clone(&pipe),
+                    });
+                self.local_pipe_count = self.local_pipe_count.saturating_add(1);
+            }
+        }
         record_d24_early_z_unquantized_fallback(
             emulated_d24,
             depth_state,
@@ -20374,6 +20514,8 @@ impl Maxwell3dVkSession {
         {
             return WaitOutcome::StillInFlight(err);
         }
+        self.local_pipeline_cache.clear();
+        self.local_pipe_count = 0;
         self.pool.destroy_cached_pipelines(dev);
         if self.reusable_desc_pool != vk::DescriptorPool::null() {
             let desc_pool =

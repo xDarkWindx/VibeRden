@@ -2293,6 +2293,10 @@ fn read_tic_block_linear_chain(
     Ok((out_bytes, regions, max_guest_end, guest_ranges))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ASTC mip-chain decoder carries footprint, sRGB, BC3 recompression, and thread-pool control"
+)]
 fn decode_astc_2d_mip_chain(
     raw_bytes: &[u8],
     raw_regions: &[Maxwell3dMipCopyRegion],
@@ -2301,6 +2305,7 @@ fn decode_astc_2d_mip_chain(
     block_h: u32,
     is_srgb: bool,
     recompress_bc3: bool,
+    allow_astc_pool: bool,
 ) -> Result<(Vec<u8>, Vec<Maxwell3dMipCopyRegion>), GpuExecError> {
     let mut total_decoded_bytes = 0usize;
     for reg in raw_regions {
@@ -2363,11 +2368,21 @@ fn decode_astc_2d_mip_chain(
                 .get(src_start..src_end)
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
             let out_slice = if recompress_bc3 {
-                crate::astc::decode_astc_2d_surface_to_bc3(
+                if allow_astc_pool {
+                    crate::astc::decode_astc_2d_surface_to_bc3(
+                        slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
+                    )
+                } else {
+                    crate::astc::decode_astc_2d_surface_to_bc3_single_thread(
+                        slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
+                    )
+                }
+            } else if allow_astc_pool {
+                crate::astc::decode_astc_2d_surface(
                     slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
                 )
             } else {
-                crate::astc::decode_astc_2d_surface(
+                crate::astc::decode_astc_2d_surface_single_thread(
                     slice_src, reg.width, reg.height, block_w, block_h, is_srgb,
                 )
             }
@@ -2624,6 +2639,16 @@ fn read_tic_texture_data_with_reader(
     recompress_astc_bc3: bool,
     read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<TicDecodedData, GpuExecError> {
+    read_tic_texture_data_with_reader_ex(tic, turing_gob_swap, recompress_astc_bc3, true, read_gpu)
+}
+
+fn read_tic_texture_data_with_reader_ex(
+    tic: &TicDescriptor,
+    turing_gob_swap: bool,
+    recompress_astc_bc3: bool,
+    allow_astc_pool: bool,
+    read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
+) -> Result<TicDecodedData, GpuExecError> {
     let vk_format =
         map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb).map_err(|_| {
             GpuExecError::UnsupportedOp {
@@ -2754,6 +2779,7 @@ fn read_tic_texture_data_with_reader(
             u32::from(fmt_info.block_h),
             tic.srgb,
             use_astc_bc3,
+            allow_astc_pool,
         )?
     } else {
         (raw_pixels, raw_regions)
@@ -3693,6 +3719,236 @@ impl TextureDecodeCache {
             return self.get_or_decode_inner(tic, raw_header, bus, scratch, false);
         }
         self.get_or_decode(tic, raw_header, bus, scratch)
+    }
+
+    /// Checks cache + content hash and, on a cacheable miss, snapshots the raw guest texture
+    /// bytes so callers can deswizzle/decode/transcode a batch of textures in parallel across
+    /// CPU cores without holding `&mut dyn GpuMemoryBus`.
+    fn prepare_batch_decode(
+        &mut self,
+        tic: &TicDescriptor,
+        raw_header: [u32; 8],
+        bus: &mut dyn GpuMemoryBus,
+        force_no_fast_path: bool,
+    ) -> Result<BatchTexPrepare, GpuExecError> {
+        let allow_resident_fast_path = !force_no_fast_path;
+        let key = TextureDecodeCacheKey {
+            guest_va: tic.address.get(),
+            raw_header,
+        };
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if allow_resident_fast_path {
+            let (cur_gmmu_gen, cur_host_epoch) = effective_mapping_epochs(bus);
+            let mut hit_invalidated = false;
+            if let Some(entry) = self.entries.get_mut(&key)
+                && !entry.volatile
+                && !self.dirty_ssbos.overlaps_va(tic.address.get(), entry.footprint)
+                && let Some(cur_gen) = cur_gmmu_gen
+            {
+                let mapping_same = entry.gmmu_mapping_gen == Some(cur_gen)
+                    && entry.host_mapping_epoch == cur_host_epoch;
+                let cached_fp = entry.footprint;
+                if mapping_same {
+                    if entry.region_epochs.is_valid(bus) {
+                        entry.last_used = seq;
+                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.cpu_invalidation_count = 0;
+                        }
+                        self.hits = self.hits.saturating_add(1);
+                        self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                        return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+                    }
+                    let cur_epoch = bus
+                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
+                        .or_else(|| bus.global_write_epoch());
+                    if let (Some(cur_epoch), Some(cached_epoch)) = (cur_epoch, entry.write_epoch) {
+                        if cur_epoch == cached_epoch {
+                            entry.last_used = seq;
+                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                                entry.cpu_invalidation_count = 0;
+                            }
+                            self.hits = self.hits.saturating_add(1);
+                            self.epoch_fast_hits = self.epoch_fast_hits.saturating_add(1);
+                            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+                        }
+                        let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
+                        if !entry.page_stamps.is_empty()
+                            && bus.validate_gpu_page_epochs_for_range(
+                                tic.address,
+                                ByteLen::new(cached_fp),
+                                &entry.page_stamps,
+                            )
+                        {
+                            entry.write_epoch = Some(cur_epoch);
+                            entry.region_epochs = pre_regions;
+                            entry.last_used = seq;
+                            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                            if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                                entry.cpu_invalidation_count = 0;
+                            }
+                            self.hits = self.hits.saturating_add(1);
+                            self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
+                            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+                        }
+                        hit_invalidated = true;
+                    }
+                } else if !entry.page_stamps.is_empty() {
+                    let pre_epoch = bus
+                        .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(cached_fp))
+                        .or_else(|| bus.global_write_epoch());
+                    let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
+                    if bus.validate_gpu_page_epochs_for_range(
+                        tic.address,
+                        ByteLen::new(cached_fp),
+                        &entry.page_stamps,
+                    ) {
+                        entry.gmmu_mapping_gen = Some(cur_gen);
+                        entry.host_mapping_epoch = cur_host_epoch;
+                        entry.write_epoch = pre_epoch;
+                        entry.region_epochs = pre_regions;
+                        entry.last_used = seq;
+                        entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+                        if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                            entry.cpu_invalidation_count = 0;
+                        }
+                        self.hits = self.hits.saturating_add(1);
+                        self.epoch_fallback_hits = self.epoch_fallback_hits.saturating_add(1);
+                        return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+                    }
+                }
+            }
+            if hit_invalidated
+                && let Some(entry) = self.entries.get_mut(&key)
+            {
+                entry.unchanged_hits = 0;
+                entry.cpu_invalidation_count = entry.cpu_invalidation_count.saturating_add(1);
+                entry.write_epoch = None;
+                entry.gmmu_mapping_gen = None;
+                entry.host_mapping_epoch = None;
+                entry.region_epochs = RegionEpochs::None;
+                entry.page_stamps = Arc::from([]);
+                self.content_stamps.remove(&entry.decoded.content_id);
+                if entry.cpu_invalidation_count >= TEXTURE_VOLATILE_PROMOTION_THRESHOLD {
+                    entry.volatile = true;
+                    self.volatile_promotions = self.volatile_promotions.saturating_add(1);
+                }
+            }
+        }
+        let Some(footprint) = compute_tic_cache_footprint(tic) else {
+            return Ok(BatchTexPrepare::Uncacheable);
+        };
+        let Ok(len) = usize::try_from(footprint) else {
+            return Ok(BatchTexPrepare::Uncacheable);
+        };
+        if !is_cacheable_texture_footprint(len) {
+            return Ok(BatchTexPrepare::Uncacheable);
+        }
+        let allow_resident_fast_path = allow_resident_fast_path
+            && !self.dirty_ssbos.overlaps_va(tic.address.get(), footprint);
+        let (prev_invalidation_count, is_volatile) = self
+            .entries
+            .get(&key)
+            .map_or((0, false), |e| (e.cpu_invalidation_count, e.volatile));
+        let (armed_stamps, armed_epoch, armed_gmmu_gen, armed_host_epoch, armed_region_epochs) =
+            if !allow_resident_fast_path || is_volatile {
+                (None, None, None, None, RegionEpochs::None)
+            } else {
+                let pre_epoch = bus
+                    .region_write_epoch_for_gpu_range(tic.address, ByteLen::new(footprint))
+                    .or_else(|| bus.global_write_epoch());
+                let (pre_gmmu_gen, pre_host_epoch) = effective_mapping_epochs(bus);
+                let stamps = match bus.arm_ro_gpu_range(tic.address, ByteLen::new(footprint)) {
+                    Ok(stamps) => stamps,
+                    Err(GpuExecError::UnmappedGpuVa { .. }) => None,
+                    Err(err) => return Err(err),
+                };
+                if let Some(ref st) = stamps {
+                    let region_eps = RegionEpochs::capture(bus, st);
+                    (stamps, pre_epoch, pre_gmmu_gen, pre_host_epoch, region_eps)
+                } else {
+                    (None, None, None, None, RegionEpochs::None)
+                }
+            };
+        let mut raw_guest = vec![0u8; len];
+        if let Err(err) = bus.read_gpu(tic.address, &mut raw_guest) {
+            return Err(err);
+        }
+        let content_hash = crate::maxwell_3d::fnv1a_128_fast(&raw_guest);
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.footprint == footprint
+            && entry.content_hash == content_hash
+        {
+            entry.last_used = seq;
+            entry.unchanged_hits = entry.unchanged_hits.saturating_add(1);
+            if entry.volatile {
+                if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                    entry.volatile = false;
+                    entry.cpu_invalidation_count = 0;
+                    entry.unchanged_hits = 0;
+                }
+            } else {
+                if entry.unchanged_hits >= TEXTURE_VOLATILE_COOLDOWN_HITS {
+                    entry.cpu_invalidation_count = 0;
+                }
+                if let (Some(stamps), Some(epoch), Some(gmmu_gen)) =
+                    (armed_stamps, armed_epoch, armed_gmmu_gen)
+                {
+                    let stamps_arc: Arc<[(PageIndex, ContentEpoch)]> = Arc::from(stamps);
+                    if !stamps_arc.is_empty() {
+                        self.content_stamps
+                            .insert(entry.decoded.content_id, Arc::clone(&stamps_arc));
+                    }
+                    entry.page_stamps = stamps_arc;
+                    entry.write_epoch = Some(epoch);
+                    entry.gmmu_mapping_gen = Some(gmmu_gen);
+                    entry.host_mapping_epoch = armed_host_epoch;
+                    entry.region_epochs = armed_region_epochs;
+                }
+            }
+            self.hits = self.hits.saturating_add(1);
+            return Ok(BatchTexPrepare::Hit(entry.decoded.clone()));
+        }
+        Ok(BatchTexPrepare::Pending(PendingBatchTexDecode {
+            key,
+            seq,
+            tic: *tic,
+            footprint,
+            content_hash,
+            raw_guest,
+            armed_epoch,
+            armed_gmmu_gen,
+            armed_host_epoch,
+            armed_region_epochs,
+            armed_stamps: armed_stamps.unwrap_or_default(),
+            prev_invalidation_count,
+            is_volatile,
+        }))
+    }
+
+    fn commit_batch_decode(
+        &mut self,
+        pending: PendingBatchTexDecode,
+        mut decoded: TicDecodedData,
+    ) -> TicDecodedData {
+        self.misses = self.misses.saturating_add(1);
+        self.insert_entry(
+            pending.key,
+            pending.seq,
+            pending.footprint,
+            pending.content_hash,
+            &mut decoded,
+            pending.armed_epoch,
+            pending.armed_gmmu_gen,
+            pending.armed_host_epoch,
+            pending.armed_region_epochs,
+            pending.armed_stamps,
+            pending.prev_invalidation_count,
+            pending.is_volatile,
+        );
+        decoded
     }
 
     fn get_or_decode(
@@ -5585,6 +5841,183 @@ fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
     target.heap_binding().map(|_| target)
 }
 
+struct PendingBatchTexDecode {
+    key: TextureDecodeCacheKey,
+    seq: u64,
+    tic: TicDescriptor,
+    footprint: u64,
+    content_hash: (u64, u64),
+    raw_guest: Vec<u8>,
+    armed_epoch: Option<u64>,
+    armed_gmmu_gen: Option<u64>,
+    armed_host_epoch: Option<u64>,
+    armed_region_epochs: RegionEpochs,
+    armed_stamps: Vec<(PageIndex, ContentEpoch)>,
+    prev_invalidation_count: u32,
+    is_volatile: bool,
+}
+
+enum BatchTexPrepare {
+    Hit(TicDecodedData),
+    Pending(PendingBatchTexDecode),
+    Uncacheable,
+}
+
+struct PendingHeapTexItem {
+    slot: u32,
+    target: TexTarget,
+    pending: PendingBatchTexDecode,
+}
+
+fn finalize_heap_decoded_tex(
+    slot: u32,
+    target: TexTarget,
+    tic: &TicDescriptor,
+    decoded: TicDecodedData,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Option<DecodedTexture2d>, GpuExecError> {
+    let decoded = if decoded.content_id != 0 && decoded.pixels.is_empty() && decoded.target != target
+    {
+        let mut fresh = read_tic_texture_data_with_gob_swap(tic, turing_gob_swap, bus)?;
+        fresh.content_id = 0;
+        fresh
+    } else {
+        decoded
+    };
+    let Some(decoded) = retarget_decoded_texture(decoded, target) else {
+        return Ok(None);
+    };
+    let guest_range = decoded.guest_ranges.first().copied().or_else(|| {
+        viberden_gpu_core::GpuVAddrRange::new(tic.address, ByteLen::new(decoded.guest_footprint))
+            .ok()
+    });
+    Ok(Some(DecodedTexture2d {
+        stage: ShaderStage::Fragment,
+        slot,
+        width: decoded.width,
+        height: decoded.height,
+        depth: decoded.depth,
+        array_layers: decoded.array_layers,
+        mip_levels: decoded.mip_levels,
+        target: decoded.target,
+        format: PixelFormat::Rgba8Unorm,
+        vk_format: decoded.vk_format,
+        is_bc: decoded.is_bc,
+        aspect: decoded.aspect,
+        swizzle: decoded.swizzle,
+        mip_regions: decoded.mip_regions,
+        normalized_coords: tic.normalized_coords,
+        guest_range,
+        guest_ranges: decoded.guest_ranges,
+        content_id: decoded.content_id,
+        pixels: decoded.pixels,
+        sampler: Maxwell3dSamplerConfig::default(),
+    }))
+}
+
+/// Decodes a batch of snapshotted heap textures across CPU cores in parallel (deswizzle + all
+/// mip levels + ASTC-to-BC3), sorted largest-first to avoid straggler tails, then commits every
+/// decoded texture into `cache` in original slot order.
+fn flush_heap_decode_batch(
+    batch: &mut Vec<PendingHeapTexItem>,
+    batch_raw_bytes: &mut usize,
+    turing_gob_swap: bool,
+    cache: &mut TextureDecodeCache,
+    bus: &mut dyn GpuMemoryBus,
+    mut on_tex: impl FnMut(u32, Result<Option<DecodedTexture2d>, GpuExecError>),
+) {
+    if batch.is_empty() {
+        *batch_raw_bytes = 0;
+        return;
+    }
+    let items = std::mem::take(batch);
+    *batch_raw_bytes = 0;
+    let recompress_bc3 = cache.should_recompress_astc_bc3();
+    let decoded_results: Vec<Result<TicDecodedData, GpuExecError>> = if items.len() == 1 {
+        items
+            .iter()
+            .map(|item| {
+                let base = item.pending.tic.address.get();
+                let raw = item.pending.raw_guest.as_slice();
+                read_tic_texture_data_with_reader_ex(
+                    &item.pending.tic,
+                    turing_gob_swap,
+                    recompress_bc3,
+                    true,
+                    &mut |va, dst| read_from_snapshot(base, raw, va, dst),
+                )
+            })
+            .collect()
+    } else {
+        // Schedule largest textures first so 2048x2048 surfaces never trail at the end of a batch.
+        let mut work_order: Vec<usize> = (0..items.len()).collect();
+        work_order.sort_unstable_by(|&a, &b| {
+            let la = items.get(a).map_or(0, |x| x.pending.raw_guest.len());
+            let lb = items.get(b).map_or(0, |x| x.pending.raw_guest.len());
+            lb.cmp(&la)
+        });
+        let num_workers = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 12)
+            .min(items.len());
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<TicDecodedData, GpuExecError>>>> =
+            (0..items.len()).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..num_workers {
+                scope.spawn(|| loop {
+                    let order_idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&item_idx) = work_order.get(order_idx) else {
+                        break;
+                    };
+                    let Some(item) = items.get(item_idx) else {
+                        break;
+                    };
+                    let base = item.pending.tic.address.get();
+                    let raw = item.pending.raw_guest.as_slice();
+                    let res = read_tic_texture_data_with_reader_ex(
+                        &item.pending.tic,
+                        turing_gob_swap,
+                        recompress_bc3,
+                        false,
+                        &mut |va, dst| read_from_snapshot(base, raw, va, dst),
+                    );
+                    if let Some(slot) = slots.get(item_idx)
+                        && let Ok(mut guard) = slot.lock()
+                    {
+                        *guard = Some(res);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| {
+                m.into_inner()
+                    .ok()
+                    .flatten()
+                    .unwrap_or(Err(GpuExecError::InvalidSurface("heap_batch_decode_missing")))
+            })
+            .collect()
+    };
+    for (item, dec_res) in items.into_iter().zip(decoded_results.into_iter()) {
+        let tic = item.pending.tic;
+        let slot = item.slot;
+        let target = item.target;
+        match dec_res {
+            Ok(decoded) => {
+                let committed = cache.commit_batch_decode(item.pending, decoded);
+                let finalized =
+                    finalize_heap_decoded_tex(slot, target, &tic, committed, turing_gob_swap, bus);
+                on_tex(slot, finalized);
+            }
+            Err(err) => on_tex(slot, Err(err)),
+        }
+    }
+}
+
 /// Builds the bindless heap content from the draw's TIC/TSC pools. Per-slot failures leave the
 /// slot null and count it: the hardware only faults on a slot the shader actually reads.
 #[expect(
@@ -5608,6 +6041,8 @@ fn fetch_bindless_heap(
 ) -> Result<BindlessHeapFetch, GpuExecError> {
     const PRELOAD_BATCH_COUNT: usize = 64;
     const PRELOAD_BATCH_BYTES: usize = 48 * 1024 * 1024;
+    const DECODE_BATCH_COUNT: usize = 64;
+    const DECODE_BATCH_RAW_BYTES: usize = 32 * 1024 * 1024;
     let mut out = BindlessHeapFetch::default();
     let resident_base = resident_ctx.as_deref().map_or(0, |r| r.out_bindings.len());
     if preload_target.is_some()
@@ -5618,6 +6053,71 @@ fn fetch_bindless_heap(
     let mut preload_batch: Vec<DecodedTexture2d> = Vec::new();
     let mut preload_bytes: usize = 0;
     let mut clear_heap_on_first_preload = preload_target.is_some();
+    let mut decode_batch: Vec<PendingHeapTexItem> = Vec::new();
+    let mut decode_batch_raw_bytes: usize = 0;
+    let accept_heap_tex = |resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
+                           out: &mut BindlessHeapFetch,
+                           cache: &mut Option<&mut TextureDecodeCache>,
+                           preload_batch: &mut Vec<DecodedTexture2d>,
+                           preload_bytes: &mut usize,
+                           clear_heap_on_first_preload: &mut bool| {
+        match resolved {
+            Ok(Some(tex))
+                if tex.content_id != 0
+                    && !is_uint_vk_format(tex.vk_format)
+                    && !is_sint_vk_format(tex.vk_format) =>
+            {
+                if let Some(c) = cache.as_deref_mut() {
+                    c.pin_content_id(tex.content_id);
+                }
+                if let Some((tx, target_key)) = preload_target
+                    && !tex.pixels.is_empty()
+                {
+                    *preload_bytes = preload_bytes.saturating_add(tex.pixels.len());
+                    preload_batch.push(tex.clone());
+                    if preload_batch.len() >= PRELOAD_BATCH_COUNT
+                        || *preload_bytes >= PRELOAD_BATCH_BYTES
+                    {
+                        let uploaded: Vec<(u64, TexTarget)> = preload_batch
+                            .iter()
+                            .map(|t| (t.content_id, t.target))
+                            .collect();
+                        let evict_content_ids = cache
+                            .as_deref_mut()
+                            .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
+                        let clear_heap = *clear_heap_on_first_preload;
+                        *clear_heap_on_first_preload = false;
+                        if tx
+                            .send(WorkerMsg::PreloadTexturesAsync {
+                                target: target_key.clone(),
+                                textures: std::mem::take(preload_batch),
+                                evict_content_ids,
+                                clear_heap_bindings: clear_heap,
+                            })
+                            .is_ok()
+                            && let Some(c) = cache.as_deref_mut()
+                        {
+                            for (cid, tgt) in uploaded {
+                                c.mark_uploaded(cid, tgt);
+                            }
+                        }
+                        *preload_bytes = 0;
+                    }
+                    let mut slim = tex;
+                    slim.pixels = Arc::from([]);
+                    out.textures.push(slim);
+                } else {
+                    out.textures.push(tex);
+                }
+            }
+            Ok(None) => {}
+            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                out.has_unmapped_tic = true;
+                out.skipped = out.skipped.saturating_add(1);
+            }
+            Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
+        }
+    };
     if header_pool.address.get() != 0 {
         let count = header_pool
             .limit
@@ -5677,6 +6177,179 @@ fn fetch_bindless_heap(
                     phys_ranges,
                 });
             }
+            if cache.is_some() {
+                // Parallel batch-decode path: resolve resident/dirty checks sequentially, then
+                // enqueue cacheable misses so 12 threads deswizzle + decode + BC3-encode full
+                // textures in parallel with zero intra-mip barrier overhead.
+                let pre_resolved_phys = if let Some(res_ctx) = resident_ctx.as_deref_mut() {
+                    match try_resolve_resident_tex_binding(
+                        &decoded_tic,
+                        ShaderStage::Fragment,
+                        index,
+                        target,
+                        Maxwell3dSamplerConfig::default(),
+                        true,
+                        res_ctx,
+                        bus,
+                    ) {
+                        Ok((true, _)) => continue,
+                        Ok((false, phys)) => phys,
+                        Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                            out.has_unmapped_tic = true;
+                            out.skipped = out.skipped.saturating_add(1);
+                            continue;
+                        }
+                        Err(_) => {
+                            out.skipped = out.skipped.saturating_add(1);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let overlaps_dirty_resident = if let Some(overlap_phys) =
+                    tic_dirty_overlap_phys_ranges(
+                        &decoded_tic,
+                        pre_resolved_phys.as_deref(),
+                        resident_ctx.as_deref_mut(),
+                        bus,
+                    ) {
+                    if !overlap_phys.is_empty()
+                        && let Some(res_ctx) = resident_ctx.as_deref()
+                    {
+                        let is_mismatched_transient_alias = res_ctx.snapshots.iter().any(|s| {
+                            s.dirty_on_gpu
+                                && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
+                                && s.key.phys_ranges.as_ref() != overlap_phys.as_slice()
+                        });
+                        if is_mismatched_transient_alias {
+                            out.skipped = out.skipped.saturating_add(1);
+                            continue;
+                        }
+                        match res_ctx
+                            .land_handle
+                            .land_overlapping_phys_ranges(&overlap_phys, bus)
+                        {
+                            Ok(landed) => {
+                                if landed > 0 {
+                                    res_ctx
+                                        .land_handle
+                                        .perf
+                                        .land_tic_calls
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            Err(_) => {
+                                out.skipped = out.skipped.saturating_add(1);
+                                continue;
+                            }
+                        }
+                    }
+                    true
+                } else {
+                    false
+                };
+                let prep_res = if let Some(c) = cache.as_deref_mut() {
+                    c.prepare_batch_decode(&decoded_tic, words, bus, overlaps_dirty_resident)
+                } else {
+                    Ok(BatchTexPrepare::Uncacheable)
+                };
+                match prep_res {
+                    Ok(BatchTexPrepare::Hit(decoded)) => {
+                        let finalized = finalize_heap_decoded_tex(
+                            index,
+                            target,
+                            &decoded_tic,
+                            decoded,
+                            turing_gob_swap,
+                            bus,
+                        );
+                        accept_heap_tex(
+                            finalized,
+                            &mut out,
+                            &mut cache,
+                            &mut preload_batch,
+                            &mut preload_bytes,
+                            &mut clear_heap_on_first_preload,
+                        );
+                    }
+                    Ok(BatchTexPrepare::Pending(pending)) => {
+                        decode_batch_raw_bytes =
+                            decode_batch_raw_bytes.saturating_add(pending.raw_guest.len());
+                        decode_batch.push(PendingHeapTexItem {
+                            slot: index,
+                            target,
+                            pending,
+                        });
+                        if decode_batch.len() >= DECODE_BATCH_COUNT
+                            || decode_batch_raw_bytes >= DECODE_BATCH_RAW_BYTES
+                        {
+                            let mut finished: Vec<Result<Option<DecodedTexture2d>, GpuExecError>> =
+                                Vec::with_capacity(decode_batch.len());
+                            if let Some(c) = cache.as_deref_mut() {
+                                flush_heap_decode_batch(
+                                    &mut decode_batch,
+                                    &mut decode_batch_raw_bytes,
+                                    turing_gob_swap,
+                                    c,
+                                    bus,
+                                    |_, res| finished.push(res),
+                                );
+                            }
+                            for res in finished {
+                                accept_heap_tex(
+                                    res,
+                                    &mut out,
+                                    &mut cache,
+                                    &mut preload_batch,
+                                    &mut preload_bytes,
+                                    &mut clear_heap_on_first_preload,
+                                );
+                            }
+                        }
+                    }
+                    Ok(BatchTexPrepare::Uncacheable) => {
+                        let resolved = resolve_tic_texture(
+                            ShaderStage::Fragment,
+                            index,
+                            target,
+                            false,
+                            index,
+                            header_pool,
+                            index,
+                            Some(words),
+                            Maxwell3dSamplerConfig::default(),
+                            turing_gob_swap,
+                            true,
+                            bus,
+                            cache.as_deref_mut(),
+                            None,
+                            scratch.as_deref_mut(),
+                            resident_ctx.as_deref_mut(),
+                            None,
+                        );
+                        accept_heap_tex(
+                            resolved,
+                            &mut out,
+                            &mut cache,
+                            &mut preload_batch,
+                            &mut preload_bytes,
+                            &mut clear_heap_on_first_preload,
+                        );
+                    }
+                    Err(err) => {
+                        accept_heap_tex(
+                            Err(err),
+                            &mut out,
+                            &mut cache,
+                            &mut preload_batch,
+                            &mut preload_bytes,
+                            &mut clear_heap_on_first_preload,
+                        );
+                    }
+                }
+                continue;
+            }
             let resolved = resolve_tic_texture(
                 ShaderStage::Fragment,
                 index,
@@ -5696,61 +6369,37 @@ fn fetch_bindless_heap(
                 resident_ctx.as_deref_mut(),
                 None,
             );
-            match resolved {
-                Ok(Some(tex))
-                    if tex.content_id != 0
-                        && !is_uint_vk_format(tex.vk_format)
-                        && !is_sint_vk_format(tex.vk_format) =>
-                {
-                    if let Some(c) = cache.as_deref_mut() {
-                        c.pin_content_id(tex.content_id);
-                    }
-                    if let Some((tx, target_key)) = preload_target
-                        && !tex.pixels.is_empty()
-                    {
-                        preload_bytes = preload_bytes.saturating_add(tex.pixels.len());
-                        preload_batch.push(tex.clone());
-                        if preload_batch.len() >= PRELOAD_BATCH_COUNT
-                            || preload_bytes >= PRELOAD_BATCH_BYTES
-                        {
-                            let uploaded: Vec<(u64, TexTarget)> = preload_batch
-                                .iter()
-                                .map(|t| (t.content_id, t.target))
-                                .collect();
-                            let evict_content_ids = cache
-                                .as_deref_mut()
-                                .map_or_else(Vec::new, TextureDecodeCache::take_pending_evictions);
-                            let clear_heap = clear_heap_on_first_preload;
-                            clear_heap_on_first_preload = false;
-                            if tx
-                                .send(WorkerMsg::PreloadTexturesAsync {
-                                    target: target_key.clone(),
-                                    textures: std::mem::take(&mut preload_batch),
-                                    evict_content_ids,
-                                    clear_heap_bindings: clear_heap,
-                                })
-                                .is_ok()
-                                && let Some(c) = cache.as_deref_mut()
-                            {
-                                for (cid, tgt) in uploaded {
-                                    c.mark_uploaded(cid, tgt);
-                                }
-                            }
-                            preload_bytes = 0;
-                        }
-                        let mut slim = tex;
-                        slim.pixels = Arc::from([]);
-                        out.textures.push(slim);
-                    } else {
-                        out.textures.push(tex);
-                    }
-                }
-                Ok(None) => {}
-                Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                    out.has_unmapped_tic = true;
-                    out.skipped = out.skipped.saturating_add(1);
-                }
-                Ok(Some(_)) | Err(_) => out.skipped = out.skipped.saturating_add(1),
+            accept_heap_tex(
+                resolved,
+                &mut out,
+                &mut cache,
+                &mut preload_batch,
+                &mut preload_bytes,
+                &mut clear_heap_on_first_preload,
+            );
+        }
+        if !decode_batch.is_empty() {
+            let mut finished: Vec<Result<Option<DecodedTexture2d>, GpuExecError>> =
+                Vec::with_capacity(decode_batch.len());
+            if let Some(c) = cache.as_deref_mut() {
+                flush_heap_decode_batch(
+                    &mut decode_batch,
+                    &mut decode_batch_raw_bytes,
+                    turing_gob_swap,
+                    c,
+                    bus,
+                    |_, res| finished.push(res),
+                );
+            }
+            for res in finished {
+                accept_heap_tex(
+                    res,
+                    &mut out,
+                    &mut cache,
+                    &mut preload_batch,
+                    &mut preload_bytes,
+                    &mut clear_heap_on_first_preload,
+                );
             }
         }
         if !preload_batch.is_empty()
@@ -7306,7 +7955,7 @@ fn map_worker_storage_images(
         .collect()
 }
 
-const MAX_RECYCLED_DRAW_REQS: usize = 16;
+const MAX_RECYCLED_DRAW_REQS: usize = 64;
 
 type DrawReqPool = Arc<Mutex<Vec<Box<WorkerResidentDrawReq>>>>;
 
@@ -8757,10 +9406,12 @@ pub struct VkMaxwell3dSink {
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_snap_by_key: FxHashMap<ResidentSurfaceKey, usize>,
     cached_snapshot_first_phys: FxHashMap<u64, Vec<usize>>,
+    cached_dirty_snap_indices: Vec<usize>,
+    cached_snapshot_total_bytes: u64,
     cached_mirror_epoch: u64,
     last_pre_land_mirror_epoch: u64,
-    last_pre_land_handles: Vec<Option<ImageHandle>>,
-    last_pre_land_keys_fallback: Vec<ResidentSurfaceKey>,
+    pre_land_under_budget: bool,
+    pre_land_clean_keys: FxHashSet<ResidentSurfaceKey>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
@@ -11177,10 +11828,12 @@ impl VkMaxwell3dSink {
             cached_snapshots: Arc::from([]),
             cached_snap_by_key: FxHashMap::default(),
             cached_snapshot_first_phys: FxHashMap::default(),
+            cached_dirty_snap_indices: Vec::new(),
+            cached_snapshot_total_bytes: 0,
             cached_mirror_epoch: 0,
             last_pre_land_mirror_epoch: 0,
-            last_pre_land_handles: Vec::new(),
-            last_pre_land_keys_fallback: Vec::new(),
+            pre_land_under_budget: false,
+            pre_land_clean_keys: FxHashSet::default(),
             swapchain_stats: Arc::new(Mutex::new(SwapchainPresentStats::initial(initial_vsync))),
             perf,
             async_error: Arc::new(Mutex::new(None)),
@@ -19492,39 +20145,37 @@ impl VkMaxwell3dSink {
         if !is_verify
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.last_pre_land_mirror_epoch
-            && target_keys.len() == self.last_pre_land_handles.len()
-            && target_keys.iter().all(|&(_, fo)| !fo)
+            && self.pre_land_under_budget
             && target_keys
                 .iter()
-                .zip(self.last_pre_land_handles.iter())
-                .zip(self.last_pre_land_keys_fallback.iter())
-                .all(|((&(k, _), &cached_h), cached_k)| {
-                    if let Some(ch) = cached_h {
-                        self.cached_snap_by_key
-                            .get(k)
-                            .and_then(|&idx| snapshots.get(idx))
-                            .is_some_and(|s| s.handle == Some(ch))
-                    } else {
-                        k == cached_k
-                    }
-                })
+                .all(|&(k, _)| self.pre_land_clean_keys.contains(k))
         {
             return Ok(Vec::new());
         }
         let t_pre_land = self.perf.start_timer();
         let mut landed_any = false;
         let mut superseded_image_ids: Vec<u64> = Vec::new();
+        let mut clean_now: Vec<usize> = Vec::new();
         let land_handle = &self.cached_land_handle;
-        for &(key, full_overwrite) in target_keys {
+        let use_dirty_index =
+            self.cached_mirror_epoch != 0 && Arc::ptr_eq(snapshots, &self.cached_snapshots);
+        for (tk_idx, &(key, full_overwrite)) in target_keys.iter().enumerate() {
+            if !is_verify
+                && cur_mirror_epoch != 0
+                && cur_mirror_epoch == self.last_pre_land_mirror_epoch
+                && self.pre_land_clean_keys.contains(key)
+            {
+                continue;
+            }
             let mut needs_land = false;
-            let mut first_alias: Option<&ResidentSurfaceSnapshot> = None;
+            let mut has_alias = false;
             let mut skipped_covered = false;
-            for snap in snapshots.iter() {
+            let mut check_snap = |snap: &ResidentSurfaceSnapshot| {
                 if !snap.dirty_on_gpu
                     || snap.key == *key
                     || !ranges_overlap(&snap.key.phys_ranges, &key.phys_ranges)
                 {
-                    continue;
+                    return;
                 }
                 if full_overwrite
                     && !is_verify
@@ -19539,28 +20190,43 @@ impl VkMaxwell3dSink {
                     if !superseded_image_ids.contains(&snap.image_id) {
                         superseded_image_ids.push(snap.image_id);
                     }
-                    continue;
+                    return;
                 }
                 needs_land = true;
-                if first_alias.is_none() {
-                    first_alias = Some(snap);
+                has_alias = true;
+            };
+            if use_dirty_index {
+                for &idx in &self.cached_dirty_snap_indices {
+                    if let Some(snap) = snapshots.get(idx) {
+                        check_snap(snap);
+                    }
+                }
+            } else {
+                for snap in snapshots.iter() {
+                    check_snap(snap);
                 }
             }
             if skipped_covered && !needs_land {
                 self.cached_mirror_epoch = 0;
             }
-            if first_alias.is_some() {
+            if has_alias {
                 self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
                 if land_handle.land_overlapping_phys_ranges(&key.phys_ranges, bus)? > 0 {
                     landed_any = true;
                 }
+            } else if !skipped_covered {
+                clean_now.push(tk_idx);
             }
         }
         let mut rem_count = snapshots.len();
-        let mut rem_bytes: u64 = snapshots
-            .iter()
-            .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
-            .sum();
+        let mut rem_bytes: u64 = if use_dirty_index {
+            self.cached_snapshot_total_bytes
+        } else {
+            snapshots
+                .iter()
+                .map(|s| u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX))
+                .sum()
+        };
         let budget =
             CacheBudget::surfaces_from_device_local(self.device_local_bytes.load(Ordering::Acquire));
         let high_count = crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64);
@@ -19613,29 +20279,30 @@ impl VkMaxwell3dSink {
         }
         if landed_any {
             self.last_pre_land_mirror_epoch = 0;
+            self.pre_land_under_budget = false;
+            self.pre_land_clean_keys.clear();
             *snapshots = self.query_resident_surfaces(target)?;
         } else if !is_verify
-            && superseded_image_ids.is_empty()
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.mirror_epoch.load(Ordering::Acquire)
-            && rem_count < high_count
-            && rem_bytes < budget.expected
-            && target_keys.iter().all(|&(_, full_overwrite)| !full_overwrite)
         {
-            self.last_pre_land_mirror_epoch = cur_mirror_epoch;
-            self.last_pre_land_handles.clear();
-            self.last_pre_land_keys_fallback.clear();
-            for &(k, _) in target_keys {
-                let h = self
-                    .cached_snap_by_key
-                    .get(k)
-                    .and_then(|&idx| snapshots.get(idx))
-                    .and_then(|s| s.handle);
-                self.last_pre_land_handles.push(h);
-                self.last_pre_land_keys_fallback.push(k.clone());
+            if self.last_pre_land_mirror_epoch != cur_mirror_epoch {
+                self.last_pre_land_mirror_epoch = cur_mirror_epoch;
+                self.pre_land_clean_keys.clear();
+            }
+            self.pre_land_under_budget = rem_count < high_count && rem_bytes < budget.expected;
+            if self.pre_land_clean_keys.len() >= 512 {
+                self.pre_land_clean_keys.clear();
+            }
+            for tk_idx in clean_now {
+                if let Some(&(k, _)) = target_keys.get(tk_idx) {
+                    self.pre_land_clean_keys.insert(k.clone());
+                }
             }
         } else {
             self.last_pre_land_mirror_epoch = 0;
+            self.pre_land_under_budget = false;
+            self.pre_land_clean_keys.clear();
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.pre_land_ns, t_pre_land);
         Ok(superseded_image_ids)
@@ -19671,7 +20338,14 @@ impl VkMaxwell3dSink {
             self.cached_snapshots = Arc::clone(&snaps);
             self.cached_snap_by_key.clear();
             self.cached_snapshot_first_phys.clear();
+            self.cached_dirty_snap_indices.clear();
+            let mut total_bytes = 0u64;
             for (idx, s) in snaps.iter().enumerate() {
+                total_bytes = total_bytes
+                    .saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
+                if s.dirty_on_gpu {
+                    self.cached_dirty_snap_indices.push(idx);
+                }
                 self.cached_snap_by_key.insert(s.key.clone(), idx);
                 if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
                     self.cached_snapshot_first_phys
@@ -19680,6 +20354,7 @@ impl VkMaxwell3dSink {
                         .push(idx);
                 }
             }
+            self.cached_snapshot_total_bytes = total_bytes;
             self.cached_mirror_epoch = cur_epoch;
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
@@ -20810,6 +21485,31 @@ impl VkMaxwell3dSink {
                     let res_base = res_tex_ctx.out_bindings.len();
                     res_tex_ctx.any_clean_resident_hit = false;
                     let mut new_candidates: Vec<CachedHeapCandidateSlot> = Vec::new();
+                    let mut patch_decode_batch: Vec<PendingHeapTexItem> = Vec::new();
+                    let mut patch_decode_raw_bytes: usize = 0;
+                    let use_patch_batch = patch.changed_tics.len() >= 2;
+                    let handle_patch_tex_result =
+                        |slot: u32,
+                         resolved: Result<Option<DecodedTexture2d>, GpuExecError>,
+                         patch_textures: &mut Vec<DecodedTexture2d>,
+                         cleared_tics: &mut Vec<u32>,
+                         patch_saw_unmapped_tic: &mut bool| match resolved {
+                            Ok(Some(tex))
+                                if tex.content_id != 0
+                                    && !is_uint_vk_format(tex.vk_format)
+                                    && !is_sint_vk_format(tex.vk_format) =>
+                            {
+                                patch_textures.push(tex);
+                            }
+                            Ok(None) => {}
+                            Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                *patch_saw_unmapped_tic = true;
+                                cleared_tics.push(slot);
+                            }
+                            Ok(Some(_)) | Err(_) => {
+                                cleared_tics.push(slot);
+                            }
+                        };
                     for &(slot, words) in &patch.changed_tics {
                         if TicDescriptor::is_null_header(&words) {
                             cleared_tics.push(slot);
@@ -20863,6 +21563,163 @@ impl VkMaxwell3dSink {
                                 phys_ranges,
                             });
                         }
+                        if use_patch_batch {
+                            let pre_resolved_phys = match try_resolve_resident_tex_binding(
+                                &decoded_tic,
+                                ShaderStage::Fragment,
+                                slot,
+                                target,
+                                Maxwell3dSamplerConfig::default(),
+                                true,
+                                &mut res_tex_ctx,
+                                bus,
+                            ) {
+                                Ok((true, _)) => continue,
+                                Ok((false, phys)) => phys,
+                                Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                    patch_saw_unmapped_tic = true;
+                                    cleared_tics.push(slot);
+                                    continue;
+                                }
+                                Err(_) => {
+                                    cleared_tics.push(slot);
+                                    continue;
+                                }
+                            };
+                            let overlaps_dirty_resident = if let Some(overlap_phys) =
+                                tic_dirty_overlap_phys_ranges(
+                                    &decoded_tic,
+                                    pre_resolved_phys.as_deref(),
+                                    Some(&mut res_tex_ctx),
+                                    bus,
+                                ) {
+                                if !overlap_phys.is_empty() {
+                                    let is_mismatched_transient_alias =
+                                        res_tex_ctx.snapshots.iter().any(|s| {
+                                            s.dirty_on_gpu
+                                                && ranges_overlap(&s.key.phys_ranges, &overlap_phys)
+                                                && s.key.phys_ranges.as_ref()
+                                                    != overlap_phys.as_slice()
+                                        });
+                                    if is_mismatched_transient_alias {
+                                        cleared_tics.push(slot);
+                                        continue;
+                                    }
+                                    match res_tex_ctx
+                                        .land_handle
+                                        .land_overlapping_phys_ranges(&overlap_phys, bus)
+                                    {
+                                        Ok(landed) => {
+                                            if landed > 0 {
+                                                res_tex_ctx
+                                                    .land_handle
+                                                    .perf
+                                                    .land_tic_calls
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            cleared_tics.push(slot);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            match self.texture_cache.prepare_batch_decode(
+                                &decoded_tic,
+                                words,
+                                bus,
+                                overlaps_dirty_resident,
+                            ) {
+                                Ok(BatchTexPrepare::Hit(decoded)) => {
+                                    let res = finalize_heap_decoded_tex(
+                                        slot,
+                                        target,
+                                        &decoded_tic,
+                                        decoded,
+                                        self.config.turing_gob_swap,
+                                        bus,
+                                    );
+                                    handle_patch_tex_result(
+                                        slot,
+                                        res,
+                                        &mut patch_textures,
+                                        &mut cleared_tics,
+                                        &mut patch_saw_unmapped_tic,
+                                    );
+                                }
+                                Ok(BatchTexPrepare::Pending(pending)) => {
+                                    patch_decode_raw_bytes = patch_decode_raw_bytes
+                                        .saturating_add(pending.raw_guest.len());
+                                    patch_decode_batch.push(PendingHeapTexItem {
+                                        slot,
+                                        target,
+                                        pending,
+                                    });
+                                    if patch_decode_batch.len() >= 64
+                                        || patch_decode_raw_bytes >= 32 * 1024 * 1024
+                                    {
+                                        flush_heap_decode_batch(
+                                            &mut patch_decode_batch,
+                                            &mut patch_decode_raw_bytes,
+                                            self.config.turing_gob_swap,
+                                            &mut self.texture_cache,
+                                            bus,
+                                            |s, res| {
+                                                handle_patch_tex_result(
+                                                    s,
+                                                    res,
+                                                    &mut patch_textures,
+                                                    &mut cleared_tics,
+                                                    &mut patch_saw_unmapped_tic,
+                                                );
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(BatchTexPrepare::Uncacheable) => {
+                                    let resolved = resolve_tic_texture(
+                                        ShaderStage::Fragment,
+                                        slot,
+                                        target,
+                                        false,
+                                        slot,
+                                        cmd.tic_pool,
+                                        slot,
+                                        Some(words),
+                                        Maxwell3dSamplerConfig::default(),
+                                        self.config.turing_gob_swap,
+                                        true,
+                                        bus,
+                                        Some(&mut self.texture_cache),
+                                        None,
+                                        Some(&mut self.scratch_buffers),
+                                        Some(&mut res_tex_ctx),
+                                        None,
+                                    );
+                                    handle_patch_tex_result(
+                                        slot,
+                                        resolved,
+                                        &mut patch_textures,
+                                        &mut cleared_tics,
+                                        &mut patch_saw_unmapped_tic,
+                                    );
+                                }
+                                Err(err) => {
+                                    handle_patch_tex_result(
+                                        slot,
+                                        Err(err),
+                                        &mut patch_textures,
+                                        &mut cleared_tics,
+                                        &mut patch_saw_unmapped_tic,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
                         let resolved = resolve_tic_texture(
                             ShaderStage::Fragment,
                             slot,
@@ -20882,23 +21739,31 @@ impl VkMaxwell3dSink {
                             Some(&mut res_tex_ctx),
                             None,
                         );
-                        match resolved {
-                            Ok(Some(tex))
-                                if tex.content_id != 0
-                                    && !is_uint_vk_format(tex.vk_format)
-                                    && !is_sint_vk_format(tex.vk_format) =>
-                            {
-                                patch_textures.push(tex);
-                            }
-                            Ok(None) => {}
-                            Err(GpuExecError::UnmappedGpuVa { .. }) => {
-                                patch_saw_unmapped_tic = true;
-                                cleared_tics.push(slot);
-                            }
-                            Ok(Some(_)) | Err(_) => {
-                                cleared_tics.push(slot);
-                            }
-                        }
+                        handle_patch_tex_result(
+                            slot,
+                            resolved,
+                            &mut patch_textures,
+                            &mut cleared_tics,
+                            &mut patch_saw_unmapped_tic,
+                        );
+                    }
+                    if !patch_decode_batch.is_empty() {
+                        flush_heap_decode_batch(
+                            &mut patch_decode_batch,
+                            &mut patch_decode_raw_bytes,
+                            self.config.turing_gob_swap,
+                            &mut self.texture_cache,
+                            bus,
+                            |s, res| {
+                                handle_patch_tex_result(
+                                    s,
+                                    res,
+                                    &mut patch_textures,
+                                    &mut cleared_tics,
+                                    &mut patch_saw_unmapped_tic,
+                                );
+                            },
+                        );
                     }
                     for &(slot, words) in &patch.changed_tscs {
                         if words == [0u32; 8] {

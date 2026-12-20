@@ -1371,6 +1371,8 @@ pub struct MaxwellChannelExecutor {
     decoded_scratch: Vec<MaxwellOp>,
     raw_bytes_scratch: Vec<u8>,
     words_scratch: Vec<u32>,
+    work_queue_scratch: VecDeque<QueuedWork>,
+    work_ops_scratch: VecDeque<MaxwellOp>,
     /// Gates per-op `Instant::now()` profiling timers (`false` when `--stats perf` is off).
     timing_enabled: bool,
 }
@@ -1412,6 +1414,8 @@ impl MaxwellChannelExecutor {
             decoded_scratch: Vec::new(),
             raw_bytes_scratch: Vec::new(),
             words_scratch: Vec::new(),
+            work_queue_scratch: VecDeque::new(),
+            work_ops_scratch: VecDeque::new(),
             timing_enabled: true,
         })
     }
@@ -1620,10 +1624,12 @@ impl MaxwellChannelExecutor {
             parked.queue.extend(queued);
             return Ok(stats);
         }
-        let work = ParkedWork {
-            ops: VecDeque::new(),
-            queue: queued.collect(),
-        };
+        let mut queue = std::mem::take(&mut self.work_queue_scratch);
+        queue.clear();
+        queue.extend(queued);
+        let mut ops = std::mem::take(&mut self.work_ops_scratch);
+        ops.clear();
+        let work = ParkedWork { ops, queue };
         self.run(work, bus, sinks, &mut stats)?;
         Ok(stats)
     }
@@ -1694,7 +1700,13 @@ impl MaxwellChannelExecutor {
                     }
                 }
                 match work.queue.pop_front() {
-                    None => return Ok(completed),
+                    None => {
+                        work.ops.clear();
+                        work.queue.clear();
+                        self.work_ops_scratch = work.ops;
+                        self.work_queue_scratch = work.queue;
+                        return Ok(completed);
+                    }
                     Some(QueuedWork::SubmitEnd) => {
                         self.puller.finish_submit()?;
                         completed = completed.saturating_add(1);

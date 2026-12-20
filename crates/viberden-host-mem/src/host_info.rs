@@ -274,6 +274,52 @@ fn win_probe_cpu_name() -> Option<String> {
     decode_utf16_reg_sz(&buf, byte_len)
 }
 
+/// RAII guard requesting 1 ms host timer resolution (`timeBeginPeriod(1)` on Windows) so
+/// sub-15 ms `Condvar::wait_timeout` / `thread::sleep` waits do not stall at the default
+/// 15.625 ms Windows OS tick during guest execution.
+#[derive(Debug)]
+pub struct HighResTimerGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl HighResTimerGuard {
+    /// Requests 1 ms timer resolution for the lifetime of the returned guard.
+    #[must_use]
+    pub fn acquire() -> Self {
+        #[cfg(windows)]
+        {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeBeginPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: `timeBeginPeriod(1)` is a standard process-wide WinMM timer request with no
+            // pointer arguments; paired with `timeEndPeriod(1)` in `Drop` iff it returns `0`.
+            let rc = unsafe { timeBeginPeriod(1) };
+            Self { active: rc == 0 }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: Matches the prior successful `timeBeginPeriod(1)` call in `acquire`.
+            let _ = unsafe { timeEndPeriod(1) };
+            self.active = false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

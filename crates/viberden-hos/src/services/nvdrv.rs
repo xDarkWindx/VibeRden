@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -1498,6 +1498,8 @@ pub struct SyncpointNotify {
     in_flight: AtomicUsize,
     pending_native_waits: AtomicUsize,
     waiters: AtomicUsize,
+    has_extra_wake: AtomicBool,
+    extra_wake: Mutex<Option<Arc<Condvar>>>,
     lock: Mutex<()>,
     cvar: Condvar,
 }
@@ -1531,9 +1533,22 @@ impl SyncpointNotify {
             in_flight: AtomicUsize::new(0),
             pending_native_waits: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
+            has_extra_wake: AtomicBool::new(false),
+            extra_wake: Mutex::new(None),
             lock: Mutex::new(()),
             cvar: Condvar::new(),
         }
+    }
+
+    /// Registers (or clears) an external [`Condvar`] (e.g. the multicore coordinator `timer_cv`)
+    /// woken immediately whenever [`Self::bump_and_notify`] advances the completion generation.
+    pub fn set_wake_condvar(&self, cv: Option<Arc<Condvar>>) {
+        let mut slot = self
+            .extra_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.has_extra_wake.store(cv.is_some(), Ordering::Release);
+        *slot = cv;
     }
 
     /// Returns the monotonic completion generation.
@@ -1576,6 +1591,15 @@ impl SyncpointNotify {
         if self.waiters.load(Ordering::SeqCst) > 0 {
             let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             self.cvar.notify_all();
+        }
+        if self.has_extra_wake.load(Ordering::Acquire) {
+            let slot = self
+                .extra_wake
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cv) = slot.as_ref() {
+                cv.notify_all();
+            }
         }
     }
 

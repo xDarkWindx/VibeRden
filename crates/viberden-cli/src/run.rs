@@ -11793,6 +11793,7 @@ pub(crate) fn run_nro_with_dram_override(
     dram_override: Option<u64>,
 ) -> Result<RunCommandOutput, String> {
     validate_headless_run_options(args)?;
+    let _high_res_timer = viberden_host_mem::HighResTimerGuard::acquire();
     let resolved = resolve_run_config(args, env_policy)?;
     let effective_dram = dram_override
         .unwrap_or_else(|| resolve_target_dram_bytes(&args.target, resolved.dram_layout));

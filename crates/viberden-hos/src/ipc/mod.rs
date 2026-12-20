@@ -1340,6 +1340,15 @@ pub trait IpcBridge {
     ) {
     }
 
+    /// Registers (or clears) a coordinator [`std::sync::Condvar`] woken immediately when async
+    /// GPU puller or `PresentQueue` completions advance the syncpoint notification generation.
+    fn set_async_gpu_wake_condvar(&mut self, _cv: Option<Arc<std::sync::Condvar>>) {}
+
+    /// Returns `true` when async GPU/present completions arrived since the last poll.
+    fn has_unpolled_async_gpu_progress(&self) -> bool {
+        false
+    }
+
     /// Waits briefly for an in-flight async GPU puller submit when all guest threads are blocked.
     /// Returns `false` when no async GPU submit is in flight so the caller can declare deadlock.
     fn wait_for_async_gpu_progress(
@@ -3575,6 +3584,18 @@ impl IpcBridge for IpcRouter {
         }
         self.last_polled_syncpoint_gen = cur_gen;
         self.refresh_async_syncpoint_waiters(now_tick, kernel, hle_mem);
+    }
+
+    fn set_async_gpu_wake_condvar(&mut self, cv: Option<Arc<std::sync::Condvar>>) {
+        if let Some(notify) = &self.nvdrv_syncpoint_notify {
+            notify.set_wake_condvar(cv);
+        }
+    }
+
+    fn has_unpolled_async_gpu_progress(&self) -> bool {
+        self.nvdrv_syncpoint_notify
+            .as_ref()
+            .is_some_and(|n| n.generation() != self.last_polled_syncpoint_gen)
     }
 
     fn wait_for_async_gpu_progress(

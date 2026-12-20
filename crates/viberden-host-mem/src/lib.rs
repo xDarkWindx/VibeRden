@@ -34,7 +34,7 @@ pub use fastmem::{
     HostPageTransition,
     arena_release_failures, live_arena_count,
 };
-pub use host_info::{HostSystemInfo, probe_host_system_info};
+pub use host_info::{HighResTimerGuard, HostSystemInfo, probe_host_system_info};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};
 pub use os_vm::{
     MAX_ADDRESS_SPACE_BITS, MIN_ADDRESS_SPACE_BITS, OsVmError, VmProtect,

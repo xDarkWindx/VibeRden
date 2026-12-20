@@ -571,7 +571,10 @@ where
         );
         let shared = Mutex::new(self.shared);
         let sched_cv = Condvar::new();
-        let timer_cv = Condvar::new();
+        let timer_cv = Arc::new(Condvar::new());
+        if let Ok(mut st) = shared.lock() {
+            st.ipc.set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
+        }
         let clock = Arc::clone(&self.clock);
         let cores = self.cores;
 
@@ -688,6 +691,9 @@ where
                 if st.stop_reason.is_some() || st.fatal_error.is_some() {
                     break;
                 }
+                if st.ipc.has_unpolled_async_gpu_progress() {
+                    continue;
+                }
                 let _ = timer_cv
                     .wait_timeout(st, tick_interval)
                     .unwrap_or_else(PoisonError::into_inner);
@@ -695,7 +701,8 @@ where
 
             // Ensure every worker thread receives STOP and exits cleanly before scope ends.
             {
-                let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                st.ipc.set_async_gpu_wake_condvar(None);
                 for h in interrupts.iter() {
                     h.request(InterruptMask::STOP);
                 }

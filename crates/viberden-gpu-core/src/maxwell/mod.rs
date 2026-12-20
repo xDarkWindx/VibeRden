@@ -274,7 +274,8 @@ pub struct PullerLimits {
     pub max_method_words: u16,
     /// Max byte payload buffered by one in-flight I2M inline upload (default: 4 MiB).
     pub max_i2m_upload_bytes: usize,
-    /// Max emitted ops in a single `push_words` / `push_gpfifo_entry` call (default: `65_536`).
+    /// Max emitted ops in a single `push_words` / `push_gpfifo_entry` call (default: matches
+    /// the 21-bit Tegra GPFIFO entry hardware ceiling `DEFAULT_MAX_GPFIFO_ENTRY_WORDS`).
     pub max_ops_per_push: usize,
 }
 
@@ -283,7 +284,7 @@ impl Default for PullerLimits {
         Self {
             max_method_words: MAX_HW_METHOD_WORDS,
             max_i2m_upload_bytes: 4 * 1024 * 1024,
-            max_ops_per_push: 65_536,
+            max_ops_per_push: exec::DEFAULT_MAX_GPFIFO_ENTRY_WORDS,
         }
     }
 }

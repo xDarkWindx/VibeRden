@@ -23718,7 +23718,7 @@ impl VkMaxwell3dSink {
         let t_post = self.perf.start_timer();
 
         let work_seq = self.next_work_seq();
-        for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids.iter().zip(rt_keys.iter()) {
+        for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids().iter().zip(rt_keys.iter()) {
             if *newly_dirty {
                 bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
             }

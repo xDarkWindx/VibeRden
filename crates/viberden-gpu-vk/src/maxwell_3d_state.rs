@@ -15,6 +15,7 @@ use crate::VkBackendError as E;
 use crate::VkHeadlessContext;
 use crate::context_probe::vk_err;
 use crate::maxwell_3d::map_target_format;
+use crate::resident_surfaces::FxHashMap;
 use crate::resources::{create_2d_image_and_mem_with_samples, dev_handles};
 
 type Res<T> = Result<T, E>;
@@ -1483,6 +1484,16 @@ pub(crate) struct ResidentImageViewKey {
     pub(crate) swizzle: [vk::ComponentSwizzle; 4],
 }
 
+/// Cache tag validating that a bound resident texture slot still matches the incoming draw binding
+/// without re-validating upload metadata, probing sampler/texture maps, or hashing views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BoundTexFastHit {
+    pub(crate) res_key: ResidentTextureKey,
+    pub(crate) view_key: ResidentImageViewKey,
+    pub(crate) sampler: Maxwell3dSamplerConfig,
+    pub(crate) evict_gen: u64,
+}
+
 /// Non-owning descriptor binding handles for a bound `(stage, slot)` texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BoundTextureSlot {
@@ -1490,6 +1501,7 @@ pub(crate) struct BoundTextureSlot {
     pub(crate) view: vk::ImageView,
     pub(crate) sampler: vk::Sampler,
     pub(crate) layout: vk::ImageLayout,
+    pub(crate) fast_hit: Option<BoundTexFastHit>,
 }
 
 /// Resident GPU texture image + pooled device memory + per-swizzle cached `VkImageView`s (`Lote 3B`).
@@ -1497,7 +1509,8 @@ pub(crate) struct ResidentTextureImage {
     pub(crate) image: vk::Image,
     alloc: crate::resources::VkMemAlloc,
     pub(crate) byte_size: usize,
-    pub(crate) views: std::collections::HashMap<ResidentImageViewKey, vk::ImageView>,
+    primary_view: Option<(ResidentImageViewKey, vk::ImageView)>,
+    pub(crate) views: FxHashMap<ResidentImageViewKey, vk::ImageView>,
 }
 
 impl ResidentTextureImage {
@@ -1558,7 +1571,8 @@ impl ResidentTextureImage {
             image,
             alloc,
             byte_size,
-            views: std::collections::HashMap::new(),
+            primary_view: None,
+            views: FxHashMap::default(),
         })
     }
 
@@ -1620,7 +1634,8 @@ impl ResidentTextureImage {
             image,
             alloc,
             byte_size,
-            views: std::collections::HashMap::new(),
+            primary_view: None,
+            views: FxHashMap::default(),
         })
     }
 
@@ -1629,6 +1644,11 @@ impl ResidentTextureImage {
         dev: &ash::Device,
         key: ResidentImageViewKey,
     ) -> Res<vk::ImageView> {
+        if let Some((prim_key, prim_view)) = self.primary_view
+            && prim_key == key
+        {
+            return Ok(prim_view);
+        }
         if let Some(&view) = self.views.get(&key) {
             return Ok(view);
         }
@@ -1654,6 +1674,9 @@ impl ResidentTextureImage {
         // SAFETY: `self.image` is bound to valid device memory on `dev`.
         let view = unsafe { dev.create_image_view(&view_info, None) }
             .map_err(|e| vk_err("vkCreateImageView", e))?;
+        if self.primary_view.is_none() {
+            self.primary_view = Some((key, view));
+        }
         self.views.insert(key, view);
         Ok(view)
     }

@@ -1,0 +1,819 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/* This file is part of the dynarmic project.
+ * Copyright (c) 2016 MerryMage
+ * SPDX-License-Identifier: 0BSD
+ */
+
+#include <algorithm>
+#include <limits>
+#include <numeric>
+#include <utility>
+
+#include <fmt/ostream.h>
+#include "dynarmic/common/jit_opt_off.h"
+#include "dynarmic/backend/x64/hostloc.h"
+#include "common/assert.h"
+#include <bit>
+#include "dynarmic/backend/x64/xbyak.h"
+
+#include "dynarmic/backend/x64/abi.h"
+#include "dynarmic/backend/x64/reg_alloc.h"
+#include "dynarmic/backend/x64/stack_layout.h"
+#include "dynarmic/backend/x64/verbose_debugging_output.h"
+#include "dynarmic/interface/A64/config.h"
+
+namespace Dynarmic::Backend::X64 {
+
+static inline bool CanExchange(const HostLoc a, const HostLoc b) noexcept {
+    return HostLocIsGPR(a) && HostLocIsGPR(b);
+}
+
+// Minimum number of bits required to represent a type
+static inline size_t GetBitWidth(const IR::Type type) noexcept {
+    switch (type) {
+    case IR::Type::U1:
+        return 8;
+    case IR::Type::U8:
+        return 8;
+    case IR::Type::U16:
+        return 16;
+    case IR::Type::U32:
+        return 32;
+    case IR::Type::U64:
+        return 64;
+    case IR::Type::U128:
+        return 128;
+    case IR::Type::NZCVFlags:
+        return 32;  // TODO: Update to 16 when flags optimization is done
+    default:
+        // A32REG A32EXTREG A64REG A64VEC COPROCINFO COND VOID TABLE ACCTYPE OPAQUE
+        UNREACHABLE();
+    }
+}
+
+static inline bool IsValuelessType(const IR::Type type) noexcept {
+    return type == IR::Type::Table;
+}
+
+void HostLocInfo::ReleaseOne() noexcept {
+    ASSERT(is_being_used_count > 0);
+    --is_being_used_count;
+    is_scratch = false;
+    if (current_references > 0) {
+        ASSERT(size_t(accumulated_uses) + 1 < (std::numeric_limits<decltype(accumulated_uses)>::max)());
+        ++accumulated_uses;
+        --current_references;
+        if (current_references == 0)
+            ReleaseAll();
+    }
+}
+
+void HostLocInfo::ReleaseAll() noexcept {
+    ASSERT(size_t(accumulated_uses) + current_references < (std::numeric_limits<decltype(accumulated_uses)>::max)());
+    accumulated_uses += current_references;
+    current_references = 0;
+    is_set_last_use = false;
+    if (total_uses == accumulated_uses) {
+        values.clear();
+        accumulated_uses = 0;
+        total_uses = 0;
+        max_bit_width = 0;
+    }
+
+    is_being_used_count = 0;
+    is_scratch = false;
+}
+
+void HostLocInfo::AddValue(HostLoc loc, IR::Inst* inst) noexcept {
+    if (is_set_last_use) {
+        is_set_last_use = false;
+        values.clear();
+    }
+    values.push_back(inst);
+
+    ASSERT(size_t(total_uses) + inst->UseCount() < (std::numeric_limits<decltype(total_uses)>::max)());
+    total_uses += inst->UseCount();
+    max_bit_width = std::max<uint8_t>(max_bit_width, std::countr_zero(GetBitWidth(inst->GetType())));
+}
+
+#ifndef NDEBUG
+void HostLocInfo::EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const noexcept {
+    using namespace Xbyak::util;
+    for (auto const value : values) {
+        code.mov(code.ABI_PARAM1, rsp);
+        code.mov(code.ABI_PARAM2, host_loc_index);
+        code.mov(code.ABI_PARAM3, value->GetName());
+        code.mov(code.ABI_PARAM4, GetBitWidth(value->GetType()));
+        code.CallFunction(PrintVerboseDebuggingOutputLine);
+    }
+}
+#endif
+
+bool Argument::FitsInImmediateU32() const noexcept {
+    if (!IsImmediate())
+        return false;
+    const u64 imm = value.GetImmediateAsU64();
+    return imm < 0x100000000;
+}
+
+bool Argument::FitsInImmediateS32() const noexcept {
+    if (!IsImmediate())
+        return false;
+    const s64 imm = s64(value.GetImmediateAsU64());
+    return -s64(0x80000000) <= imm && imm <= s64(0x7FFFFFFF);
+}
+
+bool Argument::GetImmediateU1() const noexcept {
+    return value.GetU1();
+}
+
+u8 Argument::GetImmediateU8() const noexcept {
+    const u64 imm = value.GetImmediateAsU64();
+    ASSERT(imm <= u64(std::numeric_limits<u8>::max()));
+    return u8(imm);
+}
+
+u16 Argument::GetImmediateU16() const noexcept {
+    const u64 imm = value.GetImmediateAsU64();
+    ASSERT(imm <= u64(std::numeric_limits<u16>::max()));
+    return u16(imm);
+}
+
+u32 Argument::GetImmediateU32() const noexcept {
+    const u64 imm = value.GetImmediateAsU64();
+    ASSERT(imm <= u64(std::numeric_limits<u32>::max()));
+    return u32(imm);
+}
+
+u64 Argument::GetImmediateS32() const noexcept {
+    ASSERT(FitsInImmediateS32());
+    return value.GetImmediateAsU64();
+}
+
+u64 Argument::GetImmediateU64() const noexcept {
+    return value.GetImmediateAsU64();
+}
+
+IR::Cond Argument::GetImmediateCond() const noexcept {
+    ASSERT(IsImmediate() && GetType() == IR::Type::Cond);
+    return value.GetCond();
+}
+
+IR::AccType Argument::GetImmediateAccType() const noexcept {
+    ASSERT(IsImmediate() && GetType() == IR::Type::AccType);
+    return value.GetAccType();
+}
+
+/// Is this value currently in a GPR?
+bool Argument::IsInGpr(RegAlloc& reg_alloc) const noexcept {
+    if (IsImmediate())
+        return false;
+    return HostLocIsGPR(*reg_alloc.ValueLocation(value.GetInst()));
+}
+
+/// Is this value currently in a XMM?
+bool Argument::IsInXmm(RegAlloc& reg_alloc) const noexcept {
+    if (IsImmediate())
+        return false;
+    return HostLocIsXMM(*reg_alloc.ValueLocation(value.GetInst()));
+}
+
+/// Is this value currently in memory?
+bool Argument::IsInMemory(RegAlloc& reg_alloc) const noexcept {
+    if (IsImmediate())
+        return false;
+    return HostLocIsSpill(*reg_alloc.ValueLocation(value.GetInst()));
+}
+
+void RegAlloc::Reset(std::bitset<32> new_gpr_order, std::bitset<32> new_xmm_order, std::bitset<32> new_pinned_gprs) noexcept {
+    u32 regs = touched_regs;
+    touched_regs = 0;
+    while (regs) {
+        const size_t i = std::countr_zero(regs);
+        regs &= regs - 1;
+        hostloc_info[i].lru_counter = 0;
+    }
+    gpr_order = new_gpr_order;
+    xmm_order = new_xmm_order;
+    pinned_gprs = new_pinned_gprs;
+    reserved_stack_space = 0;
+    dirty_lo = 0;
+    dirty_hi = 0;
+    occupied_lo = 0;
+    occupied_hi = 0;
+    DEBUG_ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& h) noexcept { return h.IsEmpty(); }));
+}
+
+RegAlloc::ArgumentInfo RegAlloc::GetArgumentInfo(const IR::Inst* inst) noexcept {
+    ArgumentInfo ret{
+        Argument{},
+        Argument{},
+        Argument{},
+        Argument{}
+    };
+    for (size_t i = 0; i < inst->NumArgs() && i < 4; i++) {
+        const auto arg = inst->GetArg(i);
+        ret[i].value = arg;
+        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+            auto const loc = ValueLocation(arg.GetInst());
+            ASSERT(loc && "argument must already been defined");
+            LocInfo(*loc).AddArgReference();
+            MarkDirty(*loc);
+        }
+    }
+    return ret;
+}
+
+void RegAlloc::RegisterPseudoOperation(const IR::Inst* inst) noexcept {
+    ASSERT(IsValueLive(inst) || !inst->HasUses());
+    for (size_t i = 0; i < inst->NumArgs(); i++) {
+        auto const arg = inst->GetArg(i);
+        if (!arg.IsImmediate() && !IsValuelessType(arg.GetType())) {
+            if (auto const loc = ValueLocation(arg.GetInst())) {
+                // May not necessarily have a value (e.g. CMP variant of Sub32).
+                LocInfo(*loc).AddArgReference();
+                MarkDirty(*loc);
+            }
+        }
+    }
+}
+
+Xbyak::Reg64 RegAlloc::UseScratchGpr(BlockOfCode& code, Argument& arg) {
+    ASSERT(!arg.allocated);
+    arg.allocated = true;
+    return HostLocToReg64(UseScratchImpl(code, arg.value, gpr_order));
+}
+
+Xbyak::Xmm RegAlloc::UseScratchXmm(BlockOfCode& code, Argument& arg) {
+    ASSERT(!arg.allocated);
+    arg.allocated = true;
+    return HostLocToXmm(UseScratchImpl(code, arg.value, xmm_order));
+}
+
+void RegAlloc::UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc) {
+    ASSERT(!arg.allocated);
+    arg.allocated = true;
+    UseScratchImpl(code, arg.value, BuildRegSet({host_loc}));
+}
+
+void RegAlloc::DefineValue(BlockOfCode& code, IR::Inst* inst, const Xbyak::Reg& reg) {
+    ASSERT(reg.getKind() == Xbyak::Operand::XMM || reg.getKind() == Xbyak::Operand::REG);
+    const auto hostloc = static_cast<HostLoc>(reg.getIdx() + static_cast<size_t>(reg.getKind() == Xbyak::Operand::XMM ? HostLoc::XMM0 : HostLoc::RAX));
+    DefineValueImpl(code, inst, hostloc);
+}
+
+void RegAlloc::DefineValue(BlockOfCode& code, IR::Inst* inst, Argument& arg) {
+    ASSERT(!arg.allocated);
+    arg.allocated = true;
+    DefineValueImpl(code, inst, arg.value);
+}
+
+void RegAlloc::DefinePinnedValue(IR::Inst* inst, const Xbyak::Reg64& reg) noexcept {
+    const auto hostloc = static_cast<HostLoc>(reg.getIdx() + size_t(HostLoc::RAX));
+    DEBUG_ASSERT(pinned_gprs.test(size_t(hostloc)));
+    DEBUG_ASSERT(!ValueLocation(inst) && "inst has already been defined");
+    LocInfo(hostloc).AddValue(hostloc, inst);
+    MarkDirty(hostloc);
+    SetOccupied(hostloc, true);
+}
+
+void RegAlloc::PreparePinnedWrite(BlockOfCode& code, const Xbyak::Reg64& reg) {
+    const auto hostloc = static_cast<HostLoc>(reg.getIdx() + size_t(HostLoc::RAX));
+    if (!LocInfo(hostloc).IsEmpty() && LocInfo(hostloc).HasFutureUses()) {
+        MoveOutOfTheWay(code, hostloc);
+    }
+}
+
+void RegAlloc::Release(const Xbyak::Reg& reg) noexcept {
+    ASSERT(reg.getKind() == Xbyak::Operand::XMM || reg.getKind() == Xbyak::Operand::REG);
+    const auto hostloc = static_cast<HostLoc>(reg.getIdx() + static_cast<size_t>(reg.getKind() == Xbyak::Operand::XMM ? HostLoc::XMM0 : HostLoc::RAX));
+    LocInfo(hostloc).ReleaseOne();
+    SetOccupied(hostloc, !LocInfo(hostloc).values.empty());
+}
+
+HostLoc RegAlloc::UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) {
+    if (code.HasOpenInstBranch()) [[unlikely]] {
+        throw Dynarmic::RegAllocBranchGuardError("RegAlloc::UseImpl called while an instruction branch is open");
+    }
+    if (use_value.IsImmediate()) {
+        return LoadImmediate(code, use_value, ScratchImpl(code, desired_locations));
+    }
+
+    auto const* use_inst = use_value.GetInst();
+    HostLoc const current_location = *ValueLocation(use_inst);
+
+    if (HostLocIsRegister(current_location) &&
+        (desired_locations.test(size_t(current_location)) ||
+         (HostLocIsGPR(current_location) && pinned_gprs.test(size_t(current_location)) && desired_locations == gpr_order))) {
+        LocInfo(current_location).ReadLock();
+        MarkDirty(current_location);
+        return current_location;
+    }
+
+    if (LocInfo(current_location).IsLocked() ||
+        (HostLocIsGPR(current_location) && pinned_gprs.test(size_t(current_location)))) {
+        return UseScratchImpl(code, use_value, desired_locations);
+    }
+
+    size_t const max_bit_width = LocInfo(current_location).GetMaxBitWidth();
+    HostLoc const destination_location = SelectARegister(desired_locations);
+    if (max_bit_width > HostLocBitWidth(destination_location)) {
+        return UseScratchImpl(code, use_value, desired_locations);
+    } else if (CanExchange(destination_location, current_location)) {
+        Exchange(code, destination_location, current_location);
+    } else {
+        MoveOutOfTheWay(code, destination_location);
+        Move(code, destination_location, current_location);
+    }
+    LocInfo(destination_location).ReadLock();
+    MarkDirty(destination_location);
+    return destination_location;
+}
+
+HostLoc RegAlloc::UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations) {
+    if (code.HasOpenInstBranch()) [[unlikely]] {
+        throw Dynarmic::RegAllocBranchGuardError("RegAlloc::UseScratchImpl called while an instruction branch is open");
+    }
+    if (use_value.IsImmediate()) {
+        return LoadImmediate(code, use_value, ScratchImpl(code, desired_locations));
+    }
+
+    const auto* use_inst = use_value.GetInst();
+    const HostLoc current_location = *ValueLocation(use_inst);
+    const size_t bit_width = GetBitWidth(use_inst->GetType());
+    if (HostLocIsRegister(current_location) && desired_locations.test(size_t(current_location)) && !LocInfo(current_location).IsLocked()) {
+        if (LocInfo(current_location).IsLastUse()) {
+            LocInfo(current_location).is_set_last_use = true;
+            LocInfo(current_location).WriteLock();
+            MarkDirty(current_location);
+            return current_location;
+        }
+        // Not last use: prefer copying into an empty register in desired_locations instead of spilling current_location!
+        if (desired_locations.count() > 1 && !JitOptOff(JitOpt::RegMove)) {
+            for (size_t i = 0; i < desired_locations.size(); ++i) {
+                const HostLoc cand = HostLoc(i);
+                if (desired_locations.test(i) && cand != current_location &&
+                    cand != HostLoc::RBP && !(cand >= HostLoc::R13 && cand <= HostLoc::R15) &&
+                    LocInfo(cand).IsEmpty()) {
+                    CopyToScratch(code, bit_width, cand, current_location);
+                    LocInfo(cand).WriteLock();
+                    MarkDirty(cand);
+                    touched_regs |= u32(1) << i;
+                    return cand;
+                }
+            }
+        }
+        MoveOutOfTheWay(code, current_location);
+        LocInfo(current_location).WriteLock();
+        MarkDirty(current_location);
+        return current_location;
+    }
+
+    const HostLoc destination_location = SelectARegister(desired_locations);
+    MoveOutOfTheWay(code, destination_location);
+    CopyToScratch(code, bit_width, destination_location, current_location);
+    LocInfo(destination_location).WriteLock();
+    MarkDirty(destination_location);
+    return destination_location;
+}
+
+HostLoc RegAlloc::ScratchImpl(BlockOfCode& code, std::bitset<32> desired_locations) {
+    if (code.HasOpenInstBranch()) [[unlikely]] {
+        throw Dynarmic::RegAllocBranchGuardError("RegAlloc::ScratchImpl called while an instruction branch is open");
+    }
+    const HostLoc location = SelectARegister(desired_locations);
+    MoveOutOfTheWay(code, location);
+    LocInfo(location).WriteLock();
+    MarkDirty(location);
+    return location;
+}
+
+void RegAlloc::HostCall(
+    BlockOfCode& code,
+    IR::Inst* result_def,
+    const std::optional<Argument::copyable_reference> arg0,
+    const std::optional<Argument::copyable_reference> arg1,
+    const std::optional<Argument::copyable_reference> arg2,
+    const std::optional<Argument::copyable_reference> arg3
+) {
+    constexpr size_t args_count = 4;
+    constexpr std::array<HostLoc, args_count> args_hostloc = {ABI_PARAM1, ABI_PARAM2, ABI_PARAM3, ABI_PARAM4};
+    const std::array<std::optional<Argument::copyable_reference>, args_count> args = {arg0, arg1, arg2, arg3};
+
+    static const std::bitset<32> other_caller_save = [args_hostloc]() noexcept {
+        std::bitset<32> ret = ABI_ALL_CALLER_SAVE;
+        ret.reset(size_t(ABI_RETURN));
+        for (auto const hostloc : args_hostloc)
+            ret.reset(size_t(hostloc));
+        return ret;
+    }();
+
+    // Callers frequently call EndOfAllocScope() before HostCall() while still holding
+    // live unlocked registers (e.g. XMM result/arg regs in vector fallbacks or ABI_PARAM2/XMM1
+    // in memory_write_128), so HostCall must only spill to stack and never relocate into
+    // another register.
+    in_host_call = true;
+
+    ScratchGpr(code, ABI_RETURN);
+    if (result_def)
+        DefineValueImpl(code, result_def, ABI_RETURN);
+
+    for (size_t i = 0; i < args.size(); i++) {
+        if (args[i]) {
+            UseScratch(code, *args[i], args_hostloc[i]);
+        } else {
+            ScratchGpr(code, args_hostloc[i]); // TODO: Force spill
+        }
+    }
+    // Must match with with ScratchImpl
+    for (size_t i = 0; i < other_caller_save.size(); ++i) {
+        if (other_caller_save[i]) {
+            MoveOutOfTheWay(code, HostLoc(i));
+            LocInfo(HostLoc(i)).WriteLock();
+            MarkDirty(i);
+        }
+    }
+    // Evict any live values aliased onto pinned host registers that are needed after the call.
+    if (pinned_gprs.any()) {
+        for (size_t i = 0; i < 16; ++i) {
+            if (pinned_gprs.test(i) && !LocInfo(HostLoc(i)).IsEmpty() && LocInfo(HostLoc(i)).HasFutureUses()) {
+                MoveOutOfTheWay(code, HostLoc(i));
+            }
+        }
+    }
+    in_host_call = false;
+    for (size_t i = 0; i < args.size(); i++) {
+        if (args[i] && !args[i]->get().IsVoid()) {
+            // LLVM puts the burden of zero-extension of 8 and 16 bit values on the caller instead of the callee
+            const Xbyak::Reg64 reg = HostLocToReg64(args_hostloc[i]);
+            switch (args[i]->get().GetType()) {
+            case IR::Type::U8:
+                code.movzx(reg.cvt32(), reg.cvt8());
+                break;
+            case IR::Type::U16:
+                code.movzx(reg.cvt32(), reg.cvt16());
+                break;
+            case IR::Type::U32:
+                code.mov(reg.cvt32(), reg.cvt32());
+                break;
+            case IR::Type::U64:
+                break; //no op
+            default:
+                UNREACHABLE();
+            }
+        }
+    }
+}
+
+void RegAlloc::AllocStackSpace(BlockOfCode& code, const size_t stack_space) noexcept {
+    ASSERT(stack_space < size_t((std::numeric_limits<s32>::max)()));
+    ASSERT(reserved_stack_space == 0);
+    reserved_stack_space = stack_space;
+    code.sub(code.rsp, u32(stack_space));
+}
+
+void RegAlloc::ReleaseStackSpace(BlockOfCode& code, const size_t stack_space) noexcept {
+    ASSERT(stack_space < size_t((std::numeric_limits<s32>::max)()));
+    ASSERT(reserved_stack_space == stack_space);
+    reserved_stack_space = 0;
+    code.add(code.rsp, u32(stack_space));
+}
+
+HostLoc RegAlloc::SelectARegister(std::bitset<32> desired_locations) const noexcept {
+    // TODO(lizzie): Overspill causes issues (reads to 0 and such) on some games, I need to make a testbench
+    // to later track this down - however I just modified the LRU algo so it prefers empty registers first
+    // we need to test high register pressure (and spills, maybe 32 regs?)
+    static_assert(size_t(HostLoc::FirstSpill) >= 32);
+    // Selects the best location out of the available locations.
+    // NOTE: Using last is BAD because new REX prefix for each insn using the last regs
+    // TODO: Actually do LRU or something. Currently we just try to pick something without a value if possible.
+    auto min_lru_counter = size_t(-1);
+    auto it_candidate = HostLoc::FirstSpill; //default fallback if everything fails
+    auto it_rex_candidate = HostLoc::FirstSpill;
+    auto it_empty_candidate = HostLoc::FirstSpill;
+    for (HostLoc i = HostLoc(0); i < HostLoc(desired_locations.size()); i = HostLoc(size_t(i) + 1)) {
+        if (desired_locations.test(size_t(i))) {
+            auto const& loc_info = LocInfo(i);
+            DEBUG_ASSERT(i != ABI_JIT_PTR);
+            // Abstain from using upper registers unless absolutely nescesary
+            if (loc_info.IsLocked()) {
+                // skip, not suitable for allocation
+            // While R13 and R14 are technically available, we avoid allocating for them
+            // at all costs, because theoretically skipping them is better than spilling
+            // all over the place - i also fixes bugs with high reg pressure
+            // %rbp must not be trashed, so skip it as well
+            } else if (i == HostLoc::RBP || (i >= HostLoc::R13 && i <= HostLoc::R15)) {
+                // skip, do not touch
+            // Intel recommends to reuse registers as soon as they're overwritable (DO NOT SPILL)
+            } else if (loc_info.IsEmpty()) {
+                it_empty_candidate = i;
+                break;
+            // No empty registers for some reason (very evil) - just do normal LRU
+            } else if (loc_info.lru_counter < min_lru_counter) {
+                // Otherwise a "quasi"-LRU
+                min_lru_counter = loc_info.lru_counter;
+                if (i >= HostLoc::R8 && i <= HostLoc::R15) {
+                    it_rex_candidate = i;
+                } else {
+                    it_candidate = i;
+                }
+                // There used to be a break here - DO NOT BREAK away you MUST
+                // evaluate ALL of the registers BEFORE making a decision on when to take
+                // otherwise reg pressure will get high and bugs will seep :)
+                // TODO(lizzie): Investigate these god awful annoying reg pressure issues
+            }
+        }
+    }
+    // Final resolution goes as follows:
+    // 1 => Try an empty candidate
+    // 2 => Try normal candidate (no REX prefix)
+    // 3 => Try using a REX prefixed one
+    // We avoid using REX-addressable registers because they add +1 REX prefix which
+    // do we really need? The trade-off may not be worth it.
+    auto const it_final = it_empty_candidate != HostLoc::FirstSpill
+        ? it_empty_candidate : it_candidate != HostLoc::FirstSpill
+        ? it_candidate : it_rex_candidate;
+    ASSERT(it_final != HostLoc::FirstSpill && "All candidate registers have already been allocated");
+    // Evil magic - increment LRU counter (will wrap at 256)
+    const_cast<RegAlloc*>(this)->LocInfo(HostLoc(it_final)).lru_counter++;
+    touched_regs |= u32(1) << size_t(it_final);
+    return HostLoc(it_final);
+}
+
+std::optional<HostLoc> RegAlloc::ValueLocation(const IR::Inst* value) const noexcept {
+    u64 lo = occupied_lo;
+    while (lo) {
+        const size_t i = std::countr_zero(lo);
+        lo &= lo - 1;
+        if (hostloc_info[i].ContainsValue(value)) {
+            return HostLoc(i);
+        }
+    }
+    u64 hi = occupied_hi;
+    while (hi) {
+        const size_t i = 64 + std::countr_zero(hi);
+        hi &= hi - 1;
+        if (hostloc_info[i].ContainsValue(value)) {
+            return HostLoc(i);
+        }
+    }
+    return std::nullopt;
+}
+
+// The checks that scan every location for def_inst are debug-only: per IR instruction they cost as
+// much as the rest of register allocation.
+void RegAlloc::DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, HostLoc host_loc) {
+    DEBUG_ASSERT(!ValueLocation(def_inst) && "def_inst has already been defined");
+    LocInfo(host_loc).AddValue(host_loc, def_inst);
+    MarkDirty(host_loc);
+    SetOccupied(host_loc, true);
+    DEBUG_ASSERT(*ValueLocation(def_inst) == host_loc);
+}
+
+void RegAlloc::DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, const IR::Value& use_inst) {
+    DEBUG_ASSERT(!ValueLocation(def_inst) && "def_inst has already been defined");
+    if (use_inst.IsImmediate()) {
+        const HostLoc location = ScratchImpl(code, gpr_order);
+        DefineValueImpl(code, def_inst, location);
+        LoadImmediate(code, use_inst, location);
+    } else {
+        const auto location = ValueLocation(use_inst.GetInst());
+        ASSERT(location && "use_inst must already be defined");
+        DefineValueImpl(code, def_inst, *location);
+    }
+}
+
+void RegAlloc::Move(BlockOfCode& code, HostLoc to, HostLoc from) {
+    if (code.HasOpenInstBranch()) [[unlikely]] {
+        throw Dynarmic::RegAllocBranchGuardError("RegAlloc::Move called while an instruction branch is open");
+    }
+    const size_t bit_width = LocInfo(from).GetMaxBitWidth();
+    ASSERT(LocInfo(to).IsEmpty() && !LocInfo(from).IsLocked());
+    ASSERT(bit_width <= HostLocBitWidth(to));
+    ASSERT(!LocInfo(from).IsEmpty() && "Mov eliminated");
+    EmitMove(code, bit_width, to, from);
+    LocInfo(to) = std::exchange(LocInfo(from), {});
+    MarkDirty(to);
+    SetOccupied(to, !LocInfo(to).values.empty());
+    SetOccupied(from, false);
+    if (size_t(to) < 32)
+        touched_regs |= u32(1) << size_t(to);
+}
+
+void RegAlloc::CopyToScratch(BlockOfCode& code, size_t bit_width, HostLoc to, HostLoc from) noexcept {
+    ASSERT(LocInfo(to).IsEmpty() && !LocInfo(from).IsEmpty());
+    EmitMove(code, bit_width, to, from);
+}
+
+void RegAlloc::Exchange(BlockOfCode& code, HostLoc a, HostLoc b) {
+    if (code.HasOpenInstBranch()) [[unlikely]] {
+        throw Dynarmic::RegAllocBranchGuardError("RegAlloc::Exchange called while an instruction branch is open");
+    }
+    ASSERT(!LocInfo(a).IsLocked() && !LocInfo(b).IsLocked());
+    ASSERT(LocInfo(a).GetMaxBitWidth() <= HostLocBitWidth(b));
+    ASSERT(LocInfo(b).GetMaxBitWidth() <= HostLocBitWidth(a));
+
+    if (LocInfo(a).IsEmpty()) {
+        Move(code, a, b);
+    } else if (LocInfo(b).IsEmpty()) {
+        Move(code, b, a);
+    } else {
+        EmitExchange(code, a, b);
+        std::swap(LocInfo(a), LocInfo(b));
+        MarkDirty(a);
+        MarkDirty(b);
+        SetOccupied(a, !LocInfo(a).values.empty());
+        SetOccupied(b, !LocInfo(b).values.empty());
+        if (size_t(a) < 32)
+            touched_regs |= u32(1) << size_t(a);
+        if (size_t(b) < 32)
+            touched_regs |= u32(1) << size_t(b);
+    }
+}
+
+void RegAlloc::MoveOutOfTheWay(BlockOfCode& code, HostLoc reg) {
+    ASSERT(!LocInfo(reg).IsLocked());
+    if (!LocInfo(reg).IsEmpty()) {
+        if (!in_host_call && (HostLocIsGPR(reg) || HostLocIsXMM(reg)) && !JitOptOff(JitOpt::RegMove)) {
+            const auto& order = HostLocIsGPR(reg) ? gpr_order : xmm_order;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const HostLoc cand = HostLoc(i);
+                if (order.test(i) && cand != reg &&
+                    cand != HostLoc::RBP && !(cand >= HostLoc::R13 && cand <= HostLoc::R15) &&
+                    LocInfo(cand).IsEmpty()) {
+                    Move(code, cand, reg);
+                    return;
+                }
+            }
+        }
+        SpillRegister(code, reg);
+    }
+}
+
+void RegAlloc::SpillRegister(BlockOfCode& code, HostLoc loc) {
+    ASSERT(HostLocIsRegister(loc) && "Only registers can be spilled");
+    ASSERT(!LocInfo(loc).IsEmpty() && "There is no need to spill unoccupied registers");
+    ASSERT(!LocInfo(loc).IsLocked() && "Registers that have been allocated must not be spilt");
+    auto const new_loc = FindFreeSpill(HostLocIsXMM(loc));
+    Move(code, new_loc, loc);
+}
+
+HostLoc RegAlloc::FindFreeSpill(bool is_xmm) const noexcept {
+    // TODO(lizzie): Ok, Windows hates XMM spills, this means less perf for windows
+    // but it's fine anyways. We can find other ways to cheat it later - but which?!?!
+    // we should NOT save xmm each block entering... MAYBE xbyak has a bug on start/end?
+    // TODO(lizzie): This needs to be investigated further later.
+    // Do not spill XMM into other XMM silly
+    /*if (!is_xmm) {
+        // TODO(lizzie): Using lower (xmm0 and such) registers results in issues/crashes - INVESTIGATE WHY
+        // Intel recommends to spill GPR onto XMM registers IF POSSIBLE
+        // TODO(lizzie): Issues on DBZ, theory: Scratch XMM not properly restored after a function call?
+        // Must sync with ABI registers (except XMM0, XMM1 and XMM2)
+        for (size_t i = size_t(HostLoc::XMM15); i >= size_t(HostLoc::XMM3); --i)
+            if (const auto loc = HostLoc(i); LocInfo(loc).IsEmpty())
+                return loc;
+    }*/
+    // TODO: Doing this would mean saving XMM on each call... need to benchmark the benefits
+    // of spilling on XMM versus the potential cost of using XMM registers.....
+    // Otherwise go to stack spilling
+    constexpr u64 spill_lo_mask = ~((u64(1) << size_t(HostLoc::FirstSpill)) - 1);
+    const u64 free_lo = (~occupied_lo) & spill_lo_mask;
+    if (free_lo) {
+        return HostLoc(std::countr_zero(free_lo));
+    }
+    constexpr size_t hi_count = NonSpillHostLocCount + SpillCount - 64;
+    constexpr u64 spill_hi_mask = (u64(1) << hi_count) - 1;
+    const u64 free_hi = (~occupied_hi) & spill_hi_mask;
+    if (free_hi) {
+        return HostLoc(64 + std::countr_zero(free_hi));
+    }
+    UNREACHABLE();
+}
+
+#define MAYBE_AVX(OPCODE, ...) \
+    [&] { \
+        if (code.HasHostFeature(HostFeature::AVX)) code.v##OPCODE(__VA_ARGS__); \
+        else code.OPCODE(__VA_ARGS__); \
+    }()
+
+HostLoc RegAlloc::LoadImmediate(BlockOfCode& code, IR::Value imm, HostLoc host_loc) noexcept {
+    ASSERT(imm.IsImmediate() && "imm is not an immediate");
+    if (HostLocIsGPR(host_loc)) {
+        const Xbyak::Reg64 reg = HostLocToReg64(host_loc);
+        const u64 imm_value = imm.GetImmediateAsU64();
+        if (imm_value == 0) {
+            code.xor_(reg.cvt32(), reg.cvt32());
+        } else {
+            code.mov(reg, imm_value);
+        }
+    } else if (HostLocIsXMM(host_loc)) {
+        const Xbyak::Xmm reg = HostLocToXmm(host_loc);
+        const u64 imm_value = imm.GetImmediateAsU64();
+        if (imm_value == 0) {
+            MAYBE_AVX(xorps, reg, reg);
+        } else {
+            MAYBE_AVX(movaps, reg, code.Const(code.xword, imm_value));
+        }
+    } else {
+        UNREACHABLE();
+    }
+    return host_loc;
+}
+
+void RegAlloc::EmitMove(BlockOfCode& code, const size_t bit_width, const HostLoc to, const HostLoc from) noexcept {
+    auto const spill_to_op_arg_helper = [&](HostLoc loc, size_t reserved_stack_space) {
+        ASSERT(HostLocIsSpill(loc));
+        size_t i = size_t(loc) - size_t(HostLoc::FirstSpill);
+        ASSERT(i < SpillCount && "Spill index greater than number of available spill locations");
+        return Xbyak::util::rsp + reserved_stack_space + ABI_SHADOW_SPACE + offsetof(StackLayout, spill) + i * sizeof(StackLayout::spill[0]);
+    };
+    auto const spill_xmm_to_op = [&](const HostLoc loc) {
+        return Xbyak::util::xword[spill_to_op_arg_helper(loc, reserved_stack_space)];
+    };
+    if (HostLocIsXMM(to) && HostLocIsXMM(from)) {
+        MAYBE_AVX(movaps, HostLocToXmm(to), HostLocToXmm(from));
+    } else if (HostLocIsGPR(to) && HostLocIsGPR(from)) {
+        ASSERT(bit_width != 128);
+        if (bit_width == 64) {
+            code.mov(HostLocToReg64(to), HostLocToReg64(from));
+        } else {
+            code.mov(HostLocToReg64(to).cvt32(), HostLocToReg64(from).cvt32());
+        }
+    } else if (HostLocIsXMM(to) && HostLocIsGPR(from)) {
+        ASSERT(bit_width != 128);
+        if (bit_width == 64) {
+            MAYBE_AVX(movq, HostLocToXmm(to), HostLocToReg64(from));
+        } else {
+            MAYBE_AVX(movd, HostLocToXmm(to), HostLocToReg64(from).cvt32());
+        }
+    } else if (HostLocIsGPR(to) && HostLocIsXMM(from)) {
+        ASSERT(bit_width != 128);
+        if (bit_width == 64) {
+            MAYBE_AVX(movq, HostLocToReg64(to), HostLocToXmm(from));
+        } else {
+            MAYBE_AVX(movd, HostLocToReg64(to).cvt32(), HostLocToXmm(from));
+        }
+    } else if (HostLocIsXMM(to) && HostLocIsSpill(from)) {
+        const Xbyak::Address spill_addr = spill_xmm_to_op(from);
+        ASSERT(spill_addr.getBit() >= bit_width);
+        switch (bit_width) {
+        case 128:
+            MAYBE_AVX(movaps, HostLocToXmm(to), spill_addr);
+            break;
+        case 64:
+            MAYBE_AVX(movsd, HostLocToXmm(to), spill_addr);
+            break;
+        case 32:
+        case 16:
+        case 8:
+            MAYBE_AVX(movss, HostLocToXmm(to), spill_addr);
+            break;
+        default:
+            UNREACHABLE();
+        }
+    } else if (HostLocIsSpill(to) && HostLocIsXMM(from)) {
+        const Xbyak::Address spill_addr = spill_xmm_to_op(to);
+        ASSERT(spill_addr.getBit() >= bit_width);
+        switch (bit_width) {
+        case 128:
+            MAYBE_AVX(movaps, spill_addr, HostLocToXmm(from));
+            break;
+        case 64:
+            MAYBE_AVX(movsd, spill_addr, HostLocToXmm(from));
+            break;
+        case 32:
+        case 16:
+        case 8:
+            MAYBE_AVX(movss, spill_addr, HostLocToXmm(from));
+            break;
+        default:
+            UNREACHABLE();
+        }
+    } else if (HostLocIsGPR(to) && HostLocIsSpill(from)) {
+        ASSERT(bit_width != 128);
+        if (bit_width == 64) {
+            code.mov(HostLocToReg64(to), Xbyak::util::qword[spill_to_op_arg_helper(from, reserved_stack_space)]);
+        } else {
+            code.mov(HostLocToReg64(to).cvt32(), Xbyak::util::dword[spill_to_op_arg_helper(from, reserved_stack_space)]);
+        }
+    } else if (HostLocIsSpill(to) && HostLocIsGPR(from)) {
+        ASSERT(bit_width != 128);
+        if (bit_width == 64) {
+            code.mov(Xbyak::util::qword[spill_to_op_arg_helper(to, reserved_stack_space)], HostLocToReg64(from));
+        } else {
+            code.mov(Xbyak::util::dword[spill_to_op_arg_helper(to, reserved_stack_space)], HostLocToReg64(from).cvt32());
+        }
+    } else {
+        UNREACHABLE();
+    }
+}
+#undef MAYBE_AVX
+
+void RegAlloc::EmitExchange(BlockOfCode& code, const HostLoc a, const HostLoc b) noexcept {
+    ASSERT(HostLocIsGPR(a) && HostLocIsGPR(b) && "Exchanging XMM registers is uneeded OR invalid emit");
+    code.xchg(HostLocToReg64(a), HostLocToReg64(b));
+}
+
+}  // namespace Dynarmic::Backend::X64

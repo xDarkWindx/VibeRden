@@ -173,8 +173,58 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(viberden_dynarmic_base PRIVATE rt)
 endif()
 
+# --- Optimized dynarmic-fast C ABI v1 shared library ---
+set(VIBERDEN_DYN_FAST "${VIBERDEN_TP}/dynarmic-fast")
+
+set(DYNARMIC_FAST_SOURCES)
+foreach(_src IN LISTS DYNARMIC_BASE_SOURCES)
+    string(REPLACE "${VIBERDEN_DYN}/" "${VIBERDEN_DYN_FAST}/" _fast_src "${_src}")
+    list(APPEND DYNARMIC_FAST_SOURCES "${_fast_src}")
+endforeach()
+
+add_library(viberden_dynarmic_fast_core STATIC ${DYNARMIC_FAST_SOURCES})
+target_include_directories(viberden_dynarmic_fast_core PUBLIC
+    "${VIBERDEN_DYN_FAST}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat"
+    "${VIBERDEN_TP}/xbyak"
+)
+target_link_libraries(viberden_dynarmic_fast_core PUBLIC viberden_fmt)
+target_compile_definitions(viberden_dynarmic_fast_core PUBLIC
+    ARCHITECTURE_x86_64=1
+    DYNARMIC_ENABLE_CPU_FEATURE_DETECTION=1
+    XBYAK_STRICT_CHECK_MEM_REG_SIZE=0
+    XBYAK_OLD_DISP_CHECK=1
+    XBYAK_NO_OP_NAMES=1
+)
+if(WIN32)
+    target_compile_definitions(viberden_dynarmic_fast_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+if(MSVC)
+    target_compile_options(viberden_dynarmic_fast_core PRIVATE /EHsc /GR- /utf-8 /bigobj /MP /W0)
+else()
+    target_compile_options(viberden_dynarmic_fast_core PRIVATE -fPIC -fno-rtti -w)
+endif()
+
+add_library(viberden_dynarmic_fast SHARED dynarmic_bridge.cpp)
+target_include_directories(viberden_dynarmic_fast PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+target_link_libraries(viberden_dynarmic_fast PRIVATE viberden_dynarmic_fast_core)
+target_compile_definitions(
+    viberden_dynarmic_fast
+    PRIVATE
+        VIBERDEN_BRIDGE_CXX_COMPILER="${VIBERDEN_CXX_COMPILER_DESC}"
+        VIBERDEN_DYNARMIC_FAST=1
+)
+if(MSVC)
+    target_compile_options(viberden_dynarmic_fast PRIVATE /EHsc /GR- /utf-8 /W4)
+else()
+    target_compile_options(viberden_dynarmic_fast PRIVATE -fno-rtti -Wall -Wextra)
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(viberden_dynarmic_fast PRIVATE rt)
+endif()
+
 file(
     GENERATE
     OUTPUT "${CMAKE_BINARY_DIR}/artifact_paths_$<CONFIG>.txt"
-    CONTENT "SMOKE=$<TARGET_FILE:viberden_dynarmic_smoke>\nSMOKE_BROKEN=$<TARGET_FILE:viberden_dynarmic_smoke_broken>\nBASE=$<TARGET_FILE:viberden_dynarmic_base>\n"
+    CONTENT "SMOKE=$<TARGET_FILE:viberden_dynarmic_smoke>\nSMOKE_BROKEN=$<TARGET_FILE:viberden_dynarmic_smoke_broken>\nBASE=$<TARGET_FILE:viberden_dynarmic_base>\nFAST=$<TARGET_FILE:viberden_dynarmic_fast>\n"
 )

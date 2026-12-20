@@ -37,6 +37,10 @@ fn emit_rerun_directives(manifest_dir: &Path) -> io::Result<()> {
         &manifest_dir.join("third_party/dynarmic-base"),
         "third_party/dynarmic-base",
     )?;
+    emit_rerun_tree(
+        &manifest_dir.join("third_party/dynarmic-fast"),
+        "third_party/dynarmic-fast",
+    )?;
     println!("cargo:rerun-if-changed=third_party/xbyak");
     println!("cargo:rerun-if-changed=third_party/fmt");
     Ok(())
@@ -97,6 +101,7 @@ fn main() -> ExitCode {
             "viberden_dynarmic_smoke",
             "viberden_dynarmic_smoke_broken",
             "viberden_dynarmic_base",
+            "viberden_dynarmic_fast",
         ])
         .status()
         .is_ok_and(|s| s.success());
@@ -127,6 +132,7 @@ fn main() -> ExitCode {
     let mut smoke_path: Option<&str> = None;
     let mut broken_path: Option<&str> = None;
     let mut base_path: Option<&str> = None;
+    let mut fast_path: Option<&str> = None;
     for line in artifacts_raw.lines() {
         if let Some(val) = line.strip_prefix("SMOKE=") {
             smoke_path = Some(val.trim());
@@ -134,16 +140,23 @@ fn main() -> ExitCode {
             broken_path = Some(val.trim());
         } else if let Some(val) = line.strip_prefix("BASE=") {
             base_path = Some(val.trim());
+        } else if let Some(val) = line.strip_prefix("FAST=") {
+            fast_path = Some(val.trim());
         }
     }
 
-    let (Some(smoke), Some(broken), Some(base)) = (smoke_path, broken_path, base_path) else {
-        eprintln!("viberden-cpu-dynarmic build.rs: missing SMOKE, SMOKE_BROKEN, or BASE entries");
+    let (Some(smoke), Some(broken), Some(base), Some(fast)) =
+        (smoke_path, broken_path, base_path, fast_path)
+    else {
+        eprintln!(
+            "viberden-cpu-dynarmic build.rs: missing SMOKE, SMOKE_BROKEN, BASE, or FAST entries"
+        );
         return ExitCode::FAILURE;
     };
     if !PathBuf::from(smoke).is_file()
         || !PathBuf::from(broken).is_file()
         || !PathBuf::from(base).is_file()
+        || !PathBuf::from(fast).is_file()
     {
         eprintln!("viberden-cpu-dynarmic build.rs: built bridge artifacts not found on disk");
         return ExitCode::FAILURE;
@@ -153,5 +166,6 @@ fn main() -> ExitCode {
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_LIB={smoke}");
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_SMOKE_BROKEN_LIB={broken}");
     println!("cargo:rustc-env=VIBERDEN_DYNARMIC_BASE_LIB={base}");
+    println!("cargo:rustc-env=VIBERDEN_DYNARMIC_FAST_LIB={fast}");
     ExitCode::SUCCESS
 }

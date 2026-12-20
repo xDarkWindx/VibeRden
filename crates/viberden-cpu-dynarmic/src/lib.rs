@@ -60,7 +60,11 @@ use wake::DynarmicWakeState;
 ///
 /// Matches `kMaxBlockInstructions` in `a64_translate.cpp` so deterministic tick budgets cannot
 /// overrun unbounded straight-line guest instruction streams.
+/// Maximum guest instructions per A64 block in `dynarmic-base` (`401a0ea`).
 pub const DYNARMIC_MAX_BLOCK_INSTRUCTIONS: u64 = 64;
+
+/// Maximum guest instructions per A64 superblock in `dynarmic-fast` (`max_superblock_insns`).
+pub const DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS: u64 = 72;
 
 /// Returns the C++ compiler ID and version used to build the host/smoke C++20 bridge libraries
 /// for build-time diagnostics (`[D4]`).
@@ -77,6 +81,12 @@ pub const fn bridge_cxx_compiler() -> &'static str {
 #[must_use]
 pub fn base_library_path() -> &'static Path {
     Path::new(env!("VIBERDEN_DYNARMIC_BASE_LIB"))
+}
+
+/// Returns the absolute path to the built `viberden_dynarmic_fast` shared library (`docs/architecture.md` §6.2).
+#[must_use]
+pub fn fast_library_path() -> &'static Path {
+    Path::new(env!("VIBERDEN_DYNARMIC_FAST_LIB"))
 }
 
 #[cfg(test)]

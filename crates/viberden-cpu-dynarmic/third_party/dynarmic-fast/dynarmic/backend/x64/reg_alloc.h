@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/* This file is part of the dynarmic project.
+ * Copyright (c) 2016 MerryMage
+ * SPDX-License-Identifier: 0BSD
+ */
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <functional>
+#include <optional>
+
+#include "boost/container/small_vector.hpp"
+#include "common/common_types.h"
+#include "dynarmic/backend/x64/xbyak.h"
+#include <boost/container/static_vector.hpp>
+#include <boost/container/flat_set.hpp>
+#include <boost/pool/pool_alloc.hpp>
+
+#include "dynarmic/backend/x64/block_of_code.h"
+#include "dynarmic/backend/x64/hostloc.h"
+#include "dynarmic/backend/x64/stack_layout.h"
+#include "dynarmic/backend/x64/oparg.h"
+#include "dynarmic/backend/x64/abi.h"
+#include "dynarmic/ir/cond.h"
+#include "dynarmic/ir/microinstruction.h"
+#include "dynarmic/ir/value.h"
+
+namespace Dynarmic::IR {
+enum class AccType;
+}  // namespace Dynarmic::IR
+
+namespace Dynarmic::Backend::X64 {
+
+class RegAlloc;
+
+struct HostLocInfo {
+public:
+    HostLocInfo() {}
+    inline bool IsLocked() const {
+        return is_being_used_count > 0;
+    }
+    inline bool IsEmpty() const {
+        return is_being_used_count == 0 && values.empty();
+    }
+    inline bool IsLastUse() const {
+        return is_being_used_count == 0 && current_references == 1 && size_t(accumulated_uses) + 1 == size_t(total_uses);
+    }
+    inline bool HasFutureUses() const {
+        return size_t(accumulated_uses) + size_t(current_references) < size_t(total_uses);
+    }
+    inline void ReadLock() noexcept {
+        ASSERT(size_t(is_being_used_count) + 1 < (std::numeric_limits<decltype(is_being_used_count)>::max)());
+        ASSERT(!bool(is_scratch));
+        is_being_used_count++;
+    }
+    inline void WriteLock() noexcept {
+        ASSERT(is_being_used_count == 0);
+        is_being_used_count++;
+        is_scratch = true;
+    }
+    inline void AddArgReference() noexcept {
+        ASSERT(size_t(current_references) + 1 < (std::numeric_limits<decltype(current_references)>::max)());
+        ++current_references;
+        ASSERT(size_t(accumulated_uses) + current_references <= size_t(total_uses));
+    }
+    void ReleaseOne() noexcept;
+    void ReleaseAll() noexcept;
+    /// True when ReleaseAll would change nothing, as for most of the spill slots most of the time.
+    inline bool IsReleased() const noexcept {
+        return current_references == 0 && is_being_used_count == 0 && !is_scratch && !is_set_last_use &&
+               (total_uses != accumulated_uses || (values.empty() && total_uses == 0 && max_bit_width == 0));
+    }
+    constexpr size_t GetMaxBitWidth() const noexcept { return 1 << max_bit_width; }
+    void AddValue(HostLoc loc, IR::Inst* inst) noexcept;
+    /// Checks if the given instruction is in our values set
+    /// SAFETY: Const is casted away, irrelevant since this is only used for checking
+    [[nodiscard]] bool ContainsValue(const IR::Inst* inst) const noexcept {
+        return std::find(values.begin(), values.end(), inst) != values.end();
+    }
+#ifndef NDEBUG
+    void EmitVerboseDebuggingOutput(BlockOfCode& code, size_t host_loc_index) const noexcept;
+#endif
+private:
+    boost::container::small_vector<IR::Inst*, 3> values; //24
+//non trivial
+    // Block state, the total amount of uses for this particular arg
+    uint16_t total_uses = 0; //2
+    // Sometimes zeroed, accumulated (non referenced) uses
+    uint16_t accumulated_uses = 0; //2
+//always zeroed
+    // Current instruction state
+    uint8_t current_references = 0; //1
+    uint8_t is_being_used_count = 0; //1
+    // Value state, count for LRU selection in registers
+    uint8_t lru_counter : 2 = 0; //1
+    // Log 2 of bit width, valid values: log2(1,2,4,8,16,32,128) = (0, 1, 2, 3, 4, 5, 6)
+    uint8_t max_bit_width : 4 = 0;
+    bool is_scratch : 1 = false; //1
+    bool is_set_last_use : 1 = false; //1
+    friend class RegAlloc;
+};
+//static_assert(sizeof(HostLocInfo) == 64);
+
+struct Argument {
+public:
+    using copyable_reference = std::reference_wrapper<Argument>;
+
+    inline IR::Type GetType() const noexcept {
+        return value.GetType();
+    }
+    inline bool IsImmediate() const noexcept {
+        return value.IsImmediate();
+    }
+    inline bool IsVoid() const noexcept {
+        return GetType() == IR::Type::Void;
+    }
+
+    bool FitsInImmediateU32() const noexcept;
+    bool FitsInImmediateS32() const noexcept;
+
+    bool GetImmediateU1() const noexcept;
+    u8 GetImmediateU8() const noexcept;
+    u16 GetImmediateU16() const noexcept;
+    u32 GetImmediateU32() const noexcept;
+    u64 GetImmediateS32() const noexcept;
+    u64 GetImmediateU64() const noexcept;
+    IR::Cond GetImmediateCond() const noexcept;
+    IR::AccType GetImmediateAccType() const noexcept;
+
+    /// Is this value currently in a GPR?
+    bool IsInGpr(RegAlloc& reg_alloc) const noexcept;
+    bool IsInXmm(RegAlloc& reg_alloc) const noexcept;
+    bool IsInMemory(RegAlloc& reg_alloc) const noexcept;
+private:
+    friend class RegAlloc;
+    explicit Argument() {}
+
+//data
+    IR::Value value; //8
+    bool allocated = false; //1
+};
+
+class RegAlloc final {
+public:
+    using ArgumentInfo = std::array<Argument, IR::max_arg_count>;
+    RegAlloc() noexcept = default;
+    void Reset(std::bitset<32> new_gpr_order, std::bitset<32> new_xmm_order, std::bitset<32> new_pinned_gprs = {}) noexcept;
+
+    ArgumentInfo GetArgumentInfo(const IR::Inst* inst) noexcept;
+    void RegisterPseudoOperation(const IR::Inst* inst) noexcept;
+    inline bool IsValueLive(const IR::Inst* inst) const noexcept {
+        return !!ValueLocation(inst);
+    }
+    /// Where a value is now, without using it (EDEN_JIT_VERIFY_UPPERZERO reads an aliased value).
+    [[nodiscard]] std::optional<HostLoc> LocationOf(const IR::Inst* inst) const noexcept {
+        return ValueLocation(inst);
+    }
+    inline Xbyak::Reg64 UseGpr(BlockOfCode& code, Argument& arg) {
+        ASSERT(!arg.allocated);
+        arg.allocated = true;
+        return HostLocToReg64(UseImpl(code, arg.value, gpr_order));
+    }
+    inline Xbyak::Xmm UseXmm(BlockOfCode& code, Argument& arg) {
+        ASSERT(!arg.allocated);
+        arg.allocated = true;
+        return HostLocToXmm(UseImpl(code, arg.value, xmm_order));
+    }
+    inline OpArg UseOpArg(BlockOfCode& code, Argument& arg) {
+        return UseGpr(code, arg);
+    }
+    inline void Use(BlockOfCode& code, Argument& arg, const HostLoc host_loc) {
+        ASSERT(!arg.allocated);
+        arg.allocated = true;
+        UseImpl(code, arg.value, BuildRegSet({host_loc}));
+    }
+
+    Xbyak::Reg64 UseScratchGpr(BlockOfCode& code, Argument& arg);
+    Xbyak::Xmm UseScratchXmm(BlockOfCode& code, Argument& arg);
+    void UseScratch(BlockOfCode& code, Argument& arg, HostLoc host_loc);
+
+    void DefineValue(BlockOfCode& code, IR::Inst* inst, const Xbyak::Reg& reg);
+    void DefineValue(BlockOfCode& code, IR::Inst* inst, Argument& arg);
+    void DefinePinnedValue(IR::Inst* inst, const Xbyak::Reg64& reg) noexcept;
+    void PreparePinnedWrite(BlockOfCode& code, const Xbyak::Reg64& reg);
+
+    void Release(const Xbyak::Reg& reg) noexcept;
+
+    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code) {
+        return HostLocToReg64(ScratchImpl(code, gpr_order));
+    }
+    inline Xbyak::Reg64 ScratchGpr(BlockOfCode& code, const HostLoc desired_location) {
+        return HostLocToReg64(ScratchImpl(code, BuildRegSet({desired_location})));
+    }
+    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code) {
+        return HostLocToXmm(ScratchImpl(code, xmm_order));
+    }
+    inline Xbyak::Xmm ScratchXmm(BlockOfCode& code, HostLoc desired_location) {
+        return HostLocToXmm(ScratchImpl(code, BuildRegSet({desired_location})));
+    }
+
+    void HostCall(
+        BlockOfCode& code,
+        IR::Inst* result_def = nullptr,
+        const std::optional<Argument::copyable_reference> arg0 = {},
+        const std::optional<Argument::copyable_reference> arg1 = {},
+        const std::optional<Argument::copyable_reference> arg2 = {},
+        const std::optional<Argument::copyable_reference> arg3 = {}
+    );
+
+    // TODO: Values in host flags
+    void AllocStackSpace(BlockOfCode& code, const size_t stack_space) noexcept;
+    void ReleaseStackSpace(BlockOfCode& code, const size_t stack_space) noexcept;
+
+    inline void EndOfAllocScope() noexcept {
+        // Release only locations touched during this IR instruction instead of scanning all 102 slots.
+        u64 lo = dirty_lo;
+        dirty_lo = 0;
+        while (lo) {
+            const size_t idx = std::countr_zero(lo);
+            lo &= lo - 1;
+            if (!hostloc_info[idx].IsReleased())
+                hostloc_info[idx].ReleaseAll();
+            SetOccupied(idx, !hostloc_info[idx].values.empty());
+        }
+        u64 hi = dirty_hi;
+        dirty_hi = 0;
+        while (hi) {
+            const size_t idx = 64 + std::countr_zero(hi);
+            hi &= hi - 1;
+            if (!hostloc_info[idx].IsReleased())
+                hostloc_info[idx].ReleaseAll();
+            SetOccupied(idx, !hostloc_info[idx].values.empty());
+        }
+        DEBUG_ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& h) noexcept { return h.IsReleased(); }));
+    }
+    inline void AssertNoMoreUses() noexcept {
+        ASSERT((occupied_lo | occupied_hi) == 0);
+        DEBUG_ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& i) noexcept { return i.IsEmpty(); }));
+    }
+#ifndef NDEBUG
+    inline void EmitVerboseDebuggingOutput(BlockOfCode& code) noexcept {
+        for (size_t i = 0; i < hostloc_info.size(); i++)
+            hostloc_info[i].EmitVerboseDebuggingOutput(code, i);
+    }
+#endif
+private:
+    friend struct Argument;
+
+    HostLoc SelectARegister(std::bitset<32> desired_locations) const noexcept;
+    std::optional<HostLoc> ValueLocation(const IR::Inst* value) const noexcept;
+    HostLoc UseImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);
+    HostLoc UseScratchImpl(BlockOfCode& code, IR::Value use_value, std::bitset<32> desired_locations);
+    HostLoc ScratchImpl(BlockOfCode& code, std::bitset<32> desired_locations);
+    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, HostLoc host_loc);
+    void DefineValueImpl(BlockOfCode& code, IR::Inst* def_inst, const IR::Value& use_inst);
+
+    HostLoc LoadImmediate(BlockOfCode& code, IR::Value imm, HostLoc host_loc) noexcept;
+    void Move(BlockOfCode& code, HostLoc to, HostLoc from);
+    void CopyToScratch(BlockOfCode& code, size_t bit_width, HostLoc to, HostLoc from) noexcept;
+    void Exchange(BlockOfCode& code, HostLoc a, HostLoc b);
+    void MoveOutOfTheWay(BlockOfCode& code, HostLoc reg);
+
+    void SpillRegister(BlockOfCode& code, HostLoc loc);
+    HostLoc FindFreeSpill(bool is_xmm) const noexcept;
+
+    inline HostLocInfo& LocInfo(const HostLoc loc) noexcept {
+        DEBUG_ASSERT(loc != HostLoc::RSP && loc != ABI_JIT_PTR);
+        return hostloc_info[size_t(loc)];
+    }
+    inline const HostLocInfo& LocInfo(const HostLoc loc) const noexcept {
+        DEBUG_ASSERT(loc != HostLoc::RSP && loc != ABI_JIT_PTR);
+        return hostloc_info[size_t(loc)];
+    }
+
+    void EmitMove(BlockOfCode& code, const size_t bit_width, const HostLoc to, const HostLoc from) noexcept;
+    void EmitExchange(BlockOfCode& code, const HostLoc a, const HostLoc b) noexcept;
+
+    inline void MarkDirty(size_t idx) noexcept {
+        if (idx < 64) {
+            dirty_lo |= u64(1) << idx;
+        } else {
+            dirty_hi |= u64(1) << (idx - 64);
+        }
+    }
+    inline void MarkDirty(HostLoc loc) noexcept {
+        MarkDirty(size_t(loc));
+    }
+    inline void SetOccupied(size_t idx, bool occ) noexcept {
+        if (idx < 64) {
+            const u64 bit = u64(1) << idx;
+            occupied_lo = occ ? (occupied_lo | bit) : (occupied_lo & ~bit);
+        } else {
+            const u64 bit = u64(1) << (idx - 64);
+            occupied_hi = occ ? (occupied_hi | bit) : (occupied_hi & ~bit);
+        }
+    }
+    inline void SetOccupied(HostLoc loc, bool occ) noexcept {
+        SetOccupied(size_t(loc), occ);
+    }
+
+//data
+    static_assert(NonSpillHostLocCount + SpillCount <= 128);
+    alignas(64) std::array<HostLocInfo, NonSpillHostLocCount + SpillCount> hostloc_info;
+    std::bitset<32> gpr_order;
+    std::bitset<32> xmm_order;
+    std::bitset<32> pinned_gprs;
+    size_t reserved_stack_space = 0;
+    u64 dirty_lo = 0;
+    u64 dirty_hi = 0;
+    u64 occupied_lo = 0;
+    u64 occupied_hi = 0;
+    mutable u32 touched_regs = 0;
+    bool in_host_call = false;
+};
+
+}  // namespace Dynarmic::Backend::X64

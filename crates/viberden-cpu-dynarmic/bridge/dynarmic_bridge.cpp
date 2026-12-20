@@ -61,6 +61,9 @@
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/interface/halt_reason.h"
 #include "dynarmic/interface/optimization_flags.h"
+#ifdef VIBERDEN_DYNARMIC_FAST
+#include "dynarmic/common/jit_opt_off.h"
+#endif
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -78,8 +81,20 @@
 
 namespace {
 
+#ifdef VIBERDEN_DYNARMIC_FAST
+constexpr uint32_t kImageKind = VIBERDEN_IMAGE_FAST;
+constexpr const char* kImageBuildId = "dynarmic-fast/" VIBERDEN_BRIDGE_CXX_COMPILER;
+constexpr uint64_t kSupportedJitOffMask =
+    (1ULL << (5u + static_cast<unsigned>(Dynarmic::JitOpt::Count))) - 1ULL;
+constexpr uint32_t kSupportedConfigFlags = VIBERDEN_CFG_ALL_KNOWN;
+#else
+constexpr uint32_t kImageKind = VIBERDEN_IMAGE_BASE;
+constexpr const char* kImageBuildId = "dynarmic-base/" VIBERDEN_BRIDGE_CXX_COMPILER;
 constexpr uint64_t kSupportedJitOffMask = 0x1FULL;
-constexpr uint32_t kBaseSupportedConfigFlags =
+constexpr uint32_t kSupportedConfigFlags =
+    VIBERDEN_CFG_ALL_KNOWN & ~VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS;
+#endif
+constexpr uint32_t kA32SupportedConfigFlags =
     VIBERDEN_CFG_ALL_KNOWN & ~VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS;
 
 constexpr uint8_t kPriorityPanic = 6;
@@ -912,7 +927,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out_in
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->abi_version = VIBERDEN_DYNARMIC_ABI_VERSION;
     out_info->struct_size = sizeof(ViberdenDynarmicAbiInfo);
-    out_info->image_kind = VIBERDEN_IMAGE_BASE;
+    out_info->image_kind = kImageKind;
     out_info->backend_arch = VIBERDEN_ARCH_X86_64;
     out_info->config_struct_size = sizeof(ViberdenCpuConfig);
     out_info->callbacks_struct_size = sizeof(ViberdenDynarmicCallbacks);
@@ -923,12 +938,12 @@ VIBERDEN_API uint32_t viberden_dynarmic_abi_info(ViberdenDynarmicAbiInfo* out_in
     out_info->supported_jit_off_mask = kSupportedJitOffMask;
     out_info->supported_host_feature_mask = Dynarmic::Backend::X64::BlockOfCode::SupportedHostFeatureMask();
 
-    const char* id = "dynarmic-base/" VIBERDEN_BRIDGE_CXX_COMPILER;
+    const char* id = kImageBuildId;
     const size_t len = std::strlen(id);
     const size_t copy_len = len < (sizeof(out_info->build_id) - 1) ? len : (sizeof(out_info->build_id) - 1);
     std::memcpy(out_info->build_id, id, copy_len);
 
-    out_info->supported_config_flags = kBaseSupportedConfigFlags;
+    out_info->supported_config_flags = kSupportedConfigFlags;
     out_info->_reserved = 0;
     return VIBERDEN_STATUS_OK;
 }
@@ -952,6 +967,11 @@ VIBERDEN_API int32_t viberden_dynarmic_opt_bit_by_name(const char* name) {
     if (std::strcmp(name, "misc_ir") == 0) {
         return 4;
     }
+#ifdef VIBERDEN_DYNARMIC_FAST
+    if (const int idx = Dynarmic::JitOptBitIndexByName(name); idx >= 0) {
+        return 5 + idx;
+    }
+#endif
     return -1;
 }
 
@@ -1037,7 +1057,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
     if (config->address_space_bits < 12u || config->address_space_bits > 48u) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
-    if ((config->config_flags & ~kBaseSupportedConfigFlags) != 0) {
+    if ((config->config_flags & ~kSupportedConfigFlags) != 0) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }
     if ((config->config_flags & VIBERDEN_CFG_HOOK_DATA_CACHE_OPS) != 0 &&
@@ -1076,13 +1096,18 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
         uc.hook_hint_instructions = (config->config_flags & VIBERDEN_CFG_HOOK_HINT_INSTRUCTIONS) != 0;
         uc.enable_pauth_returns = (config->config_flags & VIBERDEN_CFG_ENABLE_PAUTH_RETURNS) != 0;
         uc.define_unpredictable_behaviour = (config->config_flags & VIBERDEN_CFG_DEFINE_UNPREDICTABLE_BEHAVIOUR) != 0;
-        uc.unsafe_optimizations = false;
+        const bool allow_unsafe = (config->config_flags & VIBERDEN_CFG_ALLOW_UNSAFE_OPTIMIZATIONS) != 0;
+        uc.unsafe_optimizations = allow_unsafe;
         uc.enable_regalloc_branch_guard = (config->config_flags & VIBERDEN_CFG_ENABLE_REGALLOC_BRANCH_GUARD) != 0;
         uc.host_feature_mask = config->host_feature_mask;
 
+#ifdef VIBERDEN_DYNARMIC_FAST
+        Dynarmic::SetJitOptOffMask(static_cast<uint32_t>(config->cpu_jit_off_mask >> 5));
+#endif
+
         if (config->fastmem_arena_ptr != nullptr) {
             uc.fastmem_pointer = reinterpret_cast<std::uintptr_t>(config->fastmem_arena_ptr);
-            uc.fastmem_address_space_bits = config->fastmem_address_space_bits;
+            uc.fastmem_address_space_bits = allow_unsafe ? 64u : config->fastmem_address_space_bits;
             uc.fastmem_exclusive_access = (config->config_flags & VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS) != 0;
             ConfigureFastmemFaultPolicy(uc, config);
         }
@@ -1105,6 +1130,10 @@ VIBERDEN_API uint32_t viberden_dynarmic_create(
             }
             if ((config->cpu_jit_off_mask & (1ULL << 4)) != 0) {
                 opts &= ~Dynarmic::OptimizationFlag::MiscIROpt;
+            }
+            if (allow_unsafe) {
+                opts |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA;
+                opts |= Dynarmic::OptimizationFlag::Unsafe_IgnoreGlobalMonitor;
             }
             uc.optimizations = opts;
         }
@@ -2108,7 +2137,7 @@ VIBERDEN_API uint32_t viberden_dynarmic_a32_create(
         VIBERDEN_CFG_HOOK_DATA_CACHE_OPS |
         VIBERDEN_CFG_ENABLE_PAUTH_RETURNS |
         VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS;
-    if ((config->config_flags & ~kBaseSupportedConfigFlags) != 0 ||
+    if ((config->config_flags & ~kA32SupportedConfigFlags) != 0 ||
         (config->config_flags & kA32ForbiddenConfigFlags) != 0) {
         return VIBERDEN_STATUS_INVALID_CONFIG;
     }

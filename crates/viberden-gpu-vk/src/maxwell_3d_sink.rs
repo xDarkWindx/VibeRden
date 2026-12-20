@@ -7501,7 +7501,7 @@ impl CachedBindlessHeapState {
                                 if let Ok(slot) = u32::try_from(idx) {
                                     changed_tics.push((slot, new_w));
                                 }
-                                if changed_tics.len() > 64 {
+                                if changed_tics.len() > 512 {
                                     can_patch = false;
                                     break;
                                 }
@@ -7557,7 +7557,7 @@ impl CachedBindlessHeapState {
                                 if let Ok(slot) = u32::try_from(idx) {
                                     changed_tscs.push((slot, new_w));
                                 }
-                                if changed_tscs.len() > 64 {
+                                if changed_tscs.len() > 512 {
                                     can_patch = false;
                                     break;
                                 }
@@ -7604,7 +7604,7 @@ impl CachedBindlessHeapState {
                                 if !changed_tics.iter().any(|&(cs, _)| cs == slot) {
                                     changed_tics.push((slot, words));
                                 }
-                                if changed_tics.len() > 64 {
+                                if changed_tics.len() > 512 {
                                     return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                                 }
                                 invalidated_watch_indices.push(w_idx);
@@ -7645,7 +7645,7 @@ impl CachedBindlessHeapState {
                             if !changed_tics.iter().any(|&(cs, _)| cs == s) {
                                 changed_tics.push((s, words));
                             }
-                            if changed_tics.len() > 64 {
+                            if changed_tics.len() > 512 {
                                 return HeapCacheOutcome::Miss(HeapMissReason::Watch);
                             }
                             *slot = u32::MAX;
@@ -7716,7 +7716,7 @@ impl CachedBindlessHeapState {
                         cur_tic_words.get(usize::try_from(old.slot).unwrap_or(usize::MAX))
                     {
                         changed_tics.push((old.slot, words));
-                        if changed_tics.len() > 64 {
+                        if changed_tics.len() > 512 {
                             evicted_ok = false;
                             break;
                         }
@@ -8074,6 +8074,26 @@ impl DirtySsboIndex {
             let r_end = r_start.saturating_add(r.dirty_len);
             va < r_end && r_start < end
         })
+    }
+
+    fn sole_overlapping_record(&self, va: u64, len: u64) -> Option<(u64, u64, u64, u64)> {
+        if len == 0 || self.count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let end = va.saturating_add(len);
+        let guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut found: Option<(u64, u64, u64, u64)> = None;
+        for r in guard.iter() {
+            let r_start = r.entry_base.saturating_add(r.dirty_offset);
+            let r_end = r_start.saturating_add(r.dirty_len);
+            if va < r_end && r_start < end {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((r.entry_base, r.dirty_offset, r.dirty_len, r.content_id));
+            }
+        }
+        found
     }
 
     fn overlaps_phys(&self, phys_ranges: &[(u64, u64)]) -> bool {
@@ -11115,7 +11135,7 @@ impl VkMaxwell3dSink {
     fn ensure_worker(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
         if self.worker.is_none() {
             self.texture_cache.on_worker_reset();
-            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(128);
+            let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(4096);
             let cfg = self.config.clone();
             #[cfg(test)]
             let allow_d24_unorm_s8 = self.allow_d24_unorm_s8;
@@ -11766,7 +11786,9 @@ fn fetch_stage_cbufs_with_counter(
 const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
 const GEOM_CACHE_MAX_ENTRIES: usize = 8192;
 const GEOM_CACHE_MAX_SINGLE_BYTES: u64 = 64 * 1024 * 1024;
-const GEOM_VOLATILE_STRIKE_LIMIT: u8 = 2;
+const GEOM_VOLATILE_MAX_BYTES: usize = 16 * 1024;
+const GEOM_VOLATILE_STRIKE_LIMIT: u8 = 8;
+const GEOM_VOLATILE_EXPIRE_CALLS: u64 = 200_000;
 
 /// Fast FNV-1a sample hash over length + start/middle/end windows (<=192 bytes inspected) used
 /// to distinguish static geometry buffers from dynamic per-frame streaming buffers before
@@ -11786,6 +11808,16 @@ fn fast_geom_sample_hash(bytes: &[u8]) -> u64 {
         let mid = bytes.len() / 2 - 32;
         mix(&mut h, &bytes[mid..mid + 64]);
         mix(&mut h, &bytes[bytes.len() - 64..]);
+    }
+    h
+}
+
+fn fast_geom_prefix_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let take = bytes.len().min(64);
+    for &b in &bytes[..take] {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
 }
@@ -11836,10 +11868,15 @@ struct GeomBufferEntry {
 struct GeomBufferCache {
     entries: BTreeMap<u64, GeomBufferEntry>,
     dirty_ssbos: Arc<DirtySsboIndex>,
-    /// Maps `gpu_va -> (max_seen_len, sample_hash, region_write_epoch)` for content-verified
-    /// 2-hit admission so dynamic streaming ring buffers never allocate persistent `VkBuffer`s.
-    seen_vas: HashMap<u64, (u64, u64, u64)>,
-    volatile_vas: HashSet<u64>,
+    /// Maps `gpu_va -> (max_seen_len, sample_hash, prefix_hash, region_write_epoch)` for
+    /// content-verified 2-hit admission so dynamic streaming ring buffers never allocate
+    /// persistent `VkBuffer`s, while shared static mesh VBs/IBs drawn with varying sub-mesh
+    /// lengths promote cleanly instead of getting blacklisted as volatile.
+    seen_vas: HashMap<u64, (u64, u64, u64, u64)>,
+    /// Short-lived streaming-inline bypass (`gpu_va -> expire_seq`) for tiny (`<= 16 KiB`)
+    /// immediate-mode buffers overwritten before every single draw with zero clean hits in
+    /// between. Expires automatically so reused memory pools re-promote to resident GPU buffers.
+    volatile_vas: HashMap<u64, u64>,
     total_bytes: u64,
     budget: CacheBudget,
     seq: u64,
@@ -11853,7 +11890,7 @@ impl Default for GeomBufferCache {
             entries: BTreeMap::new(),
             dirty_ssbos: Arc::new(DirtySsboIndex::default()),
             seen_vas: HashMap::new(),
-            volatile_vas: HashSet::new(),
+            volatile_vas: HashMap::new(),
             total_bytes: 0,
             budget: CacheBudget::buffers_from_device_local(0),
             seq: 0,
@@ -11866,6 +11903,12 @@ impl Default for GeomBufferCache {
 impl GeomBufferCache {
     fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         std::mem::take(&mut self.pending_updates)
+    }
+
+    fn is_volatile(&self, gpu_va: u64) -> bool {
+        self.volatile_vas
+            .get(&gpu_va)
+            .is_some_and(|&expire_seq| self.seq < expire_seq)
     }
 
     fn alloc_content_id(&mut self) -> u64 {
@@ -11948,6 +11991,9 @@ impl GeomBufferCache {
             let same_map =
                 entry.gmmu_mapping_gen == cur_gmmu && entry.host_mapping_epoch == cur_host;
             let mut valid = same_map && entry.global_write_epoch == cur_global;
+            if valid {
+                entry.volatile_strikes = 0;
+            }
             if !valid && same_map {
                 let cur_reg = bus
                     .region_write_epoch_for_gpu_range(
@@ -11957,6 +12003,7 @@ impl GeomBufferCache {
                     .unwrap_or(cur_global);
                 if cur_reg == entry.region_write_epoch {
                     entry.global_write_epoch = cur_global;
+                    entry.volatile_strikes = 0;
                     valid = true;
                 } else if !entry.page_stamps.is_empty() {
                     let mut dirty_pages = Vec::new();
@@ -11964,41 +12011,157 @@ impl GeomBufferCache {
                         if dirty_pages.is_empty() {
                             entry.global_write_epoch = cur_global;
                             entry.region_write_epoch = cur_reg;
+                            entry.volatile_strikes = 0;
                             valid = true;
                         } else {
                             entry.volatile_strikes = entry.volatile_strikes.saturating_add(1);
-                            if entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT {
+                            if entry.byte_len <= GEOM_VOLATILE_MAX_BYTES
+                                && entry.volatile_strikes >= GEOM_VOLATILE_STRIKE_LIMIT
+                            {
                                 evict_volatile = true;
                             } else {
-                                let refreshed = read_bounded_gpu_buffer(
-                                    GpuVAddr::new(entry_base),
-                                    entry_len_u64,
-                                    bus,
-                                )?;
-                                let new_stamps = bus
-                                    .arm_ro_gpu_range(
-                                        GpuVAddr::new(entry_base),
-                                        ByteLen::new(entry_len_u64),
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_default();
-                                let new_global = bus.global_write_epoch().unwrap_or(cur_global);
-                                let new_reg = bus
-                                    .region_write_epoch_for_gpu_range(
-                                        GpuVAddr::new(entry_base),
-                                        ByteLen::new(entry_len_u64),
-                                    )
-                                    .unwrap_or(new_global);
-                                self.pending_updates.push(ResidentSsboUpdate::Patch {
-                                    content_id: entry.content_id,
-                                    patches: vec![(0, refreshed)],
-                                });
-                                entry.page_stamps = new_stamps;
-                                entry.global_write_epoch = new_global;
-                                entry.region_write_epoch = new_reg;
-                                entry.max_index_cache.clear();
-                                valid = true;
+                                // Incremental dirty-page patch (matching `SsboContentCache`):
+                                // only re-read and re-arm the modified 4 KiB pages when <=50%
+                                // of pages changed, keeping large or shared-page VBs resident.
+                                let base = GpuVAddr::new(entry_base);
+                                let full_len_bl = ByteLen::new(entry_len_u64);
+                                let mut patched = false;
+                                if dirty_pages.len().saturating_mul(2) <= entry.page_stamps.len() {
+                                    let mut phys_runs = Vec::new();
+                                    if bus
+                                        .resolve_gpu_physical_ranges(
+                                            base,
+                                            full_len_bl,
+                                            &mut phys_runs,
+                                        )
+                                        .is_ok()
+                                        && !phys_runs.is_empty()
+                                    {
+                                        dirty_pages.sort_unstable();
+                                        let mut spans: Vec<(usize, usize)> = Vec::new();
+                                        let mut va_off: u64 = 0;
+                                        for (paddr, run_len) in phys_runs {
+                                            let mut rem = run_len;
+                                            let mut cur_pa = paddr;
+                                            while rem > 0 {
+                                                let page_end_rem =
+                                                    0x1000u64.wrapping_sub(cur_pa & 0xFFF);
+                                                let step = rem.min(page_end_rem);
+                                                let page = PageIndex::new(cur_pa >> 12);
+                                                if dirty_pages.binary_search(&page).is_ok()
+                                                    && let (Ok(s), Ok(e)) = (
+                                                        usize::try_from(va_off),
+                                                        usize::try_from(
+                                                            va_off.saturating_add(step),
+                                                        ),
+                                                    )
+                                                {
+                                                    if let Some(last) = spans.last_mut()
+                                                        && last.1 == s
+                                                    {
+                                                        last.1 = e;
+                                                    } else {
+                                                        spans.push((s, e));
+                                                    }
+                                                }
+                                                va_off = va_off.saturating_add(step);
+                                                cur_pa = cur_pa.saturating_add(step);
+                                                rem = rem.saturating_sub(step);
+                                            }
+                                        }
+                                        if !spans.is_empty() {
+                                            let mut ok = true;
+                                            let mut new_stamps: Vec<(PageIndex, ContentEpoch)> =
+                                                Vec::new();
+                                            for &(s, e) in &spans {
+                                                let span_va = GpuVAddr::new(
+                                                    entry_base.saturating_add(s as u64),
+                                                );
+                                                let span_len = ByteLen::new((e - s) as u64);
+                                                match bus.arm_ro_gpu_range(span_va, span_len) {
+                                                    Ok(Some(st)) => {
+                                                        new_stamps.extend_from_slice(&st);
+                                                    }
+                                                    _ => {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            let mut patches: Vec<(u64, Vec<u8>)> =
+                                                Vec::with_capacity(spans.len());
+                                            if ok {
+                                                for &(s, e) in &spans {
+                                                    let span_va = GpuVAddr::new(
+                                                        entry_base.saturating_add(s as u64),
+                                                    );
+                                                    let mut patch_buf =
+                                                        vec![0u8; e.saturating_sub(s)];
+                                                    if bus.read_gpu(span_va, &mut patch_buf).is_err()
+                                                    {
+                                                        ok = false;
+                                                        break;
+                                                    }
+                                                    patches.push((s as u64, patch_buf));
+                                                }
+                                            }
+                                            if ok {
+                                                for (pg, ep) in new_stamps {
+                                                    if let Ok(idx) = entry
+                                                        .page_stamps
+                                                        .binary_search_by_key(&pg, |&(p, _)| p)
+                                                    {
+                                                        entry.page_stamps[idx] = (pg, ep);
+                                                    }
+                                                }
+                                                let new_global =
+                                                    bus.global_write_epoch().unwrap_or(cur_global);
+                                                let new_reg = bus
+                                                    .region_write_epoch_for_gpu_range(
+                                                        base,
+                                                        full_len_bl,
+                                                    )
+                                                    .unwrap_or(new_global);
+                                                if !patches.is_empty() {
+                                                    self.pending_updates.push(
+                                                        ResidentSsboUpdate::Patch {
+                                                            content_id: entry.content_id,
+                                                            patches,
+                                                        },
+                                                    );
+                                                }
+                                                entry.global_write_epoch = new_global;
+                                                entry.region_write_epoch = new_reg;
+                                                entry.max_index_cache.clear();
+                                                patched = true;
+                                                valid = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if !patched {
+                                    let new_stamps = bus
+                                        .arm_ro_gpu_range(base, full_len_bl)
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
+                                    let refreshed =
+                                        read_bounded_gpu_buffer(base, entry_len_u64, bus)?;
+                                    let new_global =
+                                        bus.global_write_epoch().unwrap_or(cur_global);
+                                    let new_reg = bus
+                                        .region_write_epoch_for_gpu_range(base, full_len_bl)
+                                        .unwrap_or(new_global);
+                                    self.pending_updates.push(ResidentSsboUpdate::Patch {
+                                        content_id: entry.content_id,
+                                        patches: vec![(0, refreshed)],
+                                    });
+                                    entry.page_stamps = new_stamps;
+                                    entry.global_write_epoch = new_global;
+                                    entry.region_write_epoch = new_reg;
+                                    entry.max_index_cache.clear();
+                                    valid = true;
+                                }
                             }
                         }
                     } else {
@@ -12033,7 +12196,7 @@ impl GeomBufferCache {
                         } else {
                             None
                         };
-                        if entry.max_index_cache.len() < 128 {
+                        if entry.max_index_cache.len() < 16_384 {
                             entry.max_index_cache.insert(cache_key, val);
                         }
                         val
@@ -12058,8 +12221,9 @@ impl GeomBufferCache {
                 if self.volatile_vas.len() >= 65_536 {
                     self.volatile_vas.clear();
                 }
-                self.volatile_vas.insert(entry_base);
-                self.volatile_vas.insert(gpu_va);
+                let expire = seq.saturating_add(GEOM_VOLATILE_EXPIRE_CALLS);
+                self.volatile_vas.insert(entry_base, expire);
+                self.volatile_vas.insert(gpu_va, expire);
             }
         }
         Ok(None)
@@ -12081,7 +12245,7 @@ impl GeomBufferCache {
         if gpu_va == 0
             || len == 0
             || len > GEOM_CACHE_MAX_SINGLE_BYTES
-            || self.volatile_vas.contains(&gpu_va)
+            || self.is_volatile(gpu_va)
         {
             return Ok(Err(buf));
         }
@@ -12095,33 +12259,49 @@ impl GeomBufferCache {
             .region_write_epoch_for_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(len))
             .unwrap_or(cur_global);
         let hash = fast_geom_sample_hash(&buf);
+        let prefix_hash = fast_geom_prefix_hash(&buf);
 
-        // If an existing smaller entry lives at exact `gpu_va`, only grow it if seen twice at
-        // the new larger size with identical content, avoiding repeated arena growth reallocs.
-        if let Some(&(prev_len, prev_hash, prev_reg)) = self.seen_vas.get(&gpu_va) {
-            if len > prev_len {
-                self.seen_vas.insert(gpu_va, (len, hash, cur_reg));
-                return Ok(Err(buf));
-            }
-            if len == prev_len && (cur_reg == prev_reg || hash == prev_hash) {
+        // If an existing resident entry lives at exact `gpu_va` with a smaller `byte_len`, grow
+        // it directly to `len` so multi-submesh VBs/IBs promote once and hit forever.
+        let mut promote_buf = buf;
+        let can_grow_existing = self.entries.get(&gpu_va).is_some_and(|old| {
+            u64::try_from(old.byte_len).unwrap_or(0) < len
+                && old.gmmu_mapping_gen == cur_gmmu
+                && old.host_mapping_epoch == cur_host
+        });
+        if !can_grow_existing {
+            if let Some(&(prev_len, _prev_hash, _prev_prefix, prev_reg)) = self.seen_vas.get(&gpu_va)
+            {
+                // Observed twice at `gpu_va`: promote to a resident GPU buffer (even if content
+                // changed once, e.g. per-frame CPU-skinned meshes or arena reuse after loading).
+                // Only tiny immediate-mode streaming buffers overwritten on every draw with zero
+                // clean hits between writes will later graduate to short-lived `volatile_vas`.
                 self.seen_vas.remove(&gpu_va);
-            } else {
-                // Content or size changed at this VA: dynamic streaming buffer.
-                self.seen_vas.remove(&gpu_va);
-                if self.volatile_vas.len() >= 65_536 {
-                    self.volatile_vas.clear();
+                if cur_reg == prev_reg
+                    && prev_len > len
+                    && let Ok(wider) = read_bounded_gpu_buffer(GpuVAddr::new(gpu_va), prev_len, bus)
+                    && u64::try_from(wider.len()).unwrap_or(0) >= len
+                {
+                    promote_buf = wider;
                 }
-                self.volatile_vas.insert(gpu_va);
-                return Ok(Err(buf));
+            } else {
+                if self.seen_vas.len() >= 32_768 {
+                    self.seen_vas.clear();
+                }
+                self.seen_vas.insert(gpu_va, (len, hash, prefix_hash, cur_reg));
+                return Ok(Err(promote_buf));
             }
         } else {
-            if self.seen_vas.len() >= 32_768 {
-                self.seen_vas.clear();
-            }
-            self.seen_vas.insert(gpu_va, (len, hash, cur_reg));
-            return Ok(Err(buf));
+            self.seen_vas.remove(&gpu_va);
         }
 
+        let promote_len = u64::try_from(promote_buf.len()).unwrap_or(len);
+        let promote_reg = if promote_len != len {
+            bus.region_write_epoch_for_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(promote_len))
+                .unwrap_or(cur_reg)
+        } else {
+            cur_reg
+        };
         if let Some(old) = self.entries.remove(&gpu_va) {
             self.total_bytes = self
                 .total_bytes
@@ -12131,7 +12311,7 @@ impl GeomBufferCache {
             });
         }
         let page_stamps = bus
-            .arm_ro_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(len))
+            .arm_ro_gpu_range(GpuVAddr::new(gpu_va), ByteLen::new(promote_len))
             .ok()
             .flatten()
             .unwrap_or_default();
@@ -12144,20 +12324,20 @@ impl GeomBufferCache {
             max_index_cache.insert((start_byte, slice_bytes, fmt_b, restart), val);
         }
         let content_id = self.alloc_content_id();
-        let byte_len = buf.len();
+        let byte_len = promote_buf.len();
         self.pending_updates.push(ResidentSsboUpdate::Upload {
             content_id,
-            bytes: Arc::new(buf),
+            bytes: Arc::new(promote_buf),
             host_cached: false,
         });
-        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.total_bytes = self.total_bytes.saturating_add(promote_len);
         self.entries.insert(
             gpu_va,
             GeomBufferEntry {
                 byte_len,
                 content_id,
                 global_write_epoch: cur_global,
-                region_write_epoch: cur_reg,
+                region_write_epoch: promote_reg,
                 gmmu_mapping_gen: cur_gmmu,
                 host_mapping_epoch: cur_host,
                 page_stamps,
@@ -12265,6 +12445,87 @@ impl SsboContentCache {
         if let Some(entry) = self.entries.get_mut(&entry_base) {
             entry.gpu_dirty = false;
         }
+    }
+
+    /// Binds a compute-written GPU-dirty resident SSBO directly as a `DEVICE_LOCAL` vertex buffer
+    /// (avoiding a synchronous `vkWaitSemaphores` readback to CPU RAM and re-upload) whenever the
+    /// resident SSBO buffer covers `[gpu_va .. gpu_va + len)` and any non-dirty portion is clean.
+    pub(crate) fn try_bind_dirty_ssbo_as_vb(
+        &mut self,
+        gpu_va: u64,
+        len: u64,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Option<(u64, u64)> {
+        if gpu_va == 0 || len == 0 {
+            return None;
+        }
+        let (entry_base, dirty_off, dirty_len, content_id) =
+            self.dirty_ssbos.sole_overlapping_record(gpu_va, len)?;
+        let rel_off = gpu_va.checked_sub(entry_base)?;
+        let rel_end = rel_off.checked_add(len)?;
+        let cur_gmmu = bus.gmmu_mapping_generation()?;
+        let cur_host = bus.host_mapping_epoch();
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(&entry_base)?;
+        if entry.content_id != content_id
+            || entry.gmmu_mapping_gen != cur_gmmu
+            || entry.host_mapping_epoch != cur_host
+            || rel_end > u64::try_from(entry.byte_len).unwrap_or(0)
+        {
+            return None;
+        }
+        let dirty_end = dirty_off.saturating_add(dirty_len);
+        if rel_off >= dirty_off && rel_end <= dirty_end {
+            entry.last_used = seq;
+            return Some((content_id, rel_off));
+        }
+        let cur_reg = bus
+            .region_write_epoch_for_gpu_range(
+                GpuVAddr::new(entry_base),
+                ByteLen::new(u64::try_from(entry.byte_len).unwrap_or(0)),
+            )
+            .or_else(|| bus.global_write_epoch())?;
+        if cur_reg == entry.write_epoch {
+            entry.last_used = seq;
+            return Some((content_id, rel_off));
+        }
+        if entry.page_stamps.is_empty() {
+            return None;
+        }
+        let mut dp = Vec::new();
+        if !bus.find_dirty_gpu_pages(&entry.page_stamps, &mut dp) {
+            return None;
+        }
+        let range_has_no_dirty_page = |va: u64, sub_len: u64, bus: &dyn GpuMemoryBus| -> bool {
+            if sub_len == 0 {
+                return true;
+            }
+            let mut pr = Vec::new();
+            if bus
+                .resolve_gpu_physical_ranges(GpuVAddr::new(va), ByteLen::new(sub_len), &mut pr)
+                .is_err()
+            {
+                return false;
+            }
+            !pr.iter().any(|&(pa, rl)| {
+                if rl == 0 {
+                    return false;
+                }
+                let p0 = pa >> 12;
+                let p1 = pa.saturating_add(rl).saturating_sub(1) >> 12;
+                dp.iter().any(|p| p.get() >= p0 && p.get() <= p1)
+            })
+        };
+        let pre_len = dirty_off.saturating_sub(rel_off);
+        let suf_len = rel_end.saturating_sub(dirty_end);
+        if range_has_no_dirty_page(gpu_va, pre_len, bus)
+            && range_has_no_dirty_page(entry_base.saturating_add(dirty_end), suf_len, bus)
+        {
+            entry.last_used = seq;
+            return Some((content_id, rel_off));
+        }
+        None
     }
 
     /// Mirrors any bus-landed dirty SSBOs by clearing `gpu_dirty` so the next lookup refreshes
@@ -15726,6 +15987,7 @@ fn fetch_draw_vertex_buffers_cached(
     cmd: &Maxwell3dDrawSnapshot,
     vertex_end: u64,
     geom_cache: &mut GeomBufferCache,
+    ssbo_cache: &mut SsboContentCache,
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(Vec<(u32, Vec<u8>)>, Vec<(u32, u64, u64, u64)>), GpuExecError> {
@@ -15754,12 +16016,19 @@ fn fetch_draw_vertex_buffers_cached(
             // Vulkan rejects empty vertex buffers.
             .max(1);
         let len = needed.min(stream.range.len().get());
-        if allow_resident
-            && let Some((cid, rel_off, _)) =
+        if allow_resident {
+            if let Some((cid, rel_off)) =
+                ssbo_cache.try_bind_dirty_ssbo_as_vb(stream.gpu_va.get(), len, bus)
+            {
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                continue;
+            }
+            if let Some((cid, rel_off, _)) =
                 geom_cache.try_get_resident(stream.gpu_va.get(), len, None, bus)?
-        {
-            resident_vbs.push((stream_layout.binding, cid, rel_off, len));
-            continue;
+            {
+                resident_vbs.push((stream_layout.binding, cid, rel_off, len));
+                continue;
+            }
         }
         let data = read_bounded_gpu_buffer(stream.gpu_va, len, bus)?;
         if allow_resident {
@@ -15846,53 +16115,80 @@ fn resolve_worker_draw_kind_cached(
             vertex_end,
         ));
     }
-    let mut indices = read_bounded_gpu_buffer(ib.gpu_va, clamped_len, bus)?;
-    if ib.format_bytes == 1 {
-        indices = indices
-            .iter()
-            .flat_map(|&i| {
-                if restart && i == u8::MAX {
-                    u16::MAX
-                } else {
-                    u16::from(i)
-                }
-                .to_le_bytes()
-            })
-            .collect();
+    // For volatile streaming index rings (or uncacheable formats), read ONLY the drawn
+    // `[start_byte .. clamped_len]` slice and emit `first_index = 0` so draws deep into a
+    // per-frame streaming ring never copy dead prefix bytes before `ib.first`.
+    let can_cache_ib = allow_resident
+        && (ib.format_bytes == 2 || ib.format_bytes == 4)
+        && ib.count > 0
+        && needed <= clamped_len
+        && clamped_len <= GEOM_CACHE_MAX_SINGLE_BYTES
+        && !geom_cache.is_volatile(ib.gpu_va.get());
+    if !can_cache_ib {
+        let actual_slice_len = clamped_len.saturating_sub(start_byte);
+        let mut indices = if actual_slice_len > 0 {
+            let slice_va = GpuVAddr::new(ib.gpu_va.get().saturating_add(start_byte));
+            read_bounded_gpu_buffer(slice_va, actual_slice_len, bus)?
+        } else {
+            Vec::new()
+        };
+        if ib.format_bytes == 1 {
+            indices = indices
+                .iter()
+                .flat_map(|&i| {
+                    if restart && i == u8::MAX {
+                        u16::MAX
+                    } else {
+                        u16::from(i)
+                    }
+                    .to_le_bytes()
+                })
+                .collect();
+        }
+        let scan_len = u64::try_from(indices.len()).unwrap_or(0);
+        let max_idx = scan_max_index_slice(&indices, 0, scan_len, index_type, restart);
+        let vertex_end = vertex_end_from_max(max_idx);
+        return Ok((
+            WorkerDrawKind::Indexed {
+                indices,
+                index_type,
+                index_count: ib.count,
+                first_index: 0,
+                vertex_offset: cmd.base_vertex,
+            },
+            None,
+            Some(max_idx),
+            vertex_end,
+        ));
     }
+    let mut indices = read_bounded_gpu_buffer(ib.gpu_va, clamped_len, bus)?;
     let idx_size = index_type.byte_size();
     let scan_start = u64::from(ib.first).saturating_mul(idx_size);
     let scan_len = u64::from(ib.count).saturating_mul(idx_size);
     let max_idx = scan_max_index_slice(&indices, scan_start, scan_len, index_type, restart);
     let vertex_end = vertex_end_from_max(max_idx);
-    if allow_resident
-        && (ib.format_bytes == 2 || ib.format_bytes == 4)
-        && ib.count > 0
-        && needed <= clamped_len
-    {
-        match geom_cache.observe_inline(
-            ib.gpu_va.get(),
-            indices,
-            Some((start_byte, slice_bytes, index_type, restart, max_idx)),
-            bus,
-        )? {
-            Ok(cid) => {
-                return Ok((
-                    WorkerDrawKind::Indexed {
-                        indices: Vec::new(),
-                        index_type,
-                        index_count: ib.count,
-                        first_index: ib.first,
-                        vertex_offset: cmd.base_vertex,
-                    },
-                    Some((cid, start_byte, slice_bytes)),
-                    Some(max_idx),
-                    vertex_end,
-                ));
-            }
-            Err(inline_indices) => {
-                indices = inline_indices;
-            }
+    match geom_cache.observe_inline(
+        ib.gpu_va.get(),
+        indices,
+        Some((start_byte, slice_bytes, index_type, restart, max_idx)),
+        bus,
+    )? {
+        Ok(cid) => {
+            return Ok((
+                WorkerDrawKind::Indexed {
+                    indices: Vec::new(),
+                    index_type,
+                    index_count: ib.count,
+                    first_index: ib.first,
+                    vertex_offset: cmd.base_vertex,
+                },
+                Some((cid, start_byte, slice_bytes)),
+                Some(max_idx),
+                vertex_end,
+            ));
+        }
+        Err(inline_indices) => {
+            indices = inline_indices;
         }
     }
     Ok((
@@ -17811,6 +18107,7 @@ impl VkMaxwell3dSink {
             Some(&mut self.last_vk_error),
         )?;
 
+        let t_geom = Instant::now();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
             cmd,
@@ -17823,9 +18120,11 @@ impl VkMaxwell3dSink {
             cmd,
             vertex_end,
             &mut self.geom_buffer_cache,
+            &mut self.ssbo_content_cache,
             allow_resident_geom,
             bus,
         )?;
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_geom_ns, t_geom);
 
         let (mut rasterizer_state, depth_bias) = resolve_draw_rasterizer_and_bias(
             cmd,
@@ -17876,6 +18175,7 @@ impl VkMaxwell3dSink {
         rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
         rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
 
+        let t_rt_prep = Instant::now();
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
         let mut verify_pre_rt_pixels: Vec<Vec<u8>> = Vec::new();
         if is_verify && rt_keys.is_empty() {
@@ -18155,6 +18455,7 @@ impl VkMaxwell3dSink {
         let zeta_already_dirty = zeta_key_info
             .as_ref()
             .is_none_or(|(zk, ..)| snapshots.iter().any(|s| s.key == *zk && s.dirty_on_gpu));
+        Vk3dPerfAtomics::add_ns(&self.perf.draw_rt_ns, t_rt_prep);
         let has_any_resident_write =
             !rt_keys.is_empty() || zeta_key_info.is_some() || !writable_rsi_phys.is_empty();
         if !is_verify
@@ -18164,10 +18465,12 @@ impl VkMaxwell3dSink {
             && zeta_already_dirty
             && all_simgs_already_dirty
         {
+            let t_send = Instant::now();
             self.check_async_error()?;
             let send_res = self
                 .ensure_worker()?
                 .send(WorkerMsg::ResidentDrawAsync { req });
+            Vk3dPerfAtomics::add_ns(&self.perf.draw_send_ns, t_send);
             if send_res.is_err() {
                 self.last_vk_error = Some(String::from("vk_worker_disconnected"));
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));

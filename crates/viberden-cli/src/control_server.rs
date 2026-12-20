@@ -288,10 +288,15 @@ fn dispatch_screenshot(
             ),
         );
     };
-    let shot = match responder.capture() {
+    let mut shot = match responder.capture() {
         Ok(shot) => shot,
         Err(err) => return WireResponse::from_control_error(id, &err),
     };
+    // Switch VI primary display scanout is opaque; force alpha=0xFF so PNG screenshots match
+    // hardware display output even when a game clears swapchain alpha to 0.
+    for px in shot.rgba8.as_chunks_mut::<4>().0 {
+        px[3] = 0xFF;
+    }
     match crate::screenshot_png::encode_rgba8_to_png_base64(shot.width, shot.height, &shot.rgba8) {
         Ok(png_base64) => WireResponse::Ok {
             id,

@@ -7950,6 +7950,10 @@ fn decode_present_frame(
             // Return the tiled capture buffer to the guest recycler immediately after unswizzle.
             recycler.recycle(tiled);
             let (out_w, out_h) = decoded?;
+            // Switch VI primary display scanout is opaque (hardware ignores framebuffer alpha).
+            for px in decode_scratch.rgba.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
             Some((out_w, out_h, None))
         }
         PresentFramePayload::Rgba {
@@ -13884,12 +13888,9 @@ fn execute_vi_present_job(
             let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
             let supported_direct_transform =
                 (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
-            let raw_fmt = if info.external_format != 0 {
-                info.external_format
-            } else {
-                info.format
-            };
-            let force_opaque_alpha = raw_fmt == crate::frame_stream::PIXEL_FORMAT_RGBX8888;
+            // Switch VI primary display scanout is opaque (hardware ignores framebuffer alpha
+            // even on RGBA8888 swapchains, e.g. Shovel Knight Dig clearing sky alpha to 0).
+            let force_opaque_alpha = true;
             let resident_rgba = if supported_direct_transform
                 && let Some((crop_opt, _out_w, _out_h)) = resolve_direct_crop(info)
                 && let Some(land_handle) = host_cb.lander().land_handle()

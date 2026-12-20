@@ -1,0 +1,1385 @@
+//! Pure Layer 1 multi-core Horizon guest execution engine (`#![forbid(unsafe_code)]`,
+//! `docs/architecture.md` §5.1–§5.3).
+//!
+//! Runs every virtual application CPU core (`4` on Switch 1, `6` on Switch 2) on its own
+//! dedicated host thread (`viberden-cpu-N`) inside `std::thread::scope`, sharing:
+//! - One monotonic [`SharedGuestClock`] (wall-clock `CNTPCT_EL0` with coordinated all-idle jumps
+//!   so unthrottled workloads do not stall on VSync waits),
+//! - One serialized kernel/scheduler/IPC/HLE state (`Mutex` + `Condvar`),
+//! - Per-core [`CpuInterruptHandle`] handles for cross-core preemption (`BREAK_LOOP`),
+//!   cross-core instruction-cache invalidation, and clean shutdown (`STOP`).
+//!
+//! Architectural invariant (`docs/architecture.md` §5.1): at most one host thread executes a given
+//! virtual core and at most one virtual core executes a given `KThread` at any instant, enforced
+//! via `in_flight_thread` handoff before cross-core thread migration.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use viberden_memory_model::{GuestMemoryAccess, KernelZeroKind};
+use viberden_types::{
+    ByteLen, CpuContext, CpuCore, CpuEnv, CpuInterruptHandle, GuestPAddr, GuestVAddr, HaltReason,
+    InterruptMask, KernelObjectHandle, WriterId,
+};
+
+use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
+use crate::ipc::{IpcBridge, SessionStopRequest};
+use crate::kernel_objects::{KObject, ThreadState};
+use crate::page_table::ZeroedPhysicalReceipt;
+use crate::published_table::MappingChangeBatch;
+use crate::result::ResultCode;
+use crate::runner::{
+    IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig, RunnerError,
+    RunnerQuantumProgress, StopReason, ThreadExecState, build_live_a64_thread_context,
+};
+use crate::svc::KernelState;
+use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
+use crate::SvcId;
+
+/// Monotonic wall-clock `CNTPCT_EL0` source shared across all guest CPU cores and the host timer.
+#[derive(Debug)]
+pub struct SharedGuestClock {
+    start: Instant,
+    cntfrq_hz: u64,
+    jump_offset_ticks: AtomicU64,
+    last_tick: AtomicU64,
+}
+
+impl SharedGuestClock {
+    /// Creates a new shared guest clock anchored at `initial_tick` with frequency `cntfrq_hz`.
+    #[must_use]
+    pub fn new(cntfrq_hz: u32, initial_tick: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            cntfrq_hz: u64::from(cntfrq_hz.max(1)),
+            jump_offset_ticks: AtomicU64::new(initial_tick),
+            last_tick: AtomicU64::new(initial_tick),
+        }
+    }
+
+    fn elapsed_wall_ticks(&self) -> u64 {
+        let wall_ns = self.start.elapsed().as_nanos();
+        let scaled = wall_ns
+            .saturating_mul(u128::from(self.cntfrq_hz))
+            .checked_div(1_000_000_000)
+            .unwrap_or(0);
+        u64::try_from(scaled).unwrap_or(u64::MAX)
+    }
+
+    /// Returns the current strictly monotonic guest tick (`CNTPCT_EL0`).
+    #[must_use]
+    pub fn now_ticks(&self) -> u64 {
+        let raw = self
+            .elapsed_wall_ticks()
+            .saturating_add(self.jump_offset_ticks.load(Ordering::Acquire));
+        let prev = self.last_tick.fetch_max(raw, Ordering::AcqRel);
+        prev.max(raw)
+    }
+
+    /// Advances the clock to at least `target_tick` (used when all virtual cores are idle).
+    pub fn jump_to(&self, target_tick: u64) -> u64 {
+        let wall = self.elapsed_wall_ticks();
+        let cur_offset = self.jump_offset_ticks.load(Ordering::Acquire);
+        let cur_raw = wall.saturating_add(cur_offset);
+        if target_tick > cur_raw {
+            let delta = target_tick.saturating_sub(cur_raw);
+            let _ = self.jump_offset_ticks.fetch_add(delta, Ordering::AcqRel);
+        }
+        let prev = self.last_tick.fetch_max(target_tick, Ordering::AcqRel);
+        prev.max(target_tick)
+    }
+}
+
+/// Per-core CPU execution environment bound to one `WriterId::CpuCore(core_id)` SPSC memory view.
+pub trait MultiCoreCpuEnv: CpuEnv {
+    /// Sets the tick budget for the upcoming `CpuCore::run` call.
+    fn set_ticks_remaining(&mut self, ticks: u64);
+
+    /// Returns ticks debited since the most recent `set_ticks_remaining` call.
+    fn ticks_executed(&self) -> u64;
+
+    /// Updates cached `CNTPCT_EL0` fallback value (live wall-clock envs read [`SharedGuestClock`]).
+    fn set_cntpct_el0(&mut self, cntpct: u64);
+
+    /// Drains any pending `IC *` maintenance operations recorded by this core.
+    fn drain_icache_invalidation(&mut self) -> IcacheDrain;
+}
+
+#[derive(Debug, Default)]
+struct PendingCoreIcache {
+    clear_all: bool,
+    ranges: Vec<(GuestVAddr, ByteLen)>,
+}
+
+impl PendingCoreIcache {
+    fn push_drain(&mut self, drain: &IcacheDrain) {
+        match drain {
+            IcacheDrain::None => {}
+            IcacheDrain::ClearAll => {
+                self.clear_all = true;
+                self.ranges.clear();
+            }
+            IcacheDrain::Ranges(ranges) => {
+                if !self.clear_all {
+                    self.ranges.extend_from_slice(ranges);
+                }
+            }
+        }
+    }
+
+    fn push_range(&mut self, addr: GuestVAddr, len: ByteLen) {
+        if !self.clear_all {
+            self.ranges.push((addr, len));
+        }
+    }
+
+    fn take(&mut self) -> IcacheDrain {
+        if self.clear_all {
+            self.clear_all = false;
+            self.ranges.clear();
+            return IcacheDrain::ClearAll;
+        }
+        if self.ranges.is_empty() {
+            return IcacheDrain::None;
+        }
+        IcacheDrain::Ranges(std::mem::take(&mut self.ranges))
+    }
+}
+
+struct SharedMultiCoreState<P, I, H> {
+    kernel: KernelState,
+    publisher: P,
+    ipc: I,
+    hle_mem: H,
+    threads: BTreeMap<KernelObjectHandle, ThreadExecState>,
+    tls_allocator: TlsSlotAllocator,
+    time_shmem_paddr: Option<GuestPAddr>,
+    diagnostics: Option<Arc<GuestDiagnostics>>,
+    config: RunnerConfig,
+    core_count: u8,
+    in_flight_thread: Vec<Option<KernelObjectHandle>>,
+    active_running_cores: usize,
+    pending_icache: Vec<PendingCoreIcache>,
+    context_checkpoint_target: Option<KernelObjectHandle>,
+    snapshot_request: bool,
+    stop_reason: Option<StopReason>,
+    fatal_error: Option<RunnerError>,
+    total_steps: u64,
+    max_steps: Option<u64>,
+}
+
+impl<P, I, H> SharedMultiCoreState<P, I, H>
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    fn snapshot_running_cores(&self) -> Vec<Option<KernelObjectHandle>> {
+        (0..self.core_count)
+            .map(|c| self.kernel.scheduler().running_thread(c))
+            .collect()
+    }
+
+    fn any_core_runnable(&self) -> bool {
+        (0..self.core_count).any(|c| self.kernel.scheduler().running_thread(c).is_some())
+    }
+
+    fn find_in_flight_other(&self, handle: KernelObjectHandle, own_core: usize) -> Option<usize> {
+        self.in_flight_thread
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &slot)| (idx != own_core && slot == Some(handle)).then_some(idx))
+    }
+
+    fn count_blocked_threads(&self) -> usize {
+        self.threads
+            .keys()
+            .filter(|&&handle| {
+                self.kernel.scheduler().is_paused(handle)
+                    || self
+                        .kernel
+                        .objects()
+                        .get(handle)
+                        .ok()
+                        .and_then(KObject::as_thread)
+                        .is_some_and(|t| {
+                            matches!(
+                                t.state,
+                                ThreadState::WaitingSync
+                                    | ThreadState::WaitingMutex
+                                    | ThreadState::WaitingCondVar
+                                    | ThreadState::Sleeping
+                            )
+                        })
+            })
+            .count()
+    }
+
+    fn set_stop(&mut self, reason: StopReason, interrupts: &[CpuInterruptHandle]) {
+        if self.stop_reason.is_none() {
+            self.stop_reason = Some(reason);
+        }
+        for h in interrupts {
+            h.request(InterruptMask::STOP);
+        }
+    }
+
+    fn set_fatal(&mut self, err: RunnerError, interrupts: &[CpuInterruptHandle]) {
+        if self.fatal_error.is_none() {
+            self.fatal_error = Some(err);
+        }
+        for h in interrupts {
+            h.request(InterruptMask::STOP);
+        }
+    }
+
+    fn notify_changed_cores(
+        &self,
+        before: &[Option<KernelObjectHandle>],
+        skip_core: Option<usize>,
+        interrupts: &[CpuInterruptHandle],
+    ) -> bool {
+        let mut any_changed = false;
+        for c in 0..self.core_count {
+            let idx = usize::from(c);
+            let now = self.kernel.scheduler().running_thread(c);
+            let prev = before.get(idx).copied().flatten();
+            if now != prev {
+                any_changed = true;
+                if skip_core != Some(idx)
+                    && let Some(ih) = interrupts.get(idx)
+                {
+                    ih.request(InterruptMask::BREAK_LOOP);
+                }
+            }
+        }
+        any_changed
+    }
+
+    fn broadcast_icache_drain(
+        &mut self,
+        drain: &IcacheDrain,
+        skip_core: usize,
+        interrupts: &[CpuInterruptHandle],
+    ) {
+        if matches!(drain, IcacheDrain::None) {
+            return;
+        }
+        for (idx, slot) in self.pending_icache.iter_mut().enumerate() {
+            if idx == skip_core {
+                continue;
+            }
+            slot.push_drain(drain);
+            if let Some(ih) = interrupts.get(idx) {
+                ih.request(InterruptMask::BREAK_LOOP);
+            }
+        }
+    }
+
+    fn publish_snapshot(&mut self) {
+        let Some(diagnostics) = self.diagnostics.clone() else {
+            return;
+        };
+        let active_thread = self.in_flight_thread.iter().copied().flatten().next();
+        let registers: Vec<ThreadRegisters> = self
+            .threads
+            .iter()
+            .map(|(&handle, ts)| {
+                let gprs: Vec<u64> = (0..31).map(|i| ts.ctx.gpr(i).unwrap_or(0)).collect();
+                ThreadRegisters {
+                    handle,
+                    is_a32: false,
+                    pc: ts.ctx.pc.get(),
+                    lr: gprs.get(30).copied().unwrap_or(0),
+                    fp: gprs.get(29).copied().unwrap_or(0),
+                    sp: ts.ctx.sp,
+                    gprs,
+                }
+            })
+            .collect();
+        let untracked = ServiceCallStats::default();
+        diagnostics.publish(GuestSnapshot::capture(
+            &self.kernel,
+            &mut self.hle_mem,
+            &registers,
+            active_thread,
+            self.ipc.call_stats().unwrap_or(&untracked),
+        ));
+    }
+
+    fn build_report(&mut self, stop_reason: StopReason) -> RunReport {
+        self.publish_snapshot();
+        let mut svc_histogram = BTreeMap::new();
+        for (imm_idx, &count) in self.kernel.svc_counts().iter().enumerate() {
+            if count > 0
+                && let Ok(imm) = u8::try_from(imm_idx)
+            {
+                svc_histogram.insert(imm, count);
+            }
+        }
+        RunReport {
+            stop_reason,
+            total_steps: self.total_steps,
+            total_ticks: self.kernel.system_tick(),
+            svc_histogram,
+            debug_strings: self.kernel.debug_log().to_vec(),
+            break_events: self.kernel.break_events().to_vec(),
+            service_gaps: self.ipc.gaps().clone(),
+            gpu_counters: self.ipc.gpu_counters(),
+            ipc_diag: self.ipc.ipc_diag_stats(),
+        }
+    }
+}
+
+struct MultiCoreSvcHost<'a, C, E, P> {
+    core: &'a mut C,
+    publisher: &'a mut P,
+    pending_icache: &'a mut [PendingCoreIcache],
+    interrupts: &'a [CpuInterruptHandle],
+    own_core: usize,
+    _env: std::marker::PhantomData<fn(&E)>,
+}
+
+impl<C, E, P> SvcHostOps for MultiCoreSvcHost<'_, C, E, P>
+where
+    C: CpuCore<E>,
+    E: CpuEnv,
+    P: MappingPublisher,
+{
+    type Error = RunnerError;
+
+    fn publish_batch(&mut self, batch: &MappingChangeBatch) -> Result<(), Self::Error> {
+        self.publisher.publish_batch(batch)
+    }
+
+    fn alloc_physical(&mut self, len: ByteLen) -> Option<GuestPAddr> {
+        self.publisher.alloc_physical(len)
+    }
+
+    fn zero_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        kind: KernelZeroKind,
+    ) -> Result<ZeroedPhysicalReceipt, Self::Error> {
+        self.publisher.zero_physical(paddr, len, kind)
+    }
+
+    fn write_physical(
+        &mut self,
+        paddr: GuestPAddr,
+        src: &[u8],
+        writer: WriterId,
+    ) -> Result<(), Self::Error> {
+        self.publisher.write_physical(paddr, src, writer)
+    }
+
+    fn read_physical(&self, paddr: GuestPAddr, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.publisher.read_physical(paddr, dst)
+    }
+
+    fn invalidate_icache_range(
+        &mut self,
+        addr: GuestVAddr,
+        len: ByteLen,
+    ) -> Result<(), Self::Error> {
+        self.core
+            .invalidate_cache_range(addr, len)
+            .map_err(RunnerError::CpuControl)?;
+        for (idx, slot) in self.pending_icache.iter_mut().enumerate() {
+            if idx == self.own_core {
+                continue;
+            }
+            slot.push_range(addr, len);
+            if let Some(ih) = self.interrupts.get(idx) {
+                ih.request(InterruptMask::BREAK_LOOP);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn apply_icache_to_core<C, E>(core: &mut C, drain: &IcacheDrain) -> Result<(), RunnerError>
+where
+    C: CpuCore<E>,
+    E: CpuEnv,
+{
+    match drain {
+        IcacheDrain::None => Ok(()),
+        IcacheDrain::Ranges(ranges) => {
+            for &(addr, len) in ranges {
+                core.invalidate_cache_range(addr, len)?;
+            }
+            Ok(())
+        }
+        IcacheDrain::ClearAll => {
+            core.clear_cache()?;
+            Ok(())
+        }
+    }
+}
+
+/// Multi-core Horizon guest machine driving `N` virtual cores on `N` dedicated host threads.
+pub struct MultiCoreGuestMachine<C, E, P, I, H>
+where
+    C: CpuCore<E> + Send,
+    E: MultiCoreCpuEnv + Send,
+    P: MappingPublisher + Send,
+    I: IpcBridge + Send,
+    H: GuestMemoryAccess + Send,
+{
+    cores: Vec<(C, E)>,
+    clock: Arc<SharedGuestClock>,
+    shared: SharedMultiCoreState<P, I, H>,
+}
+
+impl<C, E, P, I, H> std::fmt::Debug for MultiCoreGuestMachine<C, E, P, I, H>
+where
+    C: CpuCore<E> + Send,
+    E: MultiCoreCpuEnv + Send,
+    P: MappingPublisher + Send,
+    I: IpcBridge + Send,
+    H: GuestMemoryAccess + Send,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MultiCoreGuestMachine")
+            .field("core_count", &self.shared.core_count)
+            .field("threads", &self.shared.threads.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C, E, P, I, H> MultiCoreGuestMachine<C, E, P, I, H>
+where
+    C: CpuCore<E> + Send,
+    E: MultiCoreCpuEnv + Send,
+    P: MappingPublisher + Send,
+    I: IpcBridge + Send,
+    H: GuestMemoryAccess + Send,
+{
+    /// Constructs a [`MultiCoreGuestMachine`] with `cores.len() == kernel.scheduler().core_count()`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructor binds per-core backends, shared clock, HLE memory, publisher, kernel, IPC, main thread, and config explicitly"
+    )]
+    pub fn new(
+        cores: Vec<(C, E)>,
+        clock: Arc<SharedGuestClock>,
+        hle_mem: H,
+        publisher: P,
+        mut kernel: KernelState,
+        ipc: I,
+        main_thread: KernelObjectHandle,
+        main_ctx: CpuContext,
+        main_tls_va: GuestVAddr,
+        config: RunnerConfig,
+    ) -> Result<Self, RunnerError> {
+        if config.quantum_ticks == 0 {
+            return Err(RunnerError::InvalidConfig("quantum_ticks must be non-zero"));
+        }
+        let core_count = kernel.scheduler().core_count().max(1);
+        if cores.len() != usize::from(core_count) {
+            return Err(RunnerError::InvalidConfig(
+                "multicore backend count must match kernel core_count",
+            ));
+        }
+
+        let tls_allocator = TlsSlotAllocator::for_process(main_tls_va, &mut kernel);
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            main_thread,
+            ThreadExecState {
+                ctx: main_ctx,
+                tls_va: main_tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: config.quantum_ticks,
+            },
+        );
+
+        let n = usize::from(core_count);
+        let mut pending_icache = Vec::with_capacity(n);
+        for _ in 0..n {
+            pending_icache.push(PendingCoreIcache::default());
+        }
+
+        Ok(Self {
+            cores,
+            clock,
+            shared: SharedMultiCoreState {
+                kernel,
+                publisher,
+                ipc,
+                hle_mem,
+                threads,
+                tls_allocator,
+                time_shmem_paddr: None,
+                diagnostics: None,
+                config,
+                core_count,
+                in_flight_thread: vec![None; n],
+                active_running_cores: 0,
+                pending_icache,
+                context_checkpoint_target: None,
+                snapshot_request: false,
+                stop_reason: None,
+                fatal_error: None,
+                total_steps: 0,
+                max_steps: None,
+            },
+        })
+    }
+
+    /// Attaches diagnostics channel for guest snapshots.
+    pub fn set_diagnostics(&mut self, diagnostics: Arc<GuestDiagnostics>) {
+        self.shared.diagnostics = Some(diagnostics);
+    }
+
+    /// Initializes the `time:*` shared memory physical page once at boot.
+    pub fn init_time_shared_memory(
+        &mut self,
+        paddr: GuestPAddr,
+        image: &[u8],
+    ) -> Result<(), RunnerError> {
+        self.shared
+            .publisher
+            .write_physical(paddr, image, WriterId::HleService(0))?;
+        self.shared.time_shmem_paddr = Some(paddr);
+        Ok(())
+    }
+
+    /// Runs all guest cores in parallel until a terminal [`StopReason`] occurs or `on_observer`
+    /// returns `true`.
+    pub fn run_until_stop_with_observer<F, D>(
+        mut self,
+        max_steps: Option<u64>,
+        mut on_observer: F,
+        mut on_drain_write_log: D,
+    ) -> Result<RunReport, RunnerError>
+    where
+        F: FnMut(RunnerQuantumProgress) -> bool,
+        D: FnMut() -> Result<(), String>,
+    {
+        self.shared.max_steps = max_steps;
+        let interrupts: Arc<Vec<CpuInterruptHandle>> = Arc::new(
+            self.cores
+                .iter()
+                .map(|(core, _)| core.interrupt_handle())
+                .collect(),
+        );
+        let shared = Mutex::new(self.shared);
+        let sched_cv = Condvar::new();
+        let timer_cv = Condvar::new();
+        let clock = Arc::clone(&self.clock);
+        let cores = self.cores;
+
+        let mut drain_error: Option<String> = None;
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(cores.len());
+            for (core_idx, (core, env)) in cores.into_iter().enumerate() {
+                let core_id = u8::try_from(core_idx).unwrap_or(0);
+                let shared_ref = &shared;
+                let cv_ref = &sched_cv;
+                let timer_cv_ref = &timer_cv;
+                let clock_ref = Arc::clone(&clock);
+                let interrupts_ref = Arc::clone(&interrupts);
+                let builder = thread::Builder::new().name(format!("viberden-cpu-{core_id}"));
+                let spawn_res = builder.spawn_scoped(scope, move || {
+                    run_core_worker(
+                        core_id,
+                        core,
+                        env,
+                        shared_ref,
+                        cv_ref,
+                        timer_cv_ref,
+                        &clock_ref,
+                        &interrupts_ref,
+                    );
+                });
+                match spawn_res {
+                    Ok(h) => handles.push(h),
+                    Err(_) => {
+                        let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                        st.set_fatal(
+                            RunnerError::InvalidConfig("failed to spawn guest CPU worker thread"),
+                            &interrupts,
+                        );
+                        sched_cv.notify_all();
+                        timer_cv.notify_all();
+                        break;
+                    }
+                }
+            }
+
+            // Host timer & observer loop runs on the calling thread (`viberden-timer` role).
+            // Waits on its own `timer_cv` (signaled only on terminal stop/error) so worker
+            // `sched_cv` wakeups never cause a thundering herd on the timer thread.
+            let tick_interval = Duration::from_millis(1);
+            loop {
+                let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                    break;
+                }
+
+                let now_tick = clock.now_ticks();
+                let before = st.snapshot_running_cores();
+                {
+                    let state = &mut *st;
+                    let _ = state.kernel.set_system_tick(now_tick);
+                    state
+                        .ipc
+                        .advance_periodic_events(now_tick, &mut state.kernel);
+                    state.ipc.poll_async_gpu_progress(
+                        now_tick,
+                        &mut state.kernel,
+                        &mut state.hle_mem,
+                    );
+                }
+                if st.notify_changed_cores(&before, None, &interrupts) {
+                    sched_cv.notify_all();
+                }
+
+                if st.diagnostics.as_ref().is_some_and(|d| d.take_request()) {
+                    st.snapshot_request = true;
+                    for h in interrupts.iter() {
+                        h.request(InterruptMask::BREAK_LOOP);
+                    }
+                    // Give active cores a brief moment to save live registers if needed.
+                    let (mut st2, _) = sched_cv
+                        .wait_timeout(st, Duration::from_millis(2))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st2.snapshot_request = false;
+                    st2.publish_snapshot();
+                    st = st2;
+                }
+
+                let progress = RunnerQuantumProgress {
+                    total_steps: st.total_steps,
+                    total_ticks: st.kernel.system_tick(),
+                    svc_breaks: u64::try_from(st.kernel.break_events().len()).unwrap_or(u64::MAX),
+                };
+                if let Some(limit) = st.max_steps
+                    && st.total_steps >= limit
+                {
+                    st.set_stop(StopReason::StepLimitReached, &interrupts);
+                    sched_cv.notify_all();
+                    break;
+                }
+                drop(st);
+
+                if on_observer(progress) {
+                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.set_stop(StopReason::QuitRequested, &interrupts);
+                    sched_cv.notify_all();
+                    break;
+                }
+                if let Err(err) = on_drain_write_log() {
+                    drain_error = Some(err);
+                    let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    st.set_stop(StopReason::QuitRequested, &interrupts);
+                    sched_cv.notify_all();
+                    break;
+                }
+
+                let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                    break;
+                }
+                let _ = timer_cv
+                    .wait_timeout(st, tick_interval)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+
+            // Ensure every worker thread receives STOP and exits cleanly before scope ends.
+            {
+                let st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                for h in interrupts.iter() {
+                    h.request(InterruptMask::STOP);
+                }
+                drop(st);
+                sched_cv.notify_all();
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+
+        let mut st = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = st.fatal_error.take() {
+            return Err(err);
+        }
+        if let Some(_err) = drain_error {
+            // Caller checks write-log error after run returns, matching single-core behavior.
+        }
+        let reason = st.stop_reason.unwrap_or(StopReason::QuitRequested);
+        Ok(st.build_report(reason))
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker binds core state, shared kernel mutex, scheduler/timer condvars, clock, and interrupt handles"
+)]
+fn run_core_worker<C, E, P, I, H>(
+    core_id: u8,
+    mut core: C,
+    mut env: E,
+    shared: &Mutex<SharedMultiCoreState<P, I, H>>,
+    sched_cv: &Condvar,
+    timer_cv: &Condvar,
+    clock: &SharedGuestClock,
+    interrupts: &[CpuInterruptHandle],
+) where
+    C: CpuCore<E>,
+    E: MultiCoreCpuEnv,
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    let core_idx = usize::from(core_id);
+    let mut loaded_thread: Option<KernelObjectHandle> = None;
+
+    loop {
+        let (run_handle, budget, tick_now) = {
+            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                    if let Some(prev) = loaded_thread.take() {
+                        if let Ok(ctx) = core.context()
+                            && let Some(ts) = st.threads.get_mut(&prev)
+                        {
+                            ts.ctx = ctx;
+                        }
+                        let _ = core.clear_exclusive_state(&mut env);
+                    }
+                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
+                        *slot = None;
+                    }
+                    sched_cv.notify_all();
+                    return;
+                }
+
+                // Drain any pending cross-core icache invalidations targeted at this core.
+                let pending_ic = st
+                    .pending_icache
+                    .get_mut(core_idx)
+                    .map_or(IcacheDrain::None, PendingCoreIcache::take);
+                if let Err(err) = apply_icache_to_core(&mut core, &pending_ic) {
+                    st.set_fatal(err, interrupts);
+                    sched_cv.notify_all();
+                    return;
+                }
+
+                let scheduled = st.kernel.scheduler().running_thread(core_id);
+
+                // Checkpoint or unload previously loaded thread if preempted, migrated, or requested.
+                if let Some(prev) = loaded_thread {
+                    let switching_away = scheduled != Some(prev);
+                    let checkpoint_requested =
+                        st.context_checkpoint_target == Some(prev) || st.snapshot_request;
+                    if switching_away || checkpoint_requested {
+                        match core.context() {
+                            Ok(ctx) => {
+                                if let Some(ts) = st.threads.get_mut(&prev) {
+                                    ts.ctx = ctx;
+                                }
+                            }
+                            Err(err) => {
+                                st.set_fatal(RunnerError::CpuState(err), interrupts);
+                                sched_cv.notify_all();
+                                return;
+                            }
+                        }
+                        if switching_away {
+                            if let Err(err) = core.clear_exclusive_state(&mut env) {
+                                st.set_fatal(RunnerError::CpuControl(err), interrupts);
+                                sched_cv.notify_all();
+                                return;
+                            }
+                            loaded_thread = None;
+                            if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
+                                *slot = None;
+                            }
+                            sched_cv.notify_all();
+                        } else if st.context_checkpoint_target == Some(prev) {
+                            st.context_checkpoint_target = None;
+                            sched_cv.notify_all();
+                        }
+                    }
+                }
+
+                let Some(next_handle) = scheduled else {
+                    // Core has no runnable thread. If ALL cores are idle, advance timers / wait GPU.
+                    if st.active_running_cores == 0 && !st.any_core_runnable() {
+                        if handle_all_cores_idle(&mut st, clock, interrupts) {
+                            sched_cv.notify_all();
+                            continue;
+                        }
+                        if st.stop_reason.is_some() || st.fatal_error.is_some() {
+                            sched_cv.notify_all();
+                            timer_cv.notify_all();
+                            return;
+                        }
+                    }
+                    let (guard, _) = sched_cv
+                        .wait_timeout(st, Duration::from_millis(2))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    continue;
+                };
+
+                // Enforce strict single-owner migration: wait until any other core saves `next_handle`.
+                if let Some(other_idx) = st.find_in_flight_other(next_handle, core_idx) {
+                    if let Some(ih) = interrupts.get(other_idx) {
+                        ih.request(InterruptMask::BREAK_LOOP);
+                    }
+                    let (guard, _) = sched_cv
+                        .wait_timeout(st, Duration::from_micros(200))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                    continue;
+                }
+
+                // Apply any deferred SVC wakeup writeback and load context into core if needed.
+                let switching = loaded_thread != Some(next_handle);
+                let pending_wb = match st.threads.get(&next_handle) {
+                    Some(ts) => ts.pending_writeback,
+                    None => {
+                        st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                };
+                let mut need_load_ctx = switching;
+                match pending_wb {
+                    PendingSvcWriteback::None => {}
+                    PendingSvcWriteback::WaitSync => {
+                        let (wait_result, wait_index) = st
+                            .kernel
+                            .objects()
+                            .get(next_handle)
+                            .ok()
+                            .and_then(KObject::as_thread)
+                            .map_or((ResultCode::SUCCESS, None), |t| {
+                                (t.wait_result, t.wait_index)
+                            });
+                        if let Some(ts) = st.threads.get_mut(&next_handle) {
+                            let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
+                            let _ = ts
+                                .ctx
+                                .set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
+                            ts.pending_writeback = PendingSvcWriteback::None;
+                        }
+                        need_load_ctx = true;
+                    }
+                    PendingSvcWriteback::ResultOnly => {
+                        let wait_result = st
+                            .kernel
+                            .objects()
+                            .get(next_handle)
+                            .ok()
+                            .and_then(KObject::as_thread)
+                            .map_or(ResultCode::SUCCESS, |t| t.wait_result);
+                        if let Some(ts) = st.threads.get_mut(&next_handle) {
+                            let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
+                            ts.pending_writeback = PendingSvcWriteback::None;
+                        }
+                        need_load_ctx = true;
+                    }
+                }
+
+                if need_load_ctx {
+                    let Some(ts) = st.threads.get(&next_handle) else {
+                        st.set_fatal(RunnerError::MissingThread(next_handle), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    };
+                    if let Err(err) = core.set_context(&ts.ctx) {
+                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    if let Err(err) = core.set_tpidrro_el0(ts.tls_va.get()) {
+                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    loaded_thread = Some(next_handle);
+                }
+
+                if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
+                    *slot = Some(next_handle);
+                }
+                st.active_running_cores = st.active_running_cores.saturating_add(1);
+                // Consume any stale BREAK_LOOP raised before this lock acquisition — every
+                // scheduler/icache/checkpoint condition that raised it was handled above.
+                let _ = core.take_interrupt(InterruptMask::BREAK_LOOP);
+                let budget = st.config.quantum_ticks;
+                let tick_now = clock.now_ticks();
+                break (next_handle, budget, tick_now);
+            }
+        };
+
+        // Execute guest code outside the kernel lock (true parallel execution across all cores).
+        env.set_ticks_remaining(budget);
+        env.set_cntpct_el0(tick_now);
+        let halt = core.run(&mut env);
+        let executed = env.ticks_executed();
+        let local_icache = env.drain_icache_invalidation();
+
+        if let Err(err) = apply_icache_to_core(&mut core, &local_icache) {
+            let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            st.active_running_cores = st.active_running_cores.saturating_sub(1);
+            st.set_fatal(err, interrupts);
+            sched_cv.notify_all();
+            return;
+        }
+
+        // Re-acquire kernel lock to dispatch halt / SVC / cross-core wakeups.
+        let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        st.active_running_cores = st.active_running_cores.saturating_sub(1);
+        st.total_steps = st.total_steps.saturating_add(executed);
+        st.broadcast_icache_drain(&local_icache, core_idx, interrupts);
+
+        let now_tick = clock.now_ticks();
+        let before_tick = st.snapshot_running_cores();
+        let _ = st.kernel.set_system_tick(now_tick);
+        if st.notify_changed_cores(&before_tick, Some(core_idx), interrupts) {
+            sched_cv.notify_all();
+        }
+
+        match halt {
+            HaltReason::TicksExhausted | HaltReason::StepComplete => {}
+            HaltReason::Interrupt(active) => {
+                if active.contains(InterruptMask::STOP) {
+                    if let Some(prev) = loaded_thread.take() {
+                        if let Ok(ctx) = core.context()
+                            && let Some(ts) = st.threads.get_mut(&prev)
+                        {
+                            ts.ctx = ctx;
+                        }
+                        let _ = core.clear_exclusive_state(&mut env);
+                    }
+                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
+                        *slot = None;
+                    }
+                    sched_cv.notify_all();
+                    return;
+                }
+                let edge = active
+                    .mask()
+                    .difference(InterruptMask::PAUSE)
+                    .difference(InterruptMask::STOP);
+                if !edge.is_empty()
+                    && let Err(err) = core.take_interrupt(edge)
+                {
+                    st.set_fatal(RunnerError::Interrupt(err), interrupts);
+                    sched_cv.notify_all();
+                    return;
+                }
+                if active.contains(InterruptMask::PAUSE) {
+                    st.set_stop(StopReason::Interrupted(active), interrupts);
+                    sched_cv.notify_all();
+                    return;
+                }
+            }
+            HaltReason::Svc { imm } => {
+                if let Err(err) = core.clear_exclusive_state(&mut env) {
+                    st.set_fatal(RunnerError::CpuControl(err), interrupts);
+                    sched_cv.notify_all();
+                    return;
+                }
+                let mut ctx = match core.context() {
+                    Ok(c) => c,
+                    Err(err) => {
+                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                };
+                #[expect(
+                    clippy::cast_possible_wrap,
+                    reason = "the SVC ABI passes svcSleepThread timeout as signed s64"
+                )]
+                let is_yield = imm == u16::from(SvcId::SleepThread.as_u8())
+                    && (ctx.gpr(0).unwrap_or(0)) as i64 <= 0;
+                if let Some(ts) = st.threads.get_mut(&run_handle) {
+                    ts.ctx = ctx.clone();
+                }
+                let Some(tls_va) = st.threads.get(&run_handle).map(|ts| ts.tls_va) else {
+                    st.set_fatal(RunnerError::MissingThread(run_handle), interrupts);
+                    sched_cv.notify_all();
+                    return;
+                };
+
+                let before_svc = st.snapshot_running_cores();
+                let outcome = {
+                    let state = &mut *st;
+                    let mut host = MultiCoreSvcHost {
+                        core: &mut core,
+                        publisher: &mut state.publisher,
+                        pending_icache: &mut state.pending_icache,
+                        interrupts,
+                        own_core: core_idx,
+                        _env: std::marker::PhantomData,
+                    };
+                    handle_svc(
+                        imm,
+                        run_handle,
+                        tls_va,
+                        &mut ctx,
+                        &mut state.kernel,
+                        &mut state.hle_mem,
+                        &mut host,
+                        &mut state.ipc,
+                        &mut state.tls_allocator,
+                        state.config.halt_on_unimplemented_svc,
+                    )
+                };
+                let outcome = match outcome {
+                    Ok(o) => o,
+                    Err(err) => {
+                        st.set_fatal(err, interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                };
+
+                if let Some(ts) = st.threads.get_mut(&run_handle) {
+                    ts.ctx = ctx.clone();
+                }
+
+                match outcome {
+                    SvcOutcome::ProcessExited => {
+                        st.set_stop(StopReason::ProcessExited, interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    SvcOutcome::GuestBreak(ev) => {
+                        st.set_stop(StopReason::GuestBreak(ev), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    SvcOutcome::UnimplementedSvc { imm: raw_imm } => {
+                        st.set_stop(StopReason::UnimplementedSvc { imm: raw_imm }, interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    SvcOutcome::SessionStopped(req) => {
+                        let reason = match req {
+                            SessionStopRequest::Fatal {
+                                error_code,
+                                policy,
+                                pc,
+                            } => StopReason::GuestFatal {
+                                error_code,
+                                policy,
+                                pc,
+                            },
+                            SessionStopRequest::AppletExit => StopReason::AppletExit,
+                        };
+                        st.set_stop(reason, interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                    SvcOutcome::ThreadCreated {
+                        thread_handle,
+                        entry,
+                        arg,
+                        stack_top,
+                        tls_va: child_tls,
+                    } => {
+                        let mut child_ctx = CpuContext {
+                            pc: entry,
+                            sp: stack_top.get(),
+                            tpidrro_el0: child_tls.get(),
+                            ..CpuContext::default()
+                        };
+                        let _ = child_ctx.set_gpr(0, arg);
+                        let _ = child_ctx.set_gpr(30, 0);
+                        let q = st.config.quantum_ticks;
+                        st.threads.insert(
+                            thread_handle,
+                            ThreadExecState {
+                                ctx: child_ctx,
+                                tls_va: child_tls,
+                                pending_writeback: PendingSvcWriteback::None,
+                                remaining_quantum: q,
+                            },
+                        );
+                    }
+                    SvcOutcome::ThreadReclaimed { thread }
+                    | SvcOutcome::ThreadExited { thread } => {
+                        if let Some(exec) = st.threads.remove(&thread) {
+                            st.tls_allocator.release_slot(exec.tls_va);
+                        }
+                    }
+                    SvcOutcome::GetThreadContext3 {
+                        target,
+                        out_context,
+                    } => {
+                        // If `target` is live on another core, ask that core to checkpoint first.
+                        if let Some(other_idx) = st.find_in_flight_other(target, core_idx) {
+                            st.context_checkpoint_target = Some(target);
+                            if let Some(ih) = interrupts.get(other_idx) {
+                                ih.request(InterruptMask::BREAK_LOOP);
+                            }
+                            let (guard, _) = sched_cv
+                                .wait_timeout(st, Duration::from_millis(2))
+                                .unwrap_or_else(PoisonError::into_inner);
+                            st = guard;
+                            if st.context_checkpoint_target == Some(target) {
+                                st.context_checkpoint_target = None;
+                            }
+                        }
+                        let rc = if let Some(ts) = st.threads.get(&target) {
+                            let encoded = build_live_a64_thread_context(
+                                &st.kernel,
+                                target,
+                                &ts.ctx,
+                                ts.pending_writeback,
+                            );
+                            if st
+                                .hle_mem
+                                .write_bytes(out_context, WriterId::HleService(0), &encoded)
+                                .is_err()
+                            {
+                                ResultCode::KERNEL_INVALID_POINTER
+                            } else {
+                                ResultCode::SUCCESS
+                            }
+                        } else {
+                            ResultCode::KERNEL_INVALID_HANDLE
+                        };
+                        let _ = ctx.set_gpr(0, u64::from(rc.raw()));
+                        if let Some(ts) = st.threads.get_mut(&run_handle) {
+                            let _ = ts.ctx.set_gpr(0, u64::from(rc.raw()));
+                        }
+                    }
+                    SvcOutcome::Continue => {}
+                }
+
+                let current_state = st
+                    .kernel
+                    .objects()
+                    .get(run_handle)
+                    .ok()
+                    .and_then(KObject::as_thread)
+                    .map(|t| t.state);
+                let still_on_this_core =
+                    st.kernel.scheduler().running_thread(core_id) == Some(run_handle);
+
+                if still_on_this_core {
+                    if let Err(err) = core.set_context(&ctx) {
+                        st.set_fatal(RunnerError::CpuState(err), interrupts);
+                        sched_cv.notify_all();
+                        return;
+                    }
+                } else {
+                    loaded_thread = None;
+                    if let Some(slot) = st.in_flight_thread.get_mut(core_idx) {
+                        *slot = None;
+                    }
+                    let writeback = match current_state {
+                        Some(ThreadState::WaitingSync) => PendingSvcWriteback::WaitSync,
+                        Some(ThreadState::WaitingMutex | ThreadState::WaitingCondVar) => {
+                            PendingSvcWriteback::ResultOnly
+                        }
+                        _ => PendingSvcWriteback::None,
+                    };
+                    if let Some(ts) = st.threads.get_mut(&run_handle) {
+                        ts.pending_writeback = writeback;
+                    }
+                    sched_cv.notify_all();
+                }
+
+                if st.notify_changed_cores(&before_svc, Some(core_idx), interrupts) {
+                    sched_cv.notify_all();
+                }
+                if is_yield && still_on_this_core {
+                    drop(st);
+                    thread::yield_now();
+                }
+            }
+            HaltReason::Breakpoint { pc, imm } => {
+                let _ = st.ipc.gaps_mut().mark_last_causal();
+                st.set_stop(StopReason::Breakpoint { pc, imm }, interrupts);
+                sched_cv.notify_all();
+                return;
+            }
+            HaltReason::MemoryFault { pc, fault } => {
+                let _ = st.ipc.gaps_mut().mark_last_causal();
+                st.set_stop(StopReason::MemoryFault { pc, fault }, interrupts);
+                sched_cv.notify_all();
+                return;
+            }
+            HaltReason::UndefinedInstruction { pc, opcode } => {
+                let _ = st.ipc.gaps_mut().mark_last_causal();
+                st.set_stop(StopReason::UndefinedInstruction { pc, opcode }, interrupts);
+                sched_cv.notify_all();
+                return;
+            }
+            HaltReason::UnsupportedInstruction { pc, opcode } => {
+                let _ = st.ipc.gaps_mut().mark_last_causal();
+                st.set_stop(
+                    StopReason::UnsupportedInstruction { pc, opcode },
+                    interrupts,
+                );
+                sched_cv.notify_all();
+                return;
+            }
+            HaltReason::InternalFault(kind) => {
+                let _ = st.ipc.gaps_mut().mark_last_causal();
+                st.set_stop(StopReason::InternalFault(kind), interrupts);
+                sched_cv.notify_all();
+                return;
+            }
+        }
+    }
+}
+
+/// Runs coordinated idle advancement when ALL virtual cores are idle (`active_running_cores == 0`).
+/// Returns `true` if any core became runnable or GPU work made progress and callers should retry.
+fn handle_all_cores_idle<P, I, H>(
+    st: &mut SharedMultiCoreState<P, I, H>,
+    clock: &SharedGuestClock,
+    interrupts: &[CpuInterruptHandle],
+) -> bool
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    let blocked_threads = st.count_blocked_threads();
+    if blocked_threads == 0 {
+        st.set_stop(StopReason::AllThreadsExited, interrupts);
+        return false;
+    }
+
+    let now_tick = clock.now_ticks();
+    let _ = st.kernel.set_system_tick(now_tick);
+    st.ipc
+        .poll_async_gpu_progress(now_tick, &mut st.kernel, &mut st.hle_mem);
+    if st.any_core_runnable() {
+        return true;
+    }
+
+    let cntfrq = u64::from(st.kernel.platform().cntfrq_hz);
+    let short_sleep_budget = (cntfrq / 500).max(38_400);
+    let one_vsync_budget = (cntfrq / 50).max(400_000);
+
+    if st.ipc.has_pending_async_gpu_wait() {
+        if let Some(pw) = st
+            .ipc
+            .next_waited_periodic_event_tick(now_tick, &st.kernel)
+            .filter(|&t| t > now_tick && t.saturating_sub(now_tick) <= one_vsync_budget)
+        {
+            let _ = clock.jump_to(pw);
+            let _ = st.kernel.set_system_tick(pw);
+            st.ipc.advance_periodic_events(pw, &mut st.kernel);
+            st.ipc
+                .poll_async_gpu_progress(pw, &mut st.kernel, &mut st.hle_mem);
+            if st.any_core_runnable() {
+                return true;
+            }
+        }
+        let tick = st.kernel.system_tick();
+        if st.ipc.wait_for_async_gpu_progress(
+            tick,
+            &mut st.kernel,
+            &mut st.hle_mem,
+            Duration::from_millis(2),
+        ) {
+            return true;
+        }
+        // Still waiting on in-flight GPU work — do not falsely declare deadlock.
+        return false;
+    }
+
+    if st.ipc.has_async_gpu_in_flight() {
+        let cur_tick = st.kernel.system_tick();
+        let kernel_wake = st
+            .kernel
+            .next_wake_tick()
+            .filter(|&kw| kw.saturating_sub(cur_tick) <= short_sleep_budget);
+        let periodic_wake = st
+            .ipc
+            .next_periodic_event_tick(cur_tick)
+            .filter(|&t| t > cur_tick && t.saturating_sub(cur_tick) <= one_vsync_budget);
+        let near_deadline = match (kernel_wake, periodic_wake) {
+            (Some(kw), Some(pw)) => Some(kw.min(pw)),
+            (Some(kw), None) => Some(kw),
+            (None, Some(pw)) => Some(pw),
+            (None, None) => None,
+        };
+        if let Some(deadline) = near_deadline {
+            let _ = clock.jump_to(deadline);
+            let _ = st.kernel.set_system_tick(deadline);
+            st.ipc.advance_periodic_events(deadline, &mut st.kernel);
+            st.ipc
+                .poll_async_gpu_progress(deadline, &mut st.kernel, &mut st.hle_mem);
+            if st.any_core_runnable() {
+                return true;
+            }
+        }
+        let tick = st.kernel.system_tick();
+        if st.ipc.wait_for_async_gpu_progress(
+            tick,
+            &mut st.kernel,
+            &mut st.hle_mem,
+            Duration::from_millis(2),
+        ) {
+            return true;
+        }
+        return false;
+    }
+
+    let cur_tick = st.kernel.system_tick();
+    let kernel_wake = st.kernel.next_wake_tick();
+    let periodic_wake = st
+        .ipc
+        .next_periodic_event_tick(cur_tick)
+        .filter(|&t| t > cur_tick);
+    let next_deadline = match (kernel_wake, periodic_wake) {
+        (Some(kw), Some(pw)) => Some(kw.min(pw)),
+        (Some(kw), None) => Some(kw),
+        (None, Some(pw)) => Some(pw),
+        (None, None) => None,
+    };
+    if let Some(deadline) = next_deadline {
+        let _ = clock.jump_to(deadline);
+        let _ = st.kernel.set_system_tick(deadline);
+        st.ipc.advance_periodic_events(deadline, &mut st.kernel);
+        if st.any_core_runnable() {
+            return true;
+        }
+        if let Some(kw) = kernel_wake {
+            let _ = clock.jump_to(kw);
+            let _ = st.kernel.set_system_tick(kw);
+            st.ipc.advance_periodic_events(kw, &mut st.kernel);
+            if st.any_core_runnable() {
+                return true;
+            }
+        }
+    }
+
+    let tick = st.kernel.system_tick();
+    if st.ipc.wait_for_async_gpu_progress(
+        tick,
+        &mut st.kernel,
+        &mut st.hle_mem,
+        Duration::from_millis(2),
+    ) {
+        return true;
+    }
+    if st.any_core_runnable() {
+        return true;
+    }
+
+    let _ = st.ipc.gaps_mut().mark_last_causal();
+    st.set_stop(StopReason::Deadlock { blocked_threads }, interrupts);
+    false
+}

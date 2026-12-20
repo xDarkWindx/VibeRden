@@ -950,6 +950,61 @@ const CPU_ACCURACY_SPEC: PolicySpec = PolicySpec {
     supports_verify: false,
 };
 
+/// Typed modes declared for `PolicyId::CpuThreading` (`docs/architecture.md` §5.1–§5.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuThreadingMode {
+    /// Deterministic single-host-thread cooperative scheduler across virtual cores (`exact`).
+    #[default]
+    Exact,
+    /// Dedicated host thread per guest application CPU core (4 Switch 1 / 6 Switch 2) (`multicore`).
+    Multicore,
+}
+
+impl CpuThreadingMode {
+    /// Every declared `cpu_threading` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Exact, Self::Multicore];
+
+    /// Canonical lowercase mode token matching `PolicyId::CpuThreading`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Multicore => "multicore",
+        }
+    }
+
+    /// Parses a `cpu_threading` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for CpuThreadingMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const CPU_THREADING_EXACT: PolicyModeSpec = PolicyModeSpec::exact(CpuThreadingMode::Exact.as_str());
+const CPU_THREADING_SPEC: PolicySpec = PolicySpec {
+    name: "cpu_threading",
+    modes: &[
+        CPU_THREADING_EXACT,
+        PolicyModeSpec::relaxed(
+            CpuThreadingMode::Multicore.as_str(),
+            "runs each virtual Switch CPU core on its own host thread with wall-clock CNTPCT and shared exclusive monitor",
+            None,
+            false,
+        ),
+    ],
+    default_mode: CpuThreadingMode::Exact.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: false,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -1071,6 +1126,8 @@ define_policy_ids! {
     PageRewatch => (page_rewatch, PAGE_REWATCH_SPEC, PAGE_REWATCH_EXACT),
     /// CPU JIT accuracy and scheduling quantum policy (`exact | fast | unsafe`, §6.2–6.3).
     CpuAccuracy => (cpu_accuracy, CPU_ACCURACY_SPEC, CPU_ACCURACY_EXACT),
+    /// Guest CPU host-threading policy (`exact | multicore`, §5.1–§5.3).
+    CpuThreading => (cpu_threading, CPU_THREADING_SPEC, CPU_THREADING_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -1326,6 +1383,12 @@ impl PolicySet {
     #[must_use]
     pub fn cpu_accuracy_mode(&self) -> CpuAccuracyMode {
         CpuAccuracyMode::from_mode_name(self.mode_name(PolicyId::CpuAccuracy)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`CpuThreadingMode`] selected for `PolicyId::CpuThreading`.
+    #[must_use]
+    pub fn cpu_threading_mode(&self) -> CpuThreadingMode {
+        CpuThreadingMode::from_mode_name(self.mode_name(PolicyId::CpuThreading)).unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.

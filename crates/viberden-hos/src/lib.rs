@@ -12,6 +12,7 @@ pub mod ipc;
 pub mod kernel_objects;
 pub mod loader;
 pub mod memory_types;
+pub mod multicore;
 pub mod page_table;
 pub mod published_table;
 pub mod result;

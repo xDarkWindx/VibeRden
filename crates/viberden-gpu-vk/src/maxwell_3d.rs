@@ -7130,11 +7130,11 @@ pub(crate) struct ResidentGraphicsStorageImageReq {
 
 /// Draw request for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentDrawRequest<'a> {
-    pub(crate) rts: Vec<ResidentRtAttachmentReq>,
-    pub(crate) zeta: Option<ResidentZetaAttachmentReq>,
+    pub(crate) rts: &'a [ResidentRtAttachmentReq],
+    pub(crate) zeta: Option<&'a ResidentZetaAttachmentReq>,
     /// Render area `(width, height)` used when both `rts` and `zeta` are absent (targetless draws).
     pub(crate) fallback_render_extent: (u32, u32),
-    pub(crate) resident_textures: Vec<ResidentTexBinding>,
+    pub(crate) resident_textures: &'a [ResidentTexBinding],
     pub(crate) normal_textures: &'a [(ShaderStage, u32, Maxwell3dTextureUpload<'a>, u64)],
     pub(crate) evict_texture_content_ids: &'a [u64],
     /// Bindless heap content when a stage reads the heap.
@@ -7149,7 +7149,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) ssbo_updates: &'a [ResidentSsboUpdate],
     pub(crate) shared_ssbos: &'a [Maxwell3dSharedSsboGroup<'a>],
     pub(crate) storage_images: &'a [Maxwell3dStorageImageInput<'a>],
-    pub(crate) resident_storage_images: Vec<ResidentGraphicsStorageImageReq>,
+    pub(crate) resident_storage_images: &'a [ResidentGraphicsStorageImageReq],
     /// GPU-resident vertex buffer bindings `(binding, content_id, offset, size_bytes)` stored in
     /// `self.resident_ssbos`, avoiding per-draw CPU reads and upload-ring copies.
     pub(crate) resident_vbs: &'a [(u32, u64, u64, u64)],
@@ -16277,7 +16277,7 @@ impl Maxwell3dVkSession {
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
         let protected_handles = &mut scratch.protected_handles;
-        for rt in &req.rts {
+        for rt in req.rts {
             if let Some(h) = rt
                 .handle
                 .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
@@ -16285,14 +16285,14 @@ impl Maxwell3dVkSession {
                 protected_handles.push(h);
             }
         }
-        if let Some(ref z) = req.zeta
+        if let Some(z) = req.zeta
             && let Some(h) = z
                 .handle
                 .or_else(|| self.resident_surfaces.handle_for_key(&z.key))
         {
             protected_handles.push(h);
         }
-        for rtex in &req.resident_textures {
+        for rtex in req.resident_textures {
             match &rtex.source {
                 ResidentTexSource::Direct {
                     handle,
@@ -16319,7 +16319,7 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        for rsi in &req.resident_storage_images {
+        for rsi in req.resident_storage_images {
             if let Some(h) = rsi
                 .handle
                 .or_else(|| self.resident_surfaces.handle_for_key(&rsi.key))
@@ -16358,7 +16358,7 @@ impl Maxwell3dVkSession {
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let rt_handles = &mut scratch.rt_handles;
         let rt_upload_bufs = &mut scratch.rt_upload_bufs;
-        for rt in &req.rts {
+        for rt in req.rts {
             let h = if rt.initial_pixels.is_none()
                 && let Some(cand_h) = rt.handle
                 && let Some(entry) = self.resident_surfaces.get_mut_by_handle(cand_h)
@@ -16397,7 +16397,7 @@ impl Maxwell3dVkSession {
 
         let mut zeta_handle: Option<ImageHandle> = None;
         let mut zeta_upload_bufs: Option<(ImageHandle, Option<vk::Buffer>, Option<vk::Buffer>, u32, u32)> = None;
-        if let Some(ref z) = req.zeta {
+        if let Some(z) = req.zeta {
             let h = if z.initial_depth.is_none()
                 && z.initial_stencil.is_none()
                 && let Some(cand_h) = z.handle
@@ -16724,11 +16724,11 @@ impl Maxwell3dVkSession {
         } else {
             let mut render_w = u32::MAX;
             let mut render_h = u32::MAX;
-            for rt in &req.rts {
+            for rt in req.rts {
                 render_w = render_w.min(rt.key.width);
                 render_h = render_h.min(rt.key.height);
             }
-            if let Some(ref z) = req.zeta {
+            if let Some(z) = req.zeta {
                 render_w = render_w.min(z.key.width);
                 render_h = render_h.min(z.key.height);
             }
@@ -16758,13 +16758,13 @@ impl Maxwell3dVkSession {
                 &target_formats_stack[..req.rts.len()]
             } else {
                 target_formats_heap = Vec::with_capacity(req.rts.len());
-                for rt in &req.rts {
+                for rt in req.rts {
                     let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
                     target_formats_heap.push((rt.rt_format, supports_blend));
                 }
                 &target_formats_heap
             };
-            let (depth_format, emulated_d24) = if let Some(ref z) = req.zeta {
+            let (depth_format, emulated_d24) = if let Some(z) = req.zeta {
                 let (_, emu) = resolve_host_depth_vk_format(
                     z.depth_format,
                     self.device_limits.d24_unorm_s8_supported,
@@ -16821,7 +16821,7 @@ impl Maxwell3dVkSession {
         let rsi_handles = &mut scratch.rsi_handles;
         let rsi_upload_bufs = &mut scratch.rsi_upload_bufs;
         let resident_storage_views = &mut scratch.resident_storage_views;
-        for rsi in &req.resident_storage_images {
+        for rsi in req.resident_storage_images {
             let h_opt = self.ensure_resident_storage_image_entry(
                 rsi.handle,
                 &rsi.key,
@@ -17582,7 +17582,7 @@ impl Maxwell3dVkSession {
 
                 let mut zeta_barrier_info: Option<(vk::ImageAspectFlags, bool, Lay)> = None;
                 let (depth_att_storage, stencil_att_storage, depth_view_key, stencil_view_key) =
-                    if let Some(ref z) = req.zeta {
+                    if let Some(z) = req.zeta {
                         render_w = render_w.min(z.key.width);
                         render_h = render_h.min(z.key.height);
                         let h = zeta_handle.ok_or_else(finished_err)?;
@@ -17926,7 +17926,7 @@ impl Maxwell3dVkSession {
                 self.apply_coherence_with_rollback(&rt.key, rt.region_write_epoch, &rt.page_stamps);
             }
         }
-        if let Some(ref z) = req.zeta {
+        if let Some(z) = req.zeta {
             if let Some(h) = zeta_handle {
                 self.apply_coherence_with_rollback_by_handle(
                     h,

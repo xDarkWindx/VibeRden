@@ -5307,7 +5307,7 @@ fn read_stage_tex_handles(
     stage: ShaderStage,
     bindings: &[Texture2dBinding],
     stage_cbufs: &[Option<Maxwell3dConstBufferBinding>],
-    already_fetched_cbufs: &[(ShaderStage, u32, Arc<[u8]>)],
+    already_fetched_cbufs: &[(ShaderStage, u32, CbufData)],
     native_root_tables: Option<&NativeRootTables>,
     tex_cb_index: u32,
     via_header_index: bool,
@@ -5854,7 +5854,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                                         rctx.land_handle.dirty_surface_generation()
                                     });
                                 let mut template = decoded.clone();
-                                template.pixels = Arc::from([]);
+                                template.pixels = empty_bytes_arc();
                                 *fast_static = Some(Box::new(CachedStaticTexFast {
                                     target: tex.target,
                                     eviction_gen: c.eviction_gen,
@@ -6337,7 +6337,7 @@ fn fetch_bindless_heap(
                         *preload_bytes = 0;
                     }
                     let mut slim = tex;
-                    slim.pixels = Arc::from([]);
+                    slim.pixels = empty_bytes_arc();
                     out.textures.push(slim);
                 } else {
                     out.textures.push(tex);
@@ -7993,6 +7993,75 @@ enum WorkerSsboSlice {
     Inline(SsboBytes),
 }
 
+fn empty_page_stamps() -> Arc<[(PageIndex, ContentEpoch)]> {
+    static EMPTY: std::sync::OnceLock<Arc<[(PageIndex, ContentEpoch)]>> =
+        std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+fn empty_bytes_arc() -> Arc<[u8]> {
+    static EMPTY: std::sync::OnceLock<Arc<[u8]>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+const INLINE_CBUF_CAP: usize = 256;
+
+/// Constant-buffer payload stored inline on the stack up to 256 bytes to avoid cross-thread heap
+/// allocations and frees on per-draw dynamic UBOs, falling back to `Arc<[u8]>` for larger buffers.
+#[derive(Clone)]
+pub(crate) enum CbufData {
+    Inline { len: u16, data: [u8; INLINE_CBUF_CAP] },
+    Shared(Arc<[u8]>),
+}
+
+impl CbufData {
+    #[inline]
+    fn from_slice(slice: &[u8]) -> Self {
+        if slice.len() <= INLINE_CBUF_CAP
+            && let Ok(len) = u16::try_from(slice.len())
+        {
+            let mut data = [0u8; INLINE_CBUF_CAP];
+            if let Some(dst) = data.get_mut(..slice.len()) {
+                dst.copy_from_slice(slice);
+            }
+            return Self::Inline { len, data };
+        }
+        Self::Shared(Arc::from(slice))
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Shared(arc) => arc.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn into_arc(self) -> Arc<[u8]> {
+        match self {
+            Self::Inline { len, data } => Arc::from(data.get(..usize::from(len)).unwrap_or(&[])),
+            Self::Shared(arc) => arc,
+        }
+    }
+}
+
+impl AsRef<[u8]> for CbufData {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for CbufData {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 struct WorkerResidentDrawReq {
     target: ActiveSessionKey,
     /// Bindless heap content when a stage reads the heap.
@@ -8014,7 +8083,7 @@ struct WorkerResidentDrawReq {
     resident_vbs: Vec<(u32, u64, u64, u64)>,
     resident_ib: Option<(u64, u64, u64)>,
     cached_max_index: Option<Option<u32>>,
-    cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
+    cbufs: Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: Vec<u64>,
     ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     ssbo_updates: Vec<ResidentSsboUpdate>,
@@ -8193,11 +8262,12 @@ fn map_worker_storage_images(
         .collect()
 }
 
-const MAX_RECYCLED_DRAW_REQS: usize = 64;
+const MAX_RECYCLED_DRAW_REQS: usize = 256;
+const DRAW_REQ_BATCH_XFER: usize = 32;
 
 type DrawReqPool = Arc<Mutex<Vec<Box<WorkerResidentDrawReq>>>>;
 
-fn recycle_draw_req(pool: &DrawReqPool, mut req: Box<WorkerResidentDrawReq>) {
+fn reset_draw_req_for_pool(req: &mut WorkerResidentDrawReq) {
     req.target.formats.clear();
     req.heap = None;
     req.rts.clear();
@@ -8221,11 +8291,18 @@ fn recycle_draw_req(pool: &DrawReqPool, mut req: Box<WorkerResidentDrawReq>) {
     req.storage_images.clear();
     req.resident_storage_images.clear();
     req.blend_states.clear();
-    if let Ok(mut guard) = pool.lock()
-        && guard.len() < MAX_RECYCLED_DRAW_REQS
-    {
-        guard.push(req);
+}
+
+fn flush_recycled_draw_reqs(pool: &DrawReqPool, local: &mut Vec<Box<WorkerResidentDrawReq>>) {
+    if local.is_empty() {
+        return;
     }
+    if let Ok(mut guard) = pool.lock() {
+        let avail = MAX_RECYCLED_DRAW_REQS.saturating_sub(guard.len());
+        let take = local.len().min(avail);
+        guard.extend(local.drain(..take));
+    }
+    local.clear();
 }
 
 struct WorkerState {
@@ -8264,6 +8341,8 @@ struct WorkerState {
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
     draw_req_pool: DrawReqPool,
+    local_recycled_reqs: Vec<Box<WorkerResidentDrawReq>>,
+    pending_async: Arc<PendingAsyncMsgs>,
 }
 
 fn session_needs_recreate_for_samples(
@@ -8720,49 +8799,101 @@ impl WorkerState {
         Ok((cid, zid, dirty_count))
     }
 
+    fn recycle_draw_req_local(&mut self, mut req: Box<WorkerResidentDrawReq>, flush_now: bool) {
+        reset_draw_req_for_pool(&mut req);
+        self.local_recycled_reqs.push(req);
+        if flush_now || self.local_recycled_reqs.len() >= DRAW_REQ_BATCH_XFER {
+            flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
+        }
+    }
+
     fn handle_resident_draw(
         &mut self,
         req: &mut WorkerResidentDrawReq,
         force_flush: bool,
     ) -> Result<ResidentDrawOutput, VkBackendError> {
         let session = self.ensure_session_resident(&req.target)?;
-        let textures: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)> = req
-            .normal_textures
-            .iter()
-            .map(|tex| {
-                (
-                    tex.stage,
-                    tex.slot,
-                    Maxwell3dTextureUpload {
-                        vk_format: tex.vk_format,
-                        is_bc: tex.is_bc,
-                        aspect: tex.aspect,
-                        target: tex.target,
-                        width: tex.width,
-                        height: tex.height,
-                        depth: tex.depth,
-                        array_layers: tex.array_layers,
-                        mip_levels: tex.mip_levels,
-                        swizzle: tex.swizzle,
-                        mip_regions: tex.mip_regions.clone(),
-                        data: &tex.pixels,
-                        astc_gpu_block_dims: tex.astc_gpu_block_dims,
-                        sampler: tex.sampler,
-                    },
-                    tex.content_id,
-                )
-            })
-            .collect();
-        let cbuf_refs: Vec<(ShaderStage, u32, &[u8])> = req
-            .cbufs
-            .iter()
-            .map(|(st, slot, bytes)| (*st, *slot, bytes.as_ref()))
-            .collect();
-        let vb_refs: Vec<(u32, &[u8])> = req
-            .vertex_buffers
-            .iter()
-            .map(|(binding, bytes)| (*binding, bytes.as_slice()))
-            .collect();
+        fn make_tex(tex: &DecodedTexture2d) -> (ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64) {
+            (
+                tex.stage,
+                tex.slot,
+                Maxwell3dTextureUpload {
+                    vk_format: tex.vk_format,
+                    is_bc: tex.is_bc,
+                    aspect: tex.aspect,
+                    target: tex.target,
+                    width: tex.width,
+                    height: tex.height,
+                    depth: tex.depth,
+                    array_layers: tex.array_layers,
+                    mip_levels: tex.mip_levels,
+                    swizzle: tex.swizzle,
+                    mip_regions: tex.mip_regions.clone(),
+                    data: &tex.pixels,
+                    astc_gpu_block_dims: tex.astc_gpu_block_dims,
+                    sampler: tex.sampler,
+                },
+                tex.content_id,
+            )
+        }
+        let mut tex_one: [Option<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>; 1] = [None];
+        let tex_heap: Vec<(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)>;
+        let textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)] =
+            if req.normal_textures.is_empty() {
+                &[]
+            } else if req.normal_textures.len() == 1
+                && let Some(t0) = req.normal_textures.first()
+            {
+                tex_one[0] = Some(make_tex(t0));
+                if let Some(ref inner) = tex_one[0] {
+                    std::slice::from_ref(inner)
+                } else {
+                    &[]
+                }
+            } else {
+                tex_heap = req.normal_textures.iter().map(make_tex).collect();
+                &tex_heap
+            };
+        let mut cbuf_stack: [(ShaderStage, u32, &[u8]); 8] = [(ShaderStage::Vertex, 0, &[]); 8];
+        let cbuf_heap: Vec<(ShaderStage, u32, &[u8])>;
+        let cbuf_refs: &[(ShaderStage, u32, &[u8])] = if req.cbufs.len() <= 8 {
+            let mut n = 0usize;
+            for (st, slot, bytes) in &req.cbufs {
+                if let Some(dst) = cbuf_stack.get_mut(n) {
+                    *dst = (*st, *slot, bytes.as_slice());
+                    n = n.saturating_add(1);
+                }
+            }
+            cbuf_stack.get(..n).unwrap_or(&[])
+        } else {
+            cbuf_heap = req
+                .cbufs
+                .iter()
+                .map(|(st, slot, bytes)| (*st, *slot, bytes.as_slice()))
+                .collect();
+            &cbuf_heap
+        };
+        let mut vb_stack: [(u32, &[u8]); 8] = [(0, &[]); 8];
+        let vb_heap: Vec<(u32, &[u8])>;
+        let vb_refs: &[(u32, &[u8])] = if req.vertex_buffers.is_empty() {
+            &[]
+        } else if req.vertex_buffers.len() <= 8 {
+            let mut n = 0usize;
+            for (binding, bytes) in &req.vertex_buffers {
+                if let Some(dst) = vb_stack.get_mut(n) {
+                    *dst = (*binding, bytes.as_slice());
+                    n = n.saturating_add(1);
+                }
+            }
+            vb_stack.get(..n).unwrap_or(&[])
+        } else {
+            vb_heap = req
+                .vertex_buffers
+                .iter()
+                .map(|(binding, bytes)| (*binding, bytes.as_slice()))
+                .collect();
+            &vb_heap
+        };
         let blend0 = req.blend_states.first().copied().unwrap_or_default();
         let extra_blends = req.blend_states.get(1..).unwrap_or(&[]);
         let desc = Maxwell3dDrawDesc {
@@ -8771,8 +8902,8 @@ impl WorkerState {
             fs_bytecode: &req.fs_bytecode,
             topology: req.topology,
             vertex_layout: &req.vertex_layout,
-            vertex_buffers: &vb_refs,
-            cbufs: &cbuf_refs,
+            vertex_buffers: vb_refs,
+            cbufs: cbuf_refs,
             viewport: req.viewport,
             scissor: req.scissor,
             depth_state: req.depth_state,
@@ -8780,40 +8911,47 @@ impl WorkerState {
             blend_state: blend0,
             rasterizer_state: req.rasterizer_state,
         };
-        let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = req
-            .ssbos
-            .iter()
-            .filter_map(|(stage, binding, slice)| match slice {
-                WorkerSsboSlice::Inline(bytes) => Some((*stage, *binding, &bytes[..])),
-                WorkerSsboSlice::Resident { .. } => None,
-            })
-            .collect();
-        session.resident_ssbos.note_draw_contents(
-            req.ssbos.iter().filter_map(|(_, _, slice)| match slice {
-                WorkerSsboSlice::Inline(bytes) if bytes.content_id != 0 => {
-                    Some((bytes.as_ptr() as usize, bytes.len(), bytes.content_id))
-                }
-                _ => None,
-            }),
-        );
-        session.resident_ssbos.note_resident_bindings(
-            req.ssbos.iter().filter_map(|(stage, binding, slice)| match slice {
-                WorkerSsboSlice::Resident {
-                    content_id,
-                    offset,
-                    len,
-                } => Some((*stage, *binding, *content_id, *offset, *len)),
-                WorkerSsboSlice::Inline(_) => None,
-            }),
-        );
-        let shared_ssbo_refs = map_worker_shared_ssbos(&req.shared_ssbo_groups);
-        let si_refs = map_worker_storage_images(&req.storage_images);
+        let ssbo_refs: Vec<(ShaderStage, u32, &[u8])> = if req.ssbos.is_empty() {
+            Vec::new()
+        } else {
+            session.resident_ssbos.note_draw_contents(
+                req.ssbos.iter().filter_map(|(_, _, slice)| match slice {
+                    WorkerSsboSlice::Inline(bytes) if bytes.content_id != 0 => {
+                        Some((bytes.as_ptr() as usize, bytes.len(), bytes.content_id))
+                    }
+                    _ => None,
+                }),
+            );
+            session.resident_ssbos.note_resident_bindings(
+                req.ssbos.iter().filter_map(|(stage, binding, slice)| match slice {
+                    WorkerSsboSlice::Resident {
+                        content_id,
+                        offset,
+                        len,
+                    } => Some((*stage, *binding, *content_id, *offset, *len)),
+                    WorkerSsboSlice::Inline(_) => None,
+                }),
+            );
+            req.ssbos
+                .iter()
+                .filter_map(|(stage, binding, slice)| match slice {
+                    WorkerSsboSlice::Inline(bytes) => Some((*stage, *binding, &bytes[..])),
+                    WorkerSsboSlice::Resident { .. } => None,
+                })
+                .collect()
+        };
+        let shared_ssbo_refs = if req.shared_ssbo_groups.is_empty() {
+            Vec::new()
+        } else {
+            map_worker_shared_ssbos(&req.shared_ssbo_groups)
+        };
+        let si_refs = if req.storage_images.is_empty() {
+            Vec::new()
+        } else {
+            map_worker_storage_images(&req.storage_images)
+        };
         let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
-        let rts = std::mem::take(&mut req.rts);
-        let zeta = req.zeta.take();
-        let zeta_depth_fmt = zeta.as_ref().map(|z| z.depth_format);
-        let resident_textures = std::mem::take(&mut req.resident_textures);
-        let resident_storage_images = std::mem::take(&mut req.resident_storage_images);
+        let zeta_depth_fmt = req.zeta.as_ref().map(|z| z.depth_format);
         let heap_resident = req
             .heap
             .as_mut()
@@ -8829,16 +8967,16 @@ impl WorkerState {
         session.set_blend_constants(req.blend_constants);
         session.set_depth_bias(req.depth_bias);
         let out = crate::maxwell_3d::with_pretranslated_draw_stages(
-            req.vs_pretranslated.clone(),
-            req.fs_pretranslated.clone(),
+            req.vs_pretranslated.take(),
+            req.fs_pretranslated.take(),
             || {
                 session.execute_resident_draw(
                     &ResidentDrawRequest {
-                        rts,
-                        zeta,
+                        rts: &req.rts,
+                        zeta: req.zeta.as_ref(),
                         fallback_render_extent: (req.target.width.max(1), req.target.height.max(1)),
-                        resident_textures,
-                        normal_textures: &textures,
+                        resident_textures: &req.resident_textures,
+                        normal_textures: textures,
                         evict_texture_content_ids: &req.evict_texture_content_ids,
                         heap,
                         desc: &desc,
@@ -8851,7 +8989,7 @@ impl WorkerState {
                         ssbo_updates: &req.ssbo_updates,
                         shared_ssbos: &shared_ssbo_refs,
                         storage_images: &si_refs,
-                        resident_storage_images,
+                        resident_storage_images: &req.resident_storage_images,
                         resident_vbs: &req.resident_vbs,
                         resident_ib: req.resident_ib,
                         cached_max_index: req.cached_max_index,
@@ -9186,7 +9324,7 @@ impl WorkerState {
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
-                recycle_draw_req(&self.draw_req_pool, req);
+                self.recycle_draw_req_local(req, true);
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentBlit2d { req, reply } => {
@@ -9239,7 +9377,7 @@ impl WorkerState {
                     }
                 }
                 self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
-                recycle_draw_req(&self.draw_req_pool, req);
+                self.recycle_draw_req_local(req, false);
             }
             WorkerMsg::ResidentBlit2dAsync { req } => {
                 let before_rev = self.current_snapshot_rev();
@@ -9444,11 +9582,18 @@ impl WorkerState {
             WorkerMsg::CaptureWindowScreenshot { reply } => {
                 let _ = reply.send(self.handle_capture_window_screenshot());
             }
-            WorkerMsg::Batch(msgs) => {
-                for m in msgs {
+            WorkerMsg::Batch(mut msgs) => {
+                let mut keep_running = true;
+                for m in msgs.drain(..) {
                     if !self.handle_msg(m) {
-                        return false;
+                        keep_running = false;
+                        break;
                     }
+                }
+                flush_recycled_draw_reqs(&self.draw_req_pool, &mut self.local_recycled_reqs);
+                self.pending_async.recycle_batch(msgs);
+                if !keep_running {
+                    return false;
                 }
             }
             WorkerMsg::Shutdown { reply } => {
@@ -9510,21 +9655,60 @@ type CachedStageTranslation = (
     Option<ShaderBytecodeDigest>,
 );
 
-const ASYNC_MSG_BATCH_CAP: usize = 16;
+const ASYNC_MSG_BATCH_CAP: usize = 64;
+
+#[derive(Default)]
+struct PendingAsyncInner {
+    msgs: Vec<WorkerMsg>,
+    free_batches: Vec<Vec<WorkerMsg>>,
+}
 
 #[derive(Default)]
 struct PendingAsyncMsgs {
     count: std::sync::atomic::AtomicUsize,
-    msgs: Mutex<Vec<WorkerMsg>>,
+    inner: Mutex<PendingAsyncInner>,
 }
 
 impl PendingAsyncMsgs {
+    fn recycle_batch(&self, mut batch: Vec<WorkerMsg>) {
+        batch.clear();
+        if batch.capacity() > ASYNC_MSG_BATCH_CAP.saturating_mul(2) {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.free_batches.len() < 8 {
+            guard.free_batches.push(batch);
+        }
+    }
+
+    fn take_batch_locked(guard: &mut PendingAsyncInner) -> Vec<WorkerMsg> {
+        let replacement = guard
+            .free_batches
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
+        std::mem::replace(&mut guard.msgs, replacement)
+    }
+
     fn push(&self, msg: WorkerMsg, tx: &SyncSender<WorkerMsg>) -> Result<(), GpuExecError> {
-        let mut guard = self.msgs.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.push(msg);
-        if guard.len() >= ASYNC_MSG_BATCH_CAP {
-            let batch = std::mem::take(&mut *guard);
-            self.count.store(0, Ordering::Release);
+        let send_batch = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.msgs.capacity() == 0 {
+                guard.msgs = guard
+                    .free_batches
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(ASYNC_MSG_BATCH_CAP));
+            }
+            guard.msgs.push(msg);
+            if guard.msgs.len() >= ASYNC_MSG_BATCH_CAP {
+                let batch = Self::take_batch_locked(&mut guard);
+                self.count.store(0, Ordering::Release);
+                Some(batch)
+            } else {
+                self.count.store(guard.msgs.len(), Ordering::Release);
+                None
+            }
+        };
+        if let Some(batch) = send_batch {
             let res = if batch.len() == 1 {
                 if let Some(single) = batch.into_iter().next() {
                     tx.send(single)
@@ -9537,8 +9721,6 @@ impl PendingAsyncMsgs {
             if res.is_err() {
                 return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
             }
-        } else {
-            self.count.store(guard.len(), Ordering::Release);
         }
         Ok(())
     }
@@ -9547,13 +9729,16 @@ impl PendingAsyncMsgs {
         if self.count.load(Ordering::Acquire) == 0 {
             return Ok(());
         }
-        let mut guard = self.msgs.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.is_empty() {
+        let batch = {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.msgs.is_empty() {
+                self.count.store(0, Ordering::Release);
+                return Ok(());
+            }
+            let batch = Self::take_batch_locked(&mut guard);
             self.count.store(0, Ordering::Release);
-            return Ok(());
-        }
-        let batch = std::mem::take(&mut *guard);
-        self.count.store(0, Ordering::Release);
+            batch
+        };
         let res = if batch.len() == 1 {
             if let Some(single) = batch.into_iter().next() {
                 tx.send(single)
@@ -9675,9 +9860,10 @@ pub struct VkMaxwell3dSink {
     perf: Arc<Vk3dPerfAtomics>,
     async_error: Arc<Mutex<Option<String>>>,
     draw_req_pool: DrawReqPool,
+    local_draw_req_pool: Vec<Box<WorkerResidentDrawReq>>,
     compute_dummy_target: ActiveSessionKey,
     scratch_target_formats: Vec<MaxwellRtFormat>,
-    scratch_cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
+    scratch_cbufs: Vec<(ShaderStage, u32, CbufData)>,
     scratch_cbuf_ids: Vec<u64>,
     scratch_blend_states: Vec<BlendState>,
     scratch_resident_rts: Vec<ResidentRtAttachmentReq>,
@@ -12255,6 +12441,7 @@ impl VkMaxwell3dSink {
             perf,
             async_error: Arc::new(Mutex::new(None)),
             draw_req_pool: Arc::new(Mutex::new(Vec::with_capacity(MAX_RECYCLED_DRAW_REQS))),
+            local_draw_req_pool: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
             compute_dummy_target: ActiveSessionKey {
                 width: 1,
                 height: 1,
@@ -14713,6 +14900,7 @@ impl VkMaxwell3dSink {
             let worker_perf = Arc::clone(&self.perf);
             let worker_async_error = Arc::clone(&self.async_error);
             let worker_draw_req_pool = Arc::clone(&self.draw_req_pool);
+            let worker_pending_async = Arc::clone(&self.pending_async);
             let join = thread::Builder::new()
                 .name(String::from("viberden-vk-maxwell3d"))
                 .spawn(move || {
@@ -14749,6 +14937,8 @@ impl VkMaxwell3dSink {
                         perf: worker_perf,
                         async_error: worker_async_error,
                         draw_req_pool: worker_draw_req_pool,
+                        local_recycled_reqs: Vec::with_capacity(DRAW_REQ_BATCH_XFER),
+                        pending_async: worker_pending_async,
                     };
                     state.run(&rx);
                     worker_alive.store(false, Ordering::Release);
@@ -15076,7 +15266,7 @@ pub(crate) struct CbufReadCache {
 }
 
 struct CbufCacheEntry {
-    bytes: Arc<[u8]>,
+    bytes: CbufData,
     cbuf_id: u64,
     zeroed_any: bool,
     global_write_epoch: u64,
@@ -15109,7 +15299,7 @@ impl CbufReadCache {
         read_usize: usize,
         len_usize: usize,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<(Arc<[u8]>, u64, bool), GpuExecError> {
+    ) -> Result<(CbufData, u64, bool), GpuExecError> {
         let (cur_gmmu, cur_host) = effective_mapping_epochs(bus);
         let cur_global = bus.global_write_epoch();
         let key = (address.get(), read_usize, len_usize);
@@ -15129,7 +15319,7 @@ impl CbufReadCache {
             };
             if map_ok {
                 if entry.global_write_epoch == global_ep {
-                    return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                    return Ok((entry.bytes.clone(), entry.cbuf_id, entry.zeroed_any));
                 }
                 if read_usize > 0
                     && let Some(reg_ep) = entry.region_write_epoch
@@ -15139,7 +15329,7 @@ impl CbufReadCache {
                     checked_reg_ep = Some(cur_reg);
                     if cur_reg == Some(reg_ep) {
                         entry.global_write_epoch = global_ep;
-                        return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+                        return Ok((entry.bytes.clone(), entry.cbuf_id, entry.zeroed_any));
                     }
                 }
             }
@@ -15168,7 +15358,7 @@ impl CbufReadCache {
         };
         let fresh_slice = &self.read_scratch[..len_usize];
         // Content dedup across shared-region epoch bumps: if an existing cached entry at `key` has
-        // identical bytes, reuse its `Arc<[u8]>` and stable `cbuf_id` with zero heap allocation so
+        // identical bytes, reuse its data and stable `cbuf_id` with zero heap allocation so
         // the Vulkan worker keeps its `uniform_keep_cache` and `desc_set_cache` hot.
         if !overlaps_dirty_ssbo
             && let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global)
@@ -15176,7 +15366,7 @@ impl CbufReadCache {
             && entry.gmmu_mapping_gen == gmmu
             && entry.host_mapping_epoch == store_host
             && entry.zeroed_any == zeroed_any
-            && entry.bytes.as_ref() == fresh_slice
+            && entry.bytes.as_slice() == fresh_slice
         {
             entry.global_write_epoch = global_ep;
             entry.region_write_epoch = if read_usize > 0 {
@@ -15186,13 +15376,10 @@ impl CbufReadCache {
             } else {
                 Some(0)
             };
-            return Ok((Arc::clone(&entry.bytes), entry.cbuf_id, entry.zeroed_any));
+            return Ok((entry.bytes.clone(), entry.cbuf_id, entry.zeroed_any));
         }
-        let arc: Arc<[u8]> = Arc::from(fresh_slice);
+        let data = CbufData::from_slice(fresh_slice);
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
-            if self.entries.len() >= 4096 && !self.entries.contains_key(&key) {
-                self.entries.clear();
-            }
             let cid = self.alloc_id();
             let region_write_epoch = if read_usize > 0 {
                 if !overlaps_dirty_ssbo {
@@ -15208,23 +15395,36 @@ impl CbufReadCache {
             } else {
                 Some(0)
             };
-            self.entries.insert(
-                key,
-                CbufCacheEntry {
-                    bytes: Arc::clone(&arc),
-                    cbuf_id: cid,
-                    zeroed_any,
-                    global_write_epoch: global_ep,
-                    region_write_epoch,
-                    gmmu_mapping_gen: gmmu,
-                    host_mapping_epoch: store_host,
-                },
-            );
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.bytes = data.clone();
+                entry.cbuf_id = cid;
+                entry.zeroed_any = zeroed_any;
+                entry.global_write_epoch = global_ep;
+                entry.region_write_epoch = region_write_epoch;
+                entry.gmmu_mapping_gen = gmmu;
+                entry.host_mapping_epoch = store_host;
+            } else {
+                if self.entries.len() >= 4096 {
+                    self.entries.clear();
+                }
+                self.entries.insert(
+                    key,
+                    CbufCacheEntry {
+                        bytes: data.clone(),
+                        cbuf_id: cid,
+                        zeroed_any,
+                        global_write_epoch: global_ep,
+                        region_write_epoch,
+                        gmmu_mapping_gen: gmmu,
+                        host_mapping_epoch: store_host,
+                    },
+                );
+            }
             cid
         } else {
             0
         };
-        Ok((arc, cbuf_id, zeroed_any))
+        Ok((data, cbuf_id, zeroed_any))
     }
 
     fn zero_slice(&mut self, len_usize: usize) -> (Arc<[u8]>, u64) {
@@ -15307,7 +15507,7 @@ fn fetch_compute_cbufs_cached(
         if zeroed_any && let Some(c) = zero_cbuf_counter.as_deref_mut() {
             *c = c.saturating_add(1);
         }
-        out.push((ShaderStage::Compute, slot, data));
+        out.push((ShaderStage::Compute, slot, data.into_arc()));
     }
     Ok(out)
 }
@@ -15324,7 +15524,7 @@ fn fetch_stage_cbufs_cached(
     native_root_tables: Option<&NativeRootTables>,
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
-    out: &mut Vec<(ShaderStage, u32, Arc<[u8]>)>,
+    out: &mut Vec<(ShaderStage, u32, CbufData)>,
     out_ids: &mut Vec<u64>,
     zero_cbuf_counter: Option<&AtomicU64>,
 ) -> Result<(), GpuExecError> {
@@ -15349,7 +15549,7 @@ fn fetch_stage_cbufs_cached(
                     .iter()
                     .find(|(b, l, w, _, _)| *b == cbuf.binding && *l == len && w == words)
             {
-                out.push((stage, cbuf.binding, Arc::clone(cached)));
+                out.push((stage, cbuf.binding, CbufData::Shared(Arc::clone(cached))));
                 out_ids.push(*cid);
                 continue;
             }
@@ -15393,7 +15593,7 @@ fn fetch_stage_cbufs_cached(
             } else {
                 0
             };
-            out.push((stage, cbuf.binding, data));
+            out.push((stage, cbuf.binding, CbufData::Shared(data)));
             out_ids.push(cid);
             continue;
         }
@@ -15429,7 +15629,7 @@ fn fetch_stage_cbufs_cached(
                 };
                 (arc, id)
             };
-            out.push((stage, cbuf.binding, data));
+            out.push((stage, cbuf.binding, CbufData::Shared(data)));
             out_ids.push(cid);
             continue;
         };
@@ -19906,7 +20106,7 @@ fn fetch_all_draw_cbufs_cached(
     bus: &mut dyn GpuMemoryBus,
     cbuf_cache: &mut CbufReadCache,
     zero_cbuf_counter: &AtomicU64,
-    cbufs: &mut Vec<(ShaderStage, u32, Arc<[u8]>)>,
+    cbufs: &mut Vec<(ShaderStage, u32, CbufData)>,
     cbuf_ids: &mut Vec<u64>,
 ) -> Result<(), GpuExecError> {
     cbufs.clear();
@@ -21545,7 +21745,7 @@ impl VkMaxwell3dSink {
         fixed_point_size_bits: Option<u32>,
         invert_point_coord_y: bool,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
-        mut cbufs: Vec<(ShaderStage, u32, Arc<[u8]>)>,
+        mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
         ext_si_formats: bool,
         bus: &mut dyn GpuMemoryBus,
@@ -23220,7 +23420,7 @@ impl VkMaxwell3dSink {
                         effective_format: *fmt,
                     },
                     region_write_epoch: None,
-                    page_stamps: Arc::from([]),
+                    page_stamps: empty_page_stamps(),
                 });
             }
             let z_req = if let (Some((key, _fp, zeta)), Some(zh)) = (&zeta_key_info, z_h_opt) {
@@ -23233,7 +23433,7 @@ impl VkMaxwell3dSink {
                     initial_stencil: None,
                     packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta: *zeta },
                     region_write_epoch: None,
-                    page_stamps: Arc::from([]),
+                    page_stamps: empty_page_stamps(),
                 })
             } else {
                 None
@@ -23516,15 +23716,20 @@ impl VkMaxwell3dSink {
         }));
         let mut ssbo_updates = self.ssbo_content_cache.take_pending_updates();
         ssbo_updates.extend(self.geom_buffer_cache.take_pending_updates());
-        let writable_rsi_phys: Vec<Arc<[(u64, u64)]>> = resident_storage_images
-            .iter()
-            .filter(|r| r.writable)
-            .map(|r| Arc::clone(&r.key.phys_ranges))
-            .collect();
-        let all_simgs_already_dirty = resident_storage_images
-            .iter()
-            .filter(|r| r.writable)
-            .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
+        let writable_rsi_phys: Vec<Arc<[(u64, u64)]>> = if resident_storage_images.is_empty() {
+            Vec::new()
+        } else {
+            resident_storage_images
+                .iter()
+                .filter(|r| r.writable)
+                .map(|r| Arc::clone(&r.key.phys_ranges))
+                .collect()
+        };
+        let all_simgs_already_dirty = resident_storage_images.is_empty()
+            || resident_storage_images
+                .iter()
+                .filter(|r| r.writable)
+                .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
         let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
         for t in &normal_textures {
             if t.content_id != 0 && !t.pixels.is_empty() {
@@ -23539,11 +23744,18 @@ impl VkMaxwell3dSink {
             }
         }
         let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
-        let recycled_req = self
-            .draw_req_pool
-            .lock()
-            .ok()
-            .and_then(|mut g| g.pop());
+        let recycled_req = if let Some(req) = self.local_draw_req_pool.pop() {
+            Some(req)
+        } else if let Ok(mut g) = self.draw_req_pool.lock() {
+            let take = g.len().min(DRAW_REQ_BATCH_XFER);
+            if take > 0 {
+                let start = g.len().saturating_sub(take);
+                self.local_draw_req_pool.extend(g.drain(start..));
+            }
+            self.local_draw_req_pool.pop()
+        } else {
+            None
+        };
         let req = if let Some(mut req) = recycled_req {
             std::mem::swap(&mut req.target.formats, &mut target.formats);
             self.scratch_target_formats = target.formats;

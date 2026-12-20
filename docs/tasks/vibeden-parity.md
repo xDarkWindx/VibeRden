@@ -81,17 +81,17 @@ Documento vivo de referência gráfica e de desempenho da branch `perf/vibeden-p
 
 ---
 
-## 4. Comparação direta: VibeRden (`b6de58f`) vs. Vibeden (`bbee42460b`) na Praça
+## 4. Comparação direta: VibeRden (`b6de58f` → `91535a1`) vs. Vibeden (`bbee42460b`) na Praça
 
-| Dimensão | VibeRden (`b6de58f`, `--perf-preset fast`) | Vibeden (`bbee42460b`, `Low` + `render_thread=on`) | Gap / Causa raiz |
-| --- | --- | --- | --- |
-| **FPS estacionário na Praça** | **11,1 FPS** (tail **11,6 FPS**, ~88 ms/f) | **59,33 FPS** (`16,9 ms/f`, `1% low 44,8 FPS`) | **5,3x** (~71 ms/f) |
-| **FPS no Título** | **43,2 FPS** (tail **46,9 FPS**) | **59,0–60,0 FPS** | **1,3–1,4x** |
-| **Arquitetura de threads GPU** | 2 threads: `Puller` (`~62 ms/f`, faz Front+Back+Compute) → `VulkanWorker` (`~18,5 ms/f` CPU + `9,6 ms/f` wait) | 4 estágios paralelos pinados: `Front` (`10,8 ms`) ∥ `Back` (`14,8 ms`) ∥ `Render` (`8,9 ms`) ∥ `Worker` (`8,1 ms`) | No VibeRden, Front + Back + Compute serializam numa única thread (`62 ms/f` vs `max(10,8, 14,8) = 14,8 ms/f`) |
-| **Custo de Front (`3f` / pushbuffer + MME)** | ~`16,5 ms/f` (dentro do Puller) | `10,8 ms/f` em thread própria (`NativeMacroHle` 94,5%, `CbEqualSkip` 56,5%, coalescência de instâncias) | Falta expandir `NativeMacroHle`, `CbEqualSkip` e coalescência de instâncias (`20,7x`) |
-| **Custo de Back 3D (`3o` draw prep)** | ~`36,0 ms/f` (dentro do Puller) | `14,8 ms/f` em `GPUBack` (`4,07 µs/draw`, `UniformKeep` 99,99% root hit, `GeometryBindMemo` 99,7% sync skip) | Falta dirty-bit / bind memo em `tex`/`cb`/`gm`/`rt`/`sh`, VA bbox lock-free em `DirtySsboIndex` e pool de UBOs |
-| **Custo de Compute (`cp`)** | ~`8,5 ms/f` (`cb` sem cache + `wb` com `VirtualProtect`) | ~`1,25 ms/f` (`7,4%` de `GPUBack`, `QMD inline` 91,2%) | Cache de CB em compute + coalescer `VirtualProtect` em `cp wb` (M12d-4) |
-| **Lado Vulkan (`Render + Worker`)** | ~`18,5 ms/f` CPU numa thread | `8,9 ms` (`GPURender`) + `8,1 ms` (`VulkanWorker`) = `17,0 ms` somados em 2 threads | Custo total quase empatado! Split + `EDS`/`dynamic_rendering`/`descriptor_buffer` destrava >50 FPS quando o Puller cair |
+| Dimensão | VibeRden `b6de58f` (início) | VibeRden `91535a1` (pré-P16, `multicore`) | Vibeden `bbee42460b` (`Low` + `render_thread=on`) | Gap atual |
+| --- | --- | --- | --- | --- |
+| **FPS estacionário na Praça (limpo)** | `11,1 FPS` (~`88 ms/f`) | **`23,69 FPS`** (`42,21 ms/f`; `21,74 FPS` com profiler ON) | **`59,33 FPS`** (`16,9 ms/f`, `1% low 44,8 FPS`) | **2,50×** (`-25,3 ms/f`) |
+| **Arquitetura de threads GPU** | 2 threads (`Puller` + `VulkanWorker`) | 2 threads (`Puller` duty **`94,1%`**, `vk_wait = 0,0 ms`) + `VulkanWorker` | 4 estágios paralelos (`Front` ∥ `Back` ∥ `Render` ∥ `Worker`) | `Front` e `Back` ainda serializam no `Puller` (`~11,5 + ~21,5 ms`) |
+| **Custo de Front (`3f`, pushbuffer + MME)** | ~`16,5 ms/f` | **`4,16–4,29 µs/draw`** (~`11,5 ms/f` limpo) | `10,8 ms/f` em thread própria | Quase empatado; precisa sair do caminho serial do `Back` (P16) |
+| **Custo de Back 3D + Compute + 2D (`3o+cp+2d`)** | ~`44,5 ms/f` (`36,0` 3D + `8,5` cp) | **`8,89 µs/draw`** (`7,03` 3o + `1,52` cp + `0,34` 2d; ~`21–22 ms/f` limpo) | `14,8 ms/f` em `GPUBack` (`4,07 µs/draw`) | **Atingiu a janela de disparo `20–23 ms` do P16** |
+| **Texturas no Back (`vk.tex`)** | `2,45 µs/draw` (`7dce975`) | **`0,73 µs/draw`** (`-70,3%`, `pr_h/d = 0,93`) | `~1,0 µs/draw` distribuído em `Back` + `Render` | `StageTexBankMemo` resolvido para texturas >64 páginas |
+| **Lado Vulkan (`VulkanWorker`)** | ~`18,5 ms/f` CPU | **`4,61 µs/draw`** (~`12,5–14,5 ms/f` paralelo; `55%` core) | `8,9 ms` (`GPURender`) + `8,1 ms` (`VulkanWorker`) = `17,0 ms` | Já paralelo; só vira teto perto de `50–60 FPS` |
+| **Paridade visual (Praça)** | Divergências de céu/árvores | **100% validada** (`plaza_f1424.png` = `vibeden_plaza.png`, `0` mismatches) | Oráculo | **0 divergências** |
 
 ---
 
@@ -103,11 +103,65 @@ Comparação visual direta entre `capture1-medio/plaza.png` (Vibeden, `Tue 7:21`
    - *Sintoma original:* queda exata de `22,25x` (`+4,49 EV`, `EV100 = 18,89` vs `14,40` no Vibeden) no target de auto-exposição `3x1 R16_FLOAT` (`VR eid 38851` vs `VB eid 12636`).
    - *Causas raiz (todas no frontend Ampere do `viberden-shader`):*
      1. Falta de particionamento Wave64 (`subgroup_size > 32`, RX 9070 XT) em `S2R SR_LANEID`, `REDUX`, `R2UR`, `MATCH`, `SHFL` (+ `clamp`/`seg_mask`/`in_range`), `ISBERD`, `MOVM` e `LDSM` (`lower_io.rs`, `lower_mem.rs`), fazendo o histograma `cs_38572` perder metade das warps (`12800` vs `25600`) e corrompendo reduções de warp.
-     2. `ISETP.EX` / `UISETP.EX` (`lower_int.rs`) ignorava o bit `.EX` (bit 72) e o predicado da palavra baixa (bits 68..71), quebrando todas as comparações inteiras de 64 bits dos percentis no redutor `cs_38851`.
+     2. `ISETP.EX` / `UISETP.EX` (`lower_int.rs`) ignorava o bit `.EX` (bit 72) e o predicado da palavra baixa (bits 68..71), quebrando todas as comparações inteiras de 64 bits dos percentis no redutor `cs_38572`/`cs_38851`.
      3. `IMAD.HI` (`0x027`) somava apenas `c_lo` em vez do operando 64-bit `c_lo:c_hi` com carry da palavra baixa + carry-out, e `IMAD.WIDE` (`0x025`/`0x0A5`) descartava o predicado de carry-out (`bits(81, 3)`), corrompendo a divisão inteira 64-bit por Newton-Raphson do redutor `cs_38851`.
 2. **Árvores e faixas ausentes na Praça no VibeRden (RESOLVIDO):**
    - *Sintoma original:* todas as 6 árvores do primeiro plano e faixas entre colunas sumiam (174 draws do G-Buffer com `firstInstance > 0`, ex. `VR eid 33943` vs `VB eid 10873`, deslocadas de `w=14.9..45.5` para `w=153..161`).
    - *Causa raiz:* `SysVal::InstanceIndex` (`ALD 0x2F8`) emitia `BuiltIn InstanceIndex` puro em vez de `BuiltIn InstanceIndex - BuiltIn BaseInstance` (`emit_io.rs`, `emit.rs`, `ops.rs`, `types.rs`), somando `firstInstance` em dobro com o `base_instance` de `CB0`; habilitado `VkPhysicalDeviceVulkan11Features::shader_draw_parameters` em `context.rs`.
-3. **Validação pós-correção (paridade visual 100% em `exact` e `fast`):**
-   - `vfix3_exact_plaza` (`exact`, `dynarmic`, `plaza_f1421.png` + `title.png`) e `vfix3_fast_plaza` (`fast`, `dynarmic-fast`, `plaza_f1422.png` + `title.png`, `2560x1440`): exposição diurna, céu azul, sombras, 6 árvores de primeiro plano, banners e título idênticos ao oráculo Vibeden; `svc_breaks=0`, `gpu_device_errors=0`, `ssbo_alias_rejects=0`, `verify_mismatches=0`.
-   - Regressão Switch 1 (Maxwell): Broforce 200f (`exact`, `dynarmic`) `EXIT=0`, `svc_breaks=0`, `gpu_device_errors=0`, `verify_mismatches=0`.
+3. **Validação pós-correção e pré-P16 (paridade visual 100% em `exact` e `fast`):**
+   - `vfix3_exact_plaza` (`exact`, `dynarmic`), `vfix3_fast_plaza` (`fast`, `dynarmic-fast`) e `p15_visual_plaza` (`91535a1`, `fast` + `cpu_threading=multicore`, `plaza_f1424.png` + `title.png`): exposição diurna, céu azul, sombras, 6 árvores de primeiro plano, faixas e HUD idênticos ao oráculo Vibeden; `svc_breaks=0`, `gpu_device_errors=0`, `ssbo_alias_rejects=0`, `verify_mismatches=0`.
+   - Regressão Switch 1 (Maxwell): Broforce 200f (`exact`, `dynarmic`) `EXIT=0`, `0` erros/mismatches; `dk_probe.nro` (`4,14M` draws) e `amberlith-1.31.0.nro` validados em `91535a1`.
+
+---
+
+## 6. Evolução Pré-P16 (`7dce975` → `91535a1`) e Homebrews
+
+### Rodada P15 na Praça do FE (`cpu_threading=multicore`, `--perf-preset fast`, `--cpu dynarmic-fast`)
+
+| Marco | Commit | Mudança principal | FPS (profiler ON) | Métrica-chave |
+| --- | --- | --- | ---: | --- |
+| P15c | `7dce975` | Handle reads em pilha + snapshots ordenados | `18,51` | `vk.tex = 2,45`, `duty = 84,6%`, `vk_wait = 143 ms` |
+| P15d-1 | `3abfd1b` | Restaura `DirtySsboIndex` em erro de readback | — | Correção de coerência |
+| P15d-2 | `0e4ec4b` | Recicla `Arc` de `CbufReadCache` e `LastDrawPreambleCache` | `19,15` | `RtlSizeHeap 4,0% → 2,9%` |
+| P15d-3 | `b20f61a` | `GeometryBindMemo`, `stream_attr_ends`, O(1) geom epochs | `19,0+` | `vk.gm 0,767 → 0,689 µs/draw` |
+| P15e-1 | `a39ede0` | Desacopla `StageTexBankMemo` do teto de 64 pág. e RTs limpos | `19,91` | `vk.tex 2,05 → 1,17 µs/draw (-43%)` |
+| P15g | `6965b6a` | Aterrissagem assíncrona de SSBO (`EndSubmitEagerLand`) | `20,32–20,66` | `Puller duty 84,6% → 94,4%`, `vk_wait → 0,0 ms` |
+| P15e-2 | `2e550ef` | Cooldown por página quente de SSBO (`page_rewatch=learned`) | `21,84` | `cb_protected 574k → 274k (-52%)`, `cb_marked 405 → 111` |
+| P15f | `dc2b8f2` | Lote `PendingCbufWrite` (64 runs) + `LazyFlushMacroBus` + batch inline | `20,85`* | `cb_protected → 244k (-11%)`, `3f 4,18 → 4,15 µs/draw` |
+| P15e-3 | `91535a1` | `StageTexBankMemo` revalida >64 pág. via `content_stamps` + `tex_armed` | **`21,74`** | **`vk.tex → 0,73 µs/draw (-70%)`**, **`3o → 7,03 µs/draw`**, `pr_h/d → 0,93` |
+| **Limpo** | **`91535a1`** | **Sem `--stats perf` e sem `sample_profile.py` (241 quadros)** | **`23,69 FPS`** | **`42,21 ms/f`**, `svc_breaks=0`, `verify_mismatches=0` |
+
+*\*Na corrida P15f, uma variação de alocação multicore colocou textura >64 páginas na mesma região de 2 MiB que um CB dinâmico (`vk.tex = 1,50`), o que revelou exatamente o defeito corrigido de raiz em P15e-3.*
+*(Experimentos descartados sem ganho, não commitados: `P15d-3b` com `RegionEpochs::Many(Arc)` + `recent_arenas` regrediu `vk.gm` de `0,764 → 0,808 µs/draw` por refcount atômico e scan linear.)*
+
+### Homebrews em `91535a1`
+
+- **`dk_probe.nro`** (`4.140.000` draws, `37,26M` palavras de CB, `fast`): **`8,40 s`** total / **`7,86 s`** `gpfifo` = **`1,900 µs/draw`** (**`526,4k draws/s`**, `-19,2%` vs `p14b` `2,352 µs/draw` e **`5,8×`** vs baseline `11,03 µs/draw`); em `10.000 draws/quadro`, `isolated cpu+gpu frame = 16,66 ms` (**60 FPS cravados**), `vk_wait = 0,4 ms`, `0` erros/mismatches.
+- **`amberlith-1.31.0.nro`** (Switch 1 Maxwell, 46 suítes, `fast`): **zero regressões** (contagens idênticas à baseline `amberlith_sw1` em todas as 46 suítes: `21.901` submits, `67.400` draws, `9.072` DMAs, `130` computes); `gpfifo` caiu de `7.655,6 ms → 5.699,6 ms` (**`-25,5%`**), `wwait` caiu de `588,8 ms → 7,7 ms` (**`-98,7%`**) e `vk_land` de `3.922,1 ms → 3.269,3 ms` (**`-16,6%`**).
+
+---
+
+## 7. Estudo de Dependências e Contrato do P16 (`GPUFront ∥ GPUBack`)
+
+Com `GPUBack` (`3o + cp + 2d`) já em **`~21–22 ms/f`** (limpo) e `GPUFront` (`3f + fe`) em **`~11,5 ms/f`**, o critério de entrada no P16 (`20–23 ms` no Back) foi atingido. Antes da implementação, o contrato abaixo fixa fronteiras, posse e dependências medidas na Praça (`~2.653 draws/f`, `178,6 computes/f`, `50,1 clears/f`, `16,7 blits2d/f`, `20.834 cb_u words/f`, `73,5 i2m/f`, `5,8 submits/f`):
+
+1. **Posse do estado Maxwell (`GPUFront`) vs. recursos (`GPUBack`):**
+   - `GPUFront` (`MaxwellChannelExecutor`: `Puller`, `Maxwell3dEngine`, `Fermi2dEngine`, `MaxwellComputeEngine` regs, `TuringMmeSharedContext`) é dono exclusivo dos registradores, Data RAM de MME64 e decodificação de pushbuffer.
+   - `GPUBack` (`VkMaxwell3dSink`, `TextureDecodeCache`, `GeomBufferCache`, `SsboContentCache`, `CbufReadCache`, `DirtySurfaceIndex`, `DirtySsboIndex`, `HostMemoryGuard` writer) é dono exclusivo de caches, coerência e resolução de recursos. `VulkanWorker` nunca lê caches nem RAM do guest.
+2. **Pacotes `FrontOp` no anel SPSC `Front → Back` (por valor, reciclando alocações):**
+   - `Draw { state: Box<Maxwell3dDrawState>, kind, state_epoch }` (reciclado via free-list SPSC `Back → Front`, aproveitando `draw_state_pool` já existente em `engine_3d.rs:4554`; passo seguinte opcional: separar parte estática em `Arc<DrawStaticState>` quando `draw_state_gen` não muda).
+   - `ClearSurface`, `Blit2d`, `ComputeQmd { qmd_va, inline_qmd, ... }`, `InlineCbufBatch { runs, bytes }` (buffer `Vec<u8>` reciclado), `I2mUpload`, `DmaCopy`, `DmaClear`, `Barrier`, `SemaphoreRelease` / `QueryReport`, `SyncpointIncrement`, `SubmitEnd`, `SyncBarrier { work_seq, reply }`.
+3. **Ordem das escritas inline (`cb_u` = 20,8k words/f, ~83 KiB/f):**
+   - **`GPUFront` não escreve `PendingCbufWrite` direto em `HostMemory`**, pois sobrescreveria CBs de draws ainda na fila `Front → Back`.
+   - `GPUFront` envia `InlineCbufBatch` no próprio anel SPSC `Front → Back` (~`5 MB/s` a 60 FPS); `GPUBack` executa `write_gpu_batch` na ordem exata do stream imediatamente antes do draw seguinte. Elimina race de `write_epoch`/`HostMemory::lock_gate()` entre `Front` e `Back`.
+4. **Proteção contra sobrescrita pela CPU do guest:**
+   - Todo `SyncpointIncrement`, `SemaphoreRelease`, `DmaQueryReport`, `SemaphoreReport` e `record_async_submit_outcome` só é publicado ao guest CPU quando processado pelo **`GPUBack`** (após os draws/computes anteriores terem capturado/protegido seus dados). Assim a CPU do guest nunca reusa um buffer antes do `Back` consumi-lo.
+5. **Dependências de memória produzida pela GPU e macros que leem RAM (pontos de sincronização `Front → Back`):**
+   - **`ConditionalRender` (`engine_3d.rs:3033`) e MME64 DMA `op 7` (`mme_turing.rs:1493`):** únicos pontos no motor 3D que chamam `bus.read_gpu`. `Front` consulta lock-free a bbox/ranges de `pending_gpu_writes` + `DirtySsboIndex` + `DirtySurfaceIndex`; só espera `Back` (`up_to: WorkSeq`) se houver sobreposição. Caso contrário, lê direto sem sincronizar.
+   - **`SemaphoreAction::Acquire` (`exec.rs:1759, 2023, 2595`):** se o valor já satisfizer em RAM e não houver `SemaphoreRelease` pendente em voo para o mesmo endereço, passa sem stall; se pendente, sincroniza `up_to: WorkSeq` ou estaciona (`ParkedWork`).
+   - **`ComputeDispatch` (`178,6/f`):** `Front` envia apenas o `qmd_va` (ou QMD inline) para `GPUBack` ler e decodificar, evitando 100% dos stalls de QMD escrito por compute anterior no `Front`.
+   - **`PullerMsg::Drain` / `wait_and_land`:** pós-P15g, o SSBO quente da Praça aterrissa assincronamente na aposentadoria da fence (`read_lands ≈ 0/f` em steady-state).
+   - **Teto de sobreposição esperado em steady-state na Praça:** `0` a `<1` stall `Front → Back` por quadro; tempo de quadro limitado por `max(Front ~11,5 ms, Back ~21,5 ms, Worker ~14,5 ms) + fila/ociosidade` ≈ **`22–26 ms/f` (~`35–42 FPS`)** na primeira entrega do P16.
+6. **Comparação determinística `exact` vs. `split`:**
+   - `gpu_threading=exact` mantém a execução síncrona na mesma thread (chamada direta do mesmo consumidor `Back`, zero fila) como oráculo inalterado.
+   - `gpu_threading=split` liga o anel SPSC `Front → Back` entre exatamente o mesmo produtor e o mesmo consumidor; validação obrigatória por replay de `.vrtrace` (`exact` vs. `split`, incluindo atrasos artificiais no consumidor para testar ordem de efeitos, `docs/architecture.md §5`), `verify_mismatches=0` e paridade visual na Praça.

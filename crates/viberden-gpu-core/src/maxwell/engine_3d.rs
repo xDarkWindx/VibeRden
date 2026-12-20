@@ -3,6 +3,7 @@
 //! Register word offsets verified against `Vibeden/src/video_core/engines/maxwell_3d.h` and
 //! `NVIDIA/open-gpu-doc/classes/3d/clb197.h`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_hw_spec::maxwell::{MaxwellEngineClass, MaxwellSpecError, ampere_3d_reg, i2m_reg};
@@ -19,7 +20,8 @@ use super::{
     LOAD_MME_START_ADDRESS_RAM_POINTER, MAXWELL_3D_DIRTY_WORDS, MAXWELL_3D_REG_COUNT,
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
     MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
-    TuringMmeInterpreter, TuringMmeSharedContext, block_linear_footprint_bytes, combine_gpu_va_40,
+    TuringMmeInterpreter, TuringMmeProgramSnapshot, TuringMmeSharedContext,
+    block_linear_footprint_bytes, combine_gpu_va_40,
     depth_format_bpp, make_gpu_range,
     reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch},
     render_target_format_bpp,
@@ -368,6 +370,18 @@ impl NativeRootTables {
     /// Handles `SET_ROOT_TABLE_DATA` (`0x0142`): writes one 32-bit word at `(selected, offset)`
     /// and advances `offset` by `4`. Returns `false` if `offset` is misaligned or `>= 256`.
     pub fn load(&mut self, value: u32) -> bool {
+        self.load_with_undo(value, None)
+    }
+
+    pub(crate) fn selected_offset(&self) -> (usize, usize) {
+        (self.selected, self.offset)
+    }
+
+    pub(crate) fn load_with_undo(
+        &mut self,
+        value: u32,
+        undo: Option<&mut Vec<(usize, usize, u32, u64)>>,
+    ) -> bool {
         if !self.offset.is_multiple_of(4) || self.offset >= Self::SIZE_BYTES {
             return false;
         }
@@ -376,6 +390,11 @@ impl NativeRootTables {
             && let Some(dst) = table.get_mut(word_idx)
         {
             if *dst != value {
+                let prev_val = *dst;
+                let prev_gen = self.generations.get(self.selected).copied().unwrap_or(0);
+                if let Some(log) = undo {
+                    log.push((self.selected, word_idx, prev_val, prev_gen));
+                }
                 *dst = value;
                 if let Some(gen_slot) = self.generations.get_mut(self.selected) {
                     *gen_slot = gen_slot.wrapping_add(1);
@@ -385,6 +404,38 @@ impl NativeRootTables {
             return true;
         }
         false
+    }
+
+    pub(crate) fn restore_undo(
+        &mut self,
+        prev_selected: usize,
+        prev_offset: usize,
+        undo: &[(usize, usize, u32, u64)],
+    ) {
+        for &(bank, word_idx, prev_val, prev_gen) in undo.iter().rev() {
+            if let Some(table) = self.tables.get_mut(bank)
+                && let Some(dst) = table.get_mut(word_idx)
+            {
+                *dst = prev_val;
+            }
+            if let Some(gen_slot) = self.generations.get_mut(bank) {
+                *gen_slot = prev_gen;
+            }
+        }
+        self.selected = prev_selected;
+        self.offset = prev_offset;
+    }
+
+    /// Incrementally copies only banks whose monotonic generation counter differs from `src`.
+    pub(crate) fn sync_from(&mut self, src: &Self) {
+        for idx in 0..Self::COUNT {
+            if self.generations[idx] != src.generations[idx] {
+                self.tables[idx] = src.tables[idx];
+                self.generations[idx] = src.generations[idx];
+            }
+        }
+        self.selected = src.selected;
+        self.offset = src.offset;
     }
 
     /// Returns the mutation generation counter for constant buffer `bank` (`24..=31`), or `0`.
@@ -1475,6 +1526,8 @@ pub struct Maxwell3dEngine {
     mme: MaxwellMmeState,
     turing_mme: TuringMmeInterpreter,
     turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    turing_version: Arc<AtomicU64>,
+    turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     ampere_mode: bool,
     native_root_tables: NativeRootTables,
     upload: MaxwellI2mState,
@@ -1483,6 +1536,8 @@ pub struct Maxwell3dEngine {
     macro_params: Vec<u32>,
     macro_emitted_scratch: Vec<MmeEmittedMethod>,
     macro_reg_undo_scratch: Vec<super::reg_file::RegUndoEntry>,
+    macro_cb_undo_scratch: Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>,
+    macro_rt_undo_scratch: Vec<(usize, usize, u32, u64)>,
     provisional_scratch: ProvisionalRegScratch,
     draw_indexed: bool,
     draw_instance_offset: u32,
@@ -1575,11 +1630,17 @@ impl Maxwell3dEngine {
             regs.set_reset_default(b.wrapping_add(5), 2);
             regs.set_reset_default(b.wrapping_add(6), 1);
         }
+        let turing_shared = TuringMmeSharedContext::new_shared();
+        let turing_version = turing_shared
+            .lock()
+            .map_or_else(|_| Arc::new(AtomicU64::new(0)), |ctx| ctx.version_counter());
         Ok(Self {
             regs,
             mme: MaxwellMmeState::new(mme_limits)?,
             turing_mme: TuringMmeInterpreter::default(),
-            turing_shared: TuringMmeSharedContext::new_shared(),
+            turing_shared,
+            turing_version,
+            turing_snapshot_cache: None,
             ampere_mode: false,
             native_root_tables: NativeRootTables::new(),
             upload: MaxwellI2mState::default(),
@@ -1588,6 +1649,8 @@ impl Maxwell3dEngine {
             macro_params: Vec::new(),
             macro_emitted_scratch: Vec::new(),
             macro_reg_undo_scratch: Vec::new(),
+            macro_cb_undo_scratch: Vec::new(),
+            macro_rt_undo_scratch: Vec::new(),
             provisional_scratch: ProvisionalRegScratch::default(),
             draw_indexed: false,
             draw_instance_offset: 0,
@@ -1631,7 +1694,12 @@ impl Maxwell3dEngine {
     /// Attaches a TSG-shared MME64 program store context so 3D (`0xC797`) and Compute (`0xC7C0`)
     /// channels bound to the same TSG share MME64 instruction RAM and macro start addresses.
     pub fn set_shared_turing_context(&mut self, ctx: Arc<Mutex<TuringMmeSharedContext>>) {
+        let ver = ctx
+            .lock()
+            .map_or_else(|_| Arc::new(AtomicU64::new(0)), |c| c.version_counter());
         self.turing_shared = ctx;
+        self.turing_version = ver;
+        self.turing_snapshot_cache = None;
     }
 
     /// Returns the currently bound per-stage constant buffer slots (`[stage][0..18]`).
@@ -1731,9 +1799,13 @@ impl Maxwell3dEngine {
             ));
         }
 
-        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, out)
+        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, out, None, None)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "optional macro rollback logs avoid full const_buffers and NativeRootTables clones on hot macro calls"
+    )]
     fn apply_non_macro_method(
         &mut self,
         pos: WritePos,
@@ -1741,6 +1813,8 @@ impl Maxwell3dEngine {
         method: u16,
         argument: u32,
         out: &mut Vec<Maxwell3dOp>,
+        cb_undo: Option<&mut Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>>,
+        rt_undo: Option<&mut Vec<(usize, usize, u32, u64)>>,
     ) -> Result<(), MaxwellFrontError> {
         let next_shadow_control = if method == MAXWELL_3D_SHADOW_RAM_CONTROL {
             Some(ShadowRamControl::decode(argument)?)
@@ -1753,7 +1827,7 @@ impl Maxwell3dEngine {
             self.regs
                 .write_shadow_direct(MAXWELL_3D_SHADOW_RAM_CONTROL, argument);
         }
-        self.apply_side_effects_and_triggers(pos, channel, method, resolved, out)
+        self.apply_side_effects_and_triggers(pos, channel, method, resolved, out, cb_undo, rt_undo)
     }
 
     fn process_macro_dispatch(
@@ -1809,21 +1883,35 @@ impl Maxwell3dEngine {
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         let exec_res = if self.ampere_mode {
+            let cur_ver = self.turing_version.load(Ordering::Acquire);
+            let snap = if let Some((cached_ver, ref cached_snap)) = self.turing_snapshot_cache
+                && cached_ver == cur_ver
+            {
+                Arc::clone(cached_snap)
+            } else {
+                let mut ctx = self.turing_shared.lock().map_err(|_| {
+                    MaxwellFrontError::InvalidEngineConfig(
+                        "Turing MME64 shared context lock poisoned",
+                    )
+                })?;
+                let (ver, s) = ctx.graphics_snapshot();
+                drop(ctx);
+                self.turing_snapshot_cache = Some((ver, Arc::clone(&s)));
+                s
+            };
             let mut provisional_view =
                 FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
-            let ctx = self.turing_shared.lock().map_err(|_| {
-                MaxwellFrontError::InvalidEngineConfig("Turing MME64 shared context lock poisoned")
-            })?;
-            let r = self.turing_mme.execute_macro(
-                ctx.graphics(),
-                macro_index,
-                &params,
-                &mut provisional_view,
-                bus,
-                &mut emitted,
-            );
-            drop(ctx);
-            r.map(|_| ()).map_err(MaxwellFrontError::from)
+            self.turing_mme
+                .execute_snapshot(
+                    &snap,
+                    macro_index,
+                    &params,
+                    &mut provisional_view,
+                    bus,
+                    &mut emitted,
+                )
+                .map(|_| ())
+                .map_err(MaxwellFrontError::from)
         } else {
             let mut provisional_view =
                 FastMaxwell3dProvisionalView::new(&self.regs, &mut self.provisional_scratch);
@@ -1845,10 +1933,12 @@ impl Maxwell3dEngine {
 
         let mut touches_mme = false;
         let mut touches_upload = false;
-        let mut touches_cb = false;
-        let mut touches_rt = false;
         let mut reg_undo = std::mem::take(&mut self.macro_reg_undo_scratch);
         reg_undo.clear();
+        let mut cb_undo = std::mem::take(&mut self.macro_cb_undo_scratch);
+        cb_undo.clear();
+        let mut rt_undo = std::mem::take(&mut self.macro_rt_undo_scratch);
+        rt_undo.clear();
         for item in &emitted {
             let m = item.method;
             if usize::from(m) >= MAXWELL_3D_REG_COUNT {
@@ -1866,14 +1956,6 @@ impl Maxwell3dEngine {
                 maxwell3d_reg::CONST_BUFFER_DATA_FIRST..=maxwell3d_reg::CONST_BUFFER_DATA_LAST => {
                     if let Some(entry) = self.regs.save_undo(maxwell3d_reg::CONST_BUFFER_OFFSET) {
                         reg_undo.push(entry);
-                    }
-                }
-                0x0904 | 0x090C | 0x0914 | 0x091C | 0x0924 => {
-                    touches_cb = true;
-                }
-                maxwell3d_reg::SET_ROOT_TABLE_SELECTOR | maxwell3d_reg::SET_ROOT_TABLE_DATA => {
-                    if self.ampere_mode {
-                        touches_rt = true;
                     }
                 }
                 LOAD_MME_INSTRUCTION_RAM_POINTER
@@ -1898,17 +1980,23 @@ impl Maxwell3dEngine {
         let prev_gen = self.regs.generation();
         let draw_indexed_snapshot = self.draw_indexed;
         let draw_instance_offset_snapshot = self.draw_instance_offset;
+        let (prev_rt_sel, prev_rt_off) = self.native_root_tables.selected_offset();
         let mme_snapshot = touches_mme.then(|| Box::new(self.mme.clone()));
         let upload_snapshot = touches_upload.then(|| Box::new(self.upload.clone()));
-        let const_buffers_snapshot = touches_cb.then_some(self.const_buffers);
-        let root_tables_snapshot = touches_rt.then(|| self.native_root_tables.clone());
         let start_out = out.len();
         for &item in &emitted {
             if usize::from(item.method) >= MAXWELL_3D_REG_COUNT {
                 continue;
             }
-            if let Err(err) = self.apply_non_macro_method(pos, channel, item.method, item.arg, out)
-            {
+            if let Err(err) = self.apply_non_macro_method(
+                pos,
+                channel,
+                item.method,
+                item.arg,
+                out,
+                Some(&mut cb_undo),
+                Some(&mut rt_undo),
+            ) {
                 self.regs.restore_undo(&reg_undo, prev_shadow_ctrl, prev_gen);
                 self.draw_indexed = draw_indexed_snapshot;
                 self.draw_instance_offset = draw_instance_offset_snapshot;
@@ -1918,23 +2006,43 @@ impl Maxwell3dEngine {
                 if let Some(upload) = upload_snapshot {
                     self.upload = *upload;
                 }
-                if let Some(cb) = const_buffers_snapshot {
-                    self.const_buffers = cb;
+                for &(stage, slot, prev_cb) in cb_undo.iter().rev() {
+                    if let Some(stage_slots) = self.const_buffers.get_mut(stage)
+                        && let Some(entry) = stage_slots.get_mut(slot)
+                    {
+                        *entry = prev_cb;
+                    }
                 }
-                if let Some(rt) = root_tables_snapshot {
-                    self.native_root_tables = rt;
+                if !rt_undo.is_empty()
+                    || self.native_root_tables.selected_offset() != (prev_rt_sel, prev_rt_off)
+                {
+                    self.native_root_tables
+                        .restore_undo(prev_rt_sel, prev_rt_off, &rt_undo);
+                    // Invalidate pooled root-table copies so `sync_from` never trusts a rolled-back generation.
+                    self.root_tables_pool = None;
+                    for s in &mut self.draw_state_pool {
+                        s.native_root_tables = None;
+                    }
                 }
                 out.truncate(start_out);
                 self.macro_emitted_scratch = emitted;
                 self.macro_reg_undo_scratch = reg_undo;
+                self.macro_cb_undo_scratch = cb_undo;
+                self.macro_rt_undo_scratch = rt_undo;
                 return Err(err);
             }
         }
         self.macro_emitted_scratch = emitted;
         self.macro_reg_undo_scratch = reg_undo;
+        self.macro_cb_undo_scratch = cb_undo;
+        self.macro_rt_undo_scratch = rt_undo;
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "optional macro rollback logs avoid full const_buffers and NativeRootTables clones"
+    )]
     fn apply_side_effects_and_triggers(
         &mut self,
         pos: WritePos,
@@ -1942,6 +2050,8 @@ impl Maxwell3dEngine {
         method: u16,
         resolved: u32,
         out: &mut Vec<Maxwell3dOp>,
+        cb_undo: Option<&mut Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>>,
+        rt_undo: Option<&mut Vec<(usize, usize, u32, u64)>>,
     ) -> Result<(), MaxwellFrontError> {
         match method {
             maxwell3d_reg::FALCON_FIRMWARE_CALL4 => {
@@ -1959,7 +2069,7 @@ impl Maxwell3dEngine {
                             .wrapping_add(maxwell3d_reg::BIND_GROUP_CB_OFFSET),
                     ) / maxwell3d_reg::BIND_GROUP_STRIDE,
                 );
-                self.apply_bind_group_cb(stage, resolved)?;
+                self.apply_bind_group_cb(stage, resolved, cb_undo)?;
             }
             maxwell3d_reg::SET_ROOT_TABLE_SELECTOR => {
                 if self.ampere_mode {
@@ -1967,7 +2077,7 @@ impl Maxwell3dEngine {
                 }
             }
             maxwell3d_reg::SET_ROOT_TABLE_DATA => {
-                if self.ampere_mode && !self.native_root_tables.load(resolved) {
+                if self.ampere_mode && !self.native_root_tables.load_with_undo(resolved, rt_undo) {
                     return Err(MaxwellFrontError::InvalidEngineConfig(
                         "invalid native root table upload",
                     ));
@@ -2160,7 +2270,8 @@ impl Maxwell3dEngine {
             .write_direct(maxwell3d_reg::CONST_BUFFER_OFFSET, next)?;
 
         let mut guest_memory_writes = Vec::new();
-        if base_addr.get() != 0
+        if !self.fast_draw_capture
+            && base_addr.get() != 0
             && offset.checked_add(4).is_some_and(|end| end <= size)
             && let Some(write_va) = base_addr.get().checked_add(u64::from(offset))
             && let Ok(range) = make_gpu_range(
@@ -2192,10 +2303,22 @@ impl Maxwell3dEngine {
         &mut self,
         stage: usize,
         raw_config: u32,
+        cb_undo: Option<&mut Vec<(usize, usize, Option<Maxwell3dConstBufferBinding>)>>,
     ) -> Result<(), MaxwellFrontError> {
         let valid = (raw_config & 1) != 0;
         let [slot_u8, _, _, _] = (raw_config.wrapping_shr(4) & 0x1F).to_le_bytes();
         let slot = usize::from(slot_u8);
+        let next_binding = if valid {
+            let address = combine_gpu_va_40(
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
+                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
+                "maxwell3d_const_buffer",
+            )?;
+            let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
+            Some(Maxwell3dConstBufferBinding { address, size })
+        } else {
+            None
+        };
         let binding_slot = self
             .const_buffers
             .get_mut(stage)
@@ -2203,17 +2326,10 @@ impl Maxwell3dEngine {
             .ok_or(MaxwellFrontError::InvalidEngineConfig(
                 "const buffer slot out of range",
             ))?;
-        if valid {
-            let address = combine_gpu_va_40(
-                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_HIGH),
-                self.regs.read(maxwell3d_reg::CONST_BUFFER_ADDRESS_LOW),
-                "maxwell3d_const_buffer",
-            )?;
-            let size = self.regs.read(maxwell3d_reg::CONST_BUFFER_SIZE);
-            *binding_slot = Some(Maxwell3dConstBufferBinding { address, size });
-        } else {
-            *binding_slot = None;
+        if let Some(log) = cb_undo {
+            log.push((stage, slot, *binding_slot));
         }
+        *binding_slot = next_binding;
         Ok(())
     }
 
@@ -2263,8 +2379,10 @@ impl Maxwell3dEngine {
                 .ok_or(MaxwellFrontError::InvalidEngineConfig(
                     "CLEAR_SURFACE targets unbound RT",
                 ))?;
-            bound.push(rt.range);
-            written.push(rt.range);
+            if !self.fast_draw_capture {
+                bound.push(rt.range);
+                written.push(rt.range);
+            }
             Some(rt)
         } else {
             None
@@ -2278,8 +2396,10 @@ impl Maxwell3dEngine {
                     "CLEAR_SURFACE targets unbound ZETA",
                 ))?;
             zeta_range = Some(zeta.range);
-            bound.push(zeta.range);
-            written.push(zeta.range);
+            if !self.fast_draw_capture {
+                bound.push(zeta.range);
+                written.push(zeta.range);
+            }
             Some(zeta)
         } else {
             None
@@ -2470,10 +2590,14 @@ impl Maxwell3dEngine {
             ByteLen::new(16)
         };
         let range = make_gpu_range("maxwell3d_semaphore", addr, byte_len)?;
-        let (reads, writes) = match operation {
-            1 => (vec![range], Vec::new()),
-            0 | 2 => (Vec::new(), vec![range]),
-            _ => (Vec::new(), Vec::new()),
+        let (reads, writes) = if self.fast_draw_capture {
+            (Vec::new(), Vec::new())
+        } else {
+            match operation {
+                1 => (vec![range], Vec::new()),
+                0 | 2 => (Vec::new(), vec![range]),
+                _ => (Vec::new(), Vec::new()),
+            }
         };
         Ok(Maxwell3dOp {
             pos,
@@ -2629,7 +2753,7 @@ impl Maxwell3dEngine {
             let mut rt_box = prev_rt_box
                 .or_else(|| self.root_tables_pool.take())
                 .unwrap_or_else(|| Box::new(NativeRootTables::new()));
-            (*rt_box).clone_from(&self.native_root_tables);
+            (*rt_box).sync_from(&self.native_root_tables);
             (
                 GpuVAddr::ZERO,
                 self.decode_ampere_shader_addresses(),

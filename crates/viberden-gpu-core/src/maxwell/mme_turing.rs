@@ -6,6 +6,7 @@
 //! - Hardware origin: Mesa `mme_tu104_sim.c` / `mme_tu104.c` (TU104/GA10x dual-issue VLIW MME64).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_types::GpuVAddr;
@@ -267,11 +268,20 @@ impl fmt::Display for TuringMmeError {
 
 impl std::error::Error for TuringMmeError {}
 
+/// Precomputed fast-path flags on a decoded [`TuringMmeInstruction`].
+const FLAG_LANE0_ZERO_NOP: u8 = 1 << 0;
+const FLAG_LANE1_ZERO_NOP: u8 = 1 << 1;
+const FLAG_HAS_OUT0: u8 = 1 << 2;
+const FLAG_HAS_OUT1: u8 = 1 << 3;
+const FLAG_HAS_ANY_OUT: u8 = FLAG_HAS_OUT0 | FLAG_HAS_OUT1;
+
 /// Decoded 96-bit Turing/Ampere MME64 dual-issue VLIW instruction (`macro_turing.h:73-123`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TuringMmeInstruction {
     /// 16-bit immediates for ALU lanes `[0, 1]`.
     pub imm: [u32; 2],
+    /// Sign-extended 16-bit immediates for ALU lanes `[0, 1]`.
+    pub imm_sext: [u32; 2],
     /// 5-bit ALU opcodes for lanes `[0, 1]`.
     pub op: [u8; 2],
     /// 5-bit destination registers (`0..24` = GPR, `24` = discard) for lanes `[0, 1]`.
@@ -290,6 +300,8 @@ pub struct TuringMmeInstruction {
     pub pred_reg: u8,
     /// 2-bit bitmask of parameter FIFO loads (`bit 0` => `load[0]`, `bit 1` => `load[1]`).
     pub load_mask: u8,
+    /// Precomputed NOP/output fast-path flags (`FLAG_*`).
+    pub flags: u8,
     /// `true` when predicate mode `!= 0`.
     pub predicated: bool,
     /// Delay-slot termination flag (`bit 0` of the 96-bit instruction).
@@ -356,9 +368,9 @@ const fn u32_to_u8_low(val: u32) -> u8 {
     b0
 }
 
-fn sign_extend_16(raw: u32) -> u32 {
+const fn sign_extend_16(raw: u32) -> u32 {
     let [b0, b1, _, _] = raw.to_le_bytes();
-    let signed = i32::from(i16::from_le_bytes([b0, b1]));
+    let signed = i16::from_le_bytes([b0, b1]) as i32;
     signed.cast_unsigned()
 }
 
@@ -433,8 +445,24 @@ impl TuringMmeInstruction {
             load_lane = load_lane.wrapping_add(1);
         }
 
+        let imm_sext = [sign_extend_16(imm[0]), sign_extend_16(imm[1])];
+        let mut flags = 0_u8;
+        if op[0] == 0 && src_a[0] == 24 && src_b[0] == 24 && dst[0] == 24 {
+            flags |= FLAG_LANE0_ZERO_NOP;
+        }
+        if op[1] == 0 && src_a[1] == 24 && src_b[1] == 24 && dst[1] == 24 {
+            flags |= FLAG_LANE1_ZERO_NOP;
+        }
+        if out_method[0] != 0 || out_emit[0] != 0 {
+            flags |= FLAG_HAS_OUT0;
+        }
+        if out_method[1] != 0 || out_emit[1] != 0 {
+            flags |= FLAG_HAS_OUT1;
+        }
+
         Self {
             imm,
+            imm_sext,
             op,
             dst,
             src_a,
@@ -444,10 +472,99 @@ impl TuringMmeInstruction {
             predicate_masks: [mask_false, mask_true],
             pred_reg,
             load_mask,
+            flags,
             predicated,
             end_next,
         }
     }
+}
+
+/// Immutable snapshot of a [`TuringMmeProgramStore`] cached lock-free by engines.
+#[derive(Debug)]
+pub struct TuringMmeProgramSnapshot {
+    decoded: Box<[TuringMmeInstruction]>,
+    positions: [Option<u32>; TURING_MME_MACRO_COUNT],
+    macro_has_state_read: [bool; TURING_MME_MACRO_COUNT],
+}
+
+impl TuringMmeProgramSnapshot {
+    fn from_store(store: &TuringMmeProgramStore) -> Self {
+        let mut macro_has_state_read = [false; TURING_MME_MACRO_COUNT];
+        if store.state_read_count > 0 {
+            for (slot_idx, pos_opt) in store.positions.iter().enumerate() {
+                if let Some(start_pc) = *pos_opt
+                    && let Some(flag) = macro_has_state_read.get_mut(slot_idx)
+                {
+                    *flag = macro_reaches_state_read(&store.decoded, start_pc);
+                }
+            }
+        }
+        Self {
+            decoded: store.decoded.clone(),
+            positions: store.positions,
+            macro_has_state_read,
+        }
+    }
+}
+
+/// Conservative reachability check for whether any instruction reachable from `start_pc`
+/// executes `STATE` (`op == 22`), accounting for branches, loops, and delay slots.
+fn macro_reaches_state_read(instructions: &[TuringMmeInstruction], start_pc: u32) -> bool {
+    const WORDS: usize = TURING_MME_MAX_INSTRUCTIONS / 64;
+    let mut visited_normal = [0_u64; WORDS];
+    let mut visited_delay = [0_u64; WORDS];
+    let mut worklist: Vec<(u32, bool)> = Vec::with_capacity(32);
+    worklist.push((start_pc, false));
+    while let Some((pc, is_delay)) = worklist.pop() {
+        let idx = pc as usize;
+        let Some(&inst) = instructions.get(idx) else {
+            continue;
+        };
+        let word_idx = idx >> 6;
+        let bit = 1_u64 << (idx & 63);
+        let visited = if is_delay {
+            &mut visited_delay
+        } else {
+            &mut visited_normal
+        };
+        let Some(slot) = visited.get_mut(word_idx) else {
+            continue;
+        };
+        if (*slot & bit) != 0 {
+            continue;
+        }
+        *slot |= bit;
+        if inst.op[0] == 22 || inst.op[1] == 22 {
+            return true;
+        }
+        if is_delay {
+            continue;
+        }
+        let next_is_delay = inst.end_next;
+        worklist.push((pc.wrapping_add(1), next_is_delay));
+        for lane in 0..2_usize {
+            let op_l = at2(inst.op, lane);
+            let imm_l = at2(inst.imm, lane);
+            match op_l {
+                23 => {
+                    worklist.push((pc.wrapping_add(imm_l), next_is_delay));
+                }
+                24 => {
+                    worklist.push((pc.wrapping_add(imm_l & 0x7FFF), next_is_delay));
+                }
+                25..=29 => {
+                    let offset = (imm_l.wrapping_shl(19).cast_signed()) >> 19;
+                    if offset != -4096 {
+                        let cancels_end = (imm_l & 0x4000) != 0;
+                        let target = pc.cast_signed().wrapping_add(offset).cast_unsigned();
+                        worklist.push((target, next_is_delay && !cancels_end));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Pure Turing/Ampere MME64 program RAM (`0x1000` 96-bit instructions) and macro entry-point table.
@@ -459,6 +576,8 @@ pub struct TuringMmeProgramStore {
     write_offset: usize,
     start_address_ptr: usize,
     code_generation: u64,
+    state_read_count: usize,
+    cached_snapshot: Option<Arc<TuringMmeProgramSnapshot>>,
 }
 
 impl Default for TuringMmeProgramStore {
@@ -479,7 +598,19 @@ impl TuringMmeProgramStore {
             write_offset: 0,
             start_address_ptr: 0,
             code_generation: 0,
+            state_read_count: 0,
+            cached_snapshot: None,
         }
+    }
+
+    /// Returns a cached immutable snapshot of the decoded instructions and macro table.
+    pub fn snapshot(&mut self) -> Arc<TuringMmeProgramSnapshot> {
+        if let Some(ref snap) = self.cached_snapshot {
+            return Arc::clone(snap);
+        }
+        let snap = Arc::new(TuringMmeProgramSnapshot::from_store(self));
+        self.cached_snapshot = Some(Arc::clone(&snap));
+        snap
     }
 
     /// Returns the monotonic generation bumped on every instruction word write.
@@ -549,8 +680,17 @@ impl TuringMmeProgramStore {
                 .unwrap_or(0),
         ];
         if let Some(decoded_slot) = self.decoded.get_mut(inst_idx) {
-            *decoded_slot = TuringMmeInstruction::decode(triple);
+            let old_state_read = decoded_slot.op[0] == 22 || decoded_slot.op[1] == 22;
+            let next_inst = TuringMmeInstruction::decode(triple);
+            let new_state_read = next_inst.op[0] == 22 || next_inst.op[1] == 22;
+            if old_state_read && !new_state_read {
+                self.state_read_count = self.state_read_count.saturating_sub(1);
+            } else if !old_state_read && new_state_read {
+                self.state_read_count = self.state_read_count.saturating_add(1);
+            }
+            *decoded_slot = next_inst;
         }
+        self.cached_snapshot = None;
         self.code_generation = self.code_generation.saturating_add(1);
         Ok(())
     }
@@ -577,6 +717,7 @@ impl TuringMmeProgramStore {
             return Err(TuringMmeError::InstructionRamOutOfBounds(start));
         }
         *slot = Some(arg);
+        self.cached_snapshot = None;
         self.start_address_ptr = self.start_address_ptr.saturating_add(1);
         Ok(())
     }
@@ -587,18 +728,30 @@ impl TuringMmeProgramStore {
 ///
 /// Compute channels execute against the shared 3D program store until Compute explicitly uploads
 /// its own macros (`0x0045` / `0x0047`), matching `Vibeden/src/video_core/engines/kepler_compute.cpp:206-210`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TuringMmeSharedContext {
     graphics: TuringMmeProgramStore,
     compute: TuringMmeProgramStore,
     compute_uploaded: bool,
+    version: Arc<AtomicU64>,
+}
+
+impl Default for TuringMmeSharedContext {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TuringMmeSharedContext {
     /// Creates a new TSG-scoped shared MME64 context.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            graphics: TuringMmeProgramStore::new(),
+            compute: TuringMmeProgramStore::new(),
+            compute_uploaded: false,
+            version: Arc::new(AtomicU64::new(1)),
+        }
     }
 
     /// Creates a new `Arc<Mutex<TuringMmeSharedContext>>` ready to attach across channels in a TSG.
@@ -607,14 +760,38 @@ impl TuringMmeSharedContext {
         Arc::new(Mutex::new(Self::new()))
     }
 
+    /// Returns the shared monotonic version counter bumped on any graphics or compute store write.
+    #[must_use]
+    pub fn version_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.version)
+    }
+
+    /// Returns the current store version and a cached immutable snapshot of the 3D store.
+    pub fn graphics_snapshot(&mut self) -> (u64, Arc<TuringMmeProgramSnapshot>) {
+        let ver = self.version.load(Ordering::Acquire);
+        (ver, self.graphics.snapshot())
+    }
+
+    /// Returns the current store version and a cached immutable snapshot of the active Compute store.
+    pub fn compute_snapshot(&mut self) -> (u64, Arc<TuringMmeProgramSnapshot>) {
+        let ver = self.version.load(Ordering::Acquire);
+        let snap = if self.compute_uploaded {
+            self.compute.snapshot()
+        } else {
+            self.graphics.snapshot()
+        };
+        (ver, snap)
+    }
+
     /// Returns a shared reference to the 3D (`0xC797`) MME64 program store.
     #[must_use]
     pub const fn graphics(&self) -> &TuringMmeProgramStore {
         &self.graphics
     }
 
-    /// Returns a mutable reference to the 3D (`0xC797`) MME64 program store.
+    /// Returns a mutable reference to the 3D (`0xC797`) MME64 program store and bumps the shared version.
     pub fn graphics_mut(&mut self) -> &mut TuringMmeProgramStore {
+        self.version.fetch_add(1, Ordering::Release);
         &mut self.graphics
     }
 
@@ -640,6 +817,7 @@ impl TuringMmeSharedContext {
         {
             self.compute_uploaded = true;
         }
+        self.version.fetch_add(1, Ordering::Release);
         self.compute.write_upload_method(method, arg)
     }
 
@@ -743,7 +921,51 @@ impl TuringMmeInterpreter {
             self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
             return Err(TuringMmeError::MacroNotLoaded(macro_index));
         };
-        self.execute_at_pc(store.decoded_instructions(), start_pc, params, regs, bus, out)
+        self.execute_at_pc_inner(
+            store.decoded_instructions(),
+            start_pc,
+            params,
+            regs,
+            bus,
+            out,
+            true,
+        )
+    }
+
+    /// Executes `macro_index` from a lock-free [`TuringMmeProgramSnapshot`], skipping provisional
+    /// register mirroring when the macro statically cannot reach any `STATE` (`op 22`) read.
+    pub fn execute_snapshot<R: MmeRegisterFile>(
+        &mut self,
+        snap: &TuringMmeProgramSnapshot,
+        macro_index: usize,
+        params: &[u32],
+        regs: &mut R,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<TuringMmeExecReport, TuringMmeError> {
+        let Some(slot) = snap.positions.get(macro_index) else {
+            let idx = u16::try_from(macro_index).unwrap_or(u16::MAX);
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(TuringMmeError::MacroIndexOutOfBounds(idx));
+        };
+        let Some(start_pc) = *slot else {
+            self.counters.errors_rejected = self.counters.errors_rejected.saturating_add(1);
+            return Err(TuringMmeError::MacroNotLoaded(macro_index));
+        };
+        let track_provisional = snap
+            .macro_has_state_read
+            .get(macro_index)
+            .copied()
+            .unwrap_or(true);
+        self.execute_at_pc_inner(
+            &snap.decoded,
+            start_pc,
+            params,
+            regs,
+            bus,
+            out,
+            track_provisional,
+        )
     }
 
     /// Executes decoded MME64 instructions starting at instruction PC `start_pc`.
@@ -755,6 +977,23 @@ impl TuringMmeInterpreter {
         regs: &mut R,
         bus: Option<&mut dyn GpuMemoryBus>,
         out: &mut Vec<MmeEmittedMethod>,
+    ) -> Result<TuringMmeExecReport, TuringMmeError> {
+        self.execute_at_pc_inner(instructions, start_pc, params, regs, bus, out, true)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper forwarding execution state and provisional-mirror flag"
+    )]
+    fn execute_at_pc_inner<R: MmeRegisterFile>(
+        &mut self,
+        instructions: &[TuringMmeInstruction],
+        start_pc: u32,
+        params: &[u32],
+        regs: &mut R,
+        bus: Option<&mut dyn GpuMemoryBus>,
+        out: &mut Vec<MmeEmittedMethod>,
+        track_provisional: bool,
     ) -> Result<TuringMmeExecReport, TuringMmeError> {
         let start_out_len = out.len();
         self.dram_undo_scratch.clear();
@@ -773,6 +1012,7 @@ impl TuringMmeInterpreter {
             regs,
             bus,
             out,
+            track_provisional,
         );
 
         match result {
@@ -836,6 +1076,7 @@ fn execute_program<R: MmeRegisterFile>(
     regs: &mut R,
     mut bus: Option<&mut dyn GpuMemoryBus>,
     out: &mut Vec<MmeEmittedMethod>,
+    track_provisional: bool,
 ) -> Result<TuringMmeExecReport, TuringMmeError> {
     let mut gprs = [0_u32; TURING_MME_GPR_COUNT];
     let mut initialized = 0_u32;
@@ -869,24 +1110,40 @@ fn execute_program<R: MmeRegisterFile>(
         };
 
         let mut load = [0_u32; 2];
-        for (lane, load_slot) in load.iter_mut().enumerate() {
-            if (inst.load_mask & (1_u8 << lane)) != 0 {
-                let active_params: &[u32] = if using_dma_fifo {
-                    dma_fifo.get(..dma_fifo_len).unwrap_or(&[])
-                } else {
-                    initial_params
-                };
+        if inst.load_mask != 0 {
+            let active_params: &[u32] = if using_dma_fifo {
+                dma_fifo.get(..dma_fifo_len).unwrap_or(&[])
+            } else {
+                initial_params
+            };
+            if (inst.load_mask & 1) != 0 {
                 let Some(&word) = active_params.get(param_cursor) else {
                     return Err(TuringMmeError::ParameterFifoUnderflow);
                 };
-                *load_slot = word;
+                load[0] = word;
+                param_cursor = param_cursor.saturating_add(1);
+                consumed_params = consumed_params.saturating_add(1);
+            }
+            if (inst.load_mask & 2) != 0 {
+                let Some(&word) = active_params.get(param_cursor) else {
+                    return Err(TuringMmeError::ParameterFifoUnderflow);
+                };
+                load[1] = word;
                 param_cursor = param_cursor.saturating_add(1);
                 consumed_params = consumed_params.saturating_add(1);
             }
         }
 
         let mask = if inst.predicated {
-            let pred_val = get_source(inst.pred_reg, 0, &gprs, initialized, inst.imm, load)?;
+            let pred_val = get_source(
+                inst.pred_reg,
+                0,
+                &gprs,
+                initialized,
+                inst.imm,
+                inst.imm_sext,
+                load,
+            )?;
             at2(inst.predicate_masks, usize::from(pred_val != 0))
         } else {
             15
@@ -894,254 +1151,186 @@ fn execute_program<R: MmeRegisterFile>(
 
         let mut next_pc = pc.wrapping_add(1);
         let mut branch_cancels_end = false;
-        let mut executed_mask = 0_u8;
         let mut alu = [0_u32; 2];
+        let exec0 = (mask & 1) != 0;
+        let exec1 = (mask & 2) != 0;
 
-        for (lane, alu_slot) in alu.iter_mut().enumerate() {
-            if (mask & (1_u8 << lane)) == 0 {
-                continue;
+        if exec0 {
+            if (inst.flags & FLAG_LANE0_ZERO_NOP) != 0 {
+                carry = 0;
+            } else {
+                let op_lane = inst.op[0];
+                let dst_lane = inst.dst[0];
+                let x = get_source(
+                    inst.src_a[0],
+                    0,
+                    &gprs,
+                    initialized,
+                    inst.imm,
+                    inst.imm_sext,
+                    load,
+                )?;
+                let y = get_source(
+                    inst.src_b[0],
+                    0,
+                    &gprs,
+                    initialized,
+                    inst.imm,
+                    inst.imm_sext,
+                    load,
+                )?;
+                alu[0] = exec_alu_op(
+                    op_lane,
+                    x,
+                    y,
+                    inst.imm[0],
+                    pc,
+                    &mut carry,
+                    &mut next_pc,
+                    &mut branch_cancels_end,
+                    &mut stopped,
+                    &mut loop_count,
+                    &mut loop_start,
+                    &mut loop_end,
+                    dram,
+                    dram_undo,
+                    dma_fifo,
+                    dma_raw_bytes,
+                    dma_reads_delta,
+                    &mut using_dma_fifo,
+                    &mut dma_fifo_len,
+                    &mut param_cursor,
+                    &mut dma_count,
+                    address_high,
+                    address_low,
+                    regs,
+                    &mut bus,
+                )?;
+                if usize::from(dst_lane) > TURING_MME_GPR_COUNT {
+                    return Err(TuringMmeError::InvalidDestinationRegister(dst_lane));
+                }
             }
-            executed_mask |= 1_u8 << lane;
-            let op_lane = at2(inst.op, lane);
-            let dst_lane = at2(inst.dst, lane);
-            let x = get_source(
-                at2(inst.src_a, lane),
-                lane,
-                &gprs,
-                initialized,
-                inst.imm,
-                load,
-            )?;
-            let y = get_source(
-                at2(inst.src_b, lane),
-                lane,
-                &gprs,
-                initialized,
-                inst.imm,
-                load,
-            )?;
-            let imm_lane = at2(inst.imm, lane);
+        }
 
-            let value = match op_lane {
-                0 => {
-                    let (sum, ovf) = x.overflowing_add(y);
-                    carry = u32::from(ovf);
-                    sum
+        if exec1 {
+            if (inst.flags & FLAG_LANE1_ZERO_NOP) != 0 {
+                carry = 0;
+            } else {
+                let op_lane = inst.op[1];
+                let dst_lane = inst.dst[1];
+                let x = get_source(
+                    inst.src_a[1],
+                    1,
+                    &gprs,
+                    initialized,
+                    inst.imm,
+                    inst.imm_sext,
+                    load,
+                )?;
+                let y = get_source(
+                    inst.src_b[1],
+                    1,
+                    &gprs,
+                    initialized,
+                    inst.imm,
+                    inst.imm_sext,
+                    load,
+                )?;
+                alu[1] = exec_alu_op(
+                    op_lane,
+                    x,
+                    y,
+                    inst.imm[1],
+                    pc,
+                    &mut carry,
+                    &mut next_pc,
+                    &mut branch_cancels_end,
+                    &mut stopped,
+                    &mut loop_count,
+                    &mut loop_start,
+                    &mut loop_end,
+                    dram,
+                    dram_undo,
+                    dma_fifo,
+                    dma_raw_bytes,
+                    dma_reads_delta,
+                    &mut using_dma_fifo,
+                    &mut dma_fifo_len,
+                    &mut param_cursor,
+                    &mut dma_count,
+                    address_high,
+                    address_low,
+                    regs,
+                    &mut bus,
+                )?;
+                if usize::from(dst_lane) > TURING_MME_GPR_COUNT {
+                    return Err(TuringMmeError::InvalidDestinationRegister(dst_lane));
                 }
-                1 => x.wrapping_add(y).wrapping_add(carry),
-                2 => {
-                    let (diff, borrow) = x.overflowing_sub(y);
-                    carry = u32::from(borrow);
-                    diff
-                }
-                3 => x.wrapping_sub(y).wrapping_sub(carry),
-                4 | 6 => {
-                    let (a, b) = if op_lane == 4 {
-                        (
-                            i64::from(x.cast_signed()).cast_unsigned(),
-                            i64::from(y.cast_signed()).cast_unsigned(),
-                        )
-                    } else {
-                        (u64::from(x), u64::from(y))
-                    };
-                    let product = a.wrapping_mul(b);
-                    let [b0, b1, b2, b3, b4, b5, b6, b7] = product.to_le_bytes();
-                    carry = u32::from_le_bytes([b4, b5, b6, b7]);
-                    u32::from_le_bytes([b0, b1, b2, b3])
-                }
-                5 => carry,
-                7 => {
-                    if x != 0x1000 || y != 1 {
-                        return Err(TuringMmeError::UnsupportedExtendedOp { x, y });
-                    }
-                    if dma_count != 0 {
-                        let address = u64::from(address_high)
-                            .wrapping_shl(32)
-                            .wrapping_add(u64::from(address_low));
-                        let Some(bus_ref) = bus.as_deref_mut() else {
-                            return Err(TuringMmeError::FifoDmaReadFailed {
-                                address,
-                                words: dma_count,
-                            });
-                        };
-                        let byte_len = dma_count.wrapping_mul(4);
-                        dma_raw_bytes.resize(byte_len, 0_u8);
-                        if bus_ref
-                            .read_gpu(GpuVAddr::new(address), &mut dma_raw_bytes[..byte_len])
-                            .is_err()
-                        {
-                            return Err(TuringMmeError::FifoDmaReadFailed {
-                                address,
-                                words: dma_count,
-                            });
-                        }
-                        let (chunks, _) = dma_raw_bytes[..byte_len].as_chunks::<4>();
-                        for (dst_slot, &chunk) in dma_fifo.iter_mut().take(dma_count).zip(chunks) {
-                            *dst_slot = u32::from_le_bytes(chunk);
-                        }
-                        using_dma_fifo = true;
-                        dma_fifo_len = dma_count;
-                        param_cursor = 0;
-                        dma_count = 0;
-                        *dma_reads_delta = dma_reads_delta.saturating_add(1);
-                    }
-                    0
-                }
-                8 => x.leading_zeros(),
-                9 => x.wrapping_shl(y & 31),
-                10 => x.wrapping_shr(y & 31),
-                11 => x.cast_signed().wrapping_shr(y & 31).cast_unsigned(),
-                12 => x & y,
-                13 => !(x & y),
-                14 => x | y,
-                15 => x ^ y,
-                16 => {
-                    let dest = imm_lane.wrapping_shr(10) & 63;
-                    let count = imm_lane.wrapping_shr(5) & 31;
-                    let source = imm_lane & 31;
-                    if dest >= 32 {
-                        return Err(TuringMmeError::InvalidMergeDestination(dest));
-                    }
-                    let bits_mask = 1_u32.wrapping_shl(count).wrapping_sub(1);
-                    (x & !(bits_mask.wrapping_shl(dest)))
-                        | (y.wrapping_shr(source) & bits_mask).wrapping_shl(dest)
-                }
-                17..=21 => {
-                    if eval_condition(op_lane, x, y) {
-                        u32::MAX
-                    } else {
-                        0
-                    }
-                }
-                22 => {
-                    let [b0, b1, _, _] = x.wrapping_add(y).to_le_bytes();
-                    regs.read_reg(u16::from_le_bytes([b0, b1]))
-                }
-                23 => {
-                    if loop_count != 0 || imm_lane < 2 {
-                        return Err(TuringMmeError::InvalidLoop {
-                            loop_count,
-                            imm: imm_lane,
-                        });
-                    }
-                    if x == 0 {
-                        next_pc = pc.wrapping_add(imm_lane);
-                    } else {
-                        loop_count = x.wrapping_sub(1);
-                        loop_start = pc;
-                        loop_end = pc.wrapping_add(imm_lane).wrapping_sub(1);
-                    }
-                    0
-                }
-                24 => {
-                    next_pc = pc.wrapping_add(imm_lane & 0x7FFF);
-                    0
-                }
-                25..=29 => {
-                    let expect_true = (imm_lane & 0x8000) != 0;
-                    if eval_condition(op_lane, x, y) == expect_true {
-                        let offset = (imm_lane.wrapping_shl(19).cast_signed()) >> 19;
-                        if offset == -4096 {
-                            stopped = true;
-                        } else {
-                            next_pc = pc.cast_signed().wrapping_add(offset).cast_unsigned();
-                            branch_cancels_end = (imm_lane & 0x4000) != 0;
-                        }
-                    }
-                    0
-                }
-                30 => {
-                    let idx = x as usize;
-                    let Some(&word) = dram.get(idx) else {
-                        return Err(TuringMmeError::DataRamOutOfBounds {
-                            index: x,
-                            is_write: false,
-                        });
-                    };
-                    word
-                }
-                31 => {
-                    let idx = x as usize;
-                    let Some(slot) = dram.get_mut(idx) else {
-                        return Err(TuringMmeError::DataRamOutOfBounds {
-                            index: x,
-                            is_write: true,
-                        });
-                    };
-                    dram_undo.push((idx, *slot));
-                    *slot = y;
-                    0
-                }
-                _ => 0,
-            };
-
-            *alu_slot = value;
-            if usize::from(dst_lane) > TURING_MME_GPR_COUNT {
-                return Err(TuringMmeError::InvalidDestinationRegister(dst_lane));
             }
         }
 
         // Commit ALU results after both lanes read the pre-instruction register file.
-        for (lane, &alu_val) in alu.iter().enumerate() {
-            if (executed_mask & (1_u8 << lane)) != 0 {
-                let dst_reg = usize::from(at2(inst.dst, lane));
-                if let Some(slot) = gprs.get_mut(dst_reg) {
-                    *slot = alu_val;
-                    initialized |= 1_u32 << dst_reg;
-                }
+        if exec0 {
+            let dst_reg = usize::from(inst.dst[0]);
+            if let Some(slot) = gprs.get_mut(dst_reg) {
+                *slot = alu[0];
+                initialized |= 1_u32 << dst_reg;
+            }
+        }
+        if exec1 {
+            let dst_reg = usize::from(inst.dst[1]);
+            if let Some(slot) = gprs.get_mut(dst_reg) {
+                *slot = alu[1];
+                initialized |= 1_u32 << dst_reg;
             }
         }
 
-        for lane in 0..2_usize {
-            if (mask & (4_u8 << lane)) == 0 {
-                continue;
-            }
-            let out_m = at2(inst.out_method, lane);
-            if out_m != 0 {
-                let address = get_output(out_m, alu, load, inst.imm)?;
-                method = address & 0x0FFF;
-                increment = address.wrapping_shr(12) & 0xF;
-            }
-            let out_e = at2(inst.out_emit, lane);
-            if out_e != 0 {
-                let value = get_output(out_e, alu, load, inst.imm)?;
-                let [m0, m1, _, _] = method.to_le_bytes();
-                let method_u16 = u16::from_le_bytes([m0, m1]);
-                match method_u16 {
-                    MME64_DMA_ADDR_HIGH => address_high = value & 0xFF,
-                    MME64_DMA_ADDR_LOW => address_low = value,
-                    MME64_DMA_COUNT => {
-                        let cnt = usize::try_from(value)
-                            .map_err(|_| TuringMmeError::FifoDmaLengthOutOfBounds(value))?;
-                        if cnt > TURING_MME_DMA_FIFO_WORDS {
-                            return Err(TuringMmeError::FifoDmaLengthOutOfBounds(value));
-                        }
-                        dma_count = cnt;
-                    }
-                    0x0156 | 0x0157 | 0x0159 | 0x015A => {
-                        return Err(TuringMmeError::UnsupportedDmaMethod(method_u16));
-                    }
-                    _ => {
-                        if method_u16 >= MME64_MACRO_REGISTERS_START {
-                            return Err(TuringMmeError::UnsupportedEmittedMethod {
-                                method: method_u16,
-                                arg: value,
-                            });
-                        }
-                        if methods_emitted >= limits.max_emitted_methods {
-                            return Err(TuringMmeError::EmittedMethodBudgetExceeded {
-                                limit: limits.max_emitted_methods,
-                            });
-                        }
-                        regs.write_provisional(method_u16, value);
-                        out.push(MmeEmittedMethod {
-                            method: method_u16,
-                            arg: value,
-                        });
-                        methods_emitted = methods_emitted.saturating_add(1);
-                    }
+        if (inst.flags & FLAG_HAS_ANY_OUT) != 0 {
+            if (inst.flags & FLAG_HAS_OUT0) != 0 && (mask & 4) != 0 {
+                if inst.out_method[0] != 0 {
+                    let address = get_output(inst.out_method[0], alu, load, inst.imm)?;
+                    method = address & 0x0FFF;
+                    increment = address.wrapping_shr(12) & 0xF;
                 }
-                method = method.wrapping_add(increment);
+                if inst.out_emit[0] != 0 {
+                    let value = get_output(inst.out_emit[0], alu, load, inst.imm)?;
+                    emit_mme64_value(
+                        &mut method,
+                        increment,
+                        value,
+                        limits.max_emitted_methods,
+                        &mut address_high,
+                        &mut address_low,
+                        &mut dma_count,
+                        &mut methods_emitted,
+                        track_provisional,
+                        regs,
+                        out,
+                    )?;
+                }
+            }
+            if (inst.flags & FLAG_HAS_OUT1) != 0 && (mask & 8) != 0 {
+                if inst.out_method[1] != 0 {
+                    let address = get_output(inst.out_method[1], alu, load, inst.imm)?;
+                    method = address & 0x0FFF;
+                    increment = address.wrapping_shr(12) & 0xF;
+                }
+                if inst.out_emit[1] != 0 {
+                    let value = get_output(inst.out_emit[1], alu, load, inst.imm)?;
+                    emit_mme64_value(
+                        &mut method,
+                        increment,
+                        value,
+                        limits.max_emitted_methods,
+                        &mut address_high,
+                        &mut address_low,
+                        &mut dma_count,
+                        &mut methods_emitted,
+                        track_provisional,
+                        regs,
+                        out,
+                    )?;
+                }
             }
         }
 
@@ -1167,12 +1356,266 @@ fn execute_program<R: MmeRegisterFile>(
     })
 }
 
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "inlined single-lane TU104 MME64 ALU executor avoids loop overhead while sharing op decode across lanes"
+)]
+fn exec_alu_op<R: MmeRegisterFile>(
+    op_lane: u8,
+    x: u32,
+    y: u32,
+    imm_lane: u32,
+    pc: u32,
+    carry: &mut u32,
+    next_pc: &mut u32,
+    branch_cancels_end: &mut bool,
+    stopped: &mut bool,
+    loop_count: &mut u32,
+    loop_start: &mut u32,
+    loop_end: &mut u32,
+    dram: &mut [u32],
+    dram_undo: &mut Vec<(usize, u32)>,
+    dma_fifo: &mut [u32],
+    dma_raw_bytes: &mut Vec<u8>,
+    dma_reads_delta: &mut u64,
+    using_dma_fifo: &mut bool,
+    dma_fifo_len: &mut usize,
+    param_cursor: &mut usize,
+    dma_count: &mut usize,
+    address_high: u32,
+    address_low: u32,
+    regs: &mut R,
+    bus: &mut Option<&mut dyn GpuMemoryBus>,
+) -> Result<u32, TuringMmeError> {
+    let value = match op_lane {
+        0 => {
+            let (sum, ovf) = x.overflowing_add(y);
+            *carry = u32::from(ovf);
+            sum
+        }
+        1 => x.wrapping_add(y).wrapping_add(*carry),
+        2 => {
+            let (diff, borrow) = x.overflowing_sub(y);
+            *carry = u32::from(borrow);
+            diff
+        }
+        3 => x.wrapping_sub(y).wrapping_sub(*carry),
+        4 | 6 => {
+            let (a, b) = if op_lane == 4 {
+                (
+                    i64::from(x.cast_signed()).cast_unsigned(),
+                    i64::from(y.cast_signed()).cast_unsigned(),
+                )
+            } else {
+                (u64::from(x), u64::from(y))
+            };
+            let product = a.wrapping_mul(b);
+            let [b0, b1, b2, b3, b4, b5, b6, b7] = product.to_le_bytes();
+            *carry = u32::from_le_bytes([b4, b5, b6, b7]);
+            u32::from_le_bytes([b0, b1, b2, b3])
+        }
+        5 => *carry,
+        7 => {
+            if x != 0x1000 || y != 1 {
+                return Err(TuringMmeError::UnsupportedExtendedOp { x, y });
+            }
+            if *dma_count != 0 {
+                let count = *dma_count;
+                let address = u64::from(address_high)
+                    .wrapping_shl(32)
+                    .wrapping_add(u64::from(address_low));
+                let Some(bus_ref) = bus.as_deref_mut() else {
+                    return Err(TuringMmeError::FifoDmaReadFailed {
+                        address,
+                        words: count,
+                    });
+                };
+                let byte_len = count.wrapping_mul(4);
+                dma_raw_bytes.resize(byte_len, 0_u8);
+                let Some(raw_slice) = dma_raw_bytes.get_mut(..byte_len) else {
+                    return Err(TuringMmeError::FifoDmaReadFailed {
+                        address,
+                        words: count,
+                    });
+                };
+                if bus_ref.read_gpu(GpuVAddr::new(address), raw_slice).is_err() {
+                    return Err(TuringMmeError::FifoDmaReadFailed {
+                        address,
+                        words: count,
+                    });
+                }
+                let (chunks, _) = raw_slice.as_chunks::<4>();
+                for (dst_slot, &chunk) in dma_fifo.iter_mut().take(count).zip(chunks) {
+                    *dst_slot = u32::from_le_bytes(chunk);
+                }
+                *using_dma_fifo = true;
+                *dma_fifo_len = count;
+                *param_cursor = 0;
+                *dma_count = 0;
+                *dma_reads_delta = dma_reads_delta.saturating_add(1);
+            }
+            0
+        }
+        8 => x.leading_zeros(),
+        9 => x.wrapping_shl(y & 31),
+        10 => x.wrapping_shr(y & 31),
+        11 => x.cast_signed().wrapping_shr(y & 31).cast_unsigned(),
+        12 => x & y,
+        13 => !(x & y),
+        14 => x | y,
+        15 => x ^ y,
+        16 => {
+            let dest = imm_lane.wrapping_shr(10) & 63;
+            let count = imm_lane.wrapping_shr(5) & 31;
+            let source = imm_lane & 31;
+            if dest >= 32 {
+                return Err(TuringMmeError::InvalidMergeDestination(dest));
+            }
+            let bits_mask = 1_u32.wrapping_shl(count).wrapping_sub(1);
+            (x & !(bits_mask.wrapping_shl(dest)))
+                | (y.wrapping_shr(source) & bits_mask).wrapping_shl(dest)
+        }
+        17..=21 => {
+            if eval_condition(op_lane, x, y) {
+                u32::MAX
+            } else {
+                0
+            }
+        }
+        22 => {
+            let [b0, b1, _, _] = x.wrapping_add(y).to_le_bytes();
+            regs.read_reg(u16::from_le_bytes([b0, b1]))
+        }
+        23 => {
+            if *loop_count != 0 || imm_lane < 2 {
+                return Err(TuringMmeError::InvalidLoop {
+                    loop_count: *loop_count,
+                    imm: imm_lane,
+                });
+            }
+            if x == 0 {
+                *next_pc = pc.wrapping_add(imm_lane);
+            } else {
+                *loop_count = x.wrapping_sub(1);
+                *loop_start = pc;
+                *loop_end = pc.wrapping_add(imm_lane).wrapping_sub(1);
+            }
+            0
+        }
+        24 => {
+            *next_pc = pc.wrapping_add(imm_lane & 0x7FFF);
+            0
+        }
+        25..=29 => {
+            let expect_true = (imm_lane & 0x8000) != 0;
+            if eval_condition(op_lane, x, y) == expect_true {
+                let offset = (imm_lane.wrapping_shl(19).cast_signed()) >> 19;
+                if offset == -4096 {
+                    *stopped = true;
+                } else {
+                    *next_pc = pc.cast_signed().wrapping_add(offset).cast_unsigned();
+                    *branch_cancels_end = (imm_lane & 0x4000) != 0;
+                }
+            }
+            0
+        }
+        30 => {
+            let idx = x as usize;
+            let Some(&word) = dram.get(idx) else {
+                return Err(TuringMmeError::DataRamOutOfBounds {
+                    index: x,
+                    is_write: false,
+                });
+            };
+            word
+        }
+        31 => {
+            let idx = x as usize;
+            let Some(slot) = dram.get_mut(idx) else {
+                return Err(TuringMmeError::DataRamOutOfBounds {
+                    index: x,
+                    is_write: true,
+                });
+            };
+            dram_undo.push((idx, *slot));
+            *slot = y;
+            0
+        }
+        _ => 0,
+    };
+    Ok(value)
+}
+
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inlined MME64 emit helper handling internal DMA methods and provisional register mirroring"
+)]
+fn emit_mme64_value<R: MmeRegisterFile>(
+    method: &mut u32,
+    increment: u32,
+    value: u32,
+    max_emitted_methods: usize,
+    address_high: &mut u32,
+    address_low: &mut u32,
+    dma_count: &mut usize,
+    methods_emitted: &mut usize,
+    track_provisional: bool,
+    regs: &mut R,
+    out: &mut Vec<MmeEmittedMethod>,
+) -> Result<(), TuringMmeError> {
+    let [m0, m1, _, _] = (*method).to_le_bytes();
+    let method_u16 = u16::from_le_bytes([m0, m1]);
+    match method_u16 {
+        MME64_DMA_ADDR_HIGH => *address_high = value & 0xFF,
+        MME64_DMA_ADDR_LOW => *address_low = value,
+        MME64_DMA_COUNT => {
+            let cnt = usize::try_from(value)
+                .map_err(|_| TuringMmeError::FifoDmaLengthOutOfBounds(value))?;
+            if cnt > TURING_MME_DMA_FIFO_WORDS {
+                return Err(TuringMmeError::FifoDmaLengthOutOfBounds(value));
+            }
+            *dma_count = cnt;
+        }
+        0x0156 | 0x0157 | 0x0159 | 0x015A => {
+            return Err(TuringMmeError::UnsupportedDmaMethod(method_u16));
+        }
+        _ => {
+            if method_u16 >= MME64_MACRO_REGISTERS_START {
+                return Err(TuringMmeError::UnsupportedEmittedMethod {
+                    method: method_u16,
+                    arg: value,
+                });
+            }
+            if *methods_emitted >= max_emitted_methods {
+                return Err(TuringMmeError::EmittedMethodBudgetExceeded {
+                    limit: max_emitted_methods,
+                });
+            }
+            if track_provisional {
+                regs.write_provisional(method_u16, value);
+            }
+            out.push(MmeEmittedMethod {
+                method: method_u16,
+                arg: value,
+            });
+            *methods_emitted = methods_emitted.saturating_add(1);
+        }
+    }
+    *method = method.wrapping_add(increment);
+    Ok(())
+}
+
+#[inline(always)]
 fn get_source(
     reg: u8,
     lane: usize,
     gprs: &[u32; TURING_MME_GPR_COUNT],
     initialized: u32,
     imm: [u32; 2],
+    imm_sext: [u32; 2],
     load: [u32; 2],
 ) -> Result<u32, TuringMmeError> {
     let reg_idx = usize::from(reg);
@@ -1184,8 +1627,8 @@ fn get_source(
     }
     match reg {
         24 => Ok(0),
-        25 => Ok(sign_extend_16(at2(imm, lane))),
-        26 => Ok(sign_extend_16(at2(imm, 1_usize.wrapping_sub(lane)))),
+        25 => Ok(at2(imm_sext, lane)),
+        26 => Ok(at2(imm_sext, 1_usize.wrapping_sub(lane))),
         27 => Ok(imm[0].wrapping_shl(16) | (imm[1] & 0xFFFF)),
         28 => Ok(load[0]),
         29 => Ok(load[1]),
@@ -1193,6 +1636,7 @@ fn get_source(
     }
 }
 
+#[inline(always)]
 fn get_output(
     selector: u8,
     alu: [u32; 2],
@@ -1213,6 +1657,7 @@ fn get_output(
     }
 }
 
+#[inline(always)]
 const fn eval_condition(comparison: u8, x: u32, y: u32) -> bool {
     match comparison {
         17 | 25 => x.cast_signed() < y.cast_signed(),

@@ -619,9 +619,21 @@ pub fn map_maxwell_vertex_layout_for_inputs(
     vertex_attribs: &[Maxwell3dVertexAttrib],
     vs_inputs: Option<&[AttrId]>,
 ) -> Result<Maxwell3dVertexLayout, GpuExecError> {
+    let mut layout = Maxwell3dVertexLayout::default();
+    map_maxwell_vertex_layout_for_inputs_into(vertex_streams, vertex_attribs, vs_inputs, &mut layout)?;
+    Ok(layout)
+}
+
+fn map_maxwell_vertex_layout_for_inputs_into(
+    vertex_streams: &[Maxwell3dVertexStream],
+    vertex_attribs: &[Maxwell3dVertexAttrib],
+    vs_inputs: Option<&[AttrId]>,
+    out: &mut Maxwell3dVertexLayout,
+) -> Result<(), GpuExecError> {
+    out.streams.clear();
+    out.attributes.clear();
     let mut stream_specs_stack: [Option<(u32, Maxwell3dVertexInputRate)>; 16] = [None; 16];
     let mut stream_specs_overflow: Option<BTreeMap<u32, (u32, Maxwell3dVertexInputRate)>> = None;
-    let mut attributes = Vec::with_capacity(vertex_attribs.len().min(16));
     for attr in vertex_attribs {
         if attr.constant
             || !vs_inputs.is_none_or(|inputs| {
@@ -658,23 +670,19 @@ pub fn map_maxwell_vertex_layout_for_inputs(
                 .get_or_insert_with(BTreeMap::new)
                 .insert(binding, (u32::from(stream.stride), input_rate));
         }
-        attributes.push(Maxwell3dVertexAttribute {
+        out.attributes.push(Maxwell3dVertexAttribute {
             location: u32::from(attr.location),
             binding,
             format,
             offset: u32::from(attr.offset),
         });
     }
-    if attributes.is_empty() {
-        return Ok(Maxwell3dVertexLayout::default());
+    if out.attributes.is_empty() {
+        return Ok(());
     }
-    let mut streams = Vec::with_capacity(
-        stream_specs_stack.iter().filter(|s| s.is_some()).count()
-            + stream_specs_overflow.as_ref().map_or(0, BTreeMap::len),
-    );
     for (bi, spec_opt) in stream_specs_stack.into_iter().enumerate() {
         if let Some((stride, input_rate)) = spec_opt {
-            streams.push(Maxwell3dVertexStreamLayout {
+            out.streams.push(Maxwell3dVertexStreamLayout {
                 binding: bi as u32,
                 stride,
                 input_rate,
@@ -683,17 +691,14 @@ pub fn map_maxwell_vertex_layout_for_inputs(
     }
     if let Some(overflow) = stream_specs_overflow {
         for (binding, (stride, input_rate)) in overflow {
-            streams.push(Maxwell3dVertexStreamLayout {
+            out.streams.push(Maxwell3dVertexStreamLayout {
                 binding,
                 stride,
                 input_rate,
             });
         }
     }
-    Ok(Maxwell3dVertexLayout {
-        streams,
-        attributes,
-    })
+    Ok(())
 }
 
 pub fn map_maxwell_vertex_layout(
@@ -3881,7 +3886,8 @@ struct ResidentTexLookupCtx<'a> {
     snapshots: &'a [ResidentSurfaceSnapshot],
     /// Pre-indexed set of `snap.key.phys_ranges[0].0` across `snapshots` for O(1) miss rejection.
     snapshot_first_phys: Option<&'a FxHashSet<u64>>,
-    mirror_epoch: u64,
+    topology_epoch: u64,
+    land_epoch: u64,
     active_write_ranges: &'a [(u64, u64)],
     land_handle: &'a VkMaxwell3dLandHandle,
     phys_range_cache: &'a mut PhysRangeCache,
@@ -3890,6 +3896,7 @@ struct ResidentTexLookupCtx<'a> {
     as_tex_hits: &'a AtomicU64,
     feedback_copies: &'a AtomicU64,
     skipped_stale_resident: bool,
+    any_clean_resident_hit: bool,
     out_heap_candidates: Vec<CachedHeapCandidateSlot>,
 }
 
@@ -4481,6 +4488,9 @@ fn try_resolve_resident_tex_binding(
                 swizzle,
             }
         };
+        if !snap.dirty_on_gpu {
+            ctx.any_clean_resident_hit = true;
+        }
         ctx.out_bindings.push((
             ResidentTexBinding {
                 stage,
@@ -4581,7 +4591,8 @@ struct CachedStaticTexFast {
 
 struct CachedResidentTexFast {
     target: TexTarget,
-    mirror_epoch: u64,
+    topology_epoch: u64,
+    land_epoch: u64,
     dirty_on_gpu: bool,
     region_epochs: RegionEpochs,
     handle: Option<ImageHandle>,
@@ -5142,13 +5153,19 @@ fn fetch_maxwell_textures_2d_inner_diag(
                     if !is_verify_mode
                         && !tex.query_only
                         && let Some(rctx) = resident_ctx.as_deref_mut()
-                        && rctx.mirror_epoch != 0
+                        && rctx.topology_epoch != 0
                         && let Some(fr) = fast_resident.as_ref()
                     {
-                        if fr.mirror_epoch == rctx.mirror_epoch
-                            && fr.target == tex.target
-                            && (fr.dirty_on_gpu || fr.region_epochs.is_valid(bus))
-                        {
+                        let epochs_valid = fr.topology_epoch == rctx.topology_epoch
+                            && if fr.dirty_on_gpu {
+                                fr.land_epoch == rctx.land_epoch
+                            } else {
+                                fr.region_epochs.is_valid(bus)
+                            };
+                        if epochs_valid && fr.target == tex.target {
+                            if !fr.dirty_on_gpu {
+                                rctx.any_clean_resident_hit = true;
+                            }
                             let is_feedback = ranges_overlap(
                                 &fr.surface_key.phys_ranges,
                                 rctx.active_write_ranges,
@@ -5186,7 +5203,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                             rctx.out_guest_ranges.extend_from_slice(&fr.guest_ranges);
                             continue;
                         }
-                        if fr.mirror_epoch != rctx.mirror_epoch {
+                        if !epochs_valid {
                             *fast_resident = None;
                         }
                     }
@@ -5319,7 +5336,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                     } else if !is_verify_mode
                         && !tex.query_only
                         && let Some(rctx) = resident_ctx.as_deref()
-                        && rctx.mirror_epoch != 0
+                        && rctx.topology_epoch != 0
                         && rctx.out_bindings.len() == pre_res_bind_len.saturating_add(1)
                         && let Some((binding, normalized_coords)) = rctx.out_bindings.last()
                     {
@@ -5367,7 +5384,8 @@ fn fetch_maxwell_textures_2d_inner_diag(
                             if snap.dirty_on_gpu || !region_epochs.is_empty() {
                                 *fast_resident = Some(Box::new(CachedResidentTexFast {
                                     target: tex.target,
-                                    mirror_epoch: rctx.mirror_epoch,
+                                    topology_epoch: rctx.topology_epoch,
+                                    land_epoch: rctx.land_epoch,
                                     dirty_on_gpu: snap.dirty_on_gpu,
                                     region_epochs,
                                     handle,
@@ -7245,6 +7263,8 @@ fn recycle_draw_req(pool: &DrawReqPool, mut req: Box<WorkerResidentDrawReq>) {
     req.evict_texture_content_ids.clear();
     req.vs_pretranslated = None;
     req.fs_pretranslated = None;
+    req.vertex_layout.streams.clear();
+    req.vertex_layout.attributes.clear();
     req.vertex_buffers.clear();
     req.resident_vbs.clear();
     req.resident_ib = None;
@@ -7294,6 +7314,7 @@ struct WorkerState {
     resident_batch_flushes: Arc<AtomicU64>,
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
+    land_epoch: Arc<AtomicU64>,
     dirty_surfaces: Arc<DirtySurfaceIndex>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
     perf: Arc<Vk3dPerfAtomics>,
@@ -7402,6 +7423,7 @@ impl WorkerState {
             }
             self.mirror_epoch.fetch_add(1, Ordering::Release);
             self.topology_epoch.fetch_add(1, Ordering::Release);
+            self.land_epoch.fetch_add(1, Ordering::Release);
             self.publish_dirty_surfaces();
         }
         if self.config.resolution_scale != ResolutionScale::Native {
@@ -7993,6 +8015,7 @@ impl WorkerState {
             0
         };
         self.mirror_epoch.fetch_add(1, Ordering::Release);
+        self.land_epoch.fetch_add(1, Ordering::Release);
         self.publish_dirty_surfaces();
         dirty_count
     }
@@ -8092,6 +8115,7 @@ impl WorkerState {
         };
         self.mirror_epoch.fetch_add(1, Ordering::Release);
         self.topology_epoch.fetch_add(1, Ordering::Release);
+        self.land_epoch.fetch_add(1, Ordering::Release);
         res
     }
 
@@ -8141,6 +8165,7 @@ impl WorkerState {
         };
         self.mirror_epoch.fetch_add(1, Ordering::Release);
         self.topology_epoch.fetch_add(1, Ordering::Release);
+        self.land_epoch.fetch_add(1, Ordering::Release);
         self.publish_dirty_surfaces();
         dirty_count
     }
@@ -8671,6 +8696,7 @@ pub struct VkMaxwell3dSink {
     phys_range_cache: PhysRangeCache,
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
+    land_epoch: Arc<AtomicU64>,
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_snap_by_key: FxHashMap<ResidentSurfaceKey, usize>,
     cached_snapshot_first_phys: FxHashSet<u64>,
@@ -8690,8 +8716,12 @@ pub struct VkMaxwell3dSink {
     scratch_resident_rts: Vec<ResidentRtAttachmentReq>,
     scratch_resident_textures: Vec<ResidentTexBinding>,
     scratch_normal_textures: Vec<DecodedTexture2d>,
+    scratch_vertex_layout: Maxwell3dVertexLayout,
     scratch_vertex_buffers: Vec<(u32, Vec<u8>)>,
     scratch_resident_vbs: Vec<(u32, u64, u64, u64)>,
+    scratch_non_ssbo_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
+    scratch_raw_watched: Vec<(GpuVAddr, ByteLen)>,
+    scratch_raw_watched_regions: Vec<(usize, u64)>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
     scratch_ctx_rts: Vec<Maxwell3dRenderTarget>,
     scratch_ctx_formats: Vec<MaxwellRtFormat>,
@@ -8718,7 +8748,8 @@ struct RtZetaMemo {
     zeta_writes: bool,
     gmmu_gen: u64,
     host_epoch: Option<u64>,
-    mirror_epoch: u64,
+    topology_epoch: u64,
+    land_epoch: u64,
     rt_entries: Vec<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat, ImageHandle)>,
     zeta_entry: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget, ImageHandle)>,
     active_write_ranges: Vec<(u64, u64)>,
@@ -8733,6 +8764,8 @@ struct StageTexBankMemo {
     host_epoch: Option<u64>,
     mirror_epoch: u64,
     topology_epoch: u64,
+    land_epoch: u64,
+    all_resident_dirty: bool,
     tex_cache_eviction_gen: u64,
     all_uploaded: bool,
     active_write_ranges: Vec<(u64, u64)>,
@@ -10864,6 +10897,7 @@ impl VkMaxwell3dSink {
             phys_range_cache: PhysRangeCache::with_perf(Arc::clone(&perf)),
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
+            land_epoch: Arc::new(AtomicU64::new(1)),
             cached_snapshots: Arc::from([]),
             cached_snap_by_key: FxHashMap::default(),
             cached_snapshot_first_phys: FxHashSet::default(),
@@ -10889,8 +10923,12 @@ impl VkMaxwell3dSink {
             scratch_resident_rts: Vec::new(),
             scratch_resident_textures: Vec::new(),
             scratch_normal_textures: Vec::new(),
+            scratch_vertex_layout: Maxwell3dVertexLayout::default(),
             scratch_vertex_buffers: Vec::new(),
             scratch_resident_vbs: Vec::new(),
+            scratch_non_ssbo_ranges: Vec::new(),
+            scratch_raw_watched: Vec::new(),
+            scratch_raw_watched_regions: Vec::new(),
             scratch_worker_ssbos: Vec::new(),
             scratch_ctx_rts: Vec::new(),
             scratch_ctx_formats: Vec::new(),
@@ -13237,6 +13275,7 @@ impl VkMaxwell3dSink {
             let worker_resident_batch_flushes = Arc::clone(&self.resident_batch_flushes);
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
             let worker_topology_epoch = Arc::clone(&self.topology_epoch);
+            let worker_land_epoch = Arc::clone(&self.land_epoch);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let worker_swapchain_stats = Arc::clone(&self.swapchain_stats);
             let worker_perf = Arc::clone(&self.perf);
@@ -13272,6 +13311,7 @@ impl VkMaxwell3dSink {
                         resident_batch_flushes: worker_resident_batch_flushes,
                         mirror_epoch: worker_mirror_epoch,
                         topology_epoch: worker_topology_epoch,
+                        land_epoch: worker_land_epoch,
                         dirty_surfaces: worker_dirty_surfaces,
                         swapchain_stats: worker_swapchain_stats,
                         perf: worker_perf,
@@ -18453,7 +18493,11 @@ fn fetch_draw_vertex_buffers(
     Ok(vertex_buffers)
 }
 
-fn fetch_draw_vertex_buffers_cached(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "populates recycled vertex buffer scratch vectors to eliminate per-draw heap allocs"
+)]
+fn fetch_draw_vertex_buffers_cached_into(
     vertex_layout: &Maxwell3dVertexLayout,
     cmd: &Maxwell3dDrawSnapshot,
     vertex_end: u64,
@@ -18461,10 +18505,12 @@ fn fetch_draw_vertex_buffers_cached(
     ssbo_cache: &mut SsboContentCache,
     allow_resident: bool,
     bus: &mut dyn GpuMemoryBus,
-) -> Result<(Vec<(u32, Vec<u8>)>, Vec<(u32, u64, u64, u64)>), GpuExecError> {
+    vertex_buffers: &mut Vec<(u32, Vec<u8>)>,
+    resident_vbs: &mut Vec<(u32, u64, u64, u64)>,
+) -> Result<(), GpuExecError> {
     let instance_end = u64::from(cmd.base_instance).saturating_add(u64::from(cmd.instance_count));
-    let mut vertex_buffers = Vec::new();
-    let mut resident_vbs = Vec::with_capacity(vertex_layout.streams.len());
+    vertex_buffers.clear();
+    resident_vbs.clear();
     for stream_layout in &vertex_layout.streams {
         let stream = cmd
             .vertex_streams
@@ -18515,7 +18561,7 @@ fn fetch_draw_vertex_buffers_cached(
             vertex_buffers.push((stream_layout.binding, data));
         }
     }
-    Ok((vertex_buffers, resident_vbs))
+    Ok(())
 }
 
 fn resolve_worker_draw_kind_cached(
@@ -19741,7 +19787,7 @@ impl VkMaxwell3dSink {
         mut blend_states: Vec<BlendState>,
         (vs_key, vs_tr, vs_bytecode, vs_digest): CachedStageTranslation,
         (fs_key, fs_tr, fs_bytecode, fs_digest): CachedStageTranslation,
-        vertex_layout: Maxwell3dVertexLayout,
+        mut vertex_layout: Maxwell3dVertexLayout,
         lower_left_frag_coord_height_bits: Option<u32>,
         fixed_point_size_bits: Option<u32>,
         invert_point_coord_y: bool,
@@ -19785,12 +19831,14 @@ impl VkMaxwell3dSink {
         let cur_gmmu_for_memo = bus.gmmu_mapping_generation();
         let cur_host_for_memo = bus.host_mapping_epoch();
         let cur_mirror_for_memo = self.cached_mirror_epoch;
+        let cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
+        let cur_land_for_memo = self.land_epoch.load(Ordering::Acquire);
 
         let mut rt_keys = std::mem::take(&mut self.scratch_rt_keys);
         rt_keys.clear();
         let mut active_write_ranges = std::mem::take(&mut self.scratch_active_write_ranges);
         active_write_ranges.clear();
-        let mut rt_zeta_memo_hit: Option<(Vec<ImageHandle>, Option<ImageHandle>)> = None;
+        let mut rt_zeta_memo_hit: Option<(([Option<ImageHandle>; MAX_COLOR_ATTACHMENTS], usize), Option<ImageHandle>)> = None;
         let mut zeta_key_info: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget)> = None;
 
         if !is_verify_mode
@@ -19801,7 +19849,8 @@ impl VkMaxwell3dSink {
             && let Some(pos) = self.rt_zeta_memo.iter().position(|m| {
                 m.gmmu_gen == gmmu_gen
                     && m.host_epoch == cur_host_for_memo
-                    && m.mirror_epoch == cur_mirror_for_memo
+                    && m.topology_epoch == cur_topology_for_memo
+                    && m.land_epoch == cur_land_for_memo
                     && m.rt_len == ctx.rts.len()
                     && m.fmt_len == ctx.formats.len()
                     && m.zeta == (if need_ds { cmd.zeta } else { None })
@@ -19820,10 +19869,11 @@ impl VkMaxwell3dSink {
             }
             let m = &self.rt_zeta_memo[0];
             active_write_ranges.extend_from_slice(&m.active_write_ranges);
-            let mut rt_hs = Vec::with_capacity(m.rt_entries.len());
-            for (k, fp, rt, fmt, h) in &m.rt_entries {
+            let mut rt_hs = [None; MAX_COLOR_ATTACHMENTS];
+            let rt_h_len = m.rt_entries.len().min(MAX_COLOR_ATTACHMENTS);
+            for (idx, (k, fp, rt, fmt, h)) in m.rt_entries.iter().take(rt_h_len).enumerate() {
                 rt_keys.push((k.clone(), *fp, *rt, *fmt));
-                rt_hs.push(*h);
+                rt_hs[idx] = Some(*h);
             }
             let z_h = if let Some((ref zk, zfp, z, zh)) = m.zeta_entry {
                 zeta_key_info = Some((zk.clone(), zfp, z));
@@ -19831,7 +19881,7 @@ impl VkMaxwell3dSink {
             } else {
                 None
             };
-            rt_zeta_memo_hit = Some((rt_hs, z_h));
+            rt_zeta_memo_hit = Some(((rt_hs, rt_h_len), z_h));
         } else {
             for (rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
                 let (key, footprint) =
@@ -19941,7 +19991,8 @@ impl VkMaxwell3dSink {
         let mut res_tex_ctx = ResidentTexLookupCtx {
             snapshots: &snapshots,
             snapshot_first_phys,
-            mirror_epoch: cur_mirror_for_memo,
+            topology_epoch: cur_topology_for_memo,
+            land_epoch: cur_land_for_memo,
             active_write_ranges: &active_write_ranges,
             land_handle,
             phys_range_cache: &mut self.phys_range_cache,
@@ -19958,16 +20009,18 @@ impl VkMaxwell3dSink {
             as_tex_hits: &self.resident_rt_as_tex_hits,
             feedback_copies: &self.resident_rt_feedback_copies,
             skipped_stale_resident: false,
+            any_clean_resident_hit: false,
             out_heap_candidates: Vec::new(),
         };
         let t_tex = self.perf.start_timer();
         let root_tables = cmd.native_root_tables.as_deref();
         let cur_global_tex = bus.global_write_epoch();
         let cur_evict_gen = self.texture_cache.eviction_gen;
-        let cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
         let mut normal_textures = std::mem::take(&mut self.scratch_normal_textures);
         normal_textures.clear();
         let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
+        let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
+        let mut raw_watched_regs = std::mem::take(&mut self.scratch_raw_watched_regions);
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
         for (stage_idx, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
@@ -20017,6 +20070,10 @@ impl VkMaxwell3dSink {
             {
                 let res_epochs_ok = if m.resident_bindings.is_empty() {
                     m.topology_epoch == cur_topology_for_memo
+                } else if m.all_resident_dirty {
+                    m.topology_epoch == cur_topology_for_memo
+                        && m.land_epoch == cur_land_for_memo
+                        && m.active_write_ranges == active_write_ranges
                 } else {
                     m.mirror_epoch == cur_mirror_for_memo
                         && m.active_write_ranges == active_write_ranges
@@ -20094,8 +20151,11 @@ impl VkMaxwell3dSink {
             let fbs_before = self.resident_rt_feedback_copies.load(Ordering::Relaxed);
             let pre_skipped = res_tex_ctx.skipped_stale_resident;
             res_tex_ctx.skipped_stale_resident = false;
-            let mut raw_watched: Vec<(GpuVAddr, ByteLen)> = Vec::new();
-            let mut raw_watched_regions: (Vec<(usize, u64)>, bool) = (Vec::new(), true);
+            res_tex_ctx.any_clean_resident_hit = false;
+            raw_watched.clear();
+            raw_watched_regs.clear();
+            let mut raw_watched_regions: (Vec<(usize, u64)>, bool) =
+                (std::mem::take(&mut raw_watched_regs), true);
             let capture_memo = !is_verify_mode && shader_key_opt.is_some();
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
@@ -20121,6 +20181,7 @@ impl VkMaxwell3dSink {
             )?;
             let skipped_now = res_tex_ctx.skipped_stale_resident;
             res_tex_ctx.skipped_stale_resident = pre_skipped || skipped_now;
+            let all_resident_dirty = !res_tex_ctx.any_clean_resident_hit;
             let (mut region_pairs, mut all_regions_covered) = raw_watched_regions;
             if !is_verify_mode
                 && !skipped_now
@@ -20136,7 +20197,7 @@ impl VkMaxwell3dSink {
             {
                 let mut watched_ranges: Vec<(GpuVAddr, ByteLen)> =
                     Vec::with_capacity(raw_watched.len().saturating_add(fetched_stage.len()));
-                for (va, len) in raw_watched {
+                for &(va, len) in &raw_watched {
                     if !watched_ranges.iter().any(|&(v, l)| v == va && l == len) {
                         watched_ranges.push((va, len));
                     }
@@ -20213,6 +20274,8 @@ impl VkMaxwell3dSink {
                         host_epoch: cur_host_for_memo,
                         mirror_epoch: cur_mirror_for_memo,
                         topology_epoch: cur_topology_for_memo,
+                        land_epoch: cur_land_for_memo,
+                        all_resident_dirty,
                         tex_cache_eviction_gen: self.texture_cache.eviction_gen,
                         all_uploaded,
                         active_write_ranges: saved_write_ranges,
@@ -20236,9 +20299,12 @@ impl VkMaxwell3dSink {
                     }
                 }
             }
+            raw_watched_regs = region_pairs;
             normal_textures.extend(fetched_stage);
         }
         self.scratch_tex_handles = stage_handles;
+        self.scratch_raw_watched = raw_watched;
+        self.scratch_raw_watched_regions = raw_watched_regs;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
         let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
@@ -20922,7 +20988,8 @@ impl VkMaxwell3dSink {
         let resident_tex_ranges = res_tex_ctx.out_guest_ranges;
 
         if !fetched_ssbos.ranges.is_empty() {
-            let mut non_ssbo_ranges = Vec::new();
+            let non_ssbo_ranges = &mut self.scratch_non_ssbo_ranges;
+            non_ssbo_ranges.clear();
             non_ssbo_ranges.extend(storage_img_ranges.iter().map(|&(r, _)| r));
             for tex in &normal_textures {
                 if !tex.guest_ranges.is_empty() {
@@ -20936,7 +21003,7 @@ impl VkMaxwell3dSink {
             if let Some((_, _, z)) = zeta_key_info {
                 non_ssbo_ranges.push(z.range);
             }
-            trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, &non_ssbo_ranges);
+            trim_greedy_draw_ssbos_against_non_ssbos(&mut fetched_ssbos, non_ssbo_ranges);
         }
 
         check_cross_class_storage_image_aliases_with_extra_tex(
@@ -20959,7 +21026,9 @@ impl VkMaxwell3dSink {
             allow_resident_geom,
             bus,
         )?;
-        let (mut vertex_buffers, mut resident_vbs) = fetch_draw_vertex_buffers_cached(
+        let mut vertex_buffers = std::mem::take(&mut self.scratch_vertex_buffers);
+        let mut resident_vbs = std::mem::take(&mut self.scratch_resident_vbs);
+        fetch_draw_vertex_buffers_cached_into(
             &vertex_layout,
             cmd,
             vertex_end,
@@ -20967,6 +21036,8 @@ impl VkMaxwell3dSink {
             &mut self.ssbo_content_cache,
             allow_resident_geom,
             bus,
+            &mut vertex_buffers,
+            &mut resident_vbs,
         )?;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_geom_ns, t_geom);
 
@@ -21051,11 +21122,11 @@ impl VkMaxwell3dSink {
         let mut memo_zeta_entry: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget, ImageHandle)> = None;
         let mut verify_pre_depth: Option<Vec<u8>> = None;
         let mut verify_pre_stencil: Option<Vec<u8>> = None;
-        let (resident_zeta, memo_hit_all_dirty) = if let Some((rt_hs, z_h_opt)) = rt_zeta_memo_hit {
+        let (resident_zeta, memo_hit_all_dirty) = if let Some(((rt_hs, rt_h_len), z_h_opt)) = rt_zeta_memo_hit {
             let mut hit_count = rt_keys.len() as u64;
-            for ((key, _footprint, rt, fmt), h) in rt_keys.iter().zip(rt_hs.into_iter()) {
+            for ((key, _footprint, rt, fmt), h_opt) in rt_keys.iter().zip(rt_hs[..rt_h_len].iter().copied()) {
                 resident_rts.push(ResidentRtAttachmentReq {
-                    handle: Some(h),
+                    handle: h_opt,
                     key: key.clone(),
                     rt_format: *fmt,
                     vk_format: map_rt_format_to_vk(*fmt),
@@ -21262,7 +21333,8 @@ impl VkMaxwell3dSink {
                         zeta_writes,
                         gmmu_gen,
                         host_epoch: cur_host_for_memo,
-                        mirror_epoch: cur_mirror_for_memo,
+                        topology_epoch: cur_topology_for_memo,
+                        land_epoch: cur_land_for_memo,
                         rt_entries,
                         zeta_entry: memo_zeta_entry,
                         active_write_ranges: if zeta_writes || !rt_keys.is_empty() {
@@ -21279,8 +21351,8 @@ impl VkMaxwell3dSink {
                         },
                     },
                 );
-                if self.rt_zeta_memo.len() > 4 {
-                    self.rt_zeta_memo.truncate(4);
+                if self.rt_zeta_memo.len() > 16 {
+                    self.rt_zeta_memo.truncate(16);
                 }
             }
             (z_req, false)
@@ -21411,7 +21483,8 @@ impl VkMaxwell3dSink {
             req.vs_pretranslated = vs_key.map(|k| (k, vs_tr));
             req.fs_pretranslated = fs_key.map(|k| (k, fs_tr));
             req.topology = topology;
-            req.vertex_layout = vertex_layout;
+            std::mem::swap(&mut req.vertex_layout, &mut vertex_layout);
+            self.scratch_vertex_layout = vertex_layout;
             std::mem::swap(&mut req.vertex_buffers, &mut vertex_buffers);
             self.scratch_vertex_buffers = vertex_buffers;
             std::mem::swap(&mut req.resident_vbs, &mut resident_vbs);
@@ -21993,10 +22066,12 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             wants_dual_src,
         )?;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_sh_ns, t_sh);
-        let vertex_layout = map_maxwell_vertex_layout_for_inputs(
+        let mut vertex_layout = std::mem::take(&mut self.scratch_vertex_layout);
+        map_maxwell_vertex_layout_for_inputs_into(
             &cmd.vertex_streams,
             &cmd.vertex_attribs,
             Some(&vs_tr.resources.input_attrs),
+            &mut vertex_layout,
         )?;
         let lower_left_frag_coord_height_bits = resolve_lower_left_frag_coord_height_bits(
             cmd,

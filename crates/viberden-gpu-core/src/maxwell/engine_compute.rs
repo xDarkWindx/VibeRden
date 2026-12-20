@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_hw_spec::maxwell::{MaxwellEngineClass, ampere_compute_reg, i2m_reg};
@@ -15,7 +16,7 @@ use super::{
     EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
     MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod,
     MmeRegisterFile, RegisterBank, TURING_MME_MACRO_COUNT, TuringMmeInterpreter,
-    TuringMmeSharedContext,
+    TuringMmeProgramSnapshot, TuringMmeSharedContext,
     engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec::execute_i2m_upload_on_bus,
 };
@@ -969,6 +970,8 @@ pub struct MaxwellComputeEngine {
     ampere_mode: bool,
     turing_mme: TuringMmeInterpreter,
     turing_shared: Arc<Mutex<TuringMmeSharedContext>>,
+    turing_version: Arc<AtomicU64>,
+    turing_snapshot_cache: Option<(u64, Arc<TuringMmeProgramSnapshot>)>,
     qmd_scheduler: Arc<Mutex<NativeQmdScheduler>>,
     pending_macro: Option<u16>,
     macro_params: Vec<u32>,
@@ -989,13 +992,19 @@ impl MaxwellComputeEngine {
     /// Creates a clean Kepler/Maxwell/Ampere Compute register bank with all registers zeroed.
     #[must_use]
     pub fn new() -> Self {
+        let turing_shared = TuringMmeSharedContext::new_shared();
+        let turing_version = turing_shared
+            .lock()
+            .map_or_else(|_| Arc::new(AtomicU64::new(0)), |ctx| ctx.version_counter());
         Self {
             regs: RegisterBank::new(),
             native_regs: vec![0_u32; AMPERE_COMPUTE_REG_COUNT].into_boxed_slice(),
             upload: MaxwellI2mState::default(),
             ampere_mode: false,
             turing_mme: TuringMmeInterpreter::default(),
-            turing_shared: TuringMmeSharedContext::new_shared(),
+            turing_shared,
+            turing_version,
+            turing_snapshot_cache: None,
             qmd_scheduler: Arc::new(Mutex::new(NativeQmdScheduler::default())),
             pending_macro: None,
             macro_params: Vec::new(),
@@ -1017,7 +1026,12 @@ impl MaxwellComputeEngine {
 
     /// Attaches a TSG-shared MME64 program store context shared with Ampere 3D (`0xC797`).
     pub fn set_shared_turing_context(&mut self, ctx: Arc<Mutex<TuringMmeSharedContext>>) {
+        let ver = ctx
+            .lock()
+            .map_or_else(|_| Arc::new(AtomicU64::new(0)), |c| c.version_counter());
         self.turing_shared = ctx;
+        self.turing_version = ver;
+        self.turing_snapshot_cache = None;
     }
 
     /// Returns a cloned handle to the TSG-shared MME64 program store context.
@@ -1229,14 +1243,25 @@ impl MaxwellComputeEngine {
         let mut emitted = std::mem::take(&mut self.macro_emitted_scratch);
         emitted.clear();
         let exec_res = {
+            let cur_ver = self.turing_version.load(Ordering::Acquire);
+            let snap = if let Some((cached_ver, ref cached_snap)) = self.turing_snapshot_cache
+                && cached_ver == cur_ver
+            {
+                Arc::clone(cached_snap)
+            } else {
+                let mut ctx = self.turing_shared.lock().map_err(|_| {
+                    GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
+                })?;
+                let (ver, s) = ctx.compute_snapshot();
+                drop(ctx);
+                self.turing_snapshot_cache = Some((ver, Arc::clone(&s)));
+                s
+            };
             let mut overlay =
                 ComputeNativeRegOverlay::new(&self.native_regs, &mut self.overlay_scratch);
-            let ctx = self.turing_shared.lock().map_err(|_| {
-                GpuExecError::InvalidSurface("Turing MME64 shared context lock poisoned")
-            })?;
             self.turing_mme
-                .execute_macro(
-                    ctx.active_compute_store(),
+                .execute_snapshot(
+                    &snap,
                     macro_index,
                     &params,
                     &mut overlay,

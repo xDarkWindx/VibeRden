@@ -3575,11 +3575,7 @@ impl TextureDecodeCache {
                         }
                         let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
                         if !entry.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs_for_range(
-                                tic.address,
-                                ByteLen::new(cached_fp),
-                                &entry.page_stamps,
-                            )
+                            && bus.validate_gpu_page_epochs(&entry.page_stamps)
                         {
                             entry.write_epoch = Some(cur_epoch);
                             entry.region_epochs = pre_regions;
@@ -3817,11 +3813,7 @@ impl TextureDecodeCache {
                         }
                         let pre_regions = RegionEpochs::capture(bus, &entry.page_stamps);
                         if !entry.page_stamps.is_empty()
-                            && bus.validate_gpu_page_epochs_for_range(
-                                tic.address,
-                                ByteLen::new(cached_fp),
-                                &entry.page_stamps,
-                            )
+                            && bus.validate_gpu_page_epochs(&entry.page_stamps)
                         {
                             entry.write_epoch = Some(cur_epoch);
                             entry.region_epochs = pre_regions;
@@ -4889,12 +4881,17 @@ fn tic_dirty_overlap_phys_ranges(
         .then(|| tic_phys.to_vec())
 }
 
+const DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD: u8 = 4;
+
 struct CachedTscPage {
     region_idx: usize,
     region_epoch: u64,
     page_stamp: (PageIndex, ContentEpoch),
     validated_at_global: u64,
-    samplers: Box<[Option<Maxwell3dSamplerConfig>; 128]>,
+    dirty_mask: u128,
+    inval_count: u8,
+    shared_write_page: bool,
+    samplers: Box<[Option<(Maxwell3dSamplerConfig, [u32; 8])>; 128]>,
 }
 
 struct CachedStaticTexFast {
@@ -4902,6 +4899,7 @@ struct CachedStaticTexFast {
     eviction_gen: u64,
     verified_no_dirty_gen: u64,
     region_epochs: RegionEpochs,
+    page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
     template: DecodedTexture2d,
 }
 
@@ -4940,6 +4938,9 @@ struct CachedTicPage {
     region_epoch: u64,
     page_stamp: (PageIndex, ContentEpoch),
     validated_at_global: u64,
+    dirty_mask: u128,
+    inval_count: u8,
+    shared_write_page: bool,
     slots: Box<[Option<CachedTicSlot>]>,
 }
 
@@ -5029,7 +5030,15 @@ impl DescriptorPoolCache {
         cur_global: u64,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Option<(Maxwell3dSamplerConfig, (usize, u64))>, GpuExecError> {
+    ) -> Result<
+        Option<(
+            Maxwell3dSamplerConfig,
+            (usize, u64),
+            (PageIndex, ContentEpoch),
+            (GpuVAddr, [u32; 8]),
+        )>,
+        GpuExecError,
+    > {
         let Some(byte_off) = u64::from(sampler_id).checked_mul(DESCRIPTOR_BYTES) else {
             return Ok(None);
         };
@@ -5041,9 +5050,15 @@ impl DescriptorPoolCache {
         }
         let page_va = desc_va & !0xFFF;
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
+        let slot_bit = 1u128 << slot_idx;
         if let Some(page) = self.tsc_pages.get_mut(&page_va) {
             if page.validated_at_global != cur_global {
-                if bus.physical_region_write_epoch(page.region_idx) == Some(page.region_epoch) {
+                if page.shared_write_page {
+                    page.dirty_mask = u128::MAX;
+                    page.validated_at_global = cur_global;
+                } else if bus.physical_region_write_epoch(page.region_idx)
+                    == Some(page.region_epoch)
+                {
                     page.validated_at_global = cur_global;
                 } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
                     if let Some(ep) = bus.physical_region_write_epoch(page.region_idx) {
@@ -5051,23 +5066,45 @@ impl DescriptorPoolCache {
                     }
                     page.validated_at_global = cur_global;
                 } else {
-                    let Some((reg_idx, reg_ep, stamp)) =
+                    page.dirty_mask = u128::MAX;
+                    page.inval_count = page.inval_count.saturating_add(1);
+                    if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
+                        page.shared_write_page = true;
+                    } else if let Some((reg_idx, reg_ep, stamp)) =
                         Self::arm_desc_page(page_va, dirty_ssbos, bus)
-                    else {
+                    {
+                        page.region_idx = reg_idx;
+                        page.region_epoch = reg_ep;
+                        page.page_stamp = stamp;
+                    } else {
                         self.tsc_pages.remove(&page_va);
                         return Ok(None);
-                    };
-                    page.region_idx = reg_idx;
-                    page.region_epoch = reg_ep;
-                    page.page_stamp = stamp;
+                    }
                     page.validated_at_global = cur_global;
-                    page.samplers.fill(None);
                 }
             }
-            if let Some(cfg) = page.samplers[slot_idx] {
-                return Ok(Some((cfg, (page.region_idx, page.region_epoch))));
+            if (page.dirty_mask & slot_bit) == 0
+                && let Some((cfg, words)) = page.samplers[slot_idx]
+            {
+                return Ok(Some((
+                    cfg,
+                    (page.region_idx, page.region_epoch),
+                    page.page_stamp,
+                    (GpuVAddr::new(desc_va), words),
+                )));
             }
+            page.dirty_mask &= !slot_bit;
             let words = read_descriptor_words(pool, sampler_id, bus)?;
+            if let Some((cfg, prev_words)) = page.samplers[slot_idx]
+                && prev_words == words
+            {
+                return Ok(Some((
+                    cfg,
+                    (page.region_idx, page.region_epoch),
+                    page.page_stamp,
+                    (GpuVAddr::new(desc_va), words),
+                )));
+            }
             let cfg = if words == [0u32; 8] {
                 Maxwell3dSamplerConfig::default()
             } else {
@@ -5075,8 +5112,13 @@ impl DescriptorPoolCache {
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tsc"))?;
                 build_sampler_from_tsc(&tsc)?
             };
-            page.samplers[slot_idx] = Some(cfg);
-            return Ok(Some((cfg, (page.region_idx, page.region_epoch))));
+            page.samplers[slot_idx] = Some((cfg, words));
+            return Ok(Some((
+                cfg,
+                (page.region_idx, page.region_epoch),
+                page.page_stamp,
+                (GpuVAddr::new(desc_va), words),
+            )));
         }
         let Some((reg_idx, reg_ep, stamp)) = Self::arm_desc_page(page_va, dirty_ssbos, bus) else {
             return Ok(None);
@@ -5093,7 +5135,7 @@ impl DescriptorPoolCache {
             self.tsc_pages.clear();
         }
         let mut samplers = Box::new([None; 128]);
-        samplers[slot_idx] = Some(cfg);
+        samplers[slot_idx] = Some((cfg, words));
         self.tsc_pages.insert(
             page_va,
             CachedTscPage {
@@ -5101,10 +5143,18 @@ impl DescriptorPoolCache {
                 region_epoch: reg_ep,
                 page_stamp: stamp,
                 validated_at_global: cur_global,
+                dirty_mask: 0,
+                inval_count: 0,
+                shared_write_page: false,
                 samplers,
             },
         );
-        Ok(Some((cfg, (reg_idx, reg_ep))))
+        Ok(Some((
+            cfg,
+            (reg_idx, reg_ep),
+            stamp,
+            (GpuVAddr::new(desc_va), words),
+        )))
     }
 
     fn get_tic_slot_mut(
@@ -5114,7 +5164,15 @@ impl DescriptorPoolCache {
         cur_global: u64,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
-    ) -> Result<Option<(&mut CachedTicSlot, (usize, u64))>, GpuExecError> {
+    ) -> Result<
+        Option<(
+            &mut CachedTicSlot,
+            (usize, u64),
+            (PageIndex, ContentEpoch),
+            (GpuVAddr, [u32; 8]),
+        )>,
+        GpuExecError,
+    > {
         let Some(byte_off) = u64::from(header_id).checked_mul(DESCRIPTOR_BYTES) else {
             return Ok(None);
         };
@@ -5126,6 +5184,7 @@ impl DescriptorPoolCache {
         }
         let page_va = desc_va & !0xFFF;
         let slot_idx = ((desc_va & 0xFFF) >> 5) as usize;
+        let slot_bit = 1u128 << slot_idx;
         if !self.tic_pages.contains_key(&page_va) {
             let Some((reg_idx, reg_ep, stamp)) = Self::arm_desc_page(page_va, dirty_ssbos, bus)
             else {
@@ -5143,13 +5202,19 @@ impl DescriptorPoolCache {
                     region_epoch: reg_ep,
                     page_stamp: stamp,
                     validated_at_global: cur_global,
+                    dirty_mask: 0,
+                    inval_count: 0,
+                    shared_write_page: false,
                     slots,
                 },
             );
         } else if let Some(page) = self.tic_pages.get_mut(&page_va)
             && page.validated_at_global != cur_global
         {
-            if bus.physical_region_write_epoch(page.region_idx) == Some(page.region_epoch) {
+            if page.shared_write_page {
+                page.dirty_mask = u128::MAX;
+                page.validated_at_global = cur_global;
+            } else if bus.physical_region_write_epoch(page.region_idx) == Some(page.region_epoch) {
                 page.validated_at_global = cur_global;
             } else if bus.validate_gpu_page_epochs(&[page.page_stamp]) {
                 if let Some(ep) = bus.physical_region_write_epoch(page.region_idx) {
@@ -5157,27 +5222,48 @@ impl DescriptorPoolCache {
                 }
                 page.validated_at_global = cur_global;
             } else {
-                let Some((reg_idx, reg_ep, stamp)) =
+                page.dirty_mask = u128::MAX;
+                page.inval_count = page.inval_count.saturating_add(1);
+                if page.inval_count >= DESCRIPTOR_PAGE_SHARED_INVAL_THRESHOLD {
+                    page.shared_write_page = true;
+                } else if let Some((reg_idx, reg_ep, stamp)) =
                     Self::arm_desc_page(page_va, dirty_ssbos, bus)
-                else {
+                {
+                    page.region_idx = reg_idx;
+                    page.region_epoch = reg_ep;
+                    page.page_stamp = stamp;
+                } else {
                     self.tic_pages.remove(&page_va);
                     return Ok(None);
-                };
-                page.region_idx = reg_idx;
-                page.region_epoch = reg_ep;
-                page.page_stamp = stamp;
-                page.validated_at_global = cur_global;
-                for s in page.slots.iter_mut() {
-                    *s = None;
                 }
+                page.validated_at_global = cur_global;
             }
         }
         let Some(page) = self.tic_pages.get_mut(&page_va) else {
             return Ok(None);
         };
         let reg_info = (page.region_idx, page.region_epoch);
+        let page_stamp = page.page_stamp;
+        let mut fresh_words: Option<[u32; 8]> = None;
+        if (page.dirty_mask & slot_bit) != 0 {
+            page.dirty_mask &= !slot_bit;
+            if let Some(existing) = page.slots[slot_idx].as_ref() {
+                let words = read_descriptor_words(pool, header_id, bus)?;
+                let unchanged = match existing {
+                    CachedTicSlot::Null => TicDescriptor::is_null_header(&words),
+                    CachedTicSlot::Decoded { header_words, .. } => *header_words == words,
+                };
+                if !unchanged {
+                    page.slots[slot_idx] = None;
+                    fresh_words = Some(words);
+                }
+            }
+        }
         if page.slots[slot_idx].is_none() {
-            let words = read_descriptor_words(pool, header_id, bus)?;
+            let words = match fresh_words {
+                Some(w) => w,
+                None => read_descriptor_words(pool, header_id, bus)?,
+            };
             let slot_val = if TicDescriptor::is_null_header(&words) {
                 CachedTicSlot::Null
             } else {
@@ -5203,7 +5289,13 @@ impl DescriptorPoolCache {
             };
             page.slots[slot_idx] = Some(slot_val);
         }
-        Ok(page.slots[slot_idx].as_mut().map(|s| (s, reg_info)))
+        let words = match page.slots[slot_idx].as_ref() {
+            Some(CachedTicSlot::Decoded { header_words, .. }) => *header_words,
+            _ => [0u32; 8],
+        };
+        Ok(page.slots[slot_idx]
+            .as_mut()
+            .map(|s| (s, reg_info, page_stamp, (GpuVAddr::new(desc_va), words))))
     }
 }
 
@@ -5315,6 +5407,94 @@ fn fetch_maxwell_textures_2d_inner(
     )
 }
 
+const MAX_MEMO_WATCHED_PAGES: usize = 64;
+const MAX_MEMO_DESC_WORDS: usize = 32;
+
+struct StageWatchedEpochs<'a> {
+    regions: &'a mut Vec<(usize, u64)>,
+    all_regions_ok: bool,
+    pages: &'a mut Vec<(PageIndex, ContentEpoch)>,
+    all_pages_ok: bool,
+    tex_pages: &'a mut Vec<(PageIndex, ContentEpoch)>,
+    all_tex_pages_ok: bool,
+    desc_words: &'a mut Vec<(GpuVAddr, [u32; 8])>,
+    all_desc_words_ok: bool,
+}
+
+impl StageWatchedEpochs<'_> {
+    fn push_region(&mut self, pair: (usize, u64)) {
+        if self.all_regions_ok && !self.regions.iter().any(|&(r, _)| r == pair.0) {
+            if self.regions.len() >= RegionEpochs::MAX_TRACKED_REGIONS {
+                self.all_regions_ok = false;
+            } else {
+                self.regions.push(pair);
+            }
+        }
+    }
+
+    fn push_page(&mut self, stamp: (PageIndex, ContentEpoch)) {
+        if self.all_pages_ok && !self.pages.iter().any(|&(p, _)| p == stamp.0) {
+            if self.pages.len() >= MAX_MEMO_WATCHED_PAGES {
+                self.all_pages_ok = false;
+            } else {
+                self.pages.push(stamp);
+            }
+        }
+    }
+
+    fn push_tex_pages(&mut self, stamps: &[(PageIndex, ContentEpoch)]) {
+        if stamps.is_empty() {
+            self.all_pages_ok = false;
+            self.all_tex_pages_ok = false;
+            return;
+        }
+        for &stamp in stamps {
+            self.push_page(stamp);
+            if self.all_tex_pages_ok && !self.tex_pages.iter().any(|&(p, _)| p == stamp.0) {
+                if self.tex_pages.len() >= MAX_MEMO_WATCHED_PAGES {
+                    self.all_tex_pages_ok = false;
+                } else {
+                    self.tex_pages.push(stamp);
+                }
+            }
+        }
+    }
+
+    fn push_desc_words(&mut self, entry: (GpuVAddr, [u32; 8])) {
+        if self.all_desc_words_ok && !self.desc_words.iter().any(|&(va, _)| va == entry.0) {
+            if self.desc_words.len() >= MAX_MEMO_DESC_WORDS {
+                self.all_desc_words_ok = false;
+            } else {
+                self.desc_words.push(entry);
+            }
+        }
+    }
+
+    fn mark_uncovered(&mut self) {
+        self.all_regions_ok = false;
+        self.all_pages_ok = false;
+        self.all_tex_pages_ok = false;
+        self.all_desc_words_ok = false;
+    }
+}
+
+fn validate_desc_words(desc_words: &[(GpuVAddr, [u32; 8])], bus: &mut dyn GpuMemoryBus) -> bool {
+    let mut raw = [0u8; 32];
+    for &(va, expected) in desc_words {
+        if bus.read_gpu(va, &mut raw).is_err() {
+            return false;
+        }
+        let mut expected_bytes = [0u8; 32];
+        for (dst, &w) in expected_bytes.as_chunks_mut::<4>().0.iter_mut().zip(expected.iter()) {
+            *dst = w.to_le_bytes();
+        }
+        if raw != expected_bytes {
+            return false;
+        }
+    }
+    true
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared TIC/TSC descriptor resolver supporting Exact, Resident RT-as-texture, DescriptorPoolCache, and StageTexBankMemo"
@@ -5336,7 +5516,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
     mut resident_ctx: Option<&mut ResidentTexLookupCtx<'_>>,
     mut last_vk_error: Option<&mut Option<String>>,
     mut out_watched_ranges: Option<&mut Vec<(GpuVAddr, ByteLen)>>,
-    mut out_watched_regions: Option<&mut (Vec<(usize, u64)>, bool)>,
+    mut out_watched_epochs: Option<&mut StageWatchedEpochs<'_>>,
     pre_read_handles: Option<&[(u32, u32)]>,
     mut desc_pool_cache: Option<&mut DescriptorPoolCache>,
     is_verify_mode: bool,
@@ -5349,18 +5529,6 @@ fn fetch_maxwell_textures_2d_inner_diag(
     let pool_cache_global = desc_pool_cache
         .as_deref_mut()
         .and_then(|pc| pc.sync_mapping(bus));
-    let push_region = |out_regs: &mut Option<&mut (Vec<(usize, u64)>, bool)>, pair: (usize, u64)| {
-        if let Some((regs, all_ok)) = out_regs.as_deref_mut()
-            && *all_ok
-            && !regs.iter().any(|&(r, _)| r == pair.0)
-        {
-            if regs.len() >= RegionEpochs::MAX_TRACKED_REGIONS {
-                *all_ok = false;
-            } else {
-                regs.push(pair);
-            }
-        }
-    };
 
     for (bind_idx, tex) in bindings.iter().enumerate() {
         let cb_slot = tex.cbuf_binding.unwrap_or(tex_cb_index);
@@ -5438,12 +5606,16 @@ fn fetch_maxwell_textures_2d_inner_diag(
             } else {
                 None
             };
-            if let Some((cfg, reg_info)) = cached_sampler {
-                push_region(&mut out_watched_regions, reg_info);
+            if let Some((cfg, reg_info, page_stamp, desc_entry)) = cached_sampler {
+                if let Some(we) = out_watched_epochs.as_deref_mut() {
+                    we.push_region(reg_info);
+                    we.push_page(page_stamp);
+                    we.push_desc_words(desc_entry);
+                }
                 cfg
             } else {
-                if let Some((_, all_ok)) = out_watched_regions.as_deref_mut() {
-                    *all_ok = false;
+                if let Some(we) = out_watched_epochs.as_deref_mut() {
+                    we.mark_uncovered();
                 }
                 let sampler_words = read_descriptor_words(effective_sampler_pool, sampler_id, bus)?;
                 if sampler_words == [0u32; 8] {
@@ -5469,10 +5641,14 @@ fn fetch_maxwell_textures_2d_inner_diag(
             && header_id <= header_pool.limit
             && let (Some(pc), Some(cur_g)) = (desc_pool_cache.as_deref_mut(), pool_cache_global)
             && let Some(dirty_ssbos_arc) = cache.as_deref().map(|c| Arc::clone(&c.dirty_ssbos))
-            && let Some((tic_slot, tic_reg_info)) =
+            && let Some((tic_slot, tic_reg_info, tic_page_stamp, tic_desc_entry)) =
                 pc.get_tic_slot_mut(header_pool, header_id, cur_g, &dirty_ssbos_arc, bus)?
         {
-            push_region(&mut out_watched_regions, tic_reg_info);
+            if let Some(we) = out_watched_epochs.as_deref_mut() {
+                we.push_region(tic_reg_info);
+                we.push_page(tic_page_stamp);
+                we.push_desc_words(tic_desc_entry);
+            }
             match tic_slot {
                 CachedTicSlot::Null => {
                     if let Some(c) = null_tex_counter {
@@ -5560,8 +5736,14 @@ fn fetch_maxwell_textures_2d_inner_diag(
                         && let Some(cur_evict_gen) = cache.as_deref().map(|c| c.eviction_gen)
                         && let Some(fs) = fast_static.as_mut()
                     {
-                        let epochs_ok =
-                            fs.eviction_gen == cur_evict_gen && fs.region_epochs.is_valid(bus);
+                        let epochs_ok = fs.eviction_gen == cur_evict_gen
+                            && (fs.region_epochs.is_valid(bus)
+                                || (!fs.page_stamps.is_empty()
+                                    && bus.validate_gpu_page_epochs(&fs.page_stamps)
+                                    && {
+                                        let _ = fs.region_epochs.refresh_in_place(bus);
+                                        true
+                                    }));
                         if !epochs_ok {
                             *fast_static = None;
                         } else if fs.target == tex.target
@@ -5601,11 +5783,13 @@ fn fetch_maxwell_textures_2d_inner_diag(
                                 false
                             };
                             if fp_ok && dirty_ok {
-                                if let Some((regs, all_ok)) = out_watched_regions.as_deref_mut()
-                                    && *all_ok
-                                    && !fs.region_epochs.append_unique_regions(regs)
-                                {
-                                    *all_ok = false;
+                                if let Some(we) = out_watched_epochs.as_deref_mut() {
+                                    if we.all_regions_ok
+                                        && !fs.region_epochs.append_unique_regions(we.regions)
+                                    {
+                                        we.all_regions_ok = false;
+                                    }
+                                    we.push_tex_pages(&fs.page_stamps);
                                 }
                                 let mut d = fs.template.clone();
                                 d.stage = stage;
@@ -5661,6 +5845,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                             }
                             let region_epochs =
                                 c.region_epochs_for_content_id(decoded.content_id);
+                            let page_stamps = c.page_stamps_for_content_id(decoded.content_id);
                             if !region_epochs.is_empty() && first_phys.is_some() {
                                 let verified_no_dirty_gen = resident_ctx
                                     .as_deref()
@@ -5675,6 +5860,7 @@ fn fetch_maxwell_textures_2d_inner_diag(
                                     eviction_gen: c.eviction_gen,
                                     verified_no_dirty_gen,
                                     region_epochs,
+                                    page_stamps,
                                     template,
                                 }));
                             }
@@ -5755,9 +5941,9 @@ fn fetch_maxwell_textures_2d_inner_diag(
             }
         } else if header_pool.address.get() != 0
             && header_id <= header_pool.limit
-            && let Some((_, all_ok)) = out_watched_regions.as_deref_mut()
+            && let Some(we) = out_watched_epochs.as_deref_mut()
         {
-            *all_ok = false;
+            we.mark_uncovered();
         }
 
         if let Some(decoded) = resolve_tic_texture(
@@ -9503,6 +9689,9 @@ pub struct VkMaxwell3dSink {
     scratch_non_ssbo_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     scratch_raw_watched: Vec<(GpuVAddr, ByteLen)>,
     scratch_raw_watched_regions: Vec<(usize, u64)>,
+    scratch_raw_watched_pages: Vec<(PageIndex, ContentEpoch)>,
+    scratch_raw_watched_tex_pages: Vec<(PageIndex, ContentEpoch)>,
+    scratch_raw_watched_desc_words: Vec<(GpuVAddr, [u32; 8])>,
     scratch_compute_tex_phys: Vec<(u64, u64)>,
     scratch_compute_static_pr: Vec<(u64, u64)>,
     scratch_compute_rw_meta: Vec<(u32, u64, u64, usize)>,
@@ -9559,6 +9748,20 @@ struct StageTexBankMemo {
     handles: Box<[(u32, u32)]>,
     /// Combined 2 MiB physical region epochs covering all TIC/TSC pages and static textures.
     watched_region_epochs: RegionEpochs,
+    /// Exact 4 KiB RO-armed page stamps covering TIC/TSC pages and static textures (used when an
+    /// unrelated write inside the same 2 MiB region bumps `watched_region_epochs`).
+    watched_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
+    /// Exact 4 KiB RO-armed page stamps covering ONLY static texture pixels (excludes TIC/TSC pages
+    /// that may share a 4 KiB page with dynamic UBOs).
+    tex_page_stamps: Box<[(PageIndex, ContentEpoch)]>,
+    /// Exact 32-byte TIC/TSC descriptor words validated directly when descriptor pages share a
+    /// 4 KiB page with hot UBO writes.
+    desc_words: Box<[(GpuVAddr, [u32; 8])]>,
+    /// True when `tex_page_stamps` + `desc_words` cover all descriptors and textures in this stage.
+    desc_words_valid: bool,
+    /// Latched true once a TIC/TSC descriptor page proves to share a 4 KiB page with hot writes,
+    /// skipping the guaranteed-to-fail `watched_page_stamps` check on subsequent draws.
+    desc_pages_volatile: bool,
     /// `(gpu_va, len)` spans for dirty-SSBO overlap checks.
     watched_ranges: Vec<(GpuVAddr, ByteLen)>,
     global_write_epoch: u64,
@@ -12072,6 +12275,9 @@ impl VkMaxwell3dSink {
             scratch_non_ssbo_ranges: Vec::new(),
             scratch_raw_watched: Vec::new(),
             scratch_raw_watched_regions: Vec::new(),
+            scratch_raw_watched_pages: Vec::new(),
+            scratch_raw_watched_tex_pages: Vec::new(),
+            scratch_raw_watched_desc_words: Vec::new(),
             scratch_compute_tex_phys: Vec::new(),
             scratch_compute_static_pr: Vec::new(),
             scratch_compute_rw_meta: Vec::new(),
@@ -21567,6 +21773,9 @@ impl VkMaxwell3dSink {
         let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
         let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
         let mut raw_watched_regs = std::mem::take(&mut self.scratch_raw_watched_regions);
+        let mut raw_watched_pages = std::mem::take(&mut self.scratch_raw_watched_pages);
+        let mut raw_watched_tex_pages = std::mem::take(&mut self.scratch_raw_watched_tex_pages);
+        let mut raw_watched_desc_words = std::mem::take(&mut self.scratch_raw_watched_desc_words);
         let has_dirty_ssbos = self.dirty_ssbos.count() > 0;
         for (stage_idx, stage, bindings, shader_key_opt, stage_cbufs) in [
             (
@@ -21659,6 +21868,22 @@ impl VkMaxwell3dSink {
                     } else if m.watched_region_epochs.is_valid(bus) {
                         m.global_write_epoch = cg;
                         true
+                    } else if !m.desc_pages_volatile
+                        && !m.watched_page_stamps.is_empty()
+                        && bus.validate_gpu_page_epochs(&m.watched_page_stamps)
+                    {
+                        let _ = m.watched_region_epochs.refresh_in_place(bus);
+                        m.global_write_epoch = cg;
+                        true
+                    } else if m.desc_words_valid
+                        && (m.tex_page_stamps.is_empty()
+                            || bus.validate_gpu_page_epochs(&m.tex_page_stamps))
+                        && validate_desc_words(&m.desc_words, bus)
+                    {
+                        m.desc_pages_volatile = true;
+                        let _ = m.watched_region_epochs.refresh_in_place(bus);
+                        m.global_write_epoch = cg;
+                        true
                     } else {
                         false
                     }
@@ -21700,8 +21925,19 @@ impl VkMaxwell3dSink {
             res_tex_ctx.any_clean_resident_hit = false;
             raw_watched.clear();
             raw_watched_regs.clear();
-            let mut raw_watched_regions: (Vec<(usize, u64)>, bool) =
-                (std::mem::take(&mut raw_watched_regs), true);
+            raw_watched_pages.clear();
+            raw_watched_tex_pages.clear();
+            raw_watched_desc_words.clear();
+            let mut watched_epochs = StageWatchedEpochs {
+                regions: &mut raw_watched_regs,
+                all_regions_ok: true,
+                pages: &mut raw_watched_pages,
+                all_pages_ok: true,
+                tex_pages: &mut raw_watched_tex_pages,
+                all_tex_pages_ok: true,
+                desc_words: &mut raw_watched_desc_words,
+                all_desc_words_ok: true,
+            };
             let capture_memo = !is_verify_mode && shader_key_opt.is_some();
             let fetched_stage = fetch_maxwell_textures_2d_inner_diag(
                 stage,
@@ -21720,7 +21956,7 @@ impl VkMaxwell3dSink {
                 Some(&mut res_tex_ctx),
                 Some(&mut self.last_vk_error),
                 capture_memo.then_some(&mut raw_watched),
-                capture_memo.then_some(&mut raw_watched_regions),
+                capture_memo.then_some(&mut watched_epochs),
                 Some(&stage_handles),
                 (!is_verify_mode).then_some(&mut self.descriptor_pool_cache),
                 is_verify_mode,
@@ -21728,7 +21964,10 @@ impl VkMaxwell3dSink {
             let skipped_now = res_tex_ctx.skipped_stale_resident;
             res_tex_ctx.skipped_stale_resident = pre_skipped || skipped_now;
             let all_resident_dirty = !res_tex_ctx.any_clean_resident_hit;
-            let (mut region_pairs, mut all_regions_covered) = raw_watched_regions;
+            let mut all_regions_covered = watched_epochs.all_regions_ok;
+            let mut all_pages_covered = watched_epochs.all_pages_ok && all_resident_dirty;
+            let mut all_tex_pages_covered = watched_epochs.all_tex_pages_ok && all_resident_dirty;
+            let all_desc_words_covered = watched_epochs.all_desc_words_ok && all_resident_dirty;
             if !is_verify_mode
                 && !skipped_now
                 && all_regions_covered
@@ -21753,9 +21992,15 @@ impl VkMaxwell3dSink {
                         continue;
                     }
                     let tex_regs = self.texture_cache.region_epochs_for_content_id(t.content_id);
-                    if !tex_regs.append_unique_regions(&mut region_pairs) {
+                    if !tex_regs.append_unique_regions(watched_epochs.regions) {
                         all_regions_covered = false;
                         break;
+                    }
+                    if all_pages_covered || all_tex_pages_covered {
+                        let tex_pages = self.texture_cache.page_stamps_for_content_id(t.content_id);
+                        watched_epochs.push_tex_pages(&tex_pages);
+                        all_pages_covered &= watched_epochs.all_pages_ok;
+                        all_tex_pages_covered &= watched_epochs.all_tex_pages_ok;
                     }
                     let gr_iter = if !t.guest_ranges.is_empty() {
                         t.guest_ranges.as_ref()
@@ -21773,9 +22018,26 @@ impl VkMaxwell3dSink {
                     }
                 }
                 let watched_region_epochs = if all_regions_covered {
-                    RegionEpochs::from_pairs(&region_pairs)
+                    RegionEpochs::from_pairs(watched_epochs.regions)
                 } else {
                     RegionEpochs::None
+                };
+                let watched_page_stamps: Box<[(PageIndex, ContentEpoch)]> =
+                    if all_pages_covered && !watched_epochs.pages.is_empty() {
+                        Box::from(watched_epochs.pages.as_slice())
+                    } else {
+                        Box::from([])
+                    };
+                let desc_words_valid = all_tex_pages_covered && all_desc_words_covered;
+                let tex_page_stamps: Box<[(PageIndex, ContentEpoch)]> = if desc_words_valid {
+                    Box::from(watched_epochs.tex_pages.as_slice())
+                } else {
+                    Box::from([])
+                };
+                let desc_words: Box<[(GpuVAddr, [u32; 8])]> = if desc_words_valid {
+                    Box::from(watched_epochs.desc_words.as_slice())
+                } else {
+                    Box::from([])
                 };
                 if all_regions_covered
                     && (watched_ranges.is_empty() || !watched_region_epochs.is_empty())
@@ -21827,6 +22089,11 @@ impl VkMaxwell3dSink {
                         active_write_ranges: saved_write_ranges,
                         handles: Box::from(stage_handles.as_slice()),
                         watched_region_epochs,
+                        watched_page_stamps,
+                        tex_page_stamps,
+                        desc_words,
+                        desc_words_valid,
+                        desc_pages_volatile: false,
                         watched_ranges,
                         global_write_epoch: cg,
                         normal_textures: stripped_norm,
@@ -21845,12 +22112,14 @@ impl VkMaxwell3dSink {
                     }
                 }
             }
-            raw_watched_regs = region_pairs;
             normal_textures.extend(fetched_stage);
         }
         self.scratch_tex_handles = stage_handles;
         self.scratch_raw_watched = raw_watched;
         self.scratch_raw_watched_regions = raw_watched_regs;
+        self.scratch_raw_watched_pages = raw_watched_pages;
+        self.scratch_raw_watched_tex_pages = raw_watched_tex_pages;
+        self.scratch_raw_watched_desc_words = raw_watched_desc_words;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
         let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
         let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);

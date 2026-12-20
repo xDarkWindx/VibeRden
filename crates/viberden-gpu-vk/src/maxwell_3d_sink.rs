@@ -15900,8 +15900,17 @@ impl CbufReadCache {
                     && read_usize > 0
                     && let Some(reg_ep) = entry.region_write_epoch
                 {
-                    let cur_reg =
-                        bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64));
+                    let cur_reg = if entry.zeroed_any {
+                        bus.region_write_epoch_for_gpu_range_mapped(
+                            address,
+                            ByteLen::new(read_usize as u64),
+                        )
+                    } else {
+                        bus.region_write_epoch_for_gpu_range(
+                            address,
+                            ByteLen::new(read_usize as u64),
+                        )
+                    };
                     checked_reg_ep = Some(cur_reg);
                     if cur_reg == Some(reg_ep) {
                         entry.global_write_epoch = global_ep;
@@ -15940,10 +15949,17 @@ impl CbufReadCache {
                     entry.consecutive_misses = 0;
                     entry.region_write_epoch = if read_usize > 0 {
                         checked_reg_ep.unwrap_or_else(|| {
-                            bus.region_write_epoch_for_gpu_range(
-                                address,
-                                ByteLen::new(read_usize as u64),
-                            )
+                            if zeroed_any {
+                                bus.region_write_epoch_for_gpu_range_mapped(
+                                    address,
+                                    ByteLen::new(read_usize as u64),
+                                )
+                            } else {
+                                bus.region_write_epoch_for_gpu_range(
+                                    address,
+                                    ByteLen::new(read_usize as u64),
+                                )
+                            }
                         })
                     } else {
                         Some(0)
@@ -15961,10 +15977,17 @@ impl CbufReadCache {
                     None
                 } else if read_usize > 0 {
                     checked_reg_ep.unwrap_or_else(|| {
-                        bus.region_write_epoch_for_gpu_range(
-                            address,
-                            ByteLen::new(read_usize as u64),
-                        )
+                        if zeroed_any {
+                            bus.region_write_epoch_for_gpu_range_mapped(
+                                address,
+                                ByteLen::new(read_usize as u64),
+                            )
+                        } else {
+                            bus.region_write_epoch_for_gpu_range(
+                                address,
+                                ByteLen::new(read_usize as u64),
+                            )
+                        }
                     })
                 } else {
                     Some(0)
@@ -16008,10 +16031,23 @@ impl CbufReadCache {
         let data = CbufData::from_slice(fresh_slice);
         let cbuf_id = if let (Some(gmmu), Some(global_ep)) = (store_gmmu, post_global) {
             let cid = self.alloc_id();
-            // Defer `region_write_epoch_for_gpu_range` until a second access actually re-uses this
-            // entry across a global write epoch, avoiding per-draw page-table lookups on one-shot
-            // ring-buffer UBO allocations.
-            let region_write_epoch = if read_usize == 0 { Some(0) } else { None };
+            // Capture `region_write_epoch` immediately for large cbufs (>= 512 B) so 4 KiB-64 KiB
+            // dynamic UBOs validate in O(1) on their second access instead of re-reading RAM;
+            // keep deferring small one-shot ring-buffer cbufs until reuse.
+            let region_write_epoch = if read_usize == 0 {
+                Some(0)
+            } else if read_usize >= 512 {
+                if zeroed_any {
+                    bus.region_write_epoch_for_gpu_range_mapped(
+                        address,
+                        ByteLen::new(read_usize as u64),
+                    )
+                } else {
+                    bus.region_write_epoch_for_gpu_range(address, ByteLen::new(read_usize as u64))
+                }
+            } else {
+                None
+            };
             if self.entries.len() >= 16_384 && !self.entries.contains_key(&key) {
                 self.entries.clear();
             }

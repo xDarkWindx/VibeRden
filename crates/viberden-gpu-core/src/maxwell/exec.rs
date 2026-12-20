@@ -407,6 +407,17 @@ pub trait GpuMemoryBus {
         None
     }
 
+    /// Returns a 64-bit write-epoch digest covering only the currently-mapped sub-ranges of
+    /// `[gpu_va, gpu_va + len)` (ignoring unmapped GPU VA holes). Callers MUST pair this with a
+    /// full `gmmu_mapping_generation` + `host_mapping_epoch` check so newly-mapped holes invalidate.
+    fn region_write_epoch_for_gpu_range_mapped(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<u64> {
+        self.region_write_epoch_for_gpu_range(gpu_va, len)
+    }
+
     /// Returns the monotonic write-epoch counter for 2 MiB physical region `region_idx`
     /// (`page_index >> 9`), or `None` when not backed by a coherent host-memory session.
     fn physical_region_write_epoch(&self, _region_idx: usize) -> Option<u64> {

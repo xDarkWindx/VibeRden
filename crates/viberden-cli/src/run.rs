@@ -1597,6 +1597,19 @@ const fn map_guest_access_error(
 
 const CLI_BUS_TLB_ENTRIES: usize = 64;
 const CLI_BUS_SPAN_TLB_ENTRIES: usize = 32;
+const CLI_BUS_FAST_TLB_ENTRIES: usize = 128;
+const CLI_BUS_FAST_TLB_SHIFT: u32 = 16;
+const FAST_TLB_READABLE_BIT: u64 = 1 << 62;
+const FAST_TLB_WRITABLE_BIT: u64 = 1 << 63;
+const FAST_TLB_EPOCH_MASK: u64 = !(FAST_TLB_READABLE_BIT | FAST_TLB_WRITABLE_BIT);
+
+#[derive(Clone, Copy, Default)]
+struct CliBusFastSpanEntry {
+    gpu_start: u64,
+    gpu_end: u64,
+    phys_start: u64,
+    epoch_flags: u64,
+}
 
 #[derive(Clone, Copy)]
 struct CliBusTlbEntry {
@@ -1644,14 +1657,36 @@ impl Default for CliBusSpanTlbEntry {
     }
 }
 
+struct CliBusSpanTlbState {
+    fast_tlb: Box<[CliBusFastSpanEntry; CLI_BUS_FAST_TLB_ENTRIES]>,
+    fast_gmmu_gen: u64,
+    fast_host_epoch: u64,
+    fast_epoch: u64,
+    span_tlb: [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
+    last_hit: usize,
+    cursor: usize,
+}
+
+impl Default for CliBusSpanTlbState {
+    fn default() -> Self {
+        Self {
+            fast_tlb: Box::new([CliBusFastSpanEntry::default(); CLI_BUS_FAST_TLB_ENTRIES]),
+            fast_gmmu_gen: u64::MAX,
+            fast_host_epoch: u64::MAX,
+            fast_epoch: 1,
+            span_tlb: [CliBusSpanTlbEntry::default(); CLI_BUS_SPAN_TLB_ENTRIES],
+            last_hit: 0,
+            cursor: 0,
+        }
+    }
+}
+
 struct CliBusScratch {
     phys_ranges: Vec<(u64, u64)>,
     phys_segs: Vec<GuestMappedSegment>,
     epoch_ranges: Vec<(GuestPAddr, ByteLen)>,
     tlb: [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
-    span_tlb: [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
-    span_last_hit: usize,
-    span_cursor: usize,
+    span: CliBusSpanTlbState,
 }
 
 impl Default for CliBusScratch {
@@ -1661,9 +1696,7 @@ impl Default for CliBusScratch {
             phys_segs: Vec::new(),
             epoch_ranges: Vec::new(),
             tlb: [CliBusTlbEntry::default(); CLI_BUS_TLB_ENTRIES],
-            span_tlb: [CliBusSpanTlbEntry::default(); CLI_BUS_SPAN_TLB_ENTRIES],
-            span_last_hit: 0,
-            span_cursor: 0,
+            span: CliBusSpanTlbState::default(),
         }
     }
 }
@@ -1676,23 +1709,41 @@ fn cli_bus_tlb_slot(gpu_va: u64, len: u64) -> usize {
     ((h ^ (h >> 32)) as usize) & (CLI_BUS_TLB_ENTRIES - 1)
 }
 
-/// Resolves `[gpu_va, gpu_va + len)` against the 32-entry contiguous GPU-to-physical span TLB,
-/// filling a new span entry from the intersection of the GMMU mapping and host page-table run
-/// on a miss. Returns `Some((phys_start, readable, host_epoch))` when the entire range lies
-/// within a single contiguous physical span.
 #[inline]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "hot-path contiguous GPU-to-physical span TLB lookup and fill"
-)]
+fn fast_tlb_sync_epoch(state: &mut CliBusSpanTlbState, gmmu_inval: u64, host_inval: u64) -> u64 {
+    if state.fast_gmmu_gen != gmmu_inval || state.fast_host_epoch != host_inval {
+        state.fast_gmmu_gen = gmmu_inval;
+        state.fast_host_epoch = host_inval;
+        let next = state.fast_epoch.wrapping_add(1) & FAST_TLB_EPOCH_MASK;
+        if next == 0 {
+            state.fast_tlb.fill(CliBusFastSpanEntry::default());
+            state.fast_epoch = 1;
+        } else {
+            state.fast_epoch = next;
+        }
+    }
+    state.fast_epoch
+}
+
+#[inline]
+fn fast_tlb_flags(epoch: u64, readable: bool, writable: bool) -> u64 {
+    epoch
+        | if readable { FAST_TLB_READABLE_BIT } else { 0 }
+        | if writable { FAST_TLB_WRITABLE_BIT } else { 0 }
+}
+
+/// Resolves `[gpu_va, gpu_va + len)` against a 128-entry O(1) direct-mapped fast TLB backed by
+/// the 32-entry contiguous GPU-to-physical span TLB, filling a new span entry from the
+/// intersection of the GMMU mapping and host page-table run on a miss. Returns
+/// `Some((phys_start, readable, writable, host_epoch))` when the entire range lies within a single
+/// contiguous physical span.
+#[inline]
 fn lookup_or_fill_span_tlb(
     guards: &[HostMemoryAccessGuard<'_, PublishedTranslator, DynamicGpuProducerLander>],
     as_space: &OwnedNvGpuAsView,
     gpu_va: u64,
     len: u64,
-    span_tlb: &mut [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
-    last_hit: &mut usize,
-    cursor: &mut usize,
+    state: &mut CliBusSpanTlbState,
 ) -> Option<(u64, bool, bool, u64)> {
     if len == 0 {
         return None;
@@ -1701,16 +1752,38 @@ fn lookup_or_fill_span_tlb(
     let primary = guards.first()?;
     let gmmu_inval = as_space.invalidation_generation();
     let host_inval = primary.host().translator().invalidation_epoch();
+    let cur_epoch = fast_tlb_sync_epoch(state, gmmu_inval, host_inval);
+    let fast_slot = ((gpu_va >> CLI_BUS_FAST_TLB_SHIFT) as usize) & (CLI_BUS_FAST_TLB_ENTRIES - 1);
+
+    // O(1) direct-mapped 64 KiB-chunk fast path (single cache line, zero linear scan).
+    let fe = state.fast_tlb[fast_slot];
+    if (fe.epoch_flags & FAST_TLB_EPOCH_MASK) == cur_epoch
+        && gpu_va >= fe.gpu_start
+        && gpu_end <= fe.gpu_end
+    {
+        return Some((
+            fe.phys_start.wrapping_add(gpu_va.wrapping_sub(fe.gpu_start)),
+            (fe.epoch_flags & FAST_TLB_READABLE_BIT) != 0,
+            (fe.epoch_flags & FAST_TLB_WRITABLE_BIT) != 0,
+            host_inval,
+        ));
+    }
 
     // Check MRU slot first.
-    let mru = *last_hit;
+    let mru = state.last_hit;
     if mru < CLI_BUS_SPAN_TLB_ENTRIES {
-        let e = span_tlb[mru];
+        let e = state.span_tlb[mru];
         if e.gmmu_gen == gmmu_inval
             && e.host_epoch == host_inval
             && gpu_va >= e.gpu_start
             && gpu_end <= e.gpu_end
         {
+            state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
+                gpu_start: e.gpu_start,
+                gpu_end: e.gpu_end,
+                phys_start: e.phys_start,
+                epoch_flags: fast_tlb_flags(cur_epoch, e.readable, e.writable),
+            };
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
@@ -1719,13 +1792,19 @@ fn lookup_or_fill_span_tlb(
             ));
         }
     }
-    for (idx, e) in span_tlb.iter().enumerate() {
+    for (idx, e) in state.span_tlb.iter().enumerate() {
         if e.gmmu_gen == gmmu_inval
             && e.host_epoch == host_inval
             && gpu_va >= e.gpu_start
             && gpu_end <= e.gpu_end
         {
-            *last_hit = idx;
+            state.last_hit = idx;
+            state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
+                gpu_start: e.gpu_start,
+                gpu_end: e.gpu_end,
+                phys_start: e.phys_start,
+                epoch_flags: fast_tlb_flags(cur_epoch, e.readable, e.writable),
+            };
             return Some((
                 e.phys_start.wrapping_add(gpu_va.wrapping_sub(e.gpu_start)),
                 e.readable,
@@ -1758,9 +1837,9 @@ fn lookup_or_fill_span_tlb(
     let span_gpu_start = map_va.checked_add(inter_guest_start.checked_sub(map_guest_va.get())?)?;
     let span_gpu_end = map_va.checked_add(inter_guest_end.checked_sub(map_guest_va.get())?)?;
     let span_phys_start = run_paddr.checked_add(inter_guest_start.checked_sub(run_va_start)?)?;
-    let slot = *cursor & (CLI_BUS_SPAN_TLB_ENTRIES - 1);
-    *cursor = cursor.wrapping_add(1);
-    span_tlb[slot] = CliBusSpanTlbEntry {
+    let slot = state.cursor & (CLI_BUS_SPAN_TLB_ENTRIES - 1);
+    state.cursor = state.cursor.wrapping_add(1);
+    state.span_tlb[slot] = CliBusSpanTlbEntry {
         gpu_start: span_gpu_start,
         gpu_end: span_gpu_end,
         phys_start: span_phys_start,
@@ -1769,7 +1848,14 @@ fn lookup_or_fill_span_tlb(
         readable,
         writable,
     };
-    *last_hit = slot;
+    state.last_hit = slot;
+    let store_epoch = fast_tlb_sync_epoch(state, gmmu_inval, post_host_inval);
+    state.fast_tlb[fast_slot] = CliBusFastSpanEntry {
+        gpu_start: span_gpu_start,
+        gpu_end: span_gpu_end,
+        phys_start: span_phys_start,
+        epoch_flags: fast_tlb_flags(store_epoch, readable, writable),
+    };
     if gpu_va >= span_gpu_start && gpu_end <= span_gpu_end {
         Some((
             span_phys_start.wrapping_add(gpu_va.wrapping_sub(span_gpu_start)),
@@ -1794,20 +1880,12 @@ fn resolve_backing_ranges_cached(
     len: u64,
     phys_segs: &mut Vec<GuestMappedSegment>,
     tlb: &mut [CliBusTlbEntry; CLI_BUS_TLB_ENTRIES],
-    span_tlb: &mut [CliBusSpanTlbEntry; CLI_BUS_SPAN_TLB_ENTRIES],
-    span_last_hit: &mut usize,
-    span_cursor: &mut usize,
+    span: &mut CliBusSpanTlbState,
     out: &mut Vec<(u64, u64)>,
 ) -> Result<(), GpuExecError> {
-    if let Some((phys_start, _, _, _)) = lookup_or_fill_span_tlb(
-        guards,
-        as_space,
-        gpu_va.get(),
-        len,
-        span_tlb,
-        span_last_hit,
-        span_cursor,
-    ) {
+    if let Some((phys_start, _, _, _)) =
+        lookup_or_fill_span_tlb(guards, as_space, gpu_va.get(), len, span)
+    {
         out.push((phys_start, len));
         return Ok(());
     }
@@ -1954,9 +2032,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 len_u64,
                 &mut scratch.phys_segs,
                 &mut scratch.tlb,
-                &mut scratch.span_tlb,
-                &mut scratch.span_last_hit,
-                &mut scratch.span_cursor,
+                &mut scratch.span,
                 &mut scratch.phys_ranges,
             )
             .is_ok()
@@ -2127,9 +2203,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 phys_ranges,
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 ..
             } = &mut *scratch;
             phys_ranges.clear();
@@ -2140,9 +2214,7 @@ impl CliGpuMemoryBus<'_, '_, '_> {
                 len.get(),
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 phys_ranges,
             )
             .is_err()
@@ -2204,9 +2276,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                     self.as_space,
                     gpu_va.get(),
                     len_u64,
-                    &mut scratch.span_tlb,
-                    &mut scratch.span_last_hit,
-                    &mut scratch.span_cursor,
+                    &mut scratch.span,
                 )
             };
             if let Some((phys_start, true, _, host_inval)) = span_hit {
@@ -2282,6 +2352,103 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
         Ok(())
     }
 
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        // Fast path: full range covered by a single readable span TLB entry.
+        if let Ok(len_u64) = u64::try_from(dst.len()) {
+            let span_hit = {
+                let scratch = self.scratch.get_mut();
+                lookup_or_fill_span_tlb(
+                    &self.guards,
+                    self.as_space,
+                    gpu_va.get(),
+                    len_u64,
+                    &mut scratch.span,
+                )
+            };
+            if let Some((phys_start, true, _, host_inval)) = span_hit {
+                let needs_land = self.land_handle.as_ref().is_some_and(|h| {
+                    let single = [(phys_start, len_u64)];
+                    (h.dirty_surface_count() > 0 && h.overlaps_dirty_phys_ranges(&single))
+                        || (h.dirty_ssbo_count() > 0 && h.overlaps_dirty_ssbo_phys_ranges(&single))
+                });
+                if needs_land {
+                    self.flush_overlapping_resident_surfaces(gpu_va, dst.len())?;
+                }
+                if let Some(primary) = self.guards.first()
+                    && primary
+                        .read_physical_bytes(GuestPAddr::new(phys_start), dst)
+                        .is_ok()
+                    && primary.host().translator().invalidation_epoch() == host_inval
+                {
+                    return Ok(0);
+                }
+            }
+        }
+        // Segment-granular walk using GMMU `dma_segment`: reads each contiguous mapped VMA in one
+        // call and zero-fills each unmapped gap in one `fill(0)` instead of 4 KiB page loops.
+        const GPU_PAGE: u64 = 0x1000;
+        let mut zeroed = 0u64;
+        let mut va = gpu_va.get();
+        let mut rest = dst;
+        while !rest.is_empty() {
+            match self.dma_segment(GpuVAddr::new(va), rest.len()) {
+                Some((chunk, false)) if chunk > 0 => {
+                    let (head, tail) = rest.split_at_mut(chunk);
+                    head.fill(0);
+                    zeroed = zeroed.saturating_add(chunk as u64);
+                    va = va.wrapping_add(chunk as u64);
+                    rest = tail;
+                }
+                Some((chunk, true)) if chunk > 0 => {
+                    let (head, tail) = rest.split_at_mut(chunk);
+                    match self.read_gpu(GpuVAddr::new(va), head) {
+                        Ok(()) => {}
+                        Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                            // GMMU mapped, but underlying host VA has unmapped holes: fall back
+                            // to 4 KiB page granularity for this segment only.
+                            let mut sub_va = va;
+                            let mut sub_rest = head;
+                            while !sub_rest.is_empty() {
+                                let to_page_end = GPU_PAGE.wrapping_sub(sub_va % GPU_PAGE);
+                                let sub_chunk = usize::try_from(to_page_end)
+                                    .unwrap_or(usize::MAX)
+                                    .min(sub_rest.len());
+                                let (sh, st) = sub_rest.split_at_mut(sub_chunk);
+                                match self.read_gpu(GpuVAddr::new(sub_va), sh) {
+                                    Ok(()) => {}
+                                    Err(GpuExecError::UnmappedGpuVa { .. }) => {
+                                        sh.fill(0);
+                                        zeroed = zeroed.saturating_add(sh.len() as u64);
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                                sub_va = sub_va.wrapping_add(sh.len() as u64);
+                                sub_rest = st;
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    va = va.wrapping_add(chunk as u64);
+                    rest = tail;
+                }
+                _ => {
+                    // Unbound AS or VA overflow: zero remaining pages matching default behavior.
+                    rest.fill(0);
+                    zeroed = zeroed.saturating_add(rest.len() as u64);
+                    break;
+                }
+            }
+        }
+        Ok(zeroed)
+    }
+
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         if src.len() == 4
             && let Some(shim) = self.as_space.syncpoint_shim_va()
@@ -2306,9 +2473,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                     self.as_space,
                     gpu_va.get(),
                     len_u64,
-                    &mut scratch.span_tlb,
-                    &mut scratch.span_last_hit,
-                    &mut scratch.span_cursor,
+                    &mut scratch.span,
                 )
             };
             if let Some((phys_start, _, true, host_inval)) = span_hit {
@@ -2415,9 +2580,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let CliBusScratch {
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 ..
             } = &mut *scratch;
             resolve_backing_ranges_cached(
@@ -2427,9 +2590,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 len,
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 out,
             )
         } else {
@@ -2474,9 +2635,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             phys_segs,
             epoch_ranges,
             tlb,
-            span_tlb,
-            span_last_hit,
-            span_cursor,
+            span,
         } = &mut *scratch;
         phys_ranges.clear();
         resolve_backing_ranges_cached(
@@ -2486,9 +2645,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             len.get(),
             phys_segs,
             tlb,
-            span_tlb,
-            span_last_hit,
-            span_cursor,
+            span,
             phys_ranges,
         )?;
         epoch_ranges.clear();
@@ -2562,20 +2719,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 phys_segs,
                 epoch_ranges,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
             } = &mut *scratch;
             // Zero-alloc single-span TLB fast path covering contiguous GPU buffers directly on stack.
-            if let Some((phys_start, _, _, _)) = lookup_or_fill_span_tlb(
-                &self.guards,
-                self.as_space,
-                gpu_va.get(),
-                len.get(),
-                span_tlb,
-                span_last_hit,
-                span_cursor,
-            ) {
+            if let Some((phys_start, _, _, _)) =
+                lookup_or_fill_span_tlb(&self.guards, self.as_space, gpu_va.get(), len.get(), span)
+            {
                 let single = [(GuestPAddr::new(phys_start), len)];
                 return Some(primary.host().region_write_epoch_for_ranges(&single));
             }
@@ -2587,9 +2736,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 len.get(),
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 phys_ranges,
             )
             .ok()?;
@@ -2609,6 +2756,67 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             .map(|(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len)))
             .collect();
         Some(primary.host().region_write_epoch_for_ranges(&phys_ranges))
+    }
+
+    fn region_write_epoch_for_gpu_range_mapped(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<u64> {
+        let primary = self.guards.first()?;
+        if len.is_zero() {
+            return Some(0);
+        }
+        let mut rem = usize::try_from(len.get()).ok()?;
+        let mut va = gpu_va.get();
+        let Ok(mut scratch) = self.scratch.try_borrow_mut() else {
+            return None;
+        };
+        let CliBusScratch {
+            phys_ranges,
+            phys_segs,
+            epoch_ranges,
+            tlb,
+            span,
+        } = &mut *scratch;
+        if let Some((phys_start, _, _, _)) =
+            lookup_or_fill_span_tlb(&self.guards, self.as_space, va, len.get(), span)
+        {
+            let single = [(GuestPAddr::new(phys_start), len)];
+            return Some(primary.host().region_write_epoch_for_ranges(&single));
+        }
+        epoch_ranges.clear();
+        while rem > 0 {
+            let (chunk, mapped) = self.as_space.dma_segment(va, rem)?;
+            if chunk == 0 {
+                return None;
+            }
+            if mapped {
+                phys_ranges.clear();
+                resolve_backing_ranges_cached(
+                    &self.guards,
+                    self.as_space,
+                    GpuVAddr::new(va),
+                    chunk as u64,
+                    phys_segs,
+                    tlb,
+                    span,
+                    phys_ranges,
+                )
+                .ok()?;
+                epoch_ranges.extend(
+                    phys_ranges
+                        .iter()
+                        .map(|&(start, run_len)| (GuestPAddr::new(start), ByteLen::new(run_len))),
+                );
+            }
+            va = va.checked_add(chunk as u64)?;
+            rem = rem.saturating_sub(chunk);
+        }
+        if epoch_ranges.is_empty() {
+            return Some(0);
+        }
+        Some(primary.host().region_write_epoch_for_ranges(epoch_ranges))
     }
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {
@@ -2659,9 +2867,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
             let CliBusScratch {
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 ..
             } = &mut *scratch;
             return resolve_backing_ranges_cached(
@@ -2671,9 +2877,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 len.get(),
                 phys_segs,
                 tlb,
-                span_tlb,
-                span_last_hit,
-                span_cursor,
+                span,
                 out,
             );
         }
@@ -2851,6 +3055,44 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         Ok(())
     }
 
+    fn read_gpu_zero_unmapped(
+        &mut self,
+        gpu_va: GpuVAddr,
+        dst: &mut [u8],
+    ) -> Result<u64, GpuExecError> {
+        if self.recorder.is_none() {
+            return self.inner.read_gpu_zero_unmapped(gpu_va, dst);
+        }
+        let mut zeroed = 0u64;
+        let mut va = gpu_va.get();
+        let mut rest = dst;
+        while !rest.is_empty() {
+            match self.dma_segment(GpuVAddr::new(va), rest.len()) {
+                Some((chunk, false)) if chunk > 0 => {
+                    let (head, tail) = rest.split_at_mut(chunk);
+                    head.fill(0);
+                    zeroed = zeroed.saturating_add(chunk as u64);
+                    va = va.wrapping_add(chunk as u64);
+                    rest = tail;
+                }
+                Some((chunk, true)) if chunk > 0 => {
+                    let (head, tail) = rest.split_at_mut(chunk);
+                    let z = self.inner.read_gpu_zero_unmapped(GpuVAddr::new(va), head)?;
+                    zeroed = zeroed.saturating_add(z);
+                    self.sync_gpu_access(GpuVAddr::new(va), head, false);
+                    va = va.wrapping_add(chunk as u64);
+                    rest = tail;
+                }
+                _ => {
+                    rest.fill(0);
+                    zeroed = zeroed.saturating_add(rest.len() as u64);
+                    break;
+                }
+            }
+        }
+        Ok(zeroed)
+    }
+
     fn write_gpu(&mut self, gpu_va: GpuVAddr, src: &[u8]) -> Result<(), GpuExecError> {
         self.inner.write_gpu(gpu_va, src)?;
         self.sync_gpu_access(gpu_va, src, true);
@@ -2931,6 +3173,15 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
 
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
         self.inner.region_write_epoch_for_gpu_range(gpu_va, len)
+    }
+
+    fn region_write_epoch_for_gpu_range_mapped(
+        &self,
+        gpu_va: GpuVAddr,
+        len: ByteLen,
+    ) -> Option<u64> {
+        self.inner
+            .region_write_epoch_for_gpu_range_mapped(gpu_va, len)
     }
 
     fn physical_region_write_epoch(&self, region_idx: usize) -> Option<u64> {

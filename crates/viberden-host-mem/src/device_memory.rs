@@ -593,7 +593,39 @@ impl DeviceMemory {
 /// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
 unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if len >= 64 {
+    if len == 4 {
+        let src_ptr = src.cast::<u8>();
+        let dst_ptr = dst;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 4 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "mov {tmp:e}, dword ptr [{src}]",
+                "mov dword ptr [{dst}], {tmp:e}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len == 8 {
+        let src_ptr = src.cast::<u8>();
+        let dst_ptr = dst;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 8 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "mov {tmp}, qword ptr [{src}]",
+                "mov qword ptr [{dst}], {tmp}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len >= 512 {
         let src_ptr = src.cast::<u8>();
         let dst_ptr = dst;
         let count = len;
@@ -609,6 +641,58 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
                 inout("rdi") dst_ptr => _,
                 inout("rcx") count => _,
                 options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len >= 16 {
+        let src_ptr = src.cast::<u8>();
+        let dst_ptr = dst;
+        let count = len;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, and non-overlapping for `count`
+        // bytes (`start..end` validated by `validate_physical_range`); each byte is copied
+        // exactly once via SSE2/GPR instructions without constructing `&mut [u8]` over backing.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "cmp {cnt}, 16",
+                "jb 3f",
+                "movdqu {v}, [{src}]",
+                "movdqu [{dst}], {v}",
+                "add {src}, 16",
+                "add {dst}, 16",
+                "sub {cnt}, 16",
+                "jmp 2b",
+                "3:",
+                "test {cnt}, 8",
+                "jz 4f",
+                "mov {q}, qword ptr [{src}]",
+                "mov qword ptr [{dst}], {q}",
+                "add {src}, 8",
+                "add {dst}, 8",
+                "4:",
+                "test {cnt}, 4",
+                "jz 5f",
+                "mov {q:e}, dword ptr [{src}]",
+                "mov dword ptr [{dst}], {q:e}",
+                "add {src}, 4",
+                "add {dst}, 4",
+                "5:",
+                "and {cnt}, 3",
+                "jz 7f",
+                "6:",
+                "mov {q:l}, byte ptr [{src}]",
+                "mov byte ptr [{dst}], {q:l}",
+                "inc {src}",
+                "inc {dst}",
+                "dec {cnt}",
+                "jnz 6b",
+                "7:",
+                src = inout(reg) src_ptr => _,
+                dst = inout(reg) dst_ptr => _,
+                cnt = inout(reg) count => _,
+                v = out(xmm_reg) _,
+                q = out(reg) _,
+                options(nostack),
             );
         }
         return;
@@ -635,7 +719,39 @@ unsafe fn atomic_copy_from_backing(src: *const AtomicU8, dst: *mut u8, len: usiz
 /// - No `&mut [u8]` reference may exist over `DeviceMemory` backing.
 unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usize) {
     #[cfg(all(target_arch = "x86_64", not(miri)))]
-    if len >= 64 {
+    if len == 4 {
+        let src_ptr = src;
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 4 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "mov {tmp:e}, dword ptr [{src}]",
+                "mov dword ptr [{dst}], {tmp:e}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len == 8 {
+        let src_ptr = src;
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, non-overlapping for 8 bytes;
+        // x86-64 `mov` performs relaxed byte-atomic load/store without creating `&mut [u8]`.
+        unsafe {
+            core::arch::asm!(
+                "mov {tmp}, qword ptr [{src}]",
+                "mov qword ptr [{dst}], {tmp}",
+                src = in(reg) src_ptr,
+                dst = in(reg) dst_ptr,
+                tmp = out(reg) _,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len >= 512 {
         let src_ptr = src;
         let dst_ptr = dst.cast::<u8>().cast_mut();
         let count = len;
@@ -651,6 +767,58 @@ unsafe fn atomic_copy_to_backing(src: *const u8, dst: *const AtomicU8, len: usiz
                 inout("rdi") dst_ptr => _,
                 inout("rcx") count => _,
                 options(nostack, preserves_flags),
+            );
+        }
+        return;
+    } else if len >= 16 {
+        let src_ptr = src;
+        let dst_ptr = dst.cast::<u8>().cast_mut();
+        let count = len;
+        // SAFETY: `src_ptr` and `dst_ptr` are valid, non-null, and non-overlapping for `count`
+        // bytes (`start..end` validated by `validate_physical_range`); each byte is copied
+        // exactly once via SSE2/GPR instructions without constructing `&mut [u8]` over backing.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "cmp {cnt}, 16",
+                "jb 3f",
+                "movdqu {v}, [{src}]",
+                "movdqu [{dst}], {v}",
+                "add {src}, 16",
+                "add {dst}, 16",
+                "sub {cnt}, 16",
+                "jmp 2b",
+                "3:",
+                "test {cnt}, 8",
+                "jz 4f",
+                "mov {q}, qword ptr [{src}]",
+                "mov qword ptr [{dst}], {q}",
+                "add {src}, 8",
+                "add {dst}, 8",
+                "4:",
+                "test {cnt}, 4",
+                "jz 5f",
+                "mov {q:e}, dword ptr [{src}]",
+                "mov dword ptr [{dst}], {q:e}",
+                "add {src}, 4",
+                "add {dst}, 4",
+                "5:",
+                "and {cnt}, 3",
+                "jz 7f",
+                "6:",
+                "mov {q:l}, byte ptr [{src}]",
+                "mov byte ptr [{dst}], {q:l}",
+                "inc {src}",
+                "inc {dst}",
+                "dec {cnt}",
+                "jnz 6b",
+                "7:",
+                src = inout(reg) src_ptr => _,
+                dst = inout(reg) dst_ptr => _,
+                cnt = inout(reg) count => _,
+                v = out(xmm_reg) _,
+                q = out(reg) _,
+                options(nostack),
             );
         }
         return;

@@ -64,6 +64,7 @@ use viberden_hos::result::ResultCode;
 use viberden_hos::runner::{
     DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState, build_live_a64_thread_context,
 };
+use viberden_hos::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
 use viberden_hos::runner::{
     GuestMachine, GuestRunnerEnv, IcacheDrain, MappingPublisher, RunReport, RunnerConfig,
     RunnerError, StopReason,
@@ -100,8 +101,8 @@ use viberden_memory_model::{
     PageRewatchConfig, ReadTrapMode,
 };
 use viberden_policy::{
-    CpuAccuracyMode, GpuResidencyMode, MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyOrigin,
-    PolicyProblem, PolicySet, ProducerCpuWriteMode,
+    CpuAccuracyMode, CpuThreadingMode, GpuResidencyMode, MemoryLayoutMode, PageRewatchMode,
+    PolicyId, PolicyOrigin, PolicyProblem, PolicySet, ProducerCpuWriteMode,
 };
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
@@ -160,7 +161,7 @@ const GUEST_ADDRESS_SPACE_BITS: u32 = 39;
 const WRITE_LOG_CAPACITY_PER_WRITER: usize = 65_536;
 /// Maximum concurrent writers registered in `HostMemory` (`CpuCore(0)` + `HleService(0)` +
 /// `HleService(1)` for synchronous Maxwell GPU execution).
-const WRITE_LOG_MAX_WRITERS: usize = 4;
+const WRITE_LOG_MAX_WRITERS: usize = 16;
 /// Dedicated `HostMemory` writer ID for synchronous Maxwell GPU command execution (`Wave 7`).
 const GPU_WRITER_ID: WriterId = WriterId::HleService(1);
 /// Dedicated `HostMemory` writer ID for the asynchronous GPU puller thread (`gpu_threading=split`).
@@ -1262,6 +1263,169 @@ impl GuestRunnerEnv for HostRunnerEnv<'_> {
     }
 }
 
+/// Per-core execution environment for `cpu_threading=multicore`: owns one
+/// `WriterId::CpuCore(core_id)` SPSC memory view and reads live monotonic `CNTPCT_EL0`
+/// from the shared [`SharedGuestClock`].
+#[cfg(feature = "dynarmic")]
+struct HostMultiCoreCpuEnv<'a> {
+    cpu: HostCpuMemoryAdapter<'a, PublishedTranslator, DynamicGpuProducerLander>,
+    clock: Arc<SharedGuestClock>,
+    icache_scratch: Vec<PendingIcacheOp>,
+}
+
+#[cfg(feature = "dynarmic")]
+impl<'a> HostMultiCoreCpuEnv<'a> {
+    fn new(
+        host: &'a CliHostMemory,
+        core_id: u8,
+        cntfrq_el0: u32,
+        clock: Arc<SharedGuestClock>,
+    ) -> Result<Self, HostMemoryError> {
+        let cpu = HostCpuMemoryAdapter::new(host, core_id, 0, cntfrq_el0)?;
+        Ok(Self {
+            cpu,
+            clock,
+            icache_scratch: Vec::new(),
+        })
+    }
+}
+
+#[cfg(feature = "dynarmic")]
+impl CpuEnv for HostMultiCoreCpuEnv<'_> {
+    fn read_code(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.cpu.read_code(addr)
+    }
+    fn read_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        self.cpu.read_u8(addr)
+    }
+    fn read_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        self.cpu.read_u16(addr)
+    }
+    fn read_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.cpu.read_u32(addr)
+    }
+    fn read_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        self.cpu.read_u64(addr)
+    }
+    fn read_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        self.cpu.read_u128(addr)
+    }
+    fn write_u8(&mut self, addr: GuestVAddr, value: u8) -> Result<(), CpuMemoryFault> {
+        self.cpu.write_u8(addr, value)
+    }
+    fn write_u16(&mut self, addr: GuestVAddr, value: u16) -> Result<(), CpuMemoryFault> {
+        self.cpu.write_u16(addr, value)
+    }
+    fn write_u32(&mut self, addr: GuestVAddr, value: u32) -> Result<(), CpuMemoryFault> {
+        self.cpu.write_u32(addr, value)
+    }
+    fn write_u64(&mut self, addr: GuestVAddr, value: u64) -> Result<(), CpuMemoryFault> {
+        self.cpu.write_u64(addr, value)
+    }
+    fn write_u128(&mut self, addr: GuestVAddr, value: u128) -> Result<(), CpuMemoryFault> {
+        self.cpu.write_u128(addr, value)
+    }
+    fn read_exclusive_u8(&mut self, addr: GuestVAddr) -> Result<u8, CpuMemoryFault> {
+        self.cpu.read_exclusive_u8(addr)
+    }
+    fn read_exclusive_u16(&mut self, addr: GuestVAddr) -> Result<u16, CpuMemoryFault> {
+        self.cpu.read_exclusive_u16(addr)
+    }
+    fn read_exclusive_u32(&mut self, addr: GuestVAddr) -> Result<u32, CpuMemoryFault> {
+        self.cpu.read_exclusive_u32(addr)
+    }
+    fn read_exclusive_u64(&mut self, addr: GuestVAddr) -> Result<u64, CpuMemoryFault> {
+        self.cpu.read_exclusive_u64(addr)
+    }
+    fn read_exclusive_u128(&mut self, addr: GuestVAddr) -> Result<u128, CpuMemoryFault> {
+        self.cpu.read_exclusive_u128(addr)
+    }
+    fn write_exclusive_u8(
+        &mut self,
+        addr: GuestVAddr,
+        value: u8,
+        expected: u8,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.cpu.write_exclusive_u8(addr, value, expected)
+    }
+    fn write_exclusive_u16(
+        &mut self,
+        addr: GuestVAddr,
+        value: u16,
+        expected: u16,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.cpu.write_exclusive_u16(addr, value, expected)
+    }
+    fn write_exclusive_u32(
+        &mut self,
+        addr: GuestVAddr,
+        value: u32,
+        expected: u32,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.cpu.write_exclusive_u32(addr, value, expected)
+    }
+    fn write_exclusive_u64(
+        &mut self,
+        addr: GuestVAddr,
+        value: u64,
+        expected: u64,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.cpu.write_exclusive_u64(addr, value, expected)
+    }
+    fn write_exclusive_u128(
+        &mut self,
+        addr: GuestVAddr,
+        value: u128,
+        expected: u128,
+    ) -> Result<bool, CpuMemoryFault> {
+        self.cpu.write_exclusive_u128(addr, value, expected)
+    }
+    fn clear_exclusive(&mut self) {
+        self.cpu.clear_exclusive();
+    }
+    fn data_cache_op(&mut self, op: DataCacheOp, addr: GuestVAddr) -> Result<(), CpuMemoryFault> {
+        self.cpu.data_cache_op(op, addr)
+    }
+    fn instruction_cache_op(&mut self, op: InstructionCacheOp, addr: GuestVAddr) {
+        self.cpu.instruction_cache_op(op, addr);
+    }
+    fn instruction_barrier(&mut self) {
+        self.cpu.instruction_barrier();
+    }
+    fn add_ticks(&mut self, ticks: u64) {
+        self.cpu.add_ticks(ticks);
+    }
+    fn ticks_remaining(&self) -> u64 {
+        self.cpu.ticks_remaining()
+    }
+    fn cntpct_el0(&self) -> u64 {
+        self.clock.now_ticks()
+    }
+    fn cntfrq_el0(&self) -> u32 {
+        self.cpu.cntfrq_el0()
+    }
+    fn is_read_only_memory(&self, addr: GuestVAddr) -> bool {
+        self.cpu.is_read_only_memory(addr)
+    }
+}
+
+#[cfg(feature = "dynarmic")]
+impl MultiCoreCpuEnv for HostMultiCoreCpuEnv<'_> {
+    fn set_ticks_remaining(&mut self, ticks: u64) {
+        self.cpu.set_ticks_remaining(ticks);
+    }
+    fn ticks_executed(&self) -> u64 {
+        self.cpu.ticks_executed()
+    }
+    fn set_cntpct_el0(&mut self, cntpct: u64) {
+        self.cpu.set_cntpct_el0(cntpct);
+    }
+    fn drain_icache_invalidation(&mut self) -> IcacheDrain {
+        let full_clear = self.cpu.drain_icache_ops(&mut self.icache_scratch);
+        convert_icache_ops(full_clear, &self.icache_scratch)
+    }
+}
+
 /// Allocates a [`CliHostMemory`] and registers `WriterId::CpuCore(0)`, `WriterId::HleService(0)`,
 /// and `WriterId::HleService(1)` (GPU backend).
 fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
@@ -1305,6 +1469,15 @@ fn create_host_memory_with_fastmem_and_rewatch(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
 ) -> Result<CliHostMemory, String> {
+    create_host_memory_with_fastmem_for_cores(dram_bytes, rewatch, 1)
+}
+
+#[cfg(feature = "dynarmic")]
+fn create_host_memory_with_fastmem_for_cores(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+    cpu_core_count: u8,
+) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
     let config = HostMemoryConfig {
@@ -1322,17 +1495,27 @@ fn create_host_memory_with_fastmem_and_rewatch(
         GUEST_ADDRESS_SPACE_BITS,
     )
     .map_err(|err| format!("failed to allocate shared fastmem DRAM: {err}"))?;
-    let host = HostMemory::with_fastmem(
+    let raw_host = HostMemory::with_fastmem(
         config,
         device_mem,
         PublishedTranslator::new(MappingEpoch::ZERO),
         DynamicGpuProducerLander::default(),
         arena,
     )
-    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?
-    .with_single_cpu_executor();
-    host.register_writer(WriterId::CpuCore(0))
-        .map_err(|err| format!("failed to register CpuCore(0) writer: {err}"))?;
+    .map_err(|err| format!("failed to initialize fastmem HostMemory: {err}"))?;
+    // In `cpu_threading=multicore`, keep reservation page traps active for any slow-path
+    // exclusive callbacks across multiple guest CPU threads; inline fastmem exclusives bypass
+    // `HostMemory::exclusive_monitor` anyway.
+    let host = if cpu_core_count <= 1 {
+        raw_host.with_single_cpu_executor()
+    } else {
+        raw_host
+    };
+    let core_n = cpu_core_count.max(1);
+    for core_id in 0..core_n {
+        host.register_writer(WriterId::CpuCore(core_id))
+            .map_err(|err| format!("failed to register CpuCore({core_id}) writer: {err}"))?;
+    }
     host.register_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to register HleService(0) writer: {err}"))?;
     host.register_writer(GPU_WRITER_ID)
@@ -1344,11 +1527,18 @@ fn create_host_memory_with_fastmem_and_rewatch(
 
 /// Cleanly drains pending writes, unregisters all writers, and closes `HostMemory` admission.
 fn teardown_host_memory(host: &CliHostMemory) -> Result<(), String> {
+    teardown_host_memory_for_cores(host, 1)
+}
+
+fn teardown_host_memory_for_cores(host: &CliHostMemory, cpu_core_count: u8) -> Result<(), String> {
     let _ = host
         .drain_write_log(|_| ControlFlow::Continue(()))
         .map_err(|err| format!("failed to drain HostMemory write log on teardown: {err}"))?;
-    host.unregister_writer(WriterId::CpuCore(0))
-        .map_err(|err| format!("failed to unregister CpuCore(0) writer: {err}"))?;
+    let core_n = cpu_core_count.max(1);
+    for core_id in 0..core_n {
+        host.unregister_writer(WriterId::CpuCore(core_id))
+            .map_err(|err| format!("failed to unregister CpuCore({core_id}) writer: {err}"))?;
+    }
     host.unregister_writer(WriterId::HleService(0))
         .map_err(|err| format!("failed to unregister HleService(0) writer: {err}"))?;
     host.unregister_writer(GPU_WRITER_ID)
@@ -5945,6 +6135,110 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
 }
 
 #[cfg(feature = "dynarmic")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper creates N DynarmicA64 cores sharing one ExclusiveMonitor and FastmemArena"
+)]
+fn create_dynarmic_multicore_set<E: CpuEnv>(
+    platform_facts: PlatformFacts,
+    core_count: u8,
+    image_kind: DynarmicImageKind,
+    mode: CoreExecutionMode,
+    allow_unsafe: bool,
+    enable_cycle_counting: bool,
+    fastmem_arena: Option<Arc<FastmemArena>>,
+    gpu_residency_mode: GpuResidencyMode,
+    fault_site_policy: viberden_policy::FastmemFaultSiteMode,
+    fault_site_is_default: bool,
+) -> Result<Vec<DynarmicA64<E>>, String> {
+    let lib_path = match image_kind {
+        DynarmicImageKind::Fast => fast_library_path(),
+        _ => base_library_path(),
+    };
+    let image = process_image_registry()
+        .load_from_path(image_kind, lib_path)
+        .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
+    let proc_count = u32::from(core_count.max(1));
+    let monitor = ExclusiveMonitor::new(image.clone(), proc_count)
+        .map_err(|err| format!("failed to create Dynarmic multicore exclusive monitor: {err}"))?;
+    let fast_mode = mode == CoreExecutionMode::Fast;
+    let inline_exclusives = fast_mode && fastmem_arena.is_some();
+    let hook_dc_ops = !fast_mode;
+    let regalloc_guard = !fast_mode || cfg!(debug_assertions);
+    let enable_unsafe = allow_unsafe && fast_mode && image_kind == DynarmicImageKind::Fast;
+    let fault_mode = if fastmem_arena.is_some() {
+        match fault_site_policy {
+            viberden_policy::FastmemFaultSiteMode::Keep => FastmemFaultSiteMode::Keep as u8,
+            viberden_policy::FastmemFaultSiteMode::ByCause => FastmemFaultSiteMode::ByCause as u8,
+            viberden_policy::FastmemFaultSiteMode::Recompile => {
+                if fault_site_is_default && gpu_residency_mode != GpuResidencyMode::Exact {
+                    FastmemFaultSiteMode::ByCause as u8
+                } else {
+                    FastmemFaultSiteMode::Recompile as u8
+                }
+            }
+        }
+    } else {
+        0
+    };
+    let flags = if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+        | if regalloc_guard {
+            DYNARMIC_FLAG_REGALLOC_GUARD
+        } else {
+            0
+        }
+        | if platform_facts.platform == Platform::Switch2 {
+            DYNARMIC_FLAG_PAUTH
+        } else {
+            0
+        }
+        | if inline_exclusives {
+            DYNARMIC_FLAG_FASTMEM_EXCLUSIVES
+        } else {
+            0
+        }
+        | if enable_unsafe {
+            DYNARMIC_FLAG_ALLOW_UNSAFE
+        } else {
+            0
+        };
+    let mut cores = Vec::with_capacity(usize::from(core_count.max(1)));
+    for core_id in 0..proc_count {
+        let config = ViberdenCpuConfig {
+            abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
+            struct_size: 80,
+            cntfrq_el0: platform_facts.cntfrq_hz,
+            address_space_bits: GUEST_ADDRESS_SPACE_BITS,
+            fastmem_address_space_bits: 0,
+            code_cache_size: DYNARMIC_CODE_CACHE_BYTES,
+            processor_id: core_id,
+            processor_count: proc_count,
+            exclusive_monitor: monitor.raw_ptr(),
+            fastmem_arena_ptr: std::ptr::null_mut(),
+            fastmem_arena_size: 0,
+            cpu_jit_off_mask: 0,
+            host_feature_mask: 0,
+            enable_cycle_counting: u8::from(enable_cycle_counting),
+            check_halt_on_memory_access: u8::from(!fast_mode),
+            detect_misaligned_vaddr: 0,
+            fastmem_fault_site_mode: fault_mode,
+            config_flags: flags,
+        };
+        let core = if let Some(ref arena) = fastmem_arena {
+            let owner = fastmem_arena_owner(Arc::clone(arena))
+                .map_err(|err| format!("failed to wrap FastmemArenaOwner: {err}"))?;
+            DynarmicA64::new_with_fastmem(image.clone(), &monitor, &config, mode, owner)
+                .map_err(|err| format!("failed to create DynarmicA64 core {core_id}: {err}"))?
+        } else {
+            DynarmicA64::new(image.clone(), &monitor, &config, mode)
+                .map_err(|err| format!("failed to create DynarmicA64 core {core_id}: {err}"))?
+        };
+        cores.push(core);
+    }
+    Ok(cores)
+}
+
+#[cfg(feature = "dynarmic")]
 fn create_dynarmic_a32_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     image_kind: DynarmicImageKind,
@@ -8658,6 +8952,268 @@ where
 }
 
 #[cfg(feature = "dynarmic")]
+fn run_with_multicore_host_fastmem<T, F>(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+    cpu_core_count: u8,
+    f: F,
+) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
+where
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
+{
+    let host = Arc::new(create_host_memory_with_fastmem_for_cores(
+        dram_bytes,
+        rewatch,
+        cpu_core_count,
+    )?);
+    let run_result = f(&host);
+    let counters = host.counters();
+    let fastmem_diag = FastmemSessionDiag::from_counters(&counters);
+    let producer_diag = host.producer_access_diag();
+    let teardown_result = teardown_host_memory_for_cores(&host, cpu_core_count);
+    match (run_result, teardown_result) {
+        (Ok(value), Ok(())) => Ok((value, fastmem_diag, producer_diag)),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(td)) => Err(td),
+    }
+}
+
+#[cfg(feature = "dynarmic")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds host memory, guest image, platform, DRAM layout, policies, CLI args, SD FS, host resources, runtime hooks, and multicore constructor"
+)]
+fn execute_multicore_cpu_on_host_with_resources<'a>(
+    host: &'a Arc<CliHostMemory>,
+    image: &GuestImage<'_>,
+    platform: Platform,
+    dram_layout: DramLayout,
+    policies: &PolicySet,
+    argv: Option<&str>,
+    max_steps: impl Into<Option<u64>>,
+    max_run_overshoot_guard: u64,
+    sd_fs: Box<dyn VirtualSdFs>,
+    resources: BootHostResources<'_>,
+    mut opts: SingleCpuRuntimeOptions<'_>,
+    make_cores: impl FnOnce(
+        PlatformFacts,
+        u8,
+    ) -> Result<Vec<DynarmicA64<HostMultiCoreCpuEnv<'a>>>, String>,
+) -> Result<(RunReport, CliGpuExecDiagnostics, ServiceDiagnostics), String> {
+    let mut publisher = HostMappingPublisher::new(host.as_ref());
+    let dram_bytes = host.device_memory().len().get();
+    let booted = boot_guest_image_with_resources(
+        image,
+        platform,
+        dram_layout,
+        dram_bytes,
+        argv,
+        sd_fs,
+        &mut publisher,
+        resources,
+    )?;
+    let platform_facts = booted.kernel.platform();
+    let core_count = booted.kernel.scheduler().core_count().max(1);
+    let turing_gob_swap = platform_facts.platform == Platform::Switch2;
+    let perf_timing_enabled = opts.session_log.as_ref().is_some_and(|l| {
+        l.lock()
+            .is_ok_and(|w| w.selection().has_group(viberden_policy::LogGroup::Perf))
+    });
+    let (gpu_diag, present_handle) = attach_maxwell_gpu_backend_with_options(
+        &booted.nvdrv_state,
+        vec![Arc::clone(host)],
+        policies,
+        opts.vk_validation,
+        opts.gpu_adapter.clone(),
+        opts.resolution_scale,
+        opts.pipeline_cache_path.take(),
+        opts.failed_shader_dump_dir.take(),
+        opts.live_control(),
+        opts.trace_recorder.clone(),
+        opts.window_present.take(),
+        turing_gob_swap,
+        perf_timing_enabled,
+    )?;
+    if let Ok(mut diag) = gpu_diag.lock() {
+        diag.attach_live_session_log(opts.session_log.as_ref());
+    }
+    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
+    install_vi_present_hook(
+        &booted.vi_state,
+        &booted.nvdrv_state,
+        host,
+        &gpu_diag,
+        &opts,
+        turing_gob_swap,
+    );
+
+    let clock = Arc::new(SharedGuestClock::new(
+        platform_facts.cntfrq_hz,
+        booted.kernel.system_tick(),
+    ));
+    let raw_cores = make_cores(platform_facts, core_count)?;
+    let mut core_pairs = Vec::with_capacity(usize::from(core_count));
+    for (idx, core) in raw_cores.into_iter().enumerate() {
+        let core_id = u8::try_from(idx).unwrap_or(0);
+        let env = HostMultiCoreCpuEnv::new(
+            host.as_ref(),
+            core_id,
+            platform_facts.cntfrq_hz,
+            Arc::clone(&clock),
+        )
+        .map_err(|err| format!("failed to open HostMultiCoreCpuEnv({core_id}): {err}"))?;
+        core_pairs.push((core, env));
+    }
+    let hle_mem = host
+        .open_producer_view(WriterId::HleService(0))
+        .map_err(|err| format!("failed to open HleService(0) producer view: {err}"))?;
+
+    let mut machine = MultiCoreGuestMachine::new(
+        core_pairs,
+        clock,
+        hle_mem,
+        publisher,
+        booted.kernel,
+        booted.ipc,
+        booted.main_thread,
+        booted.initial_context,
+        booted.tls_va,
+        RunnerConfig {
+            quantum_ticks: runner_quantum_ticks_for_policy(policies),
+            max_run_overshoot_guard,
+            ..RunnerConfig::default()
+        }
+        .with_platform_clock(platform_facts),
+    )
+    .map_err(|err| format!("MultiCoreGuestMachine::new failed: {err}"))?;
+    let _ = host
+        .drain_write_log(|_| ControlFlow::Continue(()))
+        .map_err(|err| format!("failed to drain HostMemory write log before run: {err}"))?;
+
+    let vi_queued_frames = booted
+        .vi_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .total_queued_frames_atomic();
+    let mut watch = GuestWatch::new(&vi_queued_frames, opts.session_log.as_ref(), Instant::now());
+    machine.set_diagnostics(Arc::clone(&watch.diagnostics));
+    let mut periodic = opts
+        .session_log
+        .as_ref()
+        .filter(|_| opts.selection.is_enabled())
+        .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
+    let mut clock_pacer =
+        GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
+    let hid_shmem_paddr = booted.hid_shmem_paddr;
+    let hid_state = booted.service_set.hid_state();
+    let mut standalone_hid = opts.live_input.is_none().then(HidShmPublisher::new);
+    let mut hid_sync_error: Option<String> = None;
+    let mut write_log_error: Option<String> = None;
+
+    let run_res = machine
+        .run_until_stop_with_observer(
+            max_steps.into(),
+            |progress| {
+                if let Some(input_arc) = opts.live_input.as_ref() {
+                    if poll_live_input_for_observer(input_arc, &mut hid_sync_error, |hub| {
+                        hub.poll_and_apply(
+                            host.as_ref(),
+                            hid_shmem_paddr,
+                            Some(hid_state.as_ref()),
+                        );
+                        if let Some(reason) = hub.take_unlogged_disconnect_reason()
+                            && let Some(log_arc) = opts.session_log.as_ref()
+                            && let Ok(mut writer) = log_arc.lock()
+                            && let Err(err) = writer.emit_stats_line(
+                                viberden_policy::LogGroup::Gpu,
+                                viberden_policy::StatsLevel::Basic,
+                                false,
+                                &format!("frame_stream_warning: disconnected ({reason})"),
+                            )
+                        {
+                            writer.record_deferred_error(err);
+                        }
+                    }) {
+                        return true;
+                    }
+                } else if let Some(standalone) = standalone_hid.as_mut()
+                    && sync_standalone_hid_for_observer(
+                        standalone,
+                        hid_state.as_ref(),
+                        &mut hid_sync_error,
+                        |buf| {
+                            host.write_physical_bytes(
+                                hid_shmem_paddr,
+                                buf,
+                                WriterId::HleService(0),
+                            )
+                        },
+                        |err| format!("failed to publish HID shared memory: {err}"),
+                    )
+                {
+                    return true;
+                }
+                watch.on_quantum();
+                if let (Some(p), Some(log_arc)) = (periodic.as_mut(), opts.session_log.as_ref()) {
+                    let _ = p.maybe_emit(progress, &gpu_diag, log_arc);
+                }
+                let max_frames_reached =
+                    vi_max_frames_reached_atomic(&vi_queued_frames, opts.max_frames);
+                let quit_requested = if let Some((live, quit)) = opts.control {
+                    live.steps.store(progress.total_steps, Ordering::Relaxed);
+                    live.set_svc_breaks(progress.svc_breaks);
+                    quit.load(Ordering::Acquire)
+                } else {
+                    false
+                };
+                if max_frames_reached || quit_requested {
+                    return true;
+                }
+                if let Some(pacer) = clock_pacer.as_mut() {
+                    pacer.pace(progress.total_ticks, opts.control.map(|(_, q)| q));
+                }
+                false
+            },
+            || {
+                if let Err(err) = host.drain_write_log(|_| ControlFlow::Continue(())) {
+                    let msg = format!("failed to drain HostMemory write log: {err}");
+                    if write_log_error.is_none() {
+                        write_log_error = Some(msg.clone());
+                    }
+                    return Err(msg);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|err| format!("multicore guest execution failed: {err}"));
+    let report = finalize_observer_hid_sync(run_res, hid_sync_error)?;
+    let swapchain_stop = snapshot_swapchain_present(opts.live_input.as_ref());
+    log_run_stop_with_swapchain(
+        opts.session_log.as_ref(),
+        &stop_reason_label(report.stop_reason),
+        Some(&report),
+        swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
+    );
+    watch.write_pending("stop");
+    if let Some((live, _)) = opts.control {
+        live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
+        if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
+            live.record_unmapped_fault();
+        }
+    }
+    if let Some(err) = write_log_error {
+        return Err(err);
+    }
+    let service_diag = booted.service_set.diagnostics_snapshot();
+    detach_gpu_backend_from_nvdrv(&booted.nvdrv_state);
+    Ok((
+        report,
+        snapshot_gpu_exec_diag_with_nvdrv(&gpu_diag, &booted.nvdrv_state),
+        service_diag,
+    ))
+}
+
+#[cfg(feature = "dynarmic")]
 fn run_with_single_host_fastmem<T, F>(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
@@ -10256,6 +10812,14 @@ pub(crate) fn resolve_run_config(
                 matches!(selected, "exact" | "fast")
                     || (selected == "unsafe"
                         && policies.mode_name(PolicyId::CpuBackend) == "dynarmic-fast")
+            }
+            PolicyId::CpuThreading => {
+                selected == "exact"
+                    || (selected == "multicore"
+                        && matches!(
+                            policies.mode_name(PolicyId::CpuBackend),
+                            "dynarmic-base" | "dynarmic-fast"
+                        ))
             }
             _ => selected == default,
         };
@@ -13487,67 +14051,117 @@ fn execute_run_guest_backend(
                         demote_after_quiet_frames: 16,
                     },
                 };
-                run_with_single_host_fastmem(dram_bytes, rewatch, |host| {
-                    let arena = host.fastmem_arena().cloned();
-                    execute_single_cpu_on_host_with_resources(
-                        host,
-                        image,
-                        resolved.platform,
-                        resolved.dram_layout,
-                        &resolved.policies,
-                        args.argv.as_deref(),
-                        args.max_steps.map(std::num::NonZeroU64::get),
-                        if image_kind == DynarmicImageKind::Fast {
-                            DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS
-                        } else {
-                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS
-                        },
-                        sd_fs,
-                        resources,
-                        runtime,
-                        |facts| {
-                            // `cpu_accuracy=fast` enables `A64GetSetElimination`, inline fastmem
-                            // `DC ZVA` / exclusives, and omits per-access halt checks & release
-                            // regalloc guards; `cpu_accuracy=unsafe` additionally enables
-                            // `ALLOW_UNSAFE_OPTIMIZATIONS` on `dynarmic-fast`.
-                            let residency = resolved.policies.gpu_residency_mode();
-                            let cpu_accuracy = resolved.policies.cpu_accuracy_mode();
-                            let mode = if cpu_accuracy == CpuAccuracyMode::Exact {
-                                CoreExecutionMode::Exact
-                            } else {
-                                CoreExecutionMode::Fast
-                            };
-                            let allow_unsafe = cpu_accuracy == CpuAccuracyMode::Unsafe;
-                            let fault_site_policy = resolved.policies.fastmem_fault_site_mode();
-                            let fault_site_is_default = resolved
-                                .policies
-                                .selection(PolicyId::FastmemFaultSite)
-                                .origin
-                                == PolicyOrigin::Default;
-                            create_dynarmic_core_opt_fastmem(
-                                facts,
-                                image_kind,
-                                mode,
-                                allow_unsafe,
-                                arena,
-                                residency,
-                                fault_site_policy,
-                                fault_site_is_default,
-                            )
+                let max_block_guard = if image_kind == DynarmicImageKind::Fast {
+                    DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS
+                } else {
+                    DYNARMIC_MAX_BLOCK_INSTRUCTIONS
+                };
+                let residency = resolved.policies.gpu_residency_mode();
+                let cpu_accuracy = resolved.policies.cpu_accuracy_mode();
+                let mode = if cpu_accuracy == CpuAccuracyMode::Exact {
+                    CoreExecutionMode::Exact
+                } else {
+                    CoreExecutionMode::Fast
+                };
+                let allow_unsafe = cpu_accuracy == CpuAccuracyMode::Unsafe;
+                let fault_site_policy = resolved.policies.fastmem_fault_site_mode();
+                let fault_site_is_default = resolved
+                    .policies
+                    .selection(PolicyId::FastmemFaultSite)
+                    .origin
+                    == PolicyOrigin::Default;
+                if resolved.policies.cpu_threading_mode() == CpuThreadingMode::Multicore {
+                    let core_count = PlatformFacts::for_platform(resolved.platform)
+                        .application_cores
+                        .max(1);
+                    let use_cycle_counting =
+                        args.max_steps.is_some() || cpu_accuracy == CpuAccuracyMode::Exact;
+                    run_with_multicore_host_fastmem(dram_bytes, rewatch, core_count, |host| {
+                        let arena = host.fastmem_arena().cloned();
+                        execute_multicore_cpu_on_host_with_resources(
+                            host,
+                            image,
+                            resolved.platform,
+                            resolved.dram_layout,
+                            &resolved.policies,
+                            args.argv.as_deref(),
+                            args.max_steps.map(std::num::NonZeroU64::get),
+                            max_block_guard,
+                            sd_fs,
+                            resources,
+                            runtime,
+                            |facts, n_cores| {
+                                create_dynarmic_multicore_set(
+                                    facts,
+                                    n_cores,
+                                    image_kind,
+                                    mode,
+                                    allow_unsafe,
+                                    use_cycle_counting,
+                                    arena,
+                                    residency,
+                                    fault_site_policy,
+                                    fault_site_is_default,
+                                )
+                            },
+                        )
+                    })
+                    .map(
+                        |((r, g, s), fastmem_diag, producer_access_diag)| GuestBackendRunOutput {
+                            report: r,
+                            gpu_exec_diag: g,
+                            service_diag: s,
+                            verify_ok: false,
+                            fastmem_diag: Some(fastmem_diag),
+                            producer_access_diag: Some(producer_access_diag),
                         },
                     )
-                })
-                .map(
-                    |((r, g, s), fastmem_diag, producer_access_diag)| GuestBackendRunOutput {
-                        report: r,
-                        gpu_exec_diag: g,
-                        service_diag: s,
-                        verify_ok: false,
-                        fastmem_diag: Some(fastmem_diag),
-                        producer_access_diag: Some(producer_access_diag),
-                    },
-                )
-                .map_err(|e| (e, 0))
+                    .map_err(|e| (e, 0))
+                } else {
+                    run_with_single_host_fastmem(dram_bytes, rewatch, |host| {
+                        let arena = host.fastmem_arena().cloned();
+                        execute_single_cpu_on_host_with_resources(
+                            host,
+                            image,
+                            resolved.platform,
+                            resolved.dram_layout,
+                            &resolved.policies,
+                            args.argv.as_deref(),
+                            args.max_steps.map(std::num::NonZeroU64::get),
+                            max_block_guard,
+                            sd_fs,
+                            resources,
+                            runtime,
+                            |facts| {
+                                // `cpu_accuracy=fast` enables `A64GetSetElimination`, inline fastmem
+                                // `DC ZVA` / exclusives, and omits per-access halt checks & release
+                                // regalloc guards; `cpu_accuracy=unsafe` additionally enables
+                                // `ALLOW_UNSAFE_OPTIMIZATIONS` on `dynarmic-fast`.
+                                create_dynarmic_core_opt_fastmem(
+                                    facts,
+                                    image_kind,
+                                    mode,
+                                    allow_unsafe,
+                                    arena,
+                                    residency,
+                                    fault_site_policy,
+                                    fault_site_is_default,
+                                )
+                            },
+                        )
+                    })
+                    .map(
+                        |((r, g, s), fastmem_diag, producer_access_diag)| GuestBackendRunOutput {
+                            report: r,
+                            gpu_exec_diag: g,
+                            service_diag: s,
+                            verify_ok: false,
+                            fastmem_diag: Some(fastmem_diag),
+                            producer_access_diag: Some(producer_access_diag),
+                        },
+                    )
+                    .map_err(|e| (e, 0))
+                }
             }
             #[cfg(not(feature = "dynarmic"))]
             {

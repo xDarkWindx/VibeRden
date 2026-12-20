@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
-use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PresentFilterMode};
+use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, ModeKind, PolicyId, PresentFilterMode};
 use viberden_session::{
     AspectRatioMode, ControllerStyle, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,
     MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage,
@@ -36,6 +36,15 @@ pub(crate) enum SettingsTab {
     Controls,
     Emulation,
     LogsAndDiagnostics,
+    /// Hidden Performance Lab tab unlocked via `Ctrl+Shift+P` or 5 clicks on Emulation heading.
+    PerfLab,
+}
+
+/// UI state for the hidden Performance Lab tab.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct PerfLabUiState {
+    pub(crate) unlocked: bool,
+    pub(crate) secret_clicks: u8,
 }
 
 /// Live controller status passed into the Settings `Controles` tab.
@@ -72,11 +81,17 @@ pub(crate) fn show_settings_window(
     diagnostics: &[String],
     controls_preview: ControlsPreviewState,
     remapping_action: &mut Option<KeyAction>,
+    perf_lab: &mut PerfLabUiState,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     if !*open {
         *remapping_action = None;
         return actions;
+    }
+
+    let show_lab_tab = perf_lab.unlocked || settings.has_non_default_perf_policies();
+    if !show_lab_tab && *tab == SettingsTab::PerfLab {
+        *tab = SettingsTab::Emulation;
     }
 
     egui::Window::new("⚙ Ajustes do VibeRden")
@@ -94,6 +109,13 @@ pub(crate) fn show_settings_window(
                 ui.selectable_value(tab, SettingsTab::Controls, "Controles");
                 ui.selectable_value(tab, SettingsTab::Emulation, "Emulação");
                 ui.selectable_value(tab, SettingsTab::LogsAndDiagnostics, "Logs & Diagnósticos");
+                if show_lab_tab {
+                    ui.selectable_value(
+                        tab,
+                        SettingsTab::PerfLab,
+                        RichText::new("⚡ Lab / Policies").color(Color32::from_rgb(245, 190, 70)),
+                    );
+                }
             });
             ui.separator();
             if *tab != SettingsTab::Controls {
@@ -141,7 +163,20 @@ pub(crate) fn show_settings_window(
                     );
                 }
                 SettingsTab::Emulation => {
-                    ui.heading("Emulação, Chaves e Debug Server");
+                    let heading = ui.add(
+                        egui::Label::new(
+                            RichText::new("Emulação, Chaves e Debug Server").heading(),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if heading.clicked() {
+                        perf_lab.secret_clicks = perf_lab.secret_clicks.saturating_add(1);
+                        if perf_lab.secret_clicks >= 5 {
+                            perf_lab.unlocked = true;
+                            perf_lab.secret_clicks = 0;
+                            *tab = SettingsTab::PerfLab;
+                        }
+                    }
                     ui.add_space(4.0);
                     render_emulation_section(ui, settings, user_dirs, &mut actions);
                 }
@@ -155,6 +190,9 @@ pub(crate) fn show_settings_window(
                         diagnostics,
                         &mut actions,
                     );
+                }
+                SettingsTab::PerfLab => {
+                    render_perf_lab_section(ui, settings, tab, perf_lab, &mut actions);
                 }
             });
         });
@@ -1557,6 +1595,204 @@ fn render_logs_diagnostics_section(
     }
 }
 
+fn render_perf_lab_section(
+    ui: &mut egui::Ui,
+    settings: &mut GuiSettings,
+    tab: &mut SettingsTab,
+    perf_lab: &mut PerfLabUiState,
+    actions: &mut SettingsActions,
+) {
+    ui.heading(
+        RichText::new("⚡ Laboratório de Desempenho (Políticas Não-Padrão)")
+            .color(Color32::from_rgb(245, 190, 70)),
+    );
+    ui.small(
+        "Atalho: Ctrl+Shift+P (ou 5 cliques no título de Emulação). Todas as chaves passam pela tabela oficial `viberden-policy` e são registradas no log `[Policy] effective:`.",
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("🚀 Fast + Multicore (dynarmic-fast)")
+            .on_hover_text(
+                "Ativa dynarmic-fast + pacote fast + cpu_threading=multicore (mesma config de benchmark).",
+            )
+            .clicked()
+        {
+            settings.apply_fast_perf_preset(true);
+            actions.save_settings = true;
+        }
+        if ui
+            .button("⚡ Fast (1-Core)")
+            .on_hover_text("Ativa dynarmic-fast + pacote fast mantendo cpu_threading=exact.")
+            .clicked()
+        {
+            settings.apply_fast_perf_preset(false);
+            actions.save_settings = true;
+        }
+        if ui
+            .button("🎯 Voltar ao Exact (Padrão)")
+            .on_hover_text("Volta CPU para dynarmic, residência para exact e limpa overrides.")
+            .clicked()
+        {
+            settings.reset_perf_policies_to_exact();
+            actions.save_settings = true;
+        }
+        if !settings.has_non_default_perf_policies() && ui.button("Ocultar Lab").clicked() {
+            perf_lab.unlocked = false;
+            *tab = SettingsTab::Emulation;
+        }
+    });
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+
+    egui::Grid::new("settings_perf_lab_grid")
+        .num_columns(3)
+        .spacing([12.0, 6.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("cpu_backend").monospace().strong());
+            egui::ComboBox::from_id_salt("lab_cpu_backend")
+                .selected_text(cpu_label(settings.cpu_backend))
+                .show_ui(ui, |ui| {
+                    for backend in [
+                        GuiCpuBackend::Dynarmic,
+                        GuiCpuBackend::DynarmicFast,
+                        GuiCpuBackend::Interp,
+                        GuiCpuBackend::VerifyBase,
+                    ] {
+                        if ui
+                            .selectable_value(
+                                &mut settings.cpu_backend,
+                                backend,
+                                cpu_label(backend),
+                            )
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            if settings.cpu_backend == GuiCpuBackend::DynarmicFast {
+                ui.label(
+                    RichText::new("relaxado")
+                        .small()
+                        .color(Color32::from_rgb(245, 190, 70)),
+                );
+            } else {
+                ui.small("padrão");
+            }
+            ui.end_row();
+
+            for &pol_id in PolicyId::ALL {
+                if matches!(
+                    pol_id,
+                    PolicyId::CpuBackend
+                        | PolicyId::MemoryLayout
+                        | PolicyId::PresentFilter
+                        | PolicyId::TelemetryLevel
+                        | PolicyId::DetachedSurface
+                ) {
+                    continue;
+                }
+                let spec = pol_id.spec();
+                let current_name: String = if pol_id == PolicyId::GpuResidency {
+                    settings.gpu_residency.as_str().to_owned()
+                } else {
+                    settings
+                        .perf_policies
+                        .get(spec.name)
+                        .cloned()
+                        .unwrap_or_else(|| spec.default_mode.to_owned())
+                };
+                let current_mode = spec
+                    .modes
+                    .iter()
+                    .find(|m| m.name == current_name)
+                    .or_else(|| spec.modes.first());
+
+                let lbl = ui.label(RichText::new(spec.name).monospace());
+                if let Some(note) = current_mode.and_then(|m| m.mitigation_note) {
+                    lbl.on_hover_text(note);
+                }
+
+                let selected_display = if current_name == spec.default_mode {
+                    format!("{current_name} (padrão)")
+                } else {
+                    current_name.clone()
+                };
+                let mut picked = current_name.clone();
+                egui::ComboBox::from_id_salt(("lab_pol", spec.name))
+                    .selected_text(selected_display)
+                    .show_ui(ui, |ui| {
+                        for mode in spec.modes {
+                            let mode_label = if mode.name == spec.default_mode {
+                                format!("{} (padrão)", mode.name)
+                            } else {
+                                mode.name.to_owned()
+                            };
+                            let mut resp =
+                                ui.selectable_value(&mut picked, mode.name.to_owned(), mode_label);
+                            if let Some(note) = mode.mitigation_note {
+                                resp = resp.on_hover_text(note);
+                            }
+                            if resp.changed() {
+                                if pol_id == PolicyId::GpuResidency {
+                                    if let Some(m) = GpuResidencyMode::from_mode_name(&picked) {
+                                        settings.gpu_residency = m;
+                                    }
+                                } else if picked == spec.default_mode {
+                                    settings.perf_policies.remove(spec.name);
+                                } else {
+                                    settings
+                                        .perf_policies
+                                        .insert(spec.name.to_owned(), picked.clone());
+                                }
+                                actions.save_settings = true;
+                            }
+                        }
+                    });
+
+                let status_text = match current_mode.map(|m| m.kind) {
+                    Some(ModeKind::Relaxed { .. }) if current_name != spec.default_mode => {
+                        RichText::new("relaxado")
+                            .small()
+                            .color(Color32::from_rgb(245, 190, 70))
+                    }
+                    Some(ModeKind::Verify) => {
+                        RichText::new("verify").small().color(Color32::from_rgb(90, 210, 245))
+                    }
+                    _ if current_name != spec.default_mode => {
+                        RichText::new("ativo").small().color(Color32::from_rgb(120, 220, 140))
+                    }
+                    _ => RichText::new("padrão").small().weak(),
+                };
+                ui.label(status_text);
+                ui.end_row();
+            }
+        });
+
+    ui.add_space(8.0);
+    ui.separator();
+    let mut effective_tokens: Vec<String> = Vec::new();
+    if settings.gpu_residency != GpuResidencyMode::Exact {
+        effective_tokens.push(format!("gpu_residency={}", settings.gpu_residency.as_str()));
+    }
+    for (k, v) in &settings.perf_policies {
+        effective_tokens.push(format!("{k}={v}"));
+    }
+    let pol_preview = if effective_tokens.is_empty() {
+        String::from("(padrão)")
+    } else {
+        effective_tokens.join(",")
+    };
+    ui.small(format!(
+        "Efetivo ao lançar: --cpu {}  |  policies: {pol_preview}",
+        settings.cpu_backend.as_str()
+    ));
+}
+
 fn log_group_checkbox(
     ui: &mut egui::Ui,
     settings: &mut GuiSettings,
@@ -1710,6 +1946,7 @@ pub(crate) const fn library_view_label(mode: LibraryViewMode) -> &'static str {
 pub(crate) const fn cpu_label(backend: GuiCpuBackend) -> &'static str {
     match backend {
         GuiCpuBackend::Dynarmic => "Dynarmic (JIT A64)",
+        GuiCpuBackend::DynarmicFast => "Dynarmic Fast (JIT Otimizado / Lab)",
         GuiCpuBackend::Interp => "Interpretador (Exato)",
         GuiCpuBackend::VerifyBase => "Verify-Base (Oráculo)",
     }
@@ -1900,6 +2137,7 @@ mod tests {
         let mut runtime = crate::runner::RuntimeSettings::default();
         let catalog = viberden_theme::ThemeCatalog::builtin();
         let mut remap = None;
+        let mut perf_lab = super::PerfLabUiState::default();
 
         for (tab, expected_needle) in [
             (SettingsTab::Appearance, "Tema da Interface:"),
@@ -1933,6 +2171,7 @@ mod tests {
                         &[],
                         ControlsPreviewState::default(),
                         &mut remap,
+                        &mut perf_lab,
                     );
                 });
                 last_text = collect_shape_texts(&out.shapes);

@@ -206,6 +206,15 @@ fn merge_policy_defaults(
     {
         tokens.push(format!("gpu_residency={}", gui.gpu_residency.as_str()));
     }
+    for (pol_key, pol_mode) in &gui.perf_policies {
+        if !policy_has_key(existing.as_deref(), pol_key)
+            && pol_key != "memory_layout"
+            && pol_key != "gpu_residency"
+            && pol_key != "cpu_backend"
+        {
+            tokens.push(format!("{pol_key}={pol_mode}"));
+        }
+    }
 
     if tokens.is_empty() {
         Ok(None)
@@ -266,6 +275,7 @@ fn apply_gui_settings_to_run(
         args.cpu = Some(match gui.cpu_backend {
             GuiCpuBackend::Interp => CpuBackend::Interp,
             GuiCpuBackend::Dynarmic => CpuBackend::Dynarmic,
+            GuiCpuBackend::DynarmicFast => CpuBackend::DynarmicFast,
             GuiCpuBackend::VerifyBase => CpuBackend::VerifyBase,
         });
     }

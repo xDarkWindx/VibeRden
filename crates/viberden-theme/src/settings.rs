@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 
-use viberden_policy::{GpuResidencyMode, MemoryLayoutMode};
+use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicySet};
 use viberden_types::Platform;
 
 /// Maximum persisted settings file size (`64 KiB`).
@@ -309,6 +309,8 @@ pub enum GuiCpuBackend {
     /// Dynarmic A64 JIT (default).
     #[default]
     Dynarmic,
+    /// Dynarmic A64 JIT with fast performance optimizations (hidden Lab option).
+    DynarmicFast,
     /// Pure AArch64 reference interpreter.
     Interp,
     /// Differential verify mode (Dynarmic vs interpreter).
@@ -321,6 +323,7 @@ impl GuiCpuBackend {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dynarmic => "dynarmic",
+            Self::DynarmicFast => "dynarmic-fast",
             Self::Interp => "interp",
             Self::VerifyBase => "verify-base",
         }
@@ -331,6 +334,7 @@ impl GuiCpuBackend {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "dynarmic" => Some(Self::Dynarmic),
+            "dynarmic-fast" => Some(Self::DynarmicFast),
             "interp" => Some(Self::Interp),
             "verify-base" => Some(Self::VerifyBase),
             _ => None,
@@ -488,6 +492,9 @@ pub struct GuiSettings {
     pub memory_layout: MemoryLayoutMode,
     /// Selected GPU residency policy mode (`exact`, `resident`, or `verify`).
     pub gpu_residency: GpuResidencyMode,
+    /// Additional `viberden-policy` overrides configured via the hidden Performance Lab panel
+    /// (persisted as `policy_<name>=<mode>` and validated against [`PolicySet`]).
+    pub perf_policies: BTreeMap<String, String>,
     /// Optional host SD card root folder (`--sd-dir`).
     pub sd_dir: Option<String>,
     /// Whether to enable Vulkan validation layers.
@@ -534,6 +541,7 @@ impl Default for GuiSettings {
             platform: None,
             memory_layout: MemoryLayoutMode::Auto,
             gpu_residency: GpuResidencyMode::Exact,
+            perf_policies: BTreeMap::new(),
             sd_dir: None,
             vulkan_validation: false,
             log_level: GuiLogLevel::Off,
@@ -615,7 +623,69 @@ impl GuiSettings {
                 ),
             });
         }
+        if let Some(spec) = self.format_policy_overrides() {
+            let resolved = PolicySet::resolve(&[], Some(&spec));
+            if let Some(problem) = resolved.problems.first() {
+                return Err(SettingsError {
+                    line: 0,
+                    message: format!("invalid perf policy override: {problem}"),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Returns `true` if any non-default performance lab setting (`dynarmic-fast`, non-default
+    /// `gpu_residency`, or any `perf_policies` override) is active.
+    #[must_use]
+    pub fn has_non_default_perf_policies(&self) -> bool {
+        self.cpu_backend == GuiCpuBackend::DynarmicFast
+            || self.gpu_residency != GpuResidencyMode::Exact
+            || !self.perf_policies.is_empty()
+    }
+
+    /// Formats `perf_policies` as a deterministic comma-separated `key=mode` list.
+    #[must_use]
+    pub fn format_policy_overrides(&self) -> Option<String> {
+        if self.perf_policies.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .perf_policies
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        Some(parts.join(","))
+    }
+
+    /// Applies the full `fast` performance policy preset (+ optional `cpu_threading=multicore`).
+    pub fn apply_fast_perf_preset(&mut self, multicore: bool) {
+        self.cpu_backend = GuiCpuBackend::DynarmicFast;
+        self.gpu_residency = GpuResidencyMode::Resident;
+        self.perf_policies.clear();
+        for (k, v) in [
+            ("gpu_threading", "split"),
+            ("producer_cpu_write", "overlay"),
+            ("readback_eager", "history"),
+            ("fastmem_fault_site", "keep"),
+            ("page_rewatch", "learned"),
+            ("cpu_accuracy", "fast"),
+            ("feedback_barrier", "general"),
+            ("astc_decode", "gpu"),
+        ] {
+            self.perf_policies.insert(String::from(k), String::from(v));
+        }
+        if multicore {
+            self.perf_policies
+                .insert(String::from("cpu_threading"), String::from("multicore"));
+        }
+    }
+
+    /// Resets CPU backend, GPU residency, and all hidden Performance Lab overrides to safe defaults.
+    pub fn reset_perf_policies_to_exact(&mut self) {
+        self.cpu_backend = GuiCpuBackend::Dynarmic;
+        self.gpu_residency = GpuResidencyMode::Exact;
+        self.perf_policies.clear();
     }
 
     /// Returns true if any active log/diagnostic option invalidates benchmark measurements.
@@ -729,6 +799,9 @@ impl GuiSettings {
         let _ = writeln!(out, "platform={}", platform_to_str(self.platform));
         let _ = writeln!(out, "memory_layout={}", self.memory_layout.as_str());
         let _ = writeln!(out, "gpu_residency={}", self.gpu_residency.as_str());
+        for (pol_key, pol_mode) in &self.perf_policies {
+            let _ = writeln!(out, "policy_{pol_key}={pol_mode}");
+        }
         if let Some(ref sd) = self.sd_dir {
             let _ = writeln!(out, "sd_dir={sd}");
         }
@@ -908,6 +981,43 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
             })?;
         }
         _ => {
+            if let Some(pol_name) = key.strip_prefix("policy_")
+                && let Some(pol_id) = PolicyId::from_name(pol_name)
+            {
+                let mode = require_nonempty(val, key, line)?;
+                let spec = pol_id.spec();
+                if !spec.modes.iter().any(|m| m.name == mode) {
+                    return Err(SettingsError {
+                        line,
+                        message: format!("invalid mode `{mode}` for policy `{pol_name}`"),
+                    });
+                }
+                match pol_id {
+                    PolicyId::GpuResidency => {
+                        if let Some(m) = GpuResidencyMode::from_mode_name(&mode) {
+                            cfg.gpu_residency = m;
+                        }
+                    }
+                    PolicyId::MemoryLayout => {
+                        if let Some(m) = MemoryLayoutMode::from_mode_name(&mode) {
+                            cfg.memory_layout = m;
+                        }
+                    }
+                    PolicyId::CpuBackend => {
+                        if let Some(b) = GuiCpuBackend::parse(&mode) {
+                            cfg.cpu_backend = b;
+                        }
+                    }
+                    _ => {
+                        if mode == spec.default_mode {
+                            cfg.perf_policies.remove(pol_name);
+                        } else {
+                            cfg.perf_policies.insert(pol_name.to_owned(), mode);
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if let Some(suffix) = key.strip_prefix("key_")
                 && let Some(action) = KeyAction::parse(suffix)
             {
@@ -1069,5 +1179,32 @@ mod tests {
         }
 
         assert!(GuiSettings::from_kv_str("gpu_residency=turbo\n").is_err());
+    }
+
+    #[test]
+    fn perf_lab_policies_preset_roundtrip_and_fail_closed() {
+        let mut cfg = GuiSettings::default();
+        assert!(!cfg.has_non_default_perf_policies());
+
+        cfg.apply_fast_perf_preset(true);
+        assert!(cfg.has_non_default_perf_policies());
+        assert_eq!(cfg.cpu_backend, GuiCpuBackend::DynarmicFast);
+        assert_eq!(cfg.gpu_residency, GpuResidencyMode::Resident);
+        assert_eq!(
+            cfg.perf_policies.get("cpu_threading").map(String::as_str),
+            Some("multicore")
+        );
+
+        let kv = cfg.to_kv_string();
+        let parsed = GuiSettings::from_kv_str(&kv).unwrap();
+        assert_eq!(parsed, cfg);
+
+        cfg.reset_perf_policies_to_exact();
+        assert!(!cfg.has_non_default_perf_policies());
+        assert_eq!(cfg.cpu_backend, GuiCpuBackend::Dynarmic);
+        assert_eq!(cfg.gpu_residency, GpuResidencyMode::Exact);
+
+        assert!(GuiSettings::from_kv_str("policy_cpu_threading=turbo\n").is_err());
+        assert!(GuiSettings::from_kv_str("policy_nonexistent=on\n").is_err());
     }
 }

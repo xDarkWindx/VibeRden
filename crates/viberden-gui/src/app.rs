@@ -30,7 +30,7 @@ use crate::runner::{
     settings_file_path,
 };
 use crate::settings_ui::{
-    ControlsPreviewState, SettingsTab, file_dialog_for_dir, file_dialog_for_file,
+    ControlsPreviewState, PerfLabUiState, SettingsTab, file_dialog_for_dir, file_dialog_for_file,
     show_settings_window, sync_linked_layers, ui_palette_choices,
 };
 use crate::standard_view::{StandardCommand, show_standard_view};
@@ -171,6 +171,7 @@ pub(crate) struct VibeRdenApp {
     playlist_sort: PlaylistSort,
     settings_open: bool,
     settings_tab: SettingsTab,
+    perf_lab: PerfLabUiState,
     fullscreen: bool,
     status_banner: Option<String>,
     diagnostics: Vec<String>,
@@ -267,6 +268,7 @@ impl VibeRdenApp {
             playlist_sort: PlaylistSort::Name,
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
+            perf_lab: PerfLabUiState::default(),
             fullscreen: false,
             status_banner: load_err.or(runtime_load_err),
             diagnostics,
@@ -862,6 +864,18 @@ impl eframe::App for VibeRdenApp {
             out.native_video_rect
         };
 
+        // Secret shortcut: Ctrl+Shift+P opens/toggles the hidden Performance Lab tab in Settings.
+        if ctx.input(|i| {
+            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)
+        }) {
+            self.perf_lab.unlocked = true;
+            if self.settings_open && self.settings_tab == SettingsTab::PerfLab {
+                self.settings_open = false;
+            } else {
+                self.settings_open = true;
+                self.settings_tab = SettingsTab::PerfLab;
+            }
+        }
         let was_settings_open = self.settings_open;
         let cfg_act = show_settings_window(
             ctx,
@@ -877,6 +891,7 @@ impl eframe::App for VibeRdenApp {
                 live_input: self.live_input,
             },
             &mut self.remapping_action,
+            &mut self.perf_lab,
         );
         if was_settings_open || self.settings_open || cfg_act.save_settings {
             self.compiled_keys.sync(&self.settings.key_bindings);

@@ -129,6 +129,13 @@ pub(crate) struct RunCliExplicit {
     pub(crate) profile_name: bool,
 }
 
+/// High-level CLI policy bundle expanded before `VIBERDEN_POLICY` and `--policy` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PerfPreset {
+    Exact,
+    Fast,
+}
+
 /// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[expect(
@@ -138,6 +145,8 @@ pub(crate) struct RunCliExplicit {
 pub(crate) struct RunLogArgs {
     pub(crate) stats: Option<String>,
     pub(crate) stats_window: Option<u32>,
+    pub(crate) policy: Option<String>,
+    pub(crate) perf_preset: Option<PerfPreset>,
     pub(crate) log_file: Option<PathBuf>,
     pub(crate) frametimes_csv: Option<PathBuf>,
     pub(crate) service_gaps: Option<PathBuf>,
@@ -245,7 +254,8 @@ pub(crate) struct ReplayArgs {
 pub(crate) const fn usage() -> &'static str {
     "Usage:\n  \
      viberden-cli run (<file.nro> | <file.nup> | <file.nsp> | <file.xci> [--keys <prod.keys>] [--update <path>] [--dlc <path>] | --exefs-dir <dir> [--romfs-dir <dir>]) \\\n    \
-     [--cpu interp|dynarmic|verify-base] [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
+     [--cpu interp|dynarmic|verify-base] [--policy <spec>] [--perf-preset exact|fast] \\\n    \
+     [--sd-dir <dir>] [--save-dir <dir>] \\\n    \
      [--shared-font-dir <dir>] [--argv <str>] \\\n    \
      [--max-steps <N>] [--max-frames <N>] [--platform auto|switch1|switch2] [--no-config] [--json] \\\n    \
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
@@ -453,6 +463,26 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
                 )?;
             }
             "--cpu" => set_once(&mut cpu, parse_cpu_backend(next_arg(&mut it, arg)?)?, arg)?,
+            "--policy" => {
+                let raw = next_arg(&mut it, arg)?;
+                if raw.trim().is_empty() || raw.chars().any(char::is_control) {
+                    return Err(format!("invalid `--policy`: `{raw}`"));
+                }
+                set_once(&mut log.policy, raw.to_owned(), arg)?;
+            }
+            "--perf-preset" => {
+                let raw = next_arg(&mut it, arg)?;
+                let preset = match raw {
+                    "exact" => PerfPreset::Exact,
+                    "fast" => PerfPreset::Fast,
+                    _ => {
+                        return Err(format!(
+                            "invalid `--perf-preset`: `{raw}` (expected `exact` or `fast`)"
+                        ));
+                    }
+                };
+                set_once(&mut log.perf_preset, preset, arg)?;
+            }
             "--sd-dir" => set_once(&mut sd_dir, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
             "--save-dir" => set_once(
                 &mut log.save_dir,

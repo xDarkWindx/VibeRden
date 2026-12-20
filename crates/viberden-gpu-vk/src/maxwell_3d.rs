@@ -6367,8 +6367,10 @@ pub(crate) struct ResidentTexBinding {
     pub(crate) view_type: vk::ImageViewType,
 }
 
-const MAX_BATCHED_RESIDENT_OPS: u32 = 8192;
-const MAX_IN_FLIGHT_BATCHES: usize = 3;
+const SOFT_BATCHED_RESIDENT_OPS: u32 = 256;
+const MAX_BATCHED_RESIDENT_OPS: u32 = 1024;
+const MAX_IN_FLIGHT_BATCHES: usize = 8;
+const MAX_EAGER_STAGING_POOL: usize = 8;
 
 struct InFlightBatch {
     cb: vk::CommandBuffer,
@@ -6684,6 +6686,7 @@ pub(crate) struct ResidentComputeReq {
     pub(crate) storage_images: Vec<crate::kepler_compute_sink::ComputeStorageImageReq>,
     pub(crate) sampled_textures: Vec<crate::kepler_compute_sink::ComputeSampledTextureReq>,
     pub(crate) evict_texture_content_ids: Vec<u64>,
+    pub(crate) eager_readback_ids: Vec<u64>,
 }
 
 /// Readback result from [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
@@ -6746,6 +6749,14 @@ struct SsboPatchCopy {
 /// Reserved `content_id` for shared zero-filled dummy buffers backing NULL guest SSBO pointers.
 pub(crate) const NULL_SSBO_CONTENT_ID: u64 = u64::MAX;
 
+struct PendingEagerSsboReadback {
+    start: usize,
+    end: usize,
+    write_gen: u64,
+    fence: u64,
+    staging: VkBufferEntry,
+}
+
 #[derive(Default)]
 pub(crate) struct ResidentSsboBuffers {
     /// This draw's slices that name cached content, by `(data address, len)`. The request owning
@@ -6758,6 +6769,10 @@ pub(crate) struct ResidentSsboBuffers {
     buffers: HashMap<u64, ResidentSsboBuffer>,
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
+    /// Non-blocking eager readback copies already submitted on the GPU for history-predicted SSBOs.
+    eager_readbacks: HashMap<u64, PendingEagerSsboReadback>,
+    /// Completed `HOST_CACHED` staging buffers ready to be reused by future eager readbacks.
+    eager_staging_pool: Vec<VkBufferEntry>,
     total_bytes: u64,
     seq: u64,
 }
@@ -6767,6 +6782,8 @@ struct ResidentSsboBuffer {
     shadow: Option<Vec<u8>>,
     dirty_min: usize,
     dirty_max: usize,
+    write_gen: u64,
+    eager_history: bool,
     last_used: u64,
 }
 
@@ -6865,6 +6882,8 @@ impl ResidentSsboBuffers {
                             shadow: host_cached.then(|| bytes.as_ref().clone()),
                             dirty_min: usize::MAX,
                             dirty_max: 0,
+                            write_gen: 1,
+                            eager_history: false,
                             last_used: seq,
                         },
                     );
@@ -6877,6 +6896,7 @@ impl ResidentSsboBuffers {
                         continue;
                     };
                     buf.last_used = seq;
+                    buf.write_gen = buf.write_gen.wrapping_add(1);
                     let dst_buf = buf.entry.buffer;
                     let dst_size = buf.entry.size_bytes;
                     for (dst_off, patch_bytes) in patches {
@@ -6962,6 +6982,8 @@ impl ResidentSsboBuffers {
                     shadow: None,
                     dirty_min: usize::MAX,
                     dirty_max: 0,
+                    write_gen: 0,
+                    eager_history: false,
                     last_used: seq,
                 },
             );
@@ -7022,6 +7044,8 @@ impl ResidentSsboBuffers {
                     shadow: None,
                     dirty_min: usize::MAX,
                     dirty_max: 0,
+                    write_gen: 0,
+                    eager_history: false,
                     last_used: seq,
                 },
             );
@@ -7049,6 +7073,7 @@ impl ResidentSsboBuffers {
         if start < end {
             buf.dirty_min = buf.dirty_min.min(start);
             buf.dirty_max = buf.dirty_max.max(end);
+            buf.write_gen = buf.write_gen.wrapping_add(1);
         }
         Ok(())
     }
@@ -7200,6 +7225,8 @@ impl ResidentSsboBuffers {
                 shadow: None,
                 dirty_min: usize::MAX,
                 dirty_max: 0,
+                write_gen: 0,
+                eager_history: false,
                 last_used: seq,
             },
         );
@@ -7208,6 +7235,12 @@ impl ResidentSsboBuffers {
 
     fn destroy(&mut self, ctx: &VkHeadlessContext) {
         if let Some(stg) = self.readback_staging.take() {
+            stg.destroy(ctx);
+        }
+        for (_, eager) in self.eager_readbacks.drain() {
+            eager.staging.destroy(ctx);
+        }
+        for stg in self.eager_staging_pool.drain(..) {
             stg.destroy(ctx);
         }
         for (_, buf) in self.buffers.drain() {
@@ -8810,9 +8843,11 @@ impl Maxwell3dVkSession {
                 {
                     let cb = self.acquire_batched_command_buffer()?;
                     {
-                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-                        let (_, dev) = dev_handles(ctx)?;
-                        let dev = dev.clone();
+                        let dev = {
+                            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                            let (_, dev) = dev_handles(ctx)?;
+                            dev.clone()
+                        };
                         self.end_active_render_pass(&dev, cb);
                         Self::record_fused_tex_uploads(&dev, cb, &uploads, &mut transient)?;
                     }
@@ -9929,6 +9964,113 @@ impl Maxwell3dVkSession {
     }
 
     pub(crate) fn submit_pending_batch_async(&mut self) -> Res<()> {
+        let Some(cb) = self.pending_cb else {
+            return Ok(());
+        };
+        // `early-no-flush`: coalesce eager readback copies for history-predicted dirty SSBOs into
+        // this batch right before submission so zero extra `vkQueueSubmit`s are forced.
+        let eager_jobs: Vec<(u64, vk::Buffer, usize, usize, u64)> = self
+            .resident_ssbos
+            .buffers
+            .iter()
+            .filter_map(|(&cid, buf)| {
+                if !buf.eager_history || buf.dirty_min >= buf.dirty_max || buf.shadow.is_none() {
+                    return None;
+                }
+                let already_fresh =
+                    self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
+                        e.write_gen == buf.write_gen
+                            && e.start <= buf.dirty_min
+                            && e.end >= buf.dirty_max
+                    });
+                (!already_fresh).then_some((
+                    cid,
+                    buf.entry.buffer,
+                    buf.dirty_min,
+                    buf.dirty_max,
+                    buf.write_gen,
+                ))
+            })
+            .collect();
+        let mut staged_eager: Vec<(u64, usize, usize, u64, VkBufferEntry)> = Vec::new();
+        if !eager_jobs.is_empty() {
+            let dev = {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (_, dev) = dev_handles(ctx)?;
+                dev.clone()
+            };
+            self.end_active_render_pass(&dev, cb);
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let pre_bar = vk::MemoryBarrier::default()
+                .src_access_mask(Acc::SHADER_WRITE)
+                .dst_access_mask(Acc::TRANSFER_READ);
+            // SAFETY: `cb` is recording outside any render pass.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::COMPUTE_SHADER
+                        .bitor(Stg::VERTEX_SHADER)
+                        .bitor(Stg::FRAGMENT_SHADER),
+                    Stg::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&pre_bar),
+                    &[],
+                    &[],
+                );
+            }
+            staged_eager.reserve(eager_jobs.len());
+            for (cid, vk_buf, start, end, write_gen) in eager_jobs {
+                let len_u64 = (end - start) as u64;
+                let pool_idx = self
+                    .resident_ssbos
+                    .eager_staging_pool
+                    .iter()
+                    .position(|b| b.size_bytes >= len_u64);
+                let stg = if let Some(idx) = pool_idx {
+                    self.resident_ssbos.eager_staging_pool.swap_remove(idx)
+                } else {
+                    let alloc_bytes = len_u64.next_power_of_two().max(4096);
+                    match VkBufferEntry::create_readback(ctx, alloc_bytes, BufUse::TRANSFER_DST) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            for (_, _, _, _, b) in staged_eager.drain(..) {
+                                if self.resident_ssbos.eager_staging_pool.len()
+                                    < MAX_EAGER_STAGING_POOL
+                                {
+                                    self.resident_ssbos.eager_staging_pool.push(b);
+                                } else {
+                                    b.destroy(ctx);
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                };
+                let region = [vk::BufferCopy {
+                    src_offset: start as u64,
+                    dst_offset: 0,
+                    size: len_u64,
+                }];
+                // SAFETY: `vk_buf` and `stg.buffer` are live and bounds-checked.
+                unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg.buffer, &region) };
+                staged_eager.push((cid, start, end, write_gen, stg));
+            }
+            let post_bar = vk::MemoryBarrier::default()
+                .src_access_mask(Acc::TRANSFER_WRITE)
+                .dst_access_mask(Acc::HOST_READ);
+            // SAFETY: `cb` is recording; publishes DMA writes to host read.
+            unsafe {
+                dev.cmd_pipeline_barrier(
+                    cb,
+                    Stg::TRANSFER,
+                    Stg::HOST,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&post_bar),
+                    &[],
+                    &[],
+                );
+            }
+        }
         let Some(cb) = self.pending_cb.take() else {
             return Ok(());
         };
@@ -9942,9 +10084,32 @@ impl Maxwell3dVkSession {
                     heap.on_batch_submitted(f.get());
                 }
                 self.pending_coherence_commits.clear();
+                for (cid, start, end, write_gen, staging) in staged_eager {
+                    if let Some(old) = self.resident_ssbos.eager_readbacks.insert(
+                        cid,
+                        PendingEagerSsboReadback {
+                            start,
+                            end,
+                            write_gen,
+                            fence: f.get(),
+                            staging,
+                        },
+                    ) {
+                        self.pending_transient.owned_buffers.push(old.staging);
+                    }
+                }
                 f
             }
             Err(err) => {
+                if let Some(ctx) = self.context.as_ref() {
+                    for (_, _, _, _, staging) in staged_eager {
+                        if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                            self.resident_ssbos.eager_staging_pool.push(staging);
+                        } else {
+                            staging.destroy(ctx);
+                        }
+                    }
+                }
                 if let Some(heap) = self.bindless_heap.as_mut() {
                     heap.on_batch_submitted(0);
                 }
@@ -10022,7 +10187,9 @@ impl Maxwell3dVkSession {
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS {
+        if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS
+            || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS && self.active_render_pass.is_none())
+        {
             self.perf
                 .vk_defer_reject_cap
                 .fetch_add(1, Ordering::Relaxed);
@@ -18801,7 +18968,15 @@ impl Maxwell3dVkSession {
             }
             self.pending_transient.merge_from(transient);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS {
+            for &cid in &req.eager_readback_ids {
+                if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {
+                    buf.eager_history = true;
+                }
+            }
+            if self.pending_ops >= MAX_BATCHED_RESIDENT_OPS
+                || (self.pending_ops >= SOFT_BATCHED_RESIDENT_OPS
+                    && self.active_render_pass.is_none())
+            {
                 self.submit_pending_batch_async()?;
             }
             return Ok(ResidentComputeOutput {
@@ -19206,6 +19381,79 @@ impl Maxwell3dVkSession {
         if jobs.is_empty() || total_bytes == 0 {
             return Ok(Vec::new());
         }
+        // Fast path: if every requested dirty SSBO already has a fresh eager DMA copy submitted
+        // for the exact current `write_gen`, wait only for that copy's fence (no batch flush or
+        // `wait_all_in_flight_batches`).
+        let all_covered_by_eager = jobs.iter().all(|&(cid, _, start, end, _)| {
+            self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
+                self.resident_ssbos.buffers.get(&cid).is_some_and(|b| {
+                    b.shadow.is_some()
+                        && e.write_gen == b.write_gen
+                        && e.start <= start
+                        && e.end >= end
+                })
+            })
+        });
+        if all_covered_by_eager {
+            let mut taken: Vec<(u64, PendingEagerSsboReadback)> = Vec::with_capacity(jobs.len());
+            let mut max_fence = 0u64;
+            for &(cid, ..) in &jobs {
+                if let Some(eager) = self.resident_ssbos.eager_readbacks.remove(&cid) {
+                    max_fence = max_fence.max(eager.fence);
+                    taken.push((cid, eager));
+                }
+            }
+            {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let (h, dev) = dev_handles(ctx)?;
+                // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
+                let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
+                    .unwrap_or(0);
+                if completed < max_fence {
+                    let t0 = Instant::now();
+                    wait_timeline_semaphore_raw(
+                        dev,
+                        h.timeline_semaphore,
+                        GpuFenceSeq::new(max_fence),
+                    )
+                        .map_err(|e| vk_err("vkWaitSemaphores", e))?;
+                    Vk3dPerfAtomics::add_ns(&self.perf.vk_submit_wait_ns, t0);
+                }
+            }
+            let mut out = Vec::with_capacity(taken.len());
+            for (cid, eager) in taken {
+                let len = eager.end.saturating_sub(eager.start);
+                if let Some(buf) = self.resident_ssbos.buffers.get_mut(&cid) {
+                    buf.dirty_min = usize::MAX;
+                    buf.dirty_max = 0;
+                    if let Some(ref mut shadow) = buf.shadow {
+                        if shadow.len() < eager.end {
+                            shadow.resize(eager.end, 0);
+                        }
+                        let live = eager.staging.mapped_slice(len)?;
+                        let spans =
+                            diff_and_update_shadow(&mut shadow[eager.start..eager.end], live);
+                        let shifted: Vec<(usize, Vec<u8>)> = spans
+                            .into_iter()
+                            .map(|(rel, bytes)| (eager.start.saturating_add(rel), bytes))
+                            .collect();
+                        out.push((cid, shifted));
+                    }
+                }
+                if self.resident_ssbos.eager_staging_pool.len() < MAX_EAGER_STAGING_POOL {
+                    self.resident_ssbos.eager_staging_pool.push(eager.staging);
+                } else if let Some(ctx) = self.context.as_ref() {
+                    eager.staging.destroy(ctx);
+                }
+            }
+            return Ok(out);
+        }
+        // Fallback: retire any stale eager staging buffers covering `jobs` after the sync wait.
+        for &(cid, ..) in &jobs {
+            if let Some(stale) = self.resident_ssbos.eager_readbacks.remove(&cid) {
+                self.pending_transient.owned_buffers.push(stale.staging);
+            }
+        }
         // Grow the reusable `HOST_CACHED` DMA readback staging buffer if needed.
         let need_alloc = self
             .resident_ssbos
@@ -19275,7 +19523,6 @@ impl Maxwell3dVkSession {
             }
         }
         self.flush_pending_batch()?;
-        self.wait_all_in_flight_batches()?;
         self.resident_ssbos
             .diff_dirty_from_staging(&jobs, total_bytes)
     }

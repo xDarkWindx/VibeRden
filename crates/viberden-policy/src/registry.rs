@@ -653,6 +653,238 @@ const GPU_RESIDENCY_SPEC: PolicySpec = PolicySpec {
     supports_verify: true,
 };
 
+/// Typed modes declared for `PolicyId::ProducerCpuWrite` (`docs/architecture.md` §7.2 rule 2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProducerCpuWriteMode {
+    /// Exact reference mode: lands GPU producer bytes before applying a CPU write (`land-first`).
+    #[default]
+    LandFirst,
+    /// Relaxed mode: records exact CPU-written byte spans as GPU buffer overlays without draining.
+    Overlay,
+}
+
+impl ProducerCpuWriteMode {
+    /// Every declared `producer_cpu_write` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::LandFirst, Self::Overlay];
+
+    /// Canonical lowercase mode token matching `PolicyId::ProducerCpuWrite`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LandFirst => "land-first",
+            Self::Overlay => "overlay",
+        }
+    }
+
+    /// Parses a `producer_cpu_write` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for ProducerCpuWriteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const PRODUCER_CPU_WRITE_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(ProducerCpuWriteMode::LandFirst.as_str());
+const PRODUCER_CPU_WRITE_SPEC: PolicySpec = PolicySpec {
+    name: "producer_cpu_write",
+    modes: &[
+        PRODUCER_CPU_WRITE_EXACT,
+        PolicyModeSpec::relaxed(
+            ProducerCpuWriteMode::Overlay.as_str(),
+            "writes CPU stores on GPU-producer SSBO pages to guest RAM and replays exact overlay patches before GPU consumption",
+            None,
+            false,
+        ),
+    ],
+    default_mode: ProducerCpuWriteMode::LandFirst.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+/// Typed modes declared for `PolicyId::ReadbackEager` (`docs/architecture.md` §7.3).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReadbackEagerMode {
+    /// Exact reference mode: initiates GPU-to-RAM readbacks strictly on demand (`off`).
+    #[default]
+    Off,
+    /// Relaxed mode: schedules async early readbacks on ranges historically read by CPU (`history`).
+    History,
+}
+
+impl ReadbackEagerMode {
+    /// Every declared `readback_eager` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Off, Self::History];
+
+    /// Canonical lowercase mode token matching `PolicyId::ReadbackEager`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::History => "history",
+        }
+    }
+
+    /// Parses a `readback_eager` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for ReadbackEagerMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const READBACK_EAGER_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(ReadbackEagerMode::Off.as_str());
+const READBACK_EAGER_SPEC: PolicySpec = PolicySpec {
+    name: "readback_eager",
+    modes: &[
+        READBACK_EAGER_EXACT,
+        PolicyModeSpec::relaxed(
+            ReadbackEagerMode::History.as_str(),
+            "schedules non-blocking early readbacks for GPU producer ranges previously read by the CPU",
+            None,
+            false,
+        ),
+    ],
+    default_mode: ReadbackEagerMode::Off.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+/// Typed modes declared for `PolicyId::FastmemFaultSite` (`docs/architecture.md` §6.3 item 4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastmemFaultSiteMode {
+    /// Exact reference mode: recompiles faulting JIT sites to memory callbacks (`recompile`).
+    #[default]
+    Recompile,
+    /// Relaxed mode: keeps fastmem sites whose fault resolved by a state transition (`by-cause`).
+    ByCause,
+    /// Relaxed mode: never recompiles faulting fastmem sites (`keep`).
+    Keep,
+}
+
+impl FastmemFaultSiteMode {
+    /// Every declared `fastmem_fault_site` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Recompile, Self::ByCause, Self::Keep];
+
+    /// Canonical lowercase mode token matching `PolicyId::FastmemFaultSite`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Recompile => "recompile",
+            Self::ByCause => "by-cause",
+            Self::Keep => "keep",
+        }
+    }
+
+    /// Parses a `fastmem_fault_site` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for FastmemFaultSiteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const FASTMEM_FAULT_SITE_EXACT: PolicyModeSpec =
+    PolicyModeSpec::exact(FastmemFaultSiteMode::Recompile.as_str());
+const FASTMEM_FAULT_SITE_SPEC: PolicySpec = PolicySpec {
+    name: "fastmem_fault_site",
+    modes: &[
+        FASTMEM_FAULT_SITE_EXACT,
+        PolicyModeSpec::relaxed(
+            FastmemFaultSiteMode::ByCause.as_str(),
+            "keeps JIT sites on fastmem when the fault resolved via write-watch/overlay state transition",
+            None,
+            false,
+        ),
+        PolicyModeSpec::relaxed(
+            FastmemFaultSiteMode::Keep.as_str(),
+            "keeps faulting JIT memory sites on fastmem without recompiling to callbacks",
+            None,
+            false,
+        ),
+    ],
+    default_mode: FastmemFaultSiteMode::Recompile.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
+/// Typed modes declared for `PolicyId::PageRewatch` (`docs/architecture.md` §7.2).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageRewatchMode {
+    /// Exact reference mode: always re-arms quiet non-producer pages (`always`).
+    #[default]
+    Always,
+    /// Relaxed mode: promotes frequently rewritten non-producer pages to `Volatile` (`learned`).
+    Learned,
+}
+
+impl PageRewatchMode {
+    /// Every declared `page_rewatch` mode in declaration order.
+    pub const ALL: &'static [Self] = &[Self::Always, Self::Learned];
+
+    /// Canonical lowercase mode token matching `PolicyId::PageRewatch`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Learned => "learned",
+        }
+    }
+
+    /// Parses a `page_rewatch` mode token.
+    #[must_use]
+    pub fn from_mode_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|m| m.as_str() == name)
+    }
+}
+
+impl fmt::Display for PageRewatchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const PAGE_REWATCH_EXACT: PolicyModeSpec = PolicyModeSpec::exact(PageRewatchMode::Always.as_str());
+const PAGE_REWATCH_SPEC: PolicySpec = PolicySpec {
+    name: "page_rewatch",
+    modes: &[
+        PAGE_REWATCH_EXACT,
+        PolicyModeSpec::relaxed(
+            PageRewatchMode::Learned.as_str(),
+            "promotes repeatedly rewritten non-producer pages to Volatile to avoid per-frame protect faults",
+            None,
+            false,
+        ),
+    ],
+    default_mode: PageRewatchMode::Always.as_str(),
+    boundary: PolicyBoundary::Session,
+    requirements: &[],
+    affects_shader_cache: false,
+    supports_verify: true,
+};
+
 macro_rules! define_policy_ids {
     ($( $(#[$meta:meta])* $variant:ident => ($field:ident, $spec:ident, $exact:ident) ),+ $(,)?) => {
         /// Closed enumeration of every formal policy in VibeRden.
@@ -764,6 +996,14 @@ define_policy_ids! {
     DepthD24EarlyZ => (depth_d24_early_z, DEPTH_D24_EARLY_Z_SPEC, DEPTH_D24_EARLY_Z_EXACT),
     /// Device-resident GPU texture/surface caching with write-epoch coherence (`exact | resident | verify`).
     GpuResidency => (gpu_residency, GPU_RESIDENCY_SPEC, GPU_RESIDENCY_EXACT),
+    /// CPU store behavior on active GPU-producer pages (`land-first | overlay`, §7.2 rule 2).
+    ProducerCpuWrite => (producer_cpu_write, PRODUCER_CPU_WRITE_SPEC, PRODUCER_CPU_WRITE_EXACT),
+    /// Early asynchronous readback scheduling for historically CPU-read producer ranges (`off | history`, §7.3).
+    ReadbackEager => (readback_eager, READBACK_EAGER_SPEC, READBACK_EAGER_EXACT),
+    /// Fastmem fault-site recompilation policy (`recompile | by-cause | keep`, §6.3 item 4).
+    FastmemFaultSite => (fastmem_fault_site, FASTMEM_FAULT_SITE_SPEC, FASTMEM_FAULT_SITE_EXACT),
+    /// Non-producer write-watch re-arming policy (`always | learned`, §7.2).
+    PageRewatch => (page_rewatch, PAGE_REWATCH_SPEC, PAGE_REWATCH_EXACT),
 }
 
 /// Effective selection recorded for one policy inside a [`PolicySet`].
@@ -986,6 +1226,33 @@ impl PolicySet {
     #[must_use]
     pub fn gpu_residency_mode(&self) -> GpuResidencyMode {
         GpuResidencyMode::from_mode_name(self.mode_name(PolicyId::GpuResidency)).unwrap_or_default()
+    }
+
+    /// Returns the typed [`ProducerCpuWriteMode`] selected for `PolicyId::ProducerCpuWrite`.
+    #[must_use]
+    pub fn producer_cpu_write_mode(&self) -> ProducerCpuWriteMode {
+        ProducerCpuWriteMode::from_mode_name(self.mode_name(PolicyId::ProducerCpuWrite))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`ReadbackEagerMode`] selected for `PolicyId::ReadbackEager`.
+    #[must_use]
+    pub fn readback_eager_mode(&self) -> ReadbackEagerMode {
+        ReadbackEagerMode::from_mode_name(self.mode_name(PolicyId::ReadbackEager))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`FastmemFaultSiteMode`] selected for `PolicyId::FastmemFaultSite`.
+    #[must_use]
+    pub fn fastmem_fault_site_mode(&self) -> FastmemFaultSiteMode {
+        FastmemFaultSiteMode::from_mode_name(self.mode_name(PolicyId::FastmemFaultSite))
+            .unwrap_or_default()
+    }
+
+    /// Returns the typed [`PageRewatchMode`] selected for `PolicyId::PageRewatch`.
+    #[must_use]
+    pub fn page_rewatch_mode(&self) -> PageRewatchMode {
+        PageRewatchMode::from_mode_name(self.mode_name(PolicyId::PageRewatch)).unwrap_or_default()
     }
 
     /// Returns the typed [`ReadTrapMode`] selected for `PolicyId::ReadTrap`.

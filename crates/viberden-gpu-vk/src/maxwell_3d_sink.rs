@@ -7989,6 +7989,28 @@ struct DirtySsboRecord {
     dirty_len: u64,
     content_id: u64,
     phys_ranges: Arc<[(u64, u64)]>,
+    pending_overlays: Vec<(u64, Vec<u8>)>,
+}
+
+const MAX_PENDING_SSBO_OVERLAYS: usize = 4096;
+const MAX_COALESCED_SSBO_OVERLAY_BYTES: usize = 65_536;
+
+fn merge_pending_overlays(
+    mut spans: Vec<(usize, Vec<u8>)>,
+    overlays: &[(u64, Vec<u8>)],
+) -> Vec<(usize, Vec<u8>)> {
+    if overlays.is_empty() {
+        return spans;
+    }
+    spans.reserve(overlays.len());
+    for (off, bytes) in overlays {
+        if !bytes.is_empty()
+            && let Ok(off_usize) = usize::try_from(*off)
+        {
+            spans.push((off_usize, bytes.clone()));
+        }
+    }
+    spans
 }
 
 /// Shared lock-free-checked index of GPU-dirty writable resident SSBOs whose latest bytes live on
@@ -8006,8 +8028,13 @@ struct DirtySsboIndex {
     bus_lands: AtomicU64,
     host_lands: AtomicU64,
     has_pending_syncs: AtomicBool,
+    has_pending_overlays: AtomicBool,
+    has_read_history: AtomicBool,
+    overlay_hits: AtomicU64,
+    overlay_fallbacks: AtomicU64,
     records: Mutex<Vec<DirtySsboRecord>>,
     pending_host_syncs: Mutex<Vec<(u64, Vec<(usize, Vec<u8>)>)>>,
+    read_history_bases: Mutex<HashSet<u64>>,
 }
 
 impl DirtySsboIndex {
@@ -8025,6 +8052,135 @@ impl DirtySsboIndex {
 
     fn has_pending_syncs(&self) -> bool {
         self.has_pending_syncs.load(Ordering::Acquire)
+    }
+
+    fn has_pending_overlays(&self) -> bool {
+        self.has_pending_overlays.load(Ordering::Acquire)
+    }
+
+    fn record_read_history(&self, entry_base: u64) {
+        let mut guard = self
+            .read_history_bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.insert(entry_base) {
+            self.has_read_history.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_in_read_history(&self, entry_base: u64) -> bool {
+        if !self.has_read_history.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self
+            .read_history_bases
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.contains(&entry_base)
+    }
+
+    fn try_record_overlays(&self, writes: &[(u64, &[u8])]) -> bool {
+        if writes.is_empty() || self.count.load(Ordering::Acquire) == 0 {
+            self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut total_existing: usize = guard.iter().map(|r| r.pending_overlays.len()).sum();
+        let mut staged: Vec<(usize, u64, &[u8])> = Vec::with_capacity(writes.len());
+        let mut tail_span: Vec<Option<(u64, usize)>> = guard
+            .iter()
+            .map(|r| r.pending_overlays.last().map(|(o, b)| (*o, b.len())))
+            .collect();
+
+        for &(pa, bytes) in writes {
+            if bytes.is_empty() {
+                continue;
+            }
+            let mut cur_pa = pa;
+            let mut rem = bytes;
+            while !rem.is_empty() {
+                let mut hit: Option<(usize, u64, usize)> = None;
+                let mut ambiguous = false;
+                for (idx, rec) in guard.iter().enumerate() {
+                    let mut seg_off = rec.dirty_offset;
+                    for &(seg_pa, seg_len) in rec.phys_ranges.iter() {
+                        let seg_end = seg_pa.saturating_add(seg_len);
+                        if cur_pa >= seg_pa && cur_pa < seg_end {
+                            if hit.is_some() {
+                                ambiguous = true;
+                                break;
+                            }
+                            let in_seg = cur_pa.saturating_sub(seg_pa);
+                            let avail = usize::try_from(seg_len.saturating_sub(in_seg))
+                                .unwrap_or(usize::MAX)
+                                .min(rem.len());
+                            hit = Some((idx, seg_off.saturating_add(in_seg), avail));
+                            break;
+                        }
+                        seg_off = seg_off.saturating_add(seg_len);
+                    }
+                    if ambiguous {
+                        break;
+                    }
+                }
+                let Some((idx, rel_off, take)) = hit else {
+                    self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
+                if ambiguous || take == 0 {
+                    self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                let chunk = &rem[..take];
+                if let Some((last_off, last_len)) = tail_span[idx]
+                    && last_off.saturating_add(last_len as u64) == rel_off
+                    && last_len.saturating_add(take) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
+                {
+                    tail_span[idx] = Some((last_off, last_len.saturating_add(take)));
+                } else {
+                    total_existing = total_existing.saturating_add(1);
+                    if total_existing > MAX_PENDING_SSBO_OVERLAYS {
+                        self.overlay_fallbacks.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    tail_span[idx] = Some((rel_off, take));
+                }
+                staged.push((idx, rel_off, chunk));
+                cur_pa = cur_pa.saturating_add(take as u64);
+                rem = &rem[take..];
+            }
+        }
+        if staged.is_empty() {
+            return true;
+        }
+        for (idx, rel_off, chunk) in staged {
+            let overlays = &mut guard[idx].pending_overlays;
+            if let Some((last_off, last_bytes)) = overlays.last_mut()
+                && last_off.saturating_add(last_bytes.len() as u64) == rel_off
+                && last_bytes.len().saturating_add(chunk.len()) <= MAX_COALESCED_SSBO_OVERLAY_BYTES
+            {
+                last_bytes.extend_from_slice(chunk);
+            } else {
+                overlays.push((rel_off, chunk.to_vec()));
+            }
+        }
+        self.has_pending_overlays.store(true, Ordering::Release);
+        self.overlay_hits.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn take_overlays_for(&self, content_id: u64) -> Vec<(u64, Vec<u8>)> {
+        if !self.has_pending_overlays.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut taken = Vec::new();
+        if let Some(rec) = guard.iter_mut().find(|r| r.content_id == content_id) {
+            taken = std::mem::take(&mut rec.pending_overlays);
+        }
+        let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
+        self.has_pending_overlays.store(any_left, Ordering::Release);
+        taken
     }
 
     fn get_dirty_span(&self, content_id: u64) -> Option<(u64, u64)> {
@@ -8059,6 +8215,7 @@ impl DirtySsboIndex {
             dirty_len,
             content_id,
             phys_ranges,
+            pending_overlays: Vec::new(),
         });
         self.count.store(guard.len() as u64, Ordering::Release);
     }
@@ -8121,6 +8278,8 @@ impl DirtySsboIndex {
             }
         }
         self.count.store(guard.len() as u64, Ordering::Release);
+        let any_left = guard.iter().any(|r| !r.pending_overlays.is_empty());
+        self.has_pending_overlays.store(any_left, Ordering::Release);
         matched
     }
 
@@ -8131,6 +8290,7 @@ impl DirtySsboIndex {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let taken = std::mem::take(&mut *guard);
         self.count.store(0, Ordering::Release);
+        self.has_pending_overlays.store(false, Ordering::Release);
         taken
     }
 
@@ -8203,6 +8363,33 @@ impl VkMaxwell3dLandHandle {
         self.dirty_ssbos.overlaps_phys(phys_ranges)
     }
 
+    /// Records CPU writes targeting live GPU-dirty SSBO bytes as pending overlays so the next
+    /// GPU bind patches them in place instead of forcing a synchronous readback stall.
+    /// Returns `false` if any write touches a dirty resident surface, misses tracked dirty SSBO
+    /// ranges, aliases multiple dirty SSBOs, or exceeds the overlay cap.
+    #[must_use]
+    pub fn try_overlay_cpu_writes(&self, writes: &[(u64, &[u8])]) -> bool {
+        if writes.is_empty() || self.dirty_ssbos.count() == 0 {
+            return false;
+        }
+        let mut phys_ranges: Vec<(u64, u64)> = Vec::with_capacity(writes.len());
+        for &(pa, bytes) in writes {
+            if !bytes.is_empty() {
+                phys_ranges.push((pa, bytes.len() as u64));
+            }
+        }
+        if phys_ranges.is_empty() {
+            return false;
+        }
+        if self.dirty_surfaces.overlaps(&phys_ranges) {
+            self.dirty_ssbos
+                .overlay_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.dirty_ssbos.try_record_overlays(writes)
+    }
+
     /// Lands all GPU-dirty resident SSBOs whose physical backing overlaps `phys_ranges`,
     /// returning `(producer_id, entry_base, phys_ranges, spans)` so the caller commits changed
     /// spans to guest RAM, disarms the producer ownership on `phys_ranges`, and calls
@@ -8252,10 +8439,14 @@ impl VkMaxwell3dLandHandle {
             .map_err(|e| vk_err_to_exec_err(&e))?;
         let mut out = Vec::with_capacity(matched.len());
         for rec in &matched {
-            let spans = diffs
+            if from_host {
+                self.dirty_ssbos.record_read_history(rec.entry_base);
+            }
+            let gpu_spans = diffs
                 .iter()
                 .find(|(cid, _)| *cid == rec.content_id)
                 .map_or_else(Vec::new, |(_, s)| s.clone());
+            let spans = merge_pending_overlays(gpu_spans, &rec.pending_overlays);
             out.push((
                 ssbo_producer_id(rec.content_id),
                 rec.entry_base,
@@ -9801,6 +9992,17 @@ impl VkMaxwell3dSink {
             .map(|t| (t.content_id, t.target))
             .collect();
         let evict_texture_content_ids = self.texture_cache.take_pending_evictions();
+        let eager_readback_ids = if self.config.policies.readback_eager_mode()
+            == viberden_policy::ReadbackEagerMode::History
+        {
+            dirty_rw_targets
+                .iter()
+                .filter(|&&(entry_base, _, _, _)| self.dirty_ssbos.is_in_read_history(entry_base))
+                .map(|&(_, content_id, _, _)| content_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let req = Box::new(ResidentComputeReq {
             spirv: tr.spirv,
             grid: snapshot.qmd.cta_raster_dim,
@@ -9812,6 +10014,7 @@ impl VkMaxwell3dSink {
             storage_images,
             sampled_textures,
             evict_texture_content_ids,
+            eager_readback_ids,
         });
 
         let t_wk = Instant::now();
@@ -10544,12 +10747,17 @@ impl VkMaxwell3dSink {
         let diffs = self.finish_worker_reply(reply_rx.recv())?;
         let mut wb_bytes = 0u64;
         for rec in &dirty {
-            if let Some((_, spans)) = diffs.iter().find(|(cid, _)| *cid == rec.content_id) {
-                for (_, data) in spans {
+            let gpu_spans = diffs
+                .iter()
+                .find(|(cid, _)| *cid == rec.content_id)
+                .map_or_else(Vec::new, |(_, s)| s.clone());
+            if !gpu_spans.is_empty() || !rec.pending_overlays.is_empty() {
+                for (_, data) in &gpu_spans {
                     wb_bytes = wb_bytes.saturating_add(data.len() as u64);
                 }
+                let spans = merge_pending_overlays(gpu_spans, &rec.pending_overlays);
                 self.ssbo_content_cache
-                    .apply_gpu_writeback_spans(rec.entry_base, spans, bus)?;
+                    .apply_gpu_writeback_spans(rec.entry_base, &spans, bus)?;
             } else {
                 self.ssbo_content_cache.clear_entry_gpu_dirty(rec.entry_base);
             }
@@ -12428,6 +12636,19 @@ impl Default for SsboContentCache {
 }
 
 impl SsboContentCache {
+    pub(crate) fn flush_pending_cpu_overlays_for(&mut self, content_id: u64) {
+        if !self.dirty_ssbos.has_pending_overlays() {
+            return;
+        }
+        let patches = self.dirty_ssbos.take_overlays_for(content_id);
+        if !patches.is_empty() {
+            self.pending_updates.push(ResidentSsboUpdate::Patch {
+                content_id,
+                patches,
+            });
+        }
+    }
+
     pub(crate) fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         std::mem::take(&mut self.pending_updates)
     }
@@ -12478,7 +12699,9 @@ impl SsboContentCache {
         let dirty_end = dirty_off.saturating_add(dirty_len);
         if rel_off >= dirty_off && rel_end <= dirty_end {
             entry.last_used = seq;
-            return Some((content_id, rel_off));
+            let cid = entry.content_id;
+            self.flush_pending_cpu_overlays_for(cid);
+            return Some((cid, rel_off));
         }
         let cur_reg = bus
             .region_write_epoch_for_gpu_range(
@@ -12488,7 +12711,9 @@ impl SsboContentCache {
             .or_else(|| bus.global_write_epoch())?;
         if cur_reg == entry.write_epoch {
             entry.last_used = seq;
-            return Some((content_id, rel_off));
+            let cid = entry.content_id;
+            self.flush_pending_cpu_overlays_for(cid);
+            return Some((cid, rel_off));
         }
         if entry.page_stamps.is_empty() {
             return None;
@@ -12523,7 +12748,9 @@ impl SsboContentCache {
             && range_has_no_dirty_page(entry_base.saturating_add(dirty_end), suf_len, bus)
         {
             entry.last_used = seq;
-            return Some((content_id, rel_off));
+            let cid = entry.content_id;
+            self.flush_pending_cpu_overlays_for(cid);
+            return Some((cid, rel_off));
         }
         None
     }
@@ -12695,12 +12922,17 @@ impl SsboContentCache {
             if entry.gpu_dirty && bus.gmmu_mapping_generation() == Some(entry.gmmu_mapping_gen) {
                 // Latest bytes live on the GPU from a deferred compute write:
                 // bind the live resident `VkBuffer` directly with zero landing or RAM refresh!
+                // Drain any pending CPU overlays into a GPU buffer patch before this bind executes.
                 entry.last_used = seq;
+                let cid = entry.content_id;
+                let ssbo_bytes = entry.to_ssbo_bytes(rel_off, avail_len);
+                let cap_hit = entry.cap_hit;
                 self.hits = self.hits.saturating_add(1);
                 if let Some(p) = perf {
                     p.ssbo_ro_hits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok((entry.to_ssbo_bytes(rel_off, avail_len), entry.cap_hit));
+                self.flush_pending_cpu_overlays_for(cid);
+                return Ok((ssbo_bytes, cap_hit));
             }
             let base = GpuVAddr::new(entry_base);
             let entry_len_u64 = u64::try_from(entry.byte_len).unwrap_or(u64::MAX);

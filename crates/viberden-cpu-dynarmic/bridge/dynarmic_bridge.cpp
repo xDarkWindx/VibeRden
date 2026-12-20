@@ -102,7 +102,7 @@ void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config
                 MEMORY_BASIC_INFORMATION mbi{};
                 if (VirtualQuery(reinterpret_cast<LPCVOID>(fault_addr), &mbi, sizeof(mbi)) != 0) {
                     if (mbi.State == MEM_COMMIT &&
-                        (mbi.Protect & (PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
+                        (mbi.Protect & (PAGE_NOACCESS | PAGE_READONLY | PAGE_EXECUTE_READ | PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0) {
                         return false;
                     }
                 }

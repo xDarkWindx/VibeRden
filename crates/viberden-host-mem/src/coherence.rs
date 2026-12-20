@@ -503,6 +503,19 @@ pub trait ProducerLander {
     /// Always called **strictly outside** `SessionCoherenceGate` and `PhysicalExclusiveMonitor`.
     fn wait_and_land(&self, req: LandRequest) -> Result<LandOutcome, CoherenceFaultKind>;
 
+    /// Attempts to record exact CPU write overlays for active GPU-producer physical ranges
+    /// without waiting for or landing the GPU producer (`producer_cpu_write=overlay`, §7.2 rule 2).
+    ///
+    /// Returns `Ok(true)` iff every byte of every `(paddr, slice)` range is covered by a producer
+    /// supporting overlays (e.g., dirty resident SSBOs with no overlapping dirty resident image).
+    /// Implementations must never block on the GPU worker or re-enter `HostMemory`.
+    fn try_overlay_cpu_writes(
+        &self,
+        _writes: &[(GuestPAddr, &[u8])],
+    ) -> Result<bool, CoherenceFaultKind> {
+        Ok(false)
+    }
+
     /// Verification oracle hook for `ReadTrapMode::Verify` (invoked outside `SessionCoherenceGate`
     /// per mapped physical segment).
     fn verify_shadow_read(

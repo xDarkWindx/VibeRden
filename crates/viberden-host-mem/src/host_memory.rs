@@ -1036,6 +1036,11 @@ pub struct HostMemory<T, L> {
     fastmem_cb_unmapped: AtomicU64,
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
+    producer_cpu_write_overlay: AtomicBool,
+    producer_write_lands: AtomicU64,
+    producer_read_lands: AtomicU64,
+    producer_overlay_hits: AtomicU64,
+    producer_overlay_fallbacks: AtomicU64,
     /// Global monotonic write-epoch bumped whenever CPU/HLE/fastmem-disarm writes to guest
     /// physical memory or disarms an `Armed` page (`Lote 3B`).
     pub write_epoch: AtomicU64,
@@ -1195,6 +1200,11 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_unmapped: AtomicU64::new(0),
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
+            producer_cpu_write_overlay: AtomicBool::new(false),
+            producer_write_lands: AtomicU64::new(0),
+            producer_read_lands: AtomicU64::new(0),
+            producer_overlay_hits: AtomicU64::new(0),
+            producer_overlay_fallbacks: AtomicU64::new(0),
             write_epoch: AtomicU64::new(0),
             region_write_epochs,
         })
@@ -1228,6 +1238,23 @@ impl<T, L> HostMemory<T, L> {
             FastmemAccessCause::Marked => &self.fastmem_cb_marked,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Enables or disables the relaxed CPU-write overlay path over live GPU `Producer` pages.
+    pub fn set_producer_cpu_write_overlay(&self, enabled: bool) {
+        self.producer_cpu_write_overlay
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Returns `(read_lands, write_lands, overlay_hits, overlay_fallbacks)`.
+    #[must_use]
+    pub fn producer_access_diag(&self) -> (u64, u64, u64, u64) {
+        (
+            self.producer_read_lands.load(Ordering::Relaxed),
+            self.producer_write_lands.load(Ordering::Relaxed),
+            self.producer_overlay_hits.load(Ordering::Relaxed),
+            self.producer_overlay_fallbacks.load(Ordering::Relaxed),
+        )
     }
 
     /// Returns the optional [`FastmemArena`] attached for OS protection-table mirroring
@@ -2875,6 +2902,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             };
             if let Some(req) = land_req {
                 drop(state);
+                self.producer_read_lands.fetch_add(1, Ordering::Relaxed);
                 self.wait_and_land_outside_gate(req, &mut retries)
                     .map_err(|err| Self::map_land_err(addr, len, err))?;
                 continue;
@@ -2977,9 +3005,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         len: ByteLen,
         writer: WriterId,
         require_write_perm: bool,
+        overlay_bytes: Option<&[u8]>,
         segments: &mut Vec<GuestMappedSegment>,
-    ) -> Result<std::sync::MutexGuard<'a, CoherenceState>, GuestAccessError> {
+    ) -> Result<(std::sync::MutexGuard<'a, CoherenceState>, bool), GuestAccessError> {
         let mut retries: u32 = 0;
+        let overlay_enabled = overlay_bytes.is_some()
+            && self.producer_cpu_write_overlay.load(Ordering::Acquire);
         for _attempt in 0..=self.max_land_revalidation_retries {
             let state = self
                 .lock_gate()
@@ -2988,6 +3019,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.validate_segments(addr, len, segments, false, require_write_perm, false)?;
 
             let mut land_req = None;
+            let mut has_landing = false;
             for seg in segments.iter() {
                 let Some((start_page, end_page)) = page_span_for_range(seg.paddr, seg.len) else {
                     return Err(fault(addr, len, CoherenceFaultKind::Other));
@@ -2995,16 +3027,29 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 if let Some(req) = scan_write_producers(&state.ledger, start_page, end_page)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?
                 {
+                    if overlay_enabled {
+                        let snap = state
+                            .ledger
+                            .page_snapshot(req.page)
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+                        if !matches!(snap.protection_state, PageProtectionState::Producer) {
+                            has_landing = true;
+                        }
+                    }
                     land_req = Some(req);
                     break;
                 }
             }
-            if let Some(req) = land_req {
+            if let Some(req) = land_req
+                && (!overlay_enabled || has_landing)
+            {
                 drop(state);
+                self.producer_write_lands.fetch_add(1, Ordering::Relaxed);
                 self.wait_and_land_outside_gate(req, &mut retries)
                     .map_err(|err| Self::map_land_err(addr, len, err))?;
                 continue;
             }
+            let use_overlay = land_req.is_some();
 
             let seg_count = segments.len();
             let seg_count_u64 = u64::try_from(seg_count)
@@ -3034,7 +3079,71 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 prevalidate_ledger_range(&state.ledger, seg.paddr, seg.len)
                     .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
             }
-            return Ok(state);
+            if use_overlay && let Some(src) = overlay_bytes {
+                // Collect only slices residing on live `Producer` pages; reject if any
+                // overlapping page transitioned to `Landing` or the lander cannot overlay.
+                let mut producer_slices: Vec<(GuestPAddr, &[u8])> = Vec::new();
+                let mut offset = 0_usize;
+                let mut reject_overlay = false;
+                for &seg in segments.iter() {
+                    let range = next_segment_range(&mut offset, seg, addr, len)?;
+                    let seg_bytes = src
+                        .get(range)
+                        .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                    let mut seg_off = 0_usize;
+                    let mut cur_pa = seg.paddr.get();
+                    let seg_end = cur_pa.saturating_add(seg.len.get());
+                    while cur_pa < seg_end {
+                        let page_end = (cur_pa & !GUEST_PAGE_MASK)
+                            .saturating_add(GUEST_PAGE_SIZE)
+                            .min(seg_end);
+                        let chunk_len = usize::try_from(page_end.saturating_sub(cur_pa))
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                        let snap = state
+                            .ledger
+                            .page_snapshot(PageIndex::new(cur_pa / GUEST_PAGE_SIZE))
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+                        match snap.protection_state {
+                            PageProtectionState::Producer => {
+                                if let Some(slice) = seg_bytes.get(seg_off..seg_off + chunk_len) {
+                                    producer_slices.push((GuestPAddr::new(cur_pa), slice));
+                                }
+                            }
+                            PageProtectionState::Landing(_) => {
+                                reject_overlay = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                        cur_pa = page_end;
+                        seg_off = seg_off.saturating_add(chunk_len);
+                    }
+                    if reject_overlay {
+                        break;
+                    }
+                }
+                let overlaid = !reject_overlay
+                    && !producer_slices.is_empty()
+                    && self
+                        .lander
+                        .try_overlay_cpu_writes(&producer_slices)
+                        .map_err(|kind| fault(addr, len, kind))?;
+                if overlaid {
+                    self.producer_overlay_hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok((state, true));
+                }
+                self.producer_overlay_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                let Some(req) = land_req else {
+                    return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+                };
+                drop(state);
+                self.producer_write_lands.fetch_add(1, Ordering::Relaxed);
+                self.wait_and_land_outside_gate(req, &mut retries)
+                    .map_err(|err| Self::map_land_err(addr, len, err))?;
+                continue;
+            }
+            return Ok((state, false));
         }
         self.max_revalidation_retries_exceeded
             .fetch_add(1, Ordering::Relaxed);
@@ -3065,9 +3174,28 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.shutdown_rejected_ops.fetch_add(1, Ordering::Relaxed);
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
-        let mut state =
-            self.prepare_write_phase1(addr, len, writer, require_write_perm, segments)?;
-        self.commit_write_segments(&mut state, addr, len, writer, payload, write_kind, segments)
+        let overlay_bytes = match payload {
+            WritePayload::Bytes(src) => Some(src),
+            WritePayload::Zero => None,
+        };
+        let (mut state, overlaid) = self.prepare_write_phase1(
+            addr,
+            len,
+            writer,
+            require_write_perm,
+            overlay_bytes,
+            segments,
+        )?;
+        self.commit_write_segments(
+            &mut state,
+            addr,
+            len,
+            writer,
+            payload,
+            write_kind,
+            overlaid,
+            segments,
+        )
     }
 
     #[expect(
@@ -3082,6 +3210,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         writer: WriterId,
         payload: WritePayload<'_>,
         write_kind: EmulatorWriteKind,
+        overlaid: bool,
         segments: &[GuestMappedSegment],
     ) -> Result<(), GuestAccessError> {
         for &seg in segments {
@@ -3118,17 +3247,25 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             let cleared_pages = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(seg.paddr, seg.len);
-            let outcome = state
-                .ledger
-                .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
-                .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
-            let CpuWriteOutcome::Applied {
-                latest_content_epoch,
-                protection_batch,
-                ..
-            } = outcome
-            else {
-                return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+            let (latest_content_epoch, protection_batch) = if overlaid {
+                state
+                    .ledger
+                    .record_producer_overlay_write(seg.paddr, seg.len, frame_id)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?
+            } else {
+                let outcome = state
+                    .ledger
+                    .record_guest_ram_write(seg.paddr, seg.len, write_kind, frame_id)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::LedgerError))?;
+                let CpuWriteOutcome::Applied {
+                    latest_content_epoch,
+                    protection_batch,
+                    ..
+                } = outcome
+                else {
+                    return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
+                };
+                (latest_content_epoch, protection_batch)
             };
             if !protection_batch.is_empty()
                 && let Some(binding) = &self.fastmem
@@ -3178,7 +3315,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             return Err(fault(addr, len, CoherenceFaultKind::Other));
         };
 
-        let mut state = self.prepare_write_phase1(addr, len, writer, true, segments)?;
+        let (mut state, _) = self.prepare_write_phase1(addr, len, writer, true, None, segments)?;
         let (committed, cleared_pages) =
             self.exclusive_monitor
                 .commit_segments_with_lock(core_id, segments, || {

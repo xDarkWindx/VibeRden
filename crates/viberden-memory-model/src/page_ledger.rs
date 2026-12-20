@@ -2455,6 +2455,38 @@ impl PageLedger {
         })
     }
 
+    /// Records a CPU write overlay on a range that may contain active `Producer` pages
+    /// (`producer_cpu_write=overlay`, `docs/architecture.md` §7.2 rule 2).
+    ///
+    /// Advances `ContentEpoch` and leaves `Producer`/`Landing` pages armed as `NoAccess`; any
+    /// co-located non-producer `Armed` pages transition normally to `Quiet`.
+    pub fn record_producer_overlay_write(
+        &mut self,
+        paddr: GuestPAddr,
+        len: ByteLen,
+        frame_id: Option<FrameId>,
+    ) -> Result<(ContentEpoch, ProtectionBatch), PageLedgerError> {
+        let (start_page, end_page) = self.validate_byte_range(paddr, len)?;
+        let next_epoch = self.content_epoch_clock.advance()?;
+        let rewatch = self.rewatch;
+        for idx in start_page.get()..end_page.get() {
+            let page = PageIndex::new(idx);
+            let mut promoted = false;
+            if let Some(rec) = self.ensure_record_mut(page) {
+                rec.content_epoch = next_epoch;
+                if !rec.protection_state.is_producer_or_landing() {
+                    promoted = rec.record_cpu_write(rewatch, frame_id);
+                }
+            }
+            if promoted {
+                self.counters.volatile_promotions =
+                    self.counters.volatile_promotions.saturating_add(1);
+            }
+        }
+        let protection_batch = self.recompute_host_page_range(start_page, end_page);
+        Ok((next_epoch, protection_batch))
+    }
+
     /// Stamps `new_epoch` across `[paddr, paddr + len)` monotonically when GMMU/SMMU mappings change.
     pub fn record_mapping_change(
         &mut self,

@@ -100,7 +100,8 @@ use viberden_memory_model::{
     PageRewatchConfig, ReadTrapMode,
 };
 use viberden_policy::{
-    GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem, PolicySet,
+    GpuResidencyMode, MemoryLayoutMode, PageRewatchMode, PolicyId, PolicyOrigin, PolicyProblem,
+    PolicySet, ProducerCpuWriteMode,
 };
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
@@ -432,6 +433,29 @@ impl ProducerLander for DynamicGpuProducerLander {
             return Err(CoherenceFaultKind::ReadbackFailed);
         };
         cb(req)
+    }
+
+    fn try_overlay_cpu_writes(
+        &self,
+        writes: &[(GuestPAddr, &[u8])],
+    ) -> Result<bool, CoherenceFaultKind> {
+        let handle = self
+            .land_handle
+            .lock()
+            .map_err(|_| CoherenceFaultKind::ReadbackFailed)?
+            .clone();
+        let Some(handle) = handle else {
+            return Ok(false);
+        };
+        if writes.len() <= 8 {
+            let mut raw = [(0u64, &[][..]); 8];
+            for (slot, &(pa, bytes)) in raw.iter_mut().zip(writes.iter()) {
+                *slot = (pa.get(), bytes);
+            }
+            return Ok(handle.try_overlay_cpu_writes(&raw[..writes.len()]));
+        }
+        let raw: Vec<(u64, &[u8])> = writes.iter().map(|&(pa, bytes)| (pa.get(), bytes)).collect();
+        Ok(handle.try_overlay_cpu_writes(&raw))
     }
 }
 
@@ -1054,14 +1078,22 @@ fn create_host_memory(dram_bytes: u64) -> Result<CliHostMemory, String> {
 
 /// Allocates a shared-physical [`CliHostMemory`] paired with a 39-bit [`FastmemArena`] for
 /// single-CPU `--cpu dynarmic` (`Exact`) execution (`Wave 5B`).
-#[cfg(feature = "dynarmic")]
+#[cfg(all(test, feature = "dynarmic"))]
 fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, String> {
+    create_host_memory_with_fastmem_and_rewatch(dram_bytes, PageRewatchConfig::Always)
+}
+
+#[cfg(feature = "dynarmic")]
+fn create_host_memory_with_fastmem_and_rewatch(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
     let config = HostMemoryConfig {
         dram_bytes: ByteLen::new(dram_bytes),
         host_page_size,
-        rewatch: PageRewatchConfig::Always,
+        rewatch,
         read_trap_mode: ReadTrapMode::Owner,
         write_log_max_writers: WRITE_LOG_MAX_WRITERS,
         write_log_capacity_per_writer: WRITE_LOG_CAPACITY_PER_WRITER,
@@ -2952,8 +2984,11 @@ impl CliMaxwellGpuBackend {
         );
         let land_handle = (policies.gpu_residency_mode() != GpuResidencyMode::Exact)
             .then(|| sink_3d.land_handle());
+        let overlay_enabled =
+            policies.producer_cpu_write_mode() == ProducerCpuWriteMode::Overlay;
         if let Some(ref handle) = land_handle {
             for host in &hosts {
+                host.set_producer_cpu_write_overlay(overlay_enabled);
                 host.lander()
                     .attach_land_handle(handle.clone(), Arc::downgrade(host));
             }
@@ -4762,7 +4797,14 @@ fn create_dynarmic_base_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     mode: CoreExecutionMode,
 ) -> Result<DynarmicA64<E>, String> {
-    create_dynarmic_base_core_opt_fastmem(platform_facts, mode, None, GpuResidencyMode::Exact)
+    create_dynarmic_base_core_opt_fastmem(
+        platform_facts,
+        mode,
+        None,
+        GpuResidencyMode::Exact,
+        viberden_policy::FastmemFaultSiteMode::Recompile,
+        true,
+    )
 }
 
 #[cfg(feature = "dynarmic")]
@@ -4771,6 +4813,8 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
     mode: CoreExecutionMode,
     fastmem_arena: Option<Arc<FastmemArena>>,
     gpu_residency_mode: GpuResidencyMode,
+    fault_site_policy: viberden_policy::FastmemFaultSiteMode,
+    fault_site_is_default: bool,
 ) -> Result<DynarmicA64<E>, String> {
     let image = process_image_registry()
         .load_from_path(DynarmicImageKind::Base, base_library_path())
@@ -4799,10 +4843,18 @@ fn create_dynarmic_base_core_opt_fastmem<E: CpuEnv>(
         check_halt_on_memory_access: 1,
         detect_misaligned_vaddr: 0,
         fastmem_fault_site_mode: if fastmem_arena.is_some() {
-            if gpu_residency_mode == GpuResidencyMode::Exact {
-                FastmemFaultSiteMode::Recompile as u8
-            } else {
-                FastmemFaultSiteMode::ByCause as u8
+            match fault_site_policy {
+                viberden_policy::FastmemFaultSiteMode::Keep => FastmemFaultSiteMode::Keep as u8,
+                viberden_policy::FastmemFaultSiteMode::ByCause => {
+                    FastmemFaultSiteMode::ByCause as u8
+                }
+                viberden_policy::FastmemFaultSiteMode::Recompile => {
+                    if fault_site_is_default && gpu_residency_mode != GpuResidencyMode::Exact {
+                        FastmemFaultSiteMode::ByCause as u8
+                    } else {
+                        FastmemFaultSiteMode::Recompile as u8
+                    }
+                }
             }
         } else {
             0
@@ -7470,18 +7522,22 @@ where
 #[cfg(feature = "dynarmic")]
 fn run_with_single_host_fastmem<T, F>(
     dram_bytes: u64,
+    rewatch: PageRewatchConfig,
     f: F,
-) -> Result<(T, FastmemSessionDiag), String>
+) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
-    let host = Arc::new(create_host_memory_with_fastmem(dram_bytes)?);
+    let host = Arc::new(create_host_memory_with_fastmem_and_rewatch(
+        dram_bytes, rewatch,
+    )?);
     let run_result = f(&host);
     let counters = host.counters();
     let fastmem_diag = FastmemSessionDiag::from_counters(&counters);
+    let producer_diag = host.producer_access_diag();
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
-        (Ok(value), Ok(())) => Ok((value, fastmem_diag)),
+        (Ok(value), Ok(())) => Ok((value, fastmem_diag, producer_diag)),
         (Err(err), _) => Err(err),
         (Ok(_), Err(td)) => Err(td),
     }
@@ -8908,6 +8964,34 @@ const fn stop_exit_marker(reason: StopReason) -> ExitMarker {
     }
 }
 
+fn merge_policy_layer(
+    dst: &mut Vec<(String, String)>,
+    raw: &str,
+    label: &str,
+) -> Result<(), String> {
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!("{label}: entry `{trimmed}` missing `=`"));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("{label}: empty key or mode in `{trimmed}`"));
+        }
+        if let Some((_, existing)) = dst.iter_mut().find(|(ek, _)| ek == key) {
+            existing.clear();
+            existing.push_str(val);
+        } else {
+            dst.push((key.to_owned(), val.to_owned()));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_run_config(
     args: &RunArgs,
     env_result: Result<Option<String>, PolicyProblem>,
@@ -8918,10 +9002,40 @@ pub(crate) fn resolve_run_config(
         return Err(format!("VIBERDEN_POLICY: {problem}"));
     }
 
-    let env_cpu_sel = env_res.effective.selection(PolicyId::CpuBackend);
-    let mut combined_overrides: Vec<String> = Vec::new();
+    let mut merged: Vec<(String, String)> = Vec::new();
+    if let Some(crate::args::PerfPreset::Fast) = args.log.perf_preset {
+        merge_policy_layer(
+            &mut merged,
+            "gpu_residency=resident,producer_cpu_write=overlay,readback_eager=history,fastmem_fault_site=keep,page_rewatch=learned",
+            "--perf-preset",
+        )?;
+    }
     if let Some(existing) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        combined_overrides.push(existing.to_owned());
+        merge_policy_layer(&mut merged, existing, "VIBERDEN_POLICY")?;
+    }
+    if let Some(cli_pol) = args.log.policy.as_deref() {
+        let cli_res = PolicySet::resolve(&[], Some(cli_pol));
+        if let Some(problem) = cli_res.problems.first() {
+            return Err(format!("--policy: {problem}"));
+        }
+        merge_policy_layer(&mut merged, cli_pol, "--policy")?;
+    }
+    let merged_str = (!merged.is_empty()).then(|| {
+        merged
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let base_res = PolicySet::resolve(&[], merged_str.as_deref());
+    if let Some(problem) = base_res.problems.first() {
+        return Err(format!("VIBERDEN_POLICY: {problem}"));
+    }
+
+    let env_cpu_sel = base_res.effective.selection(PolicyId::CpuBackend);
+    let mut combined_overrides: Vec<String> = Vec::new();
+    if let Some(ref existing) = merged_str {
+        combined_overrides.push(existing.clone());
     }
     let cpu = if let Some(cli_cpu) = args.cpu {
         let cli_mode = cpu_backend_to_policy_mode(cli_cpu);
@@ -8941,7 +9055,7 @@ pub(crate) fn resolve_run_config(
     };
     if args.log.present_filter_explicit {
         let cli_filter = args.log.display.present_filter.to_string();
-        let env_filter_sel = env_res.effective.selection(PolicyId::PresentFilter);
+        let env_filter_sel = base_res.effective.selection(PolicyId::PresentFilter);
         if env_filter_sel.origin == PolicyOrigin::EnvOrCli
             && env_filter_sel.mode.name != cli_filter.as_str()
         {
@@ -8955,7 +9069,7 @@ pub(crate) fn resolve_run_config(
         }
     }
     let policies = if combined_overrides.is_empty() {
-        env_res.effective
+        base_res.effective
     } else {
         let joined = combined_overrides.join(",");
         let cli_res = PolicySet::resolve(&[], Some(&joined));
@@ -8982,7 +9096,13 @@ pub(crate) fn resolve_run_config(
                     selected == default
                 }
             }
-            PolicyId::MemoryLayout | PolicyId::DepthD24EarlyZ | PolicyId::GpuResidency => true,
+            PolicyId::MemoryLayout
+            | PolicyId::DepthD24EarlyZ
+            | PolicyId::GpuResidency
+            | PolicyId::ProducerCpuWrite
+            | PolicyId::ReadbackEager
+            | PolicyId::FastmemFaultSite
+            | PolicyId::PageRewatch => true,
             _ => selected == default,
         };
         if !supported {
@@ -11967,6 +12087,7 @@ struct GuestBackendRunOutput {
     service_diag: ServiceDiagnostics,
     verify_ok: bool,
     fastmem_diag: Option<FastmemSessionDiag>,
+    producer_access_diag: Option<(u64, u64, u64, u64)>,
 }
 
 fn execute_run_guest_backend_a32(
@@ -12012,6 +12133,7 @@ fn execute_run_guest_backend_a32(
             service_diag: s,
             verify_ok: false,
             fastmem_diag: None,
+            producer_access_diag: None,
         })
         .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
@@ -12039,6 +12161,7 @@ fn execute_run_guest_backend_a32(
                     service_diag: s,
                     verify_ok: false,
                     fastmem_diag: None,
+                    producer_access_diag: None,
                 })
                 .map_err(|e| (e, 0))
             }
@@ -12111,12 +12234,20 @@ fn execute_run_guest_backend(
             service_diag: s,
             verify_ok: false,
             fastmem_diag: None,
+            producer_access_diag: None,
         })
         .map_err(|e| (e, 0)),
         CpuBackend::Dynarmic => {
             #[cfg(feature = "dynarmic")]
             {
-                run_with_single_host_fastmem(dram_bytes, |host| {
+                let rewatch = match resolved.policies.page_rewatch_mode() {
+                    PageRewatchMode::Always => PageRewatchConfig::Always,
+                    PageRewatchMode::Learned => PageRewatchConfig::Learned {
+                        promote_after_consecutive_frames: 3,
+                        demote_after_quiet_frames: 16,
+                    },
+                };
+                run_with_single_host_fastmem(dram_bytes, rewatch, |host| {
                     let arena = host.fastmem_arena().cloned();
                     execute_single_cpu_on_host_with_resources(
                         host,
@@ -12138,17 +12269,33 @@ fn execute_run_guest_backend(
                             } else {
                                 CoreExecutionMode::Fast
                             };
-                            create_dynarmic_base_core_opt_fastmem(facts, mode, arena, residency)
+                            let fault_site_policy = resolved.policies.fastmem_fault_site_mode();
+                            let fault_site_is_default = resolved
+                                .policies
+                                .selection(PolicyId::FastmemFaultSite)
+                                .origin
+                                == PolicyOrigin::Default;
+                            create_dynarmic_base_core_opt_fastmem(
+                                facts,
+                                mode,
+                                arena,
+                                residency,
+                                fault_site_policy,
+                                fault_site_is_default,
+                            )
                         },
                     )
                 })
-                .map(|((r, g, s), fastmem_diag)| GuestBackendRunOutput {
-                    report: r,
-                    gpu_exec_diag: g,
-                    service_diag: s,
-                    verify_ok: false,
-                    fastmem_diag: Some(fastmem_diag),
-                })
+                .map(
+                    |((r, g, s), fastmem_diag, producer_access_diag)| GuestBackendRunOutput {
+                        report: r,
+                        gpu_exec_diag: g,
+                        service_diag: s,
+                        verify_ok: false,
+                        fastmem_diag: Some(fastmem_diag),
+                        producer_access_diag: Some(producer_access_diag),
+                    },
+                )
                 .map_err(|e| (e, 0))
             }
             #[cfg(not(feature = "dynarmic"))]
@@ -12191,6 +12338,7 @@ fn execute_run_guest_backend(
                             service_diag,
                             verify_ok: true,
                             fastmem_diag: None,
+                            producer_access_diag: None,
                         })
                     }
                     Ok((VerifyOutcome::Diverged(div), _, _)) => {
@@ -12462,6 +12610,7 @@ fn run_guest_image_with_meta(
         service_diag,
         verify_ok,
         fastmem_diag,
+        producer_access_diag,
     } = match exec_result {
         Ok(ok) => ok,
         Err((err, verify_mismatches)) => {
@@ -12506,6 +12655,7 @@ fn run_guest_image_with_meta(
         romfs_diag.as_ref(),
         &service_diag,
         fastmem_diag.as_ref(),
+        producer_access_diag,
         live_input_summary.as_ref(),
         swapchain_summary.as_ref().map(|(s, d)| (s, *d)),
         meta,
@@ -12543,6 +12693,7 @@ fn format_final_run_output(
     romfs_diag: Option<&CliRomFsDiagnostics>,
     service_diag: &ServiceDiagnostics,
     fastmem_diag: Option<&FastmemSessionDiag>,
+    producer_access_diag: Option<(u64, u64, u64, u64)>,
     live_input_summary: Option<&Arc<Mutex<LiveInputHub>>>,
     swapchain_summary: Option<(&viberden_gpu_vk::SwapchainPresentStats, u64)>,
     meta: RunSessionMeta,
@@ -12577,6 +12728,12 @@ fn format_final_run_output(
         text.push_str(&format_ipc_diag_summary_line(&report.ipc_diag));
         if let Some(fm) = fastmem_diag {
             text.push_str(&format_fastmem_diag_summary_line(fm));
+        }
+        if let Some((rl, wl, oh, of)) = producer_access_diag {
+            let _ = writeln!(
+                text,
+                "producer_access_diag: read_lands={rl} write_lands={wl} overlay_hits={oh} overlay_fallbacks={of}"
+            );
         }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
         if let Some(nand_dir) = args.log.nand_dir.as_deref() {

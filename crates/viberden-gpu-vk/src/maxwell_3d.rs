@@ -7574,7 +7574,7 @@ struct FusedTexUpload {
     aspect: vk::ImageAspectFlags,
     mip_levels: u32,
     array_layers: u32,
-    mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
 }
 
 struct FusedReadbackPlan {
@@ -9508,7 +9508,7 @@ impl Maxwell3dVkSession {
                 array_layers,
                 mip_levels: 1,
                 swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-                mip_regions: vec![Maxwell3dMipCopyRegion {
+                mip_regions: Arc::from([Maxwell3dMipCopyRegion {
                     mip_level: 0,
                     width: 1,
                     height: 1,
@@ -9516,7 +9516,7 @@ impl Maxwell3dVkSession {
                     buffer_offset: 0,
                     buffer_row_length: 0,
                     buffer_image_height: 0,
-                }],
+                }]),
                 data: &data,
                 sampler: Maxwell3dSamplerConfig::default(),
             };
@@ -18430,9 +18430,8 @@ impl Maxwell3dVkSession {
                 } else {
                     None
                 };
-                let mut mip_regions = tex.mip_regions.clone();
-                if mip_regions.is_empty() && staging_pair.is_some() {
-                    mip_regions.push(Maxwell3dMipCopyRegion {
+                let mip_regions = if tex.mip_regions.is_empty() && staging_pair.is_some() {
+                    Arc::from([Maxwell3dMipCopyRegion {
                         mip_level: 0,
                         width: tex.width,
                         height: tex.height,
@@ -18440,8 +18439,10 @@ impl Maxwell3dVkSession {
                         buffer_offset: 0,
                         buffer_row_length: 0,
                         buffer_image_height: 0,
-                    });
-                }
+                    }])
+                } else {
+                    Arc::clone(&tex.mip_regions)
+                };
                 cp_static_tex_uploads.push(FusedTexUpload {
                     image: vk_img,
                     staging: staging_pair,
@@ -26505,7 +26506,7 @@ mod tests {
         lim.sampler_mirror_clamp_to_edge = true;
         // validate_texture_upload checks every precondition and BC / CubeArray / MirrorClampToEdge / 2DMs gates.
         let px = [0u8; 4];
-        let reg = vec![Maxwell3dMipCopyRegion {
+        let reg: Arc<[Maxwell3dMipCopyRegion]> = Arc::from([Maxwell3dMipCopyRegion {
             mip_level: 0,
             width: 1,
             height: 1,
@@ -26513,7 +26514,7 @@ mod tests {
             buffer_offset: 0,
             buffer_row_length: 0,
             buffer_image_height: 0,
-        }];
+        }]);
         let base_up = Maxwell3dTextureUpload {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
@@ -26540,7 +26541,7 @@ mod tests {
             |u| u.array_layers = 0,
             |u| u.mip_levels = 0,
             |u| u.data = &[],
-            |u| u.mip_regions.clear(),
+            |u| u.mip_regions = Arc::from([]),
         ];
         for mutate in bad_muts {
             let mut u = Maxwell3dTextureUpload {
@@ -28049,7 +28050,7 @@ mod tests {
             array_layers: 1,
             mip_levels,
             swizzle,
-            mip_regions,
+            mip_regions: Arc::from(mip_regions),
             sampler,
             data,
         }
@@ -29818,7 +29819,7 @@ mod tests {
             array_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: vec![crate::maxwell_3d_state::Maxwell3dMipCopyRegion {
+            mip_regions: Arc::from([crate::maxwell_3d_state::Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: 1,
                 height: 1,
@@ -29826,7 +29827,7 @@ mod tests {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-            }],
+            }]),
             data: &[0u8; 4],
             sampler: Maxwell3dSamplerConfig::default(),
         };
@@ -31495,7 +31496,7 @@ mod tests {
             array_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: vec![Maxwell3dMipCopyRegion {
+            mip_regions: Arc::from([Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: 2,
                 height: 2,
@@ -31503,7 +31504,7 @@ mod tests {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-            }],
+            }]),
             data: &pixels,
             sampler: Maxwell3dSamplerConfig::default(),
         };
@@ -31720,7 +31721,7 @@ mod tests {
             array_layers: 1,
             mip_levels: 1,
             swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
-            mip_regions: vec![Maxwell3dMipCopyRegion {
+            mip_regions: Arc::from([Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: 2,
                 height: 2,
@@ -31728,7 +31729,7 @@ mod tests {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-            }],
+            }]),
             data: &tex_pixels,
             sampler: Maxwell3dSamplerConfig::default(),
         };
@@ -31964,7 +31965,7 @@ mod tests {
                 vk::ComponentSwizzle::B,
                 vk::ComponentSwizzle::A,
             ],
-            mip_regions: vec![Maxwell3dMipCopyRegion {
+            mip_regions: Arc::from([Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: 2,
                 height: 2,
@@ -31972,7 +31973,7 @@ mod tests {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-            }],
+            }]),
             data: &tex_pixels,
             sampler: Maxwell3dSamplerConfig::default(),
         };
@@ -32068,7 +32069,7 @@ mod tests {
                 vk::ComponentSwizzle::B,
                 vk::ComponentSwizzle::A,
             ],
-            mip_regions: vec![Maxwell3dMipCopyRegion {
+            mip_regions: Arc::from([Maxwell3dMipCopyRegion {
                 mip_level: 0,
                 width: 2,
                 height: 2,
@@ -32076,7 +32077,7 @@ mod tests {
                 buffer_offset: 0,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
-            }],
+            }]),
             data: &tex_pixels,
             sampler: Maxwell3dSamplerConfig::default(),
         };

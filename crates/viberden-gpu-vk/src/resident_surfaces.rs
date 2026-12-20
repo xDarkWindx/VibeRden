@@ -302,6 +302,7 @@ pub(crate) fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
 /// go ahead without a round trip to the worker.
 #[derive(Debug, Default)]
 pub(crate) struct DirtySurfaceIndex {
+    generation: AtomicU64,
     count: AtomicU64,
     min_start: AtomicU64,
     max_end: AtomicU64,
@@ -330,6 +331,11 @@ impl DirtySurfaceIndex {
         self.min_start.store(min_s, Ordering::Release);
         self.max_end.store(max_e, Ordering::Release);
         self.count.store(count, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn count(&self) -> u64 {

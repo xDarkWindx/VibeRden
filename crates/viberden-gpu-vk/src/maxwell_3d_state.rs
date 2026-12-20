@@ -799,7 +799,7 @@ pub struct Maxwell3dTextureUpload<'a> {
     pub array_layers: u32,
     pub mip_levels: u32,
     pub swizzle: [vk::ComponentSwizzle; 4],
-    pub mip_regions: Vec<Maxwell3dMipCopyRegion>,
+    pub mip_regions: std::sync::Arc<[Maxwell3dMipCopyRegion]>,
     pub data: &'a [u8],
     pub sampler: Maxwell3dSamplerConfig,
 }

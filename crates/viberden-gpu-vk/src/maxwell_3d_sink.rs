@@ -6043,6 +6043,15 @@ enum WorkerMsg {
         key: ResidentSurfaceKey,
         reply: SyncSender<Result<Option<ResidentSurfaceReadbackBytes>, VkBackendError>>,
     },
+    ReadbackResidentRgba8 {
+        phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        flip_v: bool,
+        force_opaque_alpha: bool,
+        reply: SyncSender<Result<Option<(u32, u32, Vec<u8>)>, VkBackendError>>,
+    },
     EvictResidentSurfaces {
         keys: Vec<ResidentSurfaceKey>,
         reply: SyncSender<u64>,
@@ -7252,6 +7261,32 @@ impl WorkerState {
                     Some(s) => s
                         .flush_pending_batch()
                         .and_then(|()| s.readback_resident_surface_by_key(&key)),
+                    None => Ok(None),
+                };
+                let _ = reply.send(res);
+            }
+            WorkerMsg::ReadbackResidentRgba8 {
+                phys_ranges,
+                width,
+                height,
+                crop,
+                flip_v,
+                force_opaque_alpha,
+                reply,
+            } => {
+                let res = match self.session.as_mut() {
+                    Some(s) => {
+                        let out = s.try_readback_resident_rgba8(
+                            &phys_ranges,
+                            width,
+                            height,
+                            crop,
+                            flip_v,
+                            force_opaque_alpha,
+                        );
+                        self.sync_resident_batch_flushes();
+                        out
+                    }
                     None => Ok(None),
                 };
                 let _ = reply.send(res);
@@ -8753,6 +8788,47 @@ impl VkMaxwell3dLandHandle {
     #[must_use]
     pub fn overlaps_dirty_phys_ranges(&self, phys_ranges: &[(u64, u64)]) -> bool {
         self.dirty_surfaces.overlaps(phys_ranges)
+    }
+
+    /// Non-destructively reads back a live resident Color RT matching `phys_ranges` directly
+    /// into linear `RGBA8888` pixels without clearing `dirty_on_gpu` or landing to guest RAM.
+    pub fn try_readback_resident_rgba8(
+        &self,
+        mut phys_ranges: Vec<(u64, u64)>,
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        flip_v: bool,
+        force_opaque_alpha: bool,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, VkBackendError> {
+        normalize_phys_ranges(&mut phys_ranges);
+        if phys_ranges.is_empty() || width == 0 || height == 0 {
+            return Ok(None);
+        }
+        let tx = {
+            let guard = self
+                .worker_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(None);
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::ReadbackResidentRgba8 {
+            phys_ranges,
+            width,
+            height,
+            crop,
+            flip_v,
+            force_opaque_alpha,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::RecorderStateViolation("vk_worker_disconnected"))?
     }
 
     /// Records a bus-initiated dirty-surface landing for perf diagnostics.

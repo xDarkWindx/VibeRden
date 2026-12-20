@@ -364,6 +364,10 @@ impl DynamicGpuProducerLander {
         }
     }
 
+    fn land_handle(&self) -> Option<VkMaxwell3dLandHandle> {
+        self.land_handle.lock().ok().and_then(|guard| guard.clone())
+    }
+
     fn flush_dirty_surfaces(&self, host: &CliHostMemory) -> Result<(), GpuExecError> {
         let handle = self.land_handle.lock().ok().and_then(|guard| guard.clone());
         if let Some(handle) = handle
@@ -5885,7 +5889,6 @@ enum PresentFramePayload {
         turing_gob_swap: bool,
     },
     /// Already-normalized RGBA8888 pixel buffer.
-    #[cfg(test)]
     Rgba {
         width: u32,
         height: u32,
@@ -5897,7 +5900,6 @@ impl PresentFramePayload {
     fn into_buf(self) -> Vec<u8> {
         match self {
             Self::Tiled { tiled, .. } => tiled,
-            #[cfg(test)]
             Self::Rgba { rgba, .. } => rgba,
         }
     }
@@ -6018,7 +6020,6 @@ fn decode_present_frame(
             let (out_w, out_h) = decoded?;
             Some((out_w, out_h, None))
         }
-        #[cfg(test)]
         PresentFramePayload::Rgba {
             width,
             height,
@@ -6949,6 +6950,36 @@ impl LiveInputHub {
                 turing_gob_swap,
             },
             frame_index: info.frame_number,
+            steps,
+            draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
+            clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
+        });
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "posts already-normalized RGBA8 framebuffer and frame telemetry to async presenter mailbox"
+    )]
+    fn submit_owned_rgba8_present_frame(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        frame_index: u64,
+        steps: u64,
+        draws_3d: u64,
+        clears_3d: u64,
+    ) {
+        let Some(presenter) = self.frame_presenter.as_ref() else {
+            return;
+        };
+        presenter.post(PendingPresentFrame {
+            payload: PresentFramePayload::Rgba {
+                width,
+                height,
+                rgba,
+            },
+            frame_index,
             steps,
             draws_3d: u32::try_from(draws_3d).unwrap_or(u32::MAX),
             clears_3d: u32::try_from(clears_3d).unwrap_or(u32::MAX),
@@ -11545,41 +11576,93 @@ fn install_vi_present_hook(
                     disconnect_warning = hub.take_unlogged_disconnect_reason();
                 }
             } else if stream_frames {
-                let maybe_buf = input_cb.as_ref().and_then(|arc| {
-                    let hub = arc.lock().ok()?;
-                    if !hub.should_capture_present_frames() {
-                        return None;
-                    }
-                    Some(hub.take_present_buffer())
+                let should_capture = input_cb.as_ref().is_some_and(|arc| {
+                    arc.lock()
+                        .is_ok_and(|hub| hub.should_capture_present_frames())
                 });
-                if let Some(mut tiled_buf) = maybe_buf {
-                    // Snapshot raw tiled guest framebuffer BEFORE locking `input_cb`; unswizzle,
-                    // Vulkan present passes, and TCP writes happen strictly on the presenter thread.
-                    let captured = read_presented_tiled_frame_into(
-                        host_cb.as_ref(),
-                        &nvdrv_cb,
-                        info,
-                        &mut tiled_buf,
-                    );
-                    if let Some(input_arc) = &input_cb
-                        && let Ok(mut hub) = input_arc.lock()
+                if should_capture {
+                    let flip_v = (info.transform & crate::frame_stream::TRANSFORM_FLIP_V) != 0;
+                    let supported_direct_transform =
+                        (info.transform & !crate::frame_stream::TRANSFORM_FLIP_V) == 0;
+                    let raw_fmt = if info.external_format != 0 {
+                        info.external_format
+                    } else {
+                        info.format
+                    };
+                    let force_opaque_alpha = raw_fmt == crate::frame_stream::PIXEL_FORMAT_RGBX8888;
+                    let resident_rgba = if supported_direct_transform
+                        && let Some((crop_opt, _out_w, _out_h)) = resolve_direct_crop(info)
+                        && let Some(land_handle) = host_cb.lander().land_handle()
+                        && let Some((_guest_va, _tiled_size, phys_ranges)) =
+                            resolve_presented_phys_ranges(host_cb.as_ref(), &nvdrv_cb, info)
                     {
-                        if let Some(tiled_size) = captured {
-                            hub.submit_tiled_present_frame(
-                                info,
-                                tiled_buf,
-                                tiled_size,
-                                turing_gob_swap,
+                        land_handle
+                            .try_readback_resident_rgba8(
+                                phys_ranges,
+                                info.width,
+                                info.height,
+                                crop_opt,
+                                flip_v,
+                                force_opaque_alpha,
+                            )
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if let Some((out_w, out_h, rgba8)) = resident_rgba {
+                        if let Some(input_arc) = &input_cb
+                            && let Ok(mut hub) = input_arc.lock()
+                        {
+                            hub.submit_owned_rgba8_present_frame(
+                                out_w,
+                                out_h,
+                                rgba8,
+                                info.frame_number,
                                 steps,
                                 total_draws,
                                 total_clears,
                             );
-                        } else {
-                            hub.recycle_present_buffer(tiled_buf);
-                            hub.record_frame_decode_error();
-                            undecodable = Some(describe_undecodable_frame(info));
+                            disconnect_warning = hub.take_unlogged_disconnect_reason();
                         }
-                        disconnect_warning = hub.take_unlogged_disconnect_reason();
+                    } else {
+                        let maybe_buf = input_cb.as_ref().and_then(|arc| {
+                            let hub = arc.lock().ok()?;
+                            if !hub.should_capture_present_frames() {
+                                return None;
+                            }
+                            Some(hub.take_present_buffer())
+                        });
+                        if let Some(mut tiled_buf) = maybe_buf {
+                            // Snapshot raw tiled guest framebuffer BEFORE locking `input_cb`; unswizzle,
+                            // Vulkan present passes, and TCP writes happen strictly on the presenter thread.
+                            let captured = read_presented_tiled_frame_into(
+                                host_cb.as_ref(),
+                                &nvdrv_cb,
+                                info,
+                                &mut tiled_buf,
+                            );
+                            if let Some(input_arc) = &input_cb
+                                && let Ok(mut hub) = input_arc.lock()
+                            {
+                                if let Some(tiled_size) = captured {
+                                    hub.submit_tiled_present_frame(
+                                        info,
+                                        tiled_buf,
+                                        tiled_size,
+                                        turing_gob_swap,
+                                        steps,
+                                        total_draws,
+                                        total_clears,
+                                    );
+                                } else {
+                                    hub.recycle_present_buffer(tiled_buf);
+                                    hub.record_frame_decode_error();
+                                    undecodable = Some(describe_undecodable_frame(info));
+                                }
+                                disconnect_warning = hub.take_unlogged_disconnect_reason();
+                            }
+                        }
                     }
                 }
             }

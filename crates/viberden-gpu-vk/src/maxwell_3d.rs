@@ -5689,13 +5689,39 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
         .map_err(|e| vk_err("vkCreateDescriptorPool", e))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Eq)]
 struct DescSetCacheKey {
     pipe_layout_raw: u64,
     buf_len: u8,
     img_len: u8,
     bufs: [(u32, u64, u64, u64); 16],
     imgs: [(u32, u64, u64, i32); 16],
+}
+
+impl PartialEq for DescSetCacheKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        let bi = usize::from(self.buf_len);
+        let ii = usize::from(self.img_len);
+        self.pipe_layout_raw == other.pipe_layout_raw
+            && self.buf_len == other.buf_len
+            && self.img_len == other.img_len
+            && self.bufs[..bi] == other.bufs[..bi]
+            && self.imgs[..ii] == other.imgs[..ii]
+    }
+}
+
+impl std::hash::Hash for DescSetCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let bi = usize::from(self.buf_len);
+        let ii = usize::from(self.img_len);
+        self.pipe_layout_raw.hash(state);
+        self.buf_len.hash(state);
+        self.img_len.hash(state);
+        self.bufs[..bi].hash(state);
+        self.imgs[..ii].hash(state);
+    }
 }
 
 impl DescSetCacheKey {
@@ -14212,6 +14238,154 @@ impl Maxwell3dVkSession {
     /// Presents a live resident Color RT directly from VRAM onto the attached swapchain without
     /// CPU readback or swizzle. Returns `Ok(true)` if matched and presented, or `Ok(false)` to
     /// fall back to CPU upload.
+    /// Non-destructively reads back a live resident Color RT covering `phys_ranges` into tightly
+    /// packed linear `RGBA8888` pixels (without clearing `dirty_on_gpu` or landing to guest RAM).
+    pub(crate) fn try_readback_resident_rgba8(
+        &mut self,
+        phys_ranges: &[(u64, u64)],
+        width: u32,
+        height: u32,
+        crop: Option<[u32; 4]>,
+        flip_v: bool,
+        force_opaque_alpha: bool,
+    ) -> Res<Option<(u32, u32, Vec<u8>)>> {
+        self.recycle_completed_in_flight_batches(false)?;
+        let Some(key) =
+            self.resident_surfaces
+                .find_presentable_color_key(phys_ranges, width, height)
+        else {
+            return Ok(None);
+        };
+        let Some(base_format) = self.resident_surfaces.get(&key).and_then(|e| {
+            let valid_dims = e.key.width == width
+                && e.key.height == height
+                && e.key.bpp_bytes == 4
+                && e.key.depth.max(1) == 1
+                && e.key.array_layers.max(1) == 1;
+            let supported_fmt = matches!(
+                e.base_format,
+                vk::Format::R8G8B8A8_UNORM
+                    | vk::Format::R8G8B8A8_SRGB
+                    | vk::Format::B8G8R8A8_UNORM
+                    | vk::Format::B8G8R8A8_SRGB
+                    | vk::Format::A2B10G10R10_UNORM_PACK32
+            );
+            (valid_dims && supported_fmt).then_some(e.base_format)
+        }) else {
+            return Ok(None);
+        };
+        let (crop_x, crop_y, out_w, out_h) = match crop {
+            None => (0usize, 0usize, width, height),
+            Some([cx, cy, cw, ch]) => {
+                if cw == 0
+                    || ch == 0
+                    || cx.saturating_add(cw) > width
+                    || cy.saturating_add(ch) > height
+                {
+                    return Ok(None);
+                }
+                let (Ok(cxu), Ok(cyu)) = (usize::try_from(cx), usize::try_from(cy)) else {
+                    return Ok(None);
+                };
+                (cxu, cyu, cw, ch)
+            }
+        };
+        self.flush_pending_batch()?;
+        let Some((linear, _)) = self.readback_resident_surface_by_key(&key)? else {
+            return Ok(None);
+        };
+        let (Ok(w_usize), Ok(out_w_usize), Ok(out_h_usize)) = (
+            usize::try_from(width),
+            usize::try_from(out_w),
+            usize::try_from(out_h),
+        ) else {
+            return Ok(None);
+        };
+        let Some(row_bytes) = out_w_usize.checked_mul(4) else {
+            return Ok(None);
+        };
+        let Some(out_len) = row_bytes.checked_mul(out_h_usize) else {
+            return Ok(None);
+        };
+        let mut rgba = vec![0u8; out_len];
+        for (dst_y, dst_row) in rgba.chunks_exact_mut(row_bytes).enumerate() {
+            let rel_y = if flip_v {
+                out_h_usize.saturating_sub(1).saturating_sub(dst_y)
+            } else {
+                dst_y
+            };
+            let Some(src_off) = crop_y
+                .checked_add(rel_y)
+                .and_then(|y| y.checked_mul(w_usize))
+                .and_then(|o| o.checked_add(crop_x))
+                .and_then(|o| o.checked_mul(4))
+            else {
+                return Ok(None);
+            };
+            let Some(src_end) = src_off.checked_add(row_bytes) else {
+                return Ok(None);
+            };
+            let Some(src_row) = linear.get(src_off..src_end) else {
+                return Ok(None);
+            };
+            dst_row.copy_from_slice(src_row);
+            let (pixels, _) = dst_row.as_chunks_mut::<4>();
+            match base_format {
+                vk::Format::R8G8B8A8_UNORM | vk::Format::R8G8B8A8_SRGB => {
+                    if force_opaque_alpha {
+                        for px in pixels {
+                            px[3] = 0xFF;
+                        }
+                    }
+                }
+                vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB => {
+                    for px in pixels {
+                        px.swap(0, 2);
+                        if force_opaque_alpha {
+                            px[3] = 0xFF;
+                        }
+                    }
+                }
+                vk::Format::A2B10G10R10_UNORM_PACK32 => {
+                    for px in pixels {
+                        let word = u32::from_le_bytes(*px);
+                        let r = u8::try_from(
+                            (word & 0x3FF).saturating_mul(255).saturating_add(511) / 1023,
+                        )
+                        .unwrap_or(0);
+                        let g = u8::try_from(
+                            ((word >> 10) & 0x3FF)
+                                .saturating_mul(255)
+                                .saturating_add(511)
+                                / 1023,
+                        )
+                        .unwrap_or(0);
+                        let b = u8::try_from(
+                            ((word >> 20) & 0x3FF)
+                                .saturating_mul(255)
+                                .saturating_add(511)
+                                / 1023,
+                        )
+                        .unwrap_or(0);
+                        let a = if force_opaque_alpha {
+                            255
+                        } else {
+                            match (word >> 30) & 0x3 {
+                                0 => 0,
+                                1 => 85,
+                                2 => 170,
+                                _ => 255,
+                            }
+                        };
+                        *px = [r, g, b, a];
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some((out_w, out_h, rgba)))
+    }
+
     pub(crate) fn try_present_resident(
         &mut self,
         phys_ranges: &[(u64, u64)],

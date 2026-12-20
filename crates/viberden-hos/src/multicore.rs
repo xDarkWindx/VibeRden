@@ -670,14 +670,14 @@ where
                 }
                 drop(st);
 
-                if on_observer(progress) {
+                if let Err(err) = on_drain_write_log() {
+                    drain_error = Some(err);
                     let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     st.set_stop(StopReason::QuitRequested, &interrupts);
                     sched_cv.notify_all();
                     break;
                 }
-                if let Err(err) = on_drain_write_log() {
-                    drain_error = Some(err);
+                if on_observer(progress) {
                     let mut st = shared.lock().unwrap_or_else(PoisonError::into_inner);
                     st.set_stop(StopReason::QuitRequested, &interrupts);
                     sched_cv.notify_all();

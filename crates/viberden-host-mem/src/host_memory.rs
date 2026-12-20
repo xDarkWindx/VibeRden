@@ -1166,6 +1166,9 @@ pub struct HostMemory<T, L> {
     fastmem_cb_protected: AtomicU64,
     fastmem_cb_marked: AtomicU64,
     producer_cpu_write_overlay: AtomicBool,
+    /// When `true` (single-host non-verify runs), skips enqueuing `CpuWriteLogBank` entries while
+    /// preserving writer registration validation and all coherence/epoch updates.
+    write_log_discard: AtomicBool,
     producer_write_lands: AtomicU64,
     producer_read_lands: AtomicU64,
     producer_overlay_hits: AtomicU64,
@@ -1333,6 +1336,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_protected: AtomicU64::new(0),
             fastmem_cb_marked: AtomicU64::new(0),
             producer_cpu_write_overlay: AtomicBool::new(false),
+            write_log_discard: AtomicBool::new(false),
             producer_write_lands: AtomicU64::new(0),
             producer_read_lands: AtomicU64::new(0),
             producer_overlay_hits: AtomicU64::new(0),
@@ -1538,6 +1542,12 @@ impl<T, L> HostMemory<T, L> {
     #[must_use]
     pub fn global_write_epoch(&self) -> u64 {
         self.write_epoch.load(Ordering::Acquire)
+    }
+
+    /// Enables or disables discarding per-writer `CpuWriteLogBank` entries for single-host
+    /// non-verify runs that never consume the write log.
+    pub fn set_write_log_discard(&self, discard: bool) {
+        self.write_log_discard.store(discard, Ordering::Release);
     }
 
     /// Returns the monotonic epoch bumped only when a `PageProtectionState::Armed` page is
@@ -2810,11 +2820,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             }
+            let discard_log = self.write_log_discard.load(Ordering::Relaxed);
             let queued = state.write_log.queue_len(writer).map_err(|err| match err {
                 WriteLogError::UnknownWriter(w) => HostMemoryError::WriterNotRegistered(w),
                 other => HostMemoryError::WriteLog(other),
             })?;
-            if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
+            if !discard_log && state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
                 self.write_log_full_rejections
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(HostMemoryError::WriteLogFull { writer });
@@ -2848,9 +2859,11 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             self.bump_region_write_epochs(paddr, len);
             self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
-            state
-                .write_log
-                .push(writer, paddr, len, latest_content_epoch)?;
+            if !discard_log {
+                state
+                    .write_log
+                    .push(writer, paddr, len, latest_content_epoch)?;
+            }
             return Ok(());
         }
         self.max_revalidation_retries_exceeded
@@ -2908,11 +2921,12 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
                     CoherenceFaultKind::LedgerError,
                 ));
             }
+            let discard_log = self.write_log_discard.load(Ordering::Relaxed);
             let queued = state.write_log.queue_len(writer).map_err(|err| match err {
                 WriteLogError::UnknownWriter(w) => HostMemoryError::WriterNotRegistered(w),
                 other => HostMemoryError::WriteLog(other),
             })?;
-            if state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
+            if !discard_log && state.write_log_capacity_per_writer.saturating_sub(queued) < 1 {
                 self.write_log_full_rejections
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(HostMemoryError::WriteLogFull { writer });
@@ -2943,9 +2957,11 @@ impl<T, L: ProducerLander> HostMemory<T, L> {
             self.bump_region_write_epochs(paddr, len);
             self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
-            state
-                .write_log
-                .push(writer, paddr, len, latest_content_epoch)?;
+            if !discard_log {
+                state
+                    .write_log
+                    .push(writer, paddr, len, latest_content_epoch)?;
+            }
             return Ok(());
         }
         self.max_revalidation_retries_exceeded
@@ -3282,13 +3298,15 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             if !has_content_epoch_headroom(state.ledger.current_content_epoch(), seg_count_u64) {
                 return Err(fault(addr, len, CoherenceFaultKind::LedgerError));
             }
+            let discard_log = self.write_log_discard.load(Ordering::Relaxed);
             let queued = state.write_log.queue_len(writer).map_err(|err| match err {
                 WriteLogError::UnknownWriter(_) => {
                     fault(addr, len, CoherenceFaultKind::UnknownWriter)
                 }
                 _ => fault(addr, len, CoherenceFaultKind::Other),
             })?;
-            if state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count {
+            if !discard_log && state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count
+            {
                 self.write_log_full_rejections
                     .fetch_add(1, Ordering::Relaxed);
                 return Err(fault(addr, len, CoherenceFaultKind::WriteLogFull));
@@ -3579,10 +3597,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         self.bump_region_write_epochs(seg.paddr, seg.len);
         self.sync_armed_invalidation_epoch(&state.ledger);
         self.write_epoch.fetch_add(1, Ordering::Release);
-        state
-            .write_log
-            .push(writer, seg.paddr, seg.len, latest_content_epoch)
-            .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+        if !self.write_log_discard.load(Ordering::Relaxed) {
+            state
+                .write_log
+                .push(writer, seg.paddr, seg.len, latest_content_epoch)
+                .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+        }
         Ok(Ok(prev))
     }
 
@@ -3720,11 +3740,14 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             }
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
             self.bump_region_write_epochs(seg.paddr, seg.len);
+            self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
-            state
-                .write_log
-                .push(writer, seg.paddr, seg.len, latest_content_epoch)
-                .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+            if !self.write_log_discard.load(Ordering::Relaxed) {
+                state
+                    .write_log
+                    .push(writer, seg.paddr, seg.len, latest_content_epoch)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+            }
         }
         Ok(())
     }
@@ -3824,10 +3847,12 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             self.bump_region_write_epochs(seg.paddr, seg.len);
             self.sync_armed_invalidation_epoch(&state.ledger);
             self.write_epoch.fetch_add(1, Ordering::Release);
-            state
-                .write_log
-                .push(writer, seg.paddr, seg.len, latest_content_epoch)
-                .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+            if !self.write_log_discard.load(Ordering::Relaxed) {
+                state
+                    .write_log
+                    .push(writer, seg.paddr, seg.len, latest_content_epoch)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::WriteLogFull))?;
+            }
         }
         self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);
         Ok(true)

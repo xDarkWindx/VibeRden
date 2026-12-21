@@ -129,6 +129,7 @@ impl Fx {
         let images = Arc::new(Mutex::new(NativeImageRegistry {
             images: entries,
             backings: vec![],
+            gpu_mappings: vec![],
         }));
         let c = VideoContext {
             images: Arc::clone(&images),

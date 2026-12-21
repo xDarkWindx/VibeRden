@@ -469,6 +469,67 @@ impl Default for SinkInfo {
     }
 }
 
+/// Per-stage DSP diagnostic counters for `audren:u` sessions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AudrenDiagStats {
+    /// Last decoded `audren:u` revision number.
+    pub last_rev: u32,
+    /// Total `RequestUpdate` calls processed.
+    pub updates: u64,
+    /// Total active audio frames rendered.
+    pub active_frames: u64,
+    /// Total voice-frames observed in `Started` state.
+    pub voices_started: u64,
+    /// Total voice-frames that entered decoding with a valid wavebuffer.
+    pub voices_ran: u64,
+    /// Total source samples decoded across all voices.
+    pub decoded_samples: u64,
+    /// Bitmask of voice sample formats seen (`1=i8, 2=i16, 4=f32, 8=adpcm`).
+    pub fmt_mask: u32,
+    /// Peak absolute sample right after decode/resample.
+    pub peak_decoded: u32,
+    /// Peak absolute sample after per-voice biquad + volume ramp.
+    pub peak_post_vol: u32,
+    /// Peak absolute sample in mix buffers after voice routing.
+    pub peak_after_voices: u32,
+    /// Peak absolute sample in FinalMix right before sinks.
+    pub peak_final_mix: u32,
+    /// Total active `Aux` effect executions.
+    pub aux_calls: u64,
+    /// Peak absolute sample returned from guest `Aux` return buffers.
+    pub aux_ret_peak: u32,
+    /// Total voice-channel mixes routed directly via `mix_id`.
+    pub direct_routes: u64,
+    /// Total voice-channel mixes routed via `splitter_id`.
+    pub splitter_routes: u64,
+    /// Total `DeviceSink` frames submitted.
+    pub device_sink_calls: u64,
+}
+
+impl AudrenDiagStats {
+    /// Merges counters from `other` into `self`.
+    pub fn merge(&mut self, other: Self) {
+        if other.last_rev != 0 {
+            self.last_rev = other.last_rev;
+        }
+        self.updates = self.updates.saturating_add(other.updates);
+        self.active_frames = self.active_frames.saturating_add(other.active_frames);
+        self.voices_started = self.voices_started.saturating_add(other.voices_started);
+        self.voices_ran = self.voices_ran.saturating_add(other.voices_ran);
+        self.decoded_samples = self.decoded_samples.saturating_add(other.decoded_samples);
+        self.fmt_mask |= other.fmt_mask;
+        self.peak_decoded = self.peak_decoded.max(other.peak_decoded);
+        self.peak_post_vol = self.peak_post_vol.max(other.peak_post_vol);
+        self.peak_after_voices = self.peak_after_voices.max(other.peak_after_voices);
+        self.peak_final_mix = self.peak_final_mix.max(other.peak_final_mix);
+        self.aux_calls = self.aux_calls.saturating_add(other.aux_calls);
+        self.aux_ret_peak = self.aux_ret_peak.max(other.aux_ret_peak);
+        self.direct_routes = self.direct_routes.saturating_add(other.direct_routes);
+        self.splitter_routes = self.splitter_routes.saturating_add(other.splitter_routes);
+        self.device_sink_calls = self.device_sink_calls.saturating_add(other.device_sink_calls);
+    }
+}
+
 /// Pure Layer 1 `audren:u::IAudioRenderer` stateful DSP engine.
 #[derive(Debug)]
 pub struct AudioRendererCore {
@@ -477,6 +538,7 @@ pub struct AudioRendererCore {
     sample_count: usize,
     mix_buffer_count: usize,
     frames_elapsed: u64,
+    diag: AudrenDiagStats,
     memory_pool_states: Vec<u32>,
     voice_resources: Vec<VoiceChannelResource>,
     voices: Vec<VoiceInfo>,
@@ -543,6 +605,7 @@ impl AudioRendererCore {
             sample_count,
             mix_buffer_count,
             frames_elapsed: 0,
+            diag: AudrenDiagStats::default(),
             memory_pool_states: Vec::new(),
             voice_resources: vec![VoiceChannelResource::default(); voice_count],
             voices: vec![VoiceInfo::default(); voice_count],
@@ -564,6 +627,12 @@ impl AudioRendererCore {
     #[must_use]
     pub const fn stream_id(&self) -> u32 {
         self.stream_id
+    }
+
+    /// Returns a snapshot of per-stage DSP diagnostic counters.
+    #[must_use]
+    pub const fn diagnostics(&self) -> AudrenDiagStats {
+        self.diag
     }
 
     /// Parses one `RequestUpdate` input buffer, writes the complete `OutStatus` reply buffer,
@@ -591,6 +660,8 @@ impl AudioRendererCore {
         let Some(rev) = decode_audio_revision(in_rev) else {
             return out;
         };
+        self.diag.last_rev = rev;
+        self.diag.updates = self.diag.updates.saturating_add(1);
 
         let in_behaviour_size =
             usize::try_from(read_u32_le(in_buf, 0x04).unwrap_or(0)).unwrap_or(0);
@@ -766,6 +837,7 @@ impl AudioRendererCore {
             self.render_frame(device_volumes, master_volume, hle_mem, sink);
             self.frames_elapsed = self.frames_elapsed.saturating_add(1);
         }
+        sink.report_audren_diag(self.stream_id, self.diag);
 
         out
     }
@@ -1044,7 +1116,6 @@ impl AudioRendererCore {
                         wb.stream_ended =
                             entry.get(off.saturating_add(0x19)).copied().unwrap_or(0) != 0;
                         wb.sent_to_dsp = false;
-                        wb.loop_count = read_i32_le(entry, off.saturating_add(0x1C)).unwrap_or(0);
                         wb.context_address = if rev >= 2 {
                             read_u64_le(entry, off.saturating_add(0x20)).unwrap_or(0)
                         } else {
@@ -1052,10 +1123,21 @@ impl AudioRendererCore {
                         };
                         wb.context_size =
                             read_u64_le(entry, off.saturating_add(0x28)).unwrap_or(0);
-                        wb.loop_start_offset =
-                            read_u32_le(entry, off.saturating_add(0x30)).unwrap_or(0);
-                        wb.loop_end_offset =
-                            read_u32_le(entry, off.saturating_add(0x34)).unwrap_or(0);
+                        if rev < 8 {
+                            // WaveBufferVersion1 ignores loop_count/loop_start/loop_end from guest
+                            // input and loops the full [start_offset, end_offset) span infinitely
+                            // when `loop_enabled` is set (mirrors Vibeden PcmInt16/Adpcm V1).
+                            wb.loop_start_offset = wb.start_offset;
+                            wb.loop_end_offset = wb.end_offset;
+                            wb.loop_count = if wb.loop_enabled { -1 } else { 0 };
+                        } else {
+                            wb.loop_count =
+                                read_i32_le(entry, off.saturating_add(0x1C)).unwrap_or(0);
+                            wb.loop_start_offset =
+                                read_u32_le(entry, off.saturating_add(0x30)).unwrap_or(0);
+                            wb.loop_end_offset =
+                                read_u32_le(entry, off.saturating_add(0x34)).unwrap_or(0);
+                        }
                     }
                 }
             }
@@ -1481,7 +1563,12 @@ impl AudioRendererCore {
         self.mix_buffers.fill(0);
 
         // 1. Voices -> mix buffers
+        self.diag.active_frames = self.diag.active_frames.saturating_add(1);
         self.render_voices(hle_mem);
+        self.diag.peak_after_voices = self
+            .diag
+            .peak_after_voices
+            .max(slice_peak_i32(&self.mix_buffers));
 
         // Update splitter destination previous volumes once all voices have mixed.
         for dest in &mut self.splitter_dests {
@@ -1513,6 +1600,11 @@ impl AudioRendererCore {
         {
             self.process_mix_effects(&final_mix, hle_mem);
             self.scale_mix_volume(&final_mix);
+            let fm_start = final_mix.buffer_offset.saturating_mul(self.sample_count);
+            let fm_end = fm_start.saturating_add(final_mix.buffer_count.saturating_mul(self.sample_count));
+            if let Some(fm_slice) = self.mix_buffers.get(fm_start..fm_end) {
+                self.diag.peak_final_mix = self.diag.peak_final_mix.max(slice_peak_i32(fm_slice));
+            }
         }
 
         // 4. Sinks -> HostAudioMixer / Guest CircularBuffer
@@ -1586,6 +1678,7 @@ impl AudioRendererCore {
 
                 match voice.current_play_state {
                     ServerPlayState::Started => {
+                        self.diag.voices_started = self.diag.voices_started.saturating_add(1);
                         for (wi, wb) in voice.wavebuffers.iter_mut().enumerate() {
                             if !wb.sent_to_dsp {
                                 for ch in 0..voice.channel_count {
@@ -1658,6 +1751,14 @@ impl AudioRendererCore {
             let Some(voice_snap) = self.voices.get(vidx).cloned() else {
                 continue;
             };
+            self.diag.voices_ran = self.diag.voices_ran.saturating_add(1);
+            self.diag.fmt_mask |= match voice_snap.sample_format {
+                SampleFormat::PcmInt8 => 1,
+                SampleFormat::PcmInt16 => 2,
+                SampleFormat::PcmFloat => 4,
+                SampleFormat::Adpcm => 8,
+                SampleFormat::Invalid => 0,
+            };
 
             // Pre-load ADPCM coefficients once per voice (16 x i16 = 32 bytes).
             let mut adpcm_coeffs = [0_i16; 16];
@@ -1693,6 +1794,9 @@ impl AudioRendererCore {
                     scratch_start,
                     hle_mem,
                 );
+                if let Some(buf) = self.mix_buffers.get(scratch_start..scratch_end) {
+                    self.diag.peak_decoded = self.diag.peak_decoded.max(slice_peak_i32(buf));
+                }
 
                 if !voice_snap.has_any_connection() {
                     continue;
@@ -1722,10 +1826,12 @@ impl AudioRendererCore {
                 // 3. Per-voice VolumeRamp in-place on scratch buffer.
                 if let Some(buf) = self.mix_buffers.get_mut(scratch_start..scratch_end) {
                     apply_volume_ramp_in_place(buf, voice_snap.prev_volume, voice_snap.volume);
+                    self.diag.peak_post_vol = self.diag.peak_post_vol.max(slice_peak_i32(buf));
                 }
 
                 // 4. MixRamp into target mix buffer(s) or splitter destinations.
                 if voice_snap.mix_id != UNUSED_MIX_ID {
+                    self.diag.direct_routes = self.diag.direct_routes.saturating_add(1);
                     if let Ok(mix_idx) = usize::try_from(voice_snap.mix_id)
                         && let Some(mix_info) = self.mixes.get(mix_idx)
                         && mix_info.in_use
@@ -1752,6 +1858,7 @@ impl AudioRendererCore {
                 } else if voice_snap.splitter_id != UNUSED_SPLITTER_ID
                     && let Ok(sp_idx) = usize::try_from(voice_snap.splitter_id)
                 {
+                    self.diag.splitter_routes = self.diag.splitter_routes.saturating_add(1);
                     let dest_list = self
                         .splitters
                         .get(sp_idx)
@@ -1961,6 +2068,10 @@ impl AudioRendererCore {
 
             st.played_sample_count = st
                 .played_sample_count
+                .saturating_add(u64::try_from(decoded).unwrap_or(0));
+            self.diag.decoded_samples = self
+                .diag
+                .decoded_samples
                 .saturating_add(u64::try_from(decoded).unwrap_or(0));
             samples_read = samples_read.saturating_add(decoded);
             temp_pos = temp_pos.saturating_add(decoded);
@@ -2254,6 +2365,9 @@ impl AudioRendererCore {
         }
 
         let sc_u32 = u32::try_from(self.sample_count).unwrap_or(240);
+        if has_return {
+            self.diag.aux_calls = self.diag.aux_calls.saturating_add(1);
+        }
         let mut write_offset = 0_u32;
         for i in 0..mix_buf_count {
             let is_last = i.saturating_add(1) == mix_buf_count;
@@ -2305,6 +2419,7 @@ impl AudioRendererCore {
                     if let Some(tail) = out_slice.get_mut(read..) {
                         tail.fill(0);
                     }
+                    self.diag.aux_ret_peak = self.diag.aux_ret_peak.max(slice_peak_i32(out_slice));
                 }
             }
             write_offset = next_offset;
@@ -2497,6 +2612,7 @@ impl AudioRendererCore {
                         u32::try_from(ch_n).unwrap_or(2)
                     };
 
+                    self.diag.device_sink_calls = self.diag.device_sink_calls.saturating_add(1);
                     pcm_sink.submit_pcm_i16(
                         self.stream_id,
                         self.sample_rate,
@@ -3209,11 +3325,22 @@ fn read_aux_buffer_dsp(
     pos
 }
 
+fn slice_peak_i32(buf: &[i32]) -> u32 {
+    let mut peak = 0_u32;
+    for &s in buf {
+        peak = peak.max(s.unsigned_abs());
+    }
+    peak
+}
+
 fn device_volume_for_name(name: &str, device_volumes: [f32; 3]) -> f32 {
+    // Matches `AUDIO_DEVICE_NAMES` order in `audio.rs`:
+    // 0 = AudioStereoJackOutput, 1 = AudioBuiltInSpeakerOutput, 2 = AudioTvOutput.
     let idx = match name {
-        "AudioTvOutput" => 1,
-        "AudioUsbDeviceOutput" => 2,
-        _ => 0,
+        "AudioStereoJackOutput" => 0,
+        "AudioBuiltInSpeakerOutput" => 1,
+        "AudioTvOutput" => 2,
+        _ => 2,
     };
     sanitize_finite(device_volumes.get(idx).copied().unwrap_or(1.0)).max(0.0)
 }
@@ -3726,5 +3853,108 @@ mod tests {
         // L = 4000*1.0 + 1000*0.5 = 4500, R = 2000*1.0 + 1000*0.5 = 2500.
         assert_eq!(pcm[0], 4500);
         assert_eq!(pcm[1], 2500);
+    }
+
+    #[test]
+    fn rev_lt_8_looping_wavebuffer_ignores_zero_loop_count_and_maps_tv_device_volume() {
+        let mut core = AudioRendererCore::new(base_params(1, 0, 0, 1), 11);
+        let mut mem = TestGuestMem::default();
+        let sink = Arc::new(CaptureSink::default());
+        let sink_dyn: Arc<dyn AudioPcmSink> = Arc::clone(&sink) as Arc<dyn AudioPcmSink>;
+
+        // 16-sample looping PCM16 buffer (equal to one frame so it wraps every frame).
+        let pcm_va = 0x4000_0000_u64;
+        let mut pcm_bytes = Vec::with_capacity(32);
+        for _ in 0..16 {
+            pcm_bytes.extend_from_slice(&4000_i16.to_le_bytes());
+        }
+        mem.write_raw(pcm_va, &pcm_bytes);
+
+        let rev = u32::from_le_bytes(*b"REV4");
+        let beh_sz = 0x10_usize;
+        let vres_sz = VOICE_RESOURCE_IN_SIZE;
+        let voice_sz = VOICE_IN_V1_SIZE;
+        let mix_sz = MIX_IN_SIZE;
+        let sink_sz = SINK_IN_SIZE;
+        let total =
+            AUDIO_UPDATE_DATA_HEADER_SIZE + beh_sz + vres_sz + voice_sz + mix_sz + sink_sz;
+        let mut buf = vec![0u8; total];
+        write_u32_le(&mut buf, 0x00, rev);
+        write_u32_le(&mut buf, 0x04, beh_sz as u32);
+        write_u32_le(&mut buf, 0x0C, voice_sz as u32);
+        write_u32_le(&mut buf, 0x10, vres_sz as u32);
+        write_u32_le(&mut buf, 0x18, mix_sz as u32);
+        write_u32_le(&mut buf, 0x1C, sink_sz as u32);
+        write_u32_le(&mut buf, 0x3C, total as u32);
+
+        let mut cur = AUDIO_UPDATE_DATA_HEADER_SIZE;
+        write_u32_le(&mut buf, cur, rev);
+        cur += beh_sz;
+
+        // VoiceChannelResource[0]: unity gain to mix buffer 0 & 1.
+        buf[cur + 0x64] = 1;
+        write_u32_le(&mut buf, cur + 0x04, 1.0_f32.to_bits());
+        write_u32_le(&mut buf, cur + 0x08, 1.0_f32.to_bits());
+        cur += vres_sz;
+
+        // Voice[0]: REV4 PCM16 mono looping with guest loop_count=0 (must loop forever on REV<8).
+        let voice_off = cur;
+        buf[cur + 0x008] = 1; // is_new
+        buf[cur + 0x009] = 1; // in_use
+        buf[cur + 0x00A] = 0; // Started
+        buf[cur + 0x00B] = 2; // PcmInt16
+        write_u32_le(&mut buf, cur + 0x00C, 48_000);
+        write_u32_le(&mut buf, cur + 0x018, 1); // mono
+        write_u32_le(&mut buf, cur + 0x01C, 1.0_f32.to_bits());
+        write_u32_le(&mut buf, cur + 0x020, 1.0_f32.to_bits());
+        write_u32_le(&mut buf, cur + 0x03C, 1); // wave_buffer_count
+        write_u32_le(&mut buf, cur + 0x058, 0); // FinalMix
+        write_u32_le(&mut buf, cur + 0x05C, UNUSED_SPLITTER_ID as u32);
+        let wb0 = cur + 0x060;
+        write_u64_le(&mut buf, wb0, pcm_va);
+        write_u64_le(&mut buf, wb0 + 0x08, pcm_bytes.len() as u64);
+        write_u32_le(&mut buf, wb0 + 0x10, 0);
+        write_u32_le(&mut buf, wb0 + 0x14, 16);
+        buf[wb0 + 0x18] = 1; // loop_enabled = true
+        buf[wb0 + 0x1A] = 0; // sent_to_dsp = false
+        write_u32_le(&mut buf, wb0 + 0x1C, 0); // loop_count = 0 (ignored in REV<8)
+        cur += voice_sz;
+
+        // FinalMix[0] (non-dirty layout for REV4).
+        write_u32_le(&mut buf, cur, 1.0_f32.to_bits());
+        write_u32_le(&mut buf, cur + 0x004, 48_000);
+        write_u32_le(&mut buf, cur + 0x008, 2);
+        buf[cur + 0x00C] = 1;
+        write_u32_le(&mut buf, cur + 0x924, UNUSED_MIX_ID as u32);
+        write_u32_le(&mut buf, cur + 0x928, UNUSED_SPLITTER_ID as u32);
+        cur += mix_sz;
+
+        // DeviceSink[0] named "AudioTvOutput" (index 2 in AUDIO_DEVICE_NAMES).
+        buf[cur] = 1;
+        buf[cur + 1] = 1;
+        let tv_name = b"AudioTvOutput";
+        buf[cur + 0x020..cur + 0x020 + tv_name.len()].copy_from_slice(tv_name);
+        write_u32_le(&mut buf, cur + 0x120, 2);
+        buf[cur + 0x124] = 0;
+        buf[cur + 0x125] = 1;
+
+        // Set StereoJack=0.0, BuiltInSpeaker=0.0, TvOutput=0.5 -> must pick index 2 (0.5).
+        let dev_vols = [0.0_f32, 0.0, 0.5];
+        let _ = core.update_and_render(&buf, 0x400, true, dev_vols, 1.0, &mut mem, &sink_dyn);
+
+        // Subsequent frames keep sent_to_dsp=1 and is_new=0; looping voice must keep emitting!
+        buf[voice_off + 0x008] = 0;
+        buf[wb0 + 0x1A] = 1;
+        let _ = core.update_and_render(&buf, 0x400, true, dev_vols, 1.0, &mut mem, &sink_dyn);
+        let _ = core.update_and_render(&buf, 0x400, true, dev_vols, 1.0, &mut mem, &sink_dyn);
+
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!((frames[2].3 - 0.5).abs() < 1e-6);
+        // Frame 3 must still carry non-zero looped samples (not terminated after loop 1).
+        assert!(frames[2].4.iter().all(|&s| s == 4000));
+        assert_eq!(device_volume_for_name("AudioStereoJackOutput", [0.25, 0.5, 0.75]), 0.25);
+        assert_eq!(device_volume_for_name("AudioBuiltInSpeakerOutput", [0.25, 0.5, 0.75]), 0.5);
+        assert_eq!(device_volume_for_name("AudioTvOutput", [0.25, 0.5, 0.75]), 0.75);
     }
 }

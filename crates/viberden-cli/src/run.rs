@@ -5762,11 +5762,25 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
 #[derive(Debug)]
 struct HostAudioPcmSink {
     mixer: Arc<viberden_audio_host::HostAudioMixer>,
+    audren_diags: Mutex<BTreeMap<u32, viberden_hos::services::audio_renderer::AudrenDiagStats>>,
 }
 
 impl HostAudioPcmSink {
-    const fn new(mixer: Arc<viberden_audio_host::HostAudioMixer>) -> Self {
-        Self { mixer }
+    fn new(mixer: Arc<viberden_audio_host::HostAudioMixer>) -> Self {
+        Self {
+            mixer,
+            audren_diags: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn audren_diag_snapshot(&self) -> viberden_hos::services::audio_renderer::AudrenDiagStats {
+        let mut total = viberden_hos::services::audio_renderer::AudrenDiagStats::default();
+        if let Ok(map) = self.audren_diags.lock() {
+            for &d in map.values() {
+                total.merge(d);
+            }
+        }
+        total
     }
 }
 
@@ -5794,6 +5808,16 @@ impl viberden_hos::services::AudioPcmSink for HostAudioPcmSink {
 
     fn clear_stream(&self, stream_id: u32) {
         self.mixer.clear_stream(stream_id);
+    }
+
+    fn report_audren_diag(
+        &self,
+        stream_id: u32,
+        diag: viberden_hos::services::audio_renderer::AudrenDiagStats,
+    ) {
+        if let Ok(mut map) = self.audren_diags.lock() {
+            map.insert(stream_id, diag);
+        }
     }
 }
 
@@ -15299,11 +15323,12 @@ fn run_guest_image_with_meta(
         crate::args::AudioSelection::Null => Some(viberden_audio_host::HostAudioOutput::open_null()),
         crate::args::AudioSelection::Auto | crate::args::AudioSelection::Off => None,
     };
-    let audio_sink: Option<Arc<dyn viberden_hos::services::AudioPcmSink>> =
-        host_audio.as_ref().map(|out| {
-            Arc::new(HostAudioPcmSink::new(out.mixer()))
-                as Arc<dyn viberden_hos::services::AudioPcmSink>
-        });
+    let host_pcm_sink = host_audio
+        .as_ref()
+        .map(|out| Arc::new(HostAudioPcmSink::new(out.mixer())));
+    let audio_sink: Option<Arc<dyn viberden_hos::services::AudioPcmSink>> = host_pcm_sink
+        .as_ref()
+        .map(|s| Arc::clone(s) as Arc<dyn viberden_hos::services::AudioPcmSink>);
     let audio_backend_label = match host_audio.as_ref() {
         Some(out) => (out.backend().as_str(), out.init_note()),
         None => ("off", None),
@@ -15446,10 +15471,14 @@ fn run_guest_image_with_meta(
         return Err(err);
     }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
+    let audren_diag = host_pcm_sink
+        .as_ref()
+        .map(|s| s.audren_diag_snapshot())
+        .filter(|d| d.updates > 0);
     let audio_summary = host_audio
         .as_ref()
-        .map(|out| (out.backend().as_str(), out.diagnostics()));
-    if let Some((backend, diag)) = audio_summary
+        .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
+    if let Some((backend, diag, _)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {
@@ -15537,7 +15566,11 @@ fn format_final_run_output(
     producer_access_diag: Option<(u64, u64, u64, u64)>,
     live_input_summary: Option<&Arc<Mutex<LiveInputHub>>>,
     swapchain_summary: Option<(&viberden_gpu_vk::SwapchainPresentStats, u64)>,
-    audio_summary: Option<(&str, viberden_audio_host::HostAudioDiagnostics)>,
+    audio_summary: Option<(
+        &str,
+        viberden_audio_host::HostAudioDiagnostics,
+        Option<viberden_hos::services::audio_renderer::AudrenDiagStats>,
+    )>,
     meta: RunSessionMeta,
 ) -> String {
     let pl_font_source = pl_shared_font_label(args.log.shared_font_dir.is_some());
@@ -15577,7 +15610,7 @@ fn format_final_run_output(
                 "producer_access_diag: read_lands={rl} write_lands={wl} overlay_hits={oh} overlay_fallbacks={of}"
             );
         }
-        if let Some((backend, diag)) = audio_summary {
+        if let Some((backend, diag, audren)) = audio_summary {
             let _ = writeln!(
                 text,
                 "audio_diag: backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
@@ -15588,6 +15621,28 @@ fn format_final_run_output(
                 diag.overrun_drops,
                 diag.active_streams,
             );
+            if let Some(ar) = audren {
+                let _ = writeln!(
+                    text,
+                    "audren_diag: rev={} updates={} frames={} v_start={} v_ran={} decoded={} fmt=0x{:x} pk_dec={} pk_vol={} pk_voices={} pk_final={} aux={} aux_pk={} dir={} split={} dev_sinks={}",
+                    ar.last_rev,
+                    ar.updates,
+                    ar.active_frames,
+                    ar.voices_started,
+                    ar.voices_ran,
+                    ar.decoded_samples,
+                    ar.fmt_mask,
+                    ar.peak_decoded,
+                    ar.peak_post_vol,
+                    ar.peak_after_voices,
+                    ar.peak_final_mix,
+                    ar.aux_calls,
+                    ar.aux_ret_peak,
+                    ar.direct_routes,
+                    ar.splitter_routes,
+                    ar.device_sink_calls,
+                );
+            }
         }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
         if let Some(nand_dir) = args.log.nand_dir.as_deref() {
@@ -30236,10 +30291,14 @@ mod tests {
         .unwrap();
 
         let (report, gpu_diag) = build_unclean_crash_fixture();
+        let audren_diag = host_pcm_sink
+            .as_ref()
+            .map(|s| s.audren_diag_snapshot())
+            .filter(|d| d.updates > 0);
         let audio_summary = host_audio
-        .as_ref()
-        .map(|out| (out.backend().as_str(), out.diagnostics()));
-    if let Some((backend, diag)) = audio_summary
+            .as_ref()
+            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
+    if let Some((backend, diag, _)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {
@@ -30375,10 +30434,14 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
+        let audren_diag = host_pcm_sink
+            .as_ref()
+            .map(|s| s.audren_diag_snapshot())
+            .filter(|d| d.updates > 0);
         let audio_summary = host_audio
-        .as_ref()
-        .map(|out| (out.backend().as_str(), out.diagnostics()));
-    if let Some((backend, diag)) = audio_summary
+            .as_ref()
+            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
+    if let Some((backend, diag, _)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {
@@ -30437,10 +30500,14 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
+        let audren_diag = host_pcm_sink
+            .as_ref()
+            .map(|s| s.audren_diag_snapshot())
+            .filter(|d| d.updates > 0);
         let audio_summary = host_audio
-        .as_ref()
-        .map(|out| (out.backend().as_str(), out.diagnostics()));
-    if let Some((backend, diag)) = audio_summary
+            .as_ref()
+            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
+    if let Some((backend, diag, _)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {
@@ -32233,10 +32300,14 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
+        let audren_diag = host_pcm_sink
+            .as_ref()
+            .map(|s| s.audren_diag_snapshot())
+            .filter(|d| d.updates > 0);
         let audio_summary = host_audio
-        .as_ref()
-        .map(|out| (out.backend().as_str(), out.diagnostics()));
-    if let Some((backend, diag)) = audio_summary
+            .as_ref()
+            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
+    if let Some((backend, diag, _)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {

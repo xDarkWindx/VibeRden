@@ -642,6 +642,9 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
     /// Drops any queued host PCM samples for `stream_id` (called on stream stop/flush/close).
     fn clear_stream(&self, _stream_id: u32) {}
 
+    /// Reports cumulative `audren:u` DSP stage diagnostics for session telemetry.
+    fn report_audren_diag(&self, _stream_id: u32, _diag: super::audio_renderer::AudrenDiagStats) {}
+
     /// Returns `true` when this sink paces PCM buffer release in real time (e.g. a real Layer 2
     /// WASAPI backend), or `false` when `IAudioOut` releases buffers immediately without real-time
     /// PCM consumption pacing (the default for headless/observing sinks).
@@ -2110,10 +2113,14 @@ impl AudioRenderer {
             });
             self.update_count = self.update_count.saturating_add(1);
             self.render_count = self.render_count.saturating_add(1);
-            if !self.paced_by_guest_clock()
-                && let Some(ev) = self.system_event
-            {
-                let _ = ctx.signal_event(ev);
+            if let Some(ev) = self.system_event {
+                if self.paced_by_guest_clock() {
+                    // Matches Horizon OS / Vibeden System::Update: clear adsp_rendered_event so
+                    // WaitSystemEvent blocks until the 5 ms audio-frame timer fires again.
+                    let _ = ctx.clear_event(ev);
+                } else {
+                    let _ = ctx.signal_event(ev);
+                }
             }
             let mut resp = IpcResponse::ok();
             // 1-byte placeholder registers the guest output VA in Step 2 so Step 3 overrides it.
@@ -2178,10 +2185,12 @@ impl AudioRenderer {
 
         self.update_count = self.update_count.saturating_add(1);
         self.render_count = self.render_count.saturating_add(1);
-        if !self.paced_by_guest_clock()
-            && let Some(ev) = self.system_event
-        {
-            let _ = ctx.signal_event(ev);
+        if let Some(ev) = self.system_event {
+            if self.paced_by_guest_clock() {
+                let _ = ctx.clear_event(ev);
+            } else {
+                let _ = ctx.signal_event(ev);
+            }
         }
 
         let mut resp = IpcResponse::ok();
@@ -6587,5 +6596,77 @@ mod tests {
         // StopAudioOut clears queued host stream samples.
         assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
         assert_eq!(sink.cleared.lock().unwrap().as_slice(), &[sid]);
+    }
+
+    #[test]
+    fn audren_request_update_clears_system_event_when_guest_clock_paced() {
+        let mut env = Env::new();
+        env.state.lock().unwrap().enable_guest_clock_pacing();
+
+        let mgr = env.open("audren:u");
+        let rev = u32::from_le_bytes(*b"REV8");
+        let params = make_params(0, rev, 0);
+        let sz = Env::u64_of(&env.call(mgr, 1, &params));
+        let mut open_ok = params;
+        open_ok.resize(0x40, 0);
+        open_ok[0x38..0x40].copy_from_slice(&sz.to_le_bytes());
+        let ren_r = env.call(mgr, 0, &open_ok);
+        assert_eq!(ren_r.result, ResultCode::SUCCESS);
+        let ren = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+
+        // QuerySystemEvent (7) returns a signaled event; Start (5) arms the periodic timer.
+        let ev_r = env.call(ren, 7, &[]);
+        assert_eq!(ev_r.result, ResultCode::SUCCESS);
+        assert_eq!(ev_r.copy_handles.len(), 1);
+        let ev_gh = ev_r.copy_handles[0];
+        let crate::handle_table::ResolvedHandle::Object(ev_obj) =
+            env.kernel.handle_table().resolve(ev_gh).unwrap()
+        else {
+            panic!("expected KEvent");
+        };
+        assert_eq!(env.call(ren, 5, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(
+            env.kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(true)
+        );
+
+        // RequestUpdate (4) clears adsp_rendered_event so WaitSynchronization blocks for 5 ms.
+        let mut upd = [0u8; AUDIO_UPDATE_DATA_HEADER_SIZE];
+        upd[0..4].copy_from_slice(&rev.to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &upd);
+        let a_u = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_UPDATE_DATA_HEADER_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let b_u = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x200,
+            flags: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_u, &b_u, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(
+            env.kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(false)
+        );
+
+        // Advancing the guest clock to the next 5 ms audio frame re-signals the event.
+        let next_tick = env
+            .state
+            .lock()
+            .unwrap()
+            .next_event_tick()
+            .expect("scheduled 5 ms audio frame tick");
+        env.state
+            .lock()
+            .unwrap()
+            .signal_due_events(next_tick, &mut env.kernel);
+        assert_eq!(
+            env.kernel.objects().get(ev_obj).unwrap().is_signaled(),
+            Some(true)
+        );
     }
 }

@@ -16,9 +16,11 @@ use viberden_types::{GuestVAddr, KernelObjectHandle};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, MAX_BUFFER_COPY_BYTES_PER_DESC,
-    MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, ServiceCmdMeta, ServiceCmdStatus, ServiceHandler,
+    MAX_BUFFER_COPY_BYTES_TOTAL, OutObject, PendingAudrenUpdate, ServiceCmdMeta, ServiceCmdStatus,
+    ServiceHandler,
 };
 use crate::result::ResultCode;
+use crate::services::audio_renderer::AudioRendererCore;
 use crate::svc::KernelState;
 
 const AUDIO_ERROR_MODULE: u32 = 153;
@@ -1909,6 +1911,8 @@ impl ServiceHandler for AudioRendererManager {
 pub struct AudioRenderer {
     state: Arc<Mutex<AudioState>>,
     params: AudioRendererParams,
+    stream_id: u32,
+    core: Arc<Mutex<AudioRendererCore>>,
     active: bool,
     rendering_time_limit: u32,
     voice_drop_param: f32,
@@ -1920,9 +1924,13 @@ pub struct AudioRenderer {
 
 impl AudioRenderer {
     fn new(state: Arc<Mutex<AudioState>>, params: AudioRendererParams) -> Self {
+        let stream_id = state.lock().map_or(1, |mut g| g.allocate_stream_id());
+        let core = Arc::new(Mutex::new(AudioRendererCore::new(params, stream_id)));
         Self {
             state,
             params,
+            stream_id,
+            core,
             active: false,
             rendering_time_limit: 100,
             voice_drop_param: 1.0,
@@ -1930,6 +1938,12 @@ impl AudioRenderer {
             render_count: 0,
             memory_pool_states: Vec::new(),
             system_event: None,
+        }
+    }
+
+    fn clear_sink_stream(&self) {
+        if let Some(sink) = self.state.lock().ok().and_then(|g| g.pcm_sink()) {
+            sink.clear_stream(self.stream_id);
         }
     }
 
@@ -2077,7 +2091,40 @@ impl AudioRenderer {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
         }
 
-        // Write the 64-byte UpdateDataHeader and section statuses so nn::audio validation succeeds.
+        // When a host PCM sink is attached, defer full DSP parsing, wavebuffer decoding,
+        // mixing, and OutStatus generation to IPC Step 3 (outside KernelLock).
+        let dsp_sink_cfg = self.state.lock().ok().and_then(|g| {
+            g.pcm_sink()
+                .map(|s| (s, g.device_volumes, g.effective_master_volume()))
+        });
+        if let Some((sink, device_volumes, master_volume)) = dsp_sink_cfg {
+            ctx.defer_audren_update(PendingAudrenUpdate {
+                core: Arc::clone(&self.core),
+                in_buf: in_buf.to_vec(),
+                out_cap,
+                out_is_c: matches!(out_slot, OutBufferSlot::C(..)),
+                active: self.active,
+                device_volumes,
+                master_volume,
+                sink,
+            });
+            self.update_count = self.update_count.saturating_add(1);
+            self.render_count = self.render_count.saturating_add(1);
+            if !self.paced_by_guest_clock()
+                && let Some(ev) = self.system_event
+            {
+                let _ = ctx.signal_event(ev);
+            }
+            let mut resp = IpcResponse::ok();
+            // 1-byte placeholder registers the guest output VA in Step 2 so Step 3 overrides it.
+            attach_out_buffer(&mut resp, out_slot, vec![0u8; 1]);
+            if let Some(slot) = perf_slot {
+                attach_out_buffer(&mut resp, slot, vec![0u8; perf_cap]);
+            }
+            return resp;
+        }
+
+        // Headless fast path (`--audio off`): write header + memory pool states with zero DSP cost.
         let mut out_payload = vec![0u8; out_cap];
         let write_hdr_u32 = |buf: &mut [u8], off: usize, val: usize| {
             let v = u32::try_from(val).unwrap_or(u32::MAX);
@@ -2179,6 +2226,7 @@ impl ServiceHandler for AudioRenderer {
             }
             6 => {
                 self.active = false;
+                self.clear_sink_stream();
                 self.sync_frame_timer(ctx);
                 IpcResponse::ok()
             }
@@ -2246,6 +2294,7 @@ impl ServiceHandler for AudioRenderer {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         self.active = false;
+        self.clear_sink_stream();
         self.sync_frame_timer(ctx);
         if let Some(ev) = self.system_event.take() {
             let _ = ctx.release_service_ref(ev);

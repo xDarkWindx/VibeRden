@@ -7,6 +7,7 @@ pub mod acc;
 pub mod aoc;
 pub mod applet;
 pub mod audio;
+pub mod audio_renderer;
 pub mod bcat;
 pub mod bsd;
 pub mod bt;

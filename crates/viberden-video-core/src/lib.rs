@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod codec;
 pub mod convert;
+pub mod host1x;
 pub mod input_queue;
 pub mod layout;
 pub mod session;

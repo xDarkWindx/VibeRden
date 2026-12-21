@@ -186,6 +186,7 @@ pub struct DecodedTexture2d {
     pub format: PixelFormat,
     pub vk_format: vk::Format,
     pub is_bc: bool,
+    pub is_texel_buffer: bool,
     pub aspect: vk::ImageAspectFlags,
     pub swizzle: [vk::ComponentSwizzle; 4],
     pub mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
@@ -1896,9 +1897,7 @@ fn map_tic_texture_type(tt: TextureType) -> Result<TexTarget, GpuExecError> {
         TextureType::Texture3D => Ok(TexTarget::Color3D),
         TextureType::TextureCubemap => Ok(TexTarget::ColorCube),
         TextureType::TextureCubeArray => Ok(TexTarget::ColorArrayCube),
-        TextureType::Texture1DBuffer => Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_1d_buffer",
-        }),
+        TextureType::Texture1DBuffer => Ok(TexTarget::Color1D),
     }
 }
 
@@ -2306,6 +2305,7 @@ pub(crate) fn check_astc_decoded_limit(actual: usize) -> Result<(), GpuExecError
 pub(crate) struct TicDecodedData {
     pub(crate) vk_format: vk::Format,
     pub(crate) is_bc: bool,
+    pub(crate) is_texel_buffer: bool,
     pub(crate) aspect: vk::ImageAspectFlags,
     pub(crate) target: TexTarget,
     pub(crate) width: u32,
@@ -2847,6 +2847,8 @@ pub(crate) fn decode_tic_metadata_only(
     tic: &TicDescriptor,
 ) -> Result<TicDecodedData, GpuExecError> {
     let target = map_tic_texture_type(tic.texture_type)?;
+    let is_texel_buffer = tic.texture_type == TextureType::Texture1DBuffer
+        || tic.header_version == TicHeaderVersion::OneDBuffer;
     if tic.msaa_mode != MsaaMode::Msaa1x1 {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tic_msaa",
@@ -2863,19 +2865,20 @@ pub(crate) fn decode_tic_metadata_only(
     };
     let is_1d = matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D);
     let is_3d = target == TexTarget::Color3D;
-    let (min_mip, max_mip) = if tic.texture_type == TextureType::Texture2DNoMipmap {
-        (0u32, 0u32)
-    } else {
-        let max_valid_mip = tic.max_mip_level;
-        let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
-        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-            u32::from(tic.res_max_mip_level.min(max_valid_mip))
+    let (min_mip, max_mip) =
+        if is_texel_buffer || tic.texture_type == TextureType::Texture2DNoMipmap {
+            (0u32, 0u32)
         } else {
-            u32::from(max_valid_mip)
-        }
-        .max(min_m);
-        (min_m, max_m)
-    };
+            let max_valid_mip = tic.max_mip_level;
+            let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
+            let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
+                u32::from(tic.res_max_mip_level.min(max_valid_mip))
+            } else {
+                u32::from(max_valid_mip)
+            }
+            .max(min_m);
+            (min_m, max_m)
+        };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
     let view_w = (tic.width >> min_mip).max(1);
     let view_h = if is_1d {
@@ -2884,20 +2887,27 @@ pub(crate) fn decode_tic_metadata_only(
         (tic.height >> min_mip).max(1)
     };
     let view_d = if is_3d { (depth >> min_mip).max(1) } else { 1 };
-    validate_texture_view_geometry(
-        target,
-        false,
-        view_w,
-        view_h,
-        view_d,
-        array_layers,
-        mip_levels,
-        None,
-    )
-    .map_err(GpuExecError::InvalidSurface)?;
+    if is_texel_buffer {
+        if view_w == 0 {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
+        }
+    } else {
+        validate_texture_view_geometry(
+            target,
+            false,
+            view_w,
+            view_h,
+            view_d,
+            array_layers,
+            mip_levels,
+            None,
+        )
+        .map_err(GpuExecError::InvalidSurface)?;
+    }
     Ok(TicDecodedData {
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
+        is_texel_buffer,
         aspect: vk::ImageAspectFlags::COLOR,
         target,
         width: view_w,
@@ -2979,6 +2989,8 @@ fn read_tic_texture_data_with_reader_ex(
         op: "maxwell3d_tic_format",
     })?;
     let target = map_tic_texture_type(tic.texture_type)?;
+    let is_texel_buffer = tic.texture_type == TextureType::Texture1DBuffer
+        || tic.header_version == TicHeaderVersion::OneDBuffer;
     if tic.msaa_mode != MsaaMode::Msaa1x1 {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tic_msaa",
@@ -2999,20 +3011,21 @@ fn read_tic_texture_data_with_reader_ex(
     };
     let is_1d = matches!(target, TexTarget::Color1D | TexTarget::ColorArray1D);
     let is_3d = target == TexTarget::Color3D;
-    let (min_mip, max_mip, total_mips) = if tic.texture_type == TextureType::Texture2DNoMipmap {
-        (0u32, 0u32, 1u32)
-    } else {
-        let max_valid_mip = tic.max_mip_level;
-        let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
-        let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
-            u32::from(tic.res_max_mip_level.min(max_valid_mip))
+    let (min_mip, max_mip, total_mips) =
+        if is_texel_buffer || tic.texture_type == TextureType::Texture2DNoMipmap {
+            (0u32, 0u32, 1u32)
         } else {
-            u32::from(max_valid_mip)
-        }
-        .max(min_m);
-        let total = u32::from(max_valid_mip).saturating_add(1);
-        (min_m, max_m, total)
-    };
+            let max_valid_mip = tic.max_mip_level;
+            let min_m = u32::from(tic.res_min_mip_level.min(max_valid_mip));
+            let max_m = if tic.res_max_mip_level >= tic.res_min_mip_level {
+                u32::from(tic.res_max_mip_level.min(max_valid_mip))
+            } else {
+                u32::from(max_valid_mip)
+            }
+            .max(min_m);
+            let total = u32::from(max_valid_mip).saturating_add(1);
+            (min_m, max_m, total)
+        };
     let mip_levels = max_mip.saturating_sub(min_mip).saturating_add(1);
     let view_w = (tic.width >> min_mip).max(1);
     let view_h = if is_1d {
@@ -3023,19 +3036,57 @@ fn read_tic_texture_data_with_reader_ex(
     let is_bc = is_bc_vk_format(vk_format);
     let is_astc = is_astc_2d_tic_format(tic.format);
     let view_d = if is_3d { (depth >> min_mip).max(1) } else { 1 };
-    validate_texture_view_geometry(
-        target,
-        is_bc || is_astc,
-        view_w,
-        view_h,
-        view_d,
-        array_layers,
-        mip_levels,
-        None,
-    )
-    .map_err(GpuExecError::InvalidSurface)?;
+    if is_texel_buffer {
+        if is_bc || is_astc || fmt_info.block_w != 1 || fmt_info.block_h != 1 {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_1d_buffer_compressed",
+            });
+        }
+        if view_w == 0 {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
+        }
+    } else {
+        validate_texture_view_geometry(
+            target,
+            is_bc || is_astc,
+            view_w,
+            view_h,
+            view_d,
+            array_layers,
+            mip_levels,
+            None,
+        )
+        .map_err(GpuExecError::InvalidSurface)?;
+    }
 
     let (raw_pixels, raw_regions, guest_footprint, guest_ranges) = match tic.header_version {
+        TicHeaderVersion::OneDBuffer => {
+            let byte_len_u64 = u64::from(view_w)
+                .checked_mul(u64::from(fmt_info.bytes_per_block))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            let byte_len = usize::try_from(byte_len_u64)
+                .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            check_surface_limit(byte_len)?;
+            let mut out_bytes = vec![0u8; byte_len];
+            if byte_len > 0 {
+                read_gpu(tic.address, &mut out_bytes)?;
+            }
+            let regions = vec![Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: view_w,
+                height: 1,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }];
+            let range = viberden_gpu_core::GpuVAddrRange::new(
+                tic.address,
+                ByteLen::new(byte_len_u64.max(1)),
+            )
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+            (out_bytes, regions, byte_len_u64, vec![range])
+        }
         TicHeaderVersion::Pitch => {
             if mip_levels > 1 || array_layers > 1 || is_3d {
                 return Err(GpuExecError::UnsupportedOp {
@@ -3118,6 +3169,7 @@ fn read_tic_texture_data_with_reader_ex(
     Ok(TicDecodedData {
         vk_format: final_vk_format,
         is_bc: final_is_bc,
+        is_texel_buffer,
         aspect: tic_format_aspect(tic.format),
         target,
         width: view_w,
@@ -3199,6 +3251,9 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
         (tic.height >> min_mip).max(1)
     };
     match tic.header_version {
+        TicHeaderVersion::OneDBuffer => {
+            u64::from(tic.width).checked_mul(u64::from(fmt_info.bytes_per_block))
+        }
         TicHeaderVersion::Pitch => {
             let by = ceil_div_u32(view_h, u32::from(fmt_info.block_h));
             u64::from(tic.pitch_bytes).checked_mul(u64::from(by))
@@ -3660,6 +3715,7 @@ impl TextureDecodeCache {
         };
         if let Some(entry) = self.entries.get_mut(&key)
             && entry.decoded.content_id == content_id
+            && !entry.decoded.is_texel_buffer
         {
             entry.ever_uploaded = true;
             if entry.decoded.target == uploaded_target {
@@ -4435,6 +4491,7 @@ fn make_null_decoded_texture_2d(
         format: PixelFormat::Rgba8Unorm,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         is_bc: false,
+        is_texel_buffer: false,
         aspect: vk::ImageAspectFlags::COLOR,
         swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
         mip_regions,
@@ -4455,6 +4512,9 @@ pub(crate) fn retarget_decoded_texture(
     target: TexTarget,
 ) -> Option<TicDecodedData> {
     use TexTarget::{Color1D, Color2D, ColorArray1D, ColorArray2D, ColorArrayCube, ColorCube};
+    if decoded.is_texel_buffer {
+        return (target == Color1D).then_some(decoded);
+    }
     if decoded.target == target {
         return Some(decoded);
     }
@@ -6693,6 +6753,7 @@ fn heap_texture_uploads(
                         data: &tex.pixels,
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
+                        is_texel_buffer: false,
                     },
                     tex.content_id,
                 )
@@ -6733,6 +6794,8 @@ fn heap_tic_target(tic: &TicDescriptor) -> Option<TexTarget> {
         || tic.width == 0
         || tic.height == 0
         || tic.msaa_mode != MsaaMode::Msaa1x1
+        || tic.texture_type == TextureType::Texture1DBuffer
+        || tic.header_version == TicHeaderVersion::OneDBuffer
         || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
     {
         return None;
@@ -6804,6 +6867,7 @@ fn finalize_heap_decoded_tex(
         format: PixelFormat::Rgba8Unorm,
         vk_format: decoded.vk_format,
         is_bc: decoded.is_bc,
+        is_texel_buffer: decoded.is_texel_buffer,
         aspect: decoded.aspect,
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,
@@ -7472,6 +7536,7 @@ fn resolve_tic_texture(
             format: PixelFormat::Rgba8Unorm,
             vk_format: decoded.vk_format,
             is_bc: false,
+            is_texel_buffer: decoded.is_texel_buffer,
             aspect: decoded.aspect,
             swizzle: decoded.swizzle,
             mip_regions: Arc::from([]),
@@ -7622,6 +7687,7 @@ fn resolve_tic_texture(
         format: PixelFormat::Rgba8Unorm,
         vk_format: decoded.vk_format,
         is_bc: decoded.is_bc,
+        is_texel_buffer: decoded.is_texel_buffer,
         aspect: decoded.aspect,
         swizzle: decoded.swizzle,
         mip_regions: decoded.mip_regions,
@@ -9624,6 +9690,7 @@ impl WorkerState {
                         data: &tex.pixels,
                         astc_gpu_block_dims: tex.astc_gpu_block_dims,
                         sampler: tex.sampler,
+                        is_texel_buffer: tex.is_texel_buffer,
                     },
                     tex.content_id,
                 )
@@ -9867,6 +9934,7 @@ impl WorkerState {
                     data: &tex.pixels,
                     astc_gpu_block_dims: tex.astc_gpu_block_dims,
                     sampler: tex.sampler,
+                    is_texel_buffer: tex.is_texel_buffer,
                 },
                 tex.content_id,
             )
@@ -10692,6 +10760,7 @@ impl WorkerState {
                                 data: &tex.pixels,
                                 astc_gpu_block_dims: tex.astc_gpu_block_dims,
                                 sampler: tex.sampler,
+                                is_texel_buffer: false,
                             },
                             tex.content_id,
                         )
@@ -11366,6 +11435,7 @@ struct StageTexBankMemo {
     unnorm_mask: u128,
     uint_mask: u128,
     sint_mask: u128,
+    sampled_buffer_mask: u128,
     resident_bindings: Vec<(ResidentTexBinding, bool)>,
     resident_guest_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
     as_tex_hits: u64,
@@ -15242,12 +15312,17 @@ impl VkMaxwell3dSink {
             (Vec::new(), Vec::new())
         };
         let t_alias = timers_enabled.then(Instant::now);
-        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask) = if sampled_textures.is_empty() {
-            (0, 0, 0)
-        } else {
-            compute_sampled_tex_type_masks(&sampled_textures)
-        };
-        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 || unnormalized_tex_mask != 0 {
+        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask, sampled_buffer_tex_mask) =
+            if sampled_textures.is_empty() {
+                (0, 0, 0, 0)
+            } else {
+                compute_sampled_tex_type_masks(&sampled_textures)
+            };
+        let tr = if uint_tex_mask != 0
+            || sint_tex_mask != 0
+            || unnormalized_tex_mask != 0
+            || sampled_buffer_tex_mask != 0
+        {
             compute_sink.retranslate_for_resident(
                 &snapshot.qmd,
                 &code,
@@ -15256,6 +15331,7 @@ impl VkMaxwell3dSink {
                 uint_tex_mask,
                 sint_tex_mask,
                 unnormalized_tex_mask,
+                sampled_buffer_tex_mask,
             )?
         } else {
             tr
@@ -15495,7 +15571,7 @@ impl VkMaxwell3dSink {
             && all_simgs_already_dirty;
         let mut uploaded_cp_textures: Vec<(u64, TexTarget)> = Vec::new();
         for t in &sampled_textures {
-            if t.content_id != 0 && !t.pixels.is_empty() {
+            if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
                 uploaded_cp_textures.push((t.content_id, t.target));
             }
         }
@@ -26669,6 +26745,7 @@ impl VkMaxwell3dSink {
         let mut bank_unnorm: [u128; 2] = [0, 0];
         let mut bank_uint: [u128; 2] = [0, 0];
         let mut bank_sint: [u128; 2] = [0, 0];
+        let mut bank_sampled_buf: [u128; 2] = [0, 0];
         let allow_bank_arc = !is_verify_mode && storage_img_ranges.is_empty();
         let mut stage_handles = std::mem::take(&mut self.scratch_tex_handles);
         let mut raw_watched = std::mem::take(&mut self.scratch_raw_watched);
@@ -27029,6 +27106,7 @@ impl VkMaxwell3dSink {
                             bank_unnorm[stage_idx] |= m.unnorm_mask;
                             bank_uint[stage_idx] |= m.uint_mask;
                             bank_sint[stage_idx] |= m.sint_mask;
+                            bank_sampled_buf[stage_idx] |= m.sampled_buffer_mask;
                         }
                     } else {
                         normal_textures.extend(m.normal_textures.iter().cloned());
@@ -27238,13 +27316,15 @@ impl VkMaxwell3dSink {
                             }))
                 {
                     let all_uploaded = fetched_stage.iter().all(|t| {
-                        t.content_id == 0 || self.texture_cache.is_uploaded(t.content_id, t.target)
+                        t.content_id == 0
+                            || t.is_texel_buffer
+                            || self.texture_cache.is_uploaded(t.content_id, t.target)
                     });
                     let stripped_norm: Arc<[DecodedTexture2d]> = fetched_stage
                         .iter()
                         .map(|t| {
                             let mut c = t.clone();
-                            if c.content_id != 0 {
+                            if c.content_id != 0 && !c.is_texel_buffer {
                                 c.pixels = empty_bytes_arc();
                             }
                             c
@@ -27252,11 +27332,13 @@ impl VkMaxwell3dSink {
                         .collect();
                     let (vs_u, fs_u) = compute_unnormalized_tex_masks(&stripped_norm);
                     let (vs_ui, vs_si, fs_ui, fs_si) = compute_integer_tex_masks(&stripped_norm);
-                    let (unnorm_mask, uint_mask, sint_mask) = if stage == ShaderStage::Vertex {
-                        (vs_u, vs_ui, vs_si)
-                    } else {
-                        (fs_u, fs_ui, fs_si)
-                    };
+                    let (vs_sb, _, _, _, fs_sb) = compute_sampled_buffer_tex_masks(&stripped_norm);
+                    let (unnorm_mask, uint_mask, sint_mask, sampled_buffer_mask) =
+                        if stage == ShaderStage::Vertex {
+                            (vs_u, vs_ui, vs_si, vs_sb)
+                        } else {
+                            (fs_u, fs_ui, fs_si, fs_sb)
+                        };
                     let as_tex_hits = self
                         .resident_rt_as_tex_hits
                         .load(Ordering::Relaxed)
@@ -27373,6 +27455,7 @@ impl VkMaxwell3dSink {
                         unnorm_mask,
                         uint_mask,
                         sint_mask,
+                        sampled_buffer_mask,
                         resident_bindings,
                         resident_guest_ranges: res_tex_ctx.out_guest_ranges[res_range_base..]
                             .to_vec(),
@@ -28519,12 +28602,29 @@ impl VkMaxwell3dSink {
                 }
             }
         }
+        let (vs_sb, tcs_sb, tes_sb, gs_sb, fs_sb) = if normal_textures.is_empty() {
+            (bank_sampled_buf[0], 0, 0, 0, bank_sampled_buf[1])
+        } else {
+            let (vs, tcs, tes, gs, fs) = compute_sampled_buffer_tex_masks(&normal_textures);
+            (
+                vs | bank_sampled_buf[0],
+                tcs,
+                tes,
+                gs,
+                fs | bank_sampled_buf[1],
+            )
+        };
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
         rasterizer_state.vs_sint_tex_mask = vs_signed_tex;
         rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
         rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
+        rasterizer_state.vs_sampled_buffer_tex_mask = vs_sb;
+        rasterizer_state.tcs_sampled_buffer_tex_mask = tcs_sb;
+        rasterizer_state.tes_sampled_buffer_tex_mask = tes_sb;
+        rasterizer_state.gs_sampled_buffer_tex_mask = gs_sb;
+        rasterizer_state.fs_sampled_buffer_tex_mask = fs_sb;
 
         let t_rt_prep = self.perf.start_timer();
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
@@ -28904,7 +29004,7 @@ impl VkMaxwell3dSink {
                 .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some_and(|s| s.dirty_on_gpu));
         let mut uploaded_draw_textures: Vec<(u64, TexTarget, bool)> = Vec::new();
         for t in &normal_textures {
-            if t.content_id != 0 && !t.pixels.is_empty() {
+            if t.content_id != 0 && !t.is_texel_buffer && !t.pixels.is_empty() {
                 uploaded_draw_textures.push((t.content_id, t.target, false));
             }
         }
@@ -29334,6 +29434,7 @@ impl VkMaxwell3dSink {
                 format: PixelFormat::Rgba8Unorm,
                 vk_format: eff_vk_fmt,
                 is_bc: false,
+                is_texel_buffer: false,
                 aspect: eff_aspect,
                 swizzle,
                 mip_regions: Arc::from([Maxwell3dMipCopyRegion {
@@ -30458,12 +30559,19 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (vs_unnorm, fs_unnorm) = compute_unnormalized_tex_masks(&textures_2d);
         let (vs_unsigned_tex, vs_signed_tex, fs_unsigned_tex, fs_signed_tex) =
             compute_integer_tex_masks(&textures_2d);
+        let (vs_sb, tcs_sb, tes_sb, gs_sb, fs_sb) =
+            compute_sampled_buffer_tex_masks(&textures_2d);
         rasterizer_state.vs_unnormalized_tex_mask = vs_unnorm;
         rasterizer_state.fs_unnormalized_tex_mask = fs_unnorm;
         rasterizer_state.vs_uint_tex_mask = vs_unsigned_tex;
         rasterizer_state.vs_sint_tex_mask = vs_signed_tex;
         rasterizer_state.fs_uint_tex_mask = fs_unsigned_tex;
         rasterizer_state.fs_sint_tex_mask = fs_signed_tex;
+        rasterizer_state.vs_sampled_buffer_tex_mask = vs_sb;
+        rasterizer_state.tcs_sampled_buffer_tex_mask = tcs_sb;
+        rasterizer_state.tes_sampled_buffer_tex_mask = tes_sb;
+        rasterizer_state.gs_sampled_buffer_tex_mask = gs_sb;
+        rasterizer_state.fs_sampled_buffer_tex_mask = fs_sb;
         let readback_rt_bufs = (0..usize::from(target.format_len))
             .map(|_| self.scratch_buffers.take_rt_linear_uninit())
             .collect();
@@ -30878,6 +30986,26 @@ fn compute_unnormalized_tex_masks(textures: &[DecodedTexture2d]) -> (u128, u128)
         }
     }
     (vs_mask, fs_mask)
+}
+
+fn compute_sampled_buffer_tex_masks(
+    textures: &[DecodedTexture2d],
+) -> (u128, u128, u128, u128, u128) {
+    let (mut vs, mut tcs, mut tes, mut gs, mut fs) = (0u128, 0u128, 0u128, 0u128, 0u128);
+    for tex in textures {
+        if tex.is_texel_buffer && tex.target == TexTarget::Color1D && tex.slot < 128 {
+            let bit = 1u128 << tex.slot;
+            match tex.stage {
+                ShaderStage::Vertex => vs |= bit,
+                ShaderStage::TessControl => tcs |= bit,
+                ShaderStage::TessEval => tes |= bit,
+                ShaderStage::Geometry => gs |= bit,
+                ShaderStage::Fragment => fs |= bit,
+                ShaderStage::Compute | ShaderStage::Task | ShaderStage::Mesh => {}
+            }
+        }
+    }
+    (vs, tcs, tes, gs, fs)
 }
 
 /// Host destination for guest shader dumps (`--dump-failed-shaders` / `--dump-shaders`).

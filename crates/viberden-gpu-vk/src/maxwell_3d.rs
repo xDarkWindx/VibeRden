@@ -3526,6 +3526,13 @@ pub(crate) fn stage_translate_config(
         ShaderStage::Geometry => rast.gs_unnormalized_tex_mask,
         _ => 0,
     };
+    cfg.sampled_buffer_tex_mask = match stage {
+        ShaderStage::Vertex => rast.vs_sampled_buffer_tex_mask,
+        ShaderStage::TessControl => rast.tcs_sampled_buffer_tex_mask,
+        ShaderStage::TessEval => rast.tes_sampled_buffer_tex_mask,
+        ShaderStage::Geometry => rast.gs_sampled_buffer_tex_mask,
+        _ => 0,
+    };
     if stage == ShaderStage::Vertex {
         cfg.uint_tex_mask = rast.vs_uint_tex_mask;
         cfg.sint_tex_mask = rast.vs_sint_tex_mask;
@@ -3753,6 +3760,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     fs_cfg.unnormalized_tex_mask = rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.uint_tex_mask = rasterizer_state.fs_uint_tex_mask;
     fs_cfg.sint_tex_mask = rasterizer_state.fs_sint_tex_mask;
+    fs_cfg.sampled_buffer_tex_mask = rasterizer_state.fs_sampled_buffer_tex_mask;
     fs_cfg.user_clip_enable = rasterizer_state.user_clip_enable;
     fs_cfg.dual_source_blend = device_limits.dual_src_blend
         && blend_states
@@ -3971,6 +3979,12 @@ fn create_set0_descriptor_layout(
         .map(|entry| {
             let desc_ty = if use_dynamic_ubos && entry.class == BindingClass::Ubo {
                 vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else if entry.class == BindingClass::CombinedImageSampler
+                && tex2d_bindings
+                    .iter()
+                    .any(|s| s.descriptor_binding == entry.binding && s.is_texel_buffer)
+            {
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
             } else {
                 vk::DescriptorType::from_raw(entry.class.vk_descriptor_type_raw())
             };
@@ -4146,6 +4160,7 @@ fn merge_all_graphics_stage_bindings(
     eval_r: Option<&viberden_shader::ResourceInfo>,
     gs_r: Option<&viberden_shader::ResourceInfo>,
     fs_r: &viberden_shader::ResourceInfo,
+    rast: RasterizerState,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<MergedStageBindings> {
     let cbuf = merge_cbuf_bindings_stages(&[
@@ -4209,26 +4224,31 @@ fn merge_all_graphics_stage_bindings(
                 ShaderStage::Vertex,
                 vk::ShaderStageFlags::VERTEX,
                 &vs_r.textures_2d,
+                rast.vs_sampled_buffer_tex_mask,
             ),
             (
                 ShaderStage::TessControl,
                 vk::ShaderStageFlags::TESSELLATION_CONTROL,
                 ctrl_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.tcs_sampled_buffer_tex_mask,
             ),
             (
                 ShaderStage::TessEval,
                 vk::ShaderStageFlags::TESSELLATION_EVALUATION,
                 eval_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.tes_sampled_buffer_tex_mask,
             ),
             (
                 ShaderStage::Geometry,
                 vk::ShaderStageFlags::GEOMETRY,
                 gs_r.map_or(&[][..], |r| &r.textures_2d),
+                rast.gs_sampled_buffer_tex_mask,
             ),
             (
                 ShaderStage::Fragment,
                 vk::ShaderStageFlags::FRAGMENT,
                 &fs_r.textures_2d,
+                rast.fs_sampled_buffer_tex_mask,
             ),
         ],
         limits.max_per_stage_combined_image_samplers(),
@@ -4450,6 +4470,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
     fs_cfg.unnormalized_tex_mask = inputs.rasterizer_state.fs_unnormalized_tex_mask;
     fs_cfg.uint_tex_mask = inputs.rasterizer_state.fs_uint_tex_mask;
     fs_cfg.sint_tex_mask = inputs.rasterizer_state.fs_sint_tex_mask;
+    fs_cfg.sampled_buffer_tex_mask = inputs.rasterizer_state.fs_sampled_buffer_tex_mask;
     fs_cfg.invert_point_coord_y = inputs.rasterizer_state.invert_point_coord_y;
     fs_cfg.quantize_frag_depth_unorm24 = quantize_frag_depth_unorm24;
     fs_cfg.alpha_test = canonical_alpha_test(inputs.rasterizer_state.alpha_test);
@@ -4494,6 +4515,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pre.eval.as_ref().map(|r| &r.resources),
         pre.gs.as_ref().map(|r| &r.resources),
         &fs_res.resources,
+        inputs.rasterizer_state,
         inputs.device_limits,
     )?;
     let uses_heap = [
@@ -5823,6 +5845,9 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
             .descriptor_count(4096),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+            .descriptor_count(4096),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
         .max_sets(8192)
@@ -6178,18 +6203,26 @@ fn prepare_descriptors(
 
     let mut img_stack = [(0u32, vk::DescriptorImageInfo::default()); 8];
     let mut img_heap: Vec<(u32, vk::DescriptorImageInfo)>;
+    let mut texel_buf_infos: Vec<(u32, vk::BufferView)> = Vec::new();
     let image_infos: &[(u32, vk::DescriptorImageInfo)] = if pipe.tex2d_bindings.len() <= 8 {
         let mut n = 0usize;
         for spec in &pipe.tex2d_bindings {
             let tex = bound_textures
                 .get(&(spec.stage.as_u8(), spec.slot))
                 .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
-            let info = vk::DescriptorImageInfo::default()
-                .sampler(tex.sampler)
-                .image_view(tex.view)
-                .image_layout(tex.layout);
-            img_stack[n] = (spec.descriptor_binding, info);
-            n += 1;
+            if spec.is_texel_buffer {
+                if tex.buffer_view == vk::BufferView::null() {
+                    return Err(E::RecorderStateViolation("missing_texel_buffer_view"));
+                }
+                texel_buf_infos.push((spec.descriptor_binding, tex.buffer_view));
+            } else {
+                let info = vk::DescriptorImageInfo::default()
+                    .sampler(tex.sampler)
+                    .image_view(tex.view)
+                    .image_layout(tex.layout);
+                img_stack[n] = (spec.descriptor_binding, info);
+                n += 1;
+            }
         }
         &img_stack[..n]
     } else {
@@ -6198,11 +6231,18 @@ fn prepare_descriptors(
             let tex = bound_textures
                 .get(&(spec.stage.as_u8(), spec.slot))
                 .ok_or(E::RecorderStateViolation("missing_texture_2d_binding"))?;
-            let info = vk::DescriptorImageInfo::default()
-                .sampler(tex.sampler)
-                .image_view(tex.view)
-                .image_layout(tex.layout);
-            img_heap.push((spec.descriptor_binding, info));
+            if spec.is_texel_buffer {
+                if tex.buffer_view == vk::BufferView::null() {
+                    return Err(E::RecorderStateViolation("missing_texel_buffer_view"));
+                }
+                texel_buf_infos.push((spec.descriptor_binding, tex.buffer_view));
+            } else {
+                let info = vk::DescriptorImageInfo::default()
+                    .sampler(tex.sampler)
+                    .image_view(tex.view)
+                    .image_layout(tex.layout);
+                img_heap.push((spec.descriptor_binding, info));
+            }
         }
         &img_heap
     };
@@ -6225,7 +6265,8 @@ fn prepare_descriptors(
         infos
     };
     let t_dset = timing_on.then(Instant::now);
-    if reusable_pool != vk::DescriptorPool::null()
+    let cacheable_set = reusable_pool != vk::DescriptorPool::null() && texel_buf_infos.is_empty();
+    if cacheable_set
         && let Some(Some((last_key, last_set))) = last_desc_set.as_deref()
         && last_key.matches_infos(
             pipe.pipeline_layout,
@@ -6244,7 +6285,7 @@ fn prepare_descriptors(
             dyn_offsets,
         }));
     }
-    let cache_key = if reusable_pool != vk::DescriptorPool::null() && desc_set_cache.is_some() {
+    let cache_key = if cacheable_set && desc_set_cache.is_some() {
         DescSetCacheKey::from_infos(
             pipe.pipeline_layout,
             buffer_infos,
@@ -6276,6 +6317,7 @@ fn prepare_descriptors(
         buffer_infos,
         &ssbo_infos,
         image_infos,
+        &texel_buf_infos,
         &storage_img_infos,
         reusable_pool,
         transient,
@@ -6311,6 +6353,7 @@ fn allocate_and_write_set0_descriptor_set(
     buffer_infos: &[(u32, vk::DescriptorBufferInfo)],
     ssbo_infos: &[(u32, vk::DescriptorBufferInfo)],
     image_infos: &[(u32, vk::DescriptorImageInfo)],
+    texel_buf_infos: &[(u32, vk::BufferView)],
     storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
@@ -6339,7 +6382,13 @@ fn allocate_and_write_set0_descriptor_set(
     let desc_set = if let Some(set) = reusable_set {
         set
     } else {
-        let mut pool_sizes = Vec::with_capacity(4);
+        let mut pool_sizes = Vec::with_capacity(5);
+        let texel_buf_count = pipe
+            .tex2d_bindings
+            .iter()
+            .filter(|s| s.is_texel_buffer)
+            .count();
+        let sampled_img_count = pipe.tex2d_bindings.len().saturating_sub(texel_buf_count);
         for (count, ty, err_tag) in [
             (
                 pipe.cbuf_bindings.len(),
@@ -6352,8 +6401,13 @@ fn allocate_and_write_set0_descriptor_set(
                 "ssbo_count_overflow",
             ),
             (
-                pipe.tex2d_bindings.len(),
+                sampled_img_count,
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                "texture_2d_count_overflow",
+            ),
+            (
+                texel_buf_count,
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
                 "texture_2d_count_overflow",
             ),
             (
@@ -6393,6 +6447,7 @@ fn allocate_and_write_set0_descriptor_set(
         .len()
         .saturating_add(ssbo_infos.len())
         .saturating_add(image_infos.len())
+        .saturating_add(texel_buf_infos.len())
         .saturating_add(storage_img_infos.len());
     macro_rules! fill_writes {
         ($push:expr) => {
@@ -6421,6 +6476,15 @@ fn allocate_and_write_set0_descriptor_set(
                         .dst_binding(*binding)
                         .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                         .image_info(std::slice::from_ref(img_info)),
+                );
+            }
+            for (binding, view) in texel_buf_infos {
+                $push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc_set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                        .texel_buffer_view(std::slice::from_ref(view)),
                 );
             }
             for (binding, si_info) in storage_img_infos {
@@ -10351,6 +10415,7 @@ impl Maxwell3dVkSession {
                     crate::maxwell_3d_state::BoundTextureSlot {
                         image,
                         view,
+                        buffer_view: vk::BufferView::null(),
                         sampler,
                         layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                         fast_hit: None,
@@ -10428,6 +10493,7 @@ impl Maxwell3dVkSession {
             crate::maxwell_3d_state::BoundTextureSlot {
                 image,
                 view,
+                buffer_view: vk::BufferView::null(),
                 sampler,
                 layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                 fast_hit: None,
@@ -10487,6 +10553,7 @@ impl Maxwell3dVkSession {
                 data: &data,
                 sampler: Maxwell3dSamplerConfig::default(),
                 astc_gpu_block_dims: None,
+                is_texel_buffer: false,
             };
             let (_, view_type, _) = tex_target_to_vk_types(target);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -10903,6 +10970,7 @@ impl Maxwell3dVkSession {
             crate::maxwell_3d_state::BoundTextureSlot {
                 image,
                 view,
+                buffer_view: vk::BufferView::null(),
                 sampler,
                 layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                 fast_hit: None,
@@ -13617,11 +13685,12 @@ impl Maxwell3dVkSession {
         depth_bias: (f32, f32, f32),
         transient: &mut DrawTransient,
     ) -> Res<FusedDrawOutput> {
+        let mut transient_bound_keys: Vec<(u8, u32)> = Vec::new();
         let tex_uploads = self.prepare_fused_texture_uploads(
             req.textures,
             req.heap.as_ref(),
             transient,
-            None,
+            Some(&mut transient_bound_keys),
             false,
         )?;
         let depth_initialized = ds_upload.depth_uploaded;
@@ -13734,7 +13803,11 @@ impl Maxwell3dVkSession {
             }
             cur_depth_layout
         };
-        self.submit_and_wait(cb)?;
+        let submit_res = self.submit_and_wait(cb);
+        for key in transient_bound_keys {
+            self.bound_textures.remove(&key);
+        }
+        submit_res?;
         let pending_textures = std::mem::take(&mut transient.pending_textures);
         for (key, img) in pending_textures {
             self.insert_resident_texture(key, img, &mut transient.retired_textures);
@@ -13929,6 +14002,34 @@ impl Maxwell3dVkSession {
                 )
             }));
         for (stage, slot, map_key, upload, content_id) in items {
+            if upload.is_texel_buffer {
+                let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let metadata_only = upload.data.is_empty() && upload.mip_regions.is_empty();
+                let tb = crate::kepler_compute_sink::TransientTexelBuffer::create_uniform(
+                    ctx,
+                    slot,
+                    upload.vk_format,
+                    upload.data,
+                    metadata_only.then_some(upload.width),
+                )?;
+                let buffer_view = tb.view;
+                transient.compute_texel_buffers.push(tb);
+                if let Some(keys) = transient_bound_keys.as_deref_mut() {
+                    keys.push(map_key);
+                }
+                self.bound_textures.insert(
+                    map_key,
+                    crate::maxwell_3d_state::BoundTextureSlot {
+                        image: vk::Image::null(),
+                        view: vk::ImageView::null(),
+                        buffer_view,
+                        sampler: vk::Sampler::null(),
+                        layout: Lay::UNDEFINED,
+                        fast_hit: None,
+                    },
+                );
+                continue;
+            }
             let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
             let (_, view_type, _) = tex_target_to_vk_types(upload.target);
             let view_key = ResidentImageViewKey {
@@ -13967,6 +14068,7 @@ impl Maxwell3dVkSession {
                     crate::maxwell_3d_state::BoundTextureSlot {
                         image,
                         view,
+                        buffer_view: vk::BufferView::null(),
                         sampler,
                         layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                         fast_hit: Some(want_fast),
@@ -13989,6 +14091,7 @@ impl Maxwell3dVkSession {
                     crate::maxwell_3d_state::BoundTextureSlot {
                         image,
                         view,
+                        buffer_view: vk::BufferView::null(),
                         sampler,
                         layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                         fast_hit: None,
@@ -14128,6 +14231,7 @@ impl Maxwell3dVkSession {
                 crate::maxwell_3d_state::BoundTextureSlot {
                     image,
                     view,
+                    buffer_view: vk::BufferView::null(),
                     sampler,
                     layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                     fast_hit: None,
@@ -17161,6 +17265,7 @@ impl Maxwell3dVkSession {
                         BoundTextureSlot {
                             image,
                             view,
+                            buffer_view: vk::BufferView::null(),
                             sampler,
                             layout: tex_layout,
                             fast_hit: None,
@@ -17329,6 +17434,7 @@ impl Maxwell3dVkSession {
                         BoundTextureSlot {
                             image: fb_img,
                             view: fb_view,
+                            buffer_view: vk::BufferView::null(),
                             sampler,
                             layout: tex_layout,
                             fast_hit: None,
@@ -17362,6 +17468,7 @@ impl Maxwell3dVkSession {
                         BoundTextureSlot {
                             image: mc_img,
                             view: mc_view,
+                            buffer_view: vk::BufferView::null(),
                             sampler,
                             layout: Lay::SHADER_READ_ONLY_OPTIMAL,
                             fast_hit: None,
@@ -19754,7 +19861,12 @@ impl Maxwell3dVkSession {
             bindings.push((img.binding, desc_ty));
         }
         for tex in &req.sampled_textures {
-            bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
+            let desc_ty = if tex.is_texel_buffer {
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+            } else {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            };
+            bindings.push((tex.binding, desc_ty));
         }
         bindings.sort_by_key(|&(b, _)| b);
 
@@ -19814,13 +19926,16 @@ impl Maxwell3dVkSession {
         let mut inline_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
             Vec::new();
         let mut inline_sampled_imgs: Vec<TransientImage> = Vec::new();
+        let mut inline_uniform_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
+            Vec::new();
         let mut resident_sampled_samplers: Vec<Option<vk::Sampler>> =
             Vec::with_capacity(req.sampled_textures.len());
         for tex in &req.sampled_textures {
-            if tex.resident_surface.is_some()
-                || tex.resident_assemble.is_some()
-                || tex.content_id != 0
-                || tex.metadata_only
+            if !tex.is_texel_buffer
+                && (tex.resident_surface.is_some()
+                    || tex.resident_assemble.is_some()
+                    || tex.content_id != 0
+                    || tex.metadata_only)
             {
                 let eff_sampler = tex.sampler.for_view_format(tex.vk_format);
                 resident_sampled_samplers.push(Some(self.get_or_create_sampler(eff_sampler)?));
@@ -19915,6 +20030,9 @@ impl Maxwell3dVkSession {
         let mut cp_static_tex_uploads: Vec<FusedTexUpload> = Vec::new();
         let mut resident_static_sampled_views: Vec<(u32, vk::ImageView, vk::Sampler)> = Vec::new();
         for (tex_idx, tex) in req.sampled_textures.iter().enumerate() {
+            if tex.is_texel_buffer {
+                continue;
+            }
             if let Some(ref asm) = tex.resident_assemble {
                 let sampler = resident_sampled_samplers
                     .get(tex_idx)
@@ -19960,6 +20078,7 @@ impl Maxwell3dVkSession {
                     data: &tex.pixels,
                     sampler: tex.sampler,
                     astc_gpu_block_dims: None,
+                    is_texel_buffer: false,
                 };
                 // Metadata-only (`TXQ`) images carry no texels (`content_id == 0`); key them under
                 // sentinel `address = u64::MAX` so they never collide with real uploaded textures
@@ -20359,6 +20478,17 @@ impl Maxwell3dVkSession {
                 }
             }
             for (tex_idx, tex) in req.sampled_textures.iter().enumerate() {
+                if tex.is_texel_buffer {
+                    let tb = crate::kepler_compute_sink::TransientTexelBuffer::create_uniform(
+                        ctx,
+                        tex.binding,
+                        tex.vk_format,
+                        &tex.pixels,
+                        tex.metadata_only.then_some(tex.width),
+                    )?;
+                    inline_uniform_texel_bufs.push(tb);
+                    continue;
+                }
                 if tex.resident_assemble.is_some()
                     || (tex.resident_surface.is_none()
                         && (tex.content_id != 0 || tex.metadata_only))
@@ -20457,6 +20587,10 @@ impl Maxwell3dVkSession {
                     inline_texel_bufs.len(),
                 ),
                 (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, total_sampled),
+                (
+                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                    inline_uniform_texel_bufs.len(),
+                ),
             ] {
                 if count > 0 {
                     pool_sizes.push(vk::DescriptorPoolSize {
@@ -20521,6 +20655,9 @@ impl Maxwell3dVkSession {
                         img.destroy(ctx);
                     }
                     for tb in inline_texel_bufs {
+                        tb.destroy(ctx);
+                    }
+                    for tb in inline_uniform_texel_bufs {
                         tb.destroy(ctx);
                     }
                     for img in inline_sampled_imgs {
@@ -20696,6 +20833,15 @@ impl Maxwell3dVkSession {
                     );
                 }
                 ii += 1;
+            }
+            for tb in &inline_uniform_texel_bufs {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(tb.binding)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                        .texel_buffer_view(std::slice::from_ref(&tb.view)),
+                );
             }
             // SAFETY: `set` and all descriptor info slices live across `vkUpdateDescriptorSets`.
             unsafe { dev.update_descriptor_sets(&writes, &[]) };
@@ -21503,6 +21649,9 @@ impl Maxwell3dVkSession {
                 .compute_texel_buffers
                 .extend(inline_texel_bufs);
             self.pending_transient
+                .compute_texel_buffers
+                .extend(inline_uniform_texel_bufs);
+            self.pending_transient
                 .compute_transient_images
                 .extend(inline_sampled_imgs);
             if desc_pool != vk::DescriptorPool::null() {
@@ -21647,6 +21796,9 @@ impl Maxwell3dVkSession {
                 }
             }
             for tb in inline_texel_bufs {
+                tb.destroy(ctx);
+            }
+            for tb in inline_uniform_texel_bufs {
                 tb.destroy(ctx);
             }
             for mut img in inline_storage_imgs.into_iter().chain(inline_sampled_imgs) {

@@ -929,6 +929,9 @@ pub(crate) struct ComputeMipAssembleReq {
 pub(crate) struct ComputeSampledTextureReq {
     pub(crate) binding: u32,
     pub(crate) target: TexTarget,
+    /// True for `TextureType::Texture1DBuffer` (`TicHeaderVersion::OneDBuffer`), bound as
+    /// `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` via `VkBufferView`.
+    pub(crate) is_texel_buffer: bool,
     pub(crate) vk_format: vk::Format,
     pub(crate) aspect: vk::ImageAspectFlags,
     pub(crate) width: u32,
@@ -1568,6 +1571,7 @@ fn make_null_compute_texture(
     ComputeSampledTextureReq {
         binding,
         target,
+        is_texel_buffer: false,
         vk_format: vk::Format::R8G8B8A8_UNORM,
         aspect: vk::ImageAspectFlags::COLOR,
         width: 1,
@@ -1597,9 +1601,10 @@ fn make_null_compute_texture(
 
 pub(crate) fn compute_sampled_tex_type_masks(
     textures: &[ComputeSampledTextureReq],
-) -> (u128, u128, u128) {
+) -> (u128, u128, u128, u128) {
     let base_binding = viberden_shader::texture_2d_descriptor_binding(ShaderStage::Compute, 0);
-    let (mut uint_mask, mut sint_mask, mut unnorm_mask) = (0u128, 0u128, 0u128);
+    let (mut uint_mask, mut sint_mask, mut unnorm_mask, mut sampled_buf_mask) =
+        (0u128, 0u128, 0u128, 0u128);
     for tex in textures {
         let slot = tex.binding.saturating_sub(base_binding);
         if slot < 128 {
@@ -1612,9 +1617,12 @@ pub(crate) fn compute_sampled_tex_type_masks(
             if !tex.normalized_coords {
                 unnorm_mask |= bit;
             }
+            if tex.is_texel_buffer && tex.target == TexTarget::Color1D {
+                sampled_buf_mask |= bit;
+            }
         }
     }
-    (uint_mask, sint_mask, unnorm_mask)
+    (uint_mask, sint_mask, unnorm_mask, sampled_buf_mask)
 }
 
 #[cfg(test)]
@@ -1855,6 +1863,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             reqs.push(ComputeSampledTextureReq {
                 binding: tex.binding,
                 target: decoded.target,
+                is_texel_buffer: decoded.is_texel_buffer,
                 vk_format: decoded.vk_format,
                 aspect: decoded.aspect,
                 width: decoded.width,
@@ -2013,6 +2022,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                     reqs.push(ComputeSampledTextureReq {
                         binding: tex.binding,
                         target: retargeted.target,
+                        is_texel_buffer: false,
                         vk_format: eff_vk_format,
                         aspect: eff_aspect,
                         width: mw,
@@ -2149,6 +2159,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                     reqs.push(ComputeSampledTextureReq {
                         binding: tex.binding,
                         target: retargeted.target,
+                        is_texel_buffer: false,
                         vk_format: eff_fmt,
                         aspect: eff_asp,
                         width: retargeted.width,
@@ -2280,6 +2291,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
         reqs.push(ComputeSampledTextureReq {
             binding: tex.binding,
             target: decoded.target,
+            is_texel_buffer: decoded.is_texel_buffer,
             vk_format: decoded.vk_format,
             aspect: decoded.aspect,
             width: decoded.width,
@@ -3467,20 +3479,75 @@ impl TransientTexelBuffer {
         pixels: &[u8],
         writable: bool,
     ) -> Result<Self, E> {
+        Self::create_with_usage(
+            ctx,
+            binding,
+            vk_format,
+            pixels,
+            None,
+            vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER,
+            writable,
+        )
+    }
+
+    pub(crate) fn create_uniform(
+        ctx: &VkHeadlessContext,
+        binding: u32,
+        vk_format: vk::Format,
+        pixels: &[u8],
+        metadata_only_width: Option<u32>,
+    ) -> Result<Self, E> {
+        Self::create_with_usage(
+            ctx,
+            binding,
+            vk_format,
+            pixels,
+            metadata_only_width,
+            vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER,
+            false,
+        )
+    }
+
+    fn create_with_usage(
+        ctx: &VkHeadlessContext,
+        binding: u32,
+        vk_format: vk::Format,
+        pixels: &[u8],
+        metadata_only_width: Option<u32>,
+        usage: vk::BufferUsageFlags,
+        writable: bool,
+    ) -> Result<Self, E> {
         let byte_len = pixels.len();
-        let alloc_size = u64::try_from(byte_len.max(16)).unwrap_or(16);
-        let view_range = if byte_len == 0 {
-            vk::WHOLE_SIZE
+        let (alloc_size, view_range) = if byte_len == 0
+            && let Some(width) = metadata_only_width
+            && width > 0
+        {
+            // Metadata-only (`TXQ`) query on `OpTypeImage Dim=Buffer`: size the buffer view to
+            // `width * 4` bytes (matching `R8G8B8A8_UNORM` metadata format) so `OpImageQuerySize`
+            // reports the exact texel count.
+            let max_bytes = u64::try_from(viberden_gpu_core::maxwell::DEFAULT_MAX_SURFACE_BYTES)
+                .unwrap_or(64 * 1024 * 1024);
+            let meta_bytes = u64::from(width)
+                .saturating_mul(4)
+                .clamp(16, max_bytes);
+            (meta_bytes, meta_bytes)
         } else {
-            u64::try_from(byte_len).unwrap_or(vk::WHOLE_SIZE)
+            let alloc = u64::try_from(byte_len.max(16)).unwrap_or(16);
+            let range = if byte_len == 0 {
+                vk::WHOLE_SIZE
+            } else {
+                u64::try_from(byte_len).unwrap_or(vk::WHOLE_SIZE)
+            };
+            (alloc, range)
         };
-        let usage = vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
         let buffer = if writable {
             VkBufferEntry::create_readback(ctx, alloc_size, usage)?
         } else {
             VkBufferEntry::create(ctx, alloc_size, usage, HOST_VISIBLE_COHERENT, true)?
         };
-        if let Err(err) = buffer.write_host(ctx, pixels) {
+        if !pixels.is_empty()
+            && let Err(err) = buffer.write_host(ctx, pixels)
+        {
             buffer.destroy(ctx);
             return Err(err);
         }
@@ -3527,6 +3594,7 @@ struct TransientDispatchState {
     storage_imgs: Vec<TransientImage>,
     storage_texel_bufs: Vec<TransientTexelBuffer>,
     sampled_imgs: Vec<TransientImage>,
+    sampled_texel_bufs: Vec<TransientTexelBuffer>,
 }
 
 impl TransientDispatchState {
@@ -3551,6 +3619,9 @@ impl TransientDispatchState {
         }
         for img in self.sampled_imgs {
             img.destroy(ctx);
+        }
+        for tb in self.sampled_texel_bufs {
+            tb.destroy(ctx);
         }
     }
 
@@ -3592,7 +3663,7 @@ impl TransientDispatchState {
                 b.destroy(ctx);
             }
         }
-        for tb in self.storage_texel_bufs.drain(..) {
+        for tb in self.storage_texel_bufs.drain(..).chain(self.sampled_texel_bufs.drain(..)) {
             tb.destroy(ctx);
         }
         for mut img in self.storage_imgs.drain(..).chain(self.sampled_imgs.drain(..)) {
@@ -3967,7 +4038,12 @@ impl ComputeWorker {
             bindings.push((img.binding, desc_ty));
         }
         for tex in &req.sampled_textures {
-            bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
+            let desc_ty = if tex.is_texel_buffer {
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+            } else {
+                vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+            };
+            bindings.push((tex.binding, desc_ty));
         }
         bindings.sort_by_key(|&(b, _)| b);
         bindings
@@ -3998,6 +4074,7 @@ impl ComputeWorker {
             storage_imgs: Vec::with_capacity(req.storage_images.len()),
             storage_texel_bufs: Vec::new(),
             sampled_imgs: Vec::with_capacity(req.sampled_textures.len()),
+            sampled_texel_bufs: Vec::new(),
         };
 
         let setup_res = self.populate_dispatch_resources(req, set_layout, &mut state);
@@ -4212,6 +4289,17 @@ impl ComputeWorker {
             state.storage_imgs.push(ti);
         }
         for tex in &req.sampled_textures {
+            if tex.is_texel_buffer {
+                let tb = TransientTexelBuffer::create_uniform(
+                    &self.ctx,
+                    tex.binding,
+                    tex.vk_format,
+                    &tex.pixels,
+                    tex.metadata_only.then_some(tex.width),
+                )?;
+                state.sampled_texel_bufs.push(tb);
+                continue;
+            }
             let ti = create_transient_image_pooled(
                 &self.ctx,
                 &TransientImageDesc {
@@ -4258,6 +4346,10 @@ impl ComputeWorker {
             (
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 state.sampled_imgs.len(),
+            ),
+            (
+                vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                state.sampled_texel_bufs.len(),
             ),
         ] {
             if count > 0 {
@@ -4389,6 +4481,15 @@ impl ComputeWorker {
                 );
             }
             ii = ii.saturating_add(1);
+        }
+        for tb in &state.sampled_texel_bufs {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(tb.binding)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                    .texel_buffer_view(std::slice::from_ref(&tb.view)),
+            );
         }
         // SAFETY: `desc_set` and all descriptor info structs live across `vkUpdateDescriptorSets`.
         unsafe { dev.update_descriptor_sets(&writes, &[]) };
@@ -4882,6 +4983,7 @@ error={err_msg}
         uint_tex_mask: u128,
         sint_tex_mask: u128,
         unnormalized_tex_mask: u128,
+        sampled_buffer_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_arc_and_hash(
             qmd,
@@ -4892,7 +4994,7 @@ error={err_msg}
             uint_tex_mask,
             sint_tex_mask,
             unnormalized_tex_mask,
-            0,
+            sampled_buffer_tex_mask,
         )
     }
 
@@ -5448,9 +5550,13 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .tex_ns
             .saturating_add(u64::try_from(t_tex.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let t_alias = std::time::Instant::now();
-        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask) =
+        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask, sampled_buffer_tex_mask) =
             compute_sampled_tex_type_masks(&sampled_textures);
-        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 || unnormalized_tex_mask != 0 {
+        let tr = if uint_tex_mask != 0
+            || sint_tex_mask != 0
+            || unnormalized_tex_mask != 0
+            || sampled_buffer_tex_mask != 0
+        {
             self.translate_compute_cached_with_tex_masks(
                 &snapshot.qmd,
                 &code,
@@ -5458,7 +5564,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
                 uint_tex_mask,
                 sint_tex_mask,
                 unnormalized_tex_mask,
-                0,
+                sampled_buffer_tex_mask,
             )?
         } else {
             tr
@@ -6815,6 +6921,7 @@ mod tests {
         let make_decoded = || TicDecodedData {
             vk_format: vk::Format::R8G8B8A8_UNORM,
             is_bc: false,
+            is_texel_buffer: false,
             aspect: vk::ImageAspectFlags::COLOR,
             target: TexTarget::Color2D,
             width: 2,

@@ -242,6 +242,16 @@ pub struct RasterizerState {
     pub fs_uint_tex_mask: u128,
     /// Bitmask of Fragment texture ranks (`0..128`) whose TIC has a signed integer format.
     pub fs_sint_tex_mask: u128,
+    /// Bitmask of Vertex texture ranks (`0..128`) whose TIC is a 1D texel buffer (`OneDBuffer`).
+    pub vs_sampled_buffer_tex_mask: u128,
+    /// Bitmask of `TessControl` texture ranks (`0..128`) whose TIC is a 1D texel buffer.
+    pub tcs_sampled_buffer_tex_mask: u128,
+    /// Bitmask of `TessEval` texture ranks (`0..128`) whose TIC is a 1D texel buffer.
+    pub tes_sampled_buffer_tex_mask: u128,
+    /// Bitmask of Geometry texture ranks (`0..128`) whose TIC is a 1D texel buffer.
+    pub gs_sampled_buffer_tex_mask: u128,
+    /// Bitmask of Fragment texture ranks (`0..128`) whose TIC is a 1D texel buffer (`OneDBuffer`).
+    pub fs_sampled_buffer_tex_mask: u128,
     /// Bitmask of enabled user clip planes (`0..8`, Maxwell `USER_CLIP_ENABLE`, `#292 [B3]`).
     pub user_clip_enable: u8,
     /// Tessellation patch control points (`PATCH_VERTICES`, `1..=32` when tessellation is active).
@@ -806,6 +816,9 @@ pub struct Maxwell3dTextureUpload<'a> {
     /// When `Some((block_w, block_h))`, `data` holds linear deswizzled 16-byte ASTC blocks to be
     /// transcoded to `vk_format` (`BC3_UNORM_BLOCK` / `BC3_SRGB_BLOCK`) via Vulkan compute.
     pub astc_gpu_block_dims: Option<(u32, u32)>,
+    /// True for `TextureType::Texture1DBuffer` (`TicHeaderVersion::OneDBuffer`), bound as
+    /// `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER` via `VkBufferView`.
+    pub is_texel_buffer: bool,
 }
 
 /// Borrowed 2D RGBA/BGRA texture upload descriptor for [`crate::Maxwell3dVkSession::upload_texture_2d`].
@@ -824,6 +837,7 @@ pub(crate) struct Tex2dBindingSpec {
     pub(crate) slot: u32,
     pub(crate) descriptor_binding: u32,
     pub(crate) stage_flags: vk::ShaderStageFlags,
+    pub(crate) is_texel_buffer: bool,
 }
 
 /// Validates and merges per-stage 2D combined image sampler bindings across VS and FS into set 0 specs.
@@ -835,11 +849,12 @@ pub(crate) fn merge_tex2d_bindings(
 ) -> Res<Vec<Tex2dBindingSpec>> {
     merge_tex2d_bindings_stages(
         &[
-            (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex),
+            (ShaderStage::Vertex, vk::ShaderStageFlags::VERTEX, vs_tex, 0),
             (
                 ShaderStage::Fragment,
                 vk::ShaderStageFlags::FRAGMENT,
                 fs_tex,
+                0,
             ),
         ],
         max_per_stage_textures,
@@ -847,11 +862,11 @@ pub(crate) fn merge_tex2d_bindings(
 }
 
 pub(crate) fn merge_tex2d_bindings_stages(
-    stage_lists: &[(ShaderStage, vk::ShaderStageFlags, &[Texture2dBinding])],
+    stage_lists: &[(ShaderStage, vk::ShaderStageFlags, &[Texture2dBinding], u128)],
     max_per_stage_textures: u32,
 ) -> Res<Vec<Tex2dBindingSpec>> {
     let mut merged: BTreeMap<u32, Tex2dBindingSpec> = BTreeMap::new();
-    for &(stage, stage_flags, texs) in stage_lists {
+    for &(stage, stage_flags, texs, sampled_buf_mask) in stage_lists {
         let count = u32::try_from(texs.len())
             .map_err(|_| E::RecorderStateViolation("texture_2d_exceeds_device_limit"))?;
         if count > max_per_stage_textures {
@@ -866,11 +881,15 @@ pub(crate) fn merge_tex2d_bindings_stages(
             if slot >= MAX_TEXTURE_2D_SLOTS {
                 return Err(E::RecorderStateViolation("texture_2d_slot_out_of_range"));
             }
+            let is_texel_buffer = t.target == viberden_shader::TexTarget::Color1D
+                && slot < 128
+                && ((sampled_buf_mask >> slot) & 1) != 0;
             let spec = Tex2dBindingSpec {
                 stage,
                 slot,
                 descriptor_binding: t.binding,
                 stage_flags,
+                is_texel_buffer,
             };
             if merged.insert(t.binding, spec).is_some() {
                 return Err(E::RecorderStateViolation(
@@ -1499,6 +1518,7 @@ pub(crate) struct BoundTexFastHit {
 pub(crate) struct BoundTextureSlot {
     pub(crate) image: vk::Image,
     pub(crate) view: vk::ImageView,
+    pub(crate) buffer_view: vk::BufferView,
     pub(crate) sampler: vk::Sampler,
     pub(crate) layout: vk::ImageLayout,
     pub(crate) fast_hit: Option<BoundTexFastHit>,
@@ -2035,18 +2055,21 @@ mod tests {
                     slot: 0,
                     descriptor_binding: vs_base,
                     stage_flags: vk::ShaderStageFlags::VERTEX,
+                    is_texel_buffer: false,
                 },
                 Tex2dBindingSpec {
                     stage: ShaderStage::Fragment,
                     slot: 0,
                     descriptor_binding: fs_base,
                     stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                    is_texel_buffer: false,
                 },
                 Tex2dBindingSpec {
                     stage: ShaderStage::Fragment,
                     slot: 1,
                     descriptor_binding: fs_base + 1,
                     stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                    is_texel_buffer: false,
                 },
             ]
         );
@@ -2259,6 +2282,11 @@ mod tests {
                 vs_sint_tex_mask: 0,
                 fs_uint_tex_mask: 0,
                 fs_sint_tex_mask: 0,
+                vs_sampled_buffer_tex_mask: 0,
+                tcs_sampled_buffer_tex_mask: 0,
+                tes_sampled_buffer_tex_mask: 0,
+                gs_sampled_buffer_tex_mask: 0,
+                fs_sampled_buffer_tex_mask: 0,
                 user_clip_enable: 0,
                 patch_control_points: 0,
                 shader_isa: ShaderIsa::Maxwell,

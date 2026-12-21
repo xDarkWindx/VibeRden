@@ -3272,6 +3272,7 @@ pub(crate) fn resolve_pipeline_depth_contract(
     if depth_emulated_via_d32
         && rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled
         && !limits.depth_bias_force_unorm
+        && depth_d24_early_z == DepthD24EarlyZMode::FailOnConflict
     {
         return Err(E::UnsupportedDeviceFeature(
             "maxwell3d_depth_bias_unsupported_on_emulated_d24",

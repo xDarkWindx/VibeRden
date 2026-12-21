@@ -30,62 +30,69 @@ pub(crate) enum GameMenuAction {
 /// Attaches the per-game context menu to a library row and reports the picked entry.
 pub(crate) fn game_context_menu(resp: &egui::Response, game: &GameEntry) -> Option<GameMenuAction> {
     let mut picked = None;
-    let has_tid = game.title_id.is_some();
     resp.context_menu(|ui| {
         ui.label(RichText::new(&game.title).strong());
         ui.separator();
-        menu_item(
-            ui,
-            true,
-            "Iniciar jogo",
-            GameMenuAction::Launch,
-            &mut picked,
-        );
-        menu_item(
-            ui,
-            has_tid,
-            "Iniciar sem configuração própria",
-            GameMenuAction::LaunchWithoutCustomConfig,
-            &mut picked,
-        );
-        ui.separator();
-        menu_item(
-            ui,
-            has_tid,
-            "Abrir pasta de saves",
-            GameMenuAction::OpenSaveDir,
-            &mut picked,
-        );
-        menu_item(
-            ui,
-            has_tid,
-            "Abrir pasta de mods",
-            GameMenuAction::OpenModDir,
-            &mut picked,
-        );
-        menu_item(
-            ui,
-            has_tid,
-            "Copiar Title ID",
-            GameMenuAction::CopyTitleId,
-            &mut picked,
-        );
-        ui.separator();
-        menu_item(
-            ui,
-            has_tid,
-            "Editar metadata…",
-            GameMenuAction::EditMetadata,
-            &mut picked,
-        );
-        menu_item(
-            ui,
-            has_tid,
-            "Configurar jogo…",
-            GameMenuAction::Configure,
-            &mut picked,
-        );
+        picked = game_menu_items(ui, game);
     });
+    picked
+}
+
+/// The per-game entries, for any menu that acts on `game`.
+pub(crate) fn game_menu_items(ui: &mut egui::Ui, game: &GameEntry) -> Option<GameMenuAction> {
+    let mut picked = None;
+    let has_tid = game.title_id.is_some();
+    menu_item(
+        ui,
+        true,
+        "Iniciar jogo",
+        GameMenuAction::Launch,
+        &mut picked,
+    );
+    menu_item(
+        ui,
+        has_tid,
+        "Iniciar sem configuração própria",
+        GameMenuAction::LaunchWithoutCustomConfig,
+        &mut picked,
+    );
+    ui.separator();
+    menu_item(
+        ui,
+        has_tid,
+        "Abrir pasta de saves",
+        GameMenuAction::OpenSaveDir,
+        &mut picked,
+    );
+    menu_item(
+        ui,
+        has_tid,
+        "Abrir pasta de mods",
+        GameMenuAction::OpenModDir,
+        &mut picked,
+    );
+    menu_item(
+        ui,
+        has_tid,
+        "Copiar Title ID",
+        GameMenuAction::CopyTitleId,
+        &mut picked,
+    );
+    ui.separator();
+    menu_item(
+        ui,
+        has_tid,
+        "Editar metadata…",
+        GameMenuAction::EditMetadata,
+        &mut picked,
+    );
+    menu_item(
+        ui,
+        has_tid,
+        "Configurar jogo…",
+        GameMenuAction::Configure,
+        &mut picked,
+    );
     picked
 }
 

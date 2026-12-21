@@ -51,6 +51,14 @@ pub(crate) struct GameArtwork {
     pub(crate) preview: Option<ArtSource>,
     /// Preferred square/card thumbnail (`cover` -> `icon` -> embedded `.nro` icon -> `screenshot`).
     pub(crate) thumbnail: Option<ArtSource>,
+    /// Box art.
+    pub(crate) cover: Option<ArtSource>,
+    /// Screenshot.
+    pub(crate) screenshot: Option<ArtSource>,
+    /// Transparent logo.
+    pub(crate) logo: Option<ArtSource>,
+    /// Icon, from the metadata folder or the package itself.
+    pub(crate) icon: Option<ArtSource>,
 }
 
 /// Extracted `.nro` `ASET` metadata and embedded icon location.
@@ -339,22 +347,34 @@ pub(crate) fn resolve_artwork(
     let mut cover = None;
     let mut screenshot = None;
     let mut icon = None;
+    let mut logo = None;
 
     if let (Some(root), Some(tid)) = (meta_root, title_id_hex) {
         let dir = root.join("media").join(tid);
         cover = find_media_image(&dir, "cover").map(ArtSource::File);
         screenshot = find_media_image(&dir, "screenshot").map(ArtSource::File);
         icon = find_media_image(&dir, "icon").map(ArtSource::File);
+        logo = find_media_image(&dir, "logo").map(ArtSource::File);
     }
+    let icon = icon.or(embedded_icon);
 
     let preview = cover
         .clone()
         .or_else(|| screenshot.clone())
+        .or_else(|| icon.clone());
+    let thumbnail = cover
+        .clone()
         .or_else(|| icon.clone())
-        .or_else(|| embedded_icon.clone());
-    let thumbnail = cover.or(icon).or(embedded_icon).or(screenshot);
+        .or_else(|| screenshot.clone());
 
-    GameArtwork { preview, thumbnail }
+    GameArtwork {
+        preview,
+        thumbnail,
+        cover,
+        screenshot,
+        logo,
+        icon,
+    }
 }
 
 fn find_media_image(media_dir: &Path, stem: &str) -> Option<PathBuf> {
@@ -463,6 +483,45 @@ mod tests {
                 u32::try_from(icon_bytes.len()).unwrap()
             ))
         );
+    }
+
+    #[test]
+    fn artwork_slots_stay_apart_and_the_metadata_folder_wins_over_the_package() {
+        let root = std::env::temp_dir().join(format!("viberden-art-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let media = root.join("media").join("0100ABCDEF012000");
+        fs::create_dir_all(&media).unwrap();
+        let file = |name: &str| Some(ArtSource::File(media.join(name)));
+        let embedded = ArtSource::File(PathBuf::from("embedded.jpg"));
+        let resolve = || {
+            resolve_artwork(
+                Some(&root),
+                Some("0100ABCDEF012000"),
+                Some(embedded.clone()),
+            )
+        };
+
+        let art = resolve();
+        assert_eq!(art.icon, Some(embedded.clone()));
+        assert_eq!(art.preview, art.icon);
+        assert_eq!(art.thumbnail, art.icon);
+        assert_eq!((art.cover, art.screenshot, art.logo), (None, None, None));
+
+        fs::write(media.join("screenshot.png"), b"x").unwrap();
+        let art = resolve();
+        assert_eq!(art.preview, file("screenshot.png"));
+        assert_eq!(art.thumbnail, Some(embedded.clone()));
+
+        for name in ["cover.jpg", "icon.jpg", "logo.png"] {
+            fs::write(media.join(name), b"x").unwrap();
+        }
+        let art = resolve();
+        assert_eq!(art.icon, file("icon.jpg"));
+        assert_eq!(art.logo, file("logo.png"));
+        assert_eq!(art.screenshot, file("screenshot.png"));
+        assert_eq!((&art.preview, &art.thumbnail), (&art.cover, &art.cover));
+        assert_eq!(art.cover, file("cover.jpg"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

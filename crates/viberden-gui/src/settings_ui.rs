@@ -91,35 +91,121 @@ pub(crate) struct SettingsActions {
     pub(crate) audio_live_changed: bool,
 }
 
+/// Everything the settings pages read and change.
+pub(crate) struct SettingsData<'a> {
+    pub(crate) tab: &'a mut SettingsTab,
+    pub(crate) settings: &'a mut GuiSettings,
+    pub(crate) runtime: &'a mut RuntimeSettings,
+    pub(crate) user_dirs: &'a UserDataDirs,
+    pub(crate) catalog: &'a ThemeCatalog,
+    pub(crate) diagnostics: &'a [String],
+    pub(crate) controls_preview: ControlsPreviewState,
+    pub(crate) remapping_action: &'a mut Option<KeyAction>,
+    pub(crate) perf_lab: &'a mut PerfLabUiState,
+    pub(crate) audio_ui: &'a mut AudioUiState,
+}
+
+impl SettingsData<'_> {
+    /// Whether the hidden Performance Lab tab is listed.
+    pub(crate) fn lab_visible(&self) -> bool {
+        self.perf_lab.unlocked || self.settings.has_non_default_perf_policies()
+    }
+
+    /// Leaves the lab tab when it is hidden again, and stops waiting for a key outside Controls.
+    pub(crate) fn normalize_tab(&mut self) {
+        if *self.tab == SettingsTab::PerfLab && !self.lab_visible() {
+            *self.tab = SettingsTab::Emulation;
+        }
+        if *self.tab != SettingsTab::Controls {
+            *self.remapping_action = None;
+        }
+    }
+
+    /// Five clicks on the Emulation heading unlock the lab.
+    pub(crate) fn heading_clicked(&mut self) {
+        self.perf_lab.secret_clicks = self.perf_lab.secret_clicks.saturating_add(1);
+        if self.perf_lab.secret_clicks >= 5 {
+            self.perf_lab.unlocked = true;
+            self.perf_lab.secret_clicks = 0;
+            *self.tab = SettingsTab::PerfLab;
+        }
+    }
+
+    fn show_heading(&mut self, ui: &mut egui::Ui) {
+        let text = match *self.tab {
+            SettingsTab::Appearance => "Aparência e Temas",
+            SettingsTab::Graphics => "Gráficos e Apresentação (Vulkan 1.3)",
+            SettingsTab::Audio => "Áudio (Windows WASAPI / HOS DSP)",
+            SettingsTab::System => "Sistema e Região (HOS)",
+            SettingsTab::Filesystem => "Diretórios do Sistema (NAND, SD, Saves e Mods)",
+            SettingsTab::Library => "Biblioteca de Jogos",
+            SettingsTab::Controls => {
+                let label = self.runtime.controller.spec().label;
+                ui.heading(format!("Controles — {label} (Xbox + Teclado)"));
+                ui.add_space(4.0);
+                return;
+            }
+            SettingsTab::Emulation => "Emulação, Chaves e Debug Server",
+            SettingsTab::LogsAndDiagnostics => "Logs & Diagnósticos",
+            SettingsTab::PerfLab => return,
+        };
+        let label = egui::Label::new(RichText::new(text).heading()).sense(egui::Sense::click());
+        if ui.add(label).clicked() && *self.tab == SettingsTab::Emulation {
+            self.heading_clicked();
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Options of the active tab.
+    pub(crate) fn show_tab(&mut self, ui: &mut egui::Ui, actions: &mut SettingsActions) {
+        let settings = &mut *self.settings;
+        let runtime = &mut *self.runtime;
+        let user_dirs = self.user_dirs;
+        match *self.tab {
+            SettingsTab::Appearance => {
+                render_appearance_section(ui, settings, user_dirs, self.catalog, actions);
+            }
+            SettingsTab::Graphics => render_graphics_section(ui, settings, runtime, actions),
+            SettingsTab::Audio => {
+                self.audio_ui.ensure_loaded();
+                render_audio_section(ui, runtime, self.audio_ui, actions);
+            }
+            SettingsTab::System => render_system_section(ui, runtime, actions),
+            SettingsTab::Filesystem => {
+                render_filesystem_section(ui, settings, runtime, user_dirs, actions);
+            }
+            SettingsTab::Library => render_library_section(ui, settings, user_dirs, actions),
+            SettingsTab::Controls => render_controls_section(
+                ui,
+                settings,
+                runtime,
+                self.controls_preview,
+                self.remapping_action,
+                actions,
+            ),
+            SettingsTab::Emulation => render_emulation_section(ui, settings, user_dirs, actions),
+            SettingsTab::LogsAndDiagnostics => {
+                render_logs_diagnostics_section(ui, settings, user_dirs, self.diagnostics, actions);
+            }
+            SettingsTab::PerfLab => {
+                render_perf_lab_section(ui, settings, self.tab, self.perf_lab, actions);
+            }
+        }
+    }
+}
+
 /// Renders the modal/floating Settings window when `open` is true.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "settings window renders tabs including live controller preview and key remapping state"
-)]
 pub(crate) fn show_settings_window(
     ctx: &egui::Context,
     open: &mut bool,
-    tab: &mut SettingsTab,
-    settings: &mut GuiSettings,
-    runtime: &mut RuntimeSettings,
-    user_dirs: &UserDataDirs,
-    catalog: &ThemeCatalog,
-    diagnostics: &[String],
-    controls_preview: ControlsPreviewState,
-    remapping_action: &mut Option<KeyAction>,
-    perf_lab: &mut PerfLabUiState,
-    audio_ui: &mut AudioUiState,
+    data: &mut SettingsData<'_>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     if !*open {
-        *remapping_action = None;
+        *data.remapping_action = None;
         return actions;
     }
-
-    let show_lab_tab = perf_lab.unlocked || settings.has_non_default_perf_policies();
-    if !show_lab_tab && *tab == SettingsTab::PerfLab {
-        *tab = SettingsTab::Emulation;
-    }
+    data.normalize_tab();
 
     egui::Window::new("⚙ Ajustes do VibeRden")
         .open(open)
@@ -128,6 +214,8 @@ pub(crate) fn show_settings_window(
         .default_height(520.0)
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let lab = data.lab_visible();
+                let tab = &mut *data.tab;
                 ui.selectable_value(tab, SettingsTab::Appearance, "Aparência");
                 ui.selectable_value(tab, SettingsTab::Graphics, "Gráficos");
                 ui.selectable_value(tab, SettingsTab::Audio, "Áudio");
@@ -137,7 +225,7 @@ pub(crate) fn show_settings_window(
                 ui.selectable_value(tab, SettingsTab::Controls, "Controles");
                 ui.selectable_value(tab, SettingsTab::Emulation, "Emulação");
                 ui.selectable_value(tab, SettingsTab::LogsAndDiagnostics, "Logs & Diagnósticos");
-                if show_lab_tab {
+                if lab {
                     ui.selectable_value(
                         tab,
                         SettingsTab::PerfLab,
@@ -146,88 +234,10 @@ pub(crate) fn show_settings_window(
                 }
             });
             ui.separator();
-            if *tab != SettingsTab::Controls {
-                *remapping_action = None;
-            }
-            egui::ScrollArea::vertical().show(ui, |ui| match *tab {
-                SettingsTab::Appearance => {
-                    ui.heading("Aparência e Temas");
-                    ui.add_space(4.0);
-                    render_appearance_section(ui, settings, user_dirs, catalog, &mut actions);
-                }
-                SettingsTab::Graphics => {
-                    ui.heading("Gráficos e Apresentação (Vulkan 1.3)");
-                    ui.add_space(4.0);
-                    render_graphics_section(ui, settings, runtime, &mut actions);
-                }
-                SettingsTab::Audio => {
-                    ui.heading("Áudio (Windows WASAPI / HOS DSP)");
-                    ui.add_space(4.0);
-                    audio_ui.ensure_loaded();
-                    render_audio_section(ui, runtime, audio_ui, &mut actions);
-                }
-                SettingsTab::System => {
-                    ui.heading("Sistema e Região (HOS)");
-                    ui.add_space(4.0);
-                    render_system_section(ui, runtime, &mut actions);
-                }
-                SettingsTab::Filesystem => {
-                    ui.heading("Diretórios do Sistema (NAND, SD, Saves e Mods)");
-                    ui.add_space(4.0);
-                    render_filesystem_section(ui, settings, runtime, user_dirs, &mut actions);
-                }
-                SettingsTab::Library => {
-                    ui.heading("Biblioteca de Jogos");
-                    ui.add_space(4.0);
-                    render_library_section(ui, settings, user_dirs, &mut actions);
-                }
-                SettingsTab::Controls => {
-                    ui.heading(format!(
-                        "Controles — {} (Xbox + Teclado)",
-                        runtime.controller.spec().label
-                    ));
-                    ui.add_space(4.0);
-                    render_controls_section(
-                        ui,
-                        settings,
-                        runtime,
-                        controls_preview,
-                        remapping_action,
-                        &mut actions,
-                    );
-                }
-                SettingsTab::Emulation => {
-                    let heading = ui.add(
-                        egui::Label::new(
-                            RichText::new("Emulação, Chaves e Debug Server").heading(),
-                        )
-                        .sense(egui::Sense::click()),
-                    );
-                    if heading.clicked() {
-                        perf_lab.secret_clicks = perf_lab.secret_clicks.saturating_add(1);
-                        if perf_lab.secret_clicks >= 5 {
-                            perf_lab.unlocked = true;
-                            perf_lab.secret_clicks = 0;
-                            *tab = SettingsTab::PerfLab;
-                        }
-                    }
-                    ui.add_space(4.0);
-                    render_emulation_section(ui, settings, user_dirs, &mut actions);
-                }
-                SettingsTab::LogsAndDiagnostics => {
-                    ui.heading("Logs & Diagnósticos");
-                    ui.add_space(4.0);
-                    render_logs_diagnostics_section(
-                        ui,
-                        settings,
-                        user_dirs,
-                        diagnostics,
-                        &mut actions,
-                    );
-                }
-                SettingsTab::PerfLab => {
-                    render_perf_lab_section(ui, settings, tab, perf_lab, &mut actions);
-                }
+            data.normalize_tab();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                data.show_heading(ui);
+                data.show_tab(ui, &mut actions);
             });
         });
 
@@ -296,7 +306,8 @@ pub(crate) fn render_audio_section(
                             } else {
                                 dev.name.clone()
                             };
-                            let selected = runtime.audio.explicit_device_id() == Some(dev.id.as_str());
+                            let selected =
+                                runtime.audio.explicit_device_id() == Some(dev.id.as_str());
                             if ui.selectable_label(selected, label).clicked() {
                                 runtime.audio.device_id.clone_from(&dev.id);
                                 actions.save_settings = true;
@@ -1009,28 +1020,35 @@ fn render_appearance_section(
                 ui.end_row();
             }
 
-            ui.label("Modo da Biblioteca:");
-            egui::ComboBox::from_id_salt("cfg_lib_variant")
-                .selected_text(library_view_label(settings.library_variant))
-                .show_ui(ui, |ui| {
-                    for mode in [
-                        LibraryViewMode::List,
-                        LibraryViewMode::Grid,
-                        LibraryViewMode::Carousel,
-                    ] {
-                        if ui
-                            .selectable_value(
-                                &mut settings.library_variant,
-                                mode,
-                                library_view_label(mode),
-                            )
-                            .changed()
-                        {
-                            actions.save_settings = true;
+            // A theme without the native frame arranges the library itself.
+            let arranged = catalog
+                .get(&settings.ui_theme)
+                .and_then(|p| p.manifest.ui.as_ref())
+                .is_some_and(|ui| !ui.native_frame);
+            if !arranged {
+                ui.label("Modo da Biblioteca:");
+                egui::ComboBox::from_id_salt("cfg_lib_variant")
+                    .selected_text(library_view_label(settings.library_variant))
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            LibraryViewMode::List,
+                            LibraryViewMode::Grid,
+                            LibraryViewMode::Carousel,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut settings.library_variant,
+                                    mode,
+                                    library_view_label(mode),
+                                )
+                                .changed()
+                            {
+                                actions.save_settings = true;
+                            }
                         }
-                    }
-                });
-            ui.end_row();
+                    });
+                ui.end_row();
+            }
 
             ui.label("Tema do Overlay:");
             egui::ComboBox::from_id_salt("cfg_overlay_theme")
@@ -1914,12 +1932,12 @@ fn render_perf_lab_section(
                             .small()
                             .color(Color32::from_rgb(245, 190, 70))
                     }
-                    Some(ModeKind::Verify) => {
-                        RichText::new("verify").small().color(Color32::from_rgb(90, 210, 245))
-                    }
-                    _ if current_name != spec.default_mode => {
-                        RichText::new("ativo").small().color(Color32::from_rgb(120, 220, 140))
-                    }
+                    Some(ModeKind::Verify) => RichText::new("verify")
+                        .small()
+                        .color(Color32::from_rgb(90, 210, 245)),
+                    _ if current_name != spec.default_mode => RichText::new("ativo")
+                        .small()
+                        .color(Color32::from_rgb(120, 220, 140)),
                     _ => RichText::new("padrão").small().weak(),
                 };
                 ui.label(status_text);
@@ -2319,16 +2337,18 @@ mod tests {
                     let _ = show_settings_window(
                         ctx,
                         &mut open,
-                        &mut cur_tab,
-                        &mut settings,
-                        &mut runtime,
-                        &dirs,
-                        &catalog,
-                        &[],
-                        ControlsPreviewState::default(),
-                        &mut remap,
-                        &mut perf_lab,
-                        &mut audio_ui,
+                        &mut super::SettingsData {
+                            tab: &mut cur_tab,
+                            settings: &mut settings,
+                            runtime: &mut runtime,
+                            user_dirs: &dirs,
+                            catalog: &catalog,
+                            diagnostics: &[],
+                            controls_preview: ControlsPreviewState::default(),
+                            remapping_action: &mut remap,
+                            perf_lab: &mut perf_lab,
+                            audio_ui: &mut audio_ui,
+                        },
                     );
                 });
                 last_text = collect_shape_texts(&out.shapes);

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use eframe::egui::{self, Color32, Stroke, Visuals};
 use viberden_session::UserDataDirs;
 use viberden_theme::{
-    GuiSettings, KeyAction, ResolvedLibrary, ResolvedOverlay, ResolvedUi, ThemeCatalog,
-    resolve_library, resolve_overlay, resolve_ui,
+    GuiSettings, KeyAction, LayoutNode, ResolvedLibrary, ResolvedOverlay, ResolvedUi, StyleSheet,
+    ThemeCatalog, load_style_sheet, resolve_library, resolve_overlay, resolve_ui,
 };
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
@@ -23,17 +23,26 @@ use crate::gamepad::{
 use crate::library::{GameEntry, GameKind, scan_game_dirs};
 use crate::nine_slice::to_color32;
 use crate::overlay_view::show_floating_overlay;
+use crate::package_scan::{PackageCache, PackageScan};
+use crate::playtime::{PlayTimes, play_key};
 use crate::runner::{
     CliRunner, ControllerInputState, RunStatus, RuntimeSettings, legacy_exe_config_path,
     load_runtime_settings_with_legacy_fallback, load_settings_with_legacy_fallback,
-    resolve_host_user_dirs, runtime_settings_file_path, save_runtime_settings_to, save_settings_to,
-    settings_file_path,
+    locate_cli_binary, resolve_host_user_dirs, runtime_settings_file_path,
+    save_runtime_settings_to, save_settings_to, settings_file_path,
 };
+use crate::settings_page::show_settings_page;
 use crate::settings_ui::{
-    AudioUiState, ControlsPreviewState, PerfLabUiState, SettingsTab, file_dialog_for_dir,
-    file_dialog_for_file, show_settings_window, sync_linked_layers, ui_palette_choices,
+    AudioUiState, ControlsPreviewState, PerfLabUiState, SettingsActions, SettingsData, SettingsTab,
+    file_dialog_for_dir, file_dialog_for_file, show_settings_window, sync_linked_layers,
+    ui_palette_choices,
 };
-use crate::standard_view::{StandardCommand, show_standard_view};
+use crate::skin::{Skin, style_from_sheet};
+use crate::standard_view::{StandardCommand, show_running_view, show_standard_view};
+use crate::themed_view::{
+    ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
+    show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
+};
 use crate::win32_viewport::{Win32ChildViewport, egui_rect_to_physical};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +102,60 @@ struct CachedResolvedLayers {
     ui: ResolvedUi,
     library: ResolvedLibrary,
     overlay: ResolvedOverlay,
+    /// Style sheet of the interface theme; shared by the layers of every window size.
+    sheet: Option<Arc<StyleSheet>>,
+    /// Why the sheet could not be used.
+    sheet_problem: Option<String>,
+}
+
+impl CachedResolvedLayers {
+    fn resolve(
+        key: ThemeResolveKey,
+        catalog: &ThemeCatalog,
+        settings: &GuiSettings,
+        previous: Option<Self>,
+    ) -> Self {
+        let (ui, library, overlay) =
+            resolve_active_layers_for(catalog, settings, key.viewport_w, key.viewport_h);
+        // Dragging a window edge comes here every frame, and a sheet has thousands of lines.
+        if let Some(old) = previous
+            && old.key.catalog_gen == key.catalog_gen
+            && old.ui.theme_id == ui.theme_id
+            && old.ui.style == ui.style
+        {
+            return Self {
+                key,
+                ui,
+                library,
+                overlay,
+                ..old
+            };
+        }
+        // A builtin package has no folder, and no sheet either.
+        let folder = catalog.get(&ui.theme_id).and_then(|p| p.root_dir.as_ref());
+        let loaded = folder.map(|dir| {
+            load_style_sheet(dir, &ui.style).map_err(|err| format!("tema `{}`: {err}", ui.theme_id))
+        });
+        let (sheet, sheet_problem) = match loaded {
+            Some(Ok(sheet)) => (sheet.map(Arc::new), None),
+            Some(Err(err)) => (None, Some(err)),
+            None => (None, None),
+        };
+        Self {
+            key,
+            ui,
+            library,
+            overlay,
+            sheet,
+            sheet_problem,
+        }
+    }
+
+    /// Layout of the launcher when the theme arranges all of it.
+    fn themed_layout(&self) -> Option<&LayoutNode> {
+        self.sheet.as_ref()?;
+        themed_layout(&self.ui, &self.library)
+    }
 }
 
 #[derive(Default)]
@@ -115,26 +178,15 @@ impl ThemeLayerCache {
             .as_ref()
             .is_some_and(|c| c.key.matches(catalog_gen, settings, viewport_w, viewport_h));
         if !hit {
-            let (ui, library, overlay) =
-                resolve_active_layers_for(catalog, settings, viewport_w, viewport_h);
             let key = ThemeResolveKey::from_state(catalog_gen, settings, viewport_w, viewport_h);
-            self.entry = Some(CachedResolvedLayers {
-                key,
-                ui,
-                library,
-                overlay,
-            });
+            let previous = self.entry.take();
+            self.entry = Some(CachedResolvedLayers::resolve(
+                key, catalog, settings, previous,
+            ));
         }
         let layers = self.entry.get_or_insert_with(|| {
-            let (ui, library, overlay) =
-                resolve_active_layers_for(catalog, settings, viewport_w, viewport_h);
             let key = ThemeResolveKey::from_state(catalog_gen, settings, viewport_w, viewport_h);
-            CachedResolvedLayers {
-                key,
-                ui,
-                library,
-                overlay,
-            }
+            CachedResolvedLayers::resolve(key, catalog, settings, None)
         });
         (layers, !hit)
     }
@@ -182,6 +234,13 @@ pub(crate) struct VibeRdenApp {
     active_runtime: Option<RuntimeSettings>,
     /// Focusless Win32 child `HWND` hosting `viberden-cli`'s direct Vulkan swapchain surface.
     native_viewport: Option<Win32ChildViewport>,
+    packages: PackageCache,
+    package_scan: PackageScan,
+    play_times: PlayTimes,
+    /// Record key of the title running now.
+    playing: Option<String>,
+    themed: ThemedState,
+    settings_search: String,
     startup_launch: Option<(usize, Option<crate::RunOptions>)>,
     automated_run: Option<AutomatedRun>,
 }
@@ -231,19 +290,26 @@ impl VibeRdenApp {
         let mut assets = ThemeAssetCache::default();
         assets.register_catalog_fonts(&cc.egui_ctx, &catalog);
 
-        let (games, lib_diags) =
-            scan_game_dirs(&settings.game_dirs, settings.metadata_dir.as_deref());
+        let (packages, cache_problem) = PackageCache::load(package_cache_dir(&user_dirs));
+        let (games, lib_diags) = scan_game_dirs(
+            &settings.game_dirs,
+            settings.metadata_dir.as_deref(),
+            &packages,
+        );
+        let (play_times, play_problem) =
+            PlayTimes::load(user_dirs.config_dir().join("playtime.cfg"));
         let mut diagnostics: Vec<String> = catalog
             .diagnostics
             .iter()
             .map(|d| format!("{}: {}", d.path.display(), d.message))
             .collect();
         diagnostics.extend(lib_diags);
+        diagnostics.extend(cache_problem);
         diagnostics.extend(assets.diagnostics.iter().cloned());
 
         let compiled_keys = CompiledKeyBindings::from_bindings(&settings.key_bindings);
 
-        Self {
+        let mut app = Self {
             user_dirs,
             settings,
             settings_path,
@@ -272,14 +338,22 @@ impl VibeRdenApp {
             perf_lab: PerfLabUiState::default(),
             audio_ui: AudioUiState::default(),
             fullscreen: false,
-            status_banner: load_err.or(runtime_load_err),
+            status_banner: load_err.or(runtime_load_err).or(play_problem),
             diagnostics,
             game_props: GamePropsWindow::default(),
             active_runtime: None,
             native_viewport: Win32ChildViewport::try_create(cc),
+            packages,
+            package_scan: PackageScan::default(),
+            play_times,
+            playing: None,
+            themed: ThemedState::default(),
+            settings_search: String::new(),
             startup_launch: None,
             automated_run: None,
-        }
+        };
+        app.scan_packages(&cc.egui_ctx);
+        app
     }
 
     pub(crate) fn queue_library_launch(
@@ -389,13 +463,58 @@ impl VibeRdenApp {
             .extend(self.assets.diagnostics.iter().cloned());
     }
 
-    fn rescan_library(&mut self) {
+    fn rescan_library(&mut self, ctx: &egui::Context) {
+        let selected = self
+            .selected_idx
+            .and_then(|idx| self.games.get(idx))
+            .map(|game| game.path.clone());
+        let (packages, cache_problem) = PackageCache::load(package_cache_dir(&self.user_dirs));
+        self.packages = packages;
         let (games, diags) = scan_game_dirs(
             &self.settings.game_dirs,
             self.settings.metadata_dir.as_deref(),
+            &self.packages,
         );
         self.games = games;
-        self.diagnostics.extend(diags);
+        // Titles and their order can change with what was read.
+        self.selected_idx = selected.and_then(|p| self.games.iter().position(|g| g.path == p));
+        for message in diags.into_iter().chain(cache_problem) {
+            if !self.diagnostics.contains(&message) {
+                self.diagnostics.push(message);
+            }
+        }
+        self.scan_packages(ctx);
+    }
+
+    /// Reads icons and titles of packages not seen before, in the background.
+    fn scan_packages(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.package_scan.start(
+            &locate_cli_binary(),
+            self.settings.prod_keys_path.as_deref(),
+            &self.packages,
+            &self.games,
+            move || ctx.request_repaint(),
+        );
+    }
+
+    fn poll_package_scan(&mut self, ctx: &egui::Context) {
+        let Some(messages) = self.package_scan.poll() else {
+            return;
+        };
+        for message in messages {
+            if !self.diagnostics.contains(&message) {
+                self.diagnostics.push(message);
+            }
+        }
+        self.rescan_library(ctx);
+    }
+
+    fn track_play_time(&mut self) {
+        let running = self.playing.as_deref().filter(|_| self.runner.is_running());
+        if let Err(err) = self.play_times.track(running, std::time::Instant::now()) {
+            self.status_banner = Some(err);
+        }
     }
 
     fn launch_game_at(&mut self, idx: usize, ctx: &egui::Context, with_custom: bool) {
@@ -433,6 +552,7 @@ impl VibeRdenApp {
             ctx,
         );
         self.active_runtime = Some(runtime);
+        self.playing = Some(play_key(&game));
     }
 
     fn handle_game_menu(&mut self, idx: usize, action: GameMenuAction, ctx: &egui::Context) {
@@ -539,6 +659,13 @@ impl VibeRdenApp {
             self.show_console_log = false;
             self.game_props = GamePropsWindow::default();
             self.active_runtime = None;
+            // Counted with the library's record when the file is in it.
+            self.playing = Some(
+                self.games
+                    .iter()
+                    .find(|g| g.path == path)
+                    .map_or_else(|| path.to_string_lossy().into_owned(), play_key),
+            );
             let present_hwnd = self.present_hwnd();
             self.runner.launch(
                 &title,
@@ -553,7 +680,7 @@ impl VibeRdenApp {
         }
     }
 
-    fn add_folder_dialog(&mut self) {
+    fn add_folder_dialog(&mut self, ctx: &egui::Context) {
         let last_game_dir = self.settings.game_dirs.last().map(String::as_str);
         if let Some(dir) =
             file_dialog_for_dir(last_game_dir, None, false, self.user_dirs.root()).pick_folder()
@@ -562,7 +689,7 @@ impl VibeRdenApp {
             if !self.settings.game_dirs.contains(&s) {
                 self.settings.game_dirs.push(s);
                 self.persist_settings();
-                self.rescan_library();
+                self.rescan_library(ctx);
             }
         }
     }
@@ -725,7 +852,7 @@ impl VibeRdenApp {
                 EmuAmpCommand::CycleTheme => self.cycle_ui_theme(),
                 EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
                 EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
-                EmuAmpCommand::AddFolder => self.add_folder_dialog(),
+                EmuAmpCommand::AddFolder => self.add_folder_dialog(ctx),
                 EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 EmuAmpCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
                 EmuAmpCommand::SetAudioLive {
@@ -758,7 +885,7 @@ impl VibeRdenApp {
             match cmd {
                 StandardCommand::SaveSettings => self.persist_settings(),
                 StandardCommand::OpenFile => self.open_file_and_run(ctx),
-                StandardCommand::AddFolder => self.add_folder_dialog(),
+                StandardCommand::AddFolder => self.add_folder_dialog(ctx),
                 StandardCommand::OpenSettings => self.settings_open = true,
                 StandardCommand::StopGame => {
                     self.live_texture = None;
@@ -788,12 +915,276 @@ impl VibeRdenApp {
             }
         }
     }
+
+    fn show_emuamp(
+        &mut self,
+        ctx: &egui::Context,
+        telemetry: &crate::runner::LiveTelemetry,
+        input_label: &str,
+    ) -> Option<egui::Rect> {
+        let out = if let (Some(emu_pkg), Some(layers)) =
+            (self.catalog.get("emuamp"), self.layer_cache.current())
+        {
+            show_emuamp_view(
+                ctx,
+                emu_pkg,
+                &layers.ui,
+                &layers.library,
+                &layers.overlay,
+                &mut self.assets,
+                &self.settings,
+                &self.runtime_settings,
+                &mut self.emuamp_panels,
+                &mut self.playlist_sort,
+                &self.games,
+                &mut self.selected_idx,
+                &mut self.search,
+                &self.runner,
+                telemetry,
+                input_label,
+                self.live_texture.as_ref(),
+                &mut self.show_console_log,
+                self.status_banner.as_deref(),
+            )
+        } else {
+            crate::emuamp_view::EmuAmpViewOutput::default()
+        };
+        self.handle_emuamp_commands(ctx, out.commands);
+        out.native_video_rect
+    }
+
+    /// Hides the native frame while the theme draws the window buttons, and brings it back after.
+    fn sync_window_frame(&mut self, ctx: &egui::Context, themed: bool) {
+        let hide = themed
+            && self
+                .layer_cache
+                .current()
+                .and_then(CachedResolvedLayers::themed_layout)
+                .is_some_and(draws_close_button);
+        if hide != self.themed.frame_hidden {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!hide));
+            self.themed.frame_hidden = hide;
+        }
+    }
+
+    /// The launcher as the theme's layout says; returns where a running game draws.
+    fn show_themed(
+        &mut self,
+        ctx: &egui::Context,
+        telemetry: &crate::runner::LiveTelemetry,
+        input_label: &str,
+    ) -> Option<egui::Rect> {
+        let layers = self.layer_cache.current()?;
+        let layout = layers.themed_layout()?;
+        let covered = self.settings_open && layers.ui.settings.as_ref().is_some_and(|s| s.cover);
+        if covered {
+            return None;
+        }
+        let skin = skin_of(layers, &mut self.assets, &self.catalog)?;
+        let themes = theme_names(&self.catalog);
+        let notice = self
+            .status_banner
+            .clone()
+            .or_else(|| match self.runner.status {
+                RunStatus::Finished {
+                    ref title,
+                    exit_code,
+                } if exit_code != Some(0) && !self.show_console_log => Some(format!(
+                    "{title} terminou com erro (código {})",
+                    exit_code.map_or_else(|| String::from("interrompido"), |c| c.to_string())
+                )),
+                _ => None,
+            });
+        let input = ThemedInput {
+            games: &self.games,
+            play_times: &self.play_times,
+            sort: self.settings.library_sort,
+            card_size: self.settings.card_size,
+            themes: &themes,
+            overlay: self.settings.show_overlay,
+            version: &viberden_build_info::CURRENT.version_tag(),
+            notice: notice.as_deref(),
+        };
+        if !(self.runner.is_running() || self.runner.is_stopping()) {
+            let commands = show_themed_view(
+                ctx,
+                skin,
+                layout,
+                &input,
+                &mut self.themed,
+                &mut self.selected_idx,
+                &mut self.search,
+            );
+            if self.show_console_log {
+                show_log_window(ctx, &mut self.show_console_log, &self.runner.log_lines);
+            }
+            self.handle_themed_commands(ctx, commands);
+            return None;
+        }
+        let title = self.runner.active_title().to_owned();
+        let commands = show_running_bar(ctx, skin, layout, &input, &mut self.themed, &title);
+        let out = show_running_view(
+            ctx,
+            &mut self.settings,
+            &self.runtime_settings,
+            &layers.ui,
+            &layers.library,
+            &layers.overlay,
+            &self.assets,
+            &self.runner,
+            telemetry,
+            input_label,
+            self.live_texture.as_ref(),
+            &mut self.show_console_log,
+        );
+        if self.settings.show_overlay && !self.runner.is_using_native_swapchain() {
+            let log_badge = self.settings.active_log_badge();
+            show_floating_overlay(
+                ctx,
+                &layers.overlay,
+                &self.assets,
+                self.runner.elapsed_secs(),
+                true,
+                telemetry,
+                log_badge.as_deref(),
+            );
+        }
+        self.handle_themed_commands(ctx, commands);
+        self.handle_standard_commands(ctx, out.commands);
+        out.native_video_rect
+    }
+
+    fn show_themed_settings(&mut self, ctx: &egui::Context) -> SettingsActions {
+        if !self.settings_open {
+            self.remapping_action = None;
+            return SettingsActions::default();
+        }
+        let Some(layers) = self.layer_cache.current() else {
+            return SettingsActions::default();
+        };
+        let (Some(layout), Some(spec), Some(mut skin)) = (
+            layers.themed_layout(),
+            layers.ui.settings.as_ref(),
+            skin_of(layers, &mut self.assets, &self.catalog),
+        ) else {
+            return SettingsActions::default();
+        };
+        let mut data = SettingsData {
+            tab: &mut self.settings_tab,
+            settings: &mut self.settings,
+            runtime: &mut self.runtime_settings,
+            user_dirs: &self.user_dirs,
+            catalog: &self.catalog,
+            diagnostics: &self.diagnostics,
+            controls_preview: ControlsPreviewState {
+                connected_slot: self.connected_gamepad_slot,
+                live_input: self.live_input,
+            },
+            remapping_action: &mut self.remapping_action,
+            perf_lab: &mut self.perf_lab,
+            audio_ui: &mut self.audio_ui,
+        };
+        let search = &mut self.settings_search;
+        let state = &mut self.themed;
+        let mut commands = Vec::new();
+        let mut leave = false;
+        let mut actions = SettingsActions::default();
+        if spec.cover {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let bar = egui::Rect::from_min_size(
+                        ui.max_rect().min,
+                        egui::vec2(ui.max_rect().width(), 40.0),
+                    );
+                    drag_window(ui, bar, "settings");
+                    (actions, leave) = show_settings_page(ui, &mut skin, spec, &mut data, search);
+                    commands = window_buttons(ui, skin, layout, state, bar);
+                });
+        } else {
+            egui::Window::new("themed_settings")
+                .title_bar(false)
+                .frame(egui::Frame::NONE)
+                .default_size([880.0, 600.0])
+                .show(ctx, |ui| {
+                    ui.allocate_space(ui.available_size());
+                    (actions, leave) = show_settings_page(ui, &mut skin, spec, &mut data, search);
+                });
+        }
+        if leave {
+            self.settings_open = false;
+            self.settings_search.clear();
+        }
+        self.handle_themed_commands(ctx, commands);
+        actions
+    }
+
+    fn handle_themed_commands(&mut self, ctx: &egui::Context, commands: Vec<ThemedCommand>) {
+        for command in commands {
+            match command {
+                ThemedCommand::OpenFile => self.open_file_and_run(ctx),
+                ThemedCommand::AddFolder => self.add_folder_dialog(ctx),
+                ThemedCommand::OpenSettings => self.settings_open = true,
+                ThemedCommand::OpenEmulationSettings => {
+                    self.settings_tab = SettingsTab::Emulation;
+                    self.settings_open = true;
+                }
+                ThemedCommand::Launch(idx) => self.launch_game_at(idx, ctx, true),
+                ThemedCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
+                ThemedCommand::Rescan => self.rescan_library(ctx),
+                ThemedCommand::Sort(sort) => {
+                    self.settings.library_sort = sort;
+                    self.persist_settings();
+                }
+                ThemedCommand::CardSize(size) => {
+                    self.settings.card_size = size;
+                    self.persist_settings();
+                }
+                ThemedCommand::UseTheme(id) => {
+                    self.settings.ui_theme = id;
+                    sync_linked_layers(&mut self.settings, &self.catalog);
+                    self.persist_settings();
+                }
+                ThemedCommand::ToggleOverlay => {
+                    self.settings.show_overlay = !self.settings.show_overlay;
+                    self.persist_settings();
+                }
+                ThemedCommand::ToggleFullscreen => {
+                    self.fullscreen = !self.fullscreen;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                }
+                ThemedCommand::ToggleLog => self.show_console_log = !self.show_console_log,
+                ThemedCommand::OpenUserFolder => {
+                    if let Err(err) = open_in_file_manager(self.user_dirs.root()) {
+                        self.status_banner = Some(err);
+                    }
+                }
+                ThemedCommand::DismissNotice => {
+                    self.status_banner = None;
+                    if matches!(self.runner.status, RunStatus::Finished { .. }) {
+                        self.runner.status = RunStatus::Idle;
+                    }
+                }
+                ThemedCommand::Minimize => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ThemedCommand::ToggleMaximize => toggle_maximized(ctx),
+                ThemedCommand::Close => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                ThemedCommand::Unsupported(what) => self.diagnostics.push(format!(
+                    "tema `{}`: `{what}` não existe no VibeRden",
+                    self.settings.ui_theme
+                )),
+            }
+        }
+    }
 }
 
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.start_queued_game(ctx);
         let input_label = self.poll_live_input_and_video(ctx);
+        self.track_play_time();
+        self.poll_package_scan(ctx);
         if self.automated_run.is_some() && matches!(self.runner.status, RunStatus::Finished { .. })
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -812,40 +1203,21 @@ impl eframe::App for VibeRdenApp {
             vh,
         );
         if layers_changed {
-            apply_egui_visuals(ctx, &layers.ui);
+            apply_egui_visuals(ctx, layers, &mut self.assets, &self.catalog);
+            if let Some(problem) = &layers.sheet_problem
+                && !self.diagnostics.contains(problem)
+            {
+                self.diagnostics.push(problem.clone());
+            }
         }
+        let themed = layers.themed_layout().is_some();
+        self.sync_window_frame(ctx, themed);
 
         let use_emuamp = self.settings.ui_theme == "emuamp" && self.catalog.get("emuamp").is_some();
         let video_rect = if use_emuamp {
-            let out = if let (Some(emu_pkg), Some(layers)) =
-                (self.catalog.get("emuamp"), self.layer_cache.current())
-            {
-                show_emuamp_view(
-                    ctx,
-                    emu_pkg,
-                    &layers.ui,
-                    &layers.library,
-                    &layers.overlay,
-                    &mut self.assets,
-                    &self.settings,
-                    &self.runtime_settings,
-                    &mut self.emuamp_panels,
-                    &mut self.playlist_sort,
-                    &self.games,
-                    &mut self.selected_idx,
-                    &mut self.search,
-                    &self.runner,
-                    &telemetry,
-                    &input_label,
-                    self.live_texture.as_ref(),
-                    &mut self.show_console_log,
-                    self.status_banner.as_deref(),
-                )
-            } else {
-                crate::emuamp_view::EmuAmpViewOutput::default()
-            };
-            self.handle_emuamp_commands(ctx, out.commands);
-            out.native_video_rect
+            self.show_emuamp(ctx, &telemetry, &input_label)
+        } else if themed {
+            self.show_themed(ctx, &telemetry, &input_label)
         } else {
             let out = if let Some(layers) = self.layer_cache.current() {
                 show_standard_view(
@@ -893,9 +1265,7 @@ impl eframe::App for VibeRdenApp {
         };
 
         // Secret shortcut: Ctrl+Shift+P opens/toggles the hidden Performance Lab tab in Settings.
-        if ctx.input(|i| {
-            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)
-        }) {
+        if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
             self.perf_lab.unlocked = true;
             if self.settings_open && self.settings_tab == SettingsTab::PerfLab {
                 self.settings_open = false;
@@ -905,23 +1275,33 @@ impl eframe::App for VibeRdenApp {
             }
         }
         let was_settings_open = self.settings_open;
-        let cfg_act = show_settings_window(
-            ctx,
-            &mut self.settings_open,
-            &mut self.settings_tab,
-            &mut self.settings,
-            &mut self.runtime_settings,
-            &self.user_dirs,
-            &self.catalog,
-            &self.diagnostics,
-            ControlsPreviewState {
-                connected_slot: self.connected_gamepad_slot,
-                live_input: self.live_input,
-            },
-            &mut self.remapping_action,
-            &mut self.perf_lab,
-            &mut self.audio_ui,
-        );
+        let themed_page = self
+            .layer_cache
+            .current()
+            .is_some_and(|l| themed && l.ui.settings.is_some());
+        let cfg_act = if themed_page {
+            self.show_themed_settings(ctx)
+        } else {
+            show_settings_window(
+                ctx,
+                &mut self.settings_open,
+                &mut SettingsData {
+                    tab: &mut self.settings_tab,
+                    settings: &mut self.settings,
+                    runtime: &mut self.runtime_settings,
+                    user_dirs: &self.user_dirs,
+                    catalog: &self.catalog,
+                    diagnostics: &self.diagnostics,
+                    controls_preview: ControlsPreviewState {
+                        connected_slot: self.connected_gamepad_slot,
+                        live_input: self.live_input,
+                    },
+                    remapping_action: &mut self.remapping_action,
+                    perf_lab: &mut self.perf_lab,
+                    audio_ui: &mut self.audio_ui,
+                },
+            )
+        };
         if cfg_act.audio_live_changed && self.runner.is_running() {
             self.runner.send_audio_control(
                 self.runtime_settings.audio.volume_percent,
@@ -938,7 +1318,7 @@ impl eframe::App for VibeRdenApp {
             self.reload_themes(ctx);
         }
         if cfg_act.rescan_library {
-            self.rescan_library();
+            self.rescan_library(ctx);
         }
         let props = self
             .game_props
@@ -947,10 +1327,67 @@ impl eframe::App for VibeRdenApp {
             self.persist_settings();
         }
         if props.rescan_library {
-            self.rescan_library();
+            self.rescan_library(ctx);
         }
         self.sync_native_viewport(ctx, video_rect);
+        if self.themed.frame_hidden {
+            resize_by_edges(ctx);
+        }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // The time since the last checkpoint counts too. Nobody is left to read a failure but stderr.
+        if let Err(err) = self.play_times.track(None, std::time::Instant::now()) {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), "viberden-gui: {err}");
+        }
+    }
+}
+
+fn package_cache_dir(dirs: &UserDataDirs) -> PathBuf {
+    dirs.root().join("cache").join("library")
+}
+
+/// Look of the active theme, when it has a style sheet.
+fn skin_of<'a>(
+    layers: &'a CachedResolvedLayers,
+    assets: &'a mut ThemeAssetCache,
+    catalog: &'a ThemeCatalog,
+) -> Option<Skin<'a>> {
+    Some(Skin {
+        assets,
+        pkg: catalog.get(&layers.ui.theme_id)?,
+        style: &layers.library.style,
+        sheet: layers.sheet.as_deref()?,
+    })
+}
+
+fn theme_names(catalog: &ThemeCatalog) -> Vec<(String, String)> {
+    catalog
+        .ui_packages()
+        .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+        .collect()
+}
+
+fn show_log_window<'l>(
+    ctx: &egui::Context,
+    open: &mut bool,
+    lines: impl IntoIterator<Item = &'l String>,
+) {
+    egui::Window::new("Log")
+        .open(open)
+        .default_size([760.0, 420.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    for line in lines {
+                        let text = egui::RichText::new(line).monospace().size(12.0);
+                        ui.add(egui::Label::new(text).extend());
+                    }
+                });
+        });
 }
 
 fn resolve_active_layers_for(
@@ -1051,7 +1488,13 @@ fn build_overlay_option_map(
     map
 }
 
-fn apply_egui_visuals(ctx: &egui::Context, ui_res: &ResolvedUi) {
+fn apply_egui_visuals(
+    ctx: &egui::Context,
+    layers: &CachedResolvedLayers,
+    assets: &mut ThemeAssetCache,
+    catalog: &ThemeCatalog,
+) {
+    let ui_res = &layers.ui;
     let surface = ui_res
         .style
         .surface
@@ -1076,7 +1519,15 @@ fn apply_egui_visuals(ctx: &egui::Context, ui_res: &ResolvedUi) {
     if let Some(border) = ui_res.style.border {
         visuals.window_stroke = Stroke::new(1.0_f32, to_color32(border));
     }
-    ctx.set_visuals(visuals);
+    // From the defaults, so nothing of a theme's sheet stays after another is chosen.
+    let mut style = egui::Style {
+        visuals,
+        ..egui::Style::default()
+    };
+    if let Some(skin) = skin_of(layers, assets, catalog) {
+        style_from_sheet(&mut style, &skin);
+    }
+    ctx.set_style(style);
 }
 
 const fn next_wrapping_index(current: usize, len: usize) -> usize {
@@ -1120,6 +1571,42 @@ mod tests {
         assert_eq!(f32_to_u16_clamped(65_534.9), u16::MAX);
         assert_eq!(f32_to_u16_clamped(f32::from(u16::MAX)), u16::MAX);
         assert_eq!(f32_to_u16_clamped(1_000_000.0), u16::MAX);
+    }
+
+    #[test]
+    fn a_resize_keeps_the_sheet_and_another_theme_drops_it() {
+        let catalog = load_theme_catalog(None);
+        let mut settings = GuiSettings {
+            ui_theme: String::from("lichii"),
+            ..GuiSettings::default()
+        };
+        sync_linked_layers(&mut settings, &catalog);
+        let mut cache = ThemeLayerCache::default();
+        let (layers, _) = cache.ensure(&catalog, 0, &settings, 1280, 720);
+        assert_eq!(layers.sheet_problem, None);
+        assert!(layers.themed_layout().is_some());
+        let first = layers.sheet.clone().unwrap();
+        let (layers, changed) = cache.ensure(&catalog, 0, &settings, 1000, 720);
+        assert!(changed);
+        assert!(Arc::ptr_eq(&first, layers.sheet.as_ref().unwrap()));
+        // A reload reads the file again.
+        let (layers, _) = cache.ensure(&catalog, 1, &settings, 1000, 720);
+        assert!(!Arc::ptr_eq(&first, layers.sheet.as_ref().unwrap()));
+
+        let ctx = egui::Context::default();
+        let mut assets = ThemeAssetCache::default();
+        assets.register_catalog_fonts(&ctx, &catalog);
+        apply_egui_visuals(&ctx, layers, &mut assets, &catalog);
+        let themed = ctx.style();
+        assert_ne!(themed.spacing, egui::Spacing::default());
+
+        settings.ui_theme = String::from("studio");
+        sync_linked_layers(&mut settings, &catalog);
+        let (layers, _) = cache.ensure(&catalog, 1, &settings, 1000, 720);
+        assert!(layers.sheet.is_none() && layers.themed_layout().is_none());
+        apply_egui_visuals(&ctx, layers, &mut assets, &catalog);
+        assert_eq!(ctx.style().spacing, egui::Spacing::default());
+        assert_eq!(ctx.style().text_styles, egui::Style::default().text_styles);
     }
 
     #[test]

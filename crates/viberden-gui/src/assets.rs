@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, ColorImage, FontData, FontDefinitions, FontFamily, FontId, TextureHandle, TextureOptions,
+    self, ColorImage, FontData, FontDefinitions, FontFamily, FontId, TextureFilter, TextureHandle,
+    TextureOptions,
 };
 use viberden_theme::{ThemeCatalog, ThemePackage, discover_theme_packages};
 
@@ -80,6 +81,8 @@ pub(crate) struct ThemeAssetCache {
     failed_paths: BTreeSet<String>,
     /// Pre-interned `Arc<str>` family names so `font_id()` avoids per-widget heap allocations.
     registered_fonts: BTreeMap<String, Arc<str>>,
+    /// Every font loaded so far: egui replaces the whole set at once.
+    font_defs: FontDefinitions,
     /// Non-silent diagnostics for failed texture/font loads.
     pub(crate) diagnostics: Vec<String>,
 }
@@ -98,8 +101,20 @@ impl std::fmt::Debug for ThemeAssetCache {
 impl ThemeAssetCache {
     /// Registers all `.ttf` fonts found in `<pkg>/fonts/` into `egui::FontDefinitions`.
     pub(crate) fn register_catalog_fonts(&mut self, ctx: &egui::Context, catalog: &ThemeCatalog) {
-        let mut defs = FontDefinitions::default();
+        let defs = &mut self.font_defs;
         let mut added_any = false;
+        // egui's proportional fonts have no arrows; its monospace one does.
+        if let Some(arrows) = defs
+            .families
+            .get(&FontFamily::Monospace)
+            .and_then(|list| list.first().cloned())
+        {
+            let list = defs.families.entry(FontFamily::Proportional).or_default();
+            if !list.contains(&arrows) {
+                list.push(arrows);
+                added_any = true;
+            }
+        }
 
         for pkg in &catalog.packages {
             let Some(ref root) = pkg.root_dir else {
@@ -154,8 +169,25 @@ impl ThemeAssetCache {
         }
 
         if added_any {
-            ctx.set_fonts(defs);
+            ctx.set_fonts(defs.clone());
         }
+    }
+
+    /// Font file of `family` whose weight is nearest to `weight`, as `Family-Weight.ttf` names it.
+    #[must_use]
+    pub(crate) fn font_file(&self, family: &str, weight: u16) -> Option<&str> {
+        let compact: String = family.split_whitespace().collect();
+        self.registered_fonts
+            .keys()
+            .filter_map(|key| {
+                let name = key.strip_prefix("fonts/")?.strip_suffix(".ttf")?;
+                let (base, style) = name.split_once('-').unwrap_or((name, "Regular"));
+                let distance = weight_of(style)?.abs_diff(weight);
+                base.eq_ignore_ascii_case(&compact)
+                    .then_some((distance, key.as_str()))
+            })
+            .min()
+            .map(|(_, key)| key)
     }
 
     /// Resolves an optional theme font specifier (package `.ttf` path or family name) into a [`FontId`].
@@ -180,6 +212,38 @@ impl ThemeAssetCache {
         pkg: &ThemePackage,
         rel_path: &str,
         pixels_per_point: f32,
+    ) -> Option<(&TextureHandle, f32)> {
+        self.get_texture_with(
+            ctx,
+            pkg,
+            rel_path,
+            pixels_per_point,
+            TextureOptions::NEAREST,
+        )
+    }
+
+    /// Like [`Self::get_texture`] for an image drawn at another size than its own, such as an icon.
+    pub(crate) fn get_smooth_texture(
+        &mut self,
+        ctx: &egui::Context,
+        pkg: &ThemePackage,
+        rel_path: &str,
+    ) -> Option<&TextureHandle> {
+        let options = TextureOptions {
+            mipmap_mode: Some(TextureFilter::Linear),
+            ..TextureOptions::LINEAR
+        };
+        self.get_texture_with(ctx, pkg, rel_path, 1.0, options)
+            .map(|(handle, _)| handle)
+    }
+
+    fn get_texture_with(
+        &mut self,
+        ctx: &egui::Context,
+        pkg: &ThemePackage,
+        rel_path: &str,
+        pixels_per_point: f32,
+        options: TextureOptions,
     ) -> Option<(&TextureHandle, f32)> {
         let root = pkg.root_dir.as_deref()?;
         let prefer_2x = pixels_per_point >= 1.5;
@@ -206,7 +270,7 @@ impl ThemeAssetCache {
                         rel_path,
                         if prefer_2x { "2x" } else { "1x" }
                     );
-                    let handle = ctx.load_texture(&tex_name, img, TextureOptions::NEAREST);
+                    let handle = ctx.load_texture(&tex_name, img, options);
                     CachedTextureEntry::Loaded(handle, scale)
                 }
                 Err(err) => {
@@ -284,6 +348,21 @@ impl ThemeAssetCache {
     }
 }
 
+fn weight_of(style: &str) -> Option<u16> {
+    Some(match style {
+        "Thin" => 100,
+        "ExtraLight" => 200,
+        "Light" => 300,
+        "Regular" => 400,
+        "Medium" => 500,
+        "SemiBold" => 600,
+        "Bold" => 700,
+        "ExtraBold" => 800,
+        "Black" => 900,
+        _ => return None,
+    })
+}
+
 fn pick_dpi_path(root: &Path, rel_path: &str, prefer_2x: bool) -> (PathBuf, f32) {
     let base = root.join(rel_path);
     if prefer_2x
@@ -337,4 +416,39 @@ fn dyn_to_color_image(dyn_img: &image::DynamicImage) -> Result<ColorImage, Strin
         usize::try_from(rgba.height()).map_err(|_| String::from("image height overflow"))?,
     ];
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fonts_of_every_package_stay_registered_and_weights_pick_a_file() {
+        let ctx = egui::Context::default();
+        let mut assets = ThemeAssetCache::default();
+        let catalog = load_theme_catalog(None);
+        let one = |id: &str| ThemeCatalog {
+            packages: catalog.get(id).into_iter().cloned().collect(),
+            diagnostics: Vec::new(),
+        };
+        assets.register_catalog_fonts(&ctx, &one("lichii"));
+        assets.register_catalog_fonts(&ctx, &one("emuamp"));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let bound = ctx.fonts(egui::text::Fonts::families);
+            for file in ["fonts/Lexend-Regular.ttf", "fonts/VT323-Regular.ttf"] {
+                let id = assets.font_id(Some(file), 12.0);
+                assert!(bound.contains(&id.family), "{file}");
+                assert!(ctx.fonts(|f| f.has_glyphs(&id, "Seta ↑↓←→")), "{file}");
+            }
+        });
+        for (family, weight, file) in [
+            ("Lexend", 400, "fonts/Lexend-Regular.ttf"),
+            ("Lexend", 600, "fonts/Lexend-SemiBold.ttf"),
+            ("Lexend", 900, "fonts/Lexend-Bold.ttf"),
+            ("Cal Sans", 400, "fonts/CalSans-Regular.ttf"),
+        ] {
+            assert_eq!(assets.font_file(family, weight), Some(file));
+        }
+        assert_eq!(assets.font_file("Comic Sans", 400), None);
+    }
 }

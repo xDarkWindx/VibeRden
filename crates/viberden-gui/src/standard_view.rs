@@ -92,6 +92,62 @@ impl StdPalette {
     }
 }
 
+/// Shows only the running game, its log and the status bar, for a view that draws its own top.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a subset of what the standard view shows"
+)]
+pub(crate) fn show_running_view(
+    ctx: &egui::Context,
+    settings: &mut GuiSettings,
+    runtime: &RuntimeSettings,
+    ui_resolved: &ResolvedUi,
+    lib_resolved: &ResolvedLibrary,
+    ov_resolved: &ResolvedOverlay,
+    assets: &ThemeAssetCache,
+    runner: &CliRunner,
+    telemetry: &LiveTelemetry,
+    input_label: &str,
+    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
+    show_console_log: &mut bool,
+) -> StandardViewOutput {
+    let mut out = StandardViewOutput::default();
+    let pal = StdPalette::from_resolved(ui_resolved, lib_resolved);
+    render_bottom_status_bar(
+        ctx,
+        settings,
+        runtime,
+        runner,
+        telemetry,
+        input_label,
+        show_console_log,
+        &pal,
+        &mut out.commands,
+    );
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.surface)
+                .inner_margin(Margin::same(8)),
+        )
+        .show(ctx, |ui| {
+            out.native_video_rect = render_runner_panel(
+                ui,
+                settings,
+                ov_resolved,
+                assets,
+                runner,
+                telemetry,
+                input_label,
+                live_texture,
+                show_console_log,
+                &pal,
+                &mut out.commands,
+            );
+        });
+    out
+}
+
 /// Renders the standard themed UI (top toolbar, container-aware library views, and docked idle overlay).
 #[expect(
     clippy::too_many_arguments,
@@ -1141,6 +1197,10 @@ fn render_bottom_status_bar(
                 .inner_margin(Margin::symmetric(10, 3)),
         )
         .show(ctx, |ui| {
+            // The bar keeps its height when a theme makes the widgets elsewhere larger.
+            let compact = egui::Spacing::default();
+            ui.spacing_mut().interact_size = compact.interact_size;
+            ui.spacing_mut().button_padding = compact.button_padding;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
@@ -1232,16 +1292,13 @@ fn render_bottom_status_bar(
                         format!("{vol}%")
                     };
                     let vol_lbl = ui.add(
-                        egui::Label::new(
-                            RichText::new(vol_text)
-                                .small()
-                                .monospace()
-                                .color(if muted {
-                                    Color32::from_rgb(240, 140, 80)
-                                } else {
-                                    pal.text
-                                }),
-                        )
+                        egui::Label::new(RichText::new(vol_text).small().monospace().color(
+                            if muted {
+                                Color32::from_rgb(240, 140, 80)
+                            } else {
+                                pal.text
+                            },
+                        ))
                         .sense(egui::Sense::click()),
                     );
                     if vol_lbl.double_clicked() {
@@ -1271,13 +1328,13 @@ fn render_bottom_status_bar(
                         slider.on_hover_text("Volume mestre ao vivo (0%–200%)");
                     });
                     if ui
-                        .small_button(
-                            RichText::new(if muted { "Mudo" } else { "Som" }).color(if muted {
+                        .small_button(RichText::new(if muted { "Mudo" } else { "Som" }).color(
+                            if muted {
                                 Color32::from_rgb(240, 140, 80)
                             } else {
                                 pal.text
-                            }),
-                        )
+                            },
+                        ))
                         .clicked()
                     {
                         actions.push(StandardCommand::SetAudioLive {

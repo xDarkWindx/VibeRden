@@ -12,6 +12,7 @@ use crate::metadata::{
     is_base_title_id, load_external_metadata, parse_npdm_bytes, read_nro_aset_from_file,
     resolve_artwork, resolve_metadata_root,
 };
+use crate::package_scan::PackageCache;
 
 /// Recognized guest executable or package format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,10 +123,16 @@ impl CompanionPackages {
 pub(crate) fn scan_game_dirs(
     dirs: &[String],
     metadata_dir: Option<&str>,
+    packages: &PackageCache,
 ) -> (Vec<GameEntry>, Vec<String>) {
     let meta_root = resolve_metadata_root(metadata_dir);
     let mut entries = Vec::new();
     let mut diagnostics = Vec::new();
+    if let Some(dir) = metadata_dir.filter(|d| !d.trim().is_empty())
+        && !Path::new(dir).is_dir()
+    {
+        diagnostics.push(format!("metadata folder `{dir}` does not exist"));
+    }
     let mut seen = BTreeSet::new();
     let mut companions = CompanionPackages::default();
 
@@ -135,6 +142,7 @@ pub(crate) fn scan_game_dirs(
             root,
             0,
             meta_root.as_deref(),
+            packages,
             &mut seen,
             &mut entries,
             &mut companions,
@@ -157,10 +165,15 @@ pub(crate) fn scan_game_dirs(
     (entries, diagnostics)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the recursion carries both sources of metadata and its four accumulators"
+)]
 fn scan_dir_recursive(
     dir: &Path,
     depth: usize,
     meta_root: Option<&Path>,
+    packages: &PackageCache,
     seen: &mut BTreeSet<PathBuf>,
     out: &mut Vec<GameEntry>,
     companions: &mut CompanionPackages,
@@ -209,7 +222,8 @@ fn scan_dir_recursive(
                     GameKind::Xci
                 };
                 if seen.insert(path.clone())
-                    && let Some(entry) = build_package_entry(&path, kind, meta_root, companions)
+                    && let Some(entry) =
+                        build_package_entry(&path, kind, meta_root, packages, companions)
                 {
                     out.push(entry);
                 }
@@ -219,6 +233,7 @@ fn scan_dir_recursive(
                 &path,
                 depth.saturating_add(1),
                 meta_root,
+                packages,
                 seen,
                 out,
                 companions,
@@ -320,6 +335,7 @@ fn build_package_entry(
     path: &Path,
     kind: GameKind,
     meta_root: Option<&Path>,
+    packages: &PackageCache,
     companions: &mut CompanionPackages,
 ) -> Option<GameEntry> {
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Jogo");
@@ -331,17 +347,23 @@ fn build_package_entry(
         companions.record(tid, stem, path.to_path_buf());
         return None;
     }
-    let title_id = tid_u64.map(format_title_id);
-    let external = title_id
-        .as_deref()
-        .and_then(|tid| meta_root.and_then(|r| load_external_metadata(r, tid)));
-    let metadata = external.unwrap_or_default();
+    let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
+    let scanned = packages.get(path, size_bytes);
+    let title_id = tid_u64
+        .map(format_title_id)
+        .or_else(|| scanned.and_then(|s| s.title_id.clone()));
+    let load = |root: Option<&Path>| {
+        root.zip(title_id.as_deref())
+            .and_then(|(r, tid)| load_external_metadata(r, tid))
+            .unwrap_or_default()
+    };
+    let metadata = load(meta_root).merge_over(&load(Some(packages.root())));
     let title = metadata
         .title
         .clone()
         .unwrap_or_else(|| clean_filename_title(stem));
-    let artwork = resolve_artwork(meta_root, title_id.as_deref(), None);
-    let size_bytes = fs::metadata(path).map_or(0, |m| m.len());
+    let icon = resolve_artwork(Some(packages.root()), title_id.as_deref(), None).icon;
+    let artwork = resolve_artwork(meta_root, title_id.as_deref(), icon);
 
     Some(GameEntry {
         title,
@@ -353,8 +375,8 @@ fn build_package_entry(
         artwork,
         update_path: None,
         dlc_path: None,
-        platform: None,
-        version: None,
+        platform: scanned.and_then(|s| s.platform),
+        version: scanned.and_then(|s| s.version.clone()),
     })
 }
 
@@ -489,6 +511,8 @@ pub(crate) const fn platform_label(platform: Option<Platform>) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use viberden_theme::PackageIndexEntry;
+
     use super::*;
 
     #[test]
@@ -513,18 +537,54 @@ mod tests {
         fs::write(tmp.join("Zelda [0100ABCDEF000001][v0].nsp"), b"DLC1").unwrap();
         fs::write(tmp.join("Mario [0100123456780000][v0].xci"), b"XCI").unwrap();
 
+        // What the package scan left: used for the file it describes, not for one that changed.
+        let mario = tmp.join("Mario [0100123456780000][v0].xci");
+        let cache = tmp.join("missing_cache");
+        fs::create_dir_all(cache.join("media/0100123456780000")).unwrap();
+        fs::create_dir_all(cache.join("library-metadata/0100123456780000")).unwrap();
+        fs::write(cache.join("media/0100123456780000/icon.jpg"), b"x").unwrap();
+        fs::write(
+            cache.join("library-metadata/0100123456780000/metadata.json"),
+            br#"{"title":"Mario Real"}"#,
+        )
+        .unwrap();
+        let scanned = |path: &Path, size| PackageIndexEntry {
+            path: path.to_string_lossy().into_owned(),
+            size,
+            title_id: Some(String::from("0100123456780000")),
+            platform: Some(Platform::Switch2),
+            version: Some(String::from("1.1")),
+        };
+        let zelda = tmp.join("Zelda [0100ABCDEF000000][v0].nsp");
+        fs::write(
+            cache.join(PackageIndexEntry::FILE_NAME),
+            PackageIndexEntry::format_index(&[scanned(&mario, 3), scanned(&zelda, 99)]),
+        )
+        .unwrap();
+        let (packages, _) = PackageCache::load(cache.clone());
+
         let missing = tmp.join("missing_dir");
         let (games, diags) = scan_game_dirs(
             &[
                 tmp.to_string_lossy().into_owned(),
                 missing.to_string_lossy().into_owned(),
             ],
-            None,
+            missing.to_str(),
+            &packages,
         );
         assert_eq!(games.len(), 4);
         assert_eq!(games[0].title, "demo");
         assert_eq!(games[0].kind, GameKind::Nro);
-        assert_eq!(games[1].title, "Mario");
+        assert_eq!(games[1].title, "Mario Real");
+        assert_eq!(games[1].platform, Some(Platform::Switch2));
+        assert_eq!(games[1].version.as_deref(), Some("1.1"));
+        assert_eq!(
+            games[1].artwork.icon,
+            Some(ArtSource::File(
+                cache.join("media/0100123456780000/icon.jpg")
+            ))
+        );
+        assert_eq!((games[3].platform, &games[3].version), (None, &None));
         assert_eq!(games[1].kind, GameKind::Xci);
         assert!(games[1].kind.is_runnable_phase1());
         assert_eq!(games[2].title, "my_exefs");
@@ -541,7 +601,11 @@ mod tests {
             games[3].dlc_path.as_deref(),
             Some(tmp.join("Zelda [0100ABCDEF000001][v0].nsp").as_path())
         );
-        assert_eq!(diags.len(), 1);
+        assert_eq!(
+            diags.len(),
+            2,
+            "missing game folder and metadata folder: {diags:?}"
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -5,15 +5,21 @@
 mod app;
 mod assets;
 mod emuamp_view;
+mod flex;
 mod game_props;
 mod gamepad;
 mod library;
 mod metadata;
 mod nine_slice;
 mod overlay_view;
+mod package_scan;
+mod playtime;
 mod runner;
+mod settings_page;
 mod settings_ui;
+mod skin;
 mod standard_view;
+mod themed_view;
 mod win32_viewport;
 
 use std::io::{self, Write as _};

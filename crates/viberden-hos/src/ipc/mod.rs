@@ -537,6 +537,8 @@ pub struct PendingAudrenUpdate {
     pub out_is_c: bool,
     /// Whether the renderer has been started (`Start` cmd 5).
     pub active: bool,
+    /// Number of 5 ms DSP frames due on the guest clock (`0` when polled early).
+    pub frames_to_render: u32,
     /// Current `IAudioDevice` per-target output volumes.
     pub device_volumes: [f32; 3],
     /// Current `audctl` effective master volume.
@@ -2194,10 +2196,11 @@ impl IpcRouter {
         if let Some(audren) = &writeback.pending_audren_update
             && let Ok(mut core) = audren.core.lock()
         {
-            let rendered_out = core.update_and_render(
+            let rendered_out = core.update_and_render_frames(
                 &audren.in_buf,
                 audren.out_cap,
                 audren.active,
+                audren.frames_to_render,
                 audren.device_volumes,
                 audren.master_volume,
                 hle_mem,
@@ -3781,7 +3784,15 @@ impl IpcBridge for IpcRouter {
                 vsync = Some(vsync.map_or(tick, |cur| cur.min(tick)));
             }
         }
-        vsync
+        let audio = self.audio_state.as_ref().and_then(|st| {
+            st.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next_waited_event_tick(kernel)
+        });
+        match (vsync, audio) {
+            (Some(v), Some(a)) => Some(v.min(a)),
+            (v, a) => v.or(a),
+        }
     }
 
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {

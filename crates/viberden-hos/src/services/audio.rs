@@ -814,6 +814,19 @@ impl AudioState {
             .and_then(|tl| tl.timers.iter().map(|t| t.due_tick).min())
     }
 
+    /// Returns the next guest tick for an audio event that at least one thread is currently
+    /// waiting on in `WaitSynchronization`.
+    #[must_use]
+    pub fn next_waited_event_tick(&self, kernel: &KernelState) -> Option<u64> {
+        self.timeline.as_ref().and_then(|tl| {
+            tl.timers
+                .iter()
+                .filter(|t| kernel.event_has_waiter(t.event))
+                .map(|t| t.due_tick)
+                .min()
+        })
+    }
+
     /// Signals every audio event due at or before `now_tick`.
     pub fn signal_due_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
         let Some(timeline) = self.timeline.as_mut() else {
@@ -824,12 +837,20 @@ impl AudioState {
                 return true;
             }
             let alive = kernel.signal_event_object(t.event).is_ok();
-            // Periods missed while the guest was busy coalesce into this single signal.
+            // Preserve exact periodic phase across minor host wake jitter so 200 Hz audren
+            // cadence does not drift low; only snap forward after a long stall (>= 8 periods).
             let next = t.due_tick.saturating_add(t.period_ticks);
             t.due_tick = if next > now_tick {
                 next
             } else {
-                now_tick.saturating_add(t.period_ticks)
+                let behind = now_tick.saturating_sub(t.due_tick);
+                let missed = behind.checked_div(t.period_ticks).unwrap_or(0);
+                if missed >= 8 {
+                    now_tick.saturating_add(t.period_ticks)
+                } else {
+                    t.due_tick
+                        .saturating_add(t.period_ticks.saturating_mul(missed.saturating_add(1)))
+                }
             };
             alive && t.period_ticks != 0
         });
@@ -1921,6 +1942,7 @@ pub struct AudioRenderer {
     voice_drop_param: f32,
     update_count: u64,
     render_count: u64,
+    next_render_tick: Option<u64>,
     memory_pool_states: Vec<u32>,
     system_event: Option<KernelObjectHandle>,
 }
@@ -1939,6 +1961,7 @@ impl AudioRenderer {
             voice_drop_param: 1.0,
             update_count: 0,
             render_count: 0,
+            next_render_tick: None,
             memory_pool_states: Vec::new(),
             system_event: None,
         }
@@ -1954,6 +1977,48 @@ impl AudioRenderer {
         self.state
             .lock()
             .is_ok_and(|guard| guard.timeline.is_some())
+    }
+
+    /// Computes how many 5 ms DSP audio frames are due on the guest clock for this `RequestUpdate`.
+    ///
+    /// On real Horizon OS, the ADSP renders on a fixed 5 ms tick rather than on every IPC call.
+    /// Early back-to-back `RequestUpdate` calls (e.g. `SQEX::Sd::Driver` polling/refilling before
+    /// `WaitSystemEvent`) must update parameters and return `OutStatus` without prematurely
+    /// consuming wavebuffers or triggering a tight spin-loop.
+    fn take_due_render_frames(&mut self, ctx: &IpcContext<'_>) -> u32 {
+        if !self.active {
+            return 0;
+        }
+        if !self.paced_by_guest_clock() {
+            return 1;
+        }
+        let now = ctx.system_tick();
+        let period = samples_to_ticks(
+            u64::from(self.params.sample_count),
+            self.params.sample_rate,
+            ctx.cntfrq_hz(),
+        );
+        let next_due = self.next_render_tick.unwrap_or(now);
+        if now < next_due {
+            return 0;
+        }
+        let behind = now.saturating_sub(next_due);
+        let elapsed_periods = behind.checked_div(period).unwrap_or(0);
+        if elapsed_periods >= 4 {
+            // Long stall (e.g. shader compilation): resync cleanly with a bounded 2-frame catch-up.
+            self.next_render_tick = Some(now.saturating_add(period));
+            return 2;
+        }
+        let due = u32::try_from(elapsed_periods.saturating_add(1))
+            .unwrap_or(1)
+            .min(2);
+        let advanced = next_due.saturating_add(period.saturating_mul(u64::from(due)));
+        self.next_render_tick = Some(if advanced > now {
+            advanced
+        } else {
+            now.saturating_add(period)
+        });
+        due
     }
 
     /// Fires the rendering event once per audio frame while the renderer runs, as the DSP does.
@@ -2101,18 +2166,22 @@ impl AudioRenderer {
                 .map(|s| (s, g.device_volumes, g.effective_master_volume()))
         });
         if let Some((sink, device_volumes, master_volume)) = dsp_sink_cfg {
+            let frames_to_render = self.take_due_render_frames(ctx);
             ctx.defer_audren_update(PendingAudrenUpdate {
                 core: Arc::clone(&self.core),
                 in_buf: in_buf.to_vec(),
                 out_cap,
                 out_is_c: matches!(out_slot, OutBufferSlot::C(..)),
                 active: self.active,
+                frames_to_render,
                 device_volumes,
                 master_volume,
                 sink,
             });
             self.update_count = self.update_count.saturating_add(1);
-            self.render_count = self.render_count.saturating_add(1);
+            self.render_count = self
+                .render_count
+                .saturating_add(u64::from(frames_to_render));
             if let Some(ev) = self.system_event {
                 if self.paced_by_guest_clock() {
                     // Matches Horizon OS / Vibeden System::Update: clear adsp_rendered_event so
@@ -2227,6 +2296,7 @@ impl ServiceHandler for AudioRenderer {
             4 => self.handle_request_update(ctx, req, false),
             5 => {
                 self.active = true;
+                self.next_render_tick = Some(ctx.system_tick());
                 if let Some(ev) = self.system_event {
                     let _ = ctx.signal_event(ev);
                 }
@@ -2235,6 +2305,7 @@ impl ServiceHandler for AudioRenderer {
             }
             6 => {
                 self.active = false;
+                self.next_render_tick = None;
                 self.clear_sink_stream();
                 self.sync_frame_timer(ctx);
                 IpcResponse::ok()
@@ -2303,6 +2374,7 @@ impl ServiceHandler for AudioRenderer {
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
         self.active = false;
+        self.next_render_tick = None;
         self.clear_sink_stream();
         self.sync_frame_timer(ctx);
         if let Some(ev) = self.system_event.take() {
@@ -6668,5 +6740,96 @@ mod tests {
             env.kernel.objects().get(ev_obj).unwrap().is_signaled(),
             Some(true)
         );
+    }
+
+    #[test]
+    fn audren_paces_dsp_render_to_guest_clock_and_preserves_phase() {
+        #[derive(Debug, Default)]
+        struct PcmSubmitCounter {
+            submits: AtomicU64,
+        }
+        impl AudioPcmSink for PcmSubmitCounter {
+            fn submit_pcm_metadata(&self, _: u32, _: u32, _: f32, _: u64) {}
+            fn submit_pcm_i16(&self, _: u32, _: u32, _: u32, _: f32, _: &[i16]) {
+                self.submits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut env = Env::new();
+        let sink = Arc::new(PcmSubmitCounter::default());
+        {
+            let mut st = env.state.lock().unwrap();
+            st.enable_guest_clock_pacing();
+            st.set_pcm_sink(Arc::clone(&sink) as Arc<dyn AudioPcmSink>);
+        }
+
+        let mgr = env.open("audren:u");
+        let rev = u32::from_le_bytes(*b"REV8");
+        let params = make_params(0, rev, 0);
+        let sz = Env::u64_of(&env.call(mgr, 1, &params));
+        let mut open_ok = params;
+        open_ok.resize(0x40, 0);
+        open_ok[0x38..0x40].copy_from_slice(&sz.to_le_bytes());
+        let ren_r = env.call(mgr, 0, &open_ok);
+        let ren = resolve_move_session(&env.kernel, ren_r.move_handles[0]);
+        assert_eq!(env.call(ren, 7, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(env.call(ren, 5, &[]).result, ResultCode::SUCCESS);
+
+        // Minimal UpdateDataHeader + 1 active DeviceSink so render_frame submits PCM.
+        let mut upd = vec![0u8; AUDIO_UPDATE_DATA_HEADER_SIZE + 0x140];
+        upd[0x00..0x04].copy_from_slice(&rev.to_le_bytes());
+        upd[0x1C..0x20].copy_from_slice(&0x140_u32.to_le_bytes());
+        let sink_off = AUDIO_UPDATE_DATA_HEADER_SIZE;
+        upd[sink_off] = 1; // DeviceSink
+        upd[sink_off + 1] = 1; // in_use
+        upd[sink_off + 0x20..sink_off + 0x20 + 13].copy_from_slice(b"AudioTvOutput");
+        upd[sink_off + 0x120..sink_off + 0x124].copy_from_slice(&2_u32.to_le_bytes());
+        upd[sink_off + 0x124] = 0;
+        upd[sink_off + 0x125] = 1;
+        env.mem.write_raw(BUF_A0_VA, &upd);
+        let a_u = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(upd.len()).unwrap(),
+            flags: 0,
+        }];
+        let b_u = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 0x400,
+            flags: 0,
+        }];
+
+        // First RequestUpdate at t=0 renders 1 frame.
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_u, &b_u, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(sink.submits.load(Ordering::Relaxed), 1);
+
+        // Back-to-back RequestUpdate 0.5 ms later (before 5 ms period) must NOT render another frame.
+        let period = samples_to_ticks(240, 48_000, env.kernel.platform().cntfrq_hz);
+        let _ = env.kernel.set_system_tick(period / 10);
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_u, &b_u, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(sink.submits.load(Ordering::Relaxed), 1);
+
+        // Advancing past 1 full period renders exactly 1 more frame.
+        let _ = env.kernel.set_system_tick(period + 1_000);
+        assert_eq!(
+            env.call_bufs(ren, 4, &[], &[], &a_u, &b_u, &[]).result,
+            ResultCode::SUCCESS
+        );
+        assert_eq!(sink.submits.load(Ordering::Relaxed), 2);
+
+        // Phase preservation: signal_due_events slightly late (+1.5 periods) aligns due_tick on exact grid.
+        let first_due = env.state.lock().unwrap().next_event_tick().unwrap();
+        let late_now = first_due + period + (period / 2);
+        env.state
+            .lock()
+            .unwrap()
+            .signal_due_events(late_now, &mut env.kernel);
+        let next_due = env.state.lock().unwrap().next_event_tick().unwrap();
+        assert_eq!(next_due, first_due + period * 2);
     }
 }

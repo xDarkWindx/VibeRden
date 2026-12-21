@@ -638,7 +638,6 @@ impl AudioRendererCore {
     /// Parses one `RequestUpdate` input buffer, writes the complete `OutStatus` reply buffer,
     /// and — when `active` is `true` — renders one audio frame and submits PCM to `sink`.
     #[expect(
-        clippy::too_many_lines,
         clippy::too_many_arguments,
         reason = "audren RequestUpdate sequentially consumes ordered UpdateDataHeader sections"
     )]
@@ -647,6 +646,36 @@ impl AudioRendererCore {
         in_buf: &[u8],
         out_cap: usize,
         active: bool,
+        device_volumes: [f32; 3],
+        master_volume: f32,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        sink: &Arc<dyn AudioPcmSink>,
+    ) -> Vec<u8> {
+        self.update_and_render_frames(
+            in_buf,
+            out_cap,
+            active,
+            u32::from(active),
+            device_volumes,
+            master_volume,
+            hle_mem,
+            sink,
+        )
+    }
+
+    /// Parses one `RequestUpdate` input buffer, writes the complete `OutStatus` reply buffer,
+    /// and renders `frames_to_render` paced DSP audio frames (0 when called early between 5 ms ticks).
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "audren RequestUpdate sequentially consumes ordered UpdateDataHeader sections"
+    )]
+    pub fn update_and_render_frames(
+        &mut self,
+        in_buf: &[u8],
+        out_cap: usize,
+        active: bool,
+        frames_to_render: u32,
         device_volumes: [f32; 3],
         master_volume: f32,
         hle_mem: &mut dyn GuestMemoryAccess,
@@ -832,10 +861,12 @@ impl AudioRendererCore {
             write_u64_le(&mut out, out_cursor, self.frames_elapsed);
         }
 
-        // Render one audio frame when active.
+        // Render due audio frames when active (paced to the 5 ms guest clock).
         if active {
-            self.render_frame(device_volumes, master_volume, hle_mem, sink);
-            self.frames_elapsed = self.frames_elapsed.saturating_add(1);
+            for _ in 0..frames_to_render {
+                self.render_frame(device_volumes, master_volume, hle_mem, sink);
+                self.frames_elapsed = self.frames_elapsed.saturating_add(1);
+            }
         }
         sink.report_audren_diag(self.stream_id, self.diag);
 

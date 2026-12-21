@@ -10,10 +10,14 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 pub const HOST_SAMPLE_RATE: u32 = 48_000;
 /// Fixed host WASAPI output channel count (`2`, interleaved stereo `[L, R]`).
 pub const HOST_CHANNELS: usize = 2;
-/// Maximum buffered stereo frames per stream before oldest excess is trimmed (`160 ms`).
-const MAX_STREAM_BUFFERED_FRAMES: usize = 7_680;
-/// Target buffered stereo frames after overrun trim (`70 ms`, keeping latency tight).
-const TRIM_TARGET_FRAMES: usize = 3_360;
+/// Maximum buffered stereo frames per stream before oldest excess is trimmed (`200 ms`).
+const MAX_STREAM_BUFFERED_FRAMES: usize = 9_600;
+/// Target buffered stereo frames after overrun trim (`80 ms`, keeping latency tight).
+const TRIM_TARGET_FRAMES: usize = 3_840;
+/// Default jitter pre-roll per stream before playback starts or resumes after underrun (`20 ms`).
+pub(crate) const DEFAULT_PREROLL_FRAMES: usize = 960;
+/// Maximum time a non-empty stream waits in pre-roll before draining short one-shot clips (`40 ms`).
+const PREROLL_FLUSH_WAIT_FRAMES: usize = 1_920;
 /// Number of consecutive empty render frames before an idle stream is pruned (`2.0 s`).
 const IDLE_PRUNE_FRAMES: u64 = 96_000;
 /// Smooth ramp-down length in stereo frames on stream underrun to avoid audible clicks (`3 ms`).
@@ -53,10 +57,14 @@ struct StreamState {
     idle_frames: u64,
     /// True once at least one non-empty frame has been queued so underrun counting is meaningful.
     ever_had_audio: bool,
+    /// True while accumulating the initial / post-underrun jitter pre-roll cushion.
+    buffering: bool,
+    /// Host frames waited in `buffering` state with queued data (flushes short one-shot clips).
+    preroll_wait_frames: usize,
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(preroll_enabled: bool) -> Self {
         Self {
             ring: VecDeque::with_capacity(4_096),
             last_sample: [0.0, 0.0],
@@ -66,6 +74,8 @@ impl StreamState {
             has_prev_src: false,
             idle_frames: 0,
             ever_had_audio: false,
+            buffering: preroll_enabled,
+            preroll_wait_frames: 0,
         }
     }
 }
@@ -74,6 +84,7 @@ impl StreamState {
 #[derive(Debug)]
 pub struct HostAudioMixer {
     streams: Mutex<BTreeMap<u32, StreamState>>,
+    preroll_frames: usize,
     master_volume_bits: AtomicU32,
     submitted_frames: AtomicU64,
     rendered_frames: AtomicU64,
@@ -89,11 +100,18 @@ impl Default for HostAudioMixer {
 }
 
 impl HostAudioMixer {
-    /// Creates an empty mixer at unity master volume (`1.0`).
+    /// Creates an empty mixer at unity master volume (`1.0`) with the default 20 ms pre-roll.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_preroll_frames(DEFAULT_PREROLL_FRAMES)
+    }
+
+    /// Creates an empty mixer with an explicit per-stream pre-roll threshold in stereo frames.
+    #[must_use]
+    pub fn with_preroll_frames(preroll_frames: usize) -> Self {
         Self {
             streams: Mutex::new(BTreeMap::new()),
+            preroll_frames: preroll_frames.min(TRIM_TARGET_FRAMES),
             master_volume_bits: AtomicU32::new(1.0_f32.to_bits()),
             submitted_frames: AtomicU64::new(0),
             rendered_frames: AtomicU64::new(0),
@@ -141,7 +159,10 @@ impl HostAudioMixer {
         let Ok(mut map) = self.streams.lock() else {
             return;
         };
-        let stream = map.entry(stream_id).or_insert_with(StreamState::new);
+        let preroll_enabled = self.preroll_frames > 0;
+        let stream = map
+            .entry(stream_id)
+            .or_insert_with(|| StreamState::new(preroll_enabled));
         stream.idle_frames = 0;
         stream.ever_had_audio = true;
 
@@ -204,6 +225,25 @@ impl HostAudioMixer {
 
         if let Ok(mut map) = self.streams.lock() {
             for stream in map.values_mut() {
+                if stream.buffering {
+                    if stream.ring.len() >= self.preroll_frames
+                        || (!stream.ring.is_empty()
+                            && stream.preroll_wait_frames >= PREROLL_FLUSH_WAIT_FRAMES)
+                    {
+                        stream.buffering = false;
+                        stream.preroll_wait_frames = 0;
+                    } else {
+                        if !stream.ring.is_empty() {
+                            stream.preroll_wait_frames =
+                                stream.preroll_wait_frames.saturating_add(frames);
+                        } else {
+                            stream.idle_frames = stream
+                                .idle_frames
+                                .saturating_add(u64::try_from(frames).unwrap_or(0));
+                        }
+                        continue;
+                    }
+                }
                 let mut stream_underran = false;
                 for dst in &mut mix_buf {
                     if let Some(s) = stream.ring.pop_front() {
@@ -232,6 +272,12 @@ impl HostAudioMixer {
                 }
                 if stream_underran {
                     new_underruns = new_underruns.saturating_add(1);
+                }
+                // Once an underrun finishes fading to silence, re-arm the pre-roll cushion so
+                // recovery does not repeatedly stutter on partial 5 ms guest chunks.
+                if stream.ring.is_empty() && stream.fade_remaining == 0 && self.preroll_frames > 0 {
+                    stream.buffering = true;
+                    stream.preroll_wait_frames = 0;
                 }
             }
             map.retain(|_, st| !st.ring.is_empty() || st.idle_frames < IDLE_PRUNE_FRAMES);
@@ -417,11 +463,13 @@ fn resample_push_linear(
 
 #[cfg(test)]
 mod tests {
-    use super::{HOST_SAMPLE_RATE, HostAudioMixer, MAX_STREAM_BUFFERED_FRAMES};
+    use super::{
+        DEFAULT_PREROLL_FRAMES, HOST_SAMPLE_RATE, HostAudioMixer, MAX_STREAM_BUFFERED_FRAMES,
+    };
 
     #[test]
     fn stereo_48k_passthrough_and_mix_preserves_signal() {
-        let mixer = HostAudioMixer::new();
+        let mixer = HostAudioMixer::with_preroll_frames(0);
         let src: [i16; 8] = [10_000, -10_000, 12_000, -12_000, 8_000, -8_000, 4_000, -4_000];
         mixer.push_pcm_i16(1, HOST_SAMPLE_RATE, 2, 1.0, &src);
 
@@ -438,7 +486,7 @@ mod tests {
 
     #[test]
     fn resamples_32khz_and_downmixes_surround() {
-        let mixer = HostAudioMixer::new();
+        let mixer = HostAudioMixer::with_preroll_frames(0);
         // 160 frames @ 32 kHz (5 ms) -> ~240 frames @ 48 kHz.
         let mut src = Vec::with_capacity(160 * 6);
         for _ in 0..160 {
@@ -456,10 +504,43 @@ mod tests {
 
     #[test]
     fn overrun_trims_oldest_frames_to_bound_latency() {
-        let mixer = HostAudioMixer::new();
+        let mixer = HostAudioMixer::with_preroll_frames(0);
         let big = vec![1_000_i16; (MAX_STREAM_BUFFERED_FRAMES + 2_000) * 2];
         mixer.push_pcm_i16(3, HOST_SAMPLE_RATE, 2, 1.0, &big);
         let diag = mixer.diagnostics();
         assert!(diag.overrun_drops > 0);
+    }
+
+    #[test]
+    fn default_preroll_buffers_without_startup_underruns_and_rearms_after_dry() {
+        let mixer = HostAudioMixer::new();
+        // Submit one 5 ms (240 frame) packet: below 20 ms pre-roll, so first 10 ms render is silent
+        // with zero underruns.
+        let chunk_5ms = vec![8_000_i16; 240 * 2];
+        mixer.push_pcm_i16(7, HOST_SAMPLE_RATE, 2, 1.0, &chunk_5ms);
+        let mut out_10ms = vec![0_i16; 480 * 2];
+        mixer.render_mixed_i16(&mut out_10ms);
+        assert!(out_10ms.iter().all(|&s| s == 0));
+        assert_eq!(mixer.diagnostics().underruns, 0);
+
+        // Push 3 more 5 ms packets (reaching 960 frames = DEFAULT_PREROLL_FRAMES): playback begins.
+        for _ in 0..3 {
+            mixer.push_pcm_i16(7, HOST_SAMPLE_RATE, 2, 1.0, &chunk_5ms);
+        }
+        assert_eq!(mixer.diagnostics().submitted_frames, DEFAULT_PREROLL_FRAMES as u64);
+        mixer.render_mixed_i16(&mut out_10ms);
+        assert!(out_10ms[0] >= 7_900);
+        assert_eq!(mixer.diagnostics().underruns, 0);
+
+        // Drain past the remaining 480 frames to trigger exactly 1 underrun + fade + re-arm.
+        mixer.render_mixed_i16(&mut out_10ms);
+        mixer.render_mixed_i16(&mut out_10ms);
+        assert_eq!(mixer.diagnostics().underruns, 1);
+
+        // After re-arming, a single 5 ms packet stays buffered instead of immediately underrunning.
+        mixer.push_pcm_i16(7, HOST_SAMPLE_RATE, 2, 1.0, &chunk_5ms);
+        mixer.render_mixed_i16(&mut out_10ms);
+        assert!(out_10ms.iter().all(|&s| s == 0));
+        assert_eq!(mixer.diagnostics().underruns, 1);
     }
 }

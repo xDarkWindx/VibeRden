@@ -2,6 +2,7 @@
 resolver = "3"
 exclude = ["third_party/ruzstd-zbic"]
 members = [
+    "crates/viberden-audio-host",
     "crates/viberden-build-info",
     "crates/viberden-cli",
     "crates/viberden-control",

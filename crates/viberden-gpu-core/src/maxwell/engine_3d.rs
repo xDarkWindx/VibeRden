@@ -52,6 +52,10 @@ pub mod maxwell3d_reg {
     pub const TESS_LEVEL_INNER_BASE: u16 = 0x00CD;
     /// `RASTERIZE_ENABLE` (`0x037C / 4`, power-on default `1`).
     pub const RASTERIZE_ENABLE: u16 = 0x00DF;
+    /// `TRANSFORM_FEEDBACK.buffers[0]` base (`0x0380 / 4`), stride `8` words (`4` buffers).
+    pub const TRANSFORM_FEEDBACK_BUFFER_BASE: u16 = 0x00E0;
+    /// Stride between consecutive `TRANSFORM_FEEDBACK.buffers[i]` blocks in 32-bit words (`0x20 / 4`).
+    pub const TRANSFORM_FEEDBACK_BUFFER_STRIDE: u16 = 0x0008;
     /// Ampere 3D `SET_ROOT_TABLE_SELECTOR` (`0x0504 / 4`).
     pub const SET_ROOT_TABLE_SELECTOR: u16 = super::ampere_3d_reg::SET_ROOT_TABLE_SELECTOR;
     /// Ampere 3D `SET_ROOT_TABLE_DATA` (`0x0508 / 4`).
@@ -60,6 +64,12 @@ pub mod maxwell3d_reg {
     ///
     /// Source: `Vibeden/src/video_core/engines/maxwell_3d.h:2645-2649` (`NativeVertexStreamSize`).
     pub const AMPERE_VERTEX_STREAM_SIZES_BASE: u16 = 0x0180;
+    /// `TRANSFORM_FEEDBACK.controls[0]` base (`0x0700 / 4`), stride `4` words (`4` buffers).
+    pub const TRANSFORM_FEEDBACK_CONTROL_BASE: u16 = 0x01C0;
+    /// Stride between consecutive `TRANSFORM_FEEDBACK.controls[i]` blocks in 32-bit words (`0x10 / 4`).
+    pub const TRANSFORM_FEEDBACK_CONTROL_STRIDE: u16 = 0x0004;
+    /// `TRANSFORM_FEEDBACK_ENABLED` (`0x0744 / 4`).
+    pub const TRANSFORM_FEEDBACK_ENABLE: u16 = 0x01D1;
     /// Ampere 3D `SET_MESH_CONTROL` (`0x114C / 4`).
     pub const SET_MESH_CONTROL: u16 = super::ampere_3d_reg::SET_MESH_CONTROL;
     /// `RT[0]` base (`0x0800 / 4`), stride `0x10` words (`8` render targets).
@@ -296,6 +306,10 @@ pub mod maxwell3d_reg {
     pub const BIND_GROUP_CB_OFFSET: u16 = 0x0004;
     /// `BINDLESS_TEXTURE_CONST_BUFFER_SLOT` (`0x2608 / 4`).
     pub const BINDLESS_TEXTURE_CONST_BUFFER_SLOT: u16 = 0x0982;
+    /// `STREAM_OUT_LAYOUT[0][0]` base (`0x2800 / 4`), stride `32` words (`4` buffers × `32` words).
+    pub const STREAM_OUT_LAYOUT_BASE: u16 = 0x0A00;
+    /// Stride between consecutive `STREAM_OUT_LAYOUT[i]` tables in 32-bit words (`0x80 / 4`).
+    pub const STREAM_OUT_LAYOUT_STRIDE: u16 = 0x0020;
     /// `SHADOW_SCRATCH[0]` (`0x3400 / 4`).
     pub const SHADOW_SCRATCH_BASE: u16 = 0x0D00;
     /// First MME macro dispatch/argument method (`0x0E00`).
@@ -313,6 +327,10 @@ const NUM_SHADER_STAGES: usize = 6;
 pub const NUM_BIND_GROUP_STAGES: usize = 5;
 /// Number of shader-visible constant buffer slots per stage (`0..18`).
 pub const MAX_CONST_BUFFER_SLOTS: usize = 18;
+/// Number of Maxwell 3D transform feedback (stream-out) buffer bindings (`0..4`).
+pub const NUM_TRANSFORM_FEEDBACK_BUFFERS: usize = 4;
+/// Number of packed 32-bit `STREAM_OUT_LAYOUT` words per transform feedback buffer (`32` words = `128` byte slots).
+pub const STREAM_OUT_LAYOUT_WORDS: usize = 32;
 
 /// Switch 2 / Ampere 3D inline root tables (`0x0141` selector, `0x0142` data word),
 /// mapped to constant buffer banks `24..=31` (8 tables × 256 bytes = 64 `u32` words each).
@@ -1273,6 +1291,71 @@ pub struct Maxwell3dStencilState {
     pub back: Maxwell3dStencilFaceState,
 }
 
+/// Decoded Maxwell 3D `TRANSFORM_FEEDBACK.buffers[i]` binding (`0x0380 + i * 0x20`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dTransformFeedbackBuffer {
+    /// Whether this transform feedback buffer slot is enabled (`+0 != 0`).
+    pub enable: bool,
+    /// 40-bit base GPU virtual address (`+1` high, `+2` low).
+    pub address: GpuVAddr,
+    /// Configured byte size (`+3`).
+    pub size: u32,
+    /// Byte offset from `address` where stream-out writes start (`+4`).
+    pub start_offset: u32,
+}
+
+impl Maxwell3dTransformFeedbackBuffer {
+    /// Returns the effective `(gpu_va, size)` write target when enabled with a non-zero size
+    /// and a valid 40-bit GPU virtual address range.
+    #[must_use]
+    pub fn effective_va_and_size(&self) -> Option<(GpuVAddr, u32)> {
+        if !self.enable || self.size == 0 || self.address.get() == 0 {
+            return None;
+        }
+        let start = self.address.get().checked_add(u64::from(self.start_offset))?;
+        let end = start.checked_add(u64::from(self.size))?;
+        if end > super::MAX_GPU_VA_40_EXCLUSIVE {
+            return None;
+        }
+        Some((GpuVAddr::new(start), self.size))
+    }
+}
+
+/// Decoded Maxwell 3D `TRANSFORM_FEEDBACK.controls[i]` descriptor (`0x0700 + i * 0x10`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dTransformFeedbackControl {
+    /// Output stream index (`+0`, `0..4`).
+    pub stream: u32,
+    /// Number of 32-bit varying components captured into this buffer (`+1`, `0..=128`).
+    pub varying_count: u32,
+    /// Output vertex stride in bytes (`+2`).
+    pub stride: u32,
+}
+
+/// Decoded Maxwell 3D transform feedback (stream-out) draw state (`TRANSFORM_FEEDBACK_*` +
+/// `STREAM_OUT_LAYOUT[0..4][0..32]`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Maxwell3dTransformFeedback {
+    /// Output buffer bindings (`0..4`).
+    pub buffers: [Maxwell3dTransformFeedbackBuffer; NUM_TRANSFORM_FEEDBACK_BUFFERS],
+    /// Per-buffer control descriptors (`0..4`).
+    pub controls: [Maxwell3dTransformFeedbackControl; NUM_TRANSFORM_FEEDBACK_BUFFERS],
+    /// Per-buffer packed `STREAM_OUT_LAYOUT` words (`4` attribute byte indices per LE word).
+    pub layout: [[u32; STREAM_OUT_LAYOUT_WORDS]; NUM_TRANSFORM_FEEDBACK_BUFFERS],
+}
+
+impl Maxwell3dTransformFeedback {
+    /// Returns the attribute byte index at `slot` (`0..128`) for `buffer` (`0..4`).
+    #[must_use]
+    pub fn layout_attr(&self, buffer: usize, slot: usize) -> Option<u8> {
+        let words = self.layout.get(buffer)?;
+        let word = *words.get(slot.wrapping_shr(2))?;
+        let shift = u32::try_from(slot & 3).ok()?.wrapping_mul(8);
+        let [attr, _, _, _] = word.wrapping_shr(shift).to_le_bytes();
+        Some(attr)
+    }
+}
+
 /// Essential Maxwell 3D draw-time state snapshot for `deko3d` / `amberlith`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -1394,6 +1477,8 @@ pub struct Maxwell3dDrawState {
     pub ampere_shader_addresses: [Option<GpuVAddr>; NUM_SHADER_STAGES],
     /// Snapshot of Ampere inline root tables (`banks 24..=31`) when `is_ampere_shader` is `true`.
     pub native_root_tables: Option<Box<NativeRootTables>>,
+    /// Decoded transform feedback (stream-out) state when `TRANSFORM_FEEDBACK_ENABLE != 0`.
+    pub transform_feedback: Option<Box<Maxwell3dTransformFeedback>>,
 }
 
 /// Value-boundary operation kind emitted by [`Maxwell3dEngine`].
@@ -4356,13 +4441,14 @@ impl Maxwell3dEngine {
         topology: u32,
     ) -> Result<Maxwell3dOp, MaxwellFrontError> {
         let state = self.capture_draw_state_boxed(topology)?;
-        let (reads, bound, written) = if self.fast_draw_capture {
-            (Vec::new(), Vec::new(), Vec::new())
+        let (reads, bound, written, guest_writes) = if self.fast_draw_capture {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             let reads = state.vertex_buffers.clone();
             let bound = collect_attachments(&state);
             let written = bound.clone();
-            (reads, bound, written)
+            let guest_writes = collect_transform_feedback_writes(&state);
+            (reads, bound, written, guest_writes)
         };
         Ok(Maxwell3dOp {
             pos,
@@ -4370,7 +4456,7 @@ impl Maxwell3dEngine {
             reads,
             bound_attachments: bound,
             actually_written_attachments: written,
-            guest_memory_writes: Vec::new(),
+            guest_memory_writes: guest_writes,
             kind: Maxwell3dOpKind::DrawArrays {
                 first_vertex,
                 vertex_count,
@@ -4444,14 +4530,15 @@ impl Maxwell3dEngine {
             make_gpu_range("maxwell3d_index_buffer", start_va, ByteLen::new(ib_len))?;
 
         let state = self.capture_draw_state_boxed(topology)?;
-        let (reads, bound, written) = if self.fast_draw_capture {
-            (Vec::new(), Vec::new(), Vec::new())
+        let (reads, bound, written, guest_writes) = if self.fast_draw_capture {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         } else {
             let mut reads = state.vertex_buffers.clone();
             reads.push(index_buffer);
             let bound = collect_attachments(&state);
             let written = bound.clone();
-            (reads, bound, written)
+            let guest_writes = collect_transform_feedback_writes(&state);
+            (reads, bound, written, guest_writes)
         };
         Ok(Some(Maxwell3dOp {
             pos,
@@ -4459,7 +4546,7 @@ impl Maxwell3dEngine {
             reads,
             bound_attachments: bound,
             actually_written_attachments: written,
-            guest_memory_writes: Vec::new(),
+            guest_memory_writes: guest_writes,
             kind: Maxwell3dOpKind::DrawIndexed {
                 first_index,
                 index_count,
@@ -4656,26 +4743,35 @@ impl Maxwell3dEngine {
                 .pop()
                 .or_else(|| self.cached_draw_state.take().map(|c| c.state))
         };
-        let (mut render_target_slots, mut render_targets, mut vertex_streams, mut vertex_buffers, mut vertex_attribs, prev_rt_box) =
-            if let Some(ref mut s) = pooled {
-                (
-                    std::mem::take(&mut s.render_target_slots),
-                    std::mem::take(&mut s.render_targets),
-                    std::mem::take(&mut s.vertex_streams),
-                    std::mem::take(&mut s.vertex_buffers),
-                    std::mem::take(&mut s.vertex_attribs),
-                    s.native_root_tables.take(),
-                )
-            } else {
-                (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )
-            };
+        let (
+            mut render_target_slots,
+            mut render_targets,
+            mut vertex_streams,
+            mut vertex_buffers,
+            mut vertex_attribs,
+            prev_rt_box,
+            prev_tfb_box,
+        ) = if let Some(ref mut s) = pooled {
+            (
+                std::mem::take(&mut s.render_target_slots),
+                std::mem::take(&mut s.render_targets),
+                std::mem::take(&mut s.vertex_streams),
+                std::mem::take(&mut s.vertex_buffers),
+                std::mem::take(&mut s.vertex_attribs),
+                s.native_root_tables.take(),
+                s.transform_feedback.take(),
+            )
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+            )
+        };
         self.decode_render_target_slots_into(&mut render_target_slots)?;
         render_targets.clear();
         if !self.fast_draw_capture {
@@ -4775,6 +4871,8 @@ impl Maxwell3dEngine {
             .read(maxwell3d_reg::BINDLESS_TEXTURE_CONST_BUFFER_SLOT);
         let sampler_binding = self.regs.read(maxwell3d_reg::SAMPLER_BINDING);
 
+        let transform_feedback = self.decode_transform_feedback(prev_tfb_box)?;
+
         let next = Maxwell3dDrawState {
             topology,
             render_targets,
@@ -4845,6 +4943,7 @@ impl Maxwell3dEngine {
             is_ampere_shader: self.ampere_mode,
             ampere_shader_addresses,
             native_root_tables,
+            transform_feedback,
         };
         let out_box = if let Some(mut boxed) = pooled {
             *boxed = next;
@@ -4891,6 +4990,64 @@ impl Maxwell3dEngine {
                 native_root_tables: None,
             })
         }
+    }
+
+    fn decode_transform_feedback(
+        &self,
+        prev: Option<Box<Maxwell3dTransformFeedback>>,
+    ) -> Result<Option<Box<Maxwell3dTransformFeedback>>, MaxwellFrontError> {
+        if self.regs.read(maxwell3d_reg::TRANSFORM_FEEDBACK_ENABLE) == 0 {
+            return Ok(None);
+        }
+        let mut tfb = prev.unwrap_or_else(|| Box::new(Maxwell3dTransformFeedback::default()));
+        for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
+            let idx_u16 = u16::try_from(i).unwrap_or(0);
+            let buf_base = maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_BASE
+                .wrapping_add(idx_u16.wrapping_mul(maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_STRIDE));
+            let enable = self.regs.read(buf_base) != 0;
+            let raw_size = self.regs.read(buf_base.wrapping_add(3));
+            let buffer = if enable && raw_size > 0 {
+                let address = combine_gpu_va_40(
+                    self.regs.read(buf_base.wrapping_add(1)),
+                    self.regs.read(buf_base.wrapping_add(2)),
+                    "maxwell3d_transform_feedback_buffer",
+                )?;
+                let start_offset = self.regs.read(buf_base.wrapping_add(4));
+                Maxwell3dTransformFeedbackBuffer {
+                    enable: true,
+                    address,
+                    size: raw_size,
+                    start_offset,
+                }
+            } else {
+                Maxwell3dTransformFeedbackBuffer::default()
+            };
+            if let Some(dst) = tfb.buffers.get_mut(i) {
+                *dst = buffer;
+            }
+
+            let ctrl_base = maxwell3d_reg::TRANSFORM_FEEDBACK_CONTROL_BASE.wrapping_add(
+                idx_u16.wrapping_mul(maxwell3d_reg::TRANSFORM_FEEDBACK_CONTROL_STRIDE),
+            );
+            let control = Maxwell3dTransformFeedbackControl {
+                stream: self.regs.read(ctrl_base),
+                varying_count: self.regs.read(ctrl_base.wrapping_add(1)),
+                stride: self.regs.read(ctrl_base.wrapping_add(2)),
+            };
+            if let Some(dst) = tfb.controls.get_mut(i) {
+                *dst = control;
+            }
+
+            let layout_base = maxwell3d_reg::STREAM_OUT_LAYOUT_BASE
+                .wrapping_add(idx_u16.wrapping_mul(maxwell3d_reg::STREAM_OUT_LAYOUT_STRIDE));
+            if let Some(dst_words) = tfb.layout.get_mut(i) {
+                for (w, dst) in dst_words.iter_mut().enumerate() {
+                    let w_u16 = u16::try_from(w).unwrap_or(0);
+                    *dst = self.regs.read(layout_base.wrapping_add(w_u16));
+                }
+            }
+        }
+        Ok(Some(tfb))
     }
 
     fn decode_stencil_state(&self) -> Maxwell3dStencilState {
@@ -5501,6 +5658,25 @@ fn collect_attachments(state: &Maxwell3dDrawState) -> Vec<GpuVAddrRange> {
         .collect();
     if let Some(zeta) = state.zeta {
         out.push(zeta.range);
+    }
+    out
+}
+
+fn collect_transform_feedback_writes(state: &Maxwell3dDrawState) -> Vec<GpuVAddrRange> {
+    let Some(tfb) = state.transform_feedback.as_deref() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for buf in &tfb.buffers {
+        if let Some((va, size)) = buf.effective_va_and_size()
+            && let Ok(range) = make_gpu_range(
+                "maxwell3d_transform_feedback_buffer",
+                va,
+                ByteLen::new(u64::from(size)),
+            )
+        {
+            out.push(range);
+        }
     }
     out
 }
@@ -8881,6 +9057,74 @@ mod tests {
                 0x6420
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn transform_feedback_register_capture_and_fast_cache_invalidation()
+    -> Result<(), MaxwellFrontError> {
+        let mut eng = Maxwell3dEngine::new(MmeLimits::default())?;
+        eng.fast_draw_capture = true;
+        let mut ops = Vec::new();
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 4, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.pop().map(|o| o.kind) else {
+            panic!("expected DrawArrays");
+        };
+        assert!(state.transform_feedback.is_none());
+        eng.recycle_draw_state(state, true);
+
+        // Configure TFB buffer 0, control 0, layout 0 (Generic0.xyz + Generic1.x + Generic2.x = 5 varyings, stride 20).
+        let buf0 = maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_BASE;
+        write_reg(&mut eng, buf0, 1, &mut ops)?;
+        write_reg(&mut eng, buf0 + 1, 0x0000_0001, &mut ops)?;
+        write_reg(&mut eng, buf0 + 2, 0x2000_0000, &mut ops)?;
+        write_reg(&mut eng, buf0 + 3, 0x0000_4000, &mut ops)?;
+        write_reg(&mut eng, buf0 + 4, 0x0000_0100, &mut ops)?;
+        let ctrl0 = maxwell3d_reg::TRANSFORM_FEEDBACK_CONTROL_BASE;
+        write_reg(&mut eng, ctrl0, 0, &mut ops)?;
+        write_reg(&mut eng, ctrl0 + 1, 5, &mut ops)?;
+        write_reg(&mut eng, ctrl0 + 2, 20, &mut ops)?;
+        let lay0 = maxwell3d_reg::STREAM_OUT_LAYOUT_BASE;
+        // bytes: [32, 33, 34, 36], [40, 0, 0, 0]
+        write_reg(&mut eng, lay0, 32 | (33 << 8) | (34 << 16) | (36 << 24), &mut ops)?;
+        write_reg(&mut eng, lay0 + 1, 40, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::TRANSFORM_FEEDBACK_ENABLE, 1, &mut ops)?;
+
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 10, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.pop().map(|o| o.kind) else {
+            panic!("expected DrawArrays with TFB");
+        };
+        let tfb = state.transform_feedback.as_deref().expect("TFB captured");
+        assert_eq!(
+            tfb.buffers[0].effective_va_and_size(),
+            Some((GpuVAddr::new(0x1_2000_0100), 0x4000))
+        );
+        assert_eq!(tfb.controls[0].varying_count, 5);
+        assert_eq!(tfb.controls[0].stride, 20);
+        assert_eq!(tfb.layout_attr(0, 0), Some(32));
+        assert_eq!(tfb.layout_attr(0, 3), Some(36));
+        assert_eq!(tfb.layout_attr(0, 4), Some(40));
+        eng.recycle_draw_state(state, true);
+
+        // Updating TFB start_offset must invalidate fast draw state cache.
+        write_reg(&mut eng, buf0 + 4, 0x0000_0200, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 0, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 10, &mut ops)?;
+        write_reg(&mut eng, maxwell3d_reg::DRAW_END, 0, &mut ops)?;
+        let Some(Maxwell3dOpKind::DrawArrays { state, .. }) = ops.pop().map(|o| o.kind) else {
+            panic!("expected second DrawArrays with updated TFB");
+        };
+        assert_eq!(
+            state
+                .transform_feedback
+                .as_deref()
+                .and_then(|t| t.buffers[0].effective_va_and_size()),
+            Some((GpuVAddr::new(0x1_2000_0200), 0x4000))
+        );
         Ok(())
     }
 

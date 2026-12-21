@@ -14,9 +14,10 @@ use super::{
     Maxwell3dClearTargets, Maxwell3dConstBufferBinding, Maxwell3dDepthState,
     Maxwell3dDescriptorPool, Maxwell3dDrawState, Maxwell3dLogicOpState, Maxwell3dMsaaMode,
     Maxwell3dPolygonOffsetState, Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget,
-    Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dVertexAttrib,
-    Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin, Maxwell3dZetaTarget,
-    NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, NativeRootTables, validate_indirect_draw_range,
+    Maxwell3dScissor, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dTransformFeedback,
+    Maxwell3dVertexAttrib, Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dWindowOrigin,
+    Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS, NativeRootTables,
+    validate_indirect_draw_range,
 };
 
 /// Pure Layer 1 sink receiving decoded Maxwell 3D (`0xB197`) clear and draw snapshots from
@@ -306,6 +307,8 @@ pub struct Maxwell3dDrawSnapshot {
     pub is_ampere_shader: bool,
     /// Ampere 3D inline root tables mapped to constant buffer banks `24..=31` (`None` on Switch 1).
     pub native_root_tables: Option<Box<NativeRootTables>>,
+    /// Decoded transform feedback (stream-out) state when `TRANSFORM_FEEDBACK_ENABLE != 0`.
+    pub transform_feedback: Option<Box<Maxwell3dTransformFeedback>>,
 }
 
 impl Maxwell3dDrawSnapshot {
@@ -517,6 +520,7 @@ pub(crate) fn restore_draw_state_scratch(
     state.vertex_streams = snap.vertex_streams;
     state.vertex_attribs = snap.vertex_attribs;
     state.native_root_tables = snap.native_root_tables;
+    state.transform_feedback = snap.transform_feedback;
 }
 
 fn build_draw_snapshot_common(
@@ -649,6 +653,7 @@ fn build_draw_snapshot_common(
         msaa_mode,
         is_ampere_shader: state.is_ampere_shader,
         native_root_tables: state.native_root_tables.take(),
+        transform_feedback: state.transform_feedback.take(),
     })
 }
 

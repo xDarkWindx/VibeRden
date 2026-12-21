@@ -46,10 +46,12 @@ pub use engine_3d::{
     Maxwell3dPrimitiveRestartState, Maxwell3dRenderTarget, Maxwell3dScissor, Maxwell3dShaderSlot,
     Maxwell3dStencilFaceState, Maxwell3dStencilState, Maxwell3dSurfaceClip, Maxwell3dSurfaceLayout,
     Maxwell3dTessDomain, Maxwell3dTessOutputPrimitives, Maxwell3dTessSpacing,
-    Maxwell3dTessellationState, Maxwell3dUserClipState, Maxwell3dVertexAttrib,
+    Maxwell3dTessellationState, Maxwell3dTransformFeedback, Maxwell3dTransformFeedbackBuffer,
+    Maxwell3dTransformFeedbackControl, Maxwell3dUserClipState, Maxwell3dVertexAttrib,
     Maxwell3dVertexStream, Maxwell3dViewport, Maxwell3dViewportClipControl, Maxwell3dWindowOrigin,
     Maxwell3dWindowOriginMode, Maxwell3dZetaTarget, NUM_BIND_GROUP_STAGES, NUM_RENDER_TARGETS,
-    NativeRootTables, maxwell3d_reg, validate_indirect_draw_range,
+    NUM_TRANSFORM_FEEDBACK_BUFFERS, NativeRootTables, STREAM_OUT_LAYOUT_WORDS, maxwell3d_reg,
+    validate_indirect_draw_range,
 };
 pub use engine_compute::{
     AMPERE_COMPUTE_REG_COUNT, ComputeDescriptorPool, FailClosedComputeSink,

@@ -32721,6 +32721,7 @@ mod tests {
             msaa_mode: viberden_gpu_core::Maxwell3dMsaaMode::Ms1x1,
             is_ampere_shader: false,
             native_root_tables: None,
+            transform_feedback: None,
         }
     }
 

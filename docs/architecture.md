@@ -1933,6 +1933,12 @@ opções explícitas. A GUI fornece o destino, a entrada e as saídas de diagnó
 vem de `LiveTelemetry` e a imagem visível da janela Vulkan. Headless recicla buffers sem apresentar.
 `--frame-tcp` lê pixels de volta. Nenhum dos dois valida FPS ou imagem da janela.
 
+**Temas na GUI egui.** Um pacote que declara `ui.nativeFrame: false`, `library.layout` e `style.sheet`
+é desenhado por `themed_view.rs` / `settings_page.rs` a partir do próprio `theme.json` e `.qss` (mesmo
+formato do Vibeden, subconjunto em `viberden-theme/src/sheet.rs`); nenhum tema é citado pelo nome. O que o
+tema pede e a GUI não tem vai para os diagnósticos. Ícone, título e plataforma de `.nsp`/`.xci` vêm de
+`viberden-cli library-scan`, em segundo plano: a GUI passa o caminho do `prod.keys` e nunca o abre.
+
 ### 11.1 Superfície de controle (`viberden-control`)
 Exposta como API Rust limpa, com ponte C opcional (para acoplar in-process ao launcher Qt) e
 servidor local JSON-RPC opcional (para CLI, automação e depuração ao vivo):

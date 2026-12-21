@@ -589,6 +589,8 @@ pub struct Maxwell3dDeviceLimits {
     /// Whether `VK_EXT_depth_bias_control` (`leastRepresentableValueForceUnormRepresentation`) is
     /// enabled, allowing UNORM24-compatible depth bias on emulated D24-via-D32 attachments.
     pub depth_bias_force_unorm: bool,
+    /// Whether `VK_EXT_transform_feedback` (`transformFeedback`) is enabled.
+    pub transform_feedback: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -761,6 +763,7 @@ impl Maxwell3dDeviceLimits {
             shader_float16: false,
             shader_fp32_denorm_flush: false,
             depth_bias_force_unorm: false,
+            transform_feedback: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -823,7 +826,7 @@ impl Maxwell3dDeviceLimits {
             supports_dual_src_blend: self.dual_src_blend,
             supports_bindless_texture_heap: self.bindless_texture_heap,
             supports_fp32_denorm_flush: self.shader_fp32_denorm_flush,
-            supports_transform_feedback: false,
+            supports_transform_feedback: self.transform_feedback,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }
@@ -928,6 +931,7 @@ impl Maxwell3dDeviceLimits {
         out.shader_float16 = context.shader_float16_enabled();
         out.shader_fp32_denorm_flush = vk12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE;
         out.depth_bias_force_unorm = context.depth_bias_force_unorm_enabled();
+        out.transform_feedback = context.transform_feedback_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,
@@ -23604,6 +23608,7 @@ mod tests {
             shader_demote_to_helper_invocation: true,
             bindless_texture_heap: false,
             depth_bias_force_unorm: false,
+            transform_feedback: true,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],

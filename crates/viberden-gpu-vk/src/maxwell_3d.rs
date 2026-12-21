@@ -16649,46 +16649,99 @@ impl Maxwell3dVkSession {
         force_flush: bool,
     ) -> Res<ResidentDrawOutput> {
         let t_draw = self.perf.start_timer();
-        let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
-            req.desc.viewport,
-            req.desc.scissor,
-            self.resolution_scale,
-            &self.device_limits,
-        )?;
-        let depth_bias = validate_depth_bias_params(
-            req.desc.rasterizer_state.depth_bias_mode,
-            self.depth_bias,
-            &self.device_limits,
-        )?;
-        req.desc
-            .vertex_layout
-            .validate_against(&self.device_limits)?;
-        let (prepared_ib, zero_draw) = self.validate_resident_draw_kind(req)?;
-
         let mut transient = DrawTransient::empty();
+        // Always apply main-thread cache evictions and resident SSBO/geom updates before any
+        // fallible draw validation/pipeline step so Puller-side `TextureDecodeCache`,
+        // `SsboContentCache`, and `GeomBufferCache` stay synchronized with the worker even if
+        // this draw returns an error (preventing cascading `missing_index_buffer` / stale slots).
+        if !req.evict_texture_content_ids.is_empty() {
+            self.evict_resident_textures_by_content_ids(
+                req.evict_texture_content_ids,
+                &mut transient.retired_textures,
+            );
+        }
+        let mut ssbo_patch_copies = if !req.ssbo_updates.is_empty() {
+            let t_ss_upd = self.perf.start_timer();
+            let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
+            let copies = match self.resident_ssbos.apply_updates(
+                ctx,
+                ring,
+                host_flags,
+                req.ssbo_updates,
+                &mut transient,
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = self.flush_pending_batch();
+                    if let Some(ctx) = self.context.as_ref() {
+                        transient.destroy(ctx);
+                    }
+                    return Err(e);
+                }
+            };
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
+            copies
+        } else {
+            Vec::new()
+        };
+        let mut ssbo_patches_recorded = false;
         let mut scratch = std::mem::take(&mut self.resident_draw_scratch);
         scratch.clear();
         let mut tex_uploads = Vec::new();
         let mut tex_uploads_recorded = false;
-        let res = self.execute_resident_draw_inner(
-            req,
-            prepared_ib.as_deref(),
-            zero_draw,
-            vk_vp,
-            vk_sc,
-            depth_bias,
-            force_flush,
-            &mut transient,
-            &mut scratch,
-            &mut tex_uploads,
-            &mut tex_uploads_recorded,
-        );
+        let res = (|| -> Res<ResidentDrawOutput> {
+            let (vk_vp, vk_sc) = resolve_draw_viewport_and_scissor(
+                req.desc.viewport,
+                req.desc.scissor,
+                self.resolution_scale,
+                &self.device_limits,
+            )?;
+            let depth_bias = validate_depth_bias_params(
+                req.desc.rasterizer_state.depth_bias_mode,
+                self.depth_bias,
+                &self.device_limits,
+            )?;
+            req.desc
+                .vertex_layout
+                .validate_against(&self.device_limits)?;
+            let (prepared_ib, zero_draw) = self.validate_resident_draw_kind(req)?;
+            self.execute_resident_draw_inner(
+                req,
+                prepared_ib.as_deref(),
+                zero_draw,
+                vk_vp,
+                vk_sc,
+                depth_bias,
+                force_flush,
+                &mut transient,
+                &mut scratch,
+                &ssbo_patch_copies,
+                &mut ssbo_patches_recorded,
+                &mut tex_uploads,
+                &mut tex_uploads_recorded,
+            )
+        })();
         if res.is_err() {
-            // If this draw carried first-time resident texture uploads that were not yet
-            // committed (e.g. failed at pipeline validation on emulated D24 depth bias),
-            // finish recording and committing them before flushing so already-queued async
-            // draws referencing those content IDs with elided pixels do not cascade into
-            // `invalid_maxwell_texture_upload`.
+            // Commit any already-applied resident SSBO/geom buffer uploads and first-time
+            // resident texture uploads before flushing so subsequent async draws referencing
+            // those content IDs never observe uninitialized or missing resident resources.
+            if !ssbo_patches_recorded && !ssbo_patch_copies.is_empty() {
+                let _ = (|| -> Res<()> {
+                    let cb = self.acquire_batched_command_buffer()?;
+                    let dev = {
+                        let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                        let (_, dev) = dev_handles(ctx)?;
+                        dev.clone()
+                    };
+                    self.end_active_render_pass(&dev, cb);
+                    Self::record_ssbo_patch_copies(&dev, cb, &ssbo_patch_copies);
+                    ssbo_patches_recorded = true;
+                    Ok(())
+                })();
+                ssbo_patch_copies.clear();
+            }
             if !transient.pending_textures.is_empty() {
                 if !tex_uploads_recorded && !tex_uploads.is_empty() {
                     let upload_ok = (|| -> Res<()> {
@@ -16748,6 +16801,90 @@ impl Maxwell3dVkSession {
         res
     }
 
+    fn record_ssbo_patch_copies(
+        dev: &ash::Device,
+        cb: vk::CommandBuffer,
+        ssbo_patch_copies: &[SsboPatchCopy],
+    ) {
+        if ssbo_patch_copies.is_empty() {
+            return;
+        }
+        let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(ssbo_patch_copies.len());
+        for c in ssbo_patch_copies {
+            if !patched_bufs.contains(&c.dst_buf) {
+                patched_bufs.push(c.dst_buf);
+            }
+        }
+        let read_access = Acc::SHADER_READ
+            .bitor(Acc::UNIFORM_READ)
+            .bitor(Acc::VERTEX_ATTRIBUTE_READ)
+            .bitor(Acc::INDEX_READ)
+            .bitor(Acc::TRANSFER_READ);
+        let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
+            .iter()
+            .map(|&buf| {
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(read_access)
+                    .dst_access_mask(Acc::TRANSFER_WRITE)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buf)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)
+            })
+            .collect();
+        let shader_stages = Stg::VERTEX_INPUT
+            .bitor(Stg::VERTEX_SHADER)
+            .bitor(Stg::FRAGMENT_SHADER)
+            .bitor(Stg::TRANSFER);
+        // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                shader_stages,
+                Stg::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &pre_bars,
+                &[],
+            );
+        }
+        for c in ssbo_patch_copies {
+            let region = [vk::BufferCopy {
+                src_offset: c.src_off,
+                dst_offset: c.dst_off,
+                size: c.size,
+            }];
+            // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
+            unsafe { dev.cmd_copy_buffer(cb, c.src_buf, c.dst_buf, &region) };
+        }
+        let post_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
+            .iter()
+            .map(|&buf| {
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(Acc::TRANSFER_WRITE)
+                    .dst_access_mask(read_access)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(buf)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)
+            })
+            .collect();
+        // SAFETY: `cb` is recording outside any render pass; publishes transfer writes to shaders.
+        unsafe {
+            dev.cmd_pipeline_barrier(
+                cb,
+                Stg::TRANSFER,
+                shader_stages,
+                vk::DependencyFlags::empty(),
+                &[],
+                &post_bars,
+                &[],
+            );
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -16764,17 +16901,13 @@ impl Maxwell3dVkSession {
         force_flush: bool,
         transient: &mut DrawTransient,
         scratch: &mut ResidentDrawScratch,
+        ssbo_patch_copies: &[SsboPatchCopy],
+        ssbo_patches_recorded: &mut bool,
         tex_uploads_out: &mut Vec<FusedTexUpload>,
         tex_uploads_recorded: &mut bool,
     ) -> Res<ResidentDrawOutput> {
         let host_flags = Mpf::HOST_VISIBLE.bitor(Mpf::HOST_COHERENT);
         let t_tex = self.perf.start_timer();
-        if !req.evict_texture_content_ids.is_empty() {
-            self.evict_resident_textures_by_content_ids(
-                req.evict_texture_content_ids,
-                &mut transient.retired_textures,
-            );
-        }
         *tex_uploads_out = self.prepare_fused_texture_uploads(
             req.normal_textures,
             req.heap.as_ref(),
@@ -17386,22 +17519,6 @@ impl Maxwell3dVkSession {
         }
 
         let t_desc = self.perf.start_timer();
-        let ssbo_patch_copies = if !req.ssbo_updates.is_empty() {
-            let t_ss_upd = self.perf.start_timer();
-            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let ring = ensure_upload_ring(&mut self.upload_ring, ctx)?;
-            let copies = self.resident_ssbos.apply_updates(
-                ctx,
-                ring,
-                host_flags,
-                req.ssbo_updates,
-                transient,
-            )?;
-            Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_ssbo_ns, t_ss_upd);
-            copies
-        } else {
-            Vec::new()
-        };
         let (desc_set, ubo_gpu_copies) = if let Some(ref p) = pipe {
             let max_ubo_range = self.device_limits.max_uniform_buffer_range;
             let ubo_offset_align = self.device_limits.effective_ubo_offset_align();
@@ -17544,80 +17661,8 @@ impl Maxwell3dVkSession {
 
             // 0. Apply incremental GPU-timeline SSBO buffer patches before any draw reads them.
             if !ssbo_patch_copies.is_empty() {
-                let mut patched_bufs: Vec<vk::Buffer> = Vec::with_capacity(ssbo_patch_copies.len());
-                for c in &ssbo_patch_copies {
-                    if !patched_bufs.contains(&c.dst_buf) {
-                        patched_bufs.push(c.dst_buf);
-                    }
-                }
-                let read_access = Acc::SHADER_READ
-                    .bitor(Acc::UNIFORM_READ)
-                    .bitor(Acc::VERTEX_ATTRIBUTE_READ)
-                    .bitor(Acc::INDEX_READ)
-                    .bitor(Acc::TRANSFER_READ);
-                let pre_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-                    .iter()
-                    .map(|&buf| {
-                        vk::BufferMemoryBarrier::default()
-                            .src_access_mask(read_access)
-                            .dst_access_mask(Acc::TRANSFER_WRITE)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .buffer(buf)
-                            .offset(0)
-                            .size(vk::WHOLE_SIZE)
-                    })
-                    .collect();
-                let shader_stages = Stg::VERTEX_INPUT
-                    .bitor(Stg::VERTEX_SHADER)
-                    .bitor(Stg::FRAGMENT_SHADER)
-                    .bitor(Stg::TRANSFER);
-                // SAFETY: `cb` is recording outside any render pass and every `buf` is live.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        shader_stages,
-                        Stg::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &pre_bars,
-                        &[],
-                    );
-                }
-                for c in &ssbo_patch_copies {
-                    let region = [vk::BufferCopy {
-                        src_offset: c.src_off,
-                        dst_offset: c.dst_off,
-                        size: c.size,
-                    }];
-                    // SAFETY: `src_buf` and `dst_buf` are live and ranges are bounds-checked.
-                    unsafe { dev.cmd_copy_buffer(cb, c.src_buf, c.dst_buf, &region) };
-                }
-                let post_bars: Vec<vk::BufferMemoryBarrier<'_>> = patched_bufs
-                    .iter()
-                    .map(|&buf| {
-                        vk::BufferMemoryBarrier::default()
-                            .src_access_mask(Acc::TRANSFER_WRITE)
-                            .dst_access_mask(read_access)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .buffer(buf)
-                            .offset(0)
-                            .size(vk::WHOLE_SIZE)
-                    })
-                    .collect();
-                // SAFETY: `cb` is recording outside any render pass; publishes transfer writes to shaders.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        Stg::TRANSFER,
-                        shader_stages,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &post_bars,
-                        &[],
-                    );
-                }
+                Self::record_ssbo_patch_copies(&dev, cb, ssbo_patch_copies);
+                *ssbo_patches_recorded = true;
             }
             if !ubo_gpu_copies.is_empty() {
                 for &(src_buf, src_off, dst_buf, size) in &ubo_gpu_copies {

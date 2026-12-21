@@ -2181,6 +2181,34 @@ pub(crate) struct TicDecodedData {
     pub(crate) astc_gpu_block_dims: Option<(u32, u32)>,
 }
 
+impl TicDecodedData {
+    /// Estimates the GPU-resident image byte footprint so `TextureDecodeCache` budgets match
+    /// actual `DEVICE_LOCAL` VRAM consumption (notably when `astc_decode=gpu` stores compact ASTC
+    /// blocks in `pixels` while the GPU allocates 1 B/px `BC3` images).
+    fn resident_vram_bytes(&self) -> usize {
+        if self.astc_gpu_block_dims.is_none() {
+            return self.pixels.len();
+        }
+        let layers = usize::try_from(self.array_layers.max(1)).unwrap_or(1);
+        let mut total = 0usize;
+        for m in 0..self.mip_levels.max(1) {
+            let w = (self.width >> m.min(31)).max(1);
+            let h = (self.height >> m.min(31)).max(1);
+            let d = (self.depth >> m.min(31)).max(1);
+            let bx = usize::try_from(w.div_ceil(4)).unwrap_or(1);
+            let by = usize::try_from(h.div_ceil(4)).unwrap_or(1);
+            let dz = usize::try_from(d).unwrap_or(1);
+            let mip_bytes = bx
+                .saturating_mul(by)
+                .saturating_mul(16)
+                .saturating_mul(dz)
+                .saturating_mul(layers);
+            total = total.saturating_add(mip_bytes);
+        }
+        total.max(self.pixels.len())
+    }
+}
+
 type PitchChainDecoded = (
     Vec<u8>,
     Vec<Maxwell3dMipCopyRegion>,
@@ -3243,6 +3271,7 @@ struct TextureDecodeCacheEntry {
     content_hash: (u64, u64),
     decoded: TicDecodedData,
     uploaded_target: Option<TexTarget>,
+    ever_uploaded: bool,
     write_epoch: Option<u64>,
     gmmu_mapping_gen: Option<u64>,
     host_mapping_epoch: Option<u64>,
@@ -3492,11 +3521,13 @@ impl TextureDecodeCache {
         };
         if let Some(entry) = self.entries.get_mut(&key)
             && entry.decoded.content_id == content_id
-            && entry.decoded.target == uploaded_target
         {
-            entry.uploaded_target = Some(uploaded_target);
-            if !entry.decoded.pixels.is_empty() {
-                entry.decoded.pixels = Arc::from([]);
+            entry.ever_uploaded = true;
+            if entry.decoded.target == uploaded_target {
+                entry.uploaded_target = Some(uploaded_target);
+                if !entry.decoded.pixels.is_empty() {
+                    entry.decoded.pixels = Arc::from([]);
+                }
             }
         }
     }
@@ -3587,7 +3618,7 @@ impl TextureDecodeCache {
         cpu_invalidation_count: u32,
         volatile: bool,
     ) {
-        let entry_bytes = decoded.pixels.len();
+        let entry_bytes = decoded.resident_vram_bytes();
         if !is_cacheable_texture_footprint(entry_bytes) {
             return;
         }
@@ -3596,7 +3627,7 @@ impl TextureDecodeCache {
             self.content_id_to_key.remove(&prev.decoded.content_id);
             self.content_stamps.remove(&prev.decoded.content_id);
             self.eviction_gen = self.eviction_gen.wrapping_add(1);
-            if prev.uploaded_target.is_some()
+            if prev.ever_uploaded
                 && !self.pinned_content_ids.contains(&prev.decoded.content_id)
             {
                 self.pending_evictions.push(prev.decoded.content_id);
@@ -3623,7 +3654,7 @@ impl TextureDecodeCache {
                 self.content_id_to_key.remove(&removed.decoded.content_id);
                 self.content_stamps.remove(&removed.decoded.content_id);
                 self.eviction_gen = self.eviction_gen.wrapping_add(1);
-                if removed.uploaded_target.is_some() {
+                if removed.ever_uploaded {
                     self.pending_evictions.push(removed.decoded.content_id);
                 }
             }
@@ -3649,6 +3680,7 @@ impl TextureDecodeCache {
                 content_hash,
                 decoded: decoded.clone(),
                 uploaded_target: None,
+                ever_uploaded: false,
                 write_epoch,
                 gmmu_mapping_gen,
                 host_mapping_epoch,

@@ -10000,13 +10000,21 @@ impl Maxwell3dVkSession {
             return;
         }
         let id_set: HashSet<u64> = content_ids.iter().copied().collect();
-        let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
         let keys: Vec<ResidentTextureKey> = self
             .resident_textures
             .iter()
-            .filter(|(k, e)| id_set.contains(&k.content_id) && !bound.contains(&e.image.image))
+            .filter(|(k, _)| id_set.contains(&k.content_id))
             .map(|(k, _)| *k)
             .collect();
+        if keys.is_empty() {
+            return;
+        }
+        // Main-thread `TextureDecodeCache` has already dropped these content IDs and will not
+        // re-send their eviction. Never skip currently bound slots (which commonly still hold the
+        // previous frame's dynamic texture before the new draw rebinds the slot): move the image
+        // into `retired` (alive until GPU fence completion), clear stale `bound_textures` entries,
+        // and invalidate cached descriptor sets referencing retired views.
+        let mut retired_images: HashSet<vk::Image> = HashSet::with_capacity(keys.len());
         for key in keys {
             if let Some(removed) = self.resident_textures.remove(&key) {
                 self.resident_texture_bytes = self
@@ -10014,7 +10022,17 @@ impl Maxwell3dVkSession {
                     .saturating_sub(removed.image.byte_size);
                 self.resident_texture_evict_gen =
                     self.resident_texture_evict_gen.wrapping_add(1);
+                retired_images.insert(removed.image.image);
                 retired.push(removed.image);
+            }
+        }
+        if !retired_images.is_empty() {
+            let prev_bound_len = self.bound_textures.len();
+            self.bound_textures
+                .retain(|_, b| !retired_images.contains(&b.image));
+            if self.bound_textures.len() != prev_bound_len {
+                self.desc_set_cache.clear();
+                self.last_desc_set = None;
             }
         }
     }
@@ -33786,6 +33804,61 @@ mod tests {
         assert_eq!(session.resident_textures.len(), 1);
         assert!(session.resident_textures.contains_key(&keyed_res_key));
         assert!(session.bound_textures.is_empty());
+        session.finish().unwrap();
+    }
+
+    #[test]
+    fn evict_resident_textures_by_content_ids_evicts_currently_bound_slot() {
+        let mut session = new_session(2, 2, PixelFormat::Rgba8Unorm);
+        let tex_pixels = [10u8, 20, 30, 255].repeat(4);
+        let tex_upload = Maxwell3dTextureUpload {
+            width: 2,
+            height: 2,
+            depth: 1,
+            array_layers: 1,
+            mip_levels: 1,
+            target: viberden_shader::TexTarget::Color2D,
+            is_bc: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [
+                vk::ComponentSwizzle::R,
+                vk::ComponentSwizzle::G,
+                vk::ComponentSwizzle::B,
+                vk::ComponentSwizzle::A,
+            ],
+            mip_regions: std::sync::Arc::from([Maxwell3dMipCopyRegion {
+                mip_level: 0,
+                width: 2,
+                height: 2,
+                depth: 1,
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+            }]),
+            data: &tex_pixels,
+            astc_gpu_block_dims: None,
+            sampler: Maxwell3dSamplerConfig::default(),
+        };
+        let cid = 0x5555_0001u64;
+        session
+            .upload_texture_with_content_id(ShaderStage::Fragment, 0, &tex_upload, cid)
+            .unwrap();
+        assert_eq!(session.resident_textures.len(), 1);
+        assert_eq!(session.bound_textures.len(), 1);
+        assert!(session.resident_texture_bytes > 0);
+
+        let mut retired = Vec::new();
+        session.evict_resident_textures_by_content_ids(&[cid], &mut retired);
+        assert_eq!(retired.len(), 1);
+        assert!(session.resident_textures.is_empty());
+        assert!(session.bound_textures.is_empty());
+        assert_eq!(session.resident_texture_bytes, 0);
+        if let Some(ctx) = session.context.as_ref() {
+            for tex in retired {
+                tex.destroy(ctx);
+            }
+        }
         session.finish().unwrap();
     }
 

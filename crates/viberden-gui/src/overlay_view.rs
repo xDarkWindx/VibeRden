@@ -274,7 +274,11 @@ fn format_block(
         OverlayBlock::Fps => (
             "FPS",
             if is_running && telemetry.fps > 0.0 {
-                format!("{:.1}", telemetry.fps)
+                if telemetry.target_fps > 0 {
+                    format!("{:.1}/{}", telemetry.fps, telemetry.target_fps)
+                } else {
+                    format!("{:.1}", telemetry.fps)
+                }
             } else if is_running {
                 String::from("--")
             } else {
@@ -373,9 +377,15 @@ fn paint_sparkline(
         let count_minus_1 = u16::try_from(history.len().saturating_sub(1))
             .map_or(1.0, f32::from)
             .max(1.0);
-        // Subtle 60 FPS reference guide line.
+        let target_fps = f32::from(
+            u16::try_from(telemetry.effective_target_fps())
+                .unwrap_or(60)
+                .max(1),
+        );
+        let y_max = (target_fps * 1.1).max(target_fps + 5.0);
+        // Subtle target-FPS reference guide line (e.g. 30 FPS or 60 FPS).
         let guide_y =
-            rect.max.y - 2.0 - (60.0_f32 / 65.0).clamp(0.05, 0.95) * (rect.height() - 4.0);
+            rect.max.y - 2.0 - (target_fps / y_max).clamp(0.05, 0.95) * (rect.height() - 4.0);
         painter.line_segment(
             [
                 pos2(rect.min.x + 2.0, guide_y),
@@ -387,7 +397,7 @@ fn paint_sparkline(
         for (i, &fps_sample) in history.iter().enumerate() {
             let frac = u16::try_from(i).map_or(0.0, f32::from) / count_minus_1;
             let x = rect.min.x + 2.0 + frac * (rect.width() - 4.0);
-            let norm = (fps_sample / 65.0).clamp(0.05, 0.95);
+            let norm = (fps_sample / y_max).clamp(0.05, 0.95);
             let y = rect.max.y - 2.0 - norm * (rect.height() - 4.0);
             pts.push(pos2(x, y));
         }
@@ -492,8 +502,10 @@ pub(crate) fn format_telemetry_bar(telemetry: &LiveTelemetry, is_running: bool) 
         reason = "display-only MiB metric for compact telemetry bar"
     )]
     let fb_mib = fb_bytes as f64 / (1024.0 * 1024.0);
-    // Frame budget utilization against 16.67 ms (60 FPS) capped at 100%.
-    let frac = (telemetry.frametime_ms / 16.67).clamp(0.0, 1.0);
+    // Frame budget utilization against detected target frame time (33.33 ms at 30 FPS,
+    // 16.67 ms at 60 FPS), capped at 100%.
+    let budget_ms = telemetry.target_frametime_ms();
+    let frac = (telemetry.frametime_ms / budget_ms).clamp(0.0, 1.0);
     let label = if fb_bytes > 0 {
         format!("FB {fb_mib:.1}MiB  3D {}d  SHD OK", telemetry.draws_3d)
     } else {
@@ -529,5 +541,19 @@ mod tests {
         assert!(label_active.contains("FB 3.5MiB"));
         assert!(label_active.contains("3D 42d"));
         assert!(label_active.contains("SHD OK"));
+
+        let active_30 = LiveTelemetry {
+            width: 1280,
+            height: 720,
+            frametime_ms: 16.667,
+            target_fps: 30,
+            swap_interval: 2,
+            refresh_hz: 60,
+            draws_3d: 42,
+            clears_3d: 2,
+            ..LiveTelemetry::default()
+        };
+        let (frac_30, _) = format_telemetry_bar(&active_30, true);
+        assert!((frac_30 - 0.5).abs() < 0.01);
     }
 }

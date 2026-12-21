@@ -7921,6 +7921,9 @@ trait FrameStreamSink: Send {
         hdr: crate::frame_stream::FrameStreamHeader,
         rgba: &[u8],
     ) -> Result<crate::frame_stream::FrameSendOutcome, std::io::Error>;
+    fn send_rate(&mut self, _rate: crate::frame_stream::DisplayRatePacket) -> bool {
+        true
+    }
     fn is_disconnected(&self) -> bool;
     fn frames_sent(&self) -> u64;
     fn frames_dropped(&self) -> u64;
@@ -7934,6 +7937,10 @@ impl FrameStreamSink for crate::frame_stream::FrameStreamWriter {
         rgba: &[u8],
     ) -> Result<crate::frame_stream::FrameSendOutcome, std::io::Error> {
         Self::send_frame(self, hdr, rgba)
+    }
+
+    fn send_rate(&mut self, rate: crate::frame_stream::DisplayRatePacket) -> bool {
+        Self::send_rate(self, rate)
     }
 
     fn is_disconnected(&self) -> bool {
@@ -7997,6 +8004,7 @@ const SCREENSHOT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::fro
 #[derive(Default)]
 struct PresentMailboxState {
     pending: Option<PendingPresentFrame>,
+    pending_rate: Option<crate::frame_stream::DisplayRatePacket>,
     screenshot_req: Option<ScreenshotReplyTx>,
     in_flight: bool,
     closed: bool,
@@ -8225,14 +8233,16 @@ fn run_presenter_worker<S: FrameStreamSink>(
     let mut last_frame = TcpLastPresentedFrame::default();
     let (lock, cvar) = &**mailbox;
     loop {
-        let (next_frame, shot_tx) = {
+        let (next_rate, next_frame, shot_tx) = {
             let Ok(mut state) = lock.lock() else {
                 break;
             };
             let has_last = last_frame.dims.is_some();
             while !state.closed
                 && (is_mailbox_paused(&state)
-                    || (state.pending.is_none() && !(has_last && state.screenshot_req.is_some())))
+                    || (state.pending.is_none()
+                        && state.pending_rate.is_none()
+                        && !(has_last && state.screenshot_req.is_some())))
             {
                 let Ok(guard) = cvar.wait(state) else {
                     return;
@@ -8249,6 +8259,7 @@ fn run_presenter_worker<S: FrameStreamSink>(
                 fail_pending_screenshot(pending_shot, "presenter closed");
                 break;
             }
+            let rate = state.pending_rate.take();
             if let Some(frame) = state.pending.take() {
                 if state.closed && writer.is_disconnected() {
                     let pending_shot = state.screenshot_req.take();
@@ -8259,11 +8270,15 @@ fn run_presenter_worker<S: FrameStreamSink>(
                 }
                 let pending_shot = state.screenshot_req.take();
                 state.in_flight = true;
-                (Some(frame), pending_shot)
+                (rate, Some(frame), pending_shot)
+            } else if rate.is_some() {
+                let pending_shot = state.screenshot_req.take();
+                state.in_flight = true;
+                (rate, None, pending_shot)
             } else if has_last && state.screenshot_req.is_some() {
                 let pending_shot = state.screenshot_req.take();
                 state.in_flight = true;
-                (None, pending_shot)
+                (None, None, pending_shot)
             } else {
                 let pending_shot = state.screenshot_req.take();
                 drop(state);
@@ -8272,6 +8287,9 @@ fn run_presenter_worker<S: FrameStreamSink>(
             }
         };
 
+        if let Some(rate) = next_rate {
+            let _ = writer.send_rate(rate);
+        }
         let result = next_frame.map(|frame| {
             process_one_present_frame(
                 frame,
@@ -8448,6 +8466,16 @@ impl AsyncFramePresenter {
         // Return any displaced buffer to the recycler strictly OUTSIDE the mailbox lock.
         if let Some(old) = displaced {
             self.recycler.recycle(old.payload.into_buf());
+        }
+    }
+
+    fn post_rate(&self, rate: crate::frame_stream::DisplayRatePacket) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut state) = lock.lock()
+            && !state.closed
+        {
+            state.pending_rate = Some(rate);
+            cvar.notify_one();
         }
     }
 
@@ -8705,6 +8733,16 @@ impl LiveInputHub {
             && !writer.is_disconnected()
         {
             let _ = writer.send_telemetry(hdr);
+        }
+    }
+
+    fn send_display_rate(&mut self, rate: crate::frame_stream::DisplayRatePacket) {
+        if let Some(writer) = self.telemetry_writer.as_mut() {
+            if !writer.is_disconnected() {
+                let _ = writer.send_rate(rate);
+            }
+        } else if let Some(presenter) = self.frame_presenter.as_ref() {
+            presenter.post_rate(rate);
         }
     }
 
@@ -9895,9 +9933,14 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         turing_gob_swap,
     );
 
-    let clock = Arc::new(SharedGuestClock::new(
+    let speed_limit_percent = opts
+        .live_input
+        .as_ref()
+        .and_then(|arc| arc.lock().ok().and_then(|hub| hub.speed_limit_percent()));
+    let clock = Arc::new(SharedGuestClock::new_paced(
         platform_facts.cntfrq_hz,
         booted.kernel.system_tick(),
+        speed_limit_percent,
     ));
     let raw_cores = make_cores(platform_facts, core_count)?;
     let mut core_pairs = Vec::with_capacity(usize::from(core_count));
@@ -12586,6 +12629,7 @@ fn validate_headless_run_options(args: &RunArgs) -> Result<(), String> {
         ));
     }
     if args.log.present_hwnd.is_none()
+        && args.log.frame_tcp.is_none()
         && (args.log.speed_limit_explicit || display.speed_limiter.limit_percent != 100)
     {
         return Err(String::from(
@@ -13181,9 +13225,21 @@ struct ViPresentTracker {
     prev_present: Option<Instant>,
     draws_3d: u64,
     clears_3d: u64,
+    last_display_rate: Option<crate::frame_stream::DisplayRatePacket>,
 }
 
 impl ViPresentTracker {
+    fn update_display_rate(
+        &mut self,
+        info: viberden_hos::PresentedFrameInfo,
+    ) -> Option<crate::frame_stream::DisplayRatePacket> {
+        let rate = crate::frame_stream::DisplayRatePacket::from_frame_info(info);
+        if self.last_display_rate == Some(rate) {
+            return None;
+        }
+        self.last_display_rate = Some(rate);
+        Some(rate)
+    }
     fn on_present_at(
         &mut self,
         now: Instant,
@@ -14034,6 +14090,29 @@ fn execute_vi_present_job(
             );
         } else {
             viberden_hos::services::nvdrv::drain_gpu_backend(nvdrv_cb);
+        }
+    }
+    let detected_rate = tracker
+        .lock()
+        .ok()
+        .and_then(|mut t| t.update_display_rate(info));
+    if let Some(rate) = detected_rate {
+        if let Some(input_arc) = input_cb
+            && let Ok(mut hub) = input_arc.lock()
+        {
+            hub.send_display_rate(rate);
+        }
+        if let Some(log_arc) = log_cb
+            && let Ok(mut writer) = log_arc.lock()
+        {
+            let line = format!(
+                "[Display] target_fps={} swap_interval={} refresh_hz={}",
+                rate.target_fps, rate.swap_interval, rate.refresh_hz
+            );
+            let res = writer.write_config_line(&line).and_then(|()| writer.flush());
+            if let Err(err) = res {
+                writer.record_deferred_error(err);
+            }
         }
     }
     let (total_draws, total_clears) = diag_cb.lock().map_or((0, 0), |d| (d.draws_3d, d.clears_3d));
@@ -22079,7 +22158,7 @@ mod tests {
             syncpoints: &mut sp,
             gpu_time_ns: 0,
             land_handle: None,
-            scratch: RefCell::new(CliBusScratch::default()),
+            scratch: RefCell::new(super::CliBusScratch::default()),
         };
         let mut out = Vec::new();
         assert!(matches!(
@@ -22094,7 +22173,7 @@ mod tests {
             syncpoints: &mut sp,
             gpu_time_ns: 0,
             land_handle: None,
-            scratch: RefCell::new(CliBusScratch::default()),
+            scratch: RefCell::new(super::CliBusScratch::default()),
         };
         assert!(matches!(
             live_bus.resolve_backing_ranges(GpuVAddr::new(va_a), 0, &mut out),
@@ -24857,6 +24936,8 @@ mod tests {
             transform: 0,
             crop: [0; 4],
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         let tiled_u32 = u32::try_from(
             crate::frame_stream::presented_frame_tiled_size(probe_info(valid_handle, 0)).unwrap(),
@@ -25164,6 +25245,7 @@ mod tests {
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             disconnect_logged: false,
+            speed_limit_percent: None,
         };
         let local_a = viberden_hos::HidInputSample {
             buttons: viberden_hos::npad_button::A,
@@ -25452,6 +25534,7 @@ mod tests {
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             disconnect_logged: false,
+            speed_limit_percent: None,
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
         let local_a = viberden_hos::HidInputSample {
@@ -25658,6 +25741,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -25688,6 +25772,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -26130,6 +26215,7 @@ mod tests {
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             disconnect_logged: false,
+            speed_limit_percent: None,
         }
     }
 
@@ -26504,6 +26590,7 @@ mod tests {
             control_hold_needs_release: false,
             frame_decode_errors: 0,
             disconnect_logged: false,
+            speed_limit_percent: None,
         }
     }
 
@@ -27158,6 +27245,8 @@ mod tests {
                 transform: crate::frame_stream::TRANSFORM_FLIP_H,
                 crop: [0, 0, 0, 0],
                 fence: None,
+                swap_interval: 1,
+                refresh_hz: 60,
             },
             viberden_gpu_core::SurfaceBacking::GuestPhysical {
                 paddr: viberden_types::GuestPAddr::new(0x1000),
@@ -27834,6 +27923,10 @@ mod tests {
                         facts,
                         viberden_cpu_dynarmic::DynarmicImageKind::Base,
                         viberden_cpu_dynarmic::CoreExecutionMode::Exact,
+                        None,
+                        viberden_policy::GpuResidencyMode::Exact,
+                        viberden_policy::FastmemFaultSiteMode::Recompile,
+                        true,
                     )
                 },
             )
@@ -27864,7 +27957,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
-                scratch: RefCell::new(CliBusScratch::default()),
+                scratch: RefCell::new(super::CliBusScratch::default()),
             },
             recorder: Some(&recorder),
         };
@@ -27889,7 +27982,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
-                scratch: RefCell::new(CliBusScratch::default()),
+                scratch: RefCell::new(super::CliBusScratch::default()),
             },
             recorder: Some(&recorder),
         };
@@ -27918,6 +28011,8 @@ mod tests {
             transform: 0,
             crop: [0; 4],
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         super::record_vi_present_for_trace(&host, &nvdrv_state, bad_info, &recorder);
         assert_eq!(
@@ -30460,34 +30555,13 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
 
         let (report, gpu_diag) = build_unclean_crash_fixture();
-        let audren_diag = host_pcm_sink
-            .as_ref()
-            .map(|s| s.audren_diag_snapshot())
-            .filter(|d| d.updates > 0);
-        let audio_summary = host_audio
-            .as_ref()
-            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
-    if let Some((backend, diag, _)) = audio_summary
-        && let Some(log_arc) = session_log.as_ref()
-        && let Ok(mut writer) = log_arc.lock()
-    {
-        let _ = writer.write_config_line(&format!(
-            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
-            diag.submitted_frames,
-            diag.rendered_frames,
-            diag.peak_abs_sample,
-            diag.underruns,
-            diag.overrun_drops,
-            diag.active_streams,
-        ));
-    }
-    drop(host_audio);
-    finish_run_session_artifacts(
+        finish_run_session_artifacts(
             &unclean_args,
             unclean_log.as_ref(),
             &RunArtifactSummary {
@@ -30591,6 +30665,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -30608,29 +30683,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        let audren_diag = host_pcm_sink
-            .as_ref()
-            .map(|s| s.audren_diag_snapshot())
-            .filter(|d| d.updates > 0);
-        let audio_summary = host_audio
-            .as_ref()
-            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
-    if let Some((backend, diag, _)) = audio_summary
-        && let Some(log_arc) = session_log.as_ref()
-        && let Ok(mut writer) = log_arc.lock()
-    {
-        let _ = writer.write_config_line(&format!(
-            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
-            diag.submitted_frames,
-            diag.rendered_frames,
-            diag.peak_abs_sample,
-            diag.underruns,
-            diag.overrun_drops,
-            diag.active_streams,
-        ));
-    }
-    drop(host_audio);
-    finish_run_session_artifacts(
+        finish_run_session_artifacts(
             &empty_args,
             empty_log.as_ref(),
             &RunArtifactSummary {
@@ -30660,6 +30713,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -30674,29 +30728,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        let audren_diag = host_pcm_sink
-            .as_ref()
-            .map(|s| s.audren_diag_snapshot())
-            .filter(|d| d.updates > 0);
-        let audio_summary = host_audio
-            .as_ref()
-            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
-    if let Some((backend, diag, _)) = audio_summary
-        && let Some(log_arc) = session_log.as_ref()
-        && let Ok(mut writer) = log_arc.lock()
-    {
-        let _ = writer.write_config_line(&format!(
-            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
-            diag.submitted_frames,
-            diag.rendered_frames,
-            diag.peak_abs_sample,
-            diag.underruns,
-            diag.overrun_drops,
-            diag.active_streams,
-        ));
-    }
-    drop(host_audio);
-    finish_run_session_artifacts(
+        finish_run_session_artifacts(
             &clean_args,
             clean_log.as_ref(),
             &RunArtifactSummary {
@@ -31104,6 +31136,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: Some(Ok(&gpu)),
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -31138,6 +31171,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: Some(Err("vulkan icd unavailable")),
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -31264,6 +31298,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -31476,7 +31511,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
-                scratch: RefCell::new(CliBusScratch::default()),
+                scratch: RefCell::new(super::CliBusScratch::default()),
             };
             assert!(!empty_bus.validate_gpu_page_epochs_for_range(
                 GpuVAddr::new(0x1000),
@@ -31497,7 +31532,7 @@ mod tests {
                 syncpoints: &mut syncpoints,
                 gpu_time_ns: 0,
                 land_handle: None,
-                scratch: RefCell::new(CliBusScratch::default()),
+                scratch: RefCell::new(super::CliBusScratch::default()),
             },
             recorder: None,
         };
@@ -31978,6 +32013,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -32176,6 +32212,8 @@ mod tests {
             buffer_handle: 1,
             offset: 0,
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         assert!(super::is_full_frame_crop(info));
         info.crop = [0, 0, 16, 8];
@@ -32264,6 +32302,8 @@ mod tests {
             buffer_handle: handle1,
             offset: 0,
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         let tiled_size = crate::frame_stream::presented_frame_tiled_size(fb_info).unwrap();
         let expected_va = booted.kernel.page_table().alias_region().start;
@@ -32433,6 +32473,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
+                audio_backend: ("null", None),
             },
         )
         .unwrap();
@@ -32474,29 +32515,7 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        let audren_diag = host_pcm_sink
-            .as_ref()
-            .map(|s| s.audren_diag_snapshot())
-            .filter(|d| d.updates > 0);
-        let audio_summary = host_audio
-            .as_ref()
-            .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
-    if let Some((backend, diag, _)) = audio_summary
-        && let Some(log_arc) = session_log.as_ref()
-        && let Ok(mut writer) = log_arc.lock()
-    {
-        let _ = writer.write_config_line(&format!(
-            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
-            diag.submitted_frames,
-            diag.rendered_frames,
-            diag.peak_abs_sample,
-            diag.underruns,
-            diag.overrun_drops,
-            diag.active_streams,
-        ));
-    }
-    drop(host_audio);
-    finish_run_session_artifacts(
+        finish_run_session_artifacts(
             &args,
             session_log.as_ref(),
             &RunArtifactSummary {

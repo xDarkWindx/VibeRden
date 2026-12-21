@@ -3637,6 +3637,8 @@ impl Vi2Session {
                 i32::try_from(present_height).unwrap_or(i32::MAX),
             ],
             fence: fence_opt,
+            swap_interval: u32::try_from(swap_interval).unwrap_or(1),
+            refresh_hz: u32::try_from(refresh_hz).unwrap_or(60),
         };
         let frame_number = if let Ok(mut vi) = self.vi_state.lock() {
             vi.present_native_frame(info)

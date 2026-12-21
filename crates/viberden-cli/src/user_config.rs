@@ -414,6 +414,9 @@ fn apply_runtime_settings_to_run(
         if args.log.present_hwnd.is_some() && !args.log.explicit.vsync {
             args.log.display.vsync = rt.display.vsync;
         }
+        if !args.log.speed_limit_explicit {
+            args.log.display.speed_limiter = rt.display.speed_limiter;
+        }
     }
     let mut ignored_unwired = Vec::new();
     if rt.nand_dir.is_some() {
@@ -425,7 +428,10 @@ fn apply_runtime_settings_to_run(
     if args.log.present_hwnd.is_none() && rt.display.vsync != viberden_session::VSyncMode::Fifo {
         ignored_unwired.push("vsync");
     }
-    if rt.display.speed_limiter.limit_percent != 100 {
+    if args.log.frame_tcp.is_none()
+        && args.log.present_hwnd.is_none()
+        && rt.display.speed_limiter.limit_percent != 100
+    {
         ignored_unwired.push("speed_limit");
     }
     if rt.locale.time_zone != "Auto" {

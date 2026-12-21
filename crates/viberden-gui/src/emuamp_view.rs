@@ -1018,13 +1018,18 @@ fn render_emuamp_running_screen(
         let info = if runner.is_stopping() {
             format!("PARANDO: {}...", runner.active_title())
         } else if telemetry.frame_num > 0 {
+            let fps_label = if telemetry.target_fps > 0 {
+                format!("{:.1}/{} FPS", telemetry.fps, telemetry.target_fps)
+            } else {
+                format!("{:.1} FPS", telemetry.fps)
+            };
             format!(
-                "EXECUTANDO: {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
+                "EXECUTANDO: {}  •  Frame #{}  •  {}x{}  •  {}",
                 runner.active_title(),
                 telemetry.frame_num,
                 telemetry.width,
                 telemetry.height,
-                telemetry.fps
+                fps_label
             )
         } else {
             format!(
@@ -1225,10 +1230,19 @@ fn render_status_deck(
             String::from("PARANDO...")
         } else if runner.is_running() && telemetry.fps > 0.0 {
             if telemetry.width > 0 && telemetry.height > 0 {
-                format!(
-                    "{}x{} {:.0}FPS",
-                    telemetry.width, telemetry.height, telemetry.fps
-                )
+                if telemetry.target_fps > 0 {
+                    format!(
+                        "{}x{} {:.0}/{}FPS",
+                        telemetry.width, telemetry.height, telemetry.fps, telemetry.target_fps
+                    )
+                } else {
+                    format!(
+                        "{}x{} {:.0}FPS",
+                        telemetry.width, telemetry.height, telemetry.fps
+                    )
+                }
+            } else if telemetry.target_fps > 0 {
+                format!("{:.1}/{} FPS", telemetry.fps, telemetry.target_fps)
             } else {
                 format!("{:.1} FPS", telemetry.fps)
             }

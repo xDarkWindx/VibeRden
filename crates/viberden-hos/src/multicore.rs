@@ -44,26 +44,63 @@ use crate::SvcId;
 pub struct SharedGuestClock {
     start: Instant,
     cntfrq_hz: u64,
+    real_time_speed_percent: Option<u16>,
     jump_offset_ticks: AtomicU64,
     last_tick: AtomicU64,
 }
 
 impl SharedGuestClock {
-    /// Creates a new shared guest clock anchored at `initial_tick` with frequency `cntfrq_hz`.
+    /// Creates a new unthrottled shared guest clock anchored at `initial_tick` with frequency
+    /// `cntfrq_hz` (allows all-idle jumps past VSync/sleep waits for headless runs/benchmarks).
     #[must_use]
     pub fn new(cntfrq_hz: u32, initial_tick: u64) -> Self {
+        Self::new_paced(cntfrq_hz, initial_tick, None)
+    }
+
+    /// Creates a shared guest clock with optional real-time speed limiting (`Some(100)` = 100%
+    /// real Switch clock speed, `Some(200)` = 2x speed, `None` = unthrottled with all-idle jumps).
+    #[must_use]
+    pub fn new_paced(
+        cntfrq_hz: u32,
+        initial_tick: u64,
+        speed_limit_percent: Option<u16>,
+    ) -> Self {
+        let normalized_speed = speed_limit_percent.filter(|&pct| pct > 0);
         Self {
             start: Instant::now(),
             cntfrq_hz: u64::from(cntfrq_hz.max(1)),
+            real_time_speed_percent: normalized_speed,
             jump_offset_ticks: AtomicU64::new(initial_tick),
             last_tick: AtomicU64::new(initial_tick),
+        }
+    }
+
+    /// Returns `true` when real-time wall-clock pacing is active (suppressing all-idle jumps so
+    /// display `swap_interval` / `VSync` and `svcSleepThread` waits run at real hardware cadence).
+    #[must_use]
+    pub const fn is_real_time_paced(&self) -> bool {
+        self.real_time_speed_percent.is_some()
+    }
+
+    /// Returns the effective `CNTFRQ_EL0` tick rate per host wall-clock second.
+    #[must_use]
+    pub const fn effective_ticks_per_sec(&self) -> u128 {
+        match self.real_time_speed_percent {
+            Some(pct) => {
+                let numer = (self.cntfrq_hz as u128).saturating_mul(pct as u128);
+                match numer.checked_div(100) {
+                    Some(scaled) if scaled > 0 => scaled,
+                    _ => 1,
+                }
+            }
+            None => self.cntfrq_hz as u128,
         }
     }
 
     fn elapsed_wall_ticks(&self) -> u64 {
         let wall_ns = self.start.elapsed().as_nanos();
         let scaled = wall_ns
-            .saturating_mul(u128::from(self.cntfrq_hz))
+            .saturating_mul(self.effective_ticks_per_sec())
             .checked_div(1_000_000_000)
             .unwrap_or(0);
         u64::try_from(scaled).unwrap_or(u64::MAX)
@@ -835,8 +872,13 @@ fn run_core_worker<C, E, P, I, H>(
                             return;
                         }
                     }
+                    let wait_dur = if clock.is_real_time_paced() {
+                        Duration::from_millis(1)
+                    } else {
+                        Duration::from_millis(2)
+                    };
                     let (guard, _) = sched_cv
-                        .wait_timeout(st, Duration::from_millis(2))
+                        .wait_timeout(st, wait_dur)
                         .unwrap_or_else(PoisonError::into_inner);
                     st = guard;
                     continue;
@@ -1292,6 +1334,51 @@ fn run_core_worker<C, E, P, I, H>(
     }
 }
 
+/// Real-time paced idle handler (`speed_limit_percent` active): never teleports `CNTPCT_EL0`
+/// past VSync / `DequeueBuffer` / `SleepThread` deadlines.
+fn handle_paced_all_cores_idle<P, I, H>(
+    st: &mut SharedMultiCoreState<P, I, H>,
+    blocked_threads: usize,
+    interrupts: &[CpuInterruptHandle],
+) -> bool
+where
+    P: MappingPublisher,
+    I: IpcBridge,
+    H: GuestMemoryAccess,
+{
+    let cur_tick = st.kernel.system_tick();
+    if st.ipc.has_pending_async_gpu_wait() || st.ipc.has_async_gpu_in_flight() {
+        return st.ipc.wait_for_async_gpu_progress(
+            cur_tick,
+            &mut st.kernel,
+            &mut st.hle_mem,
+            Duration::from_millis(1),
+        );
+    }
+    let has_kernel_wake = st.kernel.next_wake_tick().is_some();
+    let has_periodic_wake = st
+        .ipc
+        .next_periodic_event_tick(cur_tick)
+        .is_some_and(|t| t > cur_tick);
+    if has_kernel_wake || has_periodic_wake {
+        return false;
+    }
+    if st.ipc.wait_for_async_gpu_progress(
+        cur_tick,
+        &mut st.kernel,
+        &mut st.hle_mem,
+        Duration::from_millis(2),
+    ) {
+        return true;
+    }
+    if st.any_core_runnable() {
+        return true;
+    }
+    let _ = st.ipc.gaps_mut().mark_last_causal();
+    st.set_stop(StopReason::Deadlock { blocked_threads }, interrupts);
+    false
+}
+
 /// Runs coordinated idle advancement when ALL virtual cores are idle (`active_running_cores == 0`).
 /// Returns `true` if any core became runnable or GPU work made progress and callers should retry.
 fn handle_all_cores_idle<P, I, H>(
@@ -1312,10 +1399,15 @@ where
 
     let now_tick = clock.now_ticks();
     let _ = st.kernel.set_system_tick(now_tick);
+    st.ipc.advance_periodic_events(now_tick, &mut st.kernel);
     st.ipc
         .poll_async_gpu_progress(now_tick, &mut st.kernel, &mut st.hle_mem);
     if st.any_core_runnable() {
         return true;
+    }
+
+    if clock.is_real_time_paced() {
+        return handle_paced_all_cores_idle(st, blocked_threads, interrupts);
     }
 
     let cntfrq = u64::from(st.kernel.platform().cntfrq_hz);
@@ -1433,4 +1525,31 @@ where
     let _ = st.ipc.gaps_mut().mark_last_causal();
     st.set_stop(StopReason::Deadlock { blocked_threads }, interrupts);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_guest_clock_pacing_scales_effective_rate_and_flags_mode() {
+        let unpaced = SharedGuestClock::new(19_200_000, 100);
+        assert!(!unpaced.is_real_time_paced());
+        assert_eq!(unpaced.effective_ticks_per_sec(), 19_200_000);
+
+        let zero_ignored = SharedGuestClock::new_paced(19_200_000, 100, Some(0));
+        assert!(!zero_ignored.is_real_time_paced());
+
+        let paced_100 = SharedGuestClock::new_paced(19_200_000, 100, Some(100));
+        assert!(paced_100.is_real_time_paced());
+        assert_eq!(paced_100.effective_ticks_per_sec(), 19_200_000);
+
+        let paced_200 = SharedGuestClock::new_paced(19_200_000, 100, Some(200));
+        assert!(paced_200.is_real_time_paced());
+        assert_eq!(paced_200.effective_ticks_per_sec(), 38_400_000);
+
+        let paced_50 = SharedGuestClock::new_paced(31_250_000, 0, Some(50));
+        assert!(paced_50.is_real_time_paced());
+        assert_eq!(paced_50.effective_ticks_per_sec(), 15_625_000);
+    }
 }

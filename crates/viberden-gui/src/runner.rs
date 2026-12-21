@@ -22,6 +22,7 @@ use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
 const MAX_LOG_LINES: usize = 500;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRTM_MAGIC: &[u8; 4] = b"VRTM";
+const VRRT_MAGIC: &[u8; 4] = b"VRRT";
 const VRFR_HEADER_SIZE: usize = 36;
 const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 const VRIN_MAGIC: &[u8; 4] = b"VRIN";
@@ -254,8 +255,33 @@ pub(crate) struct LiveTelemetry {
     pub(crate) draws_3d: u32,
     /// Cumulative 3D clear count reported by `viberden-cli`.
     pub(crate) clears_3d: u32,
+    /// Detected guest target FPS from `swap_interval` / `refresh_hz` (`0` before first frame).
+    pub(crate) target_fps: u32,
+    /// Detected guest display swap interval (`1` = 60 FPS, `2` = 30 FPS on 60 Hz; `0` unknown).
+    pub(crate) swap_interval: u32,
+    /// Detected panel refresh rate in Hz (`60` on Switch 1, `30..=120` on Switch 2; `0` unknown).
+    pub(crate) refresh_hz: u32,
     /// Bounded 60-sample FPS and frametime rolling window for the overlay monitor.
     pub(crate) perf_window: RollingPerfWindow,
+}
+
+impl LiveTelemetry {
+    /// Returns the detected guest target FPS, falling back to `60` before the first `VRRT` packet.
+    #[must_use]
+    pub(crate) const fn effective_target_fps(&self) -> u32 {
+        if self.target_fps > 0 {
+            self.target_fps
+        } else {
+            60
+        }
+    }
+
+    /// Returns the target per-frame budget in milliseconds (`33.33 ms` at 30 FPS, `16.67 ms` at 60 FPS).
+    #[must_use]
+    pub(crate) fn target_frametime_ms(&self) -> f32 {
+        let target = u16::try_from(self.effective_target_fps()).unwrap_or(60).max(1);
+        1000.0 / f32::from(target)
+    }
 }
 
 #[derive(Debug)]
@@ -1255,6 +1281,16 @@ fn receive_vrfr_stream<R: Read>(
         if !read_exact_resilient(stream, &mut hdr_buf, stop) {
             break;
         }
+        // Zero-pixel `VRRT` display-rate metadata packet (`target_fps`, `swap_interval`, `refresh_hz`).
+        if let Some((target_fps, swap_interval, refresh_hz)) = decode_vrrt_header(&hdr_buf) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.target_fps = target_fps;
+                t.swap_interval = swap_interval;
+                t.refresh_hz = refresh_hz;
+            }
+            egui_ctx.request_repaint();
+            continue;
+        }
         // Zero-pixel `VRTM` telemetry header: 0 payload bytes, 0 heap allocations, 0 ColorImage uploads.
         if let Some((width, height, frame_num, steps, draws_3d, clears_3d)) =
             decode_vrtm_header(&hdr_buf)
@@ -1390,6 +1426,20 @@ fn compute_frame_timing(elapsed_secs: f32) -> (f32, f32) {
     let fps = (1.0 / clamped_secs).min(999.9);
     let frametime_ms = clamped_secs * 1000.0;
     (fps, frametime_ms)
+}
+
+fn decode_vrrt_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u32)> {
+    if bytes.get(0..4) != Some(VRRT_MAGIC.as_slice()) {
+        return None;
+    }
+    let target_fps = read_le_u32(bytes, 4)?;
+    let swap_interval = read_le_u32(bytes, 8)?;
+    let refresh_hz = read_le_u32(bytes, 12)?;
+    (target_fps > 0 && swap_interval > 0 && refresh_hz > 0).then_some((
+        target_fps,
+        swap_interval,
+        refresh_hz,
+    ))
 }
 
 fn decode_vrtm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u64, u64, u32, u32)> {
@@ -3207,7 +3257,17 @@ mod tests {
                 hdr
             };
 
+        let make_vrrt = |target_fps: u32, swap_interval: u32, refresh_hz: u32| -> [u8; 36] {
+            let mut hdr = [0u8; VRFR_HEADER_SIZE];
+            copy_bytes(&mut hdr, 0, VRRT_MAGIC);
+            copy_bytes(&mut hdr, 4, &target_fps.to_le_bytes());
+            copy_bytes(&mut hdr, 8, &swap_interval.to_le_bytes());
+            copy_bytes(&mut hdr, 12, &refresh_hz.to_le_bytes());
+            hdr
+        };
+
         let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&make_vrrt(30, 2, 60)).unwrap();
         client
             .write_all(&make_vrtm(1280, 720, 1, 250_000, 12, 2))
             .unwrap();
@@ -3220,6 +3280,9 @@ mod tests {
         for _ in 0..100 {
             let snap = telemetry.lock().unwrap().clone();
             if snap.frame_num == 2 {
+                assert_eq!(snap.target_fps, 30);
+                assert_eq!(snap.swap_interval, 2);
+                assert_eq!(snap.refresh_hz, 60);
                 assert_eq!(snap.width, 1920);
                 assert_eq!(snap.height, 1080);
                 assert_eq!(snap.steps, 500_000);

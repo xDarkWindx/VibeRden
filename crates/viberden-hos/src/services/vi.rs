@@ -283,6 +283,36 @@ pub struct PresentedFrameInfo {
     /// Optional Host1x acquire syncpoint fence `(syncpoint_id, threshold)` that must finish before
     /// the framebuffer contents are presented/read back.
     pub fence: Option<(u32, u32)>,
+    /// Display refresh intervals this frame stays on screen (`QueueBufferInput + 0x2C`, `1..=4`;
+    /// `1` = 60 FPS, `2` = 30 FPS on a 60 Hz panel).
+    pub swap_interval: u32,
+    /// Target display panel refresh rate in Hz (`60` on Switch 1, `30..=120` from `IVi2Session`
+    /// on Switch 2).
+    pub refresh_hz: u32,
+}
+
+impl PresentedFrameInfo {
+    /// Target presentation rate in frames per second derived from `refresh_hz / swap_interval`
+    /// (`60` for `swap_interval == 1` at `60 Hz`, `30` for `swap_interval == 2` at `60 Hz`).
+    #[must_use]
+    pub const fn target_fps(&self) -> u32 {
+        let hz = if self.refresh_hz == 0 {
+            60
+        } else {
+            self.refresh_hz
+        };
+        let interval = if self.swap_interval == 0 {
+            1
+        } else if self.swap_interval > 4 {
+            4
+        } else {
+            self.swap_interval
+        };
+        match hz.checked_div(interval) {
+            Some(v) if v > 0 => v,
+            _ => 1,
+        }
+    }
 }
 
 /// `NATIVE_WINDOW_TRANSFORM_INVERSE_DISPLAY` (`Vibeden` `nvnflinger/window.h:53`).
@@ -1120,6 +1150,9 @@ fn decode_presented_frame_info(
         u32::try_from(id).ok().map(|sp_id| (sp_id, val))
     });
 
+    let raw_swap_interval = read_i32_le(queue_input, 0x2C).unwrap_or(1);
+    let swap_interval = u32::try_from(normalize_swap_interval(raw_swap_interval)).unwrap_or(1);
+
     Some(PresentedFrameInfo {
         frame_number,
         width,
@@ -1132,6 +1165,8 @@ fn decode_presented_frame_info(
         transform,
         crop,
         fence,
+        swap_interval,
+        refresh_hz: 60,
     })
 }
 
@@ -5418,6 +5453,8 @@ mod tests {
                     transform: 0x02,
                     crop: [4, 8, 640, 360],
                     fence: None,
+                    swap_interval: 1,
+                    refresh_hz: 60,
                 },
                 PresentedFrameInfo {
                     frame_number: 2, // session total_queued_frames, NOT binder2's local frame_counter (1)!
@@ -5431,6 +5468,8 @@ mod tests {
                     transform: 0x01,
                     crop: [0, 0, 0, 0],
                     fence: None,
+                    swap_interval: 1,
+                    refresh_hz: 60,
                 },
             ]
         );
@@ -5441,5 +5480,39 @@ mod tests {
                 .map(|i| i.buffer_handle),
             Some(0x33)
         );
+    }
+
+    #[test]
+    fn presented_frame_info_decodes_swap_interval_and_computes_target_fps() {
+        let mut gbuf = vec![0u8; NV_GRAPHIC_BUFFER_SIZE];
+        write_bytes_at(&mut gbuf, 0x04, &1280_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf, 0x08, &720_u32.to_le_bytes());
+        write_bytes_at(&mut gbuf, 0x10, &1_u32.to_le_bytes());
+
+        let decode_for = |raw_interval: i32| {
+            let mut q = [0u8; QUEUE_BUFFER_INPUT_SIZE];
+            write_bytes_at(&mut q, 0x2C, &raw_interval.to_le_bytes());
+            decode_presented_frame_info(1, &gbuf, &q).expect("decode")
+        };
+
+        let info_60 = decode_for(1);
+        assert_eq!(info_60.swap_interval, 1);
+        assert_eq!(info_60.refresh_hz, 60);
+        assert_eq!(info_60.target_fps(), 60);
+
+        let info_30 = decode_for(2);
+        assert_eq!(info_30.swap_interval, 2);
+        assert_eq!(info_30.refresh_hz, 60);
+        assert_eq!(info_30.target_fps(), 30);
+
+        // Unlocked (0) and speed-scale (>=5) normalize to 1 (60 FPS).
+        assert_eq!(decode_for(0).target_fps(), 60);
+        assert_eq!(decode_for(5).target_fps(), 60);
+
+        let mut info_120 = info_60;
+        info_120.refresh_hz = 120;
+        assert_eq!(info_120.target_fps(), 120);
+        info_120.swap_interval = 2;
+        assert_eq!(info_120.target_fps(), 60);
     }
 }

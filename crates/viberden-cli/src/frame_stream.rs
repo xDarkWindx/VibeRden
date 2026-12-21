@@ -28,6 +28,9 @@ use viberden_hos::{HidInputSample, HidKeyboardSample, PresentedFrameInfo};
 pub(crate) const VRFR_HEADER_SIZE: usize = 36;
 /// Wire magic for zero-pixel `VRTM` telemetry packets sent over `--input-tcp`.
 pub(crate) const VRTM_MAGIC: [u8; 4] = *b"VRTM";
+/// Wire magic for 36-byte zero-pixel `VRRT` display-rate packets (`target_fps`, `swap_interval`,
+/// `refresh_hz`) sent whenever the guest's presentation interval changes.
+pub(crate) const VRRT_MAGIC: [u8; 4] = *b"VRRT";
 /// Byte size of an inbound `VRIN` controller packet (`28` bytes).
 pub(crate) const VRIN_PACKET_SIZE: usize = 28;
 /// Byte size of an inbound `VRKB` keyboard packet (`44` bytes).
@@ -80,6 +83,50 @@ impl FrameStreamHeader {
     #[must_use]
     pub(crate) fn encode_vrtm(self) -> [u8; VRFR_HEADER_SIZE] {
         encode_header_with_magic(VRTM_MAGIC, self)
+    }
+}
+
+/// Outbound 36-byte zero-pixel `VRRT` display-rate metadata packet (`target_fps`, `swap_interval`,
+/// `refresh_hz`) emitted when a guest first presents or switches between 30/60/120 FPS modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DisplayRatePacket {
+    pub(crate) target_fps: u32,
+    pub(crate) swap_interval: u32,
+    pub(crate) refresh_hz: u32,
+}
+
+impl DisplayRatePacket {
+    /// Derives a display-rate packet from a presented VI / `IVi2Session` frame descriptor.
+    #[must_use]
+    pub(crate) const fn from_frame_info(info: PresentedFrameInfo) -> Self {
+        let refresh_hz = if info.refresh_hz == 0 {
+            60
+        } else {
+            info.refresh_hz
+        };
+        let swap_interval = if info.swap_interval == 0 {
+            1
+        } else if info.swap_interval > 4 {
+            4
+        } else {
+            info.swap_interval
+        };
+        Self {
+            target_fps: info.target_fps(),
+            swap_interval,
+            refresh_hz,
+        }
+    }
+
+    /// Encodes a 36-byte zero-pixel `VRRT` packet in little-endian wire format.
+    #[must_use]
+    pub(crate) fn encode_vrrt(self) -> [u8; VRFR_HEADER_SIZE] {
+        let mut out = [0_u8; VRFR_HEADER_SIZE];
+        out[0..4].copy_from_slice(&VRRT_MAGIC);
+        out[4..8].copy_from_slice(&self.target_fps.to_le_bytes());
+        out[8..12].copy_from_slice(&self.swap_interval.to_le_bytes());
+        out[12..16].copy_from_slice(&self.refresh_hz.to_le_bytes());
+        out
     }
 }
 
@@ -784,6 +831,31 @@ impl FrameStreamWriter {
         matches!(self.record_send_result(res), Ok(FrameSendOutcome::Sent))
     }
 
+    /// Sends a 36-byte zero-pixel `VRRT` display-rate metadata packet without incrementing
+    /// `frames_sent`. Returns `true` when the packet was accepted by the socket.
+    pub(crate) fn send_rate(&mut self, rate: DisplayRatePacket) -> bool {
+        if self.disconnect.is_disconnected() {
+            return false;
+        }
+        let bytes = rate.encode_vrrt();
+        match write_frame_nonblocking(
+            &mut self.stream,
+            &mut self.tx_tail,
+            &bytes,
+            &[],
+            FRAME_WRITE_BUDGET,
+        ) {
+            Ok(FrameSendOutcome::Sent) => true,
+            Ok(FrameSendOutcome::DroppedBackpressure) => false,
+            Err((_err, reason)) => {
+                let _ = self.stream.shutdown(Shutdown::Both);
+                self.disconnect.mark_disconnected(reason);
+                self.send_errors = self.send_errors.saturating_add(1);
+                false
+            }
+        }
+    }
+
     /// Returns `true` if either half of the TCP stream has been marked disconnected.
     #[must_use]
     pub(crate) fn is_disconnected(&self) -> bool {
@@ -1040,6 +1112,18 @@ mod tests {
         assert_eq!(u32::from_le_bytes(enc[28..32].try_into().unwrap()), 17);
         assert_eq!(u32::from_le_bytes(enc[32..36].try_into().unwrap()), 3);
 
+        let vrrt = DisplayRatePacket {
+            target_fps: 30,
+            swap_interval: 2,
+            refresh_hz: 60,
+        }
+        .encode_vrrt();
+        assert_eq!(&vrrt[0..4], b"VRRT");
+        assert_eq!(u32::from_le_bytes(vrrt[4..8].try_into().unwrap()), 30);
+        assert_eq!(u32::from_le_bytes(vrrt[8..12].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(vrrt[12..16].try_into().unwrap()), 60);
+        assert!(vrrt[16..36].iter().all(|&b| b == 0));
+
         assert!(decode_vrin_packet(&[0_u8; 27]).is_none());
         assert!(decode_vrin_packet(&[0_u8; 28]).is_none());
         let mut vrin = [0_u8; VRIN_PACKET_SIZE + 4];
@@ -1228,6 +1312,8 @@ mod tests {
             transform: 0,
             crop: [0, 0, 0, 0],
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         assert!(
             presented_frame_tiled_size(PresentedFrameInfo {
@@ -1372,6 +1458,8 @@ mod tests {
             transform: 0,
             crop: [0, 0, 0, 0],
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         let mut linear_4x2 = Vec::with_capacity(32);
         for y in 0_u8..2 {
@@ -1520,6 +1608,8 @@ mod tests {
             buffer_handle: 1,
             offset: 0,
             fence: None,
+            swap_interval: 1,
+            refresh_hz: 60,
         };
         let tiled_size = presented_frame_tiled_size(info).unwrap();
         let mut turing_tiled = vec![0_u8; tiled_size];

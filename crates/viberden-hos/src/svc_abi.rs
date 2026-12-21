@@ -908,6 +908,9 @@ fn handle_send_sync_request<R: SvcRegFile, H: SvcHostOps, I: IpcBridge>(
     for batch in kernel.take_pending_reclaim_batches() {
         host.publish_batch(&batch)?;
     }
+    for (addr, len) in kernel.take_pending_icache_invalidations() {
+        host.invalidate_icache_range(addr, len)?;
+    }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
     kernel.apply_reply_delay(caller);
     Ok(ipc
@@ -957,6 +960,9 @@ fn handle_send_sync_request_with_user_buffer<R: SvcRegFile, H: SvcHostOps, I: Ip
     };
     for batch in kernel.take_pending_reclaim_batches() {
         host.publish_batch(&batch)?;
+    }
+    for (addr, len) in kernel.take_pending_icache_invalidations() {
+        host.invalidate_icache_range(addr, len)?;
     }
     write_svc_outputs(spec, ctx, &[u64::from(final_rc.raw())]);
     kernel.apply_reply_delay(caller);

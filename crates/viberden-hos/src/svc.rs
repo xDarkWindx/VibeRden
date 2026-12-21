@@ -1026,6 +1026,7 @@ pub struct KernelState {
     resource_limit_handle: Option<KernelObjectHandle>,
     mapped_transfer_memories: BTreeMap<KernelObjectHandle, GuestVAddr>,
     pending_reclaim_batches: Vec<MappingChangeBatch>,
+    pending_icache_invalidations: Vec<(GuestVAddr, ByteLen)>,
     pending_reply_tick: Option<u64>,
 }
 
@@ -1070,6 +1071,7 @@ impl KernelState {
             resource_limit_handle: None,
             mapped_transfer_memories: BTreeMap::new(),
             pending_reclaim_batches: Vec::new(),
+            pending_icache_invalidations: Vec::new(),
             pending_reply_tick: None,
         })
     }
@@ -1401,10 +1403,72 @@ impl KernelState {
         }
     }
 
-    /// Drains any [`MappingChangeBatch`]es produced by [`Self::release_service_ref`] when the last
-    /// service and guest references to a `KTransferMemory` object were released.
+    /// Drains any [`MappingChangeBatch`]es produced by IPC/service page-table mutations (such as
+    /// `KTransferMemory` release or `ldr:ro` NRO map/unmap).
     pub fn take_pending_reclaim_batches(&mut self) -> Vec<MappingChangeBatch> {
         core::mem::take(&mut self.pending_reclaim_batches)
+    }
+
+    /// Drains any guest instruction-cache invalidation ranges produced by IPC/service code
+    /// mapping mutations (`ldr:ro` `LoadModule` / `UnloadModule`).
+    pub fn take_pending_icache_invalidations(&mut self) -> Vec<(GuestVAddr, ByteLen)> {
+        core::mem::take(&mut self.pending_icache_invalidations)
+    }
+
+    /// Maps an `ldr:ro` NRO + optional BSS into `AliasCode`/`AliasCodeData`, updating both
+    /// `KPageTable` and `PublishedPageTable` and queueing the resulting batch and icache
+    /// invalidation for the SVC host.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards NRO source/BSS/segment extents to KPageTable::map_alias_code_nro"
+    )]
+    pub fn map_alias_code_nro(
+        &mut self,
+        dst: GuestVAddr,
+        nro_src: GuestVAddr,
+        nro_size: ByteLen,
+        bss_src: GuestVAddr,
+        bss_size: ByteLen,
+        rx_size: ByteLen,
+        ro_size: ByteLen,
+        rw_size: ByteLen,
+    ) -> Result<(), ResultCode> {
+        let batch = self
+            .page_table
+            .map_alias_code_nro(
+                dst, nro_src, nro_size, bss_src, bss_size, rx_size, ro_size, rw_size,
+            )
+            .map_err(PageTableError::to_result_code)?;
+        self.published_page_table
+            .apply_batch(&batch)
+            .map_err(PageTableError::to_result_code)?;
+        self.pending_reclaim_batches.push(batch);
+        let total = ByteLen::new(nro_size.get().saturating_add(bss_size.get()));
+        self.pending_icache_invalidations.push((dst, total));
+        Ok(())
+    }
+
+    /// Unmaps an `ldr:ro` NRO alias, restoring source pages in `KPageTable` and
+    /// `PublishedPageTable` and queueing the resulting batch and icache invalidation.
+    pub fn unmap_alias_code_nro(
+        &mut self,
+        dst: GuestVAddr,
+        nro_src: GuestVAddr,
+        nro_size: ByteLen,
+        bss_src: GuestVAddr,
+        bss_size: ByteLen,
+    ) -> Result<(), ResultCode> {
+        let batch = self
+            .page_table
+            .unmap_alias_code_nro(dst, nro_src, nro_size, bss_src, bss_size)
+            .map_err(PageTableError::to_result_code)?;
+        self.published_page_table
+            .apply_batch(&batch)
+            .map_err(PageTableError::to_result_code)?;
+        self.pending_reclaim_batches.push(batch);
+        let total = ByteLen::new(nro_size.get().saturating_add(bss_size.get()));
+        self.pending_icache_invalidations.push((dst, total));
+        Ok(())
     }
 
     /// Creates an IPC-owned [`KClientSession`] (not backed by a `KClientPort`) in the object store.

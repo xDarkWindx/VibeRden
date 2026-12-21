@@ -1158,6 +1158,419 @@ impl KPageTable {
         ))
     }
 
+    /// Finds a page-aligned free range `[addr, addr + size)` inside `aslr_region` eligible for
+    /// [`MemoryState::AliasCode`] / [`MemoryState::AliasCodeData`] with one unmapped guard page
+    /// immediately before and after the mapping (matching Horizon `ro` `EnsureGuardPages`).
+    #[must_use]
+    pub fn find_free_alias_code_range(&self, size: ByteLen) -> Option<GuestVAddr> {
+        if size.is_zero() || (size.get() & GUEST_PAGE_MASK) != 0 {
+            return None;
+        }
+        let aslr = self.aslr_region();
+        let aslr_start = aslr.start.get();
+        let aslr_end = aslr.end()?.get().min(self.address_limit);
+        let mut cursor = align_up(aslr_start.checked_add(GUEST_PAGE_SIZE)?, GUEST_PAGE_SIZE)?;
+
+        let exclusions = [
+            self.code_region,
+            self.heap_region,
+            self.alias_region,
+            self.stack_region,
+        ];
+        let max_iters = self
+            .regions
+            .len()
+            .saturating_add(exclusions.len())
+            .saturating_add(8);
+        for _ in 0..=max_iters {
+            let guard_start = cursor.checked_sub(GUEST_PAGE_SIZE)?;
+            let end = cursor.checked_add(size.get())?;
+            let guard_end = end.checked_add(GUEST_PAGE_SIZE)?;
+            if guard_end > aslr_end {
+                return None;
+            }
+            let mut jumped = false;
+            for ex in exclusions {
+                if ex.size.is_zero() {
+                    continue;
+                }
+                let ex_start = ex.start.get();
+                let ex_end = ex.end()?.get();
+                if guard_start < ex_end && ex_start < guard_end {
+                    cursor = align_up(ex_end.checked_add(GUEST_PAGE_SIZE)?, GUEST_PAGE_SIZE)?;
+                    jumped = true;
+                    break;
+                }
+            }
+            if jumped {
+                continue;
+            }
+            if let Some((&r_start, &r)) = self.regions.range(..=guard_start).next_back() {
+                let r_end = r_start.checked_add(r.len)?;
+                if r_end > guard_start {
+                    cursor = align_up(r_end.checked_add(GUEST_PAGE_SIZE)?, GUEST_PAGE_SIZE)?;
+                    continue;
+                }
+            }
+            if let Some((&r_start, &r)) = self.regions.range(guard_start..guard_end).next() {
+                let r_end = r_start.checked_add(r.len)?;
+                cursor = align_up(r_end.checked_add(GUEST_PAGE_SIZE)?, GUEST_PAGE_SIZE)?;
+                continue;
+            }
+            let candidate = GuestVAddr::new(cursor);
+            if self.can_contain(candidate, size, MemoryState::AliasCode) {
+                return Some(candidate);
+            }
+            cursor = cursor.checked_add(GUEST_PAGE_SIZE)?;
+        }
+        None
+    }
+
+    /// Maps an `ldr:ro` NRO image `[nro_src, nro_src + nro_size)` plus optional BSS
+    /// `[bss_src, bss_src + bss_size)` contiguously at `dst` with Horizon `AliasCode` (`RX`/`R`)
+    /// and `AliasCodeData` (`RW`) permissions while locking source pages (`NONE | LOCKED`).
+    ///
+    /// Reference: `Vibeden/src/core/hle/service/ro/ro_nro_utils.cpp`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Horizon ro::MapNro + SetNroPerms segment extents atomically"
+    )]
+    pub fn map_alias_code_nro(
+        &mut self,
+        dst: GuestVAddr,
+        nro_src: GuestVAddr,
+        nro_size: ByteLen,
+        bss_src: GuestVAddr,
+        bss_size: ByteLen,
+        rx_size: ByteLen,
+        ro_size: ByteLen,
+        rw_size: ByteLen,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (nro_start, nro_end) = self.validate_page_aligned_range(nro_src, nro_size)?;
+        let bss_bounds = if bss_size.is_zero() {
+            if (bss_src.get() & GUEST_PAGE_MASK) != 0 {
+                return Err(PageTableError::MisalignedAddress {
+                    addr: bss_src.get(),
+                    required_align: GUEST_PAGE_SIZE,
+                });
+            }
+            None
+        } else {
+            let (bs, be) = self.validate_page_aligned_range(bss_src, bss_size)?;
+            if nro_start < be && bs < nro_end {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: bss_src,
+                    len: bss_size,
+                });
+            }
+            Some((bs, be))
+        };
+
+        if (rx_size.get() & GUEST_PAGE_MASK) != 0
+            || (ro_size.get() & GUEST_PAGE_MASK) != 0
+            || (rw_size.get() & GUEST_PAGE_MASK) != 0
+        {
+            return Err(PageTableError::MisalignedSize {
+                size: nro_size,
+                required_align: GUEST_PAGE_SIZE,
+            });
+        }
+        let seg_sum = rx_size
+            .get()
+            .checked_add(ro_size.get())
+            .and_then(|v| v.checked_add(rw_size.get()));
+        if seg_sum != Some(nro_size.get()) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: nro_src,
+                len: nro_size,
+            });
+        }
+        let total_bytes = nro_size
+            .get()
+            .checked_add(bss_size.get())
+            .ok_or(PageTableError::AddressOverflow {
+                addr: dst,
+                len: nro_size,
+            })?;
+        let total_size = ByteLen::new(total_bytes);
+        let (dst_start, dst_end) = self.validate_page_aligned_range(dst, total_size)?;
+
+        if !self.can_contain(dst, total_size, MemoryState::AliasCode) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: total_size,
+            });
+        }
+        let guard_start = dst_start
+            .checked_sub(GUEST_PAGE_SIZE)
+            .ok_or(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: total_size,
+            })?;
+        let guard_end = dst_end
+            .checked_add(GUEST_PAGE_SIZE)
+            .filter(|&e| e <= self.address_limit)
+            .ok_or(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: total_size,
+            })?;
+        if !self.is_range_completely_free(guard_start, guard_end) {
+            return Err(PageTableError::InvalidCurrentMemory {
+                addr: dst,
+                len: total_size,
+            });
+        }
+
+        let nro_runs = self.collect_mapped_runs(nro_start, nro_end)?;
+        Self::validate_alias_source_runs(&nro_runs, nro_src, nro_size)?;
+        let bss_runs = if let Some((bs, be)) = bss_bounds {
+            let runs = self.collect_mapped_runs(bs, be)?;
+            Self::validate_alias_source_runs(&runs, bss_src, bss_size)?;
+            runs
+        } else {
+            Vec::new()
+        };
+
+        let mut extra_splits = self.boundary_split_growth(nro_start, nro_end);
+        if let Some((bs, be)) = bss_bounds {
+            extra_splits = extra_splits.saturating_add(self.boundary_split_growth(bs, be));
+        }
+        let dst_max_runs = nro_runs
+            .len()
+            .saturating_add(bss_runs.len())
+            .saturating_add(2);
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(extra_splits)
+            .saturating_add(dst_max_runs);
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(nro_start, nro_end);
+        if let Some((bs, be)) = bss_bounds {
+            self.split_boundaries(bs, be);
+        }
+
+        let mut va_updates =
+            Vec::with_capacity(nro_runs.len().saturating_add(bss_runs.len()).saturating_mul(2).saturating_add(2));
+        let mut physical_stamps = Vec::with_capacity(dst_max_runs);
+
+        for run in nro_runs.iter().chain(bss_runs.iter()) {
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.original_permission = entry.permission;
+                entry.permission = MemoryPermission::NONE;
+                entry.attribute = entry.attribute.with(MemoryAttribute::LOCKED);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: MemoryPermission::NONE,
+            });
+        }
+
+        let rx_end = rx_size.get();
+        let ro_end = rx_end.saturating_add(ro_size.get());
+        let mut offset = 0_u64;
+        for run in nro_runs.iter().chain(bss_runs.iter()) {
+            let mut rem_off = 0_u64;
+            while rem_off < run.len {
+                let cur_rel = offset.saturating_add(rem_off);
+                let (seg_end, state, perm) = if cur_rel < rx_end {
+                    (
+                        rx_end,
+                        MemoryState::AliasCode,
+                        MemoryPermission::READ_EXECUTE,
+                    )
+                } else if cur_rel < ro_end {
+                    (ro_end, MemoryState::AliasCode, MemoryPermission::READ)
+                } else {
+                    (
+                        total_bytes,
+                        MemoryState::AliasCodeData,
+                        MemoryPermission::READ_WRITE,
+                    )
+                };
+                let step = run
+                    .len
+                    .saturating_sub(rem_off)
+                    .min(seg_end.saturating_sub(cur_rel));
+                let slice_va = dst_start.saturating_add(cur_rel);
+                let slice_pa = GuestPAddr::new(run.paddr.get().saturating_add(rem_off));
+                self.regions.insert(
+                    slice_va,
+                    VmRegion {
+                        len: step,
+                        paddr: slice_pa,
+                        backing: RegionBacking::Mapped,
+                        state,
+                        permission: perm,
+                        original_permission: MemoryPermission::NONE,
+                        attribute: MemoryAttribute::NONE,
+                        ipc_count: 0,
+                        device_count: 0,
+                    },
+                );
+                va_updates.push(VaMappingUpdate::Map {
+                    va_start: GuestVAddr::new(slice_va),
+                    len: ByteLen::new(step),
+                    paddr: slice_pa,
+                    perms: perm,
+                });
+                physical_stamps.push((slice_pa, ByteLen::new(step)));
+                rem_off = rem_off.saturating_add(step);
+            }
+            offset = offset.saturating_add(run.len);
+        }
+
+        self.coalesce_range(nro_start, nro_end);
+        if let Some((bs, be)) = bss_bounds {
+            self.coalesce_range(bs, be);
+        }
+        self.coalesce_range(dst_start, dst_end);
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
+    /// Unmaps an `ldr:ro` NRO alias `[dst, dst + nro_size + bss_size)` and restores the locked
+    /// source pages `[nro_src, nro_src + nro_size)` and optional `[bss_src, bss_src + bss_size)`.
+    pub fn unmap_alias_code_nro(
+        &mut self,
+        dst: GuestVAddr,
+        nro_src: GuestVAddr,
+        nro_size: ByteLen,
+        bss_src: GuestVAddr,
+        bss_size: ByteLen,
+    ) -> Result<MappingChangeBatch, PageTableError> {
+        let (nro_start, nro_end) = self.validate_page_aligned_range(nro_src, nro_size)?;
+        let bss_bounds = if bss_size.is_zero() {
+            None
+        } else {
+            Some(self.validate_page_aligned_range(bss_src, bss_size)?)
+        };
+        let total_bytes = nro_size
+            .get()
+            .checked_add(bss_size.get())
+            .ok_or(PageTableError::AddressOverflow {
+                addr: dst,
+                len: nro_size,
+            })?;
+        let total_size = ByteLen::new(total_bytes);
+        let (dst_start, dst_end) = self.validate_page_aligned_range(dst, total_size)?;
+
+        if !self.can_contain(dst, total_size, MemoryState::AliasCode) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: dst,
+                len: total_size,
+            });
+        }
+
+        let dst_runs = self.collect_mapped_runs(dst_start, dst_end)?;
+        for run in &dst_runs {
+            if !matches!(
+                run.region.state,
+                MemoryState::AliasCode | MemoryState::AliasCodeData
+            ) || run.region.attribute != MemoryAttribute::NONE
+                || run.region.ipc_count != 0
+                || run.region.device_count != 0
+            {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: dst,
+                    len: total_size,
+                });
+            }
+        }
+
+        let mut all_src_runs = self.collect_mapped_runs(nro_start, nro_end)?;
+        if let Some((bs, be)) = bss_bounds {
+            all_src_runs.extend(self.collect_mapped_runs(bs, be)?);
+        }
+        for run in &all_src_runs {
+            if !run.region.state.can_map_alias_source()
+                || run.region.attribute != MemoryAttribute::LOCKED
+                || run.region.permission != MemoryPermission::NONE
+            {
+                return Err(PageTableError::InvalidCurrentMemory {
+                    addr: nro_src,
+                    len: nro_size,
+                });
+            }
+        }
+        if !Self::physical_runs_match(&dst_runs, &all_src_runs) {
+            return Err(PageTableError::InvalidMemoryRegion {
+                addr: nro_src,
+                len: nro_size,
+            });
+        }
+
+        let mut extra_splits = self
+            .boundary_split_growth(dst_start, dst_end)
+            .saturating_add(self.boundary_split_growth(nro_start, nro_end));
+        if let Some((bs, be)) = bss_bounds {
+            extra_splits = extra_splits.saturating_add(self.boundary_split_growth(bs, be));
+        }
+        let projected = self
+            .regions
+            .len()
+            .saturating_add(extra_splits)
+            .saturating_sub(dst_runs.len());
+        self.check_capacity(projected)?;
+
+        let epoch = self.advance_epoch()?;
+        self.split_boundaries(dst_start, dst_end);
+        self.split_boundaries(nro_start, nro_end);
+        if let Some((bs, be)) = bss_bounds {
+            self.split_boundaries(bs, be);
+        }
+
+        for run in &dst_runs {
+            let _ = self.regions.remove(&run.va_start);
+        }
+
+        let mut va_updates = Vec::with_capacity(all_src_runs.len().saturating_add(1));
+        let mut physical_stamps = Vec::with_capacity(all_src_runs.len());
+        va_updates.push(VaMappingUpdate::Unmap {
+            va_start: dst,
+            len: total_size,
+        });
+
+        for run in &all_src_runs {
+            let restored = run.region.original_permission;
+            if let Some(entry) = self.regions.get_mut(&run.va_start) {
+                entry.permission = restored;
+                entry.original_permission = MemoryPermission::NONE;
+                entry.attribute = entry.attribute.without(MemoryAttribute::LOCKED);
+            }
+            va_updates.push(VaMappingUpdate::Map {
+                va_start: GuestVAddr::new(run.va_start),
+                len: ByteLen::new(run.len),
+                paddr: run.paddr,
+                perms: restored,
+            });
+            physical_stamps.push((run.paddr, ByteLen::new(run.len)));
+        }
+
+        self.coalesce_range(nro_start, nro_end);
+        if let Some((bs, be)) = bss_bounds {
+            self.coalesce_range(bs, be);
+        }
+        self.record_high_water();
+
+        Ok(MappingChangeBatch {
+            new_epoch: epoch,
+            va_updates,
+            physical_stamps,
+            released_physical: Vec::new(),
+        })
+    }
+
     /// Updates user memory permissions (`svcSetMemoryPermission`), enforcing Horizon W^X rules.
     pub fn set_memory_permission(
         &mut self,

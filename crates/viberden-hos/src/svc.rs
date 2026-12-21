@@ -1390,6 +1390,11 @@ impl KernelState {
         self.pending_reply_tick = Some(tick);
     }
 
+    #[cfg(test)]
+    pub(crate) const fn pending_reply_tick(&self) -> Option<u64> {
+        self.pending_reply_tick
+    }
+
     /// Puts `caller` to sleep if the request just handled asked for a later reply.
     pub(crate) fn apply_reply_delay(&mut self, caller: KernelObjectHandle) {
         if let Some(tick) = self.pending_reply_tick.take()

@@ -545,6 +545,12 @@ impl VideoSession {
         (effects, syncpoint)
     }
 
+    /// Returns a consumed [`FrameWrite::bytes`] buffer so the next decoded picture reuses its
+    /// backing storage without fresh multi-megabyte allocations.
+    pub fn recycle_output_buffer(&mut self, buf: Vec<u8>) {
+        self.scratch.recycle_image_buffer(buf);
+    }
+
     /// Flush and Stop cancel stalled work even if the GPU fence is not signaled.
     #[must_use]
     pub fn has_pending_work(&self) -> bool {

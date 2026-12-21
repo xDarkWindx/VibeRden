@@ -145,13 +145,25 @@ impl FastYuv709Table {
     }
 }
 
-/// Reusable scratch for [`write_picture`] (kept between frames: no large per-frame zeroing of
-/// the RGBA staging buffer).
+/// Reusable scratch for [`write_picture`] (kept between frames: avoids per-frame large
+/// `VirtualAlloc`/`VirtualFree` cycles and redundant zeroing of the RGBA and output buffers).
 #[derive(Debug, Default)]
 pub struct ConvertScratch {
     rgba: Vec<u8>,
     shape: (u32, u32),
     yuv_table: Option<FastYuv709Table>,
+    recycled_image: Vec<u8>,
+    recycled_nv12_shape: (u32, u32, u32, u32),
+}
+
+impl ConvertScratch {
+    /// Returns a previously produced output buffer for reuse on the next frame, avoiding
+    /// repeated multi-megabyte OS allocations and page faults.
+    pub fn recycle_image_buffer(&mut self, buf: Vec<u8>) {
+        if !buf.is_empty() {
+            self.recycled_image = buf;
+        }
+    }
 }
 
 /// Renders `picture` into a fresh image-sized buffer in `layout`'s format; bytes outside the
@@ -172,7 +184,12 @@ pub fn write_picture(
         return Err(ConvertError::Inconsistent);
     }
     let image_len = usize::try_from(layout.image_bytes).map_err(|_| ConvertError::TooLarge)?;
-    let mut image = vec![0_u8; image_len];
+    let mut image = std::mem::take(&mut scratch.recycled_image);
+    let resized = image.len() != image_len;
+    if resized {
+        image.clear();
+        image.resize(image_len, 0);
+    }
     let pitch = layout.row_bytes as usize;
     let (w, h) = (picture.width as usize, picture.height as usize);
     let (cw, ch) = (
@@ -181,6 +198,16 @@ pub fn write_picture(
     );
     match layout.format {
         ImageFormat::Nv12 { chroma_offset, .. } => {
+            let nv12_shape = (
+                picture.width,
+                picture.height,
+                layout.row_bytes,
+                layout.image_bytes,
+            );
+            if !resized && scratch.recycled_nv12_shape != nv12_shape {
+                image.fill(0);
+            }
+            scratch.recycled_nv12_shape = nv12_shape;
             let (y_plane, chroma) = match &picture.planes {
                 PicturePlanes::Yuv420 { y, .. } | PicturePlanes::Nv12 { y, .. } => {
                     (y, &picture.planes)
@@ -221,7 +248,15 @@ pub fn write_picture(
             }
         }
         ImageFormat::Rgba8BlockLinear => {
+            scratch.recycled_nv12_shape = (0, 0, 0, 0);
             let rows = layout.image_bytes / layout.row_bytes.max(1);
+            let covered_bytes = pitch.saturating_mul(rows as usize);
+            if !resized
+                && covered_bytes < image_len
+                && let Some(tail) = image.get_mut(covered_bytes..)
+            {
+                tail.fill(0);
+            }
             let staging_len = pitch.saturating_mul(rows as usize);
             if scratch.rgba.len() != staging_len {
                 scratch.rgba = vec![0; staging_len];
@@ -607,5 +642,31 @@ mod tests {
             write_picture(&short_v, &target, &mut ConvertScratch::default()),
             Err(ConvertError::Inconsistent)
         );
+    }
+
+    #[test]
+    fn recycled_output_buffer_produces_exact_same_bytes_for_rgba_and_nv12() {
+        let rgba_layout = layout(5, 32, 16);
+        let pic = yuv(
+            32,
+            16,
+            vec![180; 32 * 16],
+            vec![100; 16 * 8],
+            vec![150; 16 * 8],
+            false,
+        );
+        let mut fresh_scratch = ConvertScratch::default();
+        let expected_rgba = write_picture(&pic, &rgba_layout, &mut fresh_scratch).unwrap();
+
+        let mut recycled_scratch = ConvertScratch::default();
+        recycled_scratch.recycle_image_buffer(vec![0xCD; rgba_layout.image_bytes as usize]);
+        let actual_rgba = write_picture(&pic, &rgba_layout, &mut recycled_scratch).unwrap();
+        assert_eq!(actual_rgba, expected_rgba);
+
+        let nv12_layout = layout(1, 64, 16);
+        let expected_nv12 = write_picture(&pic, &nv12_layout, &mut fresh_scratch).unwrap();
+        recycled_scratch.recycle_image_buffer(vec![0xEF; nv12_layout.image_bytes as usize]);
+        let actual_nv12 = write_picture(&pic, &nv12_layout, &mut recycled_scratch).unwrap();
+        assert_eq!(actual_nv12, expected_nv12);
     }
 }

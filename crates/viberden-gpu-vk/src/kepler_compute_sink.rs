@@ -4586,6 +4586,7 @@ impl ComputeWorker {
 }
 
 const MAX_COMPUTE_TRANSLATE_CACHE_ENTRIES: usize = 4096;
+const MAX_COMPUTE_FAILED_TRANSLATE_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ComputeTranslateCacheKey {
@@ -4685,9 +4686,11 @@ pub struct VkKeplerComputeSink {
     zero_cbuf_bindings: u64,
     translation_cache:
         FxHashMap<ComputeTranslateCacheKey, (u64, Arc<[u8]>, CachedComputeTranslation)>,
+    failed_translation_cache: FxHashMap<ComputeTranslateCacheKey, (u64, Arc<[u8]>, String)>,
     translation_cache_seq: u64,
     translation_cache_hits: u64,
     translation_cache_misses: u64,
+    failed_translation_cache_hits: u64,
     shader_dump: Option<ShaderDumpTarget>,
     failed_shader_dump_errors: u64,
     last_failed_shader_dump_error: Option<String>,
@@ -4749,9 +4752,11 @@ impl VkKeplerComputeSink {
             null_texture_bindings: 0,
             zero_cbuf_bindings: 0,
             translation_cache: FxHashMap::default(),
+            failed_translation_cache: FxHashMap::default(),
             translation_cache_seq: 0,
             translation_cache_hits: 0,
             translation_cache_misses: 0,
+            failed_translation_cache_hits: 0,
             shader_dump: None,
             failed_shader_dump_errors: 0,
             last_failed_shader_dump_error: None,
@@ -5175,6 +5180,19 @@ error={err_msg}
             self.translation_cache_hits = self.translation_cache_hits.saturating_add(1);
             return Ok(cached.clone());
         }
+        if let Some((last_used, cached_code, err_msg)) =
+            self.failed_translation_cache.get_mut(&key)
+            && (code_arc.is_some_and(|a| Arc::ptr_eq(a, cached_code))
+                || cached_code.as_ref() == code)
+        {
+            *last_used = seq;
+            self.failed_translation_cache_hits =
+                self.failed_translation_cache_hits.saturating_add(1);
+            self.last_vk_error = Some(err_msg.clone());
+            return Err(GpuExecError::InvalidSurface(
+                "kepler_compute_shader_translate_failed",
+            ));
+        }
         let mut translate_config = build_compute_translate_config(&self.translate_config, qmd);
         translate_config.isa = isa;
         translate_config.uint_tex_mask = uint_tex_mask;
@@ -5208,6 +5226,23 @@ error={err_msg}
                         self.failed_shader_dump_errors.saturating_add(1);
                     self.last_failed_shader_dump_error = Some(io_err);
                 }
+                if self.failed_translation_cache.len() >= MAX_COMPUTE_FAILED_TRANSLATE_CACHE_ENTRIES
+                    && let Some(evict_key) = self
+                        .failed_translation_cache
+                        .iter()
+                        .min_by_key(|(_, (used, _, _))| *used)
+                        .map(|(k, _)| *k)
+                {
+                    self.failed_translation_cache.remove(&evict_key);
+                }
+                self.failed_translation_cache.insert(
+                    key,
+                    (
+                        seq,
+                        code_arc.cloned().unwrap_or_else(|| Arc::from(code)),
+                        err_msg.clone(),
+                    ),
+                );
                 self.last_vk_error = Some(err_msg);
                 return Err(GpuExecError::InvalidSurface(
                     "kepler_compute_shader_translate_failed",

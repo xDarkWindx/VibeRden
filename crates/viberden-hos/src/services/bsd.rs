@@ -400,6 +400,13 @@ impl BsdState {
         self.slots.get(usize::try_from(fd).ok()?)?.as_ref()
     }
 
+    fn has_event_fd_below(&self, limit: usize) -> bool {
+        self.slots
+            .iter()
+            .take(limit)
+            .any(|slot| matches!(slot, Some(Descriptor::Event(_))))
+    }
+
     fn get_mut(&mut self, fd: i32) -> Option<&mut OfflineSocket> {
         let idx = usize::try_from(fd).ok()?;
         let Descriptor::Socket(sock) = self.slots.get_mut(idx)?.as_mut()? else {
@@ -432,6 +439,23 @@ impl BsdState {
             BsdErrno::Badf
         }
     }
+}
+
+/// Maximum wait slice (ms) for an unready `bsd` `Poll`/`Select` watching a local `EventFd`.
+const BSD_POLL_EVENTFD_SLICE_MS: u64 = 5;
+/// Maximum wait slice (ms) for an unready offline `bsd` `Poll`/`Select` with no `EventFd`.
+const BSD_POLL_OFFLINE_SLICE_MS: u64 = 25;
+
+fn apply_bsd_poll_delay(ctx: &mut IpcContext<'_>, delay_ms: u64) {
+    if delay_ms == 0 {
+        return;
+    }
+    let delay_ticks = u64::from(ctx.cntfrq_hz())
+        .saturating_mul(delay_ms)
+        .checked_div(1_000)
+        .unwrap_or(0)
+        .max(1);
+    ctx.delay_reply_until(ctx.system_tick().saturating_add(delay_ticks));
 }
 
 /// Horizon OS `bsd:u` / `bsd:s` service handler (`#![forbid(unsafe_code)]`).
@@ -491,32 +515,53 @@ impl BsdService {
         }
     }
 
-    fn handle_select(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_select(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let (resp, delay_ms) = self.handle_select_inner(req);
+        apply_bsd_poll_delay(ctx, delay_ms);
+        resp
+    }
+
+    fn handle_select_inner(&self, req: &IpcRequest<'_>) -> (IpcResponse, u64) {
         let (Some(nfds), Some(sec), Some(usec), Some(&timeout_is_null)) = (
             read_i32_le(req.raw_in, 0),
             read_i64_le(req.raw_in, 8),
             read_i64_le(req.raw_in, 16),
             req.raw_in.get(24),
         ) else {
-            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            return (IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE), 0);
         };
         let Ok(nfds_usize) = usize::try_from(nfds) else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         };
         if nfds_usize > MAX_BSD_FDS {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         }
         let is_infinite_timeout = timeout_is_null != 0;
         if !is_infinite_timeout && (sec < 0 || !(0..1_000_000).contains(&usec)) {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         }
+        let Ok(mut guard) = self.state.lock() else {
+            return (IpcResponse::err(ResultCode::KERNEL_INVALID_STATE), 0);
+        };
         if is_infinite_timeout {
-            let Ok(mut guard) = self.state.lock() else {
-                return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
-            };
             guard.infinite_timeout_immediate_returns =
                 guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
+        let has_event_fd = guard.has_event_fd_below(nfds_usize);
+        drop(guard);
+        let timeout_ms = if is_infinite_timeout {
+            u64::MAX
+        } else {
+            let sec_ms = u64::try_from(sec).unwrap_or(0).saturating_mul(1_000);
+            let usec_ms = u64::try_from(usec).unwrap_or(0).div_ceil(1_000);
+            sec_ms.saturating_add(usec_ms)
+        };
+        let cap_ms = if has_event_fd {
+            BSD_POLL_EVENTFD_SLICE_MS
+        } else {
+            BSD_POLL_OFFLINE_SLICE_MS
+        };
+        let delay_ms = timeout_ms.min(cap_ms);
         // Bound each output fd_set bitmap to `MAX_BSD_FDS / 8` (16 bytes, matching
         // `Vibeden bsd.cpp:871-872, 925`) so a guest-controlled Buffer B length cannot OOM the host.
         let max_fd_set_bytes = MAX_BSD_FDS / 8;
@@ -525,42 +570,57 @@ impl BsdService {
             let len = req.auto_out_cap(idx);
             resp.push_auto_out(req, idx, vec![0_u8; len.min(max_fd_set_bytes)]);
         }
+        (resp, delay_ms)
+    }
+
+    fn handle_poll(&self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
+        let (resp, delay_ms) = self.handle_poll_inner(req);
+        apply_bsd_poll_delay(ctx, delay_ms);
         resp
     }
 
-    fn handle_poll(&self, req: &IpcRequest<'_>) -> IpcResponse {
+    fn handle_poll_inner(&self, req: &IpcRequest<'_>) -> (IpcResponse, u64) {
         let (Some(nfds), Some(timeout)) = (read_i32_le(req.raw_in, 0), read_i32_le(req.raw_in, 4))
         else {
-            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+            return (IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE), 0);
         };
         let Ok(nfds_usize) = usize::try_from(nfds) else {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         };
         if nfds_usize > MAX_BSD_FDS {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         }
         let is_infinite_timeout = timeout < 0;
+        let timeout_ms = if is_infinite_timeout {
+            u64::MAX
+        } else {
+            u64::try_from(timeout).unwrap_or(0)
+        };
         if nfds_usize == 0 {
             if is_infinite_timeout {
                 let Ok(mut guard) = self.state.lock() else {
-                    return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                    return (IpcResponse::err(ResultCode::KERNEL_INVALID_STATE), 0);
                 };
                 guard.infinite_timeout_immediate_returns =
                     guard.infinite_timeout_immediate_returns.saturating_add(1);
             }
-            return bsd_ret_errno(0, BsdErrno::Success);
+            return (
+                bsd_ret_errno(0, BsdErrno::Success),
+                timeout_ms.min(BSD_POLL_OFFLINE_SLICE_MS),
+            );
         }
         let needed_bytes = nfds_usize.saturating_mul(BSD_POLLFD_SIZE);
         let in_buf = req.auto_in(0);
         let out_cap = req.auto_out_cap(0);
         if in_buf.len() < needed_bytes || out_cap < needed_bytes {
-            return bsd_ret_errno(-1, BsdErrno::Inval);
+            return (bsd_ret_errno(-1, BsdErrno::Inval), 0);
         }
         let Ok(mut guard) = self.state.lock() else {
-            return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+            return (IpcResponse::err(ResultCode::KERNEL_INVALID_STATE), 0);
         };
         let mut out = vec![0_u8; needed_bytes];
         let mut ready_count: i32 = 0;
+        let mut has_event_fd = false;
         for idx in 0..nfds_usize {
             let off = idx.saturating_mul(BSD_POLLFD_SIZE);
             let fd = read_i32_le(in_buf, off).unwrap_or(0);
@@ -572,8 +632,9 @@ impl BsdService {
             }
             let revents = match guard.descriptor(fd) {
                 Some(Descriptor::Event(event)) => {
+                    has_event_fd = true;
                     let Ok(event) = event.lock() else {
-                        return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
+                        return (IpcResponse::err(ResultCode::KERNEL_INVALID_STATE), 0);
                     };
                     let requested = read_u32_le(in_buf, off.saturating_add(4)).unwrap_or(0);
                     event.ready() & u16::try_from(requested & 0xFFFF).unwrap_or(0)
@@ -593,9 +654,19 @@ impl BsdService {
             guard.infinite_timeout_immediate_returns =
                 guard.infinite_timeout_immediate_returns.saturating_add(1);
         }
+        let delay_ms = if ready_count == 0 {
+            let cap_ms = if has_event_fd {
+                BSD_POLL_EVENTFD_SLICE_MS
+            } else {
+                BSD_POLL_OFFLINE_SLICE_MS
+            };
+            timeout_ms.min(cap_ms)
+        } else {
+            0
+        };
         let mut resp = bsd_ret_errno(ready_count, BsdErrno::Success);
         resp.push_auto_out(req, 0, out);
-        resp
+        (resp, delay_ms)
     }
 
     fn handle_bind(&self, req: &IpcRequest<'_>) -> IpcResponse {
@@ -846,8 +917,8 @@ impl ServiceHandler for BsdService {
             }
             2 => self.handle_socket(req, false),
             3 => self.handle_socket(req, true),
-            5 => self.handle_select(req),
-            6 => self.handle_poll(req),
+            5 => self.handle_select(ctx, req),
+            6 => self.handle_poll(ctx, req),
             8 => {
                 self.handle_fd_offline_err(req, 8, BsdErrno::NotConn, Some(BsdErrno::Again), false)
             }
@@ -1232,7 +1303,8 @@ mod tests {
             move_handles: &[],
             domain_in_objects: &[],
         };
-        let resp = svc.handle_poll(&req);
+        let (resp, delay_ms) = svc.handle_poll_inner(&req);
+        assert_eq!(delay_ms, 0);
         assert_eq!(parse_ret_errno(&resp.raw_out), (1, 0));
         assert!(resp.out_buffers_b.is_empty());
         let [(0, out)] = resp.out_buffers_c.as_slice() else {
@@ -2163,7 +2235,6 @@ mod tests {
 
     #[test]
     fn bsd_select_caps_output_fd_set_buffers_to_max_bsd_fds_bitmap_size() {
-        use crate::ipc::IpcRequest;
         use crate::ipc::wire::BufferDescriptorABW;
         use crate::services::test_harness::{
             BUF_B0_VA, MockGuestMem, build_cmif_req, open_direct_session, send_cmif,
@@ -2192,7 +2263,8 @@ mod tests {
             caller_pid: None,
             domain_in_objects: &[],
         };
-        let resp = bsd_u.handle_select(&req);
+        let (resp, delay_ms) = bsd_u.handle_select_inner(&req);
+        assert_eq!(delay_ms, super::BSD_POLL_OFFLINE_SLICE_MS);
         assert_eq!(
             parse_ret_errno(&resp.raw_out),
             (0, BsdErrno::Success as u32)
@@ -2256,12 +2328,125 @@ mod tests {
                 caller_pid: None,
                 domain_in_objects: &[],
             };
-            let resp = bsd_u.handle_select(&req);
+            let (resp, _) = bsd_u.handle_select_inner(&req);
             assert_eq!(
                 parse_ret_errno(&resp.raw_out),
                 (expected_ret, expected_errno)
             );
             assert_eq!(resp.out_buffers_b.len(), expect_out_bufs);
         }
+    }
+
+    #[test]
+    fn bsd_poll_and_select_delay_reply_on_nonzero_timeout_and_skip_when_ready_or_zero() {
+        let state = Arc::new(Mutex::new(BsdState::new()));
+        let event_fd = state
+            .lock()
+            .unwrap()
+            .alloc_slot(super::Descriptor::Event(Arc::new(Mutex::new(
+                super::EventFd {
+                    counter: 0,
+                    semaphore: false,
+                    nonblocking: true,
+                },
+            ))))
+            .unwrap();
+        let sock_fd = state
+            .lock()
+            .unwrap()
+            .alloc_slot(super::Descriptor::Socket(super::OfflineSocket {
+                domain: BSD_AF_INET,
+                socket_type: BSD_SOCK_STREAM,
+                protocol: 0,
+                non_blocking: false,
+                bound_addr: None,
+                listening: false,
+                exempt: false,
+                shutdown_mask: 0,
+                opts: super::OfflineSockOpts::default(),
+            }))
+            .unwrap();
+        let svc = BsdService::new("bsd:u", true, Arc::clone(&state));
+
+        fn make_poll_req<'a>(
+            raw_in: &'a [u8],
+            bufs_a: &'a [Vec<u8>],
+        ) -> crate::ipc::IpcRequest<'a> {
+            crate::ipc::IpcRequest {
+                is_tipc: false,
+                cmd_id: 6,
+                caller_pid: None,
+                raw_in,
+                buffers_x: &[],
+                buffers_a: bufs_a,
+                buffer_b_lens: &[8],
+                buffer_c_lens: &[],
+                copy_handles: &[],
+                move_handles: &[],
+                domain_in_objects: &[],
+            }
+        }
+
+        // 1. Unready EventFd with timeout == 0 -> immediate return (delay_ms == 0).
+        let mut ev_pfd = event_fd.to_le_bytes().to_vec();
+        ev_pfd.extend_from_slice(&1_u32.to_le_bytes());
+        let bufs_ev = [ev_pfd];
+        let raw_zero = [1_i32.to_le_bytes(), 0_i32.to_le_bytes()].concat();
+        assert_eq!(
+            svc.handle_poll_inner(&make_poll_req(&raw_zero, &bufs_ev)).1,
+            0
+        );
+
+        // 2. Unready EventFd with infinite timeout -> bounded 5 ms slice.
+        let raw_inf = [1_i32.to_le_bytes(), (-1_i32).to_le_bytes()].concat();
+        assert_eq!(
+            svc.handle_poll_inner(&make_poll_req(&raw_inf, &bufs_ev)).1,
+            super::BSD_POLL_EVENTFD_SLICE_MS
+        );
+
+        // 3. Unready offline Socket with infinite timeout -> bounded 25 ms slice; 10 ms -> 10 ms.
+        let mut sock_pfd = sock_fd.to_le_bytes().to_vec();
+        sock_pfd.extend_from_slice(&1_u32.to_le_bytes());
+        let bufs_sock = [sock_pfd];
+        assert_eq!(
+            svc.handle_poll_inner(&make_poll_req(&raw_inf, &bufs_sock)).1,
+            super::BSD_POLL_OFFLINE_SLICE_MS
+        );
+        let raw_10ms = [1_i32.to_le_bytes(), 10_i32.to_le_bytes()].concat();
+        assert_eq!(
+            svc.handle_poll_inner(&make_poll_req(&raw_10ms, &bufs_sock))
+                .1,
+            10
+        );
+
+        // 4. End-to-end CMIF Poll puts caller thread to sleep until system_tick + delay_ticks.
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = crate::ipc::IpcRouter::new().unwrap();
+        let state_ref = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("bsd:u", move || {
+                Box::new(BsdService::new("bsd:u", true, Arc::clone(&state_ref)))
+            })
+            .unwrap();
+        let (_gh, sess) =
+            crate::services::test_harness::open_direct_session(&mut kernel, &mut router, "bsd:u");
+        let mut mem = crate::services::test_harness::MockGuestMem::new();
+        let resp = call_session(
+            &mut router,
+            &mut kernel,
+            caller,
+            sess,
+            &mut mem,
+            6,
+            &raw_inf,
+            &[&bufs_ev[0]],
+            &[8],
+        );
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let expected_wake = u64::from(kernel.platform().cntfrq_hz)
+            .saturating_mul(super::BSD_POLL_EVENTFD_SLICE_MS)
+            / 1_000;
+        assert_eq!(kernel.pending_reply_tick(), Some(expected_wake));
     }
 }

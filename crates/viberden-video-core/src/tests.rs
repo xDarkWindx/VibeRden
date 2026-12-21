@@ -498,10 +498,11 @@ fn image_registration_rules() {
     );
     let mut rig = Rig::new(0);
     assert_eq!(rig.session.start(), Err(VideoError::InvalidState));
-    for id in 0..8 {
+    let max_images = u32::try_from(crate::session::MAX_IMAGES).unwrap();
+    for id in 0..max_images {
         rig.register(id).unwrap();
     }
-    assert_eq!(rig.register(8), Err(VideoError::OutOfResource));
+    assert_eq!(rig.register(max_images), Err(VideoError::OutOfResource));
     assert_eq!(rig.session.unregister_image(3), Ok(()));
     assert_eq!(rig.session.unregister_image(3), Err(VideoError::NotFound));
     assert_eq!(rig.register(0), Err(VideoError::InvalidState));
@@ -511,11 +512,11 @@ fn image_registration_rules() {
     };
     let mut alloc = || Some((SYNCPOINT, 0));
     assert_eq!(
-        rig.session.register_image(9, small, &mut alloc),
+        rig.session.register_image(max_images + 1, small, &mut alloc),
         Err(VideoError::InvalidSize)
     );
     rig.session.start().unwrap();
-    assert_eq!(rig.register(9), Err(VideoError::InvalidState));
+    assert_eq!(rig.register(max_images + 1), Err(VideoError::InvalidState));
     assert_eq!(
         rig.session.unregister_image(1),
         Err(VideoError::InvalidState)

@@ -377,7 +377,7 @@ impl PendingVideo {
                     .map(fence_bytes),
             ),
         };
-        self.publish(&session, effects, kernel, mem)?;
+        self.publish(&mut session, effects, kernel, mem)?;
         if res.is_ok() {
             waits.retain(|w| !Weak::ptr_eq(&w.video.session, &self.session));
             if session.has_pending_work()
@@ -472,7 +472,7 @@ impl VideoWait {
                 &mut effects,
             )
             .map_err(result)?;
-        self.video.publish(&session, effects, kernel, mem)?;
+        self.video.publish(&mut session, effects, kernel, mem)?;
         if let Some(fence) = next.get() {
             self.fence = fence;
             Ok(true)
@@ -484,18 +484,19 @@ impl VideoWait {
 impl PendingVideo {
     fn publish(
         &self,
-        session: &VideoSession,
+        session: &mut VideoSession,
         effects: Effects,
         kernel: &mut KernelState,
         mem: &mut dyn GuestMemoryAccess,
     ) -> Result<(), ResultCode> {
         for write in effects.writes {
-            mem.write_bytes(
+            let res = mem.write_bytes(
                 GuestVAddr::new(write.address),
                 WriterId::HleService(0),
                 &write.bytes,
-            )
-            .map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
+            );
+            session.recycle_output_buffer(write.bytes);
+            res.map_err(|_| ResultCode::KERNEL_INVALID_ADDRESS)?;
         }
         if effects.syncpoint_increments != 0 {
             self.nv

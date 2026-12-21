@@ -7767,6 +7767,17 @@ fn write_rt_readback_with_swizzled_mut_gob_swap(
     turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
+    write_rt_readback_slice_gob_swap(rt, 0, native_pixels, pre_read_swizzled, turing_gob_swap, bus)
+}
+
+fn write_rt_readback_slice_gob_swap(
+    rt: &Maxwell3dRenderTarget,
+    origin_z: u32,
+    native_pixels: &[u8],
+    pre_read_swizzled: Option<&mut Vec<u8>>,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
     let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
     let row_bytes = pixel_width
         .checked_mul(format.bytes_per_pixel())
@@ -7812,10 +7823,15 @@ fn write_rt_readback_with_swizzled_mut_gob_swap(
             block_height_log2,
             block_depth_log2,
         } => {
+            let bl_depth = if rt.is_volume || origin_z > 0 {
+                u32::from(rt.depth.max(1))
+            } else {
+                1
+            };
             let footprint = block_linear_footprint_bytes(
                 row_bytes,
                 rt.height,
-                1,
+                bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
@@ -7835,13 +7851,13 @@ fn write_rt_readback_with_swizzled_mut_gob_swap(
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
                     height: rt.height,
-                    depth: 1,
+                    depth: bl_depth,
                     block_height_log2,
                     block_depth_log2,
                 },
                 origin_x_bytes: 0,
                 origin_y: 0,
-                origin_z: 0,
+                origin_z,
                 extent_x_bytes: row_bytes,
                 num_lines: rt.height,
                 pitch_linear: row_bytes,
@@ -7871,6 +7887,16 @@ fn read_rt_pixels_from_bus_gob_swap(
     read_rt_pixels_with_swizzled_inner(rt, bus, None, turing_gob_swap).map(|(linear, _)| linear)
 }
 
+fn read_rt_pixels_slice_from_bus_gob_swap(
+    rt: &Maxwell3dRenderTarget,
+    origin_z: u32,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<Vec<u8>, GpuExecError> {
+    read_rt_pixels_with_swizzled_slice(rt, origin_z, bus, None, turing_gob_swap)
+        .map(|(linear, _)| linear)
+}
+
 /// Reads tightly-packed native target-format pixels from guest GPU RAM for `rt`, also returning
 /// the raw block-linear buffer when `rt.layout` is `BlockLinear` so writeback can avoid re-reading.
 pub fn read_rt_pixels_with_swizzled(
@@ -7882,6 +7908,16 @@ pub fn read_rt_pixels_with_swizzled(
 
 fn read_rt_pixels_with_swizzled_inner(
     rt: &Maxwell3dRenderTarget,
+    bus: &mut dyn GpuMemoryBus,
+    scratch: Option<&mut DrawScratchBuffers>,
+    turing_gob_swap: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), GpuExecError> {
+    read_rt_pixels_with_swizzled_slice(rt, 0, bus, scratch, turing_gob_swap)
+}
+
+fn read_rt_pixels_with_swizzled_slice(
+    rt: &Maxwell3dRenderTarget,
+    origin_z: u32,
     bus: &mut dyn GpuMemoryBus,
     mut scratch: Option<&mut DrawScratchBuffers>,
     turing_gob_swap: bool,
@@ -7931,10 +7967,15 @@ fn read_rt_pixels_with_swizzled_inner(
             block_height_log2,
             block_depth_log2,
         } => {
+            let bl_depth = if rt.is_volume || origin_z > 0 {
+                u32::from(rt.depth.max(1))
+            } else {
+                1
+            };
             let footprint = block_linear_footprint_bytes(
                 row_bytes,
                 rt.height,
-                1,
+                bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
@@ -7954,13 +7995,13 @@ fn read_rt_pixels_with_swizzled_inner(
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
                     height: rt.height,
-                    depth: 1,
+                    depth: bl_depth,
                     block_height_log2,
                     block_depth_log2,
                 },
                 origin_x_bytes: 0,
                 origin_y: 0,
-                origin_z: 0,
+                origin_z,
                 extent_x_bytes: row_bytes,
                 num_lines: rt.height,
                 pitch_linear: row_bytes,
@@ -8013,19 +8054,20 @@ fn read_zeta_raw_from_bus(
     read_zeta_raw_with_swizzled_gob_swap(zeta, bus, None, false).map(|(fmt, raw, _)| (fmt, raw))
 }
 
-fn read_zeta_raw_from_bus_gob_swap(
-    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
-    turing_gob_swap: bool,
-    bus: &mut dyn GpuMemoryBus,
-) -> Result<(MaxwellZetaFormat, Vec<u8>), GpuExecError> {
-    read_zeta_raw_with_swizzled_gob_swap(zeta, bus, None, turing_gob_swap)
-        .map(|(fmt, raw, _)| (fmt, raw))
-}
-
 type ZetaRawWithSwizzled = (MaxwellZetaFormat, Vec<u8>, Option<Vec<u8>>);
 
 fn read_zeta_raw_with_swizzled_gob_swap(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    bus: &mut dyn GpuMemoryBus,
+    scratch: Option<&mut DrawScratchBuffers>,
+    turing_gob_swap: bool,
+) -> Result<ZetaRawWithSwizzled, GpuExecError> {
+    read_zeta_raw_with_swizzled_slice(zeta, 0, bus, scratch, turing_gob_swap)
+}
+
+fn read_zeta_raw_with_swizzled_slice(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    origin_z: u32,
     bus: &mut dyn GpuMemoryBus,
     mut scratch: Option<&mut DrawScratchBuffers>,
     turing_gob_swap: bool,
@@ -8044,10 +8086,15 @@ fn read_zeta_raw_with_swizzled_gob_swap(
             block_height_log2,
             block_depth_log2,
         } => {
+            let bl_depth = if zeta.is_volume || origin_z > 0 {
+                u32::from(zeta.depth.max(1))
+            } else {
+                1
+            };
             let footprint = block_linear_footprint_bytes(
                 row_bytes,
                 zeta.height,
-                1,
+                bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
@@ -8067,13 +8114,13 @@ fn read_zeta_raw_with_swizzled_gob_swap(
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
                     height: zeta.height,
-                    depth: 1,
+                    depth: bl_depth,
                     block_height_log2,
                     block_depth_log2,
                 },
                 origin_x_bytes: 0,
                 origin_y: 0,
-                origin_z: 0,
+                origin_z,
                 extent_x_bytes: row_bytes,
                 num_lines: zeta.height,
                 pitch_linear: row_bytes,
@@ -8100,6 +8147,17 @@ fn write_zeta_raw_with_swizzled_gob_swap(
     turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<(), GpuExecError> {
+    write_zeta_raw_slice_gob_swap(zeta, 0, bytes, pre_read_swizzled, turing_gob_swap, bus)
+}
+
+fn write_zeta_raw_slice_gob_swap(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    origin_z: u32,
+    bytes: &[u8],
+    pre_read_swizzled: Option<&mut Vec<u8>>,
+    turing_gob_swap: bool,
+    bus: &mut dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
     let (_fmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
     if bytes.len() != total_usize {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zeta_size_mismatch"));
@@ -8110,10 +8168,15 @@ fn write_zeta_raw_with_swizzled_gob_swap(
             block_height_log2,
             block_depth_log2,
         } => {
+            let bl_depth = if zeta.is_volume || origin_z > 0 {
+                u32::from(zeta.depth.max(1))
+            } else {
+                1
+            };
             let footprint = block_linear_footprint_bytes(
                 row_bytes,
                 zeta.height,
-                1,
+                bl_depth,
                 block_height_log2,
                 block_depth_log2,
             )?;
@@ -8133,13 +8196,13 @@ fn write_zeta_raw_with_swizzled_gob_swap(
                 surface: BlockLinearSurfaceDesc {
                     width_bytes: row_bytes,
                     height: zeta.height,
-                    depth: 1,
+                    depth: bl_depth,
                     block_height_log2,
                     block_depth_log2,
                 },
                 origin_x_bytes: 0,
                 origin_y: 0,
-                origin_z: 0,
+                origin_z,
                 extent_x_bytes: row_bytes,
                 num_lines: zeta.height,
                 pitch_linear: row_bytes,
@@ -16263,6 +16326,8 @@ impl VkMaxwell3dSink {
                     width: surf.width,
                     height: surf.height,
                     depth: 1,
+                    layer_stride: 0,
+                    is_volume: false,
                     format: 0x0A,
                     layout,
                     enabled: true,
@@ -23386,15 +23451,17 @@ fn apply_zeta_clear_rect_ds(
     Ok(())
 }
 
-fn prepare_zeta_clear_raw(
+fn prepare_zeta_clear_raw_slice(
     zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    origin_z: u32,
     rect: Maxwell3dScissor,
     clear_depth: Option<f32>,
     clear_stencil: Option<u8>,
     turing_gob_swap: bool,
     bus: &mut dyn GpuMemoryBus,
 ) -> Result<Vec<u8>, GpuExecError> {
-    let (fmt, mut raw) = read_zeta_raw_from_bus_gob_swap(zeta, turing_gob_swap, bus)?;
+    let (fmt, mut raw, _) =
+        read_zeta_raw_with_swizzled_slice(zeta, origin_z, bus, None, turing_gob_swap)?;
     apply_zeta_clear_rect_ds(fmt, &mut raw, zeta.width, rect, clear_depth, clear_stencil)?;
     Ok(raw)
 }
@@ -26279,11 +26346,24 @@ impl VkMaxwell3dSink {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "exact clear handles depth-only, masked color, and combined RT+ZETA clear paths"
+        reason = "exact clear handles depth-only, masked color, volume slice, and combined RT+ZETA clear paths"
     )]
     fn exact_clear(
         &mut self,
         cmd: &Maxwell3dClearSnapshot,
+        bus: &mut dyn GpuMemoryBus,
+    ) -> Result<(), GpuExecError> {
+        self.exact_clear_slice(cmd, 0, bus)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exact clear handles depth-only, masked color, volume slice, and combined RT+ZETA clear paths"
+    )]
+    fn exact_clear_slice(
+        &mut self,
+        cmd: &Maxwell3dClearSnapshot,
+        origin_z: u32,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let req_mask = clear_color_mask(cmd);
@@ -26313,16 +26393,18 @@ impl VkMaxwell3dSink {
             ) else {
                 return Ok(());
             };
-            let raw = prepare_zeta_clear_raw(
+            let raw = prepare_zeta_clear_raw_slice(
                 &zeta,
+                origin_z,
                 rect,
                 clear_depth,
                 clear_stencil,
                 self.config.turing_gob_swap,
                 bus,
             )?;
-            return write_zeta_raw_with_swizzled_gob_swap(
+            return write_zeta_raw_slice_gob_swap(
                 &zeta,
+                origin_z,
                 &raw,
                 None,
                 self.config.turing_gob_swap,
@@ -26363,8 +26445,9 @@ impl VkMaxwell3dSink {
             let zeta = cmd
                 .zeta
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
-            let raw = prepare_zeta_clear_raw(
+            let raw = prepare_zeta_clear_raw_slice(
                 &zeta,
+                origin_z,
                 rect,
                 clear_depth,
                 clear_stencil,
@@ -26400,8 +26483,12 @@ impl VkMaxwell3dSink {
             {
                 self.send_clear(target, clear_color, None, None)?
             } else if all_channels {
-                let initial =
-                    read_rt_pixels_from_bus_gob_swap(&rt, self.config.turing_gob_swap, bus)?;
+                let initial = read_rt_pixels_slice_from_bus_gob_swap(
+                    &rt,
+                    origin_z,
+                    self.config.turing_gob_swap,
+                    bus,
+                )?;
                 self.send_clear(target, clear_color, Some(initial), Some(rect))?
             } else {
                 if !supports_partial_clear_format(format) {
@@ -26411,8 +26498,12 @@ impl VkMaxwell3dSink {
                 }
                 let bpp = usize::try_from(format.bytes_per_pixel())
                     .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_clear_rect"))?;
-                let existing =
-                    read_rt_pixels_from_bus_gob_swap(&rt, self.config.turing_gob_swap, bus)?;
+                let existing = read_rt_pixels_slice_from_bus_gob_swap(
+                    &rt,
+                    origin_z,
+                    self.config.turing_gob_swap,
+                    bus,
+                )?;
                 let cleared = self.send_clear(target, clear_color, None, None)?;
                 let clear_px = cleared
                     .get(..bpp)
@@ -26420,8 +26511,9 @@ impl VkMaxwell3dSink {
                 let mask = [cmd.clear_r, cmd.clear_g, cmd.clear_b, cmd.clear_a];
                 merge_masked_color_rect(&existing, format, clear_px, pixel_width, rect, mask)?
             };
-            write_rt_readback_with_swizzled_mut_gob_swap(
+            write_rt_readback_slice_gob_swap(
                 &rt,
+                origin_z,
                 &native_pixels,
                 None,
                 self.config.turing_gob_swap,
@@ -26429,8 +26521,9 @@ impl VkMaxwell3dSink {
             )?;
         }
         if let Some((zeta, raw)) = ds_clear {
-            write_zeta_raw_with_swizzled_gob_swap(
+            write_zeta_raw_slice_gob_swap(
                 &zeta,
+                origin_z,
                 &raw,
                 None,
                 self.config.turing_gob_swap,
@@ -29639,6 +29732,100 @@ impl VkMaxwell3dSink {
     }
 }
 
+fn slice_rt_for_clear_layer(
+    rt: &Maxwell3dRenderTarget,
+    layer: u16,
+) -> Result<Option<Maxwell3dRenderTarget>, GpuExecError> {
+    if layer >= rt.depth.max(1) {
+        return Ok(None);
+    }
+    let (pixel_width, format) = rt_pixel_width_and_format(rt)?;
+    let row_bytes = pixel_width
+        .checked_mul(format.bytes_per_pixel())
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let slice_footprint = match rt.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::from(rt.width)
+            .checked_mul(u64::from(rt.height))
+            .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            rt.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let stride = if rt.layer_stride > 0 {
+        u64::from(rt.layer_stride)
+    } else {
+        slice_footprint
+    };
+    let slice_va = u64::from(layer)
+        .checked_mul(stride)
+        .and_then(|off| rt.address.get().checked_add(off))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    let slice_addr = GpuVAddr::new(slice_va);
+    let range = viberden_gpu_core::GpuVAddrRange::new(slice_addr, ByteLen::new(slice_footprint.max(1)))
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+    Ok(Some(Maxwell3dRenderTarget {
+        address: slice_addr,
+        depth: 1,
+        layer_stride: 0,
+        is_volume: false,
+        range,
+        ..*rt
+    }))
+}
+
+fn slice_zeta_for_clear_layer(
+    zeta: &viberden_gpu_core::Maxwell3dZetaTarget,
+    layer: u16,
+) -> Result<Option<viberden_gpu_core::Maxwell3dZetaTarget>, GpuExecError> {
+    if layer >= zeta.depth.max(1) {
+        return Ok(None);
+    }
+    let (_zfmt, row_bytes, total_usize) = validate_zeta_surface(zeta)?;
+    let slice_footprint = match zeta.layout {
+        Maxwell3dSurfaceLayout::Linear => u64::try_from(total_usize)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?,
+        Maxwell3dSurfaceLayout::BlockLinear {
+            block_height_log2,
+            block_depth_log2,
+        } => block_linear_footprint_bytes(
+            row_bytes,
+            zeta.height,
+            1,
+            block_height_log2,
+            block_depth_log2,
+        )?
+        .get(),
+    };
+    let stride = if zeta.layer_stride > 0 {
+        u64::from(zeta.layer_stride)
+    } else {
+        slice_footprint
+    };
+    let slice_va = u64::from(layer)
+        .checked_mul(stride)
+        .and_then(|off| zeta.address.get().checked_add(off))
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
+    let slice_addr = GpuVAddr::new(slice_va);
+    let range = viberden_gpu_core::GpuVAddrRange::new(slice_addr, ByteLen::new(slice_footprint.max(1)))
+        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_zeta_size_overflow"))?;
+    Ok(Some(viberden_gpu_core::Maxwell3dZetaTarget {
+        address: slice_addr,
+        depth: 1,
+        layer_stride: 0,
+        is_volume: false,
+        range,
+        ..*zeta
+    }))
+}
+
 impl Maxwell3dDrawSink for VkMaxwell3dSink {
     fn clear(
         &mut self,
@@ -29646,16 +29833,100 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         self.step_rdc_capture();
-        if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS || cmd.layer != 0 {
+        if usize::from(cmd.rt_index) >= MAX_COLOR_ATTACHMENTS {
             return Err(GpuExecError::UnsupportedOp {
                 op: "maxwell3d_clear_unsupported_mode",
             });
         }
-        let cmd = &clear_without_missing_aspects(cmd)?;
-        if self.config.residency_mode != GpuResidencyMode::Exact {
-            return self.resident_clear(cmd, bus);
+        let mut cmd = clear_without_missing_aspects(cmd)?;
+        let req_mask = clear_color_mask(&cmd);
+        let any_color = req_mask != 0;
+        let any_ds = cmd.clear_z || cmd.clear_s;
+        if !any_color && !any_ds {
+            return Ok(());
         }
-        self.exact_clear(cmd, bus)
+        let color_is_volume = any_color
+            && cmd
+                .rt
+                .is_some_and(|rt| rt.is_volume && rt.depth > 1);
+        let ds_is_volume = any_ds
+            && cmd
+                .zeta
+                .is_some_and(|z| z.is_volume && z.depth > 1);
+        if color_is_volume || ds_is_volume {
+            if any_color && cmd.rt.is_some_and(|rt| cmd.layer >= rt.depth.max(1)) {
+                cmd.clear_r = false;
+                cmd.clear_g = false;
+                cmd.clear_b = false;
+                cmd.clear_a = false;
+            }
+            if any_ds && cmd.zeta.is_some_and(|z| cmd.layer >= z.depth.max(1)) {
+                cmd.clear_z = false;
+                cmd.clear_s = false;
+            }
+            if clear_color_mask(&cmd) == 0 && !cmd.clear_z && !cmd.clear_s {
+                return Ok(());
+            }
+            if self.config.residency_mode != GpuResidencyMode::Exact {
+                let mut phys = Vec::new();
+                if clear_color_mask(&cmd) != 0
+                    && let Some(rt) = cmd.rt
+                {
+                    let r = self
+                        .phys_range_cache
+                        .resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
+                    phys.extend_from_slice(&r);
+                }
+                if (cmd.clear_z || cmd.clear_s)
+                    && let Some(z) = cmd.zeta
+                {
+                    let r = self
+                        .phys_range_cache
+                        .resolve(z.range.gpu_va(), z.range.len(), bus)?;
+                    phys.extend_from_slice(&r);
+                }
+                if !phys.is_empty() {
+                    let _ = self.land_handle().land_overlapping_phys_ranges(&phys, bus)?;
+                }
+            }
+            return self.exact_clear_slice(&cmd, u32::from(cmd.layer), bus);
+        }
+        if cmd.layer != 0 {
+            if any_color {
+                let rt = cmd
+                    .rt
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_clear_missing_rt"))?;
+                match slice_rt_for_clear_layer(&rt, cmd.layer)? {
+                    Some(sliced_rt) => cmd.rt = Some(sliced_rt),
+                    None => {
+                        cmd.clear_r = false;
+                        cmd.clear_g = false;
+                        cmd.clear_b = false;
+                        cmd.clear_a = false;
+                    }
+                }
+            }
+            if any_ds {
+                let zeta = cmd
+                    .zeta
+                    .ok_or(GpuExecError::InvalidSurface("maxwell3d_missing_zeta"))?;
+                match slice_zeta_for_clear_layer(&zeta, cmd.layer)? {
+                    Some(sliced_zeta) => cmd.zeta = Some(sliced_zeta),
+                    None => {
+                        cmd.clear_z = false;
+                        cmd.clear_s = false;
+                    }
+                }
+            }
+            cmd.layer = 0;
+            if clear_color_mask(&cmd) == 0 && !cmd.clear_z && !cmd.clear_s {
+                return Ok(());
+            }
+        }
+        if self.config.residency_mode != GpuResidencyMode::Exact {
+            return self.resident_clear(&cmd, bus);
+        }
+        self.exact_clear(&cmd, bus)
     }
 
     fn barrier(&mut self, _method: u16) -> Result<(), GpuExecError> {

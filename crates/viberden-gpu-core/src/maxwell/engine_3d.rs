@@ -561,6 +561,10 @@ pub struct Maxwell3dRenderTarget {
     pub height: u32,
     /// Array/volume depth (`>= 1`).
     pub depth: u16,
+    /// Byte stride between array layers (`RT[i].ARRAY_PITCH * 4`, `0` if unset).
+    pub layer_stride: u32,
+    /// `true` when `TILE_MODE.dim_control == DefineDepthSize` or `RT[i].volume != 0` (3D volume).
+    pub is_volume: bool,
     /// Raw Maxwell `RenderTargetFormat` code.
     pub format: u32,
     /// Linear vs block-linear layout.
@@ -580,6 +584,10 @@ pub struct Maxwell3dZetaTarget {
     pub height: u32,
     /// Array depth (`>= 1`).
     pub depth: u16,
+    /// Byte stride between array layers (`ZETA.ARRAY_PITCH * 4`, `0` if unset).
+    pub layer_stride: u32,
+    /// `true` when `ZETA.TILE_MODE.dim_control == DefineDepthSize` (3D volume).
+    pub is_volume: bool,
     /// Raw Maxwell `DepthFormat` code.
     pub format: u32,
     /// Linear vs block-linear layout.
@@ -5385,9 +5393,24 @@ impl Maxwell3dEngine {
             },
         ))?;
         let tile_mode = self.regs.read(base.wrapping_add(5));
-        let depth = low_u16(self.regs.read(base.wrapping_add(6))).max(1);
-        let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, true)?;
+        let depth_reg = self.regs.read(base.wrapping_add(6));
+        let depth = low_u16(depth_reg).max(1);
+        let is_volume =
+            ((tile_mode.wrapping_shr(16) & 1) != 0) || ((depth_reg.wrapping_shr(16) & 1) != 0);
+        let layer_stride = self.regs.read(base.wrapping_add(7)).saturating_mul(4);
+        let (layout, byte_len) = if !is_volume && depth > 1 && layer_stride > 0 {
+            let (layout, slice_len) =
+                decode_surface_footprint(tile_mode, width, height, 1, bpp, true)?;
+            let total = u64::from(depth.saturating_sub(1))
+                .checked_mul(u64::from(layer_stride))
+                .and_then(|o| o.checked_add(slice_len.get()))
+                .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                    "rt array surface footprint overflow",
+                ))?;
+            (layout, ByteLen::new(total))
+        } else {
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, true)?
+        };
         let range = make_gpu_range("maxwell3d_rt", address, byte_len)?;
         Ok(Some(Maxwell3dRenderTarget {
             slot,
@@ -5395,6 +5418,8 @@ impl Maxwell3dEngine {
             width,
             height,
             depth,
+            layer_stride,
+            is_volume,
             format,
             layout,
             range,
@@ -5417,10 +5442,18 @@ impl Maxwell3dEngine {
         )?;
         let format = self.regs.read(base.wrapping_add(2));
         let tile_mode = self.regs.read(base.wrapping_add(3));
+        let layer_stride = self.regs.read(base.wrapping_add(4)).saturating_mul(4);
         let sz = maxwell3d_reg::ZETA_SIZE_BASE;
         let width = self.regs.read(sz);
         let height = self.regs.read(sz.wrapping_add(1));
-        let depth = low_u16(self.regs.read(sz.wrapping_add(2))).max(1);
+        let sz_depth_reg = self.regs.read(sz.wrapping_add(2));
+        let is_volume = (tile_mode.wrapping_shr(16) & 1) != 0;
+        let array_size_is_one = (sz_depth_reg.wrapping_shr(16) & 1) != 0;
+        let depth = if !is_volume && array_size_is_one {
+            1
+        } else {
+            low_u16(sz_depth_reg).max(1)
+        };
         if address.get() == 0 || format == 0 || width == 0 || height == 0 {
             return Ok(None);
         }
@@ -5430,14 +5463,27 @@ impl Maxwell3dEngine {
                 raw: format,
             },
         ))?;
-        let (layout, byte_len) =
-            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, false)?;
+        let (layout, byte_len) = if !is_volume && depth > 1 && layer_stride > 0 {
+            let (layout, slice_len) =
+                decode_surface_footprint(tile_mode, width, height, 1, bpp, false)?;
+            let total = u64::from(depth.saturating_sub(1))
+                .checked_mul(u64::from(layer_stride))
+                .and_then(|o| o.checked_add(slice_len.get()))
+                .ok_or(MaxwellFrontError::InvalidEngineConfig(
+                    "zeta array surface footprint overflow",
+                ))?;
+            (layout, ByteLen::new(total))
+        } else {
+            decode_surface_footprint(tile_mode, width, height, u32::from(depth), bpp, false)?
+        };
         let range = make_gpu_range("maxwell3d_zeta", address, byte_len)?;
         Ok(Some(Maxwell3dZetaTarget {
             address,
             width,
             height,
             depth,
+            layer_stride,
+            is_volume,
             format,
             layout,
             enabled,

@@ -451,4 +451,23 @@ mod tests {
         }
         assert_eq!(assets.font_file("Comic Sans", 400), None);
     }
+
+    #[test]
+    fn style_names_give_css_weights() {
+        let weights = [
+            "Thin",
+            "ExtraLight",
+            "Light",
+            "Regular",
+            "Medium",
+            "SemiBold",
+            "Bold",
+            "ExtraBold",
+            "Black",
+        ];
+        for (style, weight) in weights.into_iter().zip((100..=900).step_by(100)) {
+            assert_eq!(weight_of(style), Some(weight), "{style}");
+        }
+        assert_eq!(weight_of("Italic"), None);
+    }
 }

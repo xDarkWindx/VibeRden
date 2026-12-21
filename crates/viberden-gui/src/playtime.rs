@@ -185,4 +185,11 @@ mod tests {
             assert_eq!(format_play_time(seconds).as_deref(), text);
         }
     }
+
+    #[test]
+    fn an_unreadable_record_file_is_reported() {
+        let (times, problem) = PlayTimes::load(std::env::current_dir().unwrap());
+        assert!(times.games.is_empty());
+        assert!(problem.is_some_and(|p| p.starts_with("tempo de jogo")));
+    }
 }

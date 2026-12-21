@@ -139,3 +139,119 @@ fn run(mut cmd: Command, packages: &[String]) -> Vec<String> {
     }
     messages
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use viberden_theme::LibraryMetadata;
+
+    use super::*;
+    use crate::metadata::GameArtwork;
+
+    fn game(path: &Path, kind: GameKind) -> GameEntry {
+        GameEntry {
+            title: String::from("Game"),
+            title_id: None,
+            path: path.to_owned(),
+            kind,
+            size_bytes: 10,
+            metadata: LibraryMetadata::default(),
+            artwork: GameArtwork::default(),
+            update_path: None,
+            dlc_path: None,
+            platform: None,
+            version: None,
+        }
+    }
+
+    fn folder(tag: &str) -> PathBuf {
+        let name = format!("viberden-scan-{}-{tag}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_packages_the_index_does_not_know_are_missing() {
+        let root = folder("missing");
+        let (empty, problem) = PackageCache::load(root.clone());
+        assert_eq!(problem, None, "no index yet is not a problem");
+        assert!(empty.entries.is_empty());
+
+        let [known, changed, new, homebrew] =
+            ["known.nsp", "changed.xci", "new.nsp", "homebrew.nro"].map(|n| root.join(n));
+        let index = format!(
+            "10\t\t\t\t{}\n9\t\t\t\t{}\n",
+            known.display(),
+            changed.display()
+        );
+        fs::write(root.join(PackageIndexEntry::FILE_NAME), index).unwrap();
+        let (cache, problem) = PackageCache::load(root.clone());
+        assert_eq!(problem, None);
+        let games = [
+            game(&known, GameKind::Nsp),
+            game(&changed, GameKind::Xci),
+            game(&new, GameKind::Nsp),
+            game(&homebrew, GameKind::Nro),
+        ];
+        let expected = [&changed, &new].map(|p| p.to_str().unwrap().to_owned());
+        assert_eq!(cache.missing(&games), expected);
+
+        fs::remove_file(root.join(PackageIndexEntry::FILE_NAME)).unwrap();
+        fs::create_dir(root.join(PackageIndexEntry::FILE_NAME)).unwrap();
+        let (_, problem) = PackageCache::load(root.clone());
+        assert!(problem.is_some_and(|p| p.starts_with("cannot read")));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Runs a scan with a script in place of the CLI, one that gets the same list and arguments.
+    #[cfg(windows)]
+    fn scan(script: &str, tag: &str) -> Option<Vec<String>> {
+        let root = folder(tag);
+        let cli = root.join("cli.cmd");
+        fs::write(&cli, script).unwrap();
+        // The script never reads it; the scan only asks whether the file exists.
+        let keys = root.join("keys.txt");
+        fs::write(&keys, "").unwrap();
+        let cache = PackageCache::load(root.clone()).0;
+        let games = [game(Path::new("new.nsp"), GameKind::Nsp)];
+        let (tx, rx) = channel();
+        let mut scan = PackageScan::default();
+        let wake = move || {
+            let _ = tx.send(());
+        };
+        scan.start(&cli, None, &cache, &games, wake.clone());
+        assert!(scan.done.is_none(), "no key file");
+        scan.start(&cli, keys.to_str(), &cache, &[], wake.clone());
+        assert!(scan.done.is_none(), "nothing to read");
+        scan.start(&cli, keys.to_str(), &cache, &games, wake);
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let messages = scan.poll();
+        assert_eq!(scan.poll(), None, "a scan ends once");
+        let _ = fs::remove_dir_all(root);
+        messages
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_scan_passes_the_list_and_returns_what_the_cli_says() {
+        let messages = scan("@findstr .* 1>&2\r\n@echo %1 1>&2\r\n@exit /b 0\r\n", "ok");
+        let messages = messages.unwrap();
+        let lines: Vec<&str> = messages.iter().map(|m| m.trim()).collect();
+        assert_eq!(lines, ["new.nsp", "library-scan"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_scan_says_so() {
+        let messages = scan("@findstr .* >nul\r\n@exit /b 3\r\n", "failed").unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("package scan failed")),
+            "{messages:?}"
+        );
+    }
+}

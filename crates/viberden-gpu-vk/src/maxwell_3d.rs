@@ -823,6 +823,7 @@ impl Maxwell3dDeviceLimits {
             supports_dual_src_blend: self.dual_src_blend,
             supports_bindless_texture_heap: self.bindless_texture_heap,
             supports_fp32_denorm_flush: self.shader_fp32_denorm_flush,
+            supports_transform_feedback: false,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }
@@ -3100,7 +3101,7 @@ pub(crate) fn translate_config_for_rts(
     base: &TranslateConfig,
     target_formats: &[MaxwellRtFormat],
 ) -> TranslateConfig {
-    let mut cfg = *base;
+    let mut cfg = base.clone();
     for (idx, &fmt) in target_formats.iter().enumerate() {
         if let Some(slot) = cfg.color_output_types.get_mut(idx) {
             *slot = color_output_type_for_rt(fmt);
@@ -3519,7 +3520,7 @@ pub(crate) fn stage_translate_config(
     rast: RasterizerState,
     topology: Maxwell3dTopology,
 ) -> TranslateConfig {
-    let mut cfg = *base;
+    let mut cfg = base.clone();
     cfg.isa = rast.shader_isa;
     cfg.y_negate = rast.y_negate;
     cfg.unnormalized_tex_mask = match stage {
@@ -8964,7 +8965,7 @@ impl Maxwell3dVkSession {
                     return Err(e);
                 }
             };
-        let mut translate_config = config.translate_config;
+        let mut translate_config = config.translate_config.clone();
         translate_config.device_caps = device_limits.to_shader_device_caps();
         let pool = match PipelineCompilePool::new(
             dev.clone(),

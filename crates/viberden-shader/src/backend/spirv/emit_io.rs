@@ -2035,6 +2035,33 @@ pub(super) fn emit_store_attr_inst(
         push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
         return Ok(());
     }
+    if let VarKey::OutputGeneric(loc) = key
+        && b.xfb_has_generic(loc)
+    {
+        let slots = b.declare_output_generic_split(loc)?;
+        let slot = slots
+            .get(usize::try_from(comp).unwrap_or(4))
+            .copied()
+            .ok_or(ShaderError::InvalidSpirv {
+                word_offset: 0,
+                reason: "split generic output component out of range",
+            })?;
+        let src_id = lookup_val(value, val_map)?;
+        if slot.num_comps == 1 {
+            push_op(&mut b.body, OP_STORE, &[slot.var_id, src_id]);
+        } else {
+            let local_comp = comp.saturating_sub(u32::from(slot.first_comp));
+            let idx_id = b.const_u32(local_comp);
+            let ptr_id = b.alloc_id();
+            push_op(
+                &mut b.body,
+                OP_ACCESS_CHAIN,
+                &[b.ty_ptr_out_f32, ptr_id, slot.var_id, idx_id],
+            );
+            push_op(&mut b.body, OP_STORE, &[ptr_id, src_id]);
+        }
+        return Ok(());
+    }
     let var_id = b.declare_io_var(key)?;
     let src_id = lookup_val(value, val_map)?;
     let idx_id = b.const_u32(comp);
@@ -2489,7 +2516,7 @@ mod tests {
         }
         assert!(found_const_off);
 
-        let mut cfg_u0 = cfg_norm;
+        let mut cfg_u0 = cfg_norm.clone();
         cfg_u0.unnormalized_tex_mask = 1u128;
         let spv_u0 = emit_spirv_with_config(&sample_const, &cfg_u0.device_caps, &cfg_u0).unwrap();
         assert!(has_opcode(&spv_u0, OP_IMAGE_QUERY_SIZE_LOD));
@@ -2779,7 +2806,7 @@ mod tests {
             );
             p.emit(b, None, Inst::Return);
             collect_resources(&mut p, &mut budget).unwrap();
-            let mut cfg = cfg_norm;
+            let mut cfg = cfg_norm.clone();
             cfg.device_caps.supports_image_gather_extended = ext;
             emit_spirv_with_config(&p, &cfg.device_caps, &cfg)
         };

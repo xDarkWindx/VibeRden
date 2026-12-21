@@ -17,17 +17,17 @@ use crate::backend::spirv::ops::{
     BUILTIN_SAMPLE_MASK, BUILTIN_SUBGROUP_EQ_MASK, BUILTIN_SUBGROUP_GE_MASK,
     BUILTIN_SUBGROUP_GT_MASK, BUILTIN_SUBGROUP_LE_MASK, BUILTIN_SUBGROUP_LOCAL_INVOCATION_ID,
     BUILTIN_SUBGROUP_LT_MASK, BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER,
-    BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
-    DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
-    DEC_NON_UNIFORM, DEC_OFFSET, DEC_PATCH, EXEC_MODE_DENORM_FLUSH_TO_ZERO,
-    EXEC_MODE_DEPTH_REPLACING,
+    BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID,
+    DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK, DEC_BUILT_IN, DEC_COMPONENT, DEC_DESCRIPTOR_SET,
+    DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE, DEC_NON_UNIFORM, DEC_OFFSET, DEC_PATCH,
+    DEC_XFB_BUFFER, DEC_XFB_STRIDE, EXEC_MODE_DENORM_FLUSH_TO_ZERO, EXEC_MODE_DEPTH_REPLACING,
     EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY,
     EXEC_MODE_INPUT_POINTS, EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS,
     EXEC_MODE_ISOLINES, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
     EXEC_MODE_OUTPUT_LINE_STRIP, EXEC_MODE_OUTPUT_POINTS, EXEC_MODE_OUTPUT_TRIANGLE_STRIP,
     EXEC_MODE_OUTPUT_VERTICES, EXEC_MODE_POINT_MODE, EXEC_MODE_QUADS, EXEC_MODE_SPACING_EQUAL,
     EXEC_MODE_SPACING_FRACTIONAL_EVEN, EXEC_MODE_SPACING_FRACTIONAL_ODD, EXEC_MODE_TRIANGLES,
-    EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
+    EXEC_MODE_VERTEX_ORDER_CCW, EXEC_MODE_VERTEX_ORDER_CW, EXEC_MODE_XFB, GLSL_UMIN, OP_ACCESS_CHAIN, OP_BITCAST,
     OP_COMPOSITE_CONSTRUCT, OP_CONSTANT, OP_CONSTANT_COMPOSITE, OP_CONSTANT_FALSE,
     OP_CONSTANT_TRUE, OP_DECORATE, OP_EMIT_VERTEX, OP_END_PRIMITIVE, OP_ENTRY_POINT,
     OP_EXECUTION_MODE, OP_EXT_INST, OP_EXT_INST_IMPORT, OP_EXTENSION, OP_FSUB, OP_FUNCTION,
@@ -43,7 +43,8 @@ use crate::backend::spirv::validate::{SPIRV_MAGIC, SPIRV_VERSION_1_3};
 use crate::contract::{
     ColorOutputType, DeviceCaps, GeometryInputTopology, GeometryOutputTopology,
     MAX_COLOR_OUTPUT_TARGETS, ShaderError, ShaderStage, TessellationDomain, TessellationSpacing,
-    TessellationWinding, TranslateConfig, VertexInputType, cbuf_descriptor_binding,
+    TessellationWinding, TranslateConfig, VertexInputType, XfbConfig, XfbVarying,
+    cbuf_descriptor_binding,
 };
 use crate::header::PixelImap;
 use crate::ir::{
@@ -104,6 +105,15 @@ pub(super) enum VarKey {
 /// valid SPIR-V id (ids stay below the bound, far from `u32::MAX`).
 pub(super) const HEAP_TEX_PTR: u32 = u32::MAX;
 
+/// Per-component mapping for a generic output split into scalar/sub-vector SPIR-V variables
+/// to satisfy `OpExecutionMode Xfb` (`Location` + `Component` + `XfbBuffer`/`XfbStride`/`Offset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SplitOutputSlot {
+    pub(super) var_id: u32,
+    pub(super) first_comp: u8,
+    pub(super) num_comps: u8,
+}
+
 pub(super) struct SpirvBuilder<'a> {
     pub(super) stage: ShaderStage,
     pub(super) ir_program: &'a IrProgram,
@@ -135,6 +145,7 @@ pub(super) struct SpirvBuilder<'a> {
     pub(super) consts_i32: BTreeMap<i32, u32>,
     pub(super) consts_f32: BTreeMap<u32, u32>,
     pub(super) io_vars: BTreeMap<VarKey, u32>,
+    pub(super) split_output_generics: BTreeMap<u8, [SplitOutputSlot; 4]>,
     pub(super) interface_order: Vec<u32>,
     pub(super) cbuf_vars: BTreeMap<u32, (u32, u32)>,
     pub(super) tex2d_vars: BTreeMap<(Option<u32>, u32), (u32, TexTarget, u32)>,
@@ -193,6 +204,7 @@ impl<'a> SpirvBuilder<'a> {
             consts_i32: BTreeMap::new(),
             consts_f32: BTreeMap::new(),
             io_vars: BTreeMap::new(),
+            split_output_generics: BTreeMap::new(),
             interface_order: Vec::new(),
             cbuf_vars: BTreeMap::new(),
             tex2d_vars: BTreeMap::new(),
@@ -963,6 +975,16 @@ impl<'a> SpirvBuilder<'a> {
             storage,
             !is_output && self.stage == ShaderStage::Fragment,
         );
+        if is_output {
+            let attr_idx = match key {
+                VarKey::OutputLayer => Some(25_u8),
+                VarKey::OutputViewportIndex => Some(26_u8),
+                _ => None,
+            };
+            if let Some(v) = attr_idx.and_then(|a| self.active_xfb().and_then(|x| x.varying_at(a))) {
+                self.emit_xfb_decorations(id, v);
+            }
+        }
         Ok(())
     }
 
@@ -1002,6 +1024,9 @@ impl<'a> SpirvBuilder<'a> {
                     self.ty_ptr_out_f32
                 };
                 self.emit_builtin_var(id, BUILTIN_POINT_SIZE, ptr_ty, STORAGE_OUTPUT, false);
+                if let Some(v) = self.active_xfb().and_then(|x| x.varying_at(27)) {
+                    self.emit_xfb_decorations(id, v);
+                }
             }
             VarKey::InputPointCoord => {
                 let ptr_ty = self.ty_ptr_in_vec2_f32();
@@ -1146,6 +1171,138 @@ impl<'a> SpirvBuilder<'a> {
         Ok(())
     }
 
+    pub(super) fn active_xfb(&self) -> Option<&XfbConfig> {
+        if !matches!(
+            self.stage,
+            ShaderStage::Vertex | ShaderStage::TessEval | ShaderStage::Geometry
+        ) {
+            return None;
+        }
+        self.config
+            .xfb
+            .as_deref()
+            .filter(|x| !x.varyings.is_empty())
+    }
+
+    pub(super) fn xfb_has_generic(&self, loc: u8) -> bool {
+        self.active_xfb().is_some_and(|x| x.has_generic(loc))
+    }
+
+    fn emit_xfb_decorations(&mut self, var_id: u32, v: XfbVarying) {
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_XFB_BUFFER, u32::from(v.buffer)],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_XFB_STRIDE, u32::from(v.stride)],
+        );
+        push_op(
+            &mut self.annotations,
+            OP_DECORATE,
+            &[var_id, DEC_OFFSET, u32::from(v.offset)],
+        );
+    }
+
+    pub(super) fn declare_output_generic_split(
+        &mut self,
+        loc: u8,
+    ) -> Result<[SplitOutputSlot; 4], ShaderError> {
+        if let Some(&existing) = self.split_output_generics.get(&loc) {
+            return Ok(existing);
+        }
+        let base_attr = 32_u8.saturating_add(loc.saturating_mul(4));
+        let mut xfb_comps: [Option<XfbVarying>; 4] = [None; 4];
+        if let Some(xfb) = self.active_xfb() {
+            for c in 0_u8..4 {
+                if let Some(slot) = xfb_comps.get_mut(usize::from(c)) {
+                    *slot = xfb.varying_at(base_attr.saturating_add(c));
+                }
+            }
+        }
+        let mut slots = [SplitOutputSlot {
+            var_id: 0,
+            first_comp: 0,
+            num_comps: 0,
+        }; 4];
+        let mut elem: u8 = 0;
+        while elem < 4 {
+            let xfb_v = xfb_comps.get(usize::from(elem)).copied().flatten();
+            let num_comps: u8 = if let Some(v) = xfb_v {
+                let rem = 4_u8.saturating_sub(elem);
+                if v.components == 0 || v.components > rem {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "Xfb generic varying component range exceeds vec4 boundary",
+                    });
+                }
+                v.components
+            } else {
+                let mut next_c = 4_u8;
+                let mut probe = elem.saturating_add(1);
+                while probe < 4 {
+                    if xfb_comps
+                        .get(usize::from(probe))
+                        .copied()
+                        .flatten()
+                        .is_some()
+                    {
+                        next_c = probe;
+                        break;
+                    }
+                    probe = probe.saturating_add(1);
+                }
+                next_c.saturating_sub(elem)
+            };
+            let var_id = self.alloc_id();
+            let elem_ty = if num_comps == 1 {
+                self.ty_f32
+            } else {
+                self.ty_vec_f32(u32::from(num_comps))
+            };
+            let ptr_ty = self.intern_type(SpvTypeKey::Pointer {
+                storage: STORAGE_OUTPUT,
+                pointee: elem_ty,
+            });
+            push_op(
+                &mut self.annotations,
+                OP_DECORATE,
+                &[var_id, DEC_LOCATION, u32::from(loc)],
+            );
+            if elem > 0 {
+                push_op(
+                    &mut self.annotations,
+                    OP_DECORATE,
+                    &[var_id, DEC_COMPONENT, u32::from(elem)],
+                );
+            }
+            if let Some(v) = xfb_v {
+                self.emit_xfb_decorations(var_id, v);
+            }
+            push_op(
+                &mut self.types_consts_vars,
+                OP_VARIABLE,
+                &[ptr_ty, var_id, STORAGE_OUTPUT],
+            );
+            self.interface_order.push(var_id);
+            let slot_info = SplitOutputSlot {
+                var_id,
+                first_comp: elem,
+                num_comps,
+            };
+            for c in elem..elem.saturating_add(num_comps) {
+                if let Some(dst) = slots.get_mut(usize::from(c)) {
+                    *dst = slot_info;
+                }
+            }
+            elem = elem.saturating_add(num_comps);
+        }
+        self.split_output_generics.insert(loc, slots);
+        Ok(slots)
+    }
+
     pub(super) fn declare_io_var(&mut self, key: VarKey) -> Result<u32, ShaderError> {
         if let Some(&id) = self.io_vars.get(&key) {
             return Ok(id);
@@ -1166,6 +1323,9 @@ impl<'a> SpirvBuilder<'a> {
             VarKey::OutputPosition => {
                 let ptr_ty = self.ty_ptr_out_per_vertex_or_vec4()?;
                 self.emit_builtin_var(id, BUILTIN_POSITION, ptr_ty, STORAGE_OUTPUT, false);
+                if let Some(v) = self.active_xfb().and_then(|x| x.varying_at(28)) {
+                    self.emit_xfb_decorations(id, v);
+                }
             }
             VarKey::InputInvocationId
             | VarKey::InputTessCoord
@@ -2236,6 +2396,9 @@ fn emit_stage_execution_modes(
         }
         _ => {}
     }
+    if b.capabilities.contains(SpvCapabilities::TRANSFORM_FEEDBACK) {
+        push_op(words, OP_EXECUTION_MODE, &[main_fn_id, EXEC_MODE_XFB]);
+    }
     if b.ir_program.fp32_denorm_flush {
         push_op(
             words,
@@ -2331,6 +2494,7 @@ struct DeclaredResources {
     fixed_ps_var: Option<u32>,
     clip_init: Option<(u32, u32)>,
     vs_vec4_output_defaults: Vec<u32>,
+    vs_split_output_defaults: Vec<SplitOutputSlot>,
     frag_depth_vars: Option<(u32, u32)>,
     early_fragment_tests: bool,
 }
@@ -2351,17 +2515,67 @@ fn declare_program_resources(
     // Vertex outputs the guest never stores read as (0, 0, 0, 1) on hardware, so a VS that writes
     // only `Position.xy` still rasterizes with `w = 1` (FE NX2 fullscreen composite).
     let mut vs_vec4_output_defaults = Vec::new();
+    let mut vs_split_output_defaults: Vec<SplitOutputSlot> = Vec::new();
     for &attr in &program.resources.output_attrs {
         let (key, _) = output_var_key(program.stage, attr).ok_or(ShaderError::InvalidSpirv {
             word_offset: 0,
             reason: "invalid output attribute for stage",
         })?;
+        if let VarKey::OutputGeneric(loc) = key
+            && b.xfb_has_generic(loc)
+        {
+            let slots = b.declare_output_generic_split(loc)?;
+            if b.stage == ShaderStage::Vertex {
+                for slot in slots {
+                    if !vs_split_output_defaults.contains(&slot) {
+                        vs_split_output_defaults.push(slot);
+                    }
+                }
+            }
+            continue;
+        }
         let var = b.declare_io_var(key)?;
         if b.stage == ShaderStage::Vertex
             && matches!(key, VarKey::OutputPosition | VarKey::OutputGeneric(_))
             && !vs_vec4_output_defaults.contains(&var)
         {
             vs_vec4_output_defaults.push(var);
+        }
+    }
+    if let Some(xfb_attrs) = b
+        .active_xfb()
+        .map(|x| x.varyings.iter().map(|&(a, _)| a).collect::<Vec<_>>())
+    {
+        for attr_idx in xfb_attrs {
+            match attr_idx {
+                32..=159 => {
+                    let loc = attr_idx.saturating_sub(32) >> 2;
+                    let slots = b.declare_output_generic_split(loc)?;
+                    if b.stage == ShaderStage::Vertex {
+                        for slot in slots {
+                            if !vs_split_output_defaults.contains(&slot) {
+                                vs_split_output_defaults.push(slot);
+                            }
+                        }
+                    }
+                }
+                28 => {
+                    let var = b.declare_io_var(VarKey::OutputPosition)?;
+                    if b.stage == ShaderStage::Vertex && !vs_vec4_output_defaults.contains(&var) {
+                        vs_vec4_output_defaults.push(var);
+                    }
+                }
+                27 => {
+                    let _ = b.declare_io_var(VarKey::OutputPointSize)?;
+                }
+                25 => {
+                    let _ = b.declare_io_var(VarKey::OutputLayer)?;
+                }
+                26 => {
+                    let _ = b.declare_io_var(VarKey::OutputViewportIndex)?;
+                }
+                _ => {}
+            }
         }
     }
     let fixed_ps_var = if fixed_ps.is_some() {
@@ -2425,6 +2639,7 @@ fn declare_program_resources(
         fixed_ps_var,
         clip_init,
         vs_vec4_output_defaults,
+        vs_split_output_defaults,
         frag_depth_vars,
         early_fragment_tests,
     })
@@ -2507,6 +2722,119 @@ fn validate_stage_metadata(
             detail: "dual_source_blend requires DeviceCaps::supports_dual_src_blend",
         });
     }
+    if let Some(xfb) = b.active_xfb() {
+        if !b.device_caps.supports_transform_feedback {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: 0,
+                detail: "transform feedback requires DeviceCaps::supports_transform_feedback",
+            });
+        }
+        let mut strides: [Option<u16>; 4] = [None; 4];
+        let mut generic_comp_masks = [0_u8; 32];
+        let mut buf_ranges: [Vec<(u32, u32)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for &(attr, v) in &xfb.varyings {
+            if v.buffer >= 4 {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "transform feedback buffer index out of range",
+                });
+            }
+            if v.stream != 0 {
+                return Err(ShaderError::UnsupportedFeature {
+                    offset: 0,
+                    detail: "non-zero transform feedback stream requires GeometryStreams",
+                });
+            }
+            if v.components == 0
+                || v.components > 4
+                || v.stride == 0
+                || !v.stride.is_multiple_of(4)
+                || !v.offset.is_multiple_of(4)
+            {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "invalid transform feedback varying stride, offset, or component count",
+                });
+            }
+            let byte_size = u32::from(v.components).wrapping_mul(4);
+            let end_off = u32::from(v.offset).saturating_add(byte_size);
+            if end_off > u32::from(v.stride) {
+                return Err(ShaderError::InvalidSpirv {
+                    word_offset: 0,
+                    reason: "transform feedback varying extends past buffer stride",
+                });
+            }
+            let buf_idx = usize::from(v.buffer);
+            if let Some(stride_slot) = strides.get_mut(buf_idx) {
+                if let Some(prev) = *stride_slot {
+                    if prev != v.stride {
+                        return Err(ShaderError::InvalidSpirv {
+                            word_offset: 0,
+                            reason: "inconsistent XfbStride across varyings targeting the same buffer",
+                        });
+                    }
+                } else {
+                    *stride_slot = Some(v.stride);
+                }
+            }
+            if let Some(ranges) = buf_ranges.get_mut(buf_idx) {
+                let start = u32::from(v.offset);
+                if ranges.iter().any(|&(s, e)| start < e && s < end_off) {
+                    return Err(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "overlapping transform feedback varying offsets in buffer",
+                    });
+                }
+                ranges.push((start, end_off));
+            }
+            match attr {
+                32..=159 => {
+                    let rel = attr.saturating_sub(32);
+                    let loc = usize::from(rel >> 2);
+                    let comp = rel & 3;
+                    if comp.saturating_add(v.components) > 4 {
+                        return Err(ShaderError::InvalidSpirv {
+                            word_offset: 0,
+                            reason: "transform feedback generic varying crosses vec4 slot boundary",
+                        });
+                    }
+                    let bits = ((1_u8 << v.components).wrapping_sub(1)) << comp;
+                    if let Some(mask) = generic_comp_masks.get_mut(loc) {
+                        if (*mask & bits) != 0 {
+                            return Err(ShaderError::InvalidSpirv {
+                                word_offset: 0,
+                                reason: "duplicate transform feedback generic component capture",
+                            });
+                        }
+                        *mask |= bits;
+                    }
+                }
+                28 => {
+                    if v.components != 4 {
+                        return Err(ShaderError::UnsupportedFeature {
+                            offset: 0,
+                            detail: "partial Position transform feedback capture not supported",
+                        });
+                    }
+                }
+                25..=27 => {
+                    if v.components != 1 {
+                        return Err(ShaderError::InvalidSpirv {
+                            word_offset: 0,
+                            reason: "scalar builtin transform feedback varying must have 1 component",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(ShaderError::UnsupportedFeature {
+                        offset: 0,
+                        detail: "unsupported transform feedback output attribute index",
+                    });
+                }
+            }
+        }
+        b.capabilities.enable(SpvCapabilities::TRANSFORM_FEEDBACK);
+    }
     Ok(())
 }
 
@@ -2545,6 +2873,7 @@ pub fn emit_spirv_with_config(
         fixed_ps_var,
         clip_init,
         vs_vec4_output_defaults,
+        vs_split_output_defaults,
         frag_depth_vars,
         early_fragment_tests,
     } = declare_program_resources(&mut b, program, fixed_ps, quantize_frag_depth)?;
@@ -2617,13 +2946,30 @@ pub fn emit_spirv_with_config(
                 let c = b.const_f32(bits);
                 push_op(&mut b.body, OP_STORE, &[ps_var, c]);
             }
-            if !vs_vec4_output_defaults.is_empty() {
+            if !vs_vec4_output_defaults.is_empty() || !vs_split_output_defaults.is_empty() {
                 let zero = b.const_f32(0.0_f32.to_bits());
                 let one = b.const_f32(1.0_f32.to_bits());
-                let ty = b.ty_vec4_f32;
-                let default_vec4 = b.const_composite(ty, &[zero, zero, zero, one]);
-                for &var in &vs_vec4_output_defaults {
-                    push_op(&mut b.body, OP_STORE, &[var, default_vec4]);
+                if !vs_vec4_output_defaults.is_empty() {
+                    let ty = b.ty_vec4_f32;
+                    let default_vec4 = b.const_composite(ty, &[zero, zero, zero, one]);
+                    for &var in &vs_vec4_output_defaults {
+                        push_op(&mut b.body, OP_STORE, &[var, default_vec4]);
+                    }
+                }
+                for slot in &vs_split_output_defaults {
+                    if slot.num_comps == 1 {
+                        let def = if slot.first_comp == 3 { one } else { zero };
+                        push_op(&mut b.body, OP_STORE, &[slot.var_id, def]);
+                    } else {
+                        let ty = b.ty_vec_f32(u32::from(slot.num_comps));
+                        let mut elems = Vec::with_capacity(usize::from(slot.num_comps));
+                        for i in 0..slot.num_comps {
+                            let c = slot.first_comp.saturating_add(i);
+                            elems.push(if c == 3 { one } else { zero });
+                        }
+                        let def_vec = b.const_composite(ty, &elems);
+                        push_op(&mut b.body, OP_STORE, &[slot.var_id, def_vec]);
+                    }
                 }
             }
             if let Some((clip_var, active_len)) = clip_init {
@@ -4382,7 +4728,7 @@ mod tests {
         collect_resources(&mut color_fs, &mut IrPassBudget::new(64)).unwrap();
 
         for bad_ty in [ColorOutputType::Uint, ColorOutputType::Sint] {
-            let mut cfg_bad = cfg_less;
+            let mut cfg_bad = cfg_less.clone();
             cfg_bad.color_output_types[0] = bad_ty;
             assert_eq!(
                 emit_spirv_with_config(&color_fs, &DeviceCaps::default(), &cfg_bad),
@@ -5145,5 +5491,188 @@ mod tests {
                 .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0x0080_0000))
         );
         assert_ne!(hw_res.cache_key, sw_res.cache_key);
+    }
+
+    #[test]
+    fn xfb_split_generic_outputs_emit_valid_spirv_and_distinct_cache_keys() {
+        use std::sync::Arc;
+
+        use crate::backend::spirv::ops::{
+            CAP_TRANSFORM_FEEDBACK, DEC_COMPONENT, DEC_LOCATION, DEC_OFFSET, DEC_XFB_BUFFER,
+            DEC_XFB_STRIDE, EXEC_MODE_XFB, OP_CAPABILITY, OP_DECORATE, OP_EXECUTION_MODE,
+        };
+        use crate::backend::spirv::validate::validate_spirv_structure;
+        use crate::contract::{DeviceCaps, ShaderStage, TranslateConfig, XfbConfig, XfbVarying};
+        use crate::ir::{AttrId, Inst, IrPassBudget, IrProgram, IrType, collect_resources};
+
+        // Vertex shader writing Generic(0).xyz, Generic(1).x, Generic(2).x (skinning XFB pattern, no Position).
+        let mut prog = IrProgram::new(ShaderStage::Vertex);
+        let blk = prog.new_block();
+        let v_x = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+        let v_y = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(2.0_f32.to_bits()));
+        let v_z = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(3.0_f32.to_bits()));
+        let v_n = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(4.0_f32.to_bits()));
+        let v_t = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(5.0_f32.to_bits()));
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(0, 0),
+                value: v_x,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(0, 1),
+                value: v_y,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(0, 2),
+                value: v_z,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(1, 0),
+                value: v_n,
+            },
+        );
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(2, 0),
+                value: v_t,
+            },
+        );
+        let _ = prog.emit(blk, None, Inst::Return);
+        collect_resources(&mut prog, &mut IrPassBudget::new(64)).unwrap();
+
+        let xfb = Arc::new(XfbConfig {
+            varyings: vec![
+                (
+                    32,
+                    XfbVarying {
+                        buffer: 0,
+                        stream: 0,
+                        components: 3,
+                        offset: 0,
+                        stride: 20,
+                    },
+                ),
+                (
+                    36,
+                    XfbVarying {
+                        buffer: 0,
+                        stream: 0,
+                        components: 1,
+                        offset: 12,
+                        stride: 20,
+                    },
+                ),
+                (
+                    40,
+                    XfbVarying {
+                        buffer: 0,
+                        stream: 0,
+                        components: 1,
+                        offset: 16,
+                        stride: 20,
+                    },
+                ),
+            ],
+        });
+
+        // Must fail closed when supports_transform_feedback == false.
+        let no_cap_cfg = TranslateConfig {
+            xfb: Some(Arc::clone(&xfb)),
+            ..TranslateConfig::default()
+        };
+        assert!(emit_spirv_with_config(&prog, &DeviceCaps::default(), &no_cap_cfg).is_err());
+
+        // Succeeds with supports_transform_feedback == true and emits exact Xfb decorations.
+        let caps = DeviceCaps {
+            supports_transform_feedback: true,
+            ..DeviceCaps::default()
+        };
+        let cfg = TranslateConfig {
+            device_caps: caps,
+            xfb: Some(Arc::clone(&xfb)),
+            ..TranslateConfig::default()
+        };
+        let spv = emit_spirv_with_config(&prog, &caps, &cfg).unwrap();
+        validate_spirv_structure(&spv).unwrap();
+        let insts = spv_insts(&spv);
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, w)| op == OP_CAPABILITY && w.first() == Some(&CAP_TRANSFORM_FEEDBACK))
+        );
+        assert!(
+            insts
+                .iter()
+                .any(|&(op, w)| op == OP_EXECUTION_MODE && w.get(1) == Some(&EXEC_MODE_XFB))
+        );
+        let xfb_offsets: Vec<u32> = insts
+            .iter()
+            .filter_map(|&(op, w)| {
+                if op == OP_DECORATE && w.get(1) == Some(&DEC_OFFSET) {
+                    w.get(2).copied()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(xfb_offsets, vec![0, 12, 16]);
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|&&(op, w)| op == OP_DECORATE && w.get(1) == Some(&DEC_XFB_BUFFER))
+                .count(),
+            3
+        );
+        assert_eq!(
+            insts
+                .iter()
+                .filter(|&&(op, w)| op == OP_DECORATE
+                    && w.get(1) == Some(&DEC_XFB_STRIDE)
+                    && w.get(2) == Some(&20))
+                .count(),
+            3
+        );
+        // Uncaptured trailing components of Location 0 (.w -> Component 3), Location 1 (.yzw -> Component 1),
+        // Location 2 (.yzw -> Component 1) must be decorated with Component.
+        assert!(insts.iter().any(|&(op, w)| {
+            op == OP_DECORATE && w.get(1) == Some(&DEC_COMPONENT) && w.get(2) == Some(&3)
+        }));
+        assert!(insts.iter().any(|&(op, w)| {
+            op == OP_DECORATE && w.get(1) == Some(&DEC_LOCATION) && w.get(2) == Some(&2)
+        }));
+
+        // Cache key differs between XFB-enabled and non-XFB configs.
+        let key_plain = crate::contract::ShaderCacheKey::compute_for_config(
+            &[1, 2, 3, 4],
+            ShaderStage::Vertex,
+            &[0; 80],
+            &TranslateConfig {
+                device_caps: caps,
+                ..TranslateConfig::default()
+            },
+        );
+        let key_xfb = crate::contract::ShaderCacheKey::compute_for_config(
+            &[1, 2, 3, 4],
+            ShaderStage::Vertex,
+            &[0; 80],
+            &cfg,
+        );
+        assert_ne!(key_plain, key_xfb);
     }
 }

@@ -4717,7 +4717,7 @@ fn build_compute_translate_config(
     qmd: &viberden_gpu_core::QmdDescriptor,
 ) -> TranslateConfig {
     let [cta_x, cta_y, cta_z] = qmd.cta_thread_dim;
-    let mut cfg = *base;
+    let mut cfg = base.clone();
     cfg.compute_local_size = [
         u32::from(cta_x).max(1),
         u32::from(cta_y).max(1),

@@ -1504,7 +1504,7 @@ mod tests {
             err_no_cap,
             ShaderError::UnsupportedFeature { detail, .. } if detail.contains("shaderBufferInt64Atomics")
         ));
-        let mut cfg_i64 = cfg;
+        let mut cfg_i64 = cfg.clone();
         cfg_i64.device_caps.supports_buffer_i64_atomics = true;
         let err_with_cap = lower_frag(&[ldc64_r0, atom_u64, EXIT], &cfg_i64).unwrap_err();
         assert!(matches!(

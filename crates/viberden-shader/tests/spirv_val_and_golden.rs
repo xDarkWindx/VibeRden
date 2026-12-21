@@ -4932,7 +4932,7 @@ fn spirv_val_validates_w25b_user_clip_enable() {
         translate_maxwell_to_spirv(&vs_stream, &cfg_no_cap),
         Err(viberden_shader::ShaderError::UnsupportedFeature { .. })
     ));
-    let mut cfg05 = cfg_no_cap;
+    let mut cfg05 = cfg_no_cap.clone();
     cfg05.device_caps.supports_shader_clip_distance = true;
     let res05 = translate_maxwell_to_spirv(&vs_stream, &cfg05).unwrap();
     assert_spirv_val_ok("w25b_user_clip_0x05", &res05.spirv);
@@ -5042,14 +5042,14 @@ fn spirv_val_validates_w25b_tessellation_tcs() {
 
     // Invalid output_vertices (0 when both SPH and config are 0, and 33) must fail closed.
     let bad_tcs_0 = build_stream(MaxwellHeader::synthetic_tess_control(0), &[enc_exit()]);
-    let mut tess_cfg_zero = tess_cfg;
+    let mut tess_cfg_zero = tess_cfg.clone();
     tess_cfg_zero.tessellation.output_vertices = 0;
     assert!(matches!(
         translate_maxwell_to_spirv(&bad_tcs_0, &tess_cfg_zero),
         Err(ShaderError::InvalidHeader { .. })
     ));
     // Fallback to config.tessellation.output_vertices when SPH count is 0.
-    let mut tess_cfg_4 = tess_cfg;
+    let mut tess_cfg_4 = tess_cfg.clone();
     tess_cfg_4.tessellation.output_vertices = 4;
     let tcs_fallback = translate_maxwell_to_spirv(&bad_tcs_0, &tess_cfg_4).unwrap();
     assert_spirv_val_ok("w25b_tcs_cfg_fallback_4", &tcs_fallback.spirv);
@@ -5157,7 +5157,7 @@ fn spirv_val_validates_w25b_tessellation_tes() {
             },
         ),
     ] {
-        let mut cfg = tess_cfg;
+        let mut cfg = tess_cfg.clone();
         cfg.tessellation = tess;
         let res = translate_maxwell_to_spirv(&eval_stream, &cfg).unwrap();
         assert_spirv_val_ok(name, &res.spirv);
@@ -5444,4 +5444,99 @@ fn maxwell_hw_fp32_denorm_flush_validates_with_spirv_val() {
     };
     let res = translate_maxwell_to_spirv(&stream, &hw_cfg).expect("hw fp32 ftz translate");
     assert_spirv_val_ok("maxwell_hw_fp32_denorm_flush", &res.spirv);
+}
+
+#[test]
+fn maxwell_xfb_split_generic_outputs_validate_with_spirv_val() {
+    use std::sync::Arc;
+    use viberden_shader::{
+        AttrId, Inst, IrPassBudget, IrProgram, IrType, XfbConfig, XfbVarying,
+        emit_spirv_with_config, ir::collect_resources,
+    };
+
+    let mut prog = IrProgram::new(ShaderStage::Vertex);
+    let blk = prog.new_block();
+    let v0 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(1.0_f32.to_bits()));
+    let v1 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(2.0_f32.to_bits()));
+    let v2 = prog.emit(blk, Some(IrType::F32), Inst::ConstF32(3.0_f32.to_bits()));
+    for (loc, comp, val) in [(0, 0, v0), (0, 1, v1), (0, 2, v2), (1, 0, v0), (2, 0, v1)] {
+        let _ = prog.emit(
+            blk,
+            None,
+            Inst::StoreAttr {
+                attr: AttrId::Generic(loc, comp),
+                value: val,
+            },
+        );
+    }
+    let _ = prog.emit(blk, None, Inst::Return);
+    collect_resources(&mut prog, &mut IrPassBudget::new(64)).unwrap();
+
+    let caps = DeviceCaps {
+        supports_transform_feedback: true,
+        ..DeviceCaps::default()
+    };
+    let xfb_skin = Arc::new(XfbConfig {
+        varyings: vec![
+            (
+                32,
+                XfbVarying {
+                    buffer: 0,
+                    stream: 0,
+                    components: 3,
+                    offset: 0,
+                    stride: 20,
+                },
+            ),
+            (
+                36,
+                XfbVarying {
+                    buffer: 0,
+                    stream: 0,
+                    components: 1,
+                    offset: 12,
+                    stride: 20,
+                },
+            ),
+            (
+                40,
+                XfbVarying {
+                    buffer: 0,
+                    stream: 0,
+                    components: 1,
+                    offset: 16,
+                    stride: 20,
+                },
+            ),
+        ],
+    });
+    let cfg_skin = TranslateConfig {
+        device_caps: caps,
+        xfb: Some(xfb_skin),
+        ..TranslateConfig::default()
+    };
+    let spv_skin = emit_spirv_with_config(&prog, &caps, &cfg_skin).expect("xfb skin emit");
+    assert_spirv_val_ok("maxwell_xfb_skinning_split_generics", &spv_skin);
+
+    // Unaligned component capture: Generic(0).yz (attr 33, components 2, Component 1).
+    let xfb_unaligned = Arc::new(XfbConfig {
+        varyings: vec![(
+            33,
+            XfbVarying {
+                buffer: 0,
+                stream: 0,
+                components: 2,
+                offset: 0,
+                stride: 8,
+            },
+        )],
+    });
+    let cfg_unaligned = TranslateConfig {
+        device_caps: caps,
+        xfb: Some(xfb_unaligned),
+        ..TranslateConfig::default()
+    };
+    let spv_unaligned =
+        emit_spirv_with_config(&prog, &caps, &cfg_unaligned).expect("xfb unaligned emit");
+    assert_spirv_val_ok("maxwell_xfb_unaligned_generic_yz", &spv_unaligned);
 }

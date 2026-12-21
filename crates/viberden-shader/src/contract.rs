@@ -1,6 +1,7 @@
 //! Core shader translation contracts, cache keys, capabilities, and error types (`docs/architecture.md` §8.3).
 
 use core::fmt;
+use std::sync::Arc;
 
 use viberden_policy::{PolicyId, PolicySet};
 
@@ -350,6 +351,9 @@ pub struct DeviceCaps {
     /// `OpCapability DenormFlushToZero` + `OpExecutionMode %main DenormFlushToZero 32` for
     /// pure-FTZ FP32 shaders instead of per-instruction software subnormal flush sequences.
     pub supports_fp32_denorm_flush: bool,
+    /// `VK_EXT_transform_feedback::transformFeedback`: gates `OpCapability TransformFeedback`
+    /// and `OpExecutionMode %main Xfb` output capture decorations.
+    pub supports_transform_feedback: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -381,6 +385,7 @@ impl Default for DeviceCaps {
             supports_dual_src_blend: false,
             supports_bindless_texture_heap: false,
             supports_fp32_denorm_flush: false,
+            supports_transform_feedback: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -467,6 +472,9 @@ impl DeviceCaps {
         }
         if self.supports_fp32_denorm_flush {
             bits = bits.wrapping_add(1 << 29);
+        }
+        if self.supports_transform_feedback {
+            bits = bits.wrapping_add(1 << 30);
         }
         bits
     }
@@ -816,12 +824,62 @@ impl VertexInputType {
     }
 }
 
+/// Single coalesced SPIR-V Transform Feedback (`Xfb`) output capture binding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct XfbVarying {
+    /// Target transform feedback buffer binding (`0..4`, `OpDecorate XfbBuffer`).
+    pub buffer: u8,
+    /// Output stream index (`0..4`; non-zero requires `GeometryStreams`).
+    pub stream: u8,
+    /// Number of consecutive 32-bit components captured (`1..=4`).
+    pub components: u8,
+    /// Byte offset within the captured output vertex (`OpDecorate Offset`).
+    pub offset: u16,
+    /// Captured output vertex stride in bytes (`OpDecorate XfbStride`).
+    pub stride: u16,
+}
+
+/// Transform feedback (stream-out) capture specification entering [`TranslateConfig`] and
+/// [`ShaderCacheKey`].
+///
+/// Entries are keyed by Maxwell attribute byte index (`byte_offset / 4`):
+/// - `25` = `Layer`, `26` = `ViewportIndex`, `27` = `PointSize`
+/// - `28` = `Position` (`components == 4`)
+/// - `32..=159` = `Generic(loc = (idx - 32) / 4, comp = (idx - 32) % 4)`
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+pub struct XfbConfig {
+    /// Sorted `(maxwell_attr_index, varying)` entries.
+    pub varyings: Vec<(u8, XfbVarying)>,
+}
+
+impl XfbConfig {
+    /// Returns the capture specification starting at Maxwell attribute index `attr`, if any.
+    #[must_use]
+    pub fn varying_at(&self, attr: u8) -> Option<XfbVarying> {
+        self.varyings
+            .iter()
+            .find(|&&(a, _)| a == attr)
+            .map(|&(_, v)| v)
+    }
+
+    /// Returns `true` iff any component of `Generic(loc, 0..4)` is captured by transform feedback.
+    #[must_use]
+    pub fn has_generic(&self, loc: u8) -> bool {
+        let base = 32_u16.wrapping_add(u16::from(loc).wrapping_mul(4));
+        let end = base.wrapping_add(4);
+        self.varyings.iter().any(|&(attr, _)| {
+            let a = u16::from(attr);
+            a >= base && a < end
+        })
+    }
+}
+
 /// Immutable per-translation configuration snapshot (`docs/architecture.md` §4.4, §8.3).
 #[expect(
     clippy::struct_excessive_bools,
     reason = "translation options mirror independent Maxwell fixed-function stage flags entering ShaderCacheKey"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranslateConfig {
     pub unknown_opcode_policy: ShaderUnknownOpcodePolicy,
     pub translate_policy_bits: u64,
@@ -900,6 +958,9 @@ pub struct TranslateConfig {
     /// Samplers share the texture header index (`linked_tsc`): a heap access takes its sampler from
     /// the TIC index instead of `handle >> 20`. Default `false`.
     pub linked_tsc: bool,
+    /// Optional transform feedback (`OpExecutionMode Xfb`) output capture layout for the last
+    /// pre-rasterization stage (`Vertex`, `TessEval`, or `Geometry`). Default `None`.
+    pub xfb: Option<Arc<XfbConfig>>,
 }
 
 impl Default for TranslateConfig {
@@ -934,6 +995,7 @@ impl Default for TranslateConfig {
             y_negate: false,
             isa: ShaderIsa::Maxwell,
             linked_tsc: false,
+            xfb: None,
         }
     }
 }
@@ -1254,6 +1316,25 @@ impl ShaderCacheKey {
             const ISA_TAG: u64 = 0x5644_4953_4131_0001;
             hasher.write_u64(ISA_TAG);
             hasher.write_u64(u64::from(config.isa.as_u8()));
+        }
+        if matches!(
+            stage,
+            ShaderStage::Vertex | ShaderStage::TessEval | ShaderStage::Geometry
+        ) && let Some(xfb) = config.xfb.as_deref()
+            && !xfb.varyings.is_empty()
+        {
+            const XFB_TAG: u64 = 0x5644_5846_4231_0001;
+            hasher.write_u64(XFB_TAG);
+            hasher.write_u64(u64::try_from(xfb.varyings.len()).unwrap_or(0));
+            for &(attr, v) in &xfb.varyings {
+                let packed = u64::from(attr)
+                    | (u64::from(v.buffer) << 8)
+                    | (u64::from(v.stream) << 16)
+                    | (u64::from(v.components) << 24)
+                    | (u64::from(v.offset) << 32)
+                    | (u64::from(v.stride) << 48);
+                hasher.write_u64(packed);
+            }
         }
         Self(hasher.finish())
     }
@@ -1580,6 +1661,7 @@ mod tests {
             supports_dual_src_blend: true,
             supports_bindless_texture_heap: false,
             supports_fp32_denorm_flush: false,
+            supports_transform_feedback: false,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };
@@ -1951,9 +2033,9 @@ mod tests {
         let code = [0x42u8; 32];
         let hdr = [0x11u8; 80];
         let cfg_float = TranslateConfig::default();
-        let mut cfg_unsigned = cfg_float;
+        let mut cfg_unsigned = cfg_float.clone();
         cfg_unsigned.color_output_types[0] = ColorOutputType::Uint;
-        let mut cfg_signed = cfg_float;
+        let mut cfg_signed = cfg_float.clone();
         cfg_signed.color_output_types[0] = ColorOutputType::Sint;
 
         // Fragment stage keys MUST differ across Float / Uint / Sint.
@@ -1978,11 +2060,11 @@ mod tests {
         assert_eq!(vert_float, vert_signed);
 
         // Vertex stage keys MUST differ across fixed_state_point_size values; Fragment invariant.
-        let mut cfg_ps0 = cfg_float;
+        let mut cfg_ps0 = cfg_float.clone();
         cfg_ps0.fixed_state_point_size = Some(0);
-        let mut cfg_ps1 = cfg_float;
+        let mut cfg_ps1 = cfg_float.clone();
         cfg_ps1.fixed_state_point_size = Some(1.0_f32.to_bits());
-        let mut cfg_ps8 = cfg_float;
+        let mut cfg_ps8 = cfg_float.clone();
         cfg_ps8.fixed_state_point_size = Some(8.0_f32.to_bits());
         let vert_ps0 =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_ps0);
@@ -2015,11 +2097,11 @@ mod tests {
         expected_default_frag.write_u64(0);
         assert_eq!(frag_float, ShaderCacheKey(expected_default_frag.finish()));
 
-        let mut cfg_inv = cfg_float;
+        let mut cfg_inv = cfg_float.clone();
         cfg_inv.invert_point_coord_y = true;
-        let mut cfg_q24 = cfg_float;
+        let mut cfg_q24 = cfg_float.clone();
         cfg_q24.quantize_frag_depth_unorm24 = true;
-        let mut cfg_both = cfg_float;
+        let mut cfg_both = cfg_float.clone();
         cfg_both.invert_point_coord_y = true;
         cfg_both.quantize_frag_depth_unorm24 = true;
 
@@ -2061,7 +2143,7 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Compute, &hdr, &cfg_float);
 
         // Fragment stage keys MUST differ across alpha_test funcs & refs (Always == None); Vertex invariant.
-        let mut cfg_at_always = cfg_float;
+        let mut cfg_at_always = cfg_float.clone();
         cfg_at_always.alpha_test = Some(AlphaTestConfig {
             func: AlphaTestFunc::Always,
             ref_bits: 0.5_f32.to_bits(),
@@ -2111,7 +2193,7 @@ mod tests {
                         invert_point_coord_y: inv,
                         quantize_frag_depth_unorm24: q24,
                         alpha_test: at,
-                        ..cfg_float
+                        ..cfg_float.clone()
                     };
                     let k = ShaderCacheKey::compute_for_config(
                         &code,
@@ -2141,21 +2223,21 @@ mod tests {
                 func: AlphaTestFunc::Never,
                 ref_bits: 0.25_f32.to_bits(),
             }),
-            ..cfg_float
+            ..cfg_float.clone()
         };
         let cfg_never_b = TranslateConfig {
             alpha_test: Some(AlphaTestConfig {
                 func: AlphaTestFunc::Never,
                 ref_bits: 0.75_f32.to_bits(),
             }),
-            ..cfg_float
+            ..cfg_float.clone()
         };
         assert_eq!(
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_never_a),
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_never_b)
         );
         // Non-Never ops MUST distinguish different ref_bits.
-        let mut cfg_at_ref2 = cfg_float;
+        let mut cfg_at_ref2 = cfg_float.clone();
         cfg_at_ref2.alpha_test = Some(AlphaTestConfig {
             func: AlphaTestFunc::Less,
             ref_bits: 0.75_f32.to_bits(),
@@ -2170,11 +2252,11 @@ mod tests {
         // keeping Vertex and Compute stages invariant.
         let cfg_ll_a = TranslateConfig {
             lower_left_frag_coord_height_bits: Some(480.0_f32.to_bits()),
-            ..cfg_float
+            ..cfg_float.clone()
         };
         let cfg_ll_b = TranslateConfig {
             lower_left_frag_coord_height_bits: Some(720.0_f32.to_bits()),
-            ..cfg_float
+            ..cfg_float.clone()
         };
         let k_ll_a =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ll_a);
@@ -2187,7 +2269,7 @@ mod tests {
         // LowerLeft height=Some(1) MUST NOT collide with invert_point_coord_y-only (frag_flags=1).
         let cfg_ll_one = TranslateConfig {
             lower_left_frag_coord_height_bits: Some(1),
-            ..cfg_float
+            ..cfg_float.clone()
         };
         let k_ll_one =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_ll_one);
@@ -2233,11 +2315,11 @@ mod tests {
             swiz_negy.packed(),
             u64::from(u32::from_le_bytes([0, 3, 4, 6]))
         );
-        let mut cfg_swiz = cfg_float;
+        let mut cfg_swiz = cfg_float.clone();
         cfg_swiz.viewport_swizzle = swiz_negy;
         let vert_swiz =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_swiz);
-        let mut cfg_swap = cfg_float;
+        let mut cfg_swap = cfg_float.clone();
         cfg_swap.viewport_swizzle = ViewportSwizzle::from_maxwell_raw(0x6402);
         let vert_swap =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_swap);
@@ -2247,7 +2329,7 @@ mod tests {
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_swiz),
             frag_float
         );
-        let mut cfg_depth = cfg_float;
+        let mut cfg_depth = cfg_float.clone();
         cfg_depth.convert_depth_mode_minus_one_to_one = true;
         let vert_depth =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Vertex, &hdr, &cfg_depth);
@@ -2261,11 +2343,11 @@ mod tests {
         assert_ne!(vert_depth, vert_both);
 
         // unnormalized_tex_mask low and high 64-bit halves both perturb the cache key.
-        let mut cfg_unnorm_lo = cfg_float;
+        let mut cfg_unnorm_lo = cfg_float.clone();
         cfg_unnorm_lo.unnormalized_tex_mask = 1u128 << 5;
         let k_lo =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_unnorm_lo);
-        let mut cfg_unnorm_hi = cfg_float;
+        let mut cfg_unnorm_hi = cfg_float.clone();
         cfg_unnorm_hi.unnormalized_tex_mask = 1u128 << 70;
         let k_hi =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &cfg_unnorm_hi);
@@ -2292,17 +2374,17 @@ mod tests {
         let base_key =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &base_cfg);
 
-        let mut clip_cfg = base_cfg;
+        let mut clip_cfg = base_cfg.clone();
         clip_cfg.device_caps.supports_shader_clip_distance = true;
         let clip_key =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &clip_cfg);
 
-        let mut geom_cfg = base_cfg;
+        let mut geom_cfg = base_cfg.clone();
         geom_cfg.device_caps.supports_geometry_shader = true;
         let geom_key =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &geom_cfg);
 
-        let mut mvp_cfg = base_cfg;
+        let mut mvp_cfg = base_cfg.clone();
         mvp_cfg.device_caps.supports_multi_viewport = true;
         let mvp_key =
             ShaderCacheKey::compute_for_config(&code, ShaderStage::Fragment, &hdr, &mvp_cfg);

@@ -17556,7 +17556,7 @@ impl VkMaxwell3dSink {
             ctx,
             "maxwell3d_vs_translate_failed",
             |base| {
-                let mut c = *base;
+                let mut c = base.clone();
                 c.isa = shader_isa;
                 if vs_is_last_geo {
                     c.viewport_swizzle =
@@ -17649,7 +17649,7 @@ impl VkMaxwell3dSink {
                 ctx,
                 err_op,
                 |base| {
-                    let mut c = *base;
+                    let mut c = base.clone();
                     c.isa = shader_isa;
                     c.linked_tsc = linked_tsc;
                     if stage == ShaderStage::Geometry {

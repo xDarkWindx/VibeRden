@@ -900,7 +900,7 @@ mod tests {
                 .flat_map(|b| b.insts.iter())
                 .any(|i| matches!(i.inst, Inst::BitAnd(_, _)))
         );
-        let mut cfg64 = cfg32;
+        let mut cfg64 = cfg32.clone();
         cfg64.device_caps.subgroup_size = 64;
         let ir_skew64 = lower_maxwell(&gs_hdr, &gs_skew, &cfg64).unwrap().program;
         assert!(

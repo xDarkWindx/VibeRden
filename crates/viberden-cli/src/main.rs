@@ -11,6 +11,7 @@ mod host_crash;
 mod host_romfs;
 pub(crate) mod host_sd_fs;
 mod inspect;
+mod library_scan;
 mod mods;
 mod nup_romfs;
 mod replay;
@@ -86,6 +87,10 @@ pub(crate) fn run_cli_with_config(
         }
         Ok(CliCommand::Inspect(inspect_args)) => {
             inspect::run_inspect(&inspect_args, out).map(|()| (String::new(), ExitCode::SUCCESS))
+        }
+        Ok(CliCommand::LibraryScan(scan_args)) => {
+            library_scan::run_library_scan(&scan_args, io::stdin().lock(), err)
+                .map(|()| (String::new(), ExitCode::SUCCESS))
         }
         Ok(CliCommand::ControlSchema) => {
             let mut s = viberden_control::wire::schema_json();

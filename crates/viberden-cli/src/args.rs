@@ -31,6 +31,7 @@ pub(crate) enum CliCommand {
     Replay(ReplayArgs),
     Run(Box<RunArgs>),
     Inspect(InspectArgs),
+    LibraryScan(LibraryScanArgs),
     ControlSchema,
     ShaderCompile(ShaderCompileArgs),
     ShaderSweep(ShaderSweepArgs),
@@ -267,6 +268,12 @@ pub(crate) struct RunArgs {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryScanArgs {
+    pub(crate) keys: PathBuf,
+    pub(crate) out_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InspectArgs {
     pub(crate) path: PathBuf,
     pub(crate) keys: Option<PathBuf>,
@@ -317,6 +324,7 @@ pub(crate) const fn usage() -> &'static str {
      [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
      [--record-trace <path.vrtrace>] [--record-from <frame>]\n  \
      viberden-cli inspect <file|dir> [--keys <prod.keys>] [--json]\n  \
+     viberden-cli library-scan --keys <prod.keys> --out <dir>   (package paths on stdin, one per line)\n  \
      viberden-cli control --schema\n  \
      viberden-cli shader compile <file> [--stage vertex|fragment] [--dump-ir] [--dump-spirv] [--validate]\n  \
      viberden-cli shader sweep <dir> --out <dir> [--compare <prev.json>]\n  \
@@ -599,9 +607,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--disable-mod" => log.disabled_mods.push(parse_mod_folder_name(&mut it)?),
-            "--gamepad" | "--gamepad-layout" | "--audio" | "--audio-device"
-            | "--audio-volume" | "--audio-mute" | "--frame-tcp" | "--present-hwnd"
-            | "--input-tcp" => {
+            "--gamepad" | "--gamepad-layout" | "--audio" | "--audio-device" | "--audio-volume"
+            | "--audio-mute" | "--frame-tcp" | "--present-hwnd" | "--input-tcp" => {
                 parse_run_io_transport_flag(arg, &mut it, &mut log, &mut gamepad_layout)?;
             }
             "--record-trace" => set_once(
@@ -1079,6 +1086,27 @@ fn parse_inspect_args(rest: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Inspect(InspectArgs { path, keys, json }))
 }
 
+fn parse_library_scan_args(rest: &[String]) -> Result<CliCommand, String> {
+    if let [only] = rest
+        && matches!(only.as_str(), "-h" | "--help")
+    {
+        return Ok(CliCommand::Help);
+    }
+    let (mut keys, mut out) = (None, None);
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--keys" => set_once(&mut keys, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            "--out" => set_once(&mut out, parse_path(next_arg(&mut it, arg)?, arg)?, arg)?,
+            other => return Err(format!("unexpected `library-scan` argument `{other}`")),
+        }
+    }
+    Ok(CliCommand::LibraryScan(LibraryScanArgs {
+        keys: keys.ok_or_else(|| String::from("missing required `--keys <prod.keys>`"))?,
+        out_dir: out.ok_or_else(|| String::from("missing required `--out <dir>`"))?,
+    }))
+}
+
 fn parse_control_args(rest: &[String]) -> Result<CliCommand, String> {
     match rest {
         [only] if matches!(only.as_str(), "-h" | "--help") => Ok(CliCommand::Help),
@@ -1106,6 +1134,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliCommand, String> {
         }
         "run" => return parse_run_args(rest),
         "inspect" => return parse_inspect_args(rest),
+        "library-scan" => return parse_library_scan_args(rest),
         "control" => return parse_control_args(rest),
         "shader" => return parse_shader_args(rest),
         "replay" => {}

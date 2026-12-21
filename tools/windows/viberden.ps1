@@ -591,12 +591,34 @@ function Invoke-CheckSingle {
     }
 }
 
+function Initialize-FfmpegEnv {
+    param([string]$RepoRoot)
+    if ($env:VIBERDEN_FFMPEG_DIR) {
+        return
+    }
+    $parentDir = Split-Path -Parent $RepoRoot
+    $candidates = @(
+        (Join-Path $parentDir 'Vibeden\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'),
+        (Join-Path $parentDir 'Vibeden-pai\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64')
+    )
+    foreach ($dir in $candidates) {
+        $avcodec = Join-Path (Join-Path $dir 'lib') 'avcodec.lib'
+        $header = Join-Path (Join-Path (Join-Path $dir 'include') 'libavcodec') 'avcodec.h'
+        if ((Test-Path -LiteralPath $avcodec -PathType Leaf) -and (Test-Path -LiteralPath $header -PathType Leaf)) {
+            $env:VIBERDEN_FFMPEG_DIR = $dir
+            Write-Ok ("Auto-detected VIBERDEN_FFMPEG_DIR={0}" -f $dir)
+            return
+        }
+    }
+}
+
 function Invoke-BuildCli {
     param(
         [string]$RepoRoot,
         [string]$RunDir,
         [switch]$UseDebug
     )
+    Initialize-FfmpegEnv -RepoRoot $RepoRoot
     $profileLabel = if ($UseDebug) { 'debug' } else { 'release' }
     Write-Section ("Controlled build: viberden-cli ({0})" -f $profileLabel)
     $binDir = Join-Path $RunDir ("bin-{0}" -f $profileLabel)
@@ -812,6 +834,7 @@ function Invoke-Gui {
     if ($PullFirst) {
         Invoke-Update -RepoRoot $RepoRoot
     }
+    Initialize-FfmpegEnv -RepoRoot $RepoRoot
     $profileLabel = if ($UseDebug) { 'debug' } else { 'release' }
     Write-Section ("Build & Launch GUI ({0})" -f $profileLabel)
     $buildArgs = New-Object System.Collections.Generic.List[string]

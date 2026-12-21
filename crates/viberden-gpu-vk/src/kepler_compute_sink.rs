@@ -883,6 +883,9 @@ pub(crate) struct ResidentStorageImagePromote {
 pub(crate) struct ComputeStorageImageReq {
     pub(crate) binding: u32,
     pub(crate) target: TexTarget,
+    /// True for `StorageImageDim::Buffer1D` (`OpTypeImage ... Dim=Buffer`, bound as
+    /// `VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER` via `VkBufferView`).
+    pub(crate) is_texel_buffer: bool,
     pub(crate) vk_format: vk::Format,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -1107,17 +1110,6 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     let mut ranges: Vec<(GpuVAddrRange, bool)> = Vec::with_capacity(bindings.len());
 
     for img in bindings {
-        if img.dim == StorageImageDim::Buffer1D {
-            if let Some(slot) = last_err.as_deref_mut() {
-                *slot = Some(format!(
-                    "kepler_compute_storage_image_dim: unsupported Buffer1D storage image binding={}",
-                    img.binding
-                ));
-            }
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_dim",
-            });
-        }
         let cb_slot = img.handle.cbuf_binding.unwrap_or(snapshot.bindless_cb_slot);
         let handle_word = read_handle(img.handle.cbuf_byte_offset, |offset| {
             read_u32_from_cbufs(cbufs, cb_slot, offset)
@@ -1161,6 +1153,134 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             return Err(GpuExecError::UnsupportedOp {
                 op: "kepler_compute_storage_image_format",
             });
+        }
+        if img.dim == StorageImageDim::Buffer1D {
+            if tic.header_version != TicHeaderVersion::OneDBuffer {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format!(
+                        "kepler_compute_unsupported_tic_view (Buffer1D): header_version={:?} texture_type={:?} binding={}",
+                        tic.header_version, tic.texture_type, img.binding
+                    ));
+                }
+                return Err(GpuExecError::UnsupportedOp {
+                    op: "kepler_compute_unsupported_tic_view",
+                });
+            }
+            if tic.address.get() == 0 {
+                reqs.push(make_null_compute_storage_image(img)?);
+                continue;
+            }
+            let vk_format = crate::maxwell_3d::map_tic_format_to_vk(
+                tic.format,
+                tic.component_types,
+                tic.srgb,
+            )
+            .map_err(|_| GpuExecError::UnsupportedOp {
+                op: "kepler_compute_storage_image_format",
+            })?;
+            let storage_vk_format = storage_image_linear_vk_format(vk_format);
+            let bpp = match validate_storage_image_format_compat_with_caps(
+                img.format,
+                storage_vk_format,
+                extended_formats_supported,
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    if let Some(slot) = last_err.as_deref_mut() {
+                        *slot = Some(format!(
+                            "{err:?}: Buffer1D shader_fmt={:?} vk_format={:?} (linear={:?}) tic_format=0x{:02x} binding={} extended_formats_supported={}",
+                            img.format,
+                            vk_format,
+                            storage_vk_format,
+                            tic.format.raw(),
+                            img.binding,
+                            extended_formats_supported,
+                        ));
+                    }
+                    return Err(err);
+                }
+            };
+            let width = tic.width.max(1);
+            let byte_len = usize::try_from(width)
+                .ok()
+                .and_then(|w| w.checked_mul(usize::try_from(bpp).ok()?))
+                .ok_or(GpuExecError::InvalidSurface(
+                    "kepler_compute_storage_image_overflow",
+                ))?;
+            check_surface_limit(byte_len)?;
+            let mut pixels = vec![0u8; byte_len];
+            let read_res = if tic.is_sparse {
+                bus.read_gpu_zero_unmapped(tic.address, &mut pixels)
+                    .map(|_| ())
+            } else {
+                bus.read_gpu(tic.address, &mut pixels)
+            };
+            if let Err(err) = read_res {
+                if let GpuExecError::UnmappedGpuVa { gpu_va, len } = err
+                    && let Some(slot) = last_err.as_deref_mut()
+                {
+                    *slot = Some(format_tic_unmapped_diagnostic(
+                        "storage_texel_buffer",
+                        img.binding,
+                        &tic,
+                        gpu_va,
+                        len,
+                    ));
+                }
+                return Err(err);
+            }
+            let byte_len_u64 = u64::try_from(byte_len).map_err(|_| {
+                GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+            })?;
+            let slice_range = GpuVAddrRange::new(tic.address, ByteLen::new(byte_len_u64.max(1)))
+                .map_err(|_| {
+                    GpuExecError::InvalidSurface("kepler_compute_storage_image_overflow")
+                })?;
+            ranges.push((slice_range, img.writable));
+            if let Some(orig) = origins.as_deref_mut() {
+                orig.push(ComputeRangeOrigin::StorageImage {
+                    binding: img.binding,
+                    tic_va: tic.address.get(),
+                    res_min_mip: 0,
+                    res_max_mip: 0,
+                    max_mip: 0,
+                    base_layer: 0,
+                    layer: 0,
+                    cbuf_slot: cb_slot,
+                    cbuf_off: img.handle.cbuf_byte_offset,
+                });
+            }
+            if img.writable {
+                writebacks.push(StorageImageWriteback {
+                    binding: img.binding,
+                    tic,
+                    guest_va: tic.address,
+                    layer_stride: byte_len_u64,
+                    slice_footprint: byte_len_u64,
+                    width,
+                    height: 1,
+                    depth: 1,
+                    array_layers: 1,
+                    bpp,
+                    block_height_log2: 0,
+                    block_depth_log2: 0,
+                });
+            }
+            reqs.push(ComputeStorageImageReq {
+                binding: img.binding,
+                target: TexTarget::Color1D,
+                is_texel_buffer: true,
+                vk_format: storage_vk_format,
+                width,
+                height: 1,
+                depth: 1,
+                array_layers: 1,
+                writable: img.writable,
+                pixels,
+                resident_surface: None,
+                promote: None,
+            });
+            continue;
         }
         // Storage images only address the single bound mip level `res_min_mip_level`; clamp
         // `res_max_mip_level` when decoding so unused higher mip levels are neither read nor
@@ -1261,6 +1381,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             reqs.push(ComputeStorageImageReq {
                 binding: img.binding,
                 target: layout.target,
+                is_texel_buffer: false,
                 vk_format: storage_vk_format,
                 width: layout.width,
                 height: layout.height,
@@ -1370,6 +1491,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
         reqs.push(ComputeStorageImageReq {
             binding: img.binding,
             target: layout.target,
+            is_texel_buffer: false,
             vk_format: storage_vk_format,
             width: layout.width,
             height: layout.height,
@@ -1391,17 +1513,13 @@ type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(Gpu
 fn make_null_compute_storage_image(
     img: &StorageImageBinding,
 ) -> Result<ComputeStorageImageReq, GpuExecError> {
-    let target = match img.dim {
-        StorageImageDim::Dim1D => TexTarget::Color1D,
-        StorageImageDim::Array1D => TexTarget::ColorArray1D,
-        StorageImageDim::Dim2D => TexTarget::Color2D,
-        StorageImageDim::Array2D => TexTarget::ColorArray2D,
-        StorageImageDim::Dim3D => TexTarget::Color3D,
-        StorageImageDim::Buffer1D => {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_storage_image_dim",
-            });
-        }
+    let (target, is_texel_buffer) = match img.dim {
+        StorageImageDim::Dim1D => (TexTarget::Color1D, false),
+        StorageImageDim::Array1D => (TexTarget::ColorArray1D, false),
+        StorageImageDim::Dim2D => (TexTarget::Color2D, false),
+        StorageImageDim::Array2D => (TexTarget::ColorArray2D, false),
+        StorageImageDim::Dim3D => (TexTarget::Color3D, false),
+        StorageImageDim::Buffer1D => (TexTarget::Color1D, true),
     };
     let (vk_format, bpp) = match img.format {
         StorageImageFormat::Unknown | StorageImageFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, 4),
@@ -1420,6 +1538,7 @@ fn make_null_compute_storage_image(
     Ok(ComputeStorageImageReq {
         binding: img.binding,
         target,
+        is_texel_buffer,
         vk_format,
         width: 1,
         height: 1,
@@ -2194,6 +2313,14 @@ pub(crate) fn write_storage_image_readback_to_bus_with_gob_swap(
         .ok_or(GpuExecError::InvalidSurface(
             "kepler_compute_storage_image_overflow",
         ))?;
+    if wb.tic.header_version == TicHeaderVersion::OneDBuffer {
+        let slice = pixels
+            .get(..row_bytes)
+            .ok_or(GpuExecError::InvalidSurface(
+                "kepler_compute_storage_image_oob",
+            ))?;
+        return bus.write_gpu(wb.guest_va, slice);
+    }
     if wb.tic.header_version == TicHeaderVersion::Pitch {
         let pitch = usize::try_from(wb.tic.pitch_bytes).unwrap_or(row_bytes);
         if pitch < row_bytes {
@@ -3315,12 +3442,81 @@ pub(crate) fn cmd_image_layout_barrier(
     }
 }
 
+pub(crate) struct TransientTexelBuffer {
+    pub(crate) binding: u32,
+    pub(crate) buffer: VkBufferEntry,
+    pub(crate) view: vk::BufferView,
+    pub(crate) byte_len: usize,
+    pub(crate) writable: bool,
+}
+
+impl TransientTexelBuffer {
+    pub(crate) fn create(
+        ctx: &VkHeadlessContext,
+        binding: u32,
+        vk_format: vk::Format,
+        pixels: &[u8],
+        writable: bool,
+    ) -> Result<Self, E> {
+        let byte_len = pixels.len();
+        let alloc_size = u64::try_from(byte_len.max(16)).unwrap_or(16);
+        let view_range = if byte_len == 0 {
+            vk::WHOLE_SIZE
+        } else {
+            u64::try_from(byte_len).unwrap_or(vk::WHOLE_SIZE)
+        };
+        let usage = vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER;
+        let buffer = if writable {
+            VkBufferEntry::create_readback(ctx, alloc_size, usage)?
+        } else {
+            VkBufferEntry::create(ctx, alloc_size, usage, HOST_VISIBLE_COHERENT, true)?
+        };
+        if let Err(err) = buffer.write_host(ctx, pixels) {
+            buffer.destroy(ctx);
+            return Err(err);
+        }
+        let (_, dev) = dev_handles(ctx)?;
+        let view_info = vk::BufferViewCreateInfo::default()
+            .buffer(buffer.buffer)
+            .format(vk_format)
+            .offset(0)
+            .range(view_range);
+        // SAFETY: `dev` and `buffer.buffer` are live; `offset = 0` is aligned and `view_range`
+        // spans the exact initialized texel array.
+        let view = match unsafe { dev.create_buffer_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                buffer.destroy(ctx);
+                return Err(vk_err("vkCreateBufferView", e));
+            }
+        };
+        Ok(Self {
+            binding,
+            buffer,
+            view,
+            byte_len,
+            writable,
+        })
+    }
+
+    pub(crate) fn destroy(self, ctx: &VkHeadlessContext) {
+        if let Ok((_, dev)) = dev_handles(ctx)
+            && self.view != vk::BufferView::null()
+        {
+            // SAFETY: GPU work referencing `self.view` has completed; `view` belongs to `dev`.
+            unsafe { dev.destroy_buffer_view(self.view, None) };
+        }
+        self.buffer.destroy(ctx);
+    }
+}
+
 struct TransientDispatchState {
     pool: vk::DescriptorPool,
     ubo_bufs: Vec<(u32, VkBufferEntry)>,
     ssbo_bufs: Vec<(u32, VkBufferEntry, usize, bool)>,
     ssbo_descs: Vec<(u32, vk::Buffer, u64, u64)>,
     storage_imgs: Vec<TransientImage>,
+    storage_texel_bufs: Vec<TransientTexelBuffer>,
     sampled_imgs: Vec<TransientImage>,
 }
 
@@ -3340,6 +3536,9 @@ impl TransientDispatchState {
         }
         for img in self.storage_imgs {
             img.destroy(ctx);
+        }
+        for tb in self.storage_texel_bufs {
+            tb.destroy(ctx);
         }
         for img in self.sampled_imgs {
             img.destroy(ctx);
@@ -3383,6 +3582,9 @@ impl TransientDispatchState {
             } else {
                 b.destroy(ctx);
             }
+        }
+        for tb in self.storage_texel_bufs.drain(..) {
+            tb.destroy(ctx);
         }
         for mut img in self.storage_imgs.drain(..).chain(self.sampled_imgs.drain(..)) {
             if let Some(staging) = img.staging.take() {
@@ -3748,7 +3950,12 @@ impl ComputeWorker {
             }
         }
         for img in &req.storage_images {
-            bindings.push((img.binding, vk::DescriptorType::STORAGE_IMAGE));
+            let desc_ty = if img.is_texel_buffer {
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER
+            } else {
+                vk::DescriptorType::STORAGE_IMAGE
+            };
+            bindings.push((img.binding, desc_ty));
         }
         for tex in &req.sampled_textures {
             bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
@@ -3780,6 +3987,7 @@ impl ComputeWorker {
                 ),
             ),
             storage_imgs: Vec::with_capacity(req.storage_images.len()),
+            storage_texel_bufs: Vec::new(),
             sampled_imgs: Vec::with_capacity(req.sampled_textures.len()),
         };
 
@@ -3818,6 +4026,17 @@ impl ComputeWorker {
             {
                 match staging.read_host(&self.ctx, img.byte_len) {
                     Ok(bytes) => img_out.push((img.binding, bytes)),
+                    Err(e) => {
+                        state.destroy(&self.ctx);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        for tb in &state.storage_texel_bufs {
+            if tb.writable {
+                match tb.buffer.read_host(&self.ctx, tb.byte_len) {
+                    Ok(bytes) => img_out.push((tb.binding, bytes)),
                     Err(e) => {
                         state.destroy(&self.ctx);
                         return Err(e);
@@ -3946,6 +4165,17 @@ impl ComputeWorker {
             vk::ComponentSwizzle::IDENTITY,
         ];
         for img in &req.storage_images {
+            if img.is_texel_buffer {
+                let tb = TransientTexelBuffer::create(
+                    &self.ctx,
+                    img.binding,
+                    img.vk_format,
+                    &img.pixels,
+                    img.writable,
+                )?;
+                state.storage_texel_bufs.push(tb);
+                continue;
+            }
             let ti = create_transient_image_pooled(
                 &self.ctx,
                 &TransientImageDesc {
@@ -4012,6 +4242,10 @@ impl ComputeWorker {
             (vk::DescriptorType::UNIFORM_BUFFER, state.ubo_bufs.len()),
             (vk::DescriptorType::STORAGE_BUFFER, state.ssbo_descs.len()),
             (vk::DescriptorType::STORAGE_IMAGE, state.storage_imgs.len()),
+            (
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                state.storage_texel_bufs.len(),
+            ),
             (
                 vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 state.sampled_imgs.len(),
@@ -4125,6 +4359,15 @@ impl ComputeWorker {
                 );
             }
             ii = ii.saturating_add(1);
+        }
+        for tb in &state.storage_texel_bufs {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(desc_set)
+                    .dst_binding(tb.binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                    .texel_buffer_view(std::slice::from_ref(&tb.view)),
+            );
         }
         for img in &state.sampled_imgs {
             if let Some(info) = img_infos.get(ii) {

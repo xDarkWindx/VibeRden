@@ -2847,6 +2847,7 @@ struct DrawTransient {
     compute_ubo_bufs: Vec<VkBufferEntry>,
     compute_ssbo_bufs: Vec<VkBufferEntry>,
     compute_transient_images: Vec<crate::kepler_compute_sink::TransientImage>,
+    compute_texel_buffers: Vec<crate::kepler_compute_sink::TransientTexelBuffer>,
     ssbos: Vec<(u32, bool, usize, VkBufferEntry)>,
     storage_images: Vec<TransientGraphicsStorageImage>,
     tex_stagings: Vec<VkBufferEntry>,
@@ -2872,6 +2873,7 @@ impl DrawTransient {
             compute_ubo_bufs: Vec::new(),
             compute_ssbo_bufs: Vec::new(),
             compute_transient_images: Vec::new(),
+            compute_texel_buffers: Vec::new(),
             ssbos: Vec::new(),
             storage_images: Vec::new(),
             tex_stagings: Vec::new(),
@@ -2897,6 +2899,8 @@ impl DrawTransient {
         self.compute_ssbo_bufs.append(&mut other.compute_ssbo_bufs);
         self.compute_transient_images
             .append(&mut other.compute_transient_images);
+        self.compute_texel_buffers
+            .append(&mut other.compute_texel_buffers);
         self.ssbos.append(&mut other.ssbos);
         self.storage_images.append(&mut other.storage_images);
         self.tex_stagings.append(&mut other.tex_stagings);
@@ -2973,6 +2977,9 @@ impl DrawTransient {
         }
         for img in self.compute_transient_images {
             img.destroy(ctx);
+        }
+        for tb in self.compute_texel_buffers {
+            tb.destroy(ctx);
         }
         for buf in self.compute_ssbo_bufs {
             buf.destroy(ctx);
@@ -5812,6 +5819,9 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
             .descriptor_count(32_768),
         vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(4096),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
             .descriptor_count(4096),
     ];
     let pool_info = vk::DescriptorPoolCreateInfo::default()
@@ -19736,7 +19746,12 @@ impl Maxwell3dVkSession {
             }
         }
         for img in &req.storage_images {
-            bindings.push((img.binding, vk::DescriptorType::STORAGE_IMAGE));
+            let desc_ty = if img.is_texel_buffer {
+                vk::DescriptorType::STORAGE_TEXEL_BUFFER
+            } else {
+                vk::DescriptorType::STORAGE_IMAGE
+            };
+            bindings.push((img.binding, desc_ty));
         }
         for tex in &req.sampled_textures {
             bindings.push((tex.binding, vk::DescriptorType::COMBINED_IMAGE_SAMPLER));
@@ -19796,6 +19811,8 @@ impl Maxwell3dVkSession {
             vk::ImageAspectFlags,
         )> = Vec::new();
         let mut inline_storage_imgs: Vec<TransientImage> = Vec::new();
+        let mut inline_texel_bufs: Vec<crate::kepler_compute_sink::TransientTexelBuffer> =
+            Vec::new();
         let mut inline_sampled_imgs: Vec<TransientImage> = Vec::new();
         let mut resident_sampled_samplers: Vec<Option<vk::Sampler>> =
             Vec::with_capacity(req.sampled_textures.len());
@@ -20276,6 +20293,17 @@ impl Maxwell3dVkSession {
                 vk::ComponentSwizzle::IDENTITY,
             ];
             for img in &req.storage_images {
+                if img.is_texel_buffer {
+                    let tb = crate::kepler_compute_sink::TransientTexelBuffer::create(
+                        ctx,
+                        img.binding,
+                        img.vk_format,
+                        &img.pixels,
+                        img.writable,
+                    )?;
+                    inline_texel_bufs.push(tb);
+                    continue;
+                }
                 if let Some(ref surface_key) = img.resident_surface {
                     let view_type = match img.target {
                         viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
@@ -20424,6 +20452,10 @@ impl Maxwell3dVkSession {
                 (vk::DescriptorType::UNIFORM_BUFFER, ubo_descs.len()),
                 (vk::DescriptorType::STORAGE_BUFFER, ssbo_descs.len()),
                 (vk::DescriptorType::STORAGE_IMAGE, total_simgs),
+                (
+                    vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                    inline_texel_bufs.len(),
+                ),
                 (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, total_sampled),
             ] {
                 if count > 0 {
@@ -20487,6 +20519,9 @@ impl Maxwell3dVkSession {
                     }
                     for img in inline_storage_imgs {
                         img.destroy(ctx);
+                    }
+                    for tb in inline_texel_bufs {
+                        tb.destroy(ctx);
                     }
                     for img in inline_sampled_imgs {
                         img.destroy(ctx);
@@ -20616,6 +20651,15 @@ impl Maxwell3dVkSession {
                     );
                 }
                 ii += 1;
+            }
+            for tb in &inline_texel_bufs {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(tb.binding)
+                        .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                        .texel_buffer_view(std::slice::from_ref(&tb.view)),
+                );
             }
             for &(binding, _, _, _, _, _) in &resident_sampled_views {
                 if let Some(info) = img_infos.get(ii) {
@@ -21325,8 +21369,28 @@ impl Maxwell3dVkSession {
             for &(_, content_id, _, _) in &resident_writable_ssbos {
                 self.cp_dirty_ssbos.insert(content_id);
             }
-            if inline_ssbo_bufs.iter().any(|(_, _, _, w)| *w) {
+            if inline_ssbo_bufs.iter().any(|(_, _, _, w)| *w)
+                || inline_texel_bufs.iter().any(|tb| tb.writable)
+            {
                 self.cp_dirty_any_inline = true;
+            }
+            if inline_texel_bufs.iter().any(|tb| tb.writable) {
+                let host_bar = vk::MemoryBarrier::default()
+                    .src_access_mask(Acc::SHADER_WRITE)
+                    .dst_access_mask(Acc::HOST_READ);
+                // SAFETY: `cb` is recording outside a render pass; publishes storage texel buffer
+                // writes for host readback.
+                unsafe {
+                    dev.cmd_pipeline_barrier(
+                        cb,
+                        Stg::COMPUTE_SHADER,
+                        Stg::HOST,
+                        vk::DependencyFlags::empty(),
+                        std::slice::from_ref(&host_bar),
+                        &[],
+                        &[],
+                    );
+                }
             }
 
             // Copy writable inline storage images to readback staging.
@@ -21395,7 +21459,8 @@ impl Maxwell3dVkSession {
         //    owned by `pending_transient` and recycled on batch completion; writable resident SSBOs
         //    stay GPU-dirty in `self.resident_ssbos` and land on demand or at end of `submit_gpfifo`.
         let has_wr_inline_ssbo = inline_ssbo_bufs.iter().any(|(_, _, _, w)| *w);
-        let has_wr_inline_simg = inline_storage_imgs.iter().any(|i| i.writable);
+        let has_wr_inline_simg = inline_storage_imgs.iter().any(|i| i.writable)
+            || inline_texel_bufs.iter().any(|tb| tb.writable);
         let can_defer_compute =
             !has_wr_inline_ssbo && !has_wr_inline_simg && self.pending_cb.is_some();
         let sync_reason: u8 = if has_wr_inline_ssbo {
@@ -21434,6 +21499,9 @@ impl Maxwell3dVkSession {
             self.pending_transient
                 .compute_transient_images
                 .extend(inline_storage_imgs);
+            self.pending_transient
+                .compute_texel_buffers
+                .extend(inline_texel_bufs);
             self.pending_transient
                 .compute_transient_images
                 .extend(inline_sampled_imgs);
@@ -21516,6 +21584,11 @@ impl Maxwell3dVkSession {
                     image_readbacks.push((img.binding, staging.read_host(ctx, img.byte_len)?));
                 }
             }
+            for tb in &inline_texel_bufs {
+                if tb.writable {
+                    image_readbacks.push((tb.binding, tb.buffer.read_host(ctx, tb.byte_len)?));
+                }
+            }
             Ok(ResidentComputeOutput {
                 resident_ssbo_diffs: Vec::new(),
                 inline_ssbo_readbacks,
@@ -21572,6 +21645,9 @@ impl Maxwell3dVkSession {
                 } else {
                     b.destroy(ctx);
                 }
+            }
+            for tb in inline_texel_bufs {
+                tb.destroy(ctx);
             }
             for mut img in inline_storage_imgs.into_iter().chain(inline_sampled_imgs) {
                 if let Some(staging) = img.staging.take() {

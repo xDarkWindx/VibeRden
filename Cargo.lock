@@ -2706,6 +2706,7 @@ version = "0.1.0"
 name = "viberden-cli"
 version = "0.1.0"
 dependencies = [
+ "viberden-audio-host",
  "viberden-build-info",
  "viberden-control",
  "viberden-cpu-dynarmic",

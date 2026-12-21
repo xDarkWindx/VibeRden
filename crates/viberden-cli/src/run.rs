@@ -5759,12 +5759,51 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
     )
 }
 
+#[derive(Debug)]
+struct HostAudioPcmSink {
+    mixer: Arc<viberden_audio_host::HostAudioMixer>,
+}
+
+impl HostAudioPcmSink {
+    const fn new(mixer: Arc<viberden_audio_host::HostAudioMixer>) -> Self {
+        Self { mixer }
+    }
+}
+
+impl viberden_hos::services::AudioPcmSink for HostAudioPcmSink {
+    fn submit_pcm_metadata(
+        &self,
+        _sample_rate: u32,
+        _channel_count: u32,
+        _volume: f32,
+        _sample_count: u64,
+    ) {
+    }
+
+    fn submit_pcm_i16(
+        &self,
+        stream_id: u32,
+        sample_rate: u32,
+        channel_count: u32,
+        volume: f32,
+        samples: &[i16],
+    ) {
+        self.mixer
+            .push_pcm_i16(stream_id, sample_rate, channel_count, volume, samples);
+    }
+
+    fn clear_stream(&self, stream_id: u32) {
+        self.mixer.clear_stream(stream_id);
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct BootHostResources<'a> {
     save_dir: Option<&'a Path>,
     shared_font_dir: Option<&'a Path>,
     locale: Option<&'a viberden_session::SystemLocaleConfig>,
     controller: viberden_session::ControllerStyle,
+    audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
 }
 
 const fn controller_style_to_hid_npad_style(
@@ -6160,6 +6199,9 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
     let mut ipc = IpcRouter::with_registry_and_sd(registry, sd_fs)
         .map_err(|rc| format!("IpcRouter::with_registry_and_sd failed: {rc}"))?;
     ipc.attach_service_set(&service_set);
+    if let Some(sink) = resources.audio_sink {
+        ipc.set_audio_pcm_sink(Arc::clone(sink));
+    }
     ipc.set_hid_shared_memory_paddr(Some(hid_paddr));
     ipc.set_time_shared_memory_paddr(Some(time_paddr));
 
@@ -14551,6 +14593,7 @@ struct SessionLogContext<'a> {
     guest_arch: GuestArch,
     meta: RunSessionMeta,
     host_gpu: Option<Result<&'a viberden_gpu_vk::VkAdapterSummary, &'a str>>,
+    audio_backend: (&'a str, Option<&'a str>),
 }
 
 fn open_run_session_log(
@@ -14630,6 +14673,15 @@ fn open_run_session_log(
             .as_deref()
             .unwrap_or("unavailable")
     ))?;
+    if let Some(note) = ctx.audio_backend.1 {
+        writer.write_config_line(&format!(
+            "[Audio] backend={} note=\"{}\"",
+            ctx.audio_backend.0,
+            sanitize_host_log_field(note)
+        ))?;
+    } else {
+        writer.write_config_line(&format!("[Audio] backend={}", ctx.audio_backend.0))?;
+    }
     let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
     writer.write_config_line(&format_host_gpu_log_line(gpu_res))?;
     let exe_display = std::env::current_exe()
@@ -14750,6 +14802,7 @@ struct GuestBackendExecParams<'a> {
     guest_arch: GuestArch,
     sd_display: &'a str,
     dram_bytes: u64,
+    audio_sink: Option<&'a Arc<dyn viberden_hos::services::AudioPcmSink>>,
     runtime: SingleCpuRuntimeOptions<'a>,
 }
 
@@ -14773,6 +14826,7 @@ fn execute_run_guest_backend_a32(
         guest_arch: _,
         sd_display,
         dram_bytes,
+        audio_sink,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -14781,6 +14835,7 @@ fn execute_run_guest_backend_a32(
         shared_font_dir: args.log.shared_font_dir.as_deref(),
         locale: Some(&args.log.locale),
         controller: args.log.controller,
+        audio_sink,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -14879,6 +14934,7 @@ fn execute_run_guest_backend(
         guest_arch: _,
         sd_display,
         dram_bytes,
+        audio_sink,
         runtime,
     } = params;
     let effective_save_dir = resolve_save_dir(args.log.save_dir.as_deref(), args.sd_dir.as_deref());
@@ -14887,6 +14943,7 @@ fn execute_run_guest_backend(
         shared_font_dir: args.log.shared_font_dir.as_deref(),
         locale: Some(&args.log.locale),
         controller: args.log.controller,
+        audio_sink,
     };
     match resolved.cpu {
         CpuBackend::Interp => run_with_single_host(dram_bytes, |host| {
@@ -15237,6 +15294,20 @@ fn run_guest_image_with_meta(
     let host_gpu = probed_gpu
         .as_ref()
         .map(|res| res.as_ref().map_err(String::as_str));
+    let host_audio = match args.log.effective_audio() {
+        crate::args::AudioSelection::Wasapi => Some(viberden_audio_host::HostAudioOutput::open_default()),
+        crate::args::AudioSelection::Null => Some(viberden_audio_host::HostAudioOutput::open_null()),
+        crate::args::AudioSelection::Auto | crate::args::AudioSelection::Off => None,
+    };
+    let audio_sink: Option<Arc<dyn viberden_hos::services::AudioPcmSink>> =
+        host_audio.as_ref().map(|out| {
+            Arc::new(HostAudioPcmSink::new(out.mixer()))
+                as Arc<dyn viberden_hos::services::AudioPcmSink>
+        });
+    let audio_backend_label = match host_audio.as_ref() {
+        Some(out) => (out.backend().as_str(), out.init_note()),
+        None => ("off", None),
+    };
     let session_log = open_run_session_log(
         args,
         resolved,
@@ -15247,6 +15318,7 @@ fn run_guest_image_with_meta(
             guest_arch,
             meta,
             host_gpu,
+            audio_backend: audio_backend_label,
         },
     )?;
     let control_ctx = match spawn_run_control_server(
@@ -15317,6 +15389,7 @@ fn run_guest_image_with_meta(
             guest_arch,
             sd_display,
             dram_bytes: meta.dram_bytes,
+            audio_sink: audio_sink.as_ref(),
             runtime: SingleCpuRuntimeOptions {
                 vk_validation,
                 gpu_adapter: args.log.gpu.clone(),
@@ -15373,6 +15446,24 @@ fn run_guest_image_with_meta(
         return Err(err);
     }
     let romfs_diag = host_romfs.map(CliRomFsDiagnostics::from_host_romfs);
+    let audio_summary = host_audio
+        .as_ref()
+        .map(|out| (out.backend().as_str(), out.diagnostics()));
+    if let Some((backend, diag)) = audio_summary
+        && let Some(log_arc) = session_log.as_ref()
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.write_config_line(&format!(
+            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+            diag.submitted_frames,
+            diag.rendered_frames,
+            diag.peak_abs_sample,
+            diag.underruns,
+            diag.overrun_drops,
+            diag.active_streams,
+        ));
+    }
+    drop(host_audio);
     finish_run_session_artifacts(
         args,
         session_log.as_ref(),
@@ -15407,6 +15498,7 @@ fn run_guest_image_with_meta(
         producer_access_diag,
         live_input_summary.as_ref(),
         swapchain_summary.as_ref().map(|(s, d)| (s, *d)),
+        audio_summary,
         meta,
     );
     Ok(RunCommandOutput { text, exit_code })
@@ -15445,6 +15537,7 @@ fn format_final_run_output(
     producer_access_diag: Option<(u64, u64, u64, u64)>,
     live_input_summary: Option<&Arc<Mutex<LiveInputHub>>>,
     swapchain_summary: Option<(&viberden_gpu_vk::SwapchainPresentStats, u64)>,
+    audio_summary: Option<(&str, viberden_audio_host::HostAudioDiagnostics)>,
     meta: RunSessionMeta,
 ) -> String {
     let pl_font_source = pl_shared_font_label(args.log.shared_font_dir.is_some());
@@ -15482,6 +15575,18 @@ fn format_final_run_output(
             let _ = writeln!(
                 text,
                 "producer_access_diag: read_lands={rl} write_lands={wl} overlay_hits={oh} overlay_fallbacks={of}"
+            );
+        }
+        if let Some((backend, diag)) = audio_summary {
+            let _ = writeln!(
+                text,
+                "audio_diag: backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+                diag.submitted_frames,
+                diag.rendered_frames,
+                diag.peak_abs_sample,
+                diag.underruns,
+                diag.overrun_drops,
+                diag.active_streams,
             );
         }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
@@ -30131,7 +30236,25 @@ mod tests {
         .unwrap();
 
         let (report, gpu_diag) = build_unclean_crash_fixture();
-        finish_run_session_artifacts(
+        let audio_summary = host_audio
+        .as_ref()
+        .map(|out| (out.backend().as_str(), out.diagnostics()));
+    if let Some((backend, diag)) = audio_summary
+        && let Some(log_arc) = session_log.as_ref()
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.write_config_line(&format!(
+            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+            diag.submitted_frames,
+            diag.rendered_frames,
+            diag.peak_abs_sample,
+            diag.underruns,
+            diag.overrun_drops,
+            diag.active_streams,
+        ));
+    }
+    drop(host_audio);
+    finish_run_session_artifacts(
             &unclean_args,
             unclean_log.as_ref(),
             &RunArtifactSummary {
@@ -30252,7 +30375,25 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        finish_run_session_artifacts(
+        let audio_summary = host_audio
+        .as_ref()
+        .map(|out| (out.backend().as_str(), out.diagnostics()));
+    if let Some((backend, diag)) = audio_summary
+        && let Some(log_arc) = session_log.as_ref()
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.write_config_line(&format!(
+            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+            diag.submitted_frames,
+            diag.rendered_frames,
+            diag.peak_abs_sample,
+            diag.underruns,
+            diag.overrun_drops,
+            diag.active_streams,
+        ));
+    }
+    drop(host_audio);
+    finish_run_session_artifacts(
             &empty_args,
             empty_log.as_ref(),
             &RunArtifactSummary {
@@ -30296,7 +30437,25 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        finish_run_session_artifacts(
+        let audio_summary = host_audio
+        .as_ref()
+        .map(|out| (out.backend().as_str(), out.diagnostics()));
+    if let Some((backend, diag)) = audio_summary
+        && let Some(log_arc) = session_log.as_ref()
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.write_config_line(&format!(
+            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+            diag.submitted_frames,
+            diag.rendered_frames,
+            diag.peak_abs_sample,
+            diag.underruns,
+            diag.overrun_drops,
+            diag.active_streams,
+        ));
+    }
+    drop(host_audio);
+    finish_run_session_artifacts(
             &clean_args,
             clean_log.as_ref(),
             &RunArtifactSummary {
@@ -32074,7 +32233,25 @@ mod tests {
             gpu_counters: HeadlessGpuCounters::default(),
             ipc_diag: viberden_hos::IpcDiagStats::default(),
         };
-        finish_run_session_artifacts(
+        let audio_summary = host_audio
+        .as_ref()
+        .map(|out| (out.backend().as_str(), out.diagnostics()));
+    if let Some((backend, diag)) = audio_summary
+        && let Some(log_arc) = session_log.as_ref()
+        && let Ok(mut writer) = log_arc.lock()
+    {
+        let _ = writer.write_config_line(&format!(
+            "[Audio] summary backend={backend} submitted_frames={} rendered_frames={} peak={} underruns={} overrun_drops={} active_streams={}",
+            diag.submitted_frames,
+            diag.rendered_frames,
+            diag.peak_abs_sample,
+            diag.underruns,
+            diag.overrun_drops,
+            diag.active_streams,
+        ));
+    }
+    drop(host_audio);
+    finish_run_session_artifacts(
             &args,
             session_log.as_ref(),
             &RunArtifactSummary {

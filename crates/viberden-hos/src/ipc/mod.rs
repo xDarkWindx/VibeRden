@@ -26,7 +26,7 @@ use crate::kernel_objects::{KObject, KSharedMemory, KTransferMemory};
 use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
-use crate::services::AudioState;
+use crate::services::{AudioPcmSink, AudioState};
 use crate::services::fsp_srv::SaveDataFsHandle;
 use crate::services::nvdrv::PendingGpuSubmit;
 use crate::services::ro::PendingRoOp;
@@ -523,6 +523,27 @@ pub enum SessionStopRequest {
     AppletExit,
 }
 
+/// Deferred `audout:u` guest PCM buffer read executed in IPC Step 3 (outside `KernelLock`).
+#[derive(Debug, Clone)]
+pub struct PendingAudioOutPcm {
+    /// Guest virtual base address of interleaved signed 16-bit LE PCM samples.
+    pub address: GuestVAddr,
+    /// Pre-translated contiguous physical runs `(paddr, len)` resolved in Step 2 under `KernelLock`.
+    pub phys_runs: Vec<(GuestPAddr, usize)>,
+    /// Byte length to read from `address` (even, frame-aligned, capped).
+    pub len: usize,
+    /// Destination Layer 2 PCM sink.
+    pub sink: Arc<dyn AudioPcmSink>,
+    /// Unique stream identifier allocated by [`AudioState`].
+    pub stream_id: u32,
+    /// Sample rate in Hz.
+    pub sample_rate: u32,
+    /// Interleaved channel count.
+    pub channel_count: u32,
+    /// Effective linear gain (`session_volume * master_volume`).
+    pub volume: f32,
+}
+
 /// Deferred guest transfer-memory read executed in IPC Step 3 (outside `KernelLock`).
 #[derive(Debug, Clone)]
 pub struct PendingTmemRead {
@@ -682,6 +703,7 @@ pub struct IpcContext<'a> {
     pub(crate) pending_ro: Option<PendingRoOp>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_audio_out_pcm: Vec<PendingAudioOutPcm>,
     pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
     pending_storage_read: Option<PendingStorageRead>,
     pending_storage_write: Option<PendingStorageWrite>,
@@ -751,6 +773,46 @@ impl IpcContext<'_> {
             KObject::TransferMemory(tm) => Some(*tm),
             _ => None,
         }
+    }
+
+    /// Defers an `audout:u` guest PCM buffer read to IPC Step 3 (outside `KernelLock`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "carries pre-translated guest PCM range and audio stream metadata to IPC Step 3"
+    )]
+    pub fn defer_audio_out_pcm(
+        &mut self,
+        address: GuestVAddr,
+        len: usize,
+        sink: Arc<dyn AudioPcmSink>,
+        stream_id: u32,
+        sample_rate: u32,
+        channel_count: u32,
+        volume: f32,
+    ) {
+        let phys_runs = u64::try_from(len)
+            .ok()
+            .and_then(|n| {
+                self.kernel
+                    .page_table()
+                    .translate_va(address, ByteLen::new(n))
+                    .ok()
+            })
+            .map_or_default(|segs| {
+                segs.into_iter()
+                    .filter_map(|seg| usize::try_from(seg.len.get()).ok().map(|l| (seg.paddr, l)))
+                    .collect()
+            });
+        self.pending_audio_out_pcm.push(PendingAudioOutPcm {
+            address,
+            phys_runs,
+            len,
+            sink,
+            stream_id,
+            sample_rate,
+            channel_count,
+            volume,
+        });
     }
 
     /// Defers a guest transfer-memory read to IPC Step 3 (outside `KernelLock`).
@@ -1211,6 +1273,8 @@ pub struct PreparedIpcWriteback {
     pub pending_gpu_submit: Option<PendingGpuSubmit>,
     /// Deferred transfer-memory reads executed in Step 3 outside `KernelLock`.
     pub pending_tmem_reads: Vec<PendingTmemRead>,
+    /// Deferred `audout:u` PCM buffer reads executed in Step 3 outside `KernelLock`.
+    pub pending_audio_out_pcm: Vec<PendingAudioOutPcm>,
     /// Deferred chunked `fsp-srv` storage/file read streamed into guest `B[0]` in Step 3.
     pub pending_storage_read: Option<PendingStorageRead>,
     /// Deferred chunked `fsp-srv` file write streamed from guest `A[0]` in Step 3.
@@ -1236,6 +1300,7 @@ impl PreparedIpcWriteback {
             pending_ro: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
             pending_storage_read: None,
             pending_storage_write: None,
             pending_stop_request: None,
@@ -1512,6 +1577,15 @@ impl IpcRouter {
         let nvdrv = set.nvdrv_state();
         self.nvdrv_syncpoint_notify = nvdrv.lock().ok().map(|g| g.syncpoint_notify());
         self.nvdrv_state = Some(nvdrv);
+    }
+
+    /// Attaches a Layer 2 [`AudioPcmSink`] to the session's shared [`AudioState`].
+    pub fn set_audio_pcm_sink(&mut self, sink: Arc<dyn AudioPcmSink>) {
+        if let Some(st) = &self.audio_state
+            && let Ok(mut guard) = st.lock()
+        {
+            guard.set_pcm_sink(sink);
+        }
     }
 
     fn refresh_async_syncpoint_waiters(
@@ -2078,6 +2152,14 @@ impl IpcRouter {
             return rc;
         }
 
+        if !writeback.pending_audio_out_pcm.is_empty() {
+            Self::execute_pending_audio_out_pcm(
+                hle_mem,
+                phys_writer.as_deref(),
+                &writeback.pending_audio_out_pcm,
+            );
+        }
+
         // Stream deferred `fsp-srv` storage/file read into guest `B[0]` in `<= 2 MiB` chunks.
         // Note: once a streaming chunk is written into guest RAM, earlier chunks cannot be undone;
         // Step 2 pre-validated the entire `[dst_va, dst_va + len)` mapping under `KernelLock` so a
@@ -2495,6 +2577,64 @@ impl IpcRouter {
         Ok(())
     }
 
+    fn execute_pending_audio_out_pcm(
+        hle_mem: &mut dyn GuestMemoryAccess,
+        phys_writer: Option<&dyn PhysicalMemoryWriter>,
+        reads: &[PendingAudioOutPcm],
+    ) {
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        let mut samples: Vec<i16> = Vec::new();
+        for pcm in reads {
+            if pcm.len < 2 {
+                continue;
+            }
+            raw_bytes.resize(pcm.len, 0);
+            let mut read_ok = false;
+            if let Some(phys) = phys_writer
+                && !pcm.phys_runs.is_empty()
+            {
+                let mut offset = 0usize;
+                let mut ok = true;
+                for &(paddr, run_len) in &pcm.phys_runs {
+                    let Some(end) = offset.checked_add(run_len) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(dst_slice) = raw_bytes.get_mut(offset..end) else {
+                        ok = false;
+                        break;
+                    };
+                    if phys.read_physical(paddr, dst_slice).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    offset = end;
+                }
+                read_ok = ok && offset == pcm.len;
+            }
+            if !read_ok {
+                read_ok = hle_mem.read_bytes(pcm.address, &mut raw_bytes).is_ok();
+            }
+            if !read_ok {
+                continue;
+            }
+            samples.clear();
+            samples.reserve(pcm.len / 2);
+            for chunk in raw_bytes.chunks_exact(2) {
+                if let [lo, hi] = *chunk {
+                    samples.push(i16::from_le_bytes([lo, hi]));
+                }
+            }
+            pcm.sink.submit_pcm_i16(
+                pcm.stream_id,
+                pcm.sample_rate,
+                pcm.channel_count,
+                pcm.volume,
+                &samples,
+            );
+        }
+    }
+
     fn check_copy_budget(
         &mut self,
         desc_len: usize,
@@ -2884,6 +3024,11 @@ impl IpcRouter {
                 } else {
                     Vec::new()
                 },
+                pending_audio_out_pcm: if is_success {
+                    invoked.pending_audio_out_pcm
+                } else {
+                    Vec::new()
+                },
                 pending_storage_read: if is_success {
                     invoked.pending_storage_read
                 } else {
@@ -2976,6 +3121,7 @@ impl IpcRouter {
                 pending_ro: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3001,6 +3147,7 @@ impl IpcRouter {
                 pending_ro: ctx.pending_ro,
                 pending_gpu_submit: ctx.pending_gpu_submit,
                 pending_tmem_reads: ctx.pending_tmem_reads,
+                pending_audio_out_pcm: ctx.pending_audio_out_pcm,
                 pending_guest_writes: ctx.pending_guest_writes,
                 pending_storage_read: ctx.pending_storage_read,
                 pending_storage_write: ctx.pending_storage_write,
@@ -3115,6 +3262,7 @@ impl IpcRouter {
                         pending_ro: None,
                         pending_gpu_submit: None,
                         pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                         pending_guest_writes: Vec::new(),
                         pending_storage_read: None,
                         pending_storage_write: None,
@@ -3159,6 +3307,7 @@ impl IpcRouter {
                 pending_ro: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3236,6 +3385,7 @@ impl IpcRouter {
                 pending_ro: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3333,6 +3483,7 @@ impl IpcRouter {
                 pending_ro: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3719,6 +3870,7 @@ fn build_cmif_raw_writeback(
             pending_ro: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
             pending_storage_read: None,
             pending_storage_write: None,
             pending_stop_request: None,
@@ -3751,6 +3903,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             pending_ro: None,
             pending_gpu_submit: None,
             pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
             pending_storage_read: None,
             pending_storage_write: None,
             pending_stop_request: None,
@@ -3805,6 +3958,7 @@ struct HandlerInvokeOutput {
     pub(crate) pending_ro: Option<PendingRoOp>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
+    pending_audio_out_pcm: Vec<PendingAudioOutPcm>,
     pending_guest_writes: Vec<(GuestVAddr, Vec<u8>)>,
     pending_storage_read: Option<PendingStorageRead>,
     pending_storage_write: Option<PendingStorageWrite>,
@@ -6042,6 +6196,7 @@ mod tests {
                 pending_ro: None,
                 pending_gpu_submit: None,
                 pending_tmem_reads: Vec::new(),
+            pending_audio_out_pcm: Vec::new(),
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,

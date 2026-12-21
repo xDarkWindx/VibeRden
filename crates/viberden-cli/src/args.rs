@@ -138,6 +138,20 @@ pub(crate) enum PerfPreset {
     Fast,
 }
 
+/// Host audio output mode selected via `--audio`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AudioSelection {
+    /// Automatically enable WASAPI when presenting (`--present-hwnd` / `--frame-tcp`), else `Off`.
+    #[default]
+    Auto,
+    /// Open Windows WASAPI shared-mode playback (with graceful silent fallback).
+    Wasapi,
+    /// Run full guest audio PCM/DSP mixing into a silent null mixer (for headless diagnostics).
+    Null,
+    /// Disable host audio sink completely (zero audio overhead for benchmarks).
+    Off,
+}
+
 /// Logging, telemetry, debug control-pipe, input, and artifact output flags for `viberden-cli run`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[expect(
@@ -159,6 +173,7 @@ pub(crate) struct RunLogArgs {
     pub(crate) allow_read_mem: bool,
     pub(crate) gamepad: Option<GamepadSelection>,
     pub(crate) gamepad_layout: GamepadLayout,
+    pub(crate) audio: Option<AudioSelection>,
     pub(crate) frame_tcp: Option<SocketAddr>,
     pub(crate) present_hwnd: Option<u64>,
     pub(crate) input_tcp: Option<SocketAddr>,
@@ -198,6 +213,22 @@ impl RunLogArgs {
                 GamepadSelection::Auto
             }
             None => GamepadSelection::Off,
+        }
+    }
+
+    /// Resolves effective `--audio` mode: explicit value if provided, else `Wasapi` when
+    /// interactive presentation (`--present-hwnd` or `--frame-tcp`) is active, else `Off`.
+    #[must_use]
+    pub(crate) const fn effective_audio(&self) -> AudioSelection {
+        match self.audio {
+            Some(AudioSelection::Auto) | None => {
+                if self.frame_tcp.is_some() || self.present_hwnd.is_some() {
+                    AudioSelection::Wasapi
+                } else {
+                    AudioSelection::Off
+                }
+            }
+            Some(sel) => sel,
         }
     }
 }
@@ -263,7 +294,7 @@ pub(crate) const fn usage() -> &'static str {
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] [--dump-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
-     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
+     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--audio auto|wasapi|null|off] \\\n    \
      [--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube] [--frame-tcp <ip:port>] \\\n    \
      [--present-hwnd <hwnd>] [--input-tcp <ip:port>] \\\n    \
      [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
@@ -393,6 +424,18 @@ fn parse_gamepad_selection(raw: &str) -> Result<GamepadSelection, String> {
         "3" => Ok(GamepadSelection::Slot(3)),
         _ => Err(format!(
             "invalid `--gamepad`: `{raw}` (expected off|auto|0|1|2|3)"
+        )),
+    }
+}
+
+fn parse_audio_selection(raw: &str) -> Result<AudioSelection, String> {
+    match raw {
+        "auto" => Ok(AudioSelection::Auto),
+        "wasapi" => Ok(AudioSelection::Wasapi),
+        "null" => Ok(AudioSelection::Null),
+        "off" => Ok(AudioSelection::Off),
+        _ => Err(format!(
+            "invalid `--audio`: `{raw}` (expected auto|wasapi|null|off)"
         )),
     }
 }
@@ -539,7 +582,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--disable-mod" => log.disabled_mods.push(parse_mod_folder_name(&mut it)?),
-            "--gamepad" | "--gamepad-layout" | "--frame-tcp" | "--present-hwnd" | "--input-tcp" => {
+            "--gamepad" | "--gamepad-layout" | "--audio" | "--frame-tcp" | "--present-hwnd"
+            | "--input-tcp" => {
                 parse_run_io_transport_flag(arg, &mut it, &mut log, &mut gamepad_layout)?;
             }
             "--record-trace" => set_once(
@@ -607,6 +651,11 @@ fn parse_run_io_transport_flag(
         "--gamepad-layout" => set_once(
             gamepad_layout,
             parse_gamepad_layout(next_arg(it, flag)?)?,
+            flag,
+        ),
+        "--audio" => set_once(
+            &mut log.audio,
+            parse_audio_selection(next_arg(it, flag)?)?,
             flag,
         ),
         "--frame-tcp" => set_once(

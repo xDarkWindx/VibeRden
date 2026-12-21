@@ -160,6 +160,20 @@ impl HostAudioMixer {
         };
 
         self.submitted_frames.fetch_add(pushed, Ordering::Relaxed);
+        let mut sub_peak = 0_u32;
+        for &s in samples {
+            let scaled = (f32::from(s) * gain).abs().min(32_767.0);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "scaled is clamped to finite non-negative 0.0..=32767.0"
+            )]
+            let mag = scaled as u32;
+            sub_peak = sub_peak.max(mag);
+        }
+        if sub_peak > 0 {
+            self.peak_abs_sample.fetch_max(sub_peak, Ordering::Relaxed);
+        }
 
         if stream.ring.len() > MAX_STREAM_BUFFERED_FRAMES {
             let excess = stream.ring.len().saturating_sub(TRIM_TARGET_FRAMES);
@@ -168,6 +182,13 @@ impl HostAudioMixer {
             }
             self.overrun_drops
                 .fetch_add(u64::try_from(excess).unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    /// Removes a logical stream and discards any queued samples (on guest Stop/Flush/Close).
+    pub fn clear_stream(&self, stream_id: u32) {
+        if let Ok(mut map) = self.streams.lock() {
+            let _ = map.remove(&stream_id);
         }
     }
 

@@ -613,7 +613,7 @@ pub const AUDIN_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
-/// Optional Layer 2 PCM output sink hook (e.g. future WASAPI backend).
+/// Optional Layer 2 PCM output sink hook (e.g. `viberden-audio-host` WASAPI backend).
 pub trait AudioPcmSink: Send + Sync + fmt::Debug {
     /// Called when `IAudioOut` accepts a PCM buffer for playback.
     fn submit_pcm_metadata(
@@ -623,6 +623,22 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
         volume: f32,
         sample_count: u64,
     );
+
+    /// Submits interleaved signed 16-bit PCM samples for `stream_id` to the host mixer.
+    ///
+    /// Default no-op preserves existing metadata-only test sinks.
+    fn submit_pcm_i16(
+        &self,
+        _stream_id: u32,
+        _sample_rate: u32,
+        _channel_count: u32,
+        _volume: f32,
+        _samples: &[i16],
+    ) {
+    }
+
+    /// Drops any queued host PCM samples for `stream_id` (called on stream stop/flush/close).
+    fn clear_stream(&self, _stream_id: u32) {}
 
     /// Returns `true` when this sink paces PCM buffer release in real time (e.g. a real Layer 2
     /// WASAPI backend), or `false` when `IAudioOut` releases buffers immediately without real-time
@@ -638,6 +654,9 @@ pub trait AudioPcmSink: Send + Sync + fmt::Debug {
         0
     }
 }
+
+/// Hard per-buffer guest PCM read cap (`2 MiB`, > 10 s of 48 kHz stereo PCM16).
+const MAX_AUDIO_OUT_PCM_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct AudioTimer {
@@ -697,6 +716,7 @@ pub struct AudioState {
     ctl_speaker_auto_mute_enabled: bool,
     ctl_active_target: u32,
     pcm_sink: Option<Arc<dyn AudioPcmSink>>,
+    next_stream_id: u32,
     timeline: Option<AudioTimeline>,
     nx2_sysmix_streams: BTreeMap<u32, Nx2SysmixStream>,
     nx2_sysmix_next_id: u32,
@@ -728,15 +748,42 @@ impl AudioState {
             // Horizon OS default active output target: AudioOutputModeTarget::Speaker (2).
             ctl_active_target: 2,
             pcm_sink: None,
+            next_stream_id: 1,
             timeline: None,
             nx2_sysmix_streams: BTreeMap::new(),
             nx2_sysmix_next_id: 1,
         }
     }
 
-    /// Attaches an optional Layer 2 [`AudioPcmSink`] for PCM output observation.
+    /// Attaches an optional Layer 2 [`AudioPcmSink`] for PCM output observation and playback.
     pub fn set_pcm_sink(&mut self, sink: Arc<dyn AudioPcmSink>) {
         self.pcm_sink = Some(sink);
+    }
+
+    pub(crate) fn allocate_stream_id(&mut self) -> u32 {
+        let id = self.next_stream_id.max(1);
+        self.next_stream_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn pcm_sink(&self) -> Option<Arc<dyn AudioPcmSink>> {
+        self.pcm_sink.clone()
+    }
+
+    pub(crate) fn effective_master_volume(&self) -> f32 {
+        let idx = usize::try_from(self.ctl_active_target).unwrap_or(2);
+        let muted = self.ctl_muted.get(idx).copied().unwrap_or(false);
+        if muted {
+            return 0.0;
+        }
+        let raw = self
+            .ctl_volumes
+            .get(idx)
+            .copied()
+            .unwrap_or(AUDIO_CTL_VOLUME_MAX)
+            .clamp(0, AUDIO_CTL_VOLUME_MAX);
+        let vol_u8 = u8::try_from(raw).unwrap_or(15);
+        f32::from(vol_u8) / 15.0
     }
 
     /// Returns `(buffer_va, size, open, engaged)` for a Switch 2 `audsmx:u` stream by ID.
@@ -1196,7 +1243,7 @@ impl AudioOutManager {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
         }
 
-        {
+        let stream_id = {
             let Ok(mut guard) = self.state.lock() else {
                 return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
             };
@@ -1204,7 +1251,8 @@ impl AudioOutManager {
                 return IpcResponse::err(AUDIO_RESULT_OUT_OF_SESSIONS);
             }
             guard.audout_open_sessions = guard.audout_open_sessions.saturating_add(1);
-        }
+            guard.allocate_stream_id()
+        };
 
         let mut raw_out = Vec::with_capacity(16);
         raw_out.extend_from_slice(&sample_rate.to_le_bytes());
@@ -1212,7 +1260,12 @@ impl AudioOutManager {
         raw_out.extend_from_slice(&AUDIO_SAMPLE_FORMAT_PCM_INT16.to_le_bytes());
         raw_out.extend_from_slice(&AUDIO_OUT_STATE_STOPPED.to_le_bytes());
 
-        let audio_out = AudioOut::new(Arc::clone(&self.state), sample_rate, channel_count);
+        let audio_out = AudioOut::new(
+            Arc::clone(&self.state),
+            stream_id,
+            sample_rate,
+            channel_count,
+        );
         let mut resp = IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out,
@@ -1260,6 +1313,8 @@ impl ServiceHandler for AudioOutManager {
 #[derive(Debug, Clone, Copy)]
 struct QueuedAudioOutBuffer {
     client_ptr: u64,
+    data_addr: u64,
+    data_size: u64,
     sample_count: u64,
     submitted_to_sink: bool,
     /// Guest tick at which playback ends, once started.
@@ -1270,6 +1325,7 @@ struct QueuedAudioOutBuffer {
 #[derive(Debug)]
 pub struct AudioOut {
     state: Arc<Mutex<AudioState>>,
+    stream_id: u32,
     sample_rate: u32,
     channel_count: u32,
     started: bool,
@@ -1283,9 +1339,15 @@ pub struct AudioOut {
 }
 
 impl AudioOut {
-    fn new(state: Arc<Mutex<AudioState>>, sample_rate: u32, channel_count: u32) -> Self {
+    fn new(
+        state: Arc<Mutex<AudioState>>,
+        stream_id: u32,
+        sample_rate: u32,
+        channel_count: u32,
+    ) -> Self {
         Self {
             state,
+            stream_id,
             sample_rate,
             channel_count,
             started: false,
@@ -1295,6 +1357,49 @@ impl AudioOut {
             released: VecDeque::new(),
             playback_end_tick: 0,
             buffer_event: None,
+        }
+    }
+
+    fn clear_sink_stream(&self) {
+        if let Some(sink) = self.state.lock().ok().and_then(|g| g.pcm_sink()) {
+            sink.clear_stream(self.stream_id);
+        }
+    }
+
+    fn submit_buffer_to_sink(
+        &self,
+        ctx: &mut IpcContext<'_>,
+        sink: &Arc<dyn AudioPcmSink>,
+        buf: &QueuedAudioOutBuffer,
+        master_volume: f32,
+    ) {
+        let effective_vol = (self.volume * master_volume).max(0.0);
+        sink.submit_pcm_metadata(
+            self.sample_rate,
+            self.channel_count,
+            effective_vol,
+            buf.sample_count,
+        );
+        if buf.data_addr != 0 && buf.data_size >= 2 {
+            let frame_bytes = u64::from(self.channel_count).saturating_mul(2).max(2);
+            let aligned_bytes = buf
+                .data_size
+                .checked_div(frame_bytes)
+                .unwrap_or(0)
+                .saturating_mul(frame_bytes);
+            let byte_len =
+                usize::try_from(aligned_bytes.min(MAX_AUDIO_OUT_PCM_BYTES)).unwrap_or(0);
+            if byte_len >= 2 {
+                ctx.defer_audio_out_pcm(
+                    GuestVAddr::new(buf.data_addr),
+                    byte_len,
+                    Arc::clone(sink),
+                    self.stream_id,
+                    self.sample_rate,
+                    self.channel_count,
+                    effective_vol,
+                );
+            }
         }
     }
 
@@ -1394,25 +1499,22 @@ impl AudioOut {
         if self.queued.is_empty() {
             return false;
         }
-        let sink = self
-            .state
-            .lock()
-            .ok()
-            .and_then(|guard| guard.pcm_sink.clone());
+        let (sink, master_volume) = self.state.lock().map_or((None, 1.0), |guard| {
+            (guard.pcm_sink(), guard.effective_master_volume())
+        });
         let paced = count_as_played && sink.as_ref().is_some_and(|s| s.paces_buffer_release());
         if paced {
             let Some(s) = &sink else {
                 return false;
             };
-            for buf in &mut self.queued {
-                if !buf.submitted_to_sink {
-                    s.submit_pcm_metadata(
-                        self.sample_rate,
-                        self.channel_count,
-                        self.volume,
-                        buf.sample_count,
-                    );
-                    buf.submitted_to_sink = true;
+            for idx in 0..self.queued.len() {
+                if let Some(buf) = self.queued.get(idx).copied()
+                    && !buf.submitted_to_sink
+                {
+                    self.submit_buffer_to_sink(ctx, s, &buf, master_volume);
+                    if let Some(slot) = self.queued.get_mut(idx) {
+                        slot.submitted_to_sink = true;
+                    }
                 }
             }
             let ready = s.take_released_buffer_count().min(self.queued.len());
@@ -1432,14 +1534,15 @@ impl AudioOut {
         }
         if count_as_played && self.paced_by_guest_clock() {
             if let Some(s) = &sink {
-                for buf in self.queued.iter_mut().filter(|b| !b.submitted_to_sink) {
-                    s.submit_pcm_metadata(
-                        self.sample_rate,
-                        self.channel_count,
-                        self.volume,
-                        buf.sample_count,
-                    );
-                    buf.submitted_to_sink = true;
+                for idx in 0..self.queued.len() {
+                    if let Some(buf) = self.queued.get(idx).copied()
+                        && !buf.submitted_to_sink
+                    {
+                        self.submit_buffer_to_sink(ctx, s, &buf, master_volume);
+                        if let Some(slot) = self.queued.get_mut(idx) {
+                            slot.submitted_to_sink = true;
+                        }
+                    }
                 }
             }
             return self.advance_guest_clock_playback(ctx);
@@ -1453,12 +1556,7 @@ impl AudioOut {
                 if let Some(s) = &sink
                     && !buf.submitted_to_sink
                 {
-                    s.submit_pcm_metadata(
-                        self.sample_rate,
-                        self.channel_count,
-                        self.volume,
-                        buf.sample_count,
-                    );
+                    self.submit_buffer_to_sink(ctx, s, &buf, master_volume);
                 }
                 instant_count = instant_count.saturating_add(1);
             }
@@ -1494,6 +1592,9 @@ impl AudioOut {
         if self.total_buffers() >= AUDIO_OUT_MAX_BUFFERS {
             return IpcResponse::err(AUDIO_RESULT_BUFFER_COUNT_REACHED);
         }
+        let Ok(data_addr) = read_u64_le(buf_bytes, 0x08) else {
+            return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
+        };
         let Ok(data_size) = read_u64_le(buf_bytes, 0x18) else {
             return IpcResponse::err(AUDIO_RESULT_INSUFFICIENT_BUFFER);
         };
@@ -1501,6 +1602,8 @@ impl AudioOut {
         let sample_count = data_size.checked_div(bytes_per_sample).unwrap_or(0);
         self.queued.push_back(QueuedAudioOutBuffer {
             client_ptr,
+            data_addr,
+            data_size,
             sample_count,
             submitted_to_sink: false,
             due_tick: None,
@@ -1604,6 +1707,7 @@ impl ServiceHandler for AudioOut {
             }
             2 => {
                 self.started = false;
+                self.clear_sink_stream();
                 self.discard_paced_sink_releases();
                 let _ = self.drain_queued_to_released(ctx, false);
                 IpcResponse::ok()
@@ -1637,6 +1741,7 @@ impl ServiceHandler for AudioOut {
                 if !self.started {
                     return IpcResponse::ok_raw(vec![0]);
                 }
+                self.clear_sink_stream();
                 self.discard_paced_sink_releases();
                 let _ = self.drain_queued_to_released(ctx, false);
                 IpcResponse::ok_raw(vec![1])
@@ -1660,6 +1765,7 @@ impl ServiceHandler for AudioOut {
     }
 
     fn on_close(&mut self, ctx: &mut IpcContext<'_>) {
+        self.clear_sink_stream();
         self.cancel_scheduled_release();
         if let Some(ev) = self.buffer_event.take() {
             let _ = ctx.release_service_ref(ev);
@@ -4575,7 +4681,7 @@ mod tests {
         assert_eq!(h_out_mgr.interface_name(), "audout:u::IAudioOutManager");
         assert_eq!(h_out_mgr.command_table(), AUDOUT_MANAGER_COMMANDS);
 
-        let h_out = AudioOut::new(Arc::clone(&state), 48_000, 2);
+        let h_out = AudioOut::new(Arc::clone(&state), 1, 48_000, 2);
         assert_eq!(h_out.service_name(), "audout:u");
         assert_eq!(h_out.interface_name(), "audout:u::IAudioOut");
         assert_eq!(h_out.command_table(), AUDOUT_COMMANDS);
@@ -5160,11 +5266,13 @@ mod tests {
         env.router
             .registry_mut()
             .register("test:out", move || {
-                let mut ao = AudioOut::new(Arc::clone(&st), 48_000, 2);
+                let mut ao = AudioOut::new(Arc::clone(&st), 1, 48_000, 2);
                 ao.started = true;
                 ao.queued.push_back(QueuedAudioOutBuffer {
                     due_tick: None,
                     client_ptr: 0xCAFE_BABE,
+                    data_addr: 0,
+                    data_size: 0,
                     sample_count: 512,
                     submitted_to_sink: false,
                 });
@@ -6341,5 +6449,94 @@ mod tests {
         assert_eq!(kernel.service_ref_count(ev_obj), 1);
         router.reclaim_session(&mut kernel, dev_sess);
         assert_eq!(kernel.service_ref_count(ev_obj), 0);
+    }
+
+    #[test]
+    fn audout_reads_guest_pcm_samples_and_clears_stream_on_stop() {
+        #[derive(Debug, Default)]
+        struct PcmCaptureSink {
+            submitted: Mutex<Vec<(u32, u32, u32, f32, Vec<i16>)>>,
+            cleared: Mutex<Vec<u32>>,
+        }
+
+        impl AudioPcmSink for PcmCaptureSink {
+            fn submit_pcm_metadata(&self, _: u32, _: u32, _: f32, _: u64) {}
+
+            fn submit_pcm_i16(
+                &self,
+                stream_id: u32,
+                sample_rate: u32,
+                channel_count: u32,
+                volume: f32,
+                samples: &[i16],
+            ) {
+                self.submitted.lock().unwrap().push((
+                    stream_id,
+                    sample_rate,
+                    channel_count,
+                    volume,
+                    samples.to_vec(),
+                ));
+            }
+
+            fn clear_stream(&self, stream_id: u32) {
+                self.cleared.lock().unwrap().push(stream_id);
+            }
+        }
+
+        let mut env = Env::new();
+        let sink = Arc::new(PcmCaptureSink::default());
+        env.state
+            .lock()
+            .unwrap()
+            .set_pcm_sink(Arc::clone(&sink) as Arc<dyn AudioPcmSink>);
+        let mgr = env.open("audout:u");
+        let b_name = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: u64::try_from(AUDIO_DEVICE_NAME_SIZE).unwrap(),
+            flags: 0,
+        }];
+        let open_r = env.call_bufs(mgr, 1, &[0u8; 8], &[], &[], &b_name, &[]);
+        let out = resolve_move_session(&env.kernel, open_r.move_handles[0]);
+        assert_eq!(env.call(out, 1, &[]).result, ResultCode::SUCCESS); // StartAudioOut
+
+        // Write 4 stereo i16 samples into guest RAM and pass via AudioOutBuffer.samples (0x08).
+        let pcm_va = BUF_A0_VA + 0x100;
+        let expected: [i16; 8] = [1000, -1000, 12345, -12345, 500, 750, -300, 400];
+        let mut pcm_bytes = Vec::with_capacity(expected.len() * 2);
+        for s in expected {
+            pcm_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        env.mem.write_raw(pcm_va, &pcm_bytes);
+
+        let mut desc = [0u8; AUDIO_OUT_BUFFER_STRUCT_SIZE];
+        desc[0x08..0x10].copy_from_slice(&pcm_va.to_le_bytes());
+        desc[0x10..0x18].copy_from_slice(&(pcm_bytes.len() as u64).to_le_bytes());
+        desc[0x18..0x20].copy_from_slice(&(pcm_bytes.len() as u64).to_le_bytes());
+        env.mem.write_raw(BUF_A0_VA, &desc);
+        let a_buf = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(AUDIO_OUT_BUFFER_STRUCT_SIZE).unwrap(),
+            flags: 0,
+        }];
+        assert_eq!(
+            env.call_bufs(out, 3, &0x1234_u64.to_le_bytes(), &[], &a_buf, &[], &[])
+                .result,
+            ResultCode::SUCCESS
+        );
+
+        let captured = sink.submitted.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let (sid, sr, ch, vol, ref got) = captured[0];
+        assert!(sid >= 1);
+        assert_eq!(sr, 48_000);
+        assert_eq!(ch, 2);
+        assert!((vol - 1.0).abs() < 1e-6);
+        assert_eq!(got.as_slice(), &expected);
+        drop(captured);
+
+        // StopAudioOut clears queued host stream samples.
+        assert_eq!(env.call(out, 2, &[]).result, ResultCode::SUCCESS);
+        assert_eq!(sink.cleared.lock().unwrap().as_slice(), &[sid]);
     }
 }

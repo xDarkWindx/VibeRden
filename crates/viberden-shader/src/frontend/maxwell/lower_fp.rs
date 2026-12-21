@@ -415,23 +415,15 @@ impl LowerCtx<'_> {
                     MaxwellOpcode::I2fCbuf => SrcForm::Cbuf,
                     _ => SrcForm::Imm20,
                 };
-                let src = self.read_src_u32(form, raw, off)?;
-                self.lower_i2f(raw, src, guard, off)?;
+                self.lower_i2f(form, raw, guard, off)?;
             }
-            MaxwellOpcode::F2iReg | MaxwellOpcode::F2iCbuf => {
-                let form = if opcode == MaxwellOpcode::F2iReg {
-                    SrcForm::Reg
-                } else {
-                    SrcForm::Cbuf
+            MaxwellOpcode::F2iReg | MaxwellOpcode::F2iCbuf | MaxwellOpcode::F2iImm => {
+                let form = match opcode {
+                    MaxwellOpcode::F2iReg => SrcForm::Reg,
+                    MaxwellOpcode::F2iCbuf => SrcForm::Cbuf,
+                    _ => SrcForm::Imm20,
                 };
-                let src = self.read_src_f32(form, raw, off)?;
-                self.lower_f2i(raw, src, guard, off)?;
-            }
-            MaxwellOpcode::F2iImm => {
-                return Err(ShaderError::UnsupportedFeature {
-                    offset: off,
-                    detail: "F2I immediate form not supported",
-                });
+                self.lower_f2i(form, raw, guard, off)?;
             }
             MaxwellOpcode::F2fReg | MaxwellOpcode::F2fCbuf | MaxwellOpcode::F2fImm => {
                 self.lower_f2f(opcode, raw, guard, off)?;

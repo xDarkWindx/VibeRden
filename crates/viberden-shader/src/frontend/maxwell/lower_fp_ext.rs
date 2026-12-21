@@ -422,7 +422,7 @@ impl LowerCtx<'_> {
         (lo, hi)
     }
 
-    fn read_double_reg(&mut self, reg: u8, off: u32) -> Result<ValueId, ShaderError> {
+    pub(super) fn read_double_reg(&mut self, reg: u8, off: u32) -> Result<ValueId, ShaderError> {
         if usize::from(reg) == REG_RZ {
             return Ok(self.const_f32(0.0));
         }
@@ -437,7 +437,7 @@ impl LowerCtx<'_> {
         Ok(self.packed_f64_to_f32(lo, hi))
     }
 
-    fn write_double_reg(
+    pub(super) fn write_double_reg(
         &mut self,
         dest: u8,
         val: ValueId,
@@ -459,7 +459,7 @@ impl LowerCtx<'_> {
         Ok(())
     }
 
-    fn read_double_cbuf(&mut self, raw: u64, off: u32) -> Result<ValueId, ShaderError> {
+    pub(super) fn read_double_cbuf(&mut self, raw: u64, off: u32) -> Result<ValueId, ShaderError> {
         let binding = u32::try_from((raw >> 34) & 0x1F).unwrap_or(0);
         if binding >= 18 {
             return Err(ShaderError::UnsupportedFeature {
@@ -504,7 +504,7 @@ impl LowerCtx<'_> {
         clippy::cast_possible_truncation,
         reason = "IEEE 754 f64->f32 narrowing"
     )]
-    fn read_double_imm20(&mut self, raw: u64) -> ValueId {
+    pub(super) fn read_double_imm20(&mut self, raw: u64) -> ValueId {
         let sign = ((raw >> 56) & 1) << 63;
         let val = ((raw >> 20) & 0x7_FFFF) << 44;
         let f = f64::from_bits(sign | val) as f32;

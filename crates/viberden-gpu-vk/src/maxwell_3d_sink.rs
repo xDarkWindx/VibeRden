@@ -2684,7 +2684,13 @@ pub(crate) fn read_tic_texture_data_with_gob_swap_diag(
         turing_gob_swap,
         false,
         false,
-        &mut |va, dst| bus.read_gpu(va, dst),
+        &mut |va, dst| {
+            if tic.is_sparse {
+                bus.read_gpu_zero_unmapped(va, dst).map(|_| ())
+            } else {
+                bus.read_gpu(va, dst)
+            }
+        },
     );
     if matches!(
         res,
@@ -2840,11 +2846,6 @@ fn read_tic_texture_data_with_reader_ex(
     if tic.msaa_mode != MsaaMode::Msaa1x1 {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_tic_msaa",
-        });
-    }
-    if tic.is_sparse {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_sparse",
         });
     }
     if tic.tile_width_in_gobs != 0 {
@@ -3593,6 +3594,7 @@ impl TextureDecodeCache {
     fn read_and_hash_guest_bytes(
         address: GpuVAddr,
         footprint: u64,
+        is_sparse: bool,
         bus: &mut dyn GpuMemoryBus,
         scratch: &mut DrawScratchBuffers,
     ) -> Option<(u64, u64)> {
@@ -3601,7 +3603,11 @@ impl TextureDecodeCache {
             return None;
         }
         let raw = scratch.prepare_tex_raw(len);
-        bus.read_gpu(address, raw).ok()?;
+        if is_sparse {
+            bus.read_gpu_zero_unmapped(address, raw).ok()?;
+        } else {
+            bus.read_gpu(address, raw).ok()?;
+        }
         Some(crate::maxwell_3d::fnv1a_128_fast(raw))
     }
 
@@ -3844,9 +3850,13 @@ impl TextureDecodeCache {
                     }
                 };
 
-            if let Some(content_hash) =
-                Self::read_and_hash_guest_bytes(tic.address, footprint, bus, scratch)
-            {
+            if let Some(content_hash) = Self::read_and_hash_guest_bytes(
+                tic.address,
+                footprint,
+                tic.is_sparse,
+                bus,
+                scratch,
+            ) {
                 if let Some(entry) = self.entries.get_mut(&key)
                     && entry.footprint == footprint
                     && entry.content_hash == content_hash
@@ -3917,7 +3927,13 @@ impl TextureDecodeCache {
             self.turing_gob_swap,
             recompress_bc3,
             gpu_astc,
-            &mut |va, dst| bus.read_gpu(va, dst),
+            &mut |va, dst| {
+                if tic.is_sparse {
+                    bus.read_gpu_zero_unmapped(va, dst).map(|_| ())
+                } else {
+                    bus.read_gpu(va, dst)
+                }
+            },
         )?;
         self.misses = self.misses.saturating_add(1);
         Ok(decoded)
@@ -4085,7 +4101,13 @@ impl TextureDecodeCache {
                 }
             };
         let mut raw_guest = vec![0u8; len];
-        if let Err(err) = bus.read_gpu(tic.address, &mut raw_guest) {
+        let read_res = if tic.is_sparse {
+            bus.read_gpu_zero_unmapped(tic.address, &mut raw_guest)
+                .map(|_| ())
+        } else {
+            bus.read_gpu(tic.address, &mut raw_guest)
+        };
+        if let Err(err) = read_res {
             return Err(err);
         }
         let content_hash = crate::maxwell_3d::fnv1a_128_fast(&raw_guest);
@@ -32857,7 +32879,7 @@ mod tests {
         assert_eq!(null_res[0].pixels.as_ref(), &[0u8, 0, 0, 0]);
 
         // Non-identity swizzle is now decoded into vk::ComponentSwizzle (Wave 22C);
-        // MSAA != 1x1 and sparse TICs still fail closed.
+        // sparse TICs decode via zero-filled unmapped reads; MSAA != 1x1 still fails closed.
         let mut swizzle_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
         swizzle_tic[0] = (swizzle_tic[0] & !(7 << 19)) | (3 << 19); // X=G
         bus.write_words(header_va, &swizzle_tic);
@@ -32880,35 +32902,53 @@ mod tests {
         .unwrap();
         assert_eq!(swiz_dec[0].swizzle[0], vk::ComponentSwizzle::G);
 
-        let mut msaa_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
-        msaa_tic[7] |= 1 << 8; // Msaa2x1
         let mut sparse_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
         sparse_tic[5] |= 1 << 30; // is_sparse
-        for (tic_w, expected_op) in [
-            (msaa_tic, "maxwell3d_tic_msaa"),
-            (sparse_tic, "maxwell3d_tic_sparse"),
-        ] {
-            bus.write_words(header_va, &tic_w);
-            assert_eq!(
-                fetch_maxwell_textures_2d(
-                    ShaderStage::Fragment,
-                    &[Texture2dBinding {
-                        binding: b0,
-                        cbuf_binding: None,
-                        cbuf_byte_offset: 0,
-                        target: TexTarget::Color2D,
-                        query_only: false,
-                    }],
-                    &cbufs,
-                    0,
-                    false,
-                    header_pool,
-                    sampler_pool,
-                    &mut bus,
-                ),
-                Err(GpuExecError::UnsupportedOp { op: expected_op })
-            );
-        }
+        bus.write_words(header_va, &sparse_tic);
+        assert!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_binding: None,
+                    cbuf_byte_offset: 0,
+                    target: TexTarget::Color2D,
+                    query_only: false,
+                }],
+                &cbufs,
+                0,
+                false,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            )
+            .is_ok()
+        );
+
+        let mut msaa_tic = make_tic_a8b8g8r8(tex_va, 8, 2, false, 32, 1);
+        msaa_tic[7] |= 1 << 8; // Msaa2x1
+        bus.write_words(header_va, &msaa_tic);
+        assert_eq!(
+            fetch_maxwell_textures_2d(
+                ShaderStage::Fragment,
+                &[Texture2dBinding {
+                    binding: b0,
+                    cbuf_binding: None,
+                    cbuf_byte_offset: 0,
+                    target: TexTarget::Color2D,
+                    query_only: false,
+                }],
+                &cbufs,
+                0,
+                false,
+                header_pool,
+                sampler_pool,
+                &mut bus,
+            ),
+            Err(GpuExecError::UnsupportedOp {
+                op: "maxwell3d_tic_msaa"
+            })
+        );
 
         // rt_pixel_width_and_format boundaries
     }

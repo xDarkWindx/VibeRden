@@ -17483,7 +17483,13 @@ impl Maxwell3dVkSession {
                             self.heap_resident_handles.push(h);
                         }
                     }
-                    ResidentTexSource::MipChainAssemble { .. } => {}
+                    ResidentTexSource::MipChainAssemble { mips, .. } => {
+                        for (mip_key, _, _, _, _) in mips.iter() {
+                            if let Some(h) = self.resident_surfaces.handle_for_key(mip_key) {
+                                self.heap_resident_handles.push(h);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -20138,17 +20144,24 @@ impl Maxwell3dVkSession {
             transient.pooled_feedback_images.push(old.fb);
         }
         if !self.mip_chain_cache.contains_key(&cache_key) {
-            const MAX_CACHED_MIP_CHAINS: usize = 64;
-            if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS
-                && let Some(victim_key) = self
+            const MAX_CACHED_MIP_CHAINS: usize = 256;
+            if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS {
+                let heap_ref = self.bindless_heap.as_ref();
+                if let Some(victim_key) = self
                     .mip_chain_cache
                     .iter()
-                    .filter(|(_, v)| v.last_used != fb_seq)
+                    .filter(|(_, v)| {
+                        v.last_used != fb_seq
+                            && !heap_ref.is_some_and(|h| {
+                                v.fb.views.values().any(|&view| h.any_slot_contains_view(view))
+                            })
+                    })
                     .min_by_key(|(_, v)| v.last_used)
                     .map(|(k, _)| k.clone())
-                && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
-            {
-                transient.pooled_feedback_images.push(evicted.fb);
+                    && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
+                {
+                    transient.pooled_feedback_images.push(evicted.fb);
+                }
             }
             let fb = if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
                 p.width == *mip0_w
@@ -20501,6 +20514,8 @@ impl Maxwell3dVkSession {
                     .ok_or_else(finished_err)?;
                 let view_type = if asm.cube_compatible {
                     vk::ImageViewType::CUBE
+                } else if asm.array_layers > 1 {
+                    vk::ImageViewType::TYPE_2D_ARRAY
                 } else {
                     vk::ImageViewType::TYPE_2D
                 };

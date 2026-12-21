@@ -216,6 +216,12 @@ impl BindlessHeap {
             .is_some_and(|slot| slot.view_counts.contains_key(&view))
     }
 
+    pub(crate) fn any_slot_contains_view(&self, view: vk::ImageView) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.view_counts.contains_key(&view))
+    }
+
     pub(crate) fn mark_pending_used(&mut self) {
         if let Some(slot) = self.slots.get_mut(self.active) {
             slot.used_in_pending = true;

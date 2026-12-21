@@ -2452,4 +2452,55 @@ mod tests {
         assert_eq!(reader.take_pending_audio(), None);
         srv.join().unwrap();
     }
+
+    #[test]
+    fn live_settings_and_small_reports_cross_the_socket_until_the_launcher_leaves() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = FrameStreamClient::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut launcher, _) = listener.accept().unwrap();
+        let (mut reader, mut writer) = client.split();
+
+        let rate = DisplayRatePacket {
+            target_fps: 30,
+            swap_interval: 2,
+            refresh_hz: 60,
+        };
+        let builds = viberden_gpu_vk::ShaderBuildSnapshot {
+            building: 1,
+            built: 9,
+        };
+        assert!(writer.send_rate(rate));
+        assert!(writer.send_shader_builds(builds));
+        let mut received = [0_u8; VRFR_HEADER_SIZE * 2];
+        launcher
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        launcher.read_exact(&mut received).unwrap();
+        let (first, second) = received.split_at(VRFR_HEADER_SIZE);
+        assert_eq!(first, rate.encode_vrrt());
+        assert_eq!(second, encode_vrsh(builds));
+
+        let live = *b"VRLC\x05\x02\x28\x01\x03\x01\0\0";
+        assert_eq!(reader.take_pending_live(), None);
+        launcher.write_all(&live).unwrap();
+        let mut taken = None;
+        for _ in 0..200 {
+            let _ = reader.poll_inputs();
+            taken = reader.take_pending_live();
+            if taken.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(taken, Some(live));
+        assert_eq!(reader.take_pending_live(), None, "delivered once");
+
+        // A setting from a launcher that is gone must not reach the game later.
+        reader.pending_live = Some(live);
+        reader.mark_disconnected("test");
+        assert_eq!(reader.pending_live, None);
+        assert_eq!(reader.take_pending_live(), None);
+        assert!(!writer.send_rate(rate));
+        assert!(!writer.send_shader_builds(builds));
+    }
 }

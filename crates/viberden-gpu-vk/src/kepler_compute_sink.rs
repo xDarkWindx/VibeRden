@@ -43,7 +43,7 @@ use crate::maxwell_3d_sink::reject_overlapping_writable_ssbos;
 use crate::maxwell_3d_sink::{
     ShaderBytecodeCache, ShaderDumpTarget, SsboContentCache, SsboRangeOwner, SsboWritebackEntry,
     StageSsboAcc, TicDecodedData, build_sampler_from_tsc, check_surface_limit,
-    compute_block_linear_mip_layout, decode_tic_metadata_only, decode_tic_metadata_with_format,
+    compute_block_linear_mip_layout_with_tile_width, decode_tic_metadata_only, decode_tic_metadata_with_format,
     fetch_stage_ssbos_with_cache,
     find_overlapping_writable_alias_pair, fnv1a64, for_each_changed_byte_span,
     format_tic_unmapped_diagnostic, read_tic_texture_data_with_gob_swap_diag,
@@ -561,7 +561,7 @@ pub(crate) fn resolve_storage_image_slice_layout(
             u32::from(tic.max_mip_level).saturating_add(1),
         )
     };
-    let (mips, layer_stride) = compute_block_linear_mip_layout(
+    let (mips, layer_stride) = compute_block_linear_mip_layout_with_tile_width(
         tic.width,
         tic.height,
         tic.depth,
@@ -570,6 +570,7 @@ pub(crate) fn resolve_storage_image_slice_layout(
         bpp,
         tic.block_size_log2[1],
         tic.block_size_log2[2],
+        tic.tile_width_in_gobs,
         is_1d,
         is_3d,
         total_mips,
@@ -1936,7 +1937,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                         && let Some(fmt_info) = tic_format_info(tic.format)
                     {
                         let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
-                        compute_block_linear_mip_layout(
+                        compute_block_linear_mip_layout_with_tile_width(
                             tic.width,
                             tic.height,
                             1,
@@ -1945,6 +1946,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                             fmt_info.bytes_per_block,
                             tic.block_size_log2[1],
                             tic.block_size_log2[2],
+                            tic.tile_width_in_gobs,
                             false,
                             false,
                             total_mips,
@@ -2054,7 +2056,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             let total_mips = u32::from(tic.max_mip_level).saturating_add(1);
             let mip_count = u32::from(eff_max_mip).saturating_add(1);
             if retargeted.array_layers == expected_layers
-                && let Ok((mips, layer_stride)) = compute_block_linear_mip_layout(
+                && let Ok((mips, layer_stride)) = compute_block_linear_mip_layout_with_tile_width(
                     tic.width,
                     tic.height,
                     1,
@@ -2063,6 +2065,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                     fmt_info.bytes_per_block,
                     tic.block_size_log2[1],
                     tic.block_size_log2[2],
+                    tic.tile_width_in_gobs,
                     false,
                     false,
                     total_mips,

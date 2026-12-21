@@ -1925,21 +1925,30 @@ fn adjust_tile_size(shift: u8, unit_factor: u32, dimension: u32) -> u8 {
     s
 }
 
-/// Matches Tegra X1 `AlignLayerSize` (`Vibeden util.cpp:306-318`, `tegra_swizzle`):
-/// uses **pixel height** (`base_height`), not block rows.
-fn align_layer_size(
+/// Matches Tegra X1 `AlignLayerSize` (`Vibeden util.cpp:299-318`, `tegra_swizzle`):
+/// uses **pixel height** (`base_height`), not block rows. When `tile_width_in_gobs > 0`, aligns to
+/// `512 << (tile_width_in_gobs + base_height_log2 + base_depth_log2)` per Ryujinx `SizeCalculator`.
+fn align_layer_size_with_tile_width(
     size_bytes: u64,
     base_height: u32,
     base_depth: u32,
     base_height_log2: u8,
     base_depth_log2: u8,
+    tile_width_in_gobs: u8,
 ) -> Result<u64, GpuExecError> {
-    let bh = adjust_tile_size(base_height_log2, 8, base_height);
-    let bd = adjust_tile_size(base_depth_log2, 1, base_depth);
-    let block_shift = 9u32
-        .saturating_add(u32::from(bh))
-        .saturating_add(u32::from(bd));
-    let align = 1u64 << block_shift;
+    let block_shift = if tile_width_in_gobs > 0 {
+        9u32.saturating_add(u32::from(tile_width_in_gobs))
+            .saturating_add(u32::from(base_height_log2))
+            .saturating_add(u32::from(base_depth_log2))
+    } else {
+        let bh = adjust_tile_size(base_height_log2, 8, base_height);
+        let bd = adjust_tile_size(base_depth_log2, 1, base_depth);
+        9u32.saturating_add(u32::from(bh))
+            .saturating_add(u32::from(bd))
+    };
+    let align = 1u64
+        .checked_shl(block_shift)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
     let rem = size_bytes.checked_rem(align).unwrap_or(0);
     if rem == 0 {
         Ok(size_bytes)
@@ -1950,6 +1959,54 @@ fn align_layer_size(
     }
 }
 
+/// Computes the block-linear horizontal stride in bytes for a mip level with `tile_width_in_gobs`
+/// (`Vibeden util.cpp:191-232` / `decoders.cpp:188`). Small mip levels drop tile-width alignment
+/// back to 1 GOB (64 B).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches Tegra X1 GobSize/IsSmallerThanGobSize/StrideAlignment parameters directly"
+)]
+fn align_row_bytes_for_tile_width(
+    bx: u32,
+    by: u32,
+    depth: u32,
+    bytes_per_block: u32,
+    row_bytes: u32,
+    base_height_log2: u8,
+    base_depth_log2: u8,
+    is_3d: bool,
+    tile_width_in_gobs: u8,
+) -> Result<u32, GpuExecError> {
+    if tile_width_in_gobs == 0 {
+        return Ok(row_bytes);
+    }
+    let tws = u32::from(tile_width_in_gobs);
+    let bpp_log2 = bytes_per_block.trailing_zeros();
+    let gob_w_shift = 6u32.saturating_sub(bpp_log2).saturating_add(tws);
+    let gob_h_shift = 3u32.saturating_add(u32::from(base_height_log2));
+    let base_d_shift = if is_3d {
+        u32::from(base_depth_log2)
+    } else {
+        0
+    };
+    let is_small = 1u32.checked_shl(gob_w_shift).is_some_and(|w| bx <= w)
+        || 1u32.checked_shl(gob_h_shift).is_some_and(|h| by <= h)
+        || 1u32.checked_shl(base_d_shift).is_some_and(|d| depth < d);
+    if is_small {
+        return Ok(row_bytes);
+    }
+    let align_gobs = 1u32
+        .checked_shl(tws)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    let gobs_x = ceil_div_u32(row_bytes, 64);
+    let aligned_gobs_x = ceil_div_u32(gobs_x, align_gobs)
+        .checked_mul(align_gobs)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+    aligned_gobs_x
+        .checked_mul(64)
+        .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct BlockLinearMipLayout {
     pub(crate) offset: u64,
@@ -1957,6 +2014,10 @@ pub(crate) struct BlockLinearMipLayout {
     pub(crate) height: u32,
     pub(crate) depth: u32,
     pub(crate) row_bytes: u32,
+    /// Horizontal byte stride of the block-linear GOB array (equals `row_bytes` when
+    /// `tile_width_in_gobs == 0` or on small mip levels; aligned to `64 << tile_width_in_gobs`
+    /// otherwise).
+    pub(crate) tiled_row_bytes: u32,
     pub(crate) blocks_y: u32,
     pub(crate) height_log2: u8,
     pub(crate) depth_log2: u8,
@@ -1976,6 +2037,7 @@ fn compute_block_linear_mip_layout_stack(
     bytes_per_block: u32,
     base_height_log2: u8,
     base_depth_log2: u8,
+    tile_width_in_gobs: u8,
     is_1d: bool,
     is_3d: bool,
     total_mips: u32,
@@ -1997,6 +2059,17 @@ fn compute_block_linear_mip_layout_stack(
         let row_bytes = bx
             .checked_mul(bytes_per_block)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let tiled_row_bytes = align_row_bytes_for_tile_width(
+            bx,
+            by,
+            md,
+            bytes_per_block,
+            row_bytes,
+            base_height_log2,
+            base_depth_log2,
+            is_3d,
+            tile_width_in_gobs,
+        )?;
         let (mip_height_log2, mip_depth_log2) = if total_mips == 1 {
             (base_height_log2, if is_3d { base_depth_log2 } else { 0 })
         } else {
@@ -2009,14 +2082,21 @@ fn compute_block_linear_mip_layout_stack(
                 },
             )
         };
-        let foot =
-            block_linear_footprint_bytes(row_bytes, by, md, mip_height_log2, mip_depth_log2)?.get();
+        let foot = block_linear_footprint_bytes(
+            tiled_row_bytes,
+            by,
+            md,
+            mip_height_log2,
+            mip_depth_log2,
+        )?
+        .get();
         *slot = BlockLinearMipLayout {
             offset: layer_stride,
             width: mw,
             height: mh,
             depth: md,
             row_bytes,
+            tiled_row_bytes,
             blocks_y: by,
             height_log2: mip_height_log2,
             depth_log2: mip_depth_log2,
@@ -2032,16 +2112,18 @@ fn compute_block_linear_mip_layout_stack(
         ceil_div_u32(height.max(1), block_h).saturating_mul(block_h)
     };
     let base_d = if is_3d { depth.max(1) } else { 1 };
-    let aligned_stride = align_layer_size(
+    let aligned_stride = align_layer_size_with_tile_width(
         layer_stride,
         base_h,
         base_d,
         base_height_log2,
         if is_3d { base_depth_log2 } else { 0 },
+        tile_width_in_gobs,
     )?;
     Ok((mips, count, aligned_stride))
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "computes pure Tegra X1 block-linear mipmap chain offsets and aligned layer stride"
@@ -2059,6 +2141,40 @@ pub(crate) fn compute_block_linear_mip_layout(
     is_3d: bool,
     total_mips: u32,
 ) -> Result<(Vec<BlockLinearMipLayout>, u64), GpuExecError> {
+    compute_block_linear_mip_layout_with_tile_width(
+        width,
+        height,
+        depth,
+        block_w,
+        block_h,
+        bytes_per_block,
+        base_height_log2,
+        base_depth_log2,
+        0,
+        is_1d,
+        is_3d,
+        total_mips,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes pure Tegra X1 block-linear mipmap chain offsets and aligned layer stride with tile_width_in_gobs"
+)]
+pub(crate) fn compute_block_linear_mip_layout_with_tile_width(
+    width: u32,
+    height: u32,
+    depth: u32,
+    block_w: u32,
+    block_h: u32,
+    bytes_per_block: u32,
+    base_height_log2: u8,
+    base_depth_log2: u8,
+    tile_width_in_gobs: u8,
+    is_1d: bool,
+    is_3d: bool,
+    total_mips: u32,
+) -> Result<(Vec<BlockLinearMipLayout>, u64), GpuExecError> {
     let mut mips = Vec::with_capacity(usize::try_from(total_mips).unwrap_or(16));
     let mut layer_stride: u64 = 0;
     for m in 0..total_mips {
@@ -2070,6 +2186,17 @@ pub(crate) fn compute_block_linear_mip_layout(
         let row_bytes = bx
             .checked_mul(bytes_per_block)
             .ok_or(GpuExecError::InvalidSurface("maxwell3d_tic_size_overflow"))?;
+        let tiled_row_bytes = align_row_bytes_for_tile_width(
+            bx,
+            by,
+            md,
+            bytes_per_block,
+            row_bytes,
+            base_height_log2,
+            base_depth_log2,
+            is_3d,
+            tile_width_in_gobs,
+        )?;
         // Single-mip surfaces preserve the descriptor's block_height/block_depth unshrunk
         // (matches Vibeden util.cpp:176-182).
         let (mip_height_log2, mip_depth_log2) = if total_mips == 1 {
@@ -2084,14 +2211,21 @@ pub(crate) fn compute_block_linear_mip_layout(
                 },
             )
         };
-        let foot =
-            block_linear_footprint_bytes(row_bytes, by, md, mip_height_log2, mip_depth_log2)?.get();
+        let foot = block_linear_footprint_bytes(
+            tiled_row_bytes,
+            by,
+            md,
+            mip_height_log2,
+            mip_depth_log2,
+        )?
+        .get();
         mips.push(BlockLinearMipLayout {
             offset: layer_stride,
             width: mw,
             height: mh,
             depth: md,
             row_bytes,
+            tiled_row_bytes,
             blocks_y: by,
             height_log2: mip_height_log2,
             depth_log2: mip_depth_log2,
@@ -2107,12 +2241,13 @@ pub(crate) fn compute_block_linear_mip_layout(
         ceil_div_u32(height.max(1), block_h).saturating_mul(block_h)
     };
     let base_d = if is_3d { depth.max(1) } else { 1 };
-    let aligned_stride = align_layer_size(
+    let aligned_stride = align_layer_size_with_tile_width(
         layer_stride,
         base_h,
         base_d,
         base_height_log2,
         if is_3d { base_depth_log2 } else { 0 },
+        tile_width_in_gobs,
     )?;
     Ok((mips, aligned_stride))
 }
@@ -2321,7 +2456,7 @@ fn read_tic_block_linear_chain(
     turing_gob_swap: bool,
     read_gpu: &mut impl FnMut(GpuVAddr, &mut [u8]) -> Result<(), GpuExecError>,
 ) -> Result<BlockLinearChainDecoded, GpuExecError> {
-    let (mip_offsets, layer_stride) = compute_block_linear_mip_layout(
+    let (mip_offsets, layer_stride) = compute_block_linear_mip_layout_with_tile_width(
         tic.width,
         tic.height,
         tic.depth,
@@ -2330,6 +2465,7 @@ fn read_tic_block_linear_chain(
         bytes_per_block,
         tic.block_size_log2[1],
         tic.block_size_log2[2],
+        tic.tile_width_in_gobs,
         is_1d,
         is_3d,
         total_mips,
@@ -2392,7 +2528,7 @@ fn read_tic_block_linear_chain(
             for z in 0..mip.depth {
                 let rect = BlockLinearSubrect {
                     surface: BlockLinearSurfaceDesc {
-                        width_bytes: mip.row_bytes,
+                        width_bytes: mip.tiled_row_bytes,
                         height: mip.blocks_y,
                         depth: mip.depth,
                         block_height_log2: mip.height_log2,
@@ -2848,11 +2984,6 @@ fn read_tic_texture_data_with_reader_ex(
             op: "maxwell3d_tic_msaa",
         });
     }
-    if tic.tile_width_in_gobs != 0 {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_tile_width_in_gobs_unsupported",
-        });
-    }
     if tic.address.get() == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
     }
@@ -3082,6 +3213,7 @@ fn compute_tic_cache_footprint(tic: &TicDescriptor) -> Option<u64> {
                 fmt_info.bytes_per_block,
                 tic.block_size_log2[1],
                 tic.block_size_log2[2],
+                tic.tile_width_in_gobs,
                 is_1d,
                 is_3d,
                 total_mips,
@@ -4572,6 +4704,7 @@ fn try_resolve_resident_tex_binding(
             fmt_info.bytes_per_block,
             tic.block_size_log2[1],
             tic.block_size_log2[2],
+            tic.tile_width_in_gobs,
             false,
             false,
             total_mips,

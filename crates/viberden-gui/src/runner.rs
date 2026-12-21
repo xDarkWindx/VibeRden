@@ -293,7 +293,9 @@ impl LiveTelemetry {
     /// Returns the target per-frame budget in milliseconds (`33.33 ms` at 30 FPS, `16.67 ms` at 60 FPS).
     #[must_use]
     pub(crate) fn target_frametime_ms(&self) -> f32 {
-        let target = u16::try_from(self.effective_target_fps()).unwrap_or(60).max(1);
+        let target = u16::try_from(self.effective_target_fps())
+            .unwrap_or(60)
+            .max(1);
         1000.0 / f32::from(target)
     }
 }
@@ -652,7 +654,8 @@ impl CliRunner {
             return;
         }
         self.last_audio = Some(pair);
-        self.input_mailbox.publish_audio(encode_vrau(clamped, muted));
+        self.input_mailbox
+            .publish_audio(encode_vrau(clamped, muted));
     }
 
     /// Polls queued output lines, background stop completions, and exit events without blocking the UI thread.
@@ -1855,6 +1858,18 @@ pub(crate) fn load_settings_with_legacy_fallback(
     load_settings_from(canonical)
 }
 
+/// Copies a settings file that could not be read next to itself, because the next save replaces it.
+/// Returns the sentence that tells the player where the copy is.
+fn keep_invalid_config(path: &Path) -> String {
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(".invalid");
+    let copy = PathBuf::from(copy);
+    match fs::copy(path, &copy) {
+        Ok(_) => format!(" Cópia guardada em `{}`.", copy.display()),
+        Err(err) => format!(" Falha ao guardar uma cópia: {err}."),
+    }
+}
+
 /// Loads `GuiSettings` from disk, returning any non-silent diagnostic message.
 #[must_use]
 pub(crate) fn load_settings_from(path: &Path) -> (GuiSettings, Option<String>) {
@@ -1864,8 +1879,9 @@ pub(crate) fn load_settings_from(path: &Path) -> (GuiSettings, Option<String>) {
             Err(err) => (
                 GuiSettings::default(),
                 Some(format!(
-                    "Configuração `{}` inválida ({err}); usando padrões.",
-                    path.display()
+                    "Configuração `{}` inválida ({err}); usando padrões.{}",
+                    path.display(),
+                    keep_invalid_config(path)
                 )),
             ),
         },
@@ -1976,8 +1992,9 @@ pub(crate) fn load_runtime_settings_from(path: &Path) -> (RuntimeSettings, Optio
         Err(err) => (
             RuntimeSettings::default(),
             Some(format!(
-                "Configuração `{}` inválida ({err}); usando padrões.",
-                path.display()
+                "Configuração `{}` inválida ({err}); usando padrões.{}",
+                path.display(),
+                keep_invalid_config(path)
             )),
         ),
     }
@@ -2026,6 +2043,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn unreadable_settings_are_copied_before_a_save_can_replace_them() {
+        let dir = make_test_dir("invalid-config");
+        for name in ["gui.cfg", "runtime.cfg"] {
+            let path = dir.join(name);
+            fs::write(&path, "from_a_newer_build=1\n").unwrap();
+            let message = if name == "gui.cfg" {
+                load_settings_from(&path).1
+            } else {
+                load_runtime_settings_from(&path).1
+            };
+            let copy = dir.join(format!("{name}.invalid"));
+            assert!(message.unwrap().contains(&copy.display().to_string()));
+            assert_eq!(fs::read_to_string(copy).unwrap(), "from_a_newer_build=1\n");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

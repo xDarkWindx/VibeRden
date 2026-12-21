@@ -6,13 +6,23 @@ use viberden_theme::{NineSliceFrame, Rgba};
 /// Converts a theme [`Rgba`] color into an `egui::Color32`.
 #[must_use]
 pub(crate) fn to_color32(c: Rgba) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+    to_color32_alpha(c, c.a)
 }
 
 /// Converts an [`Rgba`] color with an explicit alpha override.
+///
+/// Mixed on the stored values, as Qt and CSS do. egui's own conversion mixes in linear light, which
+/// turned 12% white over black into a mid grey.
 #[must_use]
 pub(crate) fn to_color32_alpha(c: Rgba, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, alpha)
+    let mix = |channel: u8| {
+        let scaled = u16::from(channel)
+            .saturating_mul(u16::from(alpha))
+            .saturating_add(127)
+            / 255;
+        u8::try_from(scaled).unwrap_or(u8::MAX)
+    };
+    Color32::from_rgba_premultiplied(mix(c.r), mix(c.g), mix(c.b), alpha)
 }
 
 /// Stack-allocated buffer holding up to 9 `(screen_rect, uv_rect)` quads without heap allocation.
@@ -268,6 +278,15 @@ pub(crate) fn paint_live_video(ui: &mut egui::Ui, texture: &TextureHandle, size:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translucent_colors_mix_like_qt() {
+        let white = |a| to_color32_alpha(Rgba::new(255, 255, 255, 0), a).to_array();
+        assert_eq!(white(31), [31, 31, 31, 31]);
+        assert_eq!(white(255), [255; 4]);
+        let c = to_color32(Rgba::new(255, 107, 149, 36));
+        assert_eq!(c.to_array(), [36, 15, 21, 36]);
+    }
 
     #[test]
     fn nine_slice_produces_nine_contiguous_quads() {

@@ -164,6 +164,7 @@ struct SharedMultiCoreState<P, I, H> {
     active_running_cores: usize,
     pending_icache: Vec<PendingCoreIcache>,
     context_checkpoint_target: Option<KernelObjectHandle>,
+    faulting_thread: Option<KernelObjectHandle>,
     snapshot_request: bool,
     stop_reason: Option<StopReason>,
     fatal_error: Option<RunnerError>,
@@ -283,7 +284,9 @@ where
         let Some(diagnostics) = self.diagnostics.clone() else {
             return;
         };
-        let active_thread = self.in_flight_thread.iter().copied().flatten().next();
+        let active_thread = self
+            .faulting_thread
+            .or_else(|| self.in_flight_thread.iter().copied().flatten().next());
         let registers: Vec<ThreadRegisters> = self
             .threads
             .iter()
@@ -523,6 +526,7 @@ where
                 active_running_cores: 0,
                 pending_icache,
                 context_checkpoint_target: None,
+                faulting_thread: None,
                 snapshot_request: false,
                 stop_reason: None,
                 fatal_error: None,
@@ -1212,24 +1216,56 @@ fn run_core_worker<C, E, P, I, H>(
                 }
             }
             HaltReason::Breakpoint { pc, imm } => {
+                if let Ok(ctx) = core.context()
+                    && let Some(ts) = st.threads.get_mut(&run_handle)
+                {
+                    ts.ctx = ctx;
+                }
+                if st.faulting_thread.is_none() {
+                    st.faulting_thread = Some(run_handle);
+                }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::Breakpoint { pc, imm }, interrupts);
                 sched_cv.notify_all();
                 return;
             }
             HaltReason::MemoryFault { pc, fault } => {
+                if let Ok(ctx) = core.context()
+                    && let Some(ts) = st.threads.get_mut(&run_handle)
+                {
+                    ts.ctx = ctx;
+                }
+                if st.faulting_thread.is_none() {
+                    st.faulting_thread = Some(run_handle);
+                }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::MemoryFault { pc, fault }, interrupts);
                 sched_cv.notify_all();
                 return;
             }
             HaltReason::UndefinedInstruction { pc, opcode } => {
+                if let Ok(ctx) = core.context()
+                    && let Some(ts) = st.threads.get_mut(&run_handle)
+                {
+                    ts.ctx = ctx;
+                }
+                if st.faulting_thread.is_none() {
+                    st.faulting_thread = Some(run_handle);
+                }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::UndefinedInstruction { pc, opcode }, interrupts);
                 sched_cv.notify_all();
                 return;
             }
             HaltReason::UnsupportedInstruction { pc, opcode } => {
+                if let Ok(ctx) = core.context()
+                    && let Some(ts) = st.threads.get_mut(&run_handle)
+                {
+                    ts.ctx = ctx;
+                }
+                if st.faulting_thread.is_none() {
+                    st.faulting_thread = Some(run_handle);
+                }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(
                     StopReason::UnsupportedInstruction { pc, opcode },
@@ -1239,6 +1275,14 @@ fn run_core_worker<C, E, P, I, H>(
                 return;
             }
             HaltReason::InternalFault(kind) => {
+                if let Ok(ctx) = core.context()
+                    && let Some(ts) = st.threads.get_mut(&run_handle)
+                {
+                    ts.ctx = ctx;
+                }
+                if st.faulting_thread.is_none() {
+                    st.faulting_thread = Some(run_handle);
+                }
                 let _ = st.ipc.gaps_mut().mark_last_causal();
                 st.set_stop(StopReason::InternalFault(kind), interrupts);
                 sched_cv.notify_all();

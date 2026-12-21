@@ -139,26 +139,34 @@ Comparação visual direta entre `capture1-medio/plaza.png` (Vibeden, `Tue 7:21`
 - **`dk_probe.nro`** (`4.140.000` draws, `37,26M` palavras de CB, `fast`): **`8,40 s`** total / **`7,86 s`** `gpfifo` = **`1,900 µs/draw`** (**`526,4k draws/s`**, `-19,2%` vs `p14b` `2,352 µs/draw` e **`5,8×`** vs baseline `11,03 µs/draw`); em `10.000 draws/quadro`, `isolated cpu+gpu frame = 16,66 ms` (**60 FPS cravados**), `vk_wait = 0,4 ms`, `0` erros/mismatches.
 - **`amberlith-1.31.0.nro`** (Switch 1 Maxwell, 46 suítes, `fast`): **zero regressões** (contagens idênticas à baseline `amberlith_sw1` em todas as 46 suítes: `21.901` submits, `67.400` draws, `9.072` DMAs, `130` computes); `gpfifo` caiu de `7.655,6 ms → 5.699,6 ms` (**`-25,5%`**), `wwait` caiu de `588,8 ms → 7,7 ms` (**`-98,7%`**) e `vk_land` de `3.922,1 ms → 3.269,3 ms` (**`-16,6%`**).
 
-### Marco P15h — Compatibilidade e Validação Multijogo Pré-P16 (`2c19655..fe76dc0`)
+### Marco P15h — Compatibilidade e Validação Multijogo Pré-P16 (`2c19655..d37179a`)
 
-Correções de causa raiz entregues antes do P16:
-- `2c19655` (**P15h-1**): comita uploads de texturas residentes carregados por um draw que falha na validação de pipeline e reseta entradas de pixels elididos em `TextureDecodeCache` em erro do worker (`maxwell_3d.rs`, `maxwell_3d_sink.rs`). Eliminou todos os `556` erros em cascata `invalid_maxwell_texture_upload (data_len=0)` no *Enter the Gungeon*.
-- `ec215c7` (**P15h-2**): implementa `ISET.CC`, `ISET.X` e `ISETP.X` com comparação 64-bit exata (`eval_ext_int_cmp`) validada por `spirv-val` (`viberden-shader`). Eliminou `ISET X/CC not supported` no *Ori*.
-- `fe76dc0` (**P15h-3**): suporta `TriangleFan` (`6`), `Polygon` (`9`), `Quads` (`7`), `QuadStrip` (`8`) e `LineLoop` (`2`) no caminho `resident` e `exact` (`maxwell_3d.rs`, `maxwell_3d_sink.rs`). Eliminou todos os `717` erros `maxwell3d_topology` no *Shovel Knight Dig* e `147` no *Rune Factory 3*.
+Correções de causa raiz entregues antes do P16 (zero `if` por jogo, zero *quickfix*):
+- **P15h-1..3 (`2c19655..fe76dc0`):** commit de uploads de texturas residentes antes de falhas de validação + reset em erro do worker (`2c19655`), `ISET.CC`/`ISET.X`/`ISETP.X` 64-bit (`ec215c7`), e topologias `TriangleFan`/`Polygon`/`Quads`/`QuadStrip`/`LineLoop` (`fe76dc0`).
+- **GUI Performance Lab oculto (`bfdbc89`):** aba secreta na GUI (`Ctrl+Shift+P` ou 5 cliques em `"Emulação, Chaves e Debug Server"`) para habilitar `dynarmic-fast`, preset `fast`, `cpu_threading=multicore` e demais políticas não-default sem poluir o fluxo padrão.
+- **Defaults Maxwell, display VI e HOS (`ec7b120..a7cc013`, `7bfa2dd`, `48027b0`, `4ed12fd`):** defaults power-on de color mask/depth func/viewport (`ec7b120`), alpha opaco no scanout VI e screenshots (`94cf7da`), `ldr:ro` `LoadModule`/`UnloadModule` com mapeamento `AliasCode` (`df665b6`), arquivos de sistema `NgWord1`/`NgWord2` em `fsp-srv` cmd 202 (`a7cc013`), `nim:eca`/`ntc` offline (`7bfa2dd`), fallback CAS por hardware para exclusives fastmem no `dynarmic` + `host-mem` (`48027b0`) e fallback para `SessionCoherenceGate` em churn de epoch de leitura (`4ed12fd`).
+- **Shader Maxwell (`946c9df`, `4c12671`, `954b190`, `3b080b5`, `6e32c56`, `10f8301`):** `DenormFlushToZero 32` nativo para shaders FTZ (`946c9df`), `NMin`/`NMax` para `FMin`/`FMax`/`.SAT` (`4c12671`), estruturação de CFGs redutíveis preservando barreiras em fluxo uniforme (`954b190`), larguras inteiras 64-bit/F64 e CC em `I2F`/`F2F`/`F2I` (`3b080b5`), `IPA` de `Layer`/`ViewportIndex`/`PrimitiveId` em fragment (`6e32c56`), e decorações SPIR-V `TransformFeedback`/`Xfb` (`10f8301`).
+- **Vulkan / Maxwell 3D & Compute (`18ed0a2`, `add0969`, `1305d70`, `9bd936a`, `2a8dc38`, `62bfecd`, `c9536e6`, `8caad40`, `79932ed..85b37f9`, `8c4618a..faf4b2b`, `b40fc0e`, `d37179a`):**
+  - TIC não mapeado como textura nula (`18ed0a2`), validação de páginas armadas RO / fronteira de submit sob fastmem (`add0969`), despejo de texturas residentes vinculadas + contabilização VRAM GPU-ASTC (`1305d70`), `VK_EXT_depth_bias_control` em D24 emulado + fallback `EarlyZPreserved` (`9bd936a`, `2a8dc38`), ordenação de updates SSBO/geom antes de checagens falíveis e proteção contra auto-evicção (`62bfecd`, `c9536e6`).
+  - Estágios opcionais `TCS`/`TES`/`GS` ponta a ponta (`8caad40`), TIC esparso com zero-fill (`79932ed`), `Buffer1D` storage texel buffer e coords não-normalizadas em compute (`e86902b`, `66e79b8`), `tile_width_in_gobs != 0` (`40a1530`), `Texture1DBuffer` via `UNIFORM_TEXEL_BUFFER` (`4408a7f`), redução Min/Max em TSC (`7e6aafe`), 54 formatos `MaxwellRtFormat` no Fermi2D (`931f0bf`), `CLEAR_SURFACE` por camada para arrays 2D e volumes 3D (`2661e5b`), MRT esparso via anexos nulos (`06cab5d`), draws sem fragment shader (`ac5442f`), `shaderOutputViewportIndex`/`Layer` (`88bcc73`), amostragem de stencil (`00c41a3`) e elisão de slots RT não graváveis por `fragment_store_mask` (`85b37f9`).
+  - **Transform Feedback (stream-out) Maxwell 3D completo (`8c4618a`, `10f8301`, `33acc7a`, `faf4b2b`):** captura dos registradores `TRANSFORM_FEEDBACK_*`/`STREAM_OUT_LAYOUT`, extensão `VK_EXT_transform_feedback`, execução em `execute_resident_draw_inner`/`execute_draw_fused` e write-back para a RAM do guest (desbloqueou 100% da renderização de personagens 3D skinned em *Pokémon Legends: Z-A*).
+  - **Restauração de desempenho pós-P15h (`b40fc0e`, `d37179a`):** classificação exata de `is_volume` por `TILE_MODE.dim_control` + clear assíncrono em `block_depth_log2 == 0` (`b40fc0e`), eliminação de alocações `Arc::from([])` por draw em `CbufReadCache` e elevação do limiar de RO-arming de CBs (`>= 4096 B`, `>= 120` submits limpos + latch `arm_blocked`, `d37179a`).
 
-Baseline multijogo em `fe76dc0` (`--cpu dynarmic-fast --perf-preset fast --policy cpu_threading=multicore`, RX 9070 XT):
+Validação final pré-P16 em `faf4b2b..d37179a` (`--cpu dynarmic-fast --perf-preset fast --policy cpu_threading=multicore`, RX 9070 XT, `svc_breaks=0`, `unmapped_faults=0`, `oom_alloc_failures=0`, `gpu_device_errors=0`, `verify_mismatches=0` em todos os 11 títulos):
 
-| Jogo | FPS (fe76dc0) | `gpu_device_errors` | Visual / estado observado |
-| --- | ---: | ---: | --- |
-| **FE Praça** (limpo, sem `,perf`) | **`24,06`** (`41,56 ms/f`) | `0` | Paridade visual OK, zero regressão vs `23,69 FPS` (`91535a1`) |
-| **Enter the Gungeon** | **`166,61`** (cutscene/título) | `12` (`depth_bias` D24 AMD) | Cutscene nítida (`0` erros de textura; era `77,48 FPS` / `558` erros) |
-| **Shovel Knight Dig** | **`147,30`** (título) | `0` | Tela título renderiza (era `82,93 FPS` / `717` erros); céu branco em vez de azul-escuro (pendente investigar) |
-| **Dead Cells** | **`103,65`** (título) | `0` | Tela título perfeita |
-| **Broforce** | **`95,40`** (intro/título) | `0` | Pixel art nítida |
-| **Sonic Mania** | **`60,52`** | `0` | Tela vermelha sólida tanto em `multicore` quanto em `exact` (pendente investigar) |
-| **Kirby's Dream Buffet** | **`174,39`** (sem apertar A) | `0` | Intro de vídeo escura (`nvhost-nvdec`/`vic` `cmd=0xc0400001` ainda não implementado); apertar A na intro gera `memory_fault addr=0x8` + `1× maxwell3d_invalid_tic` |
-| **Ori and the Blind Forest** | `~0,9` (loading) | `1` (`optional_shader_stages`) | `ISET X/CC` resolvido; loading pesado na CPU (4 cores Unity), `Puller` 83% ocioso |
-| **Rune Factory 3 Special** | `24,51` (até f=123) | `0` | `0` erros GPU (era `147`); `svc_break 1-33` no HOS em f=123 |
+| Jogo | Frames / Draws validados | Saúde (`breaks`/`faults`/`gpu_err`/`mism`) | Visual / estado validado |
+| --- | --- | :---: | --- |
+| **Fire Emblem: Fortune's Weave** (Praça, headless limpo) | `1.465` f / `1,89M` draws (`22,47 FPS` c/ SMB em paralelo; `12,97 µs/draw`, `rej=cap:12`, `sub-flush=0`) | `0 / 0 / 0 / 0` | Paridade visual 100% (`plaza_f1384.png` = oráculo Vibeden); `dk_probe.nro` em `8,45 s` |
+| **Pokémon Legends: Z-A** | `920` f / `145.986` draws (`pkmn_za_v5c`) | `0 / 0 / 0 / 0` | Personagem 3D skinned perfeito (Appearance, Confirm, Hair Color, Looks) via Transform Feedback |
+| **Dragon Quest XI S + v1.0.4** | `244` f / `1.353` draws (título/prólogo 3D validado em `d91c1a4`) | `0 / 0 / 0 / 0` | Boot, loading e cena 3D limpos |
+| **Ori and the Blind Forest DE** | `224` f / `1.722` draws | `0 / 0 / 0 / 0` | Loading com espírito central idêntico ao Vibeden; `TCS`/`TES`/`GS` resolvido |
+| **Kirby's Dream Buffet** | `512` f / `2.186` draws (`multicore`); `820` f / `36k` draws (Title/UI recheck `d37179a`) | `0 / 0 / 0 / 0` | Tela título/UI `nw::lyt` nítida sem UBO obsoleto (`hub_f650.png`); vídeo de abertura segue escuro até `nvhost-nvdec` |
+| **Shovel Knight Dig** | `720` f / `7.662` draws | `0 / 0 / 0 / 0` | Tela título com céu azul-escuro idêntico ao Vibeden (`94cf7da`) |
+| **Rune Factory 3 Special** | `817` f / `16.395` draws | `0 / 0 / 0 / 0` | Intro e transição limpas (`ldr:ro` + `NgWord1/2` resolveram `svc_break 1-33`) |
+| **Sonic Mania** | `701` f / `701` draws | `0 / 0 / 0 / 0` | Logo/intro nítidos (`ec7b120` resolveu tela vermelha) |
+| **Enter the Gungeon** | `16` f / `111` draws | `0 / 0 / 0 / 0` | `0` erros de `depth_bias` D24 (`9bd936a`, `2a8dc38`) e VRAM controlada (`1305d70`) |
+| **Dead Cells** | `328` f / `17.049` draws | `0 / 0 / 0 / 0` | Tela título perfeita |
+| **Broforce** | `432` f / `1.444` draws | `0 / 0 / 0 / 0` | Intro/título pixel-art nítido |
 
 ---
 

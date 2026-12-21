@@ -812,8 +812,7 @@ impl Maxwell3dDeviceLimits {
             supports_robust_buffer_access2: self.robust_buffer_access2,
             supports_image_cube_array: self.image_cube_array(),
             supports_image_gather_extended: self.shader_image_gather_extended(),
-            // Fail-closed per #298 [B1] until multi-viewport / layered rendering is wired in 3D pipelines.
-            supports_shader_viewport_index_layer: false,
+            supports_shader_viewport_index_layer: self.shader_viewport_index_layer,
             supports_storage_image_read_without_format: self.storage_image_read_without_format,
             supports_storage_image_write_without_format: self.storage_image_write_without_format,
             supports_shader_clip_distance: self.shader_clip_distance,
@@ -31074,9 +31073,7 @@ mod tests {
         lim.multi_viewport = true;
         lim.shader_clip_distance = true;
         let caps = lim.to_shader_device_caps();
-        // Layer/ViewportIndex stays fail-closed per #298 [B1]; ClipDistance & Tessellation
-        // propagate from enabled Vulkan device features (Wave 25 Delta-1 + Wave 26A1).
-        assert!(!caps.supports_shader_viewport_index_layer);
+        assert!(caps.supports_shader_viewport_index_layer);
         assert!(caps.supports_storage_image_read_without_format);
         assert!(caps.supports_storage_image_write_without_format);
         assert!(caps.supports_geometry_shader);

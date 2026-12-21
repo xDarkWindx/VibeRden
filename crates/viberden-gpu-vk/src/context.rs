@@ -77,6 +77,7 @@ pub(crate) struct VkContextHandles {
     pub(crate) queue_family_index: u32,
     pub(crate) memory_properties: vk::PhysicalDeviceMemoryProperties,
     device: Option<ash::Device>,
+    pub(crate) depth_bias_control: Option<ash::ext::depth_bias_control::Device>,
     pub(crate) queue: vk::Queue,
     pub(crate) command_pool: vk::CommandPool,
     pub(crate) command_buffer: vk::CommandBuffer,
@@ -320,6 +321,7 @@ fn create_instance_and_surface(
         queue_family_index: 0,
         memory_properties: vk::PhysicalDeviceMemoryProperties::default(),
         device: None,
+        depth_bias_control: None,
         queue: vk::Queue::null(),
         command_pool: vk::CommandPool::null(),
         command_buffer: vk::CommandBuffer::null(),
@@ -460,7 +462,8 @@ impl LogicalDeviceFeatureFlags {
     const BINDLESS_TEXTURE_HEAP: u32 = 0x800_0000;
     const SHADER_FLOAT16: u32 = 0x1000_0000;
     const SHADER_DRAW_PARAMETERS: u32 = 0x2000_0000;
-    const ALL: Self = Self(0x3FFF_FFFF);
+    const DEPTH_BIAS_FORCE_UNORM: u32 = 0x4000_0000;
+    const ALL: Self = Self(0x7FFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -613,6 +616,7 @@ fn select_enabled_10_features(
 
 const EXT_ROBUSTNESS2: &str = "VK_EXT_robustness2";
 const EXT_SHADER_ATOMIC_FLOAT: &str = "VK_EXT_shader_atomic_float";
+const EXT_DEPTH_BIAS_CONTROL: &str = "VK_EXT_depth_bias_control";
 
 const fn select_optional_ssbo_atomic_features(
     has_robust2_ext: bool,
@@ -664,6 +668,7 @@ struct ProbedOptionalFeatures {
     bindless_texture_heap: bool,
     shader_float16: bool,
     shader_draw_parameters: bool,
+    depth_bias_force_unorm: bool,
 }
 
 /// Whether the device can hold the bindless texture heap: non-uniform sampled image indexing,
@@ -703,12 +708,16 @@ fn probe_optional_ssbo_atomic_features(
     let has_f32_atomic_ext = raw_exts
         .iter()
         .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_SHADER_ATOMIC_FLOAT);
+    let has_depth_bias_control_ext = raw_exts
+        .iter()
+        .any(|e| cstr_str(e.extension_name_as_c_str()) == EXT_DEPTH_BIAS_CONTROL);
 
     let mut vk11 = vk::PhysicalDeviceVulkan11Features::default();
     let mut vk12 = vk::PhysicalDeviceVulkan12Features::default();
     let mut vk13 = vk::PhysicalDeviceVulkan13Features::default();
     let mut robust2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut f32_atomic = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default();
+    let mut depth_bias_ctrl = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vk11)
         .push_next(&mut vk12)
@@ -718,6 +727,9 @@ fn probe_optional_ssbo_atomic_features(
     }
     if has_f32_atomic_ext {
         feats2 = feats2.push_next(&mut f32_atomic);
+    }
+    if has_depth_bias_control_ext {
+        feats2 = feats2.push_next(&mut depth_bias_ctrl);
     }
     // SAFETY: `pdev` reports Vulkan >= 1.3; chained feature structs stay alive across the call.
     unsafe { instance.get_physical_device_features2(pdev, &mut feats2) };
@@ -752,6 +764,10 @@ fn probe_optional_ssbo_atomic_features(
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_FLOAT16);
     let shader_draw_parameters_ok = vk11.shader_draw_parameters == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DRAW_PARAMETERS);
+    let depth_bias_force_unorm_ok = has_depth_bias_control_ext
+        && depth_bias_ctrl.depth_bias_control == vk::TRUE
+        && depth_bias_ctrl.least_representable_value_force_unorm_representation == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::DEPTH_BIAS_FORCE_UNORM);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -762,6 +778,7 @@ fn probe_optional_ssbo_atomic_features(
         bindless_texture_heap: bindless_heap_ok,
         shader_float16: shader_float16_ok,
         shader_draw_parameters: shader_draw_parameters_ok,
+        depth_bias_force_unorm: depth_bias_force_unorm_ok,
     })
 }
 
@@ -791,6 +808,9 @@ fn init_logical_device(
     }
     if opt.shader_buffer_f32_atomic_add {
         append_unique_ext(&mut final_exts, EXT_SHADER_ATOMIC_FLOAT);
+    }
+    if opt.depth_bias_force_unorm {
+        append_unique_ext(&mut final_exts, EXT_DEPTH_BIAS_CONTROL);
     }
     let e_cs = to_cstrings(&final_exts)?;
     let e_ptrs: Vec<*const c_char> = e_cs.iter().map(|s| s.as_ptr()).collect();
@@ -831,6 +851,9 @@ fn init_logical_device(
     if opt.shader_draw_parameters {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_DRAW_PARAMETERS;
     }
+    if opt.depth_bias_force_unorm {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::DEPTH_BIAS_FORCE_UNORM;
+    }
     let mut en11 = vk::PhysicalDeviceVulkan11Features::default()
         .shader_draw_parameters(opt.shader_draw_parameters);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -853,6 +876,9 @@ fn init_logical_device(
         vk::PhysicalDeviceRobustness2FeaturesEXT::default().robust_buffer_access2(true);
     let mut en_f32_atomic_feat = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default()
         .shader_buffer_float32_atomic_add(true);
+    let mut en_depth_bias_ctrl_feat = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default()
+        .depth_bias_control(true)
+        .least_representable_value_force_unorm_representation(true);
     let mut dev_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(std::slice::from_ref(&q_info))
         .enabled_extension_names(&e_ptrs)
@@ -869,9 +895,15 @@ fn init_logical_device(
     if opt.shader_buffer_f32_atomic_add {
         dev_info = dev_info.push_next(&mut en_f32_atomic_feat);
     }
+    if opt.depth_bias_force_unorm {
+        dev_info = dev_info.push_next(&mut en_depth_bias_ctrl_feat);
+    }
     // SAFETY: `pdev` passed 1.3 policy; `e_cs`, `q_info`, `en11`, `en12`, `en13`, and optional feature structs live across the call.
     let device = unsafe { h.instance.create_device(pdev, &dev_info, None) }
         .map_err(|e| vk_err("vkCreateDevice", e))?;
+    h.depth_bias_control = opt
+        .depth_bias_force_unorm
+        .then(|| ash::ext::depth_bias_control::Device::new(&h.instance, &device));
     h.physical_device = pdev;
     h.queue_family_index = qfi;
     // SAFETY: `h.instance` and `pdev` are valid handles.
@@ -1395,6 +1427,14 @@ impl VkHeadlessContext {
     pub const fn depth_bias_clamp_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::DEPTH_BIAS_CLAMP)
+    }
+
+    /// Returns whether `VK_EXT_depth_bias_control` (`depthBiasControl` +
+    /// `leastRepresentableValueForceUnormRepresentation`) was enabled on the logical device.
+    #[must_use]
+    pub const fn depth_bias_force_unorm_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::DEPTH_BIAS_FORCE_UNORM)
     }
 
     /// Returns whether Vulkan 1.0 `logicOp` was enabled on the logical device.

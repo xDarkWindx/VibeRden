@@ -584,6 +584,9 @@ pub struct Maxwell3dDeviceLimits {
     pub shader_float16: bool,
     /// Whether Vulkan 1.2 `shaderDenormFlushToZeroFloat32` is supported.
     pub shader_fp32_denorm_flush: bool,
+    /// Whether `VK_EXT_depth_bias_control` (`leastRepresentableValueForceUnormRepresentation`) is
+    /// enabled, allowing UNORM24-compatible depth bias on emulated D24-via-D32 attachments.
+    pub depth_bias_force_unorm: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -754,6 +757,7 @@ impl Maxwell3dDeviceLimits {
             bindless_texture_heap: false,
             shader_float16: false,
             shader_fp32_denorm_flush: false,
+            depth_bias_force_unorm: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -919,6 +923,7 @@ impl Maxwell3dDeviceLimits {
         out.bindless_texture_heap = context.bindless_texture_heap_enabled();
         out.shader_float16 = context.shader_float16_enabled();
         out.shader_fp32_denorm_flush = vk12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE;
+        out.depth_bias_force_unorm = context.depth_bias_force_unorm_enabled();
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,
@@ -3264,7 +3269,10 @@ pub(crate) fn resolve_pipeline_depth_contract(
         limits.d24_unorm_s8_supported,
         limits.d32_sfloat_s8_supported,
     )?;
-    if depth_emulated_via_d32 && rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled {
+    if depth_emulated_via_d32
+        && rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled
+        && !limits.depth_bias_force_unorm
+    {
         return Err(E::UnsupportedDeviceFeature(
             "maxwell3d_depth_bias_unsupported_on_emulated_d24",
         ));
@@ -3357,6 +3365,34 @@ fn validate_depth_bias_params(
         ));
     }
     Ok((constant, clamp, slope))
+}
+
+fn cmd_set_depth_bias_with_repr(
+    depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
+    dev: &ash::Device,
+    cb: vk::CommandBuffer,
+    depth_bias: (f32, f32, f32),
+    force_unorm: bool,
+) {
+    if force_unorm && let Some(ext) = depth_bias_ctrl {
+        let mut repr = vk::DepthBiasRepresentationInfoEXT::default()
+            .depth_bias_representation(
+                vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORCE_UNORM,
+            )
+            .depth_bias_exact(false);
+        let info = vk::DepthBiasInfoEXT::default()
+            .depth_bias_constant_factor(depth_bias.0)
+            .depth_bias_clamp(depth_bias.1)
+            .depth_bias_slope_factor(depth_bias.2)
+            .push_next(&mut repr);
+        // SAFETY: `cb` is recording, pipeline enables `DynamicState::DEPTH_BIAS`, and
+        // `VK_EXT_depth_bias_control` (`depthBiasControl` +
+        // `leastRepresentableValueForceUnormRepresentation`) is enabled on the device.
+        unsafe { (ext.fp().cmd_set_depth_bias2_ext)(cb, &info) };
+    } else {
+        // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
+        unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+    }
 }
 
 #[cfg(test)]
@@ -8645,7 +8681,7 @@ pub struct Maxwell3dVkSession {
     bound_viewport: Option<[u32; 6]>,
     bound_scissor: Option<vk::Rect2D>,
     bound_blend_constants: Option<[u32; 4]>,
-    bound_depth_bias: Option<[u32; 3]>,
+    bound_depth_bias: Option<([u32; 3], bool)>,
     bound_vbs: [Option<(vk::Buffer, u64, u64)>; 16],
     bound_ib: Option<(vk::Buffer, u64, vk::IndexType)>,
     pending_transient: DrawTransient,
@@ -13079,6 +13115,7 @@ impl Maxwell3dVkSession {
             vk_vp,
             vk_sc,
             (bias_const, bias_clamp, bias_slope),
+            emulated_d24 && desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled,
             &mut transient,
         );
         if let Some(ctx) = self.context.as_ref() {
@@ -13103,6 +13140,7 @@ impl Maxwell3dVkSession {
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
         depth_bias: (f32, f32, f32),
+        force_unorm_depth_bias: bool,
         transient: &mut DrawTransient,
     ) -> Res<Maxwell3dResourceReadbacks> {
         let (width, height, color_targets): (u32, u32, Vec<(Lay, vk::Image, vk::ImageView)>) = {
@@ -13147,7 +13185,7 @@ impl Maxwell3dVkSession {
         let cb = self.begin_command_buffer()?;
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
+            let (h, dev) = dev_handles(ctx)?;
             let mut color_atts = Vec::with_capacity(color_targets.len());
             for &(old_layout, image, view) in &color_targets {
                 cmd_image_barrier(dev, cb, image, old_layout, Lay::COLOR_ATTACHMENT_OPTIMAL)?;
@@ -13198,8 +13236,13 @@ impl Maxwell3dVkSession {
             unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
             // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
             unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
-            // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
-            unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+            cmd_set_depth_bias_with_repr(
+                h.depth_bias_control.as_ref(),
+                dev,
+                cb,
+                depth_bias,
+                force_unorm_depth_bias,
+            );
             if let Some(prep) = desc_set {
                 // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
                 unsafe {
@@ -13634,7 +13677,7 @@ impl Maxwell3dVkSession {
         let cb = self.begin_command_buffer()?;
         let final_depth_layout = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
+            let (h, dev) = dev_handles(ctx)?;
             let mut cur_depth_layout =
                 self.record_fused_rt_and_ds_uploads(dev, cb, rt_uploads, ds_upload)?;
             Self::record_fused_tex_uploads(
@@ -13647,6 +13690,7 @@ impl Maxwell3dVkSession {
             )?;
             if let Some(ref p) = pipe {
                 self.record_fused_rendering_pass(
+                    h.depth_bias_control.as_ref(),
                     dev,
                     cb,
                     req,
@@ -13656,6 +13700,8 @@ impl Maxwell3dVkSession {
                     eff_vp,
                     vk_sc,
                     depth_bias,
+                    emulated_d24
+                        && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled,
                     cur_depth_layout,
                     depth_initialized,
                     stencil_initialized,
@@ -14470,6 +14516,7 @@ impl Maxwell3dVkSession {
     )]
     fn record_fused_rendering_pass(
         &self,
+        depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         req: &FusedDrawRequest<'_>,
@@ -14479,6 +14526,7 @@ impl Maxwell3dVkSession {
         vk_vp: vk::Viewport,
         vk_sc: vk::Rect2D,
         depth_bias: (f32, f32, f32),
+        force_unorm_depth_bias: bool,
         depth_layout: Lay,
         depth_initialized: bool,
         stencil_initialized: bool,
@@ -14538,8 +14586,7 @@ impl Maxwell3dVkSession {
         unsafe { dev.cmd_set_scissor(cb, 0, &[vk_sc]) };
         // SAFETY: `cb` is recording and pipeline enables `DynamicState::BLEND_CONSTANTS`.
         unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
-        // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
-        unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
+        cmd_set_depth_bias_with_repr(depth_bias_ctrl, dev, cb, depth_bias, force_unorm_depth_bias);
         if let Some(prep) = desc_set {
             // SAFETY: `prep.set` was allocated from `transient.desc_pool` matching `pipe.pipeline_layout`.
             unsafe {
@@ -17182,8 +17229,8 @@ impl Maxwell3dVkSession {
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_fb_ns, t_fb);
 
         let t_pipe = self.perf.start_timer();
-        let (pipe, eff_vp) = if zero_draw {
-            (None, vk_vp)
+        let (pipe, eff_vp, force_unorm_depth_bias) = if zero_draw {
+            (None, vk_vp, false)
         } else {
             let mut render_w = u32::MAX;
             let mut render_h = u32::MAX;
@@ -17272,7 +17319,9 @@ impl Maxwell3dVkSession {
                 emulated_d24,
                 req.desc.rasterizer_state.depth_clamp_enable,
             );
-            (Some(p), eff_vp)
+            let force_unorm = emulated_d24
+                && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
+            (Some(p), eff_vp, force_unorm)
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
 
@@ -17459,10 +17508,10 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
-        let dev = {
+        let (dev, depth_bias_ctrl) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (_, dev) = dev_handles(ctx)?;
-            dev.clone()
+            let (h, dev) = dev_handles(ctx)?;
+            (dev.clone(), h.depth_bias_control.clone())
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
         {
@@ -18348,15 +18397,23 @@ impl Maxwell3dVkSession {
                     unsafe { dev.cmd_set_blend_constants(cb, &self.blend_constants) };
                     self.bound_blend_constants = Some(bc_bits);
                 }
-                let db_bits = [
-                    depth_bias.0.to_bits(),
-                    depth_bias.1.to_bits(),
-                    depth_bias.2.to_bits(),
-                ];
-                if self.bound_depth_bias != Some(db_bits) {
-                    // SAFETY: `cb` is recording and pipeline enables `DynamicState::DEPTH_BIAS`.
-                    unsafe { dev.cmd_set_depth_bias(cb, depth_bias.0, depth_bias.1, depth_bias.2) };
-                    self.bound_depth_bias = Some(db_bits);
+                let db_state = (
+                    [
+                        depth_bias.0.to_bits(),
+                        depth_bias.1.to_bits(),
+                        depth_bias.2.to_bits(),
+                    ],
+                    force_unorm_depth_bias,
+                );
+                if self.bound_depth_bias != Some(db_state) {
+                    cmd_set_depth_bias_with_repr(
+                        depth_bias_ctrl.as_ref(),
+                        &dev,
+                        cb,
+                        depth_bias,
+                        force_unorm_depth_bias,
+                    );
+                    self.bound_depth_bias = Some(db_state);
                 }
                 if let Some(prep) = desc_set {
                     if self.bound_heap_set.0 != p.pipeline_layout {
@@ -23203,6 +23260,7 @@ mod tests {
             max_fragment_dual_src_attachments: 1,
             shader_demote_to_helper_invocation: true,
             bindless_texture_heap: false,
+            depth_bias_force_unorm: false,
             extra_features: Maxwell3dDeviceLimits::FEAT_ALL_EXTRA,
             max_viewport_dimensions: [4096, 4096],
             viewport_bounds_range: [-8192.0, 8191.0],

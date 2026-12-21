@@ -15447,11 +15447,13 @@ impl VkMaxwell3dSink {
 
         let t_wk = timers_enabled.then(Instant::now);
         let out_opt = if can_async {
-            self.check_async_error()?;
+            // Send the prepared message (carrying drained SSBO updates and texture evictions)
+            // before surfacing any prior async worker error so Puller/Worker caches stay in sync.
             self.send_async_worker_msg(WorkerMsg::ResidentComputeAsync { target, req })?;
             for (cid, tgt) in uploaded_cp_textures {
                 self.texture_cache.mark_uploaded(cid, tgt);
             }
+            self.check_async_error()?;
             None
         } else {
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -18429,6 +18431,8 @@ struct GeomBufferCache {
     vb_memo: Box<[Option<VbBindMemo>; 32]>,
     ib_memo: Option<IbBindMemo>,
     pending_updates: Vec<ResidentSsboUpdate>,
+    pinned_draw_cids: Vec<u64>,
+    deferred_evictions: Vec<u64>,
 }
 
 impl Default for GeomBufferCache {
@@ -18446,11 +18450,39 @@ impl Default for GeomBufferCache {
             vb_memo: Box::new(std::array::from_fn(|_| None)),
             ib_memo: None,
             pending_updates: Vec::new(),
+            pinned_draw_cids: Vec::new(),
+            deferred_evictions: Vec::new(),
         }
     }
 }
 
 impl GeomBufferCache {
+    /// Starts a new draw's geometry pin scope, flushing any deferred evictions from the prior draw.
+    fn begin_draw(&mut self) {
+        self.pinned_draw_cids.clear();
+        for cid in self.deferred_evictions.drain(..) {
+            self.pending_updates
+                .push(ResidentSsboUpdate::Evict { content_id: cid });
+        }
+    }
+
+    #[inline]
+    fn pin_draw_cid(&mut self, cid: u64) {
+        if !self.pinned_draw_cids.contains(&cid) {
+            self.pinned_draw_cids.push(cid);
+        }
+    }
+
+    #[inline]
+    fn queue_evict(&mut self, cid: u64) {
+        if self.pinned_draw_cids.contains(&cid) {
+            self.deferred_evictions.push(cid);
+        } else {
+            self.pending_updates
+                .push(ResidentSsboUpdate::Evict { content_id: cid });
+        }
+    }
+
     fn take_pending_updates(&mut self) -> Vec<ResidentSsboUpdate> {
         std::mem::take(&mut self.pending_updates)
     }
@@ -18488,7 +18520,7 @@ impl GeomBufferCache {
             let Some((&victim_base, _)) = self
                 .entries
                 .iter()
-                .filter(|&(&k, _)| k != keep_base)
+                .filter(|&(&k, v)| k != keep_base && !self.pinned_draw_cids.contains(&v.content_id))
                 .min_by_key(|(_, v)| v.last_used)
             else {
                 break;
@@ -18498,9 +18530,7 @@ impl GeomBufferCache {
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
-                self.pending_updates.push(ResidentSsboUpdate::Evict {
-                    content_id: removed.content_id,
-                });
+                self.queue_evict(removed.content_id);
             }
         }
     }
@@ -18537,7 +18567,10 @@ impl GeomBufferCache {
         if memo.armed_invalidation_epoch.is_some() {
             memo.armed_invalidation_epoch = epochs.cur_armed;
         }
-        Some((memo.content_id, memo.rel_off))
+        let cid = memo.content_id;
+        let rel_off = memo.rel_off;
+        self.pin_draw_cid(cid);
+        Some((cid, rel_off))
     }
 
     #[inline]
@@ -18587,7 +18620,11 @@ impl GeomBufferCache {
         if memo.armed_invalidation_epoch.is_some() {
             memo.armed_invalidation_epoch = epochs.cur_armed;
         }
-        Some((memo.content_id, memo.rel_off, memo.max_idx))
+        let cid = memo.content_id;
+        let rel_off = memo.rel_off;
+        let max_idx = memo.max_idx;
+        self.pin_draw_cid(cid);
+        Some((cid, rel_off, max_idx))
     }
 
     /// Looks up `(gpu_va, len)` in already-resident GPU geometry buffers. Returns `Ok(None)` if not
@@ -18954,6 +18991,7 @@ impl GeomBufferCache {
                     });
                 }
             }
+            self.pin_draw_cid(res.0);
             return Ok(Some(res));
         }
         if evict_volatile || evict_unmapped {
@@ -18962,9 +19000,7 @@ impl GeomBufferCache {
                 self.total_bytes = self
                     .total_bytes
                     .saturating_sub(u64::try_from(removed.byte_len).unwrap_or(0));
-                self.pending_updates.push(ResidentSsboUpdate::Evict {
-                    content_id: removed.content_id,
-                });
+                self.queue_evict(removed.content_id);
             }
             if evict_volatile {
                 if self.volatile_vas.len() >= 65_536 {
@@ -19054,9 +19090,7 @@ impl GeomBufferCache {
             self.total_bytes = self
                 .total_bytes
                 .saturating_sub(u64::try_from(old.byte_len).unwrap_or(0));
-            self.pending_updates.push(ResidentSsboUpdate::Evict {
-                content_id: old.content_id,
-            });
+            self.queue_evict(old.content_id);
         }
         let pre_arm_armed = bus.armed_invalidation_epoch();
         let page_stamps = bus
@@ -19108,6 +19142,7 @@ impl GeomBufferCache {
                 max_index_cache,
             },
         );
+        self.pin_draw_cid(content_id);
         self.evict_if_needed(gpu_va);
         Ok(Ok(content_id))
     }
@@ -27892,6 +27927,7 @@ impl VkMaxwell3dSink {
 
         let t_geom = self.perf.start_timer();
         let allow_resident_geom = self.config.residency_mode != GpuResidencyMode::Verify;
+        self.geom_buffer_cache.begin_draw();
         let geom_epochs = GeomEpochSnapshot::capture(bus);
         let has_dirty_ssbos_geom = self.dirty_ssbos.count() > 0;
         let (kind, resident_ib, cached_max_index, vertex_end) = resolve_worker_draw_kind_cached(
@@ -28577,7 +28613,8 @@ impl VkMaxwell3dSink {
             self.scratch_rt_keys = rt_keys;
             self.recycle_fetched_ssbos(fetched_ssbos);
             let t_send = self.perf.start_timer();
-            self.check_async_error()?;
+            // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
+            // surfacing any prior async worker error so Puller/Worker resident caches never desync.
             self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync { req })?;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
             for (cid, tgt, is_heap) in uploaded_draw_textures {
@@ -28590,6 +28627,7 @@ impl VkMaxwell3dSink {
                 self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
+            self.check_async_error()?;
             return Ok(());
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);

@@ -1613,7 +1613,9 @@ pub(crate) fn compute_sampled_tex_type_masks(
         let slot = tex.binding.saturating_sub(base_binding);
         if slot < 128 {
             let bit = 1u128 << slot;
-            if crate::maxwell_3d_sink::is_uint_vk_format(tex.vk_format) {
+            if crate::maxwell_3d_sink::is_uint_vk_format(tex.vk_format)
+                || tex.aspect == vk::ImageAspectFlags::STENCIL
+            {
                 uint_mask |= bit;
             } else if crate::maxwell_3d_sink::is_sint_vk_format(tex.vk_format) {
                 sint_mask |= bit;
@@ -3337,7 +3339,7 @@ pub(crate) fn create_transient_image_pooled(
             }
         };
         let sampler = if let Some(sc) = desc.sampler_cfg {
-            let eff_sc = sc.for_view_format(desc.vk_format);
+            let eff_sc = sc.for_view_format_and_aspect(desc.vk_format, desc.aspect);
             let mut reduction_info = eff_sc.reduction_mode_create_info();
             if reduction_info.is_some() && !ctx.sampler_filter_minmax_enabled() {
                 // SAFETY: Roll back view, image, memory on error.

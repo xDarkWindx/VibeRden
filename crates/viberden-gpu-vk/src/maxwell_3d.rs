@@ -10413,8 +10413,11 @@ impl Maxwell3dVkSession {
             array_layers: upload.array_layers,
             swizzle: upload.swizzle,
         };
-        let sampler =
-            self.get_or_create_sampler(upload.sampler.for_view_format(upload.vk_format))?;
+        let sampler = self.get_or_create_sampler(
+            upload
+                .sampler
+                .for_view_format_and_aspect(upload.vk_format, upload.aspect),
+        )?;
         if content_id != 0 && self.resident_textures.contains_key(&res_key) {
             self.resident_texture_seq = self.resident_texture_seq.saturating_add(1);
             let seq = self.resident_texture_seq;
@@ -17250,7 +17253,21 @@ impl Maxwell3dVkSession {
             .map(|r| ((r.stage.as_u8(), r.slot), r))
             .chain(heap_resident.iter().map(|r| ((HEAP_BIND_STAGE, r.slot), r)));
         for (map_key, rtex) in resident_items {
-            let sampler = self.get_or_create_sampler(rtex.sampler)?;
+            let (rtex_vk_format, rtex_aspect) = match &rtex.source {
+                ResidentTexSource::Direct {
+                    vk_format, aspect, ..
+                }
+                | ResidentTexSource::FeedbackCopy {
+                    vk_format, aspect, ..
+                }
+                | ResidentTexSource::MipChainAssemble {
+                    vk_format, aspect, ..
+                } => (*vk_format, *aspect),
+            };
+            let sampler = self.get_or_create_sampler(
+                rtex.sampler
+                    .for_view_format_and_aspect(rtex_vk_format, rtex_aspect),
+            )?;
             match &rtex.source {
                 ResidentTexSource::Direct {
                     handle,
@@ -19983,7 +20000,9 @@ impl Maxwell3dVkSession {
                     || tex.content_id != 0
                     || tex.metadata_only)
             {
-                let eff_sampler = tex.sampler.for_view_format(tex.vk_format);
+                let eff_sampler = tex
+                    .sampler
+                    .for_view_format_and_aspect(tex.vk_format, tex.aspect);
                 resident_sampled_samplers.push(Some(self.get_or_create_sampler(eff_sampler)?));
             } else {
                 resident_sampled_samplers.push(None);

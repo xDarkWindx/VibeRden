@@ -3000,7 +3000,8 @@ fn read_tic_texture_data_with_reader_ex(
     if tic.address.get() == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_tic_invalid_dims"));
     }
-    let swizzle = tic_host_swizzle(tic)?;
+    let stencil_sampling = tic_is_stencil_sampling(tic);
+    let swizzle = tic_host_swizzle(tic);
     let (depth, array_layers) = match target {
         TexTarget::Color1D | TexTarget::Color2D | TexTarget::Color2DMs => (1, 1),
         TexTarget::ColorArray1D | TexTarget::ColorArray2D | TexTarget::ColorArray2DMs => {
@@ -3125,11 +3126,29 @@ fn read_tic_texture_data_with_reader_ex(
     };
     let mut raw_pixels = raw_pixels;
     let mut raw_regions = raw_regions;
-    match tic.format.raw() {
-        0x0E | 0x29 => convert_d24_texels_to_f32(&mut raw_pixels, 8),
-        0x0D | 0x2A | 0x2B => convert_d24_texels_to_f32(&mut raw_pixels, 0),
-        0x05 | 0x30 => compact_z32_x24s8_texels_to_f32(&mut raw_pixels, &mut raw_regions),
-        _ => {}
+    let (mut vk_format, mut aspect) = (vk_format, tic_format_aspect(tic.format));
+    if stencil_sampling {
+        match tic.format.raw() {
+            0x0E | 0x29 => {
+                compact_depth_stencil_texels_to_s8(&mut raw_pixels, &mut raw_regions, 4, 0)
+            }
+            0x0D | 0x2A | 0x2B => {
+                compact_depth_stencil_texels_to_s8(&mut raw_pixels, &mut raw_regions, 4, 3)
+            }
+            0x05 | 0x30 => {
+                compact_depth_stencil_texels_to_s8(&mut raw_pixels, &mut raw_regions, 8, 4)
+            }
+            _ => {}
+        }
+        vk_format = vk::Format::R8_UINT;
+        aspect = vk::ImageAspectFlags::COLOR;
+    } else {
+        match tic.format.raw() {
+            0x0E | 0x29 => convert_d24_texels_to_f32(&mut raw_pixels, 8),
+            0x0D | 0x2A | 0x2B => convert_d24_texels_to_f32(&mut raw_pixels, 0),
+            0x05 | 0x30 => compact_z32_x24s8_texels_to_f32(&mut raw_pixels, &mut raw_regions),
+            _ => {}
+        }
     }
     let use_astc_bc3 = is_astc && recompress_astc_bc3 && !is_3d;
     let use_gpu_astc_bc3 = use_astc_bc3
@@ -3171,7 +3190,7 @@ fn read_tic_texture_data_with_reader_ex(
         vk_format: final_vk_format,
         is_bc: final_is_bc,
         is_texel_buffer,
-        aspect: tic_format_aspect(tic.format),
+        aspect,
         target,
         width: view_w,
         height: view_h,
@@ -4599,25 +4618,63 @@ struct CachedHeapCandidateSlot {
     phys_ranges: PhysRangeList,
 }
 
-/// Component swizzle of `tic` on its host format. Depth-stencil formats are bound by their depth half,
-/// which the host returns in `R` and `Z24S8` keeps in `G` (`Vibeden` `vk_texture_cache.cpp:550`).
-fn tic_host_swizzle(tic: &TicDescriptor) -> Result<[vk::ComponentSwizzle; 4], GpuExecError> {
+/// Returns `true` when `tic` is a depth-stencil TIC format whose swizzle selects only the stencil
+/// channel (`Vibeden` `vk_texture_cache.cpp:550`).
+pub(crate) fn tic_is_stencil_sampling(tic: &TicDescriptor) -> bool {
     let swizzle = tic.swizzle.map(map_tic_swizzle);
     let (depth, stencil) = match tic.format.raw() {
         0x0E | 0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
         0x05 | 0x0D | 0x2A | 0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),
-        _ => return Ok(swizzle),
+        _ => return false,
     };
-    if swizzle.contains(&stencil) && !swizzle.contains(&depth) {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tic_stencil_sampling",
-        });
-    }
-    Ok(swizzle.map(|source| match source {
-        s if s == depth => vk::ComponentSwizzle::R,
+    swizzle.contains(&stencil) && !swizzle.contains(&depth)
+}
+
+/// Component swizzle of `tic` on its host format. Depth-stencil formats bind either their depth or
+/// stencil aspect (both returned in `R` by Vulkan), remapping the selected channel to `R`.
+fn tic_host_swizzle(tic: &TicDescriptor) -> [vk::ComponentSwizzle; 4] {
+    let swizzle = tic.swizzle.map(map_tic_swizzle);
+    let (depth, stencil) = match tic.format.raw() {
+        0x0E | 0x29 => (vk::ComponentSwizzle::G, vk::ComponentSwizzle::R),
+        0x05 | 0x0D | 0x2A | 0x2B | 0x30 => (vk::ComponentSwizzle::R, vk::ComponentSwizzle::G),
+        _ => return swizzle,
+    };
+    let active = if swizzle.contains(&stencil) && !swizzle.contains(&depth) {
+        stencil
+    } else {
+        depth
+    };
+    swizzle.map(|source| match source {
+        s if s == active => vk::ComponentSwizzle::R,
         vk::ComponentSwizzle::ONE => vk::ComponentSwizzle::ONE,
         _ => vk::ComponentSwizzle::ZERO,
-    }))
+    })
+}
+
+/// Extracts the 8-bit stencil byte at `stencil_byte_off` from each `texel_stride`-byte depth-stencil
+/// texel into tightly packed `R8_UINT` texels and scales mip region `buffer_offset`s accordingly.
+fn compact_depth_stencil_texels_to_s8(
+    pixels: &mut Vec<u8>,
+    regions: &mut [Maxwell3dMipCopyRegion],
+    texel_stride: usize,
+    stencil_byte_off: usize,
+) {
+    let mut dst = 0usize;
+    let mut src = 0usize;
+    while src.saturating_add(texel_stride) <= pixels.len() {
+        if let Some(&byte) = pixels.get(src.saturating_add(stencil_byte_off))
+            && let Some(out) = pixels.get_mut(dst)
+        {
+            *out = byte;
+        }
+        src = src.saturating_add(texel_stride);
+        dst = dst.saturating_add(1);
+    }
+    pixels.truncate(dst);
+    let div = u64::try_from(texel_stride).unwrap_or(1).max(1);
+    for reg in regions {
+        reg.buffer_offset /= div;
+    }
 }
 
 /// Replaces 24-bit depth texels by their `f32` value, the texel layout of `D32_SFLOAT`.
@@ -4713,6 +4770,11 @@ fn try_resolve_resident_tex_binding(
         || (target == TexTarget::ColorCube && tic.texture_type != TextureType::TextureCubemap)
         || (is_3d != (tic.texture_type == TextureType::Texture3D))
     {
+        return Ok((false, None));
+    }
+    let stencil_sampling = tic_is_stencil_sampling(tic);
+    // Bindless texture heap is float-only; stencil views sample as unsigned integer (`S8_UINT`).
+    if speculative_heap && stencil_sampling {
         return Ok((false, None));
     }
     let Ok(vk_format) = map_tic_format_to_vk(tic.format, tic.component_types, tic.srgb) else {
@@ -4848,6 +4910,14 @@ fn try_resolve_resident_tex_binding(
                     && vk_format == vk::Format::D32_SFLOAT
                     && sampler.compare_op.is_none();
                 if snap.key.is_depth_stencil {
+                    if stencil_sampling
+                        && !matches!(
+                            snap.base_format,
+                            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+                        )
+                    {
+                        continue;
+                    }
                     let depth_compatible =
                         tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH
                             || matches!(
@@ -4885,7 +4955,11 @@ fn try_resolve_resident_tex_binding(
                     }
                 }
                 let aspect = if snap.key.is_depth_stencil {
-                    vk::ImageAspectFlags::DEPTH
+                    if stencil_sampling {
+                        vk::ImageAspectFlags::STENCIL
+                    } else {
+                        vk::ImageAspectFlags::DEPTH
+                    }
                 } else if r32_as_d32_alias {
                     vk::ImageAspectFlags::COLOR
                 } else {
@@ -4922,7 +4996,7 @@ fn try_resolve_resident_tex_binding(
             {
                 ctx.out_guest_ranges.push(r);
             }
-            let swizzle = tic_host_swizzle(tic)?;
+            let swizzle = tic_host_swizzle(tic);
             let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
             let source = if is_feedback || needs_crop_copy {
                 ctx.feedback_copies.fetch_add(1, Ordering::Relaxed);
@@ -5016,7 +5090,7 @@ fn try_resolve_resident_tex_binding(
                 assembled_slices.push((snap.key, layer, u32::from(m), mip.width, mip.height));
             }
         }
-        let swizzle = tic_host_swizzle(tic)?;
+        let swizzle = tic_host_swizzle(tic);
         ctx.out_guest_ranges.extend(guest_ranges);
         ctx.as_tex_hits.fetch_add(1, Ordering::Relaxed);
         ctx.out_bindings.push((
@@ -5126,6 +5200,14 @@ fn try_resolve_resident_tex_binding(
             && vk_format == vk::Format::D32_SFLOAT
             && sampler.compare_op.is_none();
         if snap.key.is_depth_stencil {
+            if stencil_sampling
+                && !matches!(
+                    snap.base_format,
+                    vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+                )
+            {
+                continue;
+            }
             let depth_compatible = tic_format_aspect(tic.format) == vk::ImageAspectFlags::DEPTH
                 || matches!(
                     vk_format,
@@ -5161,7 +5243,11 @@ fn try_resolve_resident_tex_binding(
             ctx.out_guest_ranges.push(r);
         }
         let aspect = if snap.key.is_depth_stencil {
-            vk::ImageAspectFlags::DEPTH
+            if stencil_sampling {
+                vk::ImageAspectFlags::STENCIL
+            } else {
+                vk::ImageAspectFlags::DEPTH
+            }
         } else if r32_as_d32_alias {
             vk::ImageAspectFlags::COLOR
         } else {
@@ -5172,7 +5258,7 @@ fn try_resolve_resident_tex_binding(
         } else {
             vk_format
         };
-        let swizzle = tic_host_swizzle(tic)?;
+        let swizzle = tic_host_swizzle(tic);
         let needs_crop_copy = tic.width < snap.key.width;
         let is_feedback = ranges_overlap(&snap.key.phys_ranges, ctx.active_write_ranges);
         let source = if is_feedback || needs_crop_copy {
@@ -7124,7 +7210,7 @@ fn fetch_bindless_heap(
                     decoded_tic.component_types,
                     decoded_tic.srgb,
                 )
-                && let Ok(swizzle) = tic_host_swizzle(&decoded_tic)
+                && !tic_is_stencil_sampling(&decoded_tic)
                 && let Ok(phys_ranges) = res_ctx.phys_range_cache.resolve(
                     decoded_tic.address,
                     ByteLen::new(footprint),
@@ -7132,6 +7218,7 @@ fn fetch_bindless_heap(
                 )
                 && !phys_ranges.is_empty()
             {
+                let swizzle = tic_host_swizzle(&decoded_tic);
                 let view_type = match target {
                     TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
                     _ => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -15239,7 +15326,16 @@ impl VkMaxwell3dSink {
                         && snap.base_format == vk::Format::R32_SFLOAT
                         && vk_format == vk::Format::D32_SFLOAT
                         && !has_compare_op;
+                    let stencil_sampling = tic_is_stencil_sampling(tic);
                     if snap.key.is_depth_stencil {
+                        if stencil_sampling
+                            && !matches!(
+                                snap.base_format,
+                                vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT
+                            )
+                        {
+                            continue;
+                        }
                         let depth_compatible = aspect == vk::ImageAspectFlags::DEPTH
                             || matches!(
                                 vk_format,
@@ -15277,7 +15373,11 @@ impl VkMaxwell3dSink {
                         continue;
                     }
                     let eff_aspect = if snap.key.is_depth_stencil {
-                        vk::ImageAspectFlags::DEPTH
+                        if stencil_sampling {
+                            vk::ImageAspectFlags::STENCIL
+                        } else {
+                            vk::ImageAspectFlags::DEPTH
+                        }
                     } else if r32_as_d32_alias {
                         vk::ImageAspectFlags::COLOR
                     } else {
@@ -27774,7 +27874,7 @@ impl VkMaxwell3dSink {
                                 decoded_tic.component_types,
                                 decoded_tic.srgb,
                             )
-                            && let Ok(swizzle) = tic_host_swizzle(&decoded_tic)
+                            && !tic_is_stencil_sampling(&decoded_tic)
                             && let Ok(phys_ranges) = res_tex_ctx.phys_range_cache.resolve(
                                 decoded_tic.address,
                                 ByteLen::new(footprint),
@@ -27782,6 +27882,7 @@ impl VkMaxwell3dSink {
                             )
                             && !phys_ranges.is_empty()
                         {
+                            let swizzle = tic_host_swizzle(&decoded_tic);
                             let view_type = match target {
                                 TexTarget::Color2D => vk::ImageViewType::TYPE_2D,
                                 _ => vk::ImageViewType::TYPE_2D_ARRAY,
@@ -28711,12 +28812,18 @@ impl VkMaxwell3dSink {
                         _ => {}
                     }
                 }
-                let vk_fmt = match &binding.source {
-                    ResidentTexSource::Direct { vk_format, .. }
-                    | ResidentTexSource::FeedbackCopy { vk_format, .. }
-                    | ResidentTexSource::MipChainAssemble { vk_format, .. } => *vk_format,
+                let (vk_fmt, aspect) = match &binding.source {
+                    ResidentTexSource::Direct {
+                        vk_format, aspect, ..
+                    }
+                    | ResidentTexSource::FeedbackCopy {
+                        vk_format, aspect, ..
+                    }
+                    | ResidentTexSource::MipChainAssemble {
+                        vk_format, aspect, ..
+                    } => (*vk_format, *aspect),
                 };
-                if is_uint_vk_format(vk_fmt) {
+                if is_uint_vk_format(vk_fmt) || aspect == vk::ImageAspectFlags::STENCIL {
                     match binding.stage {
                         ShaderStage::Vertex => vs_unsigned_tex |= bit,
                         ShaderStage::Fragment => fs_unsigned_tex |= bit,
@@ -29560,10 +29667,12 @@ impl VkMaxwell3dSink {
                 ResidentTexSource::MipChainAssemble { .. } => return Ok(None),
             };
             let (eff_vk_fmt, eff_aspect) = if surface_key.is_depth_stencil {
-                if matches!(
-                    vk_format,
-                    vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT
-                ) {
+                if aspect == vk::ImageAspectFlags::DEPTH
+                    && matches!(
+                        vk_format,
+                        vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT
+                    )
+                {
                     (vk::Format::D32_SFLOAT, vk::ImageAspectFlags::DEPTH)
                 } else {
                     return Ok(None);

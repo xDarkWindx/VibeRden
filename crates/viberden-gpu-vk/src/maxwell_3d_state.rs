@@ -728,12 +728,19 @@ pub struct Maxwell3dSamplerConfig {
 }
 
 impl Maxwell3dSamplerConfig {
-    /// The sampler actually applied to a view of `vk_format`. Integer formats have no filtering:
-    /// Tegra point-samples them whatever the TSC says, and Vulkan forbids LINEAR filtering,
-    /// LINEAR mipmapping, anisotropy and min/max reduction on them (VUID-vkCmdDraw-magFilter-04553).
+    /// The sampler actually applied to a view of `vk_format` and `aspect`. Integer formats and
+    /// stencil-aspect depth-stencil views have no filtering: Tegra point-samples them whatever the
+    /// TSC says, and Vulkan forbids LINEAR filtering, LINEAR mipmapping, anisotropy, min/max
+    /// reduction, and depth compare on them (`VUID-vkCmdDraw-magFilter-04553`).
     #[must_use]
-    pub const fn for_view_format(mut self, vk_format: vk::Format) -> Self {
-        if crate::maxwell_3d_sink::is_uint_vk_format(vk_format)
+    pub const fn for_view_format_and_aspect(
+        mut self,
+        vk_format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+    ) -> Self {
+        let is_stencil_only = aspect.as_raw() == vk::ImageAspectFlags::STENCIL.as_raw();
+        if is_stencil_only
+            || crate::maxwell_3d_sink::is_uint_vk_format(vk_format)
             || crate::maxwell_3d_sink::is_sint_vk_format(vk_format)
         {
             self.min_filter = Maxwell3dFilter::Nearest;
@@ -741,8 +748,17 @@ impl Maxwell3dSamplerConfig {
             self.mipmap_mode = Maxwell3dMipmapMode::Nearest;
             self.max_anisotropy_bits = 1.0f32.to_bits();
             self.reduction = Maxwell3dSamplerReduction::WeightedAverage;
+            if is_stencil_only {
+                self.compare_op = None;
+            }
         }
         self
+    }
+
+    /// Convenience wrapper over [`Self::for_view_format_and_aspect`] for non-stencil views.
+    #[must_use]
+    pub const fn for_view_format(self, vk_format: vk::Format) -> Self {
+        self.for_view_format_and_aspect(vk_format, vk::ImageAspectFlags::COLOR)
     }
 
     /// Optional `VkSamplerReductionModeCreateInfo` to chain onto `VkSamplerCreateInfo::pNext`.

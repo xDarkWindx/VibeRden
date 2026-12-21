@@ -29,9 +29,8 @@ use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
     DeviceCaps as ShaderDeviceCaps, GeometryInputTopology, MAX_SSBO_BIND_RANGE,
     MAXWELL_HEADER_BYTES, MaxwellHeader, ResourceAccess, ShaderBytecodeDigest, ShaderCacheKey,
-    ShaderError, ShaderIsa,
-    ShaderStage, SsboBinding, TranslateConfig, TranslateResult, build_binding_plan,
-    resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
+    ShaderError, ShaderIsa, ShaderStage, SsboBinding, TranslateConfig, TranslateResult, XfbConfig,
+    build_binding_plan, resolve_descriptor_binding, translate_to_spirv, validate_spirv_structure,
 };
 use viberden_types::{ContentEpoch, GpuFenceSeq, ImageHandle, PageIndex};
 
@@ -2847,9 +2846,199 @@ fn reclaim_transient_pools(
     transient.compute_transient_images = keep_imgs;
 }
 
+/// Per-slot transform feedback capture target sizing (`slot: 0..4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct XfbBufferTarget {
+    pub(crate) slot: u8,
+    pub(crate) size_bytes: u32,
+}
+
+struct TransientXfbCapture {
+    buffers: [Option<(u32, VkBufferEntry)>; 4],
+    counter_buf: VkBufferEntry,
+}
+
+impl TransientXfbCapture {
+    fn destroy(self, ctx: &VkHeadlessContext) {
+        for opt in self.buffers {
+            if let Some((_, buf)) = opt {
+                buf.destroy(ctx);
+            }
+        }
+        self.counter_buf.destroy(ctx);
+    }
+}
+
+fn allocate_transient_xfb(
+    ctx: &VkHeadlessContext,
+    targets: &[XfbBufferTarget],
+) -> Res<Option<TransientXfbCapture>> {
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let counter_buf = VkBufferEntry::create_readback(
+        ctx,
+        16,
+        BufUse::TRANSFORM_FEEDBACK_COUNTER_BUFFER_EXT.bitor(BufUse::TRANSFER_DST),
+    )?;
+    if let Err(err) = counter_buf.write_host_at(0, &[0u8; 16]) {
+        counter_buf.destroy(ctx);
+        return Err(err);
+    }
+    let mut buffers: [Option<(u32, VkBufferEntry)>; 4] = [None, None, None, None];
+    for t in targets {
+        let slot_idx = usize::from(t.slot);
+        if slot_idx >= 4 || t.size_bytes == 0 {
+            for opt in buffers {
+                if let Some((_, buf)) = opt {
+                    buf.destroy(ctx);
+                }
+            }
+            counter_buf.destroy(ctx);
+            return Err(E::RecorderStateViolation("invalid_xfb_buffer_target"));
+        }
+        let alloc_bytes = u64::from(t.size_bytes).max(4);
+        let entry = match VkBufferEntry::create_readback(
+            ctx,
+            alloc_bytes,
+            BufUse::TRANSFORM_FEEDBACK_BUFFER_EXT.bitor(BufUse::TRANSFER_SRC),
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                for opt in buffers {
+                    if let Some((_, buf)) = opt {
+                        buf.destroy(ctx);
+                    }
+                }
+                counter_buf.destroy(ctx);
+                return Err(err);
+            }
+        };
+        if let Some(slot) = buffers.get_mut(slot_idx) {
+            if let Some((_, old)) = slot.replace((t.size_bytes, entry)) {
+                old.destroy(ctx);
+            }
+        } else {
+            entry.destroy(ctx);
+        }
+    }
+    Ok(Some(TransientXfbCapture {
+        buffers,
+        counter_buf,
+    }))
+}
+
+fn cmd_begin_xfb(
+    tfb_dev: &ash::ext::transform_feedback::Device,
+    cb: vk::CommandBuffer,
+    xfb: &TransientXfbCapture,
+) {
+    for (slot, opt) in xfb.buffers.iter().enumerate() {
+        if let Some((sz, entry)) = opt {
+            let binding = u32::try_from(slot).unwrap_or(0);
+            let buf = entry.buffer;
+            let off = 0u64;
+            let size = u64::from(*sz);
+            // SAFETY: `cb` is recording and transform feedback is inactive; `buf` has
+            // `TRANSFORM_FEEDBACK_BUFFER_EXT` usage and covers at least `size` bytes, and
+            // `VK_EXT_transform_feedback` was enabled on this logical device.
+            unsafe {
+                (tfb_dev.fp().cmd_bind_transform_feedback_buffers_ext)(
+                    cb, binding, 1, &buf, &off, &size,
+                );
+            }
+        }
+    }
+    // SAFETY: `cb` is inside dynamic rendering with bound XFB buffers; zero counter buffers reset
+    // stream-out write offsets to 0 per `VK_EXT_transform_feedback`.
+    unsafe {
+        (tfb_dev.fp().cmd_begin_transform_feedback_ext)(
+            cb,
+            0,
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+fn cmd_end_xfb(
+    tfb_dev: &ash::ext::transform_feedback::Device,
+    cb: vk::CommandBuffer,
+    xfb: &TransientXfbCapture,
+) {
+    let mut active_end = 0usize;
+    let mut counter_bufs = [vk::Buffer::null(); 4];
+    let mut counter_offs = [0u64; 4];
+    for (slot, opt) in xfb.buffers.iter().enumerate() {
+        if opt.is_some() {
+            if let Some(b) = counter_bufs.get_mut(slot) {
+                *b = xfb.counter_buf.buffer;
+            }
+            if let Some(o) = counter_offs.get_mut(slot) {
+                *o = u64::try_from(slot).unwrap_or(0).saturating_mul(4);
+            }
+            active_end = slot.saturating_add(1);
+        }
+    }
+    let count = u32::try_from(active_end).unwrap_or(0);
+    let (bufs_ptr, offs_ptr) = if count > 0 {
+        (counter_bufs.as_ptr(), counter_offs.as_ptr())
+    } else {
+        (std::ptr::null(), std::ptr::null())
+    };
+    // SAFETY: `cb` is inside dynamic rendering with active transform feedback; `counter_buf` has
+    // `TRANSFORM_FEEDBACK_COUNTER_BUFFER_EXT` usage and 4-byte-aligned 16-byte capacity covering
+    // `count` entries.
+    unsafe {
+        (tfb_dev.fp().cmd_end_transform_feedback_ext)(cb, 0, count, bufs_ptr, offs_ptr);
+    }
+}
+
+fn cmd_xfb_host_barrier(dev: &ash::Device, cb: vk::CommandBuffer, xfb: &TransientXfbCapture) {
+    let mut bars = Vec::with_capacity(5);
+    for opt in &xfb.buffers {
+        if let Some((sz, entry)) = opt {
+            bars.push(
+                vk::BufferMemoryBarrier::default()
+                    .src_access_mask(Acc::TRANSFORM_FEEDBACK_WRITE_EXT)
+                    .dst_access_mask(Acc::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(entry.buffer)
+                    .offset(0)
+                    .size(u64::from(*sz)),
+            );
+        }
+    }
+    bars.push(
+        vk::BufferMemoryBarrier::default()
+            .src_access_mask(Acc::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT)
+            .dst_access_mask(Acc::HOST_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(xfb.counter_buf.buffer)
+            .offset(0)
+            .size(16),
+    );
+    // SAFETY: `cb` is outside any render pass; publishes XFB vertex & counter writes to host reads.
+    unsafe {
+        dev.cmd_pipeline_barrier(
+            cb,
+            Stg::TRANSFORM_FEEDBACK_EXT,
+            Stg::HOST,
+            vk::DependencyFlags::empty(),
+            &[],
+            &bars,
+            &[],
+        );
+    }
+}
+
 struct DrawTransient {
     vbs: Vec<(u32, vk::Buffer, u64, u64)>,
     ib: Option<(vk::Buffer, u64)>,
+    xfb: Option<TransientXfbCapture>,
     owned_buffers: Vec<VkBufferEntry>,
     pooled_depth_to_r32_bufs: Vec<VkBufferEntry>,
     compute_ubo_bufs: Vec<VkBufferEntry>,
@@ -2876,6 +3065,7 @@ impl DrawTransient {
         Self {
             vbs: Vec::new(),
             ib: None,
+            xfb: None,
             owned_buffers: Vec::new(),
             pooled_depth_to_r32_bufs: Vec::new(),
             compute_ubo_bufs: Vec::new(),
@@ -2924,6 +3114,9 @@ impl DrawTransient {
             .append(&mut other.retained_pipelines);
         self.retired_samplers.append(&mut other.retired_samplers);
         self.extra_desc_pools.append(&mut other.extra_desc_pools);
+        if other.xfb.is_some() {
+            self.xfb = other.xfb.take();
+        }
     }
 
     fn destroy(self, ctx: &VkHeadlessContext) {
@@ -2997,6 +3190,9 @@ impl DrawTransient {
         }
         for buf in self.pooled_depth_to_r32_bufs {
             buf.destroy(ctx);
+        }
+        if let Some(xfb) = self.xfb {
+            xfb.destroy(ctx);
         }
         for buf in self.owned_buffers {
             buf.destroy(ctx);
@@ -3517,12 +3713,24 @@ pub(crate) const fn canonical_alpha_test(
 /// Builds a per-stage [`TranslateConfig`] for Vertex, `TessControl`, `TessEval`, or Geometry stages,
 /// applying last-geometry-stage clip/depth/swizzle/point-size adjustments ONLY when
 /// `stage == last_geo_stage` (`#304 [D2]`).
+#[cfg(test)]
 pub(crate) fn stage_translate_config(
     base: &TranslateConfig,
     stage: ShaderStage,
     last_geo_stage: ShaderStage,
     rast: RasterizerState,
     topology: Maxwell3dTopology,
+) -> TranslateConfig {
+    stage_translate_config_with_xfb(base, stage, last_geo_stage, rast, topology, None)
+}
+
+pub(crate) fn stage_translate_config_with_xfb(
+    base: &TranslateConfig,
+    stage: ShaderStage,
+    last_geo_stage: ShaderStage,
+    rast: RasterizerState,
+    topology: Maxwell3dTopology,
+    xfb: Option<&Arc<XfbConfig>>,
 ) -> TranslateConfig {
     let mut cfg = base.clone();
     cfg.isa = rast.shader_isa;
@@ -3553,11 +3761,13 @@ pub(crate) fn stage_translate_config(
         cfg.viewport_swizzle = rast.viewport_swizzle;
         cfg.convert_depth_mode_minus_one_to_one = rast.convert_depth_mode_minus_one_to_one;
         cfg.user_clip_enable = rast.user_clip_enable;
+        cfg.xfb = xfb.cloned();
     } else {
         cfg.fixed_state_point_size = None;
         cfg.viewport_swizzle = viberden_shader::ViewportSwizzle::IDENTITY;
         cfg.convert_depth_mode_minus_one_to_one = false;
         cfg.user_clip_enable = 0;
+        cfg.xfb = None;
     }
     cfg
 }
@@ -3639,6 +3849,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
         translate_config,
         depth_d24_early_z,
         sample_count,
+        None,
     )
 }
 
@@ -3666,6 +3877,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     translate_config: &TranslateConfig,
     depth_d24_early_z: DepthD24EarlyZMode,
     sample_count: Maxwell3dSampleCount,
+    xfb: Option<&Arc<XfbConfig>>,
 ) -> Res<Maxwell3dPipelineKey> {
     validate_mrt_blend_attachments(target_formats, blend_states, device_limits)?;
     validate_fixed_point_size(rasterizer_state.fixed_point_size_bits, device_limits)?;
@@ -3688,12 +3900,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     validate_rasterizer_extras(topology, rasterizer_state, device_limits)?;
     vertex_layout.validate_against(device_limits)?;
     let last_geo = resolve_last_geometry_stage(eval_bytecode.is_some(), gs_bytecode.is_some());
-    let mut vs_cfg = stage_translate_config(
+    let mut vs_cfg = stage_translate_config_with_xfb(
         translate_config,
         ShaderStage::Vertex,
         last_geo,
         rasterizer_state,
         topology,
+        xfb,
     );
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(vertex_layout);
     let vs_cache_key = match vs_digest {
@@ -3702,12 +3915,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     };
     let ctrl_cache_key = match ctrl_bytecode {
         Some(ctrl_bytes) => {
-            let ctrl_cfg = stage_translate_config(
+            let ctrl_cfg = stage_translate_config_with_xfb(
                 translate_config,
                 ShaderStage::TessControl,
                 last_geo,
                 rasterizer_state,
                 topology,
+                xfb,
             );
             Some(compute_shader_cache_key(
                 ctrl_bytes,
@@ -3719,12 +3933,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     };
     let eval_cache_key = match eval_bytecode {
         Some(eval_bytes) => {
-            let eval_cfg = stage_translate_config(
+            let eval_cfg = stage_translate_config_with_xfb(
                 translate_config,
                 ShaderStage::TessEval,
                 last_geo,
                 rasterizer_state,
                 topology,
+                xfb,
             );
             Some(compute_shader_cache_key(
                 eval_bytes,
@@ -3741,12 +3956,13 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
                     "Vulkan 1.0 geometryShader required for Geometry stage",
                 ));
             }
-            let gs_cfg = stage_translate_config(
+            let gs_cfg = stage_translate_config_with_xfb(
                 translate_config,
                 ShaderStage::Geometry,
                 last_geo,
                 rasterizer_state,
                 topology,
+                xfb,
             );
             Some(compute_shader_cache_key(
                 gs_bytes,
@@ -3836,6 +4052,7 @@ pub(crate) struct CompilePipelineInputs<'a> {
     pub(crate) depth_d24_early_z: DepthD24EarlyZMode,
     pub(crate) sample_count: Maxwell3dSampleCount,
     pub(crate) isa: ShaderIsa,
+    pub(crate) xfb: Option<&'a Arc<XfbConfig>>,
 }
 
 fn stage_to_vk_flags(stage: ShaderStage) -> vk::ShaderStageFlags {
@@ -4341,12 +4558,13 @@ fn translate_pre_frag_stages(
     inputs: &CompilePipelineInputs<'_>,
     last_geo: ShaderStage,
 ) -> Res<TranslatedPreFragStages> {
-    let mut vs_cfg = stage_translate_config(
+    let mut vs_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::Vertex,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
+        inputs.xfb,
     );
     vs_cfg.isa = inputs.isa;
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(inputs.vertex_layout);
@@ -4358,30 +4576,33 @@ fn translate_pre_frag_stages(
         return Err(E::Shader(ShaderError::UnsupportedStage(vs.stage)));
     }
     validate_spirv_structure(&vs.spirv).map_err(E::Shader)?;
-    let mut ctrl_cfg = stage_translate_config(
+    let mut ctrl_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::TessControl,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
+        inputs.xfb,
     );
     ctrl_cfg.isa = inputs.isa;
     let ctrl = translate_optional_stage(inputs.tcs_bytecode, ShaderStage::TessControl, &ctrl_cfg)?;
-    let mut eval_cfg = stage_translate_config(
+    let mut eval_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::TessEval,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
+        inputs.xfb,
     );
     eval_cfg.isa = inputs.isa;
     let eval = translate_optional_stage(inputs.tes_bytecode, ShaderStage::TessEval, &eval_cfg)?;
-    let mut gs_cfg = stage_translate_config(
+    let mut gs_cfg = stage_translate_config_with_xfb(
         inputs.translate_config,
         ShaderStage::Geometry,
         last_geo,
         inputs.rasterizer_state,
         inputs.topology,
+        inputs.xfb,
     );
     gs_cfg.isa = inputs.isa;
     let gs = translate_optional_stage(inputs.gs_bytecode, ShaderStage::Geometry, &gs_cfg)?;
@@ -7059,6 +7280,8 @@ pub(crate) struct FusedDrawRequest<'a> {
     pub readback_rt_bufs: Vec<Vec<u8>>,
     pub readback_depth_buf: Option<Vec<u8>>,
     pub readback_stencil_buf: Option<Vec<u8>>,
+    pub xfb_config: Option<Arc<XfbConfig>>,
+    pub xfb_buffers: &'a [XfbBufferTarget],
 }
 
 pub(crate) struct FusedDrawOutput {
@@ -7067,6 +7290,7 @@ pub(crate) struct FusedDrawOutput {
     pub stencil: Option<Vec<u8>>,
     pub ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub storage_image_readbacks: Vec<(u32, Vec<u8>)>,
+    pub xfb_readbacks: Vec<(u8, Vec<u8>)>,
 }
 
 /// Source for a resident RT/ZETA sampled as a 2D texture in a draw (`Lote 3C-1`).
@@ -7324,6 +7548,8 @@ pub(crate) struct ResidentDrawRequest<'a> {
     pub(crate) resident_ib: Option<(u64, u64, u64)>,
     /// Precomputed maximum non-restart index for indexed draws so the worker skips rescanning.
     pub(crate) cached_max_index: Option<Option<u32>>,
+    pub(crate) xfb_config: Option<Arc<XfbConfig>>,
+    pub(crate) xfb_buffers: &'a [XfbBufferTarget],
     pub(crate) kind: DrawKind<'a>,
 }
 
@@ -7335,6 +7561,7 @@ pub(crate) struct ResidentDrawOutput {
     pub(crate) storage_img_ids: Vec<(u64, u64, bool)>,
     pub(crate) ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) storage_image_readbacks: Vec<(u32, Vec<u8>)>,
+    pub(crate) xfb_readbacks: Vec<(u8, Vec<u8>)>,
 }
 
 impl ResidentDrawOutput {
@@ -9701,6 +9928,7 @@ impl Maxwell3dVkSession {
         stencil_state: StencilState,
         blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
+        xfb: Option<&Arc<XfbConfig>>,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
         if target_formats.is_empty() {
@@ -9739,6 +9967,7 @@ impl Maxwell3dVkSession {
         // ShaderCacheKey hashing, and the shared pool mutex on hits.
         let fast_lookup_meta = if tessellation.is_none()
             && gs_bytecode.is_none()
+            && xfb.is_none()
             && let (Some(vs_d), Some(fs_d)) = (vs_digest, fs_digest)
             && vs_d.stage == ShaderStage::Vertex
             && fs_d.stage == ShaderStage::Fragment
@@ -9849,6 +10078,7 @@ impl Maxwell3dVkSession {
             stencil_state,
             blend_states,
             rasterizer_state,
+            xfb,
         )?;
         if let Some((hash, vs_d, fs_d, norm_depth, norm_stencil, norm_rast)) = fast_lookup_meta {
             const MAX_LOCAL_PIPE_CACHE_ENTRIES: usize = 4096;
@@ -9909,6 +10139,39 @@ impl Maxwell3dVkSession {
         blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
+        self.get_or_compile_pipeline_with_xfb(
+            vs_bytecode,
+            tessellation,
+            gs_bytecode,
+            fs_bytecode,
+            topology,
+            vertex_layout,
+            depth_state,
+            stencil_state,
+            blend_states,
+            rasterizer_state,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal pipeline lookup takes all optional shader stages, rasterizer state, and optional XFB"
+    )]
+    fn get_or_compile_pipeline_with_xfb(
+        &mut self,
+        vs_bytecode: &[u8],
+        tessellation: Option<Maxwell3dTessellationStages<'_>>,
+        gs_bytecode: Option<&[u8]>,
+        fs_bytecode: &[u8],
+        topology: Maxwell3dTopology,
+        vertex_layout: &Maxwell3dVertexLayout,
+        depth_state: DepthState,
+        stencil_state: StencilState,
+        blend_states: &[BlendState],
+        rasterizer_state: RasterizerState,
+        xfb: Option<&Arc<XfbConfig>>,
+    ) -> Res<Arc<Maxwell3dVkPipeline>> {
         if self.targets.is_empty() {
             return Err(finished_err());
         }
@@ -9937,6 +10200,7 @@ impl Maxwell3dVkSession {
             stencil_state,
             blend_states,
             rasterizer_state,
+            xfb,
         )
     }
 
@@ -13746,7 +14010,7 @@ impl Maxwell3dVkSession {
                 Vec::with_capacity(req.extra_blend_states.len().saturating_add(1));
             blend_states.push(req.desc.blend_state);
             blend_states.extend_from_slice(req.extra_blend_states);
-            Some(self.get_or_compile_pipeline(
+            Some(self.get_or_compile_pipeline_with_xfb(
                 req.desc.vs_bytecode,
                 req.tessellation,
                 req.desc.gs_bytecode,
@@ -13757,6 +14021,7 @@ impl Maxwell3dVkSession {
                 req.desc.stencil_state,
                 &blend_states,
                 req.desc.rasterizer_state,
+                req.xfb_config.as_ref(),
             )?)
         };
         let emulated_d24 = self
@@ -13775,6 +14040,13 @@ impl Maxwell3dVkSession {
         }
         let desc_set =
             self.prepare_fused_descriptors(req, pipe.as_deref(), prepared_ib, transient)?;
+        if !zero_draw && !req.xfb_buffers.is_empty() {
+            if !self.device_limits.transform_feedback {
+                return Err(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"));
+            }
+            let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+            transient.xfb = allocate_transient_xfb(ctx, req.xfb_buffers)?;
+        }
 
         let cb = self.begin_command_buffer()?;
         let final_depth_layout = {
@@ -13793,6 +14065,7 @@ impl Maxwell3dVkSession {
             if let Some(ref p) = pipe {
                 self.record_fused_rendering_pass(
                     h.depth_bias_control.as_ref(),
+                    h.transform_feedback.as_ref(),
                     dev,
                     cb,
                     req,
@@ -14654,6 +14927,7 @@ impl Maxwell3dVkSession {
     fn record_fused_rendering_pass(
         &self,
         depth_bias_ctrl: Option<&ash::ext::depth_bias_control::Device>,
+        tfb_dev: Option<&ash::ext::transform_feedback::Device>,
         dev: &ash::Device,
         cb: vk::CommandBuffer,
         req: &FusedDrawRequest<'_>,
@@ -14751,11 +15025,23 @@ impl Maxwell3dVkSession {
                 );
             }
         }
-        record_draw_invocation(dev, cb, req.kind, transient)?;
+        if let Some(ref xfb) = transient.xfb {
+            let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+            cmd_begin_xfb(tfb, cb, xfb);
+        }
+        let draw_res = record_draw_invocation(dev, cb, req.kind, transient);
+        if let Some(ref xfb) = transient.xfb {
+            let tfb = tfb_dev.ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+            cmd_end_xfb(tfb, cb, xfb);
+        }
+        draw_res?;
         // SAFETY: Dynamic rendering pass was opened in this function.
         unsafe { dev.cmd_end_rendering(cb) };
         cmd_ssbo_write_barrier_if_needed(dev, cb, &transient.ssbos);
         record_storage_images_readback(dev, cb, &transient.storage_images);
+        if let Some(ref xfb) = transient.xfb {
+            cmd_xfb_host_barrier(dev, cb, xfb);
+        }
         Ok(())
     }
 
@@ -14934,12 +15220,13 @@ impl Maxwell3dVkSession {
         native_1x: bool,
         zero_draw: bool,
     ) -> Res<FusedDrawOutput> {
-        let (ssbo_readbacks, storage_image_readbacks) = if zero_draw {
-            (Vec::new(), Vec::new())
+        let (ssbo_readbacks, storage_image_readbacks, xfb_readbacks) = if zero_draw {
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             (
                 self.readback_writable_ssbos(&transient.ssbos)?,
                 self.readback_writable_storage_images(&transient.storage_images)?,
+                self.readback_transient_xfb(transient.xfb.as_ref())?,
             )
         };
         if !native_1x {
@@ -14966,6 +15253,7 @@ impl Maxwell3dVkSession {
                 stencil,
                 ssbo_readbacks,
                 storage_image_readbacks,
+                xfb_readbacks,
             });
         }
         let _ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -15023,7 +15311,44 @@ impl Maxwell3dVkSession {
             stencil,
             ssbo_readbacks,
             storage_image_readbacks,
+            xfb_readbacks,
         })
+    }
+
+    fn readback_transient_xfb(
+        &self,
+        xfb: Option<&TransientXfbCapture>,
+    ) -> Res<Vec<(u8, Vec<u8>)>> {
+        let Some(xfb) = xfb else {
+            return Ok(Vec::new());
+        };
+        let Some(ctx) = self.context.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let counts_raw = xfb.counter_buf.mapped_slice(16)?;
+        let mut out = Vec::new();
+        for (slot, opt) in xfb.buffers.iter().enumerate() {
+            let Some((alloc_sz, entry)) = opt else {
+                continue;
+            };
+            let off = slot.saturating_mul(4);
+            let bytes4 = counts_raw
+                .get(off..off.saturating_add(4))
+                .ok_or_else(finished_err)?;
+            let written = u32::from_le_bytes([
+                *bytes4.first().unwrap_or(&0),
+                *bytes4.get(1).unwrap_or(&0),
+                *bytes4.get(2).unwrap_or(&0),
+                *bytes4.get(3).unwrap_or(&0),
+            ]);
+            let copy_len = usize::try_from(written.min(*alloc_sz)).unwrap_or(0);
+            if copy_len > 0 {
+                let data = entry.read_host(ctx, copy_len)?;
+                let slot_u8 = u8::try_from(slot).unwrap_or(0);
+                out.push((slot_u8, data));
+            }
+        }
+        Ok(out)
     }
 
     fn readback_writable_storage_images(
@@ -17613,6 +17938,7 @@ impl Maxwell3dVkSession {
                 req.desc.stencil_state,
                 blend_states,
                 req.desc.rasterizer_state,
+                req.xfb_config.as_ref(),
             )?;
             let eff_vp = effective_vk_viewport_for_depth_clamp(
                 vk_vp,
@@ -17783,6 +18109,12 @@ impl Maxwell3dVkSession {
                 Some(&mut ubo_gpu_copies_local),
             )?;
             self.resident_ssbos.clear_resident_ubos();
+            if !req.xfb_buffers.is_empty() {
+                if !self.device_limits.transform_feedback {
+                    return Err(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"));
+                }
+                transient.xfb = allocate_transient_xfb(ctx, req.xfb_buffers)?;
+            }
             (ps, ubo_gpu_copies_local)
         } else {
             self.resident_ssbos.clear_resident_ubos();
@@ -17792,10 +18124,14 @@ impl Maxwell3dVkSession {
 
         let t_rec = self.perf.start_timer();
         let cb = self.acquire_batched_command_buffer()?;
-        let (dev, depth_bias_ctrl) = {
+        let (dev, depth_bias_ctrl, tfb_dev) = {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             let (h, dev) = dev_handles(ctx)?;
-            (dev.clone(), h.depth_bias_control.clone())
+            (
+                dev.clone(),
+                h.depth_bias_control.clone(),
+                h.transform_feedback.clone(),
+            )
         };
         self.flush_pending_cp_barriers_all(&dev, cb);
         {
@@ -18700,13 +19036,36 @@ impl Maxwell3dVkSession {
                         );
                     }
                 }
-                record_draw_invocation_cached(&dev, cb, req.kind, transient, Some(&mut self.bound_ib))?;
+                if let Some(ref xfb) = transient.xfb {
+                    let tfb = tfb_dev
+                        .as_ref()
+                        .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+                    cmd_begin_xfb(tfb, cb, xfb);
+                }
+                let draw_inv_res = record_draw_invocation_cached(
+                    &dev,
+                    cb,
+                    req.kind,
+                    transient,
+                    Some(&mut self.bound_ib),
+                );
+                if let Some(ref xfb) = transient.xfb {
+                    let tfb = tfb_dev
+                        .as_ref()
+                        .ok_or(E::UnsupportedDeviceFeature("VK_EXT_transform_feedback"))?;
+                    cmd_end_xfb(tfb, cb, xfb);
+                }
+                draw_inv_res?;
                 let has_writable_draw_res = transient.ssbos.iter().any(|(_, w, ..)| *w)
-                    || transient.storage_images.iter().any(|s| s.writable);
+                    || transient.storage_images.iter().any(|s| s.writable)
+                    || transient.xfb.is_some();
                 if has_writable_draw_res {
                     self.end_active_render_pass(&dev, cb);
                     cmd_ssbo_write_barrier_if_needed(&dev, cb, &transient.ssbos);
                     record_storage_images_readback(&dev, cb, &transient.storage_images);
+                    if let Some(ref xfb) = transient.xfb {
+                        cmd_xfb_host_barrier(&dev, cb, xfb);
+                    }
                 }
             }
         }
@@ -18751,19 +19110,20 @@ impl Maxwell3dVkSession {
         }
 
         let has_writable_resources = transient.ssbos.iter().any(|(_, w, ..)| *w)
-            || transient.storage_images.iter().any(|s| s.writable);
+            || transient.storage_images.iter().any(|s| s.writable)
+            || transient.xfb.is_some();
         let can_defer =
             self.can_defer_current_op(force_flush, has_writable_resources, transient.desc_pool);
         let taken = std::mem::replace(transient, DrawTransient::empty());
-        let (ssbo_readbacks, storage_image_readbacks) = if can_defer {
+        let (ssbo_readbacks, storage_image_readbacks, xfb_readbacks) = if can_defer {
             self.pending_transient.merge_from(taken);
             self.pending_ops = self.pending_ops.saturating_add(1);
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         } else if !has_writable_resources && !force_flush {
             self.pending_transient.merge_from(taken);
             self.pending_ops = self.pending_ops.saturating_add(1);
             self.submit_pending_batch_async()?;
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         } else {
             let submit_res = if let Some(cb) = self.pending_cb.take() {
                 self.resident_batch_flushes = self.resident_batch_flushes.saturating_add(1);
@@ -18779,13 +19139,12 @@ impl Maxwell3dVkSession {
             }
             let readbacks = submit_res.and_then(|()| {
                 if zero_draw {
-                    Ok((Vec::new(), Vec::new()))
+                    Ok((Vec::new(), Vec::new(), Vec::new()))
                 } else {
-                    self.readback_writable_ssbos(&taken.ssbos)
-                        .and_then(|ssbos| {
-                            self.readback_writable_storage_images(&taken.storage_images)
-                                .map(|imgs| (ssbos, imgs))
-                        })
+                    let ssbos = self.readback_writable_ssbos(&taken.ssbos)?;
+                    let imgs = self.readback_writable_storage_images(&taken.storage_images)?;
+                    let xfb = self.readback_transient_xfb(taken.xfb.as_ref())?;
+                    Ok((ssbos, imgs, xfb))
                 }
             });
             let mut prev = std::mem::replace(&mut self.pending_transient, DrawTransient::empty());
@@ -18880,6 +19239,7 @@ impl Maxwell3dVkSession {
             storage_img_ids,
             ssbo_readbacks,
             storage_image_readbacks,
+            xfb_readbacks,
         })
     }
 

@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use ash::vk;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 use viberden_policy::DepthD24EarlyZMode;
-use viberden_shader::{ShaderBytecodeDigest, TranslateConfig};
+use viberden_shader::{ShaderBytecodeDigest, TranslateConfig, XfbConfig};
 
 use crate::VkBackendError as E;
 use crate::context_probe::vk_err;
@@ -293,6 +293,7 @@ impl PoolShared {
                     depth_d24_early_z: self.depth_d24_early_z,
                     sample_count: self.sample_count,
                     isa: job.req.rasterizer_state.shader_isa,
+                    xfb: None,
                 },
             );
             let _ = self.finish_slot(&job.key, &job.slot, compiled, true);
@@ -568,12 +569,13 @@ impl PipelineCompilePool {
             stencil_state,
             blend_states,
             rasterizer_state,
+            None,
         )
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "pipeline lookup takes all optional stages, precomputed bytecode digests, and graphics state"
+        reason = "pipeline lookup takes all optional stages, precomputed bytecode digests, graphics state, and optional XFB"
     )]
     pub(crate) fn get_or_compile_with_digests(
         &self,
@@ -592,6 +594,7 @@ impl PipelineCompilePool {
         stencil_state: StencilState,
         blend_states: &[BlendState],
         rasterizer_state: RasterizerState,
+        xfb: Option<&Arc<XfbConfig>>,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         enum Lookup {
             Ready(Arc<Maxwell3dVkPipeline>),
@@ -618,6 +621,7 @@ impl PipelineCompilePool {
             &self.shared.translate_config,
             self.shared.depth_d24_early_z,
             self.shared.sample_count,
+            xfb,
         )?;
         let (action, retired_to_destroy) = {
             let mut guard = self
@@ -684,6 +688,7 @@ impl PipelineCompilePool {
                         depth_d24_early_z: self.shared.depth_d24_early_z,
                         sample_count: self.shared.sample_count,
                         isa: rasterizer_state.shader_isa,
+                        xfb,
                     },
                 );
                 self.shared.finish_slot(&key, &slot, compiled, false)

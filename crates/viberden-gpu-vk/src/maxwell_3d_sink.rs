@@ -47,8 +47,8 @@ use viberden_shader::frontend::maxwell::{MaxwellOpcode, decode_instruction};
 use viberden_shader::{
     AttrId, CbufBinding, DeviceCaps as ShaderDeviceCaps, MAX_SSBO_BIND_RANGE, MAXWELL_HEADER_BYTES,
     MaxwellHeader, ShaderBytecodeDigest, ShaderCacheKey, ShaderIsa, ShaderStage, SsboBinding,
-    TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, texture_2d_descriptor_binding,
-    translate_to_spirv,
+    TexTarget, Texture2dBinding, TranslateConfig, TranslateResult, XfbConfig, XfbVarying,
+    texture_2d_descriptor_binding, translate_to_spirv,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, GpuVAddr, ImageHandle, PageIndex, REGION_WRITE_EPOCH_PAGE_SHIFT, WorkSeq,
@@ -77,7 +77,7 @@ use crate::maxwell_3d::{
     ResidentComputeUbo, ResidentDrawOutput, ResidentDrawRequest, ResidentGraphicsStorageImageReq,
     ResidentRtAttachmentReq, ResidentSsboUpdate,
     ResidentSurfaceReadbackBytes, ResidentSurfaceSnapshot, ResidentTexBinding, ResidentTexSource,
-    ResidentZetaAttachmentReq, is_astc_2d_tic_format, is_bc_vk_format,
+    ResidentZetaAttachmentReq, XfbBufferTarget, is_astc_2d_tic_format, is_bc_vk_format,
     load_pipeline_cache_from_disk, map_rt_format_to_vk, map_tic_format_to_vk,
     map_zeta_format_to_host_depth, save_pipeline_cache_to_disk, stream_max_attr_end,
     tic_format_aspect, translate_config_for_rts, validate_texture_view_geometry,
@@ -8899,6 +8899,8 @@ struct WorkerDrawReq {
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
+    xfb_config: Option<Arc<XfbConfig>>,
+    xfb_buffers: Vec<XfbBufferTarget>,
     kind: WorkerDrawKind,
 }
 
@@ -9214,6 +9216,8 @@ struct WorkerResidentDrawReq {
     rasterizer_state: RasterizerState,
     instance_count: u32,
     first_instance: u32,
+    xfb_config: Option<Arc<XfbConfig>>,
+    xfb_buffers: Vec<XfbBufferTarget>,
     kind: WorkerDrawKind,
 }
 
@@ -9224,6 +9228,7 @@ type WorkerDrawReply = Result<
         Option<Vec<u8>>,
         Vec<(u32, Vec<u8>)>,
         Vec<(u32, Vec<u8>)>,
+        Vec<(u8, Vec<u8>)>,
     ),
     VkBackendError,
 >;
@@ -9508,6 +9513,8 @@ fn reset_draw_req_for_pool(
     req.ssbo_updates.clear();
     req.shared_ssbo_groups.clear();
     req.storage_images.clear();
+    req.xfb_config = None;
+    req.xfb_buffers.clear();
     req.resident_storage_images.clear();
     req.blend_states.clear();
 }
@@ -9928,6 +9935,8 @@ impl WorkerState {
                     readback_rt_bufs,
                     readback_depth_buf,
                     readback_stencil_buf,
+                    xfb_config: req.xfb_config.clone(),
+                    xfb_buffers: &req.xfb_buffers,
                 })
             },
         )?;
@@ -9954,6 +9963,7 @@ impl WorkerState {
             out.stencil,
             out.ssbo_readbacks,
             out.storage_image_readbacks,
+            out.xfb_readbacks,
         ))
     }
 
@@ -10351,6 +10361,8 @@ impl WorkerState {
                         resident_vbs: &req.resident_vbs,
                         resident_ib: req.resident_ib,
                         cached_max_index: req.cached_max_index,
+                        xfb_config: req.xfb_config.clone(),
+                        xfb_buffers: &req.xfb_buffers,
                         kind,
                     },
                     force_flush,
@@ -11512,6 +11524,7 @@ struct LastDrawShadersCache {
     dual_src_supported: bool,
     device_caps_synced: bool,
     vertex_input_types: [viberden_shader::VertexInputType; 32],
+    xfb_config: Option<Arc<XfbConfig>>,
     vs: CachedStageTranslation,
     fs: CachedStageTranslation,
 }
@@ -17497,6 +17510,7 @@ impl VkMaxwell3dSink {
                     && self.last_vk_error.as_deref().is_some_and(|m| {
                         m.contains("shaderBufferFloat32AtomicAdd")
                             || m.contains("unsupported shader feature")
+                            || m.contains("DeviceCaps::")
                     }) =>
             {
                 let target_key = ActiveSessionKey::from_slice(
@@ -17533,6 +17547,7 @@ impl VkMaxwell3dSink {
         fs_digest: Option<ShaderBytecodeDigest>,
         alpha_test: Option<viberden_shader::AlphaTestConfig>,
         dual_source_blend: bool,
+        xfb_config: Option<&Arc<XfbConfig>>,
     ) -> Result<(CachedStageTranslation, CachedStageTranslation), GpuExecError> {
         let invert_point_coord_y = !cmd.point_sprite_origin_top;
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -17564,6 +17579,9 @@ impl VkMaxwell3dSink {
                     c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
                     c.y_negate = y_negate;
                     c.user_clip_enable = cmd.user_clip_enable;
+                    c.xfb = xfb_config.cloned();
+                } else {
+                    c.xfb = None;
                 }
                 c.vertex_input_types = vertex_input_types;
                 c.linked_tsc = linked_tsc;
@@ -17609,6 +17627,7 @@ impl VkMaxwell3dSink {
         cmd: &Maxwell3dDrawSnapshot,
         ctx: &ValidatedDrawContext,
         topology: Maxwell3dTopology,
+        xfb_config: Option<&Arc<XfbConfig>>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<OptionalDrawStages, GpuExecError> {
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
@@ -17662,6 +17681,9 @@ impl VkMaxwell3dSink {
                         c.convert_depth_mode_minus_one_to_one = cmd.depth_mode_minus_one_to_one;
                         c.y_negate = y_negate;
                         c.user_clip_enable = cmd.user_clip_enable;
+                        c.xfb = xfb_config.cloned();
+                    } else {
+                        c.xfb = None;
                     }
                     c
                 },
@@ -25616,7 +25638,9 @@ fn validate_draw_preconditions_into(
                 rt_dims
             })
         };
-        let Some((w, h)) = dims else {
+        let Some((w, h)) = dims.or_else(|| {
+            (!cmd.rasterize_enable && cmd.transform_feedback.is_some()).then_some((1, 1))
+        }) else {
             return Err(GpuExecError::InvalidSurface(
                 "maxwell3d_draw_without_targets",
             ));
@@ -26713,6 +26737,8 @@ impl VkMaxwell3dSink {
         mut cbufs: Vec<(ShaderStage, u32, CbufData)>,
         mut fetched_ssbos: FetchedDrawSsbos,
         ext_si_formats: bool,
+        xfb_config: Option<Arc<XfbConfig>>,
+        xfb_targets: Vec<(u8, GpuVAddr, u32)>,
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<(), GpuExecError> {
         let t_rdraw = self.perf.start_timer();
@@ -29184,6 +29210,10 @@ impl VkMaxwell3dSink {
             (None, z_req, false)
         };
 
+        let xfb_buffers: Vec<XfbBufferTarget> = xfb_targets
+            .iter()
+            .map(|&(slot, _, size_bytes)| XfbBufferTarget { slot, size_bytes })
+            .collect();
         let verify_req = if is_verify {
             let ResidentDrawInputs::Owned {
                 blend_states: ref v_blends,
@@ -29241,6 +29271,8 @@ impl VkMaxwell3dSink {
                     rasterizer_state,
                     instance_count: cmd.instance_count,
                     first_instance: cmd.base_instance,
+                    xfb_config: xfb_config.clone(),
+                    xfb_buffers: xfb_buffers.clone(),
                     kind: kind.clone(),
                 }))
             } else {
@@ -29395,6 +29427,8 @@ impl VkMaxwell3dSink {
             req.rasterizer_state = rasterizer_state;
             req.instance_count = cmd.instance_count;
             req.first_instance = cmd.base_instance;
+            req.xfb_config = xfb_config;
+            req.xfb_buffers = xfb_buffers;
             req.kind = kind;
             req
         } else {
@@ -29496,6 +29530,8 @@ impl VkMaxwell3dSink {
                 rasterizer_state,
                 instance_count: cmd.instance_count,
                 first_instance: cmd.base_instance,
+                xfb_config,
+                xfb_buffers,
                 kind,
             })
         };
@@ -29522,6 +29558,7 @@ impl VkMaxwell3dSink {
         if !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()
+            && xfb_targets.is_empty()
             && all_rts_already_dirty
             && zeta_already_dirty
             && all_simgs_already_dirty
@@ -29623,6 +29660,13 @@ impl VkMaxwell3dSink {
             self.config.turing_gob_swap,
             bus,
         )?;
+        for (slot, bytes) in out.xfb_readbacks {
+            if let Some(&(_, dst_va, _)) = xfb_targets.iter().find(|&&(s, ..)| s == slot)
+                && !bytes.is_empty()
+            {
+                bus.write_gpu(dst_va, &bytes)?;
+            }
+        }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_post_ns, t_post);
 
         if let Some(v_req) = verify_req {
@@ -29635,7 +29679,7 @@ impl VkMaxwell3dSink {
                 })
                 .is_ok()
             {
-                let (exact_rts, exact_depth_opt, exact_stencil_opt, _, _) =
+                let (exact_rts, exact_depth_opt, exact_stencil_opt, _, _, _) =
                     self.finish_worker_reply(v_rx.recv())?;
                 for (opt_key, exact_px) in rt_keys.iter().zip(exact_rts.iter()) {
                     if let Some((key, _, _, _)) = opt_key
@@ -30164,7 +30208,9 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.try_pull_cached_device_caps();
         }
         let has_opt_stages = cmd.has_optional_shader_stages();
+        let has_xfb = cmd.transform_feedback.is_some();
         if !has_opt_stages
+            && !has_xfb
             && state_epoch != 0
             && self.config.residency_mode == GpuResidencyMode::Resident
             && let Some(mut cached) = self.last_draw_preamble.take()
@@ -30333,6 +30379,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     cbufs,
                     fetched_ssbos,
                     ext_si_formats,
+                    None,
+                    Vec::new(),
                     bus,
                 );
                 self.last_draw_preamble = Some(cached);
@@ -30349,6 +30397,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         )?;
 
         let topology = map_maxwell_topology(cmd.topology)?;
+        let (xfb_config, xfb_targets) = decode_maxwell_transform_feedback(cmd, topology)?;
         let viewport = resolve_draw_viewport(cmd, ctx.pixel_width, ctx.height)?;
         let scissor = map_draw_scissor(
             cmd.scissor,
@@ -30387,6 +30436,16 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         if !self.device_caps_synced {
             self.try_pull_cached_device_caps();
         }
+        if xfb_config.is_some() && !self.device_caps_synced {
+            let target_key = ActiveSessionKey::from_slice(
+                ctx.pixel_width,
+                ctx.height,
+                &ctx.formats,
+                None,
+                Maxwell3dSampleCount::S1,
+            );
+            self.sync_device_caps(&target_key)?;
+        }
         let y_negate = cmd.window_origin.mode == Maxwell3dWindowOriginMode::LowerLeft;
         let cur_demote = self.demote_supported.load(Ordering::Acquire);
         let cur_dual_src_sup = self.dual_src_blend_supported.load(Ordering::Acquire);
@@ -30409,6 +30468,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             wants_dual_src.hash(&mut h);
             ctx.via_header_index.hash(&mut h);
             cmd.is_ampere_shader.hash(&mut h);
+            xfb_config.hash(&mut h);
             (
                 cmd.vertex_program.gpu_va.get(),
                 if cmd.fragment_program.enabled {
@@ -30443,6 +30503,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             && m.dual_src_supported == cur_dual_src_sup
             && m.device_caps_synced == self.device_caps_synced
             && m.vertex_input_types == vertex_input_types
+            && m.xfb_config == xfb_config
         {
             let shaders_armed = m.armed_invalidation_epoch.is_some() || cur_sh_armed.is_none();
             let mem_ok = if !shaders_armed {
@@ -30565,6 +30626,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 fs_d,
                 alpha_test,
                 wants_dual_src,
+                xfb_config.as_ref(),
             )?;
             if !has_opt_stages
                 && let Some(gmmu_gen) = cur_sh_gmmu
@@ -30650,6 +30712,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                                 .load(Ordering::Acquire),
                             device_caps_synced: self.device_caps_synced,
                             vertex_input_types,
+                            xfb_config: xfb_config.clone(),
                             vs: translated.0.clone(),
                             fs: translated.1.clone(),
                         },
@@ -30659,7 +30722,13 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             translated
         };
         let opt_stages = if has_opt_stages {
-            Some(self.fetch_and_translate_optional_draw_stages(cmd, &ctx, topology, bus)?)
+            Some(self.fetch_and_translate_optional_draw_stages(
+                cmd,
+                &ctx,
+                topology,
+                xfb_config.as_ref(),
+                bus,
+            )?)
         } else {
             None
         };
@@ -30778,6 +30847,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         }
         if self.config.residency_mode != GpuResidencyMode::Exact {
             if !has_opt_stages
+                && !has_xfb
                 && state_epoch != 0
                 && self.config.residency_mode == GpuResidencyMode::Resident
                 && let Some(sh_mru) = self.draw_shaders_cache.get(&sh_pair_key)
@@ -30903,6 +30973,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     cbufs,
                     fetched_ssbos,
                     ext_si_formats,
+                    None,
+                    Vec::new(),
                     bus,
                 );
                 self.last_draw_preamble = Some(cached);
@@ -30930,6 +31002,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                 cbufs,
                 fetched_ssbos,
                 ext_si_formats,
+                xfb_config,
+                xfb_targets,
                 bus,
             );
             self.scratch_ctx_rts = ctx.rts;
@@ -31144,6 +31218,11 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             rasterizer_state,
             instance_count: cmd.instance_count,
             first_instance: cmd.base_instance,
+            xfb_config,
+            xfb_buffers: xfb_targets
+                .iter()
+                .map(|&(slot, _, size_bytes)| XfbBufferTarget { slot, size_bytes })
+                .collect(),
             kind,
         });
 
@@ -31156,8 +31235,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.last_vk_error = Some(String::from("vk_worker_disconnected"));
             return Err(GpuExecError::InvalidSurface("vk_worker_disconnected"));
         }
-        let (rt_pixels_out, depth_out, stencil_out, ssbo_readbacks, storage_img_readbacks) =
-            self.finish_worker_reply(reply_rx.recv())?;
+        let (
+            rt_pixels_out,
+            depth_out,
+            stencil_out,
+            ssbo_readbacks,
+            storage_img_readbacks,
+            xfb_readbacks,
+        ) = self.finish_worker_reply(reply_rx.recv())?;
         let has_target_overlap = {
             let mut spans: Vec<(u64, u64)> = Vec::with_capacity(ctx.rts.len().saturating_add(1));
             for (opt_rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {
@@ -31214,8 +31299,141 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             &storage_img_readbacks,
             self.config.turing_gob_swap,
             bus,
-        )
+        )?;
+        for (slot, bytes) in xfb_readbacks {
+            if let Some(&(_, dst_va, _)) = xfb_targets.iter().find(|&&(s, ..)| s == slot)
+                && !bytes.is_empty()
+            {
+                bus.write_gpu(dst_va, &bytes)?;
+            }
+        }
+        Ok(())
     }
+}
+
+/// Decodes Maxwell 3D `TRANSFORM_FEEDBACK` + `STREAM_OUT_LAYOUT` registers into a SPIR-V
+/// [`XfbConfig`] and bounded per-slot capture targets `(slot, effective_va, alloc_bytes)`.
+fn decode_maxwell_transform_feedback(
+    cmd: &Maxwell3dDrawSnapshot,
+    topology: Maxwell3dTopology,
+) -> Result<(Option<Arc<XfbConfig>>, Vec<(u8, GpuVAddr, u32)>), GpuExecError> {
+    const MAX_XFB_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
+    let Some(tfb) = cmd.transform_feedback.as_deref() else {
+        return Ok((None, Vec::new()));
+    };
+    let draw_vert_count = cmd
+        .index_buffer
+        .map_or(u64::from(cmd.vertex_count), |ib| u64::from(ib.count));
+    let max_vert_mult: u64 = if is_emulated_topology(cmd.topology) {
+        3
+    } else {
+        match topology {
+            Maxwell3dTopology::PointList
+            | Maxwell3dTopology::LineList
+            | Maxwell3dTopology::TriangleList => 1,
+            Maxwell3dTopology::LineStrip => 2,
+            Maxwell3dTopology::TriangleStrip
+            | Maxwell3dTopology::TriangleFan
+            | Maxwell3dTopology::Patches => 3,
+        }
+    };
+    let bounded_by_vs = !cmd.gs_program.enabled && !cmd.tes_program.enabled;
+    let inst_count = u64::from(cmd.instance_count.max(1));
+    let mut varyings = Vec::new();
+    let mut targets = Vec::new();
+    for buf_idx in 0..4usize {
+        let Some(buf) = tfb.buffers.get(buf_idx) else {
+            continue;
+        };
+        let Some(ctrl) = tfb.controls.get(buf_idx) else {
+            continue;
+        };
+        let Some((dst_va, raw_size)) = buf.effective_va_and_size() else {
+            continue;
+        };
+        let vc = usize::try_from(ctrl.varying_count).unwrap_or(0).min(128);
+        if vc == 0 || ctrl.stride == 0 {
+            continue;
+        }
+        let stride_u16 = u16::try_from(ctrl.stride)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_xfb_stride_overflow"))?;
+        let stream_u8 = u8::try_from(ctrl.stream)
+            .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_xfb_stream_overflow"))?;
+        let buf_u8 = u8::try_from(buf_idx).unwrap_or(0);
+        let mut slot = 0usize;
+        let mut slot_has_varying = false;
+        while slot < vc {
+            let Some(attr) = tfb.layout_attr(buf_idx, slot) else {
+                break;
+            };
+            // Maxwell STREAM_OUT_LAYOUT padding/skip sentinels (`0x00`, `0xFC..=0xFF`).
+            if attr == 0 || attr >= 0xFC {
+                slot = slot.saturating_add(1);
+                continue;
+            }
+            let offset_u16 = u16::try_from(slot)
+                .ok()
+                .and_then(|s| s.checked_mul(4))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_xfb_offset_overflow"))?;
+            let comps = match attr {
+                28 => {
+                    let mut c = 1usize;
+                    while c < 4
+                        && slot.saturating_add(c) < vc
+                        && tfb.layout_attr(buf_idx, slot.saturating_add(c))
+                            == Some(28u8.saturating_add(u8::try_from(c).unwrap_or(0)))
+                    {
+                        c = c.saturating_add(1);
+                    }
+                    c
+                }
+                32..=159 => {
+                    let first_comp = usize::from(attr.saturating_sub(32) & 3);
+                    let mut c = 1usize;
+                    while first_comp.saturating_add(c) < 4
+                        && slot.saturating_add(c) < vc
+                        && tfb.layout_attr(buf_idx, slot.saturating_add(c))
+                            == Some(attr.saturating_add(u8::try_from(c).unwrap_or(0)))
+                    {
+                        c = c.saturating_add(1);
+                    }
+                    c
+                }
+                _ => 1,
+            };
+            let comps_u8 = u8::try_from(comps).unwrap_or(1);
+            varyings.push((
+                attr,
+                XfbVarying {
+                    buffer: buf_u8,
+                    stream: stream_u8,
+                    components: comps_u8,
+                    offset: offset_u16,
+                    stride: stride_u16,
+                },
+            ));
+            slot_has_varying = true;
+            slot = slot.saturating_add(comps);
+        }
+        if !slot_has_varying {
+            continue;
+        }
+        let alloc_u64 = if bounded_by_vs {
+            let est = draw_vert_count
+                .saturating_mul(max_vert_mult)
+                .saturating_mul(inst_count)
+                .saturating_mul(u64::from(ctrl.stride));
+            u64::from(raw_size).min(est).max(4).min(MAX_XFB_BUFFER_BYTES)
+        } else {
+            u64::from(raw_size).max(4).min(MAX_XFB_BUFFER_BYTES)
+        };
+        let alloc_u32 = u32::try_from(alloc_u64).unwrap_or(u32::MAX);
+        targets.push((buf_u8, dst_va, alloc_u32));
+    }
+    if varyings.is_empty() || targets.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    Ok((Some(Arc::new(XfbConfig { varyings })), targets))
 }
 
 pub(crate) fn span_to_gpu_range(

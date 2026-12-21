@@ -25445,11 +25445,11 @@ fn validate_draw_preconditions_into(
     if cmd.instance_count == 0 {
         return Err(GpuExecError::InvalidSurface("maxwell3d_zero_instances"));
     }
-    let has_color = cmd.render_targets.iter().any(Option::is_some);
-    if cmd.render_targets.len() > MAX_COLOR_ATTACHMENTS
-        || !cmd.vertex_program.enabled
-        || (has_color && !cmd.fragment_program.enabled)
-    {
+    // Hardware skips fragment execution (and writes no color outputs) when the pixel stage is
+    // disabled, even if prior color targets remain configured in `RT_CONTROL` (e.g. Z-prepass or
+    // shadow passes). Treat those draws as depth/targetless so stale RTs stay untouched.
+    let has_color = cmd.fragment_program.enabled && cmd.render_targets.iter().any(Option::is_some);
+    if cmd.render_targets.len() > MAX_COLOR_ATTACHMENTS || !cmd.vertex_program.enabled {
         return Err(GpuExecError::UnsupportedOp {
             op: "maxwell3d_draw_unsupported_mode",
         });
@@ -25481,7 +25481,18 @@ fn validate_draw_preconditions_into(
         let dims = if let Some(zeta) = cmd.zeta {
             Some((zeta.width, zeta.height))
         } else {
-            resolve_targetless_draw_dims(cmd)
+            resolve_targetless_draw_dims(cmd).or_else(|| {
+                let mut rt_dims: Option<(u32, u32)> = None;
+                for rt in cmd.render_targets.iter().flatten() {
+                    if let Ok((w, _)) = rt_pixel_width_and_format(rt) {
+                        rt_dims = Some(match rt_dims {
+                            None => (w, rt.height),
+                            Some((w0, h0)) => (w0.min(w), h0.min(rt.height)),
+                        });
+                    }
+                }
+                rt_dims
+            })
         };
         let Some((w, h)) = dims else {
             return Err(GpuExecError::InvalidSurface(

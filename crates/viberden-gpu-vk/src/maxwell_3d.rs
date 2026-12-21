@@ -15889,6 +15889,17 @@ impl Maxwell3dVkSession {
         }
     }
 
+    const fn normalize_present_crop(
+        crop: Option<[u32; 4]>,
+        width: u32,
+        height: u32,
+    ) -> Option<[u32; 4]> {
+        match crop {
+            Some([0, 0, cw, ch]) if cw == width && ch == height => None,
+            other => other,
+        }
+    }
+
     fn present_resident_by_key(
         &mut self,
         key: &ResidentSurfaceKey,
@@ -15904,14 +15915,15 @@ impl Maxwell3dVkSession {
         }
         let ctx = self.context.as_ref().ok_or_else(finished_err)?;
         let (_, dev) = dev_handles(ctx)?;
-        let (image, view, mut layout, w, h) = {
+        let (image, view, mut layout, base_format, w, h) = {
             let Some(entry) = self.resident_surfaces.get_mut(key) else {
                 return Ok(false);
             };
+            let base_format = entry.base_format;
             let view = entry.get_or_create_view(
                 dev,
                 (
-                    Self::present_sample_view_format(key.canonical_format),
+                    Self::present_sample_view_format(base_format),
                     vk::ImageAspectFlags::COLOR,
                     IDENTITY_SWIZZLE,
                     vk::ImageViewType::TYPE_2D,
@@ -15921,11 +15933,13 @@ impl Maxwell3dVkSession {
                 entry.image,
                 view,
                 entry.current_layout,
+                base_format,
                 key.width,
                 key.height,
             )
         };
         self.resident_surfaces.touch(key);
+        let eff_crop = Self::normalize_present_crop(crop, w, h);
         let sc = self
             .swapchain
             .as_mut()
@@ -15937,9 +15951,10 @@ impl Maxwell3dVkSession {
                 image,
                 view,
                 &mut layout,
+                base_format,
                 w,
                 h,
-                crop,
+                eff_crop,
                 flip_v,
                 screenshot_out,
             )
@@ -15949,9 +15964,10 @@ impl Maxwell3dVkSession {
                 image,
                 view,
                 &mut layout,
+                base_format,
                 w,
                 h,
-                crop,
+                eff_crop,
                 flip_v,
                 screenshot_out,
             )
@@ -34870,6 +34886,26 @@ mod tests {
         assert_eq!(
             VkMaxwell3dSession::present_sample_view_format(vk::Format::A2B10G10R10_UNORM_PACK32),
             vk::Format::A2B10G10R10_UNORM_PACK32
+        );
+    }
+
+    #[test]
+    fn normalize_present_crop_elides_full_surface_identity_crop() {
+        assert_eq!(
+            VkMaxwell3dSession::normalize_present_crop(Some([0, 0, 2560, 1440]), 2560, 1440),
+            None
+        );
+        assert_eq!(
+            VkMaxwell3dSession::normalize_present_crop(Some([0, 0, 1920, 1080]), 2560, 1440),
+            Some([0, 0, 1920, 1080])
+        );
+        assert_eq!(
+            VkMaxwell3dSession::normalize_present_crop(Some([16, 0, 2544, 1440]), 2560, 1440),
+            Some([16, 0, 2544, 1440])
+        );
+        assert_eq!(
+            VkMaxwell3dSession::normalize_present_crop(None, 2560, 1440),
+            None
         );
     }
 }

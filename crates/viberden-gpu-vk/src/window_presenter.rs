@@ -361,10 +361,27 @@ enum PresentSourceKind {
         image: vk::Image,
         view: vk::ImageView,
         layout: vk::ImageLayout,
+        src_format: vk::Format,
         width: u32,
         height: u32,
         crop: Option<[u32; 4]>,
     },
+}
+
+/// Chooses the `cached_crop` Vulkan format and whether to use raw `vkCmdCopyImage` instead of
+/// `vkCmdBlitImage` when copying an external subrect for presentation into a UNORM swapchain.
+///
+/// Per Vulkan §19.5, `vkCmdBlitImage` from an `*_SRGB` image into a `*_UNORM` image converts
+/// sRGB->linear in hardware, causing double-gamma (`c^2.2`) darkening on UNORM `SRGB_NONLINEAR`
+/// swapchains. Per Vulkan §19.3, `vkCmdCopyImage` between size-compatible `*_SRGB` and `*_UNORM`
+/// twins copies the guest's sRGB-encoded bytes bit-for-bit without format conversion.
+#[must_use]
+const fn external_crop_plan(src_format: vk::Format) -> (vk::Format, bool) {
+    match src_format {
+        vk::Format::R8G8B8A8_SRGB => (vk::Format::R8G8B8A8_UNORM, true),
+        vk::Format::B8G8R8A8_SRGB => (vk::Format::B8G8R8A8_UNORM, true),
+        _ => (vk::Format::R8G8B8A8_UNORM, false),
+    }
 }
 
 /// Borrowable Vulkan 1.3 WSI swapchain core operating on a caller-owned [`VkHeadlessContext`].
@@ -386,7 +403,7 @@ pub(crate) struct WindowSwapchainCore {
     next_fence_raw: u64,
     completed_fence_raw: u64,
     cached_src: Option<CachedSourceSurface>,
-    cached_crop: Option<(ScratchImage, u32, u32)>,
+    cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
     needs_recreate: bool,
     stats: SwapchainPresentStats,
     #[cfg(test)]
@@ -537,6 +554,7 @@ impl WindowSwapchainCore {
         src_image: vk::Image,
         src_view: vk::ImageView,
         src_layout: &mut vk::ImageLayout,
+        src_format: vk::Format,
         src_w: u32,
         src_h: u32,
         crop: Option<[u32; 4]>,
@@ -560,6 +578,7 @@ impl WindowSwapchainCore {
             src_image,
             src_view,
             src_layout,
+            src_format,
             src_w,
             src_h,
             crop,
@@ -580,6 +599,7 @@ impl WindowSwapchainCore {
         src_image: vk::Image,
         src_view: vk::ImageView,
         src_layout: &mut vk::ImageLayout,
+        src_format: vk::Format,
         src_w: u32,
         src_h: u32,
         crop: Option<[u32; 4]>,
@@ -588,7 +608,8 @@ impl WindowSwapchainCore {
     ) -> Res<bool> {
         self.wait_previous_submit(ctx)?;
         if let Some([_, _, cw, ch]) = crop {
-            self.ensure_cached_crop(ctx, cw, ch)?;
+            let (crop_fmt, _) = external_crop_plan(src_format);
+            self.ensure_cached_crop(ctx, cw, ch, crop_fmt)?;
         }
         let layout_val = *src_layout;
         self.render_and_present(
@@ -598,6 +619,7 @@ impl WindowSwapchainCore {
                 image: src_image,
                 view: src_view,
                 layout: layout_val,
+                src_format,
                 width: src_w,
                 height: src_h,
                 crop,
@@ -608,27 +630,27 @@ impl WindowSwapchainCore {
         )
     }
 
-    fn ensure_cached_crop(&mut self, ctx: &VkHeadlessContext, w: u32, h: u32) -> Res<()> {
+    fn ensure_cached_crop(
+        &mut self,
+        ctx: &VkHeadlessContext,
+        w: u32,
+        h: u32,
+        format: vk::Format,
+    ) -> Res<()> {
         if self
             .cached_crop
             .as_ref()
-            .is_some_and(|(_, cw, ch)| *cw == w && *ch == h)
+            .is_some_and(|(_, cw, ch, cf)| *cw == w && *ch == h && *cf == format)
         {
             return Ok(());
         }
-        if let Some((old, _, _)) = self.cached_crop.take()
+        if let Some((old, _, _, _)) = self.cached_crop.take()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
             old.destroy(dev);
         }
-        let img = ScratchImage::create(
-            ctx,
-            w,
-            h,
-            vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::TRANSFER_DST,
-        )?;
-        self.cached_crop = Some((img, w, h));
+        let img = ScratchImage::create(ctx, w, h, format, vk::ImageUsageFlags::TRANSFER_DST)?;
+        self.cached_crop = Some((img, w, h, format));
         Ok(())
     }
 
@@ -1023,7 +1045,7 @@ impl WindowSwapchainCore {
                 crop: Some([_, _, cw, ch]),
                 ..
             } => {
-                let (crop_img, _, _) = self
+                let (crop_img, _, _, _) = self
                     .cached_crop
                     .as_ref()
                     .ok_or(E::RecorderStateViolation("missing_cached_crop_surface"))?;
@@ -1070,10 +1092,11 @@ impl WindowSwapchainCore {
             PresentSourceKind::External {
                 image,
                 layout,
+                src_format,
                 crop: Some([cx, cy, cw, ch]),
                 ..
             } => {
-                let (crop_img, _, _) = self
+                let (crop_img, _, _, _) = self
                     .cached_crop
                     .as_ref()
                     .ok_or(E::RecorderStateViolation("missing_cached_crop_surface"))?;
@@ -1104,42 +1127,59 @@ impl WindowSwapchainCore {
                 );
                 let x0 = i32::try_from(cx).unwrap_or(0);
                 let y0 = i32::try_from(cy).unwrap_or(0);
-                let x1 = i32::try_from(cx.saturating_add(cw)).unwrap_or(i32::MAX);
-                let y1 = i32::try_from(cy.saturating_add(ch)).unwrap_or(i32::MAX);
-                let dw = i32::try_from(cw).unwrap_or(1);
-                let dh = i32::try_from(ch).unwrap_or(1);
-                let blit = vk::ImageBlit::default()
-                    .src_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .src_offsets([
-                        vk::Offset3D { x: x0, y: y0, z: 0 },
-                        vk::Offset3D { x: x1, y: y1, z: 1 },
-                    ])
-                    .dst_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .dst_offsets([
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: dw, y: dh, z: 1 },
-                    ]);
-                // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL`, `crop_img.image` in `TRANSFER_DST_OPTIMAL`, and coordinates are validated within bounds.
-                unsafe {
-                    dev.cmd_blit_image(
-                        cmd,
-                        image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        crop_img.image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[blit],
-                        vk::Filter::NEAREST,
-                    );
+                let (_, use_raw_copy) = external_crop_plan(src_format);
+                if use_raw_copy {
+                    let copy = vk::ImageCopy::default()
+                        .src_subresource(color_subresource_layers())
+                        .src_offset(vk::Offset3D { x: x0, y: y0, z: 0 })
+                        .dst_subresource(color_subresource_layers())
+                        .dst_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                        .extent(vk::Extent3D {
+                            width: cw,
+                            height: ch,
+                            depth: 1,
+                        });
+                    // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL`, `crop_img.image` is in
+                    // `TRANSFER_DST_OPTIMAL` with a size-compatible UNORM twin format, and the
+                    // crop region is validated within bounds.
+                    unsafe {
+                        dev.cmd_copy_image(
+                            cmd,
+                            image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            crop_img.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[copy],
+                        );
+                    }
+                } else {
+                    let x1 = i32::try_from(cx.saturating_add(cw)).unwrap_or(i32::MAX);
+                    let y1 = i32::try_from(cy.saturating_add(ch)).unwrap_or(i32::MAX);
+                    let dw = i32::try_from(cw).unwrap_or(1);
+                    let dh = i32::try_from(ch).unwrap_or(1);
+                    let blit = vk::ImageBlit::default()
+                        .src_subresource(color_subresource_layers())
+                        .src_offsets([
+                            vk::Offset3D { x: x0, y: y0, z: 0 },
+                            vk::Offset3D { x: x1, y: y1, z: 1 },
+                        ])
+                        .dst_subresource(color_subresource_layers())
+                        .dst_offsets([
+                            vk::Offset3D { x: 0, y: 0, z: 0 },
+                            vk::Offset3D { x: dw, y: dh, z: 1 },
+                        ]);
+                    // SAFETY: `image` is in `TRANSFER_SRC_OPTIMAL`, `crop_img.image` in `TRANSFER_DST_OPTIMAL`, and coordinates are validated within bounds.
+                    unsafe {
+                        dev.cmd_blit_image(
+                            cmd,
+                            image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            crop_img.image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[blit],
+                            vk::Filter::NEAREST,
+                        );
+                    }
                 }
                 transition_image(
                     dev,
@@ -1599,7 +1639,7 @@ impl WindowSwapchainCore {
         if let Some(cached) = self.cached_src.take() {
             cached.destroy(ctx);
         }
-        if let Some((crop_img, _, _)) = self.cached_crop.take()
+        if let Some((crop_img, _, _, _)) = self.cached_crop.take()
             && let Ok((_, dev)) = dev_handles(ctx)
         {
             crop_img.destroy(dev);
@@ -1921,5 +1961,30 @@ mod tests {
             (256, 144)
         );
         win.destroy();
+    }
+
+    #[test]
+    fn external_crop_plan_uses_raw_copy_for_srgb_sources() {
+        use ash::vk;
+        assert_eq!(
+            external_crop_plan(vk::Format::R8G8B8A8_SRGB),
+            (vk::Format::R8G8B8A8_UNORM, true)
+        );
+        assert_eq!(
+            external_crop_plan(vk::Format::B8G8R8A8_SRGB),
+            (vk::Format::B8G8R8A8_UNORM, true)
+        );
+        assert_eq!(
+            external_crop_plan(vk::Format::R8G8B8A8_UNORM),
+            (vk::Format::R8G8B8A8_UNORM, false)
+        );
+        assert_eq!(
+            external_crop_plan(vk::Format::B8G8R8A8_UNORM),
+            (vk::Format::R8G8B8A8_UNORM, false)
+        );
+        assert_eq!(
+            external_crop_plan(vk::Format::A2B10G10R10_UNORM_PACK32),
+            (vk::Format::R8G8B8A8_UNORM, false)
+        );
     }
 }

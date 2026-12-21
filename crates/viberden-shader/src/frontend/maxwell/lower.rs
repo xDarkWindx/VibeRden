@@ -496,16 +496,22 @@ impl<'a> LowerCtx<'a> {
         self.dirty_cc_carry = false;
     }
 
-    pub(super) fn init_cfg_entry_locals(&mut self, pc_local: LocalId, loop_header: BlockId) {
+    pub(super) fn init_cfg_entry_locals(
+        &mut self,
+        pc_local: Option<LocalId>,
+        target_block: BlockId,
+    ) {
         let zero = self.const_u32(0);
         let f_val = self.const_bool(false);
-        self.emit(
-            None,
-            Inst::StoreLocal {
-                local: pc_local,
-                value: zero,
-            },
-        );
+        if let Some(pc_local) = pc_local {
+            self.emit(
+                None,
+                Inst::StoreLocal {
+                    local: pc_local,
+                    value: zero,
+                },
+            );
+        }
         for loc in self.reg_locals.into_iter().flatten() {
             self.emit(
                 None,
@@ -533,7 +539,7 @@ impl<'a> LowerCtx<'a> {
                 },
             );
         }
-        self.emit(None, Inst::Branch(loop_header));
+        self.emit(None, Inst::Branch(target_block));
     }
 
     fn enter_merge_block(&mut self, offset: u32, target_blk: BlockId) {
@@ -2437,16 +2443,17 @@ mod tests {
             0
         );
 
-        // 3a. Reachable backward BRA . before EXIT -> lowers via general CFG path (non-empty locals).
+        let has_loop = |prog: &crate::ir::IrProgram| {
+            prog.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|n| matches!(n.inst, Inst::LoopBranch { .. } | Inst::LoopCondBranch { .. }))
+            })
+        };
+
+        // 3a. Reachable backward BRA . before EXIT -> lowers via general CFG path (loop emitted).
         let reachable_loop = pack_bundles(&[nop, bra_self, exit_pt()]);
-        assert_ne!(
-            lower_maxwell(&vs_hdr, &reachable_loop, &cfg)
-                .unwrap()
-                .program
-                .locals
-                .len(),
-            0
-        );
+        assert!(has_loop(&lower_maxwell(&vs_hdr, &reachable_loop, &cfg).unwrap().program));
 
         // 3b. Reachable backward BRA . at a forward BRA target after unconditional EXIT -> general CFG.
         let reachable_at_target = pack_bundles(&[
@@ -2455,14 +2462,9 @@ mod tests {
             bra_self,              // 0x18 (unreachable pad)
             bra_self,              // 0x28 (reachable target!)
         ]);
-        assert_ne!(
-            lower_maxwell(&vs_hdr, &reachable_at_target, &cfg)
-                .unwrap()
-                .program
-                .locals
-                .len(),
-            0
-        );
+        assert!(has_loop(
+            &lower_maxwell(&vs_hdr, &reachable_at_target, &cfg).unwrap().program
+        ));
 
         // 3c. Conditional @P0 BRA does NOT terminate fallthrough: backward BRA . -> general CFG.
         let cond_bra_fallthrough_loop = pack_bundles(&[
@@ -2471,14 +2473,11 @@ mod tests {
             nop,                   // 0x18
             exit_pt(),             // 0x28
         ]);
-        assert_ne!(
-            lower_maxwell(&vs_hdr, &cond_bra_fallthrough_loop, &cfg)
+        assert!(has_loop(
+            &lower_maxwell(&vs_hdr, &cond_bra_fallthrough_loop, &cfg)
                 .unwrap()
                 .program
-                .locals
-                .len(),
-            0
-        );
+        ));
 
         // 4. Predicated @P0 EXIT does NOT terminate fallthrough: following BRA . -> general CFG.
         let pred_exit_then_bra = pack_bundles(&[exit_p0, bra_self, exit_pt()]);

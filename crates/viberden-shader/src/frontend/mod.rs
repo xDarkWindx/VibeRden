@@ -2,3 +2,4 @@
 
 pub mod ampere;
 pub mod maxwell;
+pub(crate) mod structurize;

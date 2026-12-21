@@ -13,6 +13,7 @@ use crate::frontend::maxwell::decode::{MaxwellOpcode, MaxwellPredicate, decode_i
 use crate::frontend::maxwell::jump_table::{IndirectBranch, indirect_branches};
 use crate::frontend::maxwell::lower::{LowerCtx, MaxwellLowerOutput, check_flow_test};
 use crate::frontend::maxwell::reg_origin::{self, BlockFlow, EntryOrigins};
+use crate::frontend::structurize::{CfgShapeTerm, StructuredNode, try_structurize};
 use crate::header::MaxwellHeader;
 use crate::ir::{BlockId, CmpOp, Inst, IrPassBudget, IrType, LocalId};
 
@@ -736,10 +737,25 @@ pub(super) fn lower_maxwell_general_cfg(
         blocks: Vec::new(),
     };
     let cfg_blocks = discoverer.discover_all()?;
+    let shape: Vec<CfgShapeTerm> = cfg_blocks
+        .iter()
+        .map(|blk| match blk.term {
+            CfgTerm::Jump(t) => CfgShapeTerm::Jump(t),
+            CfgTerm::Branch {
+                true_pc, false_pc, ..
+            } => CfgShapeTerm::Branch { true_pc, false_pc },
+            CfgTerm::Exit => CfgShapeTerm::Exit,
+            CfgTerm::Kill => CfgShapeTerm::Kill,
+            CfgTerm::CondExit { fall_pc, .. } => CfgShapeTerm::CondExit { fall_pc },
+            CfgTerm::Indirect { .. } => CfgShapeTerm::Indirect,
+        })
+        .collect();
+    let structured = try_structurize(&shape);
 
-    let first = lower_cfg_blocks(
+    let first = lower_cfg_with_mode(
         header,
         &cfg_blocks,
+        structured.as_deref(),
         config,
         geometry_info,
         hw_fp32_ftz,
@@ -751,9 +767,10 @@ pub(super) fn lower_maxwell_general_cfg(
         Err((_, true)) => {}
     }
     // Some pointer or handle comes from another block: learn where registers come from, then retry.
-    let flows = match lower_cfg_blocks(
+    let flows = match lower_cfg_with_mode(
         header,
         &cfg_blocks,
+        structured.as_deref(),
         config,
         geometry_info,
         hw_fp32_ftz,
@@ -764,9 +781,10 @@ pub(super) fn lower_maxwell_general_cfg(
         Err((other, _)) => return Err(other),
     };
     let origins = reg_origin::solve(&flows);
-    lower_cfg_blocks(
+    lower_cfg_with_mode(
         header,
         &cfg_blocks,
+        structured.as_deref(),
         config,
         geometry_info,
         hw_fp32_ftz,
@@ -774,6 +792,351 @@ pub(super) fn lower_maxwell_general_cfg(
     )
     .map(|(out, _)| out)
     .map_err(|(err, _)| err)
+}
+
+fn lower_cfg_with_mode(
+    header: &MaxwellHeader,
+    cfg_blocks: &[CfgBlock],
+    structured: Option<&[StructuredNode]>,
+    config: &TranslateConfig,
+    geometry_info: Option<crate::ir::GeometryInfo>,
+    hw_fp32_ftz: bool,
+    pass: Pass<'_>,
+) -> Result<(MaxwellLowerOutput, Vec<BlockFlow>), (ShaderError, bool)> {
+    if let Some(ast) = structured {
+        emit_structured_maxwell_cfg(
+            header,
+            cfg_blocks,
+            ast,
+            config,
+            geometry_info,
+            hw_fp32_ftz,
+            pass,
+        )
+    } else {
+        lower_cfg_blocks(
+            header,
+            cfg_blocks,
+            config,
+            geometry_info,
+            hw_fp32_ftz,
+            pass,
+        )
+    }
+}
+
+struct MaxwellStructEmitter<'a> {
+    cfg_blocks: &'a [CfgBlock],
+    pass: Pass<'a>,
+    empty_targets: BTreeMap<u32, BlockId>,
+    flows: Vec<BlockFlow>,
+    decoded_count: u32,
+    unknown_mitigated: u32,
+}
+
+impl<'a> MaxwellStructEmitter<'a> {
+    fn lower_block_body(
+        &mut self,
+        ctx: &mut LowerCtx<'_>,
+        pc: usize,
+    ) -> Result<(), (ShaderError, bool)> {
+        let Some(blk) = self.cfg_blocks.get(pc) else {
+            return Ok(());
+        };
+        self.unknown_mitigated = self.unknown_mitigated.saturating_add(blk.unknown_mitigated);
+        self.decoded_count = self.decoded_count.saturating_add(blk.control_insns);
+        ctx.reset_block_cache();
+        if let Pass::WithOrigins(origins) = self.pass {
+            ctx.entry_origins = origins.get(pc).cloned().unwrap_or_default();
+        }
+        for &word in &blk.body_words {
+            let insn = decode_instruction(word.offset, word.raw).map_err(|err| (err, false))?;
+            self.decoded_count = self.decoded_count.saturating_add(1);
+            let guard = ctx.guard_value(insn.pred);
+            ctx.dispatch_insn(word, insn.opcode, guard, &self.empty_targets)
+                .map_err(|err| (err, ctx.origin_missing))?;
+        }
+        if matches!(self.pass, Pass::Probe)
+            && let Some(slot) = self.flows.get_mut(pc)
+        {
+            *slot = BlockFlow {
+                exits: ctx.exit_origins(),
+                successors: blk.successors(),
+            };
+        }
+        Ok(())
+    }
+
+    /// Emits `stmts` starting in `ctx.cur_block()`. Returns `(fell_through, broke_loop)`.
+    fn emit_stmts(
+        &mut self,
+        ctx: &mut LowerCtx<'_>,
+        stmts: &[StructuredNode],
+        fallthrough: Option<BlockId>,
+        loop_targets: Option<(BlockId, BlockId)>,
+    ) -> Result<(bool, bool), (ShaderError, bool)> {
+        let mut broke_loop = false;
+        let mut fell_through = true;
+
+        for stmt in stmts {
+            if !fell_through {
+                break;
+            }
+            match stmt {
+                StructuredNode::Block(pc) => {
+                    self.lower_block_body(ctx, *pc)?;
+                    ctx.flush_dirty_locals();
+                }
+                StructuredNode::ExitBlock(pc) => {
+                    self.lower_block_body(ctx, *pc)?;
+                    ctx.flush_dirty_locals();
+                    ctx.emit_fragment_outputs();
+                    ctx.emit(None, Inst::Return);
+                    fell_through = false;
+                }
+                StructuredNode::KillBlock(pc) => {
+                    self.lower_block_body(ctx, *pc)?;
+                    ctx.flush_dirty_locals();
+                    ctx.emit(None, Inst::Discard);
+                    fell_through = false;
+                }
+                StructuredNode::CondExitBlock(pc) => {
+                    let Some(CfgTerm::CondExit { pred, .. }) =
+                        self.cfg_blocks.get(*pc).map(|b| b.term)
+                    else {
+                        ctx.emit(None, Inst::Unreachable);
+                        fell_through = false;
+                        continue;
+                    };
+                    self.lower_block_body(ctx, *pc)?;
+                    let cond = ctx.read_condition(pred);
+                    ctx.flush_dirty_locals();
+                    let exit_blk = ctx.new_block();
+                    let merge_blk = ctx.reserve_block_id();
+                    ctx.emit(
+                        None,
+                        Inst::CondBranch {
+                            cond,
+                            true_block: exit_blk,
+                            false_block: merge_blk,
+                            merge_block: merge_blk,
+                        },
+                    );
+                    ctx.set_cur_block(exit_blk);
+                    ctx.reset_block_cache();
+                    ctx.emit_fragment_outputs();
+                    ctx.emit(None, Inst::Return);
+                    ctx.push_block(merge_blk);
+                    ctx.set_cur_block(merge_blk);
+                }
+                StructuredNode::CondKillBlock(_) => {
+                    ctx.emit(None, Inst::Unreachable);
+                    fell_through = false;
+                }
+                StructuredNode::Continue => {
+                    if let Some((cont_blk, _)) = loop_targets {
+                        ctx.emit(None, Inst::Branch(cont_blk));
+                    } else {
+                        ctx.emit(None, Inst::Unreachable);
+                    }
+                    fell_through = false;
+                }
+                StructuredNode::Break => {
+                    if let Some((_, break_blk)) = loop_targets {
+                        ctx.emit(None, Inst::Branch(break_blk));
+                        broke_loop = true;
+                    } else {
+                        ctx.emit(None, Inst::Unreachable);
+                    }
+                    fell_through = false;
+                }
+                StructuredNode::If {
+                    pc,
+                    then_body,
+                    else_body,
+                } => {
+                    let Some(CfgTerm::Branch { pred, .. }) =
+                        self.cfg_blocks.get(*pc).map(|b| b.term)
+                    else {
+                        ctx.emit(None, Inst::Unreachable);
+                        fell_through = false;
+                        continue;
+                    };
+                    self.lower_block_body(ctx, *pc)?;
+                    let cond = ctx.read_condition(pred);
+                    ctx.flush_dirty_locals();
+
+                    if then_body.is_empty() && else_body.is_empty() {
+                        continue;
+                    }
+                    let merge_blk = ctx.reserve_block_id();
+                    if else_body.is_empty() {
+                        let then_blk = ctx.new_block();
+                        ctx.emit(
+                            None,
+                            Inst::CondBranch {
+                                cond,
+                                true_block: then_blk,
+                                false_block: merge_blk,
+                                merge_block: merge_blk,
+                            },
+                        );
+                        ctx.set_cur_block(then_blk);
+                        let (_, t_brk) =
+                            self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
+                        broke_loop |= t_brk;
+                        ctx.push_block(merge_blk);
+                        ctx.set_cur_block(merge_blk);
+                    } else if then_body.is_empty() {
+                        let else_blk = ctx.new_block();
+                        ctx.emit(
+                            None,
+                            Inst::CondBranch {
+                                cond,
+                                true_block: merge_blk,
+                                false_block: else_blk,
+                                merge_block: merge_blk,
+                            },
+                        );
+                        ctx.set_cur_block(else_blk);
+                        let (_, e_brk) =
+                            self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
+                        broke_loop |= e_brk;
+                        ctx.push_block(merge_blk);
+                        ctx.set_cur_block(merge_blk);
+                    } else {
+                        let then_blk = ctx.new_block();
+                        let else_blk = ctx.reserve_block_id();
+                        ctx.emit(
+                            None,
+                            Inst::CondBranch {
+                                cond,
+                                true_block: then_blk,
+                                false_block: else_blk,
+                                merge_block: merge_blk,
+                            },
+                        );
+                        ctx.set_cur_block(then_blk);
+                        let (t_ft, t_brk) =
+                            self.emit_stmts(ctx, then_body, Some(merge_blk), loop_targets)?;
+                        ctx.push_block(else_blk);
+                        ctx.set_cur_block(else_blk);
+                        let (e_ft, e_brk) =
+                            self.emit_stmts(ctx, else_body, Some(merge_blk), loop_targets)?;
+                        broke_loop |= t_brk || e_brk;
+                        ctx.push_block(merge_blk);
+                        ctx.set_cur_block(merge_blk);
+                        if !t_ft && !e_ft {
+                            ctx.emit(None, Inst::Unreachable);
+                            fell_through = false;
+                        }
+                    }
+                }
+                StructuredNode::Loop { body } => {
+                    let loop_header = ctx.reserve_block_id();
+                    let loop_body = ctx.reserve_block_id();
+                    let loop_continue = ctx.reserve_block_id();
+                    let loop_merge = ctx.reserve_block_id();
+
+                    ctx.emit(None, Inst::Branch(loop_header));
+
+                    ctx.push_block(loop_header);
+                    ctx.set_cur_block(loop_header);
+                    ctx.emit(
+                        None,
+                        Inst::LoopBranch {
+                            body_block: loop_body,
+                            merge_block: loop_merge,
+                            continue_block: loop_continue,
+                        },
+                    );
+
+                    ctx.push_block(loop_body);
+                    ctx.set_cur_block(loop_body);
+                    let (_, inner_broke) = self.emit_stmts(
+                        ctx,
+                        body,
+                        Some(loop_continue),
+                        Some((loop_continue, loop_merge)),
+                    )?;
+
+                    ctx.push_block(loop_continue);
+                    ctx.set_cur_block(loop_continue);
+                    ctx.emit(None, Inst::Branch(loop_header));
+
+                    ctx.push_block(loop_merge);
+                    ctx.set_cur_block(loop_merge);
+                    if !inner_broke {
+                        ctx.emit(None, Inst::Unreachable);
+                        fell_through = false;
+                    }
+                }
+            }
+        }
+
+        if fell_through {
+            if let Some(ft) = fallthrough {
+                ctx.emit(None, Inst::Branch(ft));
+            } else {
+                ctx.reset_block_cache();
+                ctx.emit_fragment_outputs();
+                ctx.emit(None, Inst::Return);
+            }
+        }
+
+        Ok((fell_through, broke_loop))
+    }
+}
+
+/// Emits native structured SPIR-V (`OpSelectionMerge`/`OpLoopMerge`) for a reducible Maxwell CFG.
+fn emit_structured_maxwell_cfg(
+    header: &MaxwellHeader,
+    cfg_blocks: &[CfgBlock],
+    ast: &[StructuredNode],
+    config: &TranslateConfig,
+    geometry_info: Option<crate::ir::GeometryInfo>,
+    hw_fp32_ftz: bool,
+    pass: Pass<'_>,
+) -> Result<(MaxwellLowerOutput, Vec<BlockFlow>), (ShaderError, bool)> {
+    let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
+    ctx.user_clip_enable = config.user_clip_enable;
+    ctx.y_negate = config.y_negate;
+    ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
+    ctx.hw_fp32_ftz = hw_fp32_ftz;
+    ctx.program.fp32_denorm_flush = hw_fp32_ftz;
+    ctx.program.geometry = geometry_info;
+    ctx.probing_origins = matches!(pass, Pass::Probe);
+
+    let entry_block = ctx.cur_block();
+    let body_start = ctx.reserve_block_id();
+    ctx.push_block(body_start);
+    ctx.set_cur_block(body_start);
+
+    let mut emitter = MaxwellStructEmitter {
+        cfg_blocks,
+        pass,
+        empty_targets: BTreeMap::new(),
+        flows: if matches!(pass, Pass::Probe) {
+            (0..cfg_blocks.len()).map(|_| BlockFlow::default()).collect()
+        } else {
+            Vec::new()
+        },
+        decoded_count: 0,
+        unknown_mitigated: 0,
+    };
+    let _ = emitter.emit_stmts(&mut ctx, ast, None, None)?;
+
+    ctx.set_cur_block(entry_block);
+    ctx.init_cfg_entry_locals(None, body_start);
+
+    let bindless_trace_visits = ctx.bindless_trace_visits();
+    let out = MaxwellLowerOutput {
+        program: ctx.into_program(),
+        instructions_decoded: emitter.decoded_count,
+        unknown_opcodes_mitigated: emitter.unknown_mitigated,
+        bindless_trace_visits,
+    };
+    Ok((out, emitter.flows))
 }
 
 /// How [`lower_cfg_blocks`] treats a pointer whose origin is outside its block.
@@ -925,7 +1288,7 @@ fn lower_cfg_blocks(
 
     // Populate entry_block (blocks[0]) last so only touched registers/predicates are initialized.
     ctx.set_cur_block(entry_block);
-    ctx.init_cfg_entry_locals(pc_local, loop_header);
+    ctx.init_cfg_entry_locals(Some(pc_local), loop_header);
 
     let bindless_trace_visits = ctx.bindless_trace_visits();
     let out = MaxwellLowerOutput {
@@ -1168,23 +1531,26 @@ mod tests {
         ]);
         let r_sw = lower_maxwell(&hdr, &sw, &cfg).unwrap();
         assert_ne!(r_sw.program.locals.len(), 0);
-        // Verify flush_dirty_locals stores R0 to a non-PC local (LocalId != 0) inside a case block.
+        // Verify flush_dirty_locals stores R0 to a register local inside a structured branch arm.
         assert!(r_sw.program.blocks.iter().skip(1).any(|b| {
-            b.insts.iter().any(|n| {
-                matches!(
-                    n.inst,
-                    Inst::StoreLocal { local, .. } if local.0 > 0
-                )
-            })
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::StoreLocal { .. }))
         }));
+        // Reducible diamond compiles to structured CondBranch without a PC-dispatch Switch.
         assert!(r_sw.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::CondBranch { .. }))
+        }));
+        assert!(!r_sw.program.blocks.iter().any(|b| {
             b.insts
                 .iter()
                 .any(|n| matches!(n.inst, Inst::Switch { .. }))
         }));
 
-        // Verify fallthrough into a loop header at idx 2 splits into separate CFG blocks (kills
-        // collect_leaders and build_one_block leader-split mutants).
+        // Verify fallthrough into a loop header at idx 2 splits into a structured LoopBranch
+        // (kills collect_leaders and build_one_block leader-split mutants).
         // 0x08: MOV32I R0, 1; 0x10: NOP; 0x18: MOV32I R1, 2 (loop header, idx=2);
         // 0x28: @P0 BRA -> 0x18 (-24); 0x30: EXIT.
         let split_loop = pack_bundles(&[
@@ -1195,18 +1561,16 @@ mod tests {
             enc_exit(7, false),
         ]);
         let r_split = lower_maxwell(&hdr, &split_loop, &cfg).unwrap();
-        let switch_cases = r_split
-            .program
-            .blocks
-            .iter()
-            .find_map(|b| {
-                b.insts.iter().find_map(|n| match &n.inst {
-                    Inst::Switch { targets, .. } => Some(targets.len()),
-                    _ => None,
-                })
-            })
-            .unwrap();
-        assert_eq!(switch_cases, 3);
+        assert!(r_split.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::LoopBranch { .. }))
+        }));
+        assert!(!r_split.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::Switch { .. }))
+        }));
 
         // 2. SSY + conditional SYNC (fallthrough keeps stack!) + unconditional SYNC.
         // 0x08: SSY -> 0x28 (+24), 0x10: @P0 SYNC, 0x18: SYNC, 0x28: EXIT.
@@ -1242,7 +1606,7 @@ mod tests {
             enc_exit(7, false),
         ]);
         let r_align = lower_maxwell(&hdr, &sched_align, &cfg).unwrap();
-        assert_ne!(r_align.program.locals.len(), 0);
+        assert!(r_align.program.blocks.len() >= 2);
 
         // 5. flow_test == 0x00 (never taken) on BRA/BRK/EXIT/KIL, @!PT skip on BRA, conditional
         // EXIT & KIL, unconditional KIL, and implicit return at end of stream.
@@ -1291,18 +1655,16 @@ mod tests {
         // Conditional BRA at end of stream (slot 2 of 3-word bundle) interns the canonical fall-off Exit block.
         let end_cond = pack_bundles(&[enc_pbk(0), enc_nop(), enc_bra(-8, 0, false)]);
         let r_end = lower_maxwell(&hdr, &end_cond, &cfg).unwrap();
-        let end_cases = r_end
-            .program
-            .blocks
-            .iter()
-            .find_map(|b| {
-                b.insts.iter().find_map(|n| match &n.inst {
-                    Inst::Switch { targets, .. } => Some(targets.len()),
-                    _ => None,
-                })
-            })
-            .unwrap();
-        assert_eq!(end_cases, 4);
+        assert!(r_end.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::LoopBranch { .. }))
+        }));
+        assert!(!r_end.program.blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|n| matches!(n.inst, Inst::Switch { .. }))
+        }));
 
         let uncond_kil = pack_bundles(&[enc_pbk(8), enc_kil(7, false), enc_exit(7, false)]);
         let r_kil = lower_maxwell(&hdr, &uncond_kil, &cfg).unwrap();
@@ -1615,5 +1977,103 @@ mod tests {
         };
         let bra_after_kil = pack_bundles(&[kil_t, enc_bra(0, 7, false), enc_exit(7, false)]);
         assert!(lower_maxwell(&hdr, &bra_after_kil, &demote_cfg).is_ok());
+    }
+
+    #[test]
+    fn structured_maxwell_cfg_keeps_bar_sync_in_uniform_control_flow() {
+        // Compute shader mirroring Ori's separable blur: divergent pre-barrier branch via SSY/SYNC
+        // reconverging before BAR.SYNC, followed by conditional early EXIT and EXIT.
+        // 0x08: SSY -> 0x28 (+24)
+        // 0x10: @P0 BRA -> 0x28 (+16)
+        // 0x18: MOV32I R0, 42
+        // 0x28: BAR.SYNC 0  (0xF0A8 << 48 | PT)
+        // 0x30: @P1 EXIT
+        // 0x38: MOV32I R1, 99
+        // 0x48: EXIT
+        let mut hdr = fs_hdr();
+        hdr.stage = crate::ShaderStage::Compute;
+        hdr.ps_omap_target = 0;
+        let bar_sync = (0xF0A8u64 << 48) | (0x80u64 << 32) | (1u64 << 43) | (1u64 << 44) | PT;
+        let words = pack_bundles(&[
+            enc_ssy(24),
+            enc_bra(16, 0, false),
+            enc_mov32i(0, 42),
+            bar_sync,
+            enc_exit(1, false),
+            enc_mov32i(1, 99),
+            enc_exit(7, false),
+        ]);
+        let cfg = TranslateConfig::default();
+        let lowered = lower_maxwell(&hdr, &words, &cfg).unwrap();
+        assert!(
+            !lowered.program.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|n| matches!(n.inst, Inst::Switch { .. }))
+            }),
+            "reducible CFG with BAR.SYNC must not fall back to PC-dispatch Switch"
+        );
+        // ControlBarrier must sit in the post-selection merge block (uniform control flow).
+        let merge_blk = lowered
+            .program
+            .blocks
+            .iter()
+            .find_map(|b| {
+                b.insts.iter().find_map(|n| match n.inst {
+                    Inst::CondBranch { merge_block, .. } => Some(merge_block),
+                    _ => None,
+                })
+            })
+            .expect("expected structured CondBranch before BAR.SYNC");
+        let bar_in_merge = lowered
+            .program
+            .blocks
+            .iter()
+            .find(|b| b.id == merge_blk)
+            .is_some_and(|b| {
+                b.insts
+                    .iter()
+                    .any(|n| matches!(n.inst, Inst::ControlBarrier))
+            });
+        assert!(
+            bar_in_merge,
+            "BAR.SYNC must execute at the reconverged selection merge block"
+        );
+    }
+
+    #[test]
+    fn irreducible_maxwell_cfg_falls_back_to_pc_dispatch_switch() {
+        // Two-entry irreducible loop:
+        // 0x08: @P0 BRA -> 0x28 (+24)   (entry jumps into either A=0x10 or B=0x28)
+        // 0x10: MOV32I R0, 1            (A)
+        // 0x18: @P1 BRA -> 0x28 (+8)    (A -> B or fallthrough to EXIT at 0x38? no, 0x28 is next)
+        // Use explicit non-adjacent blocks:
+        // 0x08: @P0 BRA -> 0x28 (+24)   (entry -> B=0x28, fallthrough -> A=0x10)
+        // 0x10: MOV32I R0, 1            (A)
+        // 0x18: @P1 BRA -> 0x48 (+40)   (A -> EXIT=0x48, fallthrough -> B=0x28)
+        // 0x28: MOV32I R0, 2            (B)
+        // 0x30: @P2 BRA -> 0x10 (-40)   (B -> A=0x10, fallthrough -> EXIT=0x48)
+        // 0x38: NOP
+        // 0x48: EXIT
+        let hdr = fs_hdr();
+        let prog = pack_bundles(&[
+            enc_bra(24, 0, false),  // 0x08 -> 0x28
+            enc_mov32i(0, 1),       // 0x10
+            enc_bra(40, 1, false),  // 0x18 -> 0x48
+            enc_mov32i(0, 2),       // 0x28
+            enc_bra(-40, 2, false), // 0x30 -> 0x10
+            enc_nop(),              // 0x38
+            enc_exit(7, false),     // 0x48
+        ]);
+        let cfg = TranslateConfig::default();
+        let lowered = lower_maxwell(&hdr, &prog, &cfg).unwrap();
+        assert!(
+            lowered.program.blocks.iter().any(|b| {
+                b.insts
+                    .iter()
+                    .any(|n| matches!(n.inst, Inst::Switch { .. }))
+            }),
+            "irreducible two-entry loop must fall back cleanly to PC-dispatch Switch"
+        );
     }
 }

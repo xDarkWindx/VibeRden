@@ -12,14 +12,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, PendingStorageRead, PendingStorageWrite,
     ServiceCmdMeta, ServiceCmdStatus, ServiceHandler, StorageReadSource, StorageWriteTarget,
 };
 use crate::result::ResultCode;
-use crate::services::romfs::VirtualStorage;
+use crate::services::romfs::{MemoryStorage, RomFsEntry, VirtualStorage, build_romfs_image};
 use crate::services::sd_fs::{
     DEFAULT_MAX_OPEN_DIRS, FS_MAX_PATH_LEN, MemorySdFs, NormalizedSdPath, SdDirEntry, SdEntryType,
     SdFileId, SdOpenDirMode, SdOpenMode, VirtualSdFs,
@@ -738,10 +738,14 @@ impl FileSystemProxy {
                 let Some(title_id) = read_u64_le(req.raw_in, 8) else {
                     return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
                 };
-                if title_id != ctx.program_id().get() {
-                    return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
-                }
-                let Some(storage) = &self.romfs_storage else {
+                let storage = if title_id == ctx.program_id().get() {
+                    let Some(storage) = &self.romfs_storage else {
+                        return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
+                    };
+                    Arc::clone(storage)
+                } else if let Some(sys_storage) = synthesize_builtin_system_data_archive(title_id) {
+                    sys_storage
+                } else {
                     return IpcResponse::err(ResultCode::FS_PATH_NOT_FOUND);
                 };
                 IpcResponse {
@@ -749,9 +753,7 @@ impl FileSystemProxy {
                     raw_out: Vec::new(),
                     out_buffers_b: Vec::new(),
                     out_buffers_c: Vec::new(),
-                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(
-                        Arc::clone(storage),
-                    )))],
+                    out_objects: vec![OutObject::Interface(Box::new(StorageHandle::new(storage)))],
                     always_move_handles: false,
                 }
             }
@@ -779,6 +781,92 @@ impl FileSystemProxy {
             }
             _ => IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED),
         }
+    }
+}
+
+const SYSTEM_DATA_ID_NG_WORD_1: u64 = 0x0100_0000_0000_0806;
+const SYSTEM_DATA_ID_NG_WORD_2: u64 = 0x0100_0000_0000_0823;
+
+/// Synthesizes built-in Horizon OS system data archives required by `nn::ngc::ProfanityFilter`
+/// (`NgWord1` / `NgWord2`) as valid read-only RomFS level-3 [`VirtualStorage`] images.
+fn synthesize_builtin_system_data_archive(data_id: u64) -> Option<Arc<dyn VirtualStorage>> {
+    match data_id {
+        SYSTEM_DATA_ID_NG_WORD_1 => {
+            static NG_WORD_1: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
+            NG_WORD_1
+                .get_or_init(|| {
+                    const VERSION_DAT: [u8; 4] = [0x00, 0x00, 0x00, 0x20];
+                    // "^verybadword$\n" in UTF-16BE with BOM (minimal valid nn::ngc list).
+                    const WORD_TXT: [u8; 30] = [
+                        0xFE, 0xFF, 0x00, 0x5E, 0x00, 0x76, 0x00, 0x65, 0x00, 0x72, 0x00, 0x79,
+                        0x00, 0x62, 0x00, 0x61, 0x00, 0x64, 0x00, 0x77, 0x00, 0x6F, 0x00, 0x72,
+                        0x00, 0x64, 0x00, 0x24, 0x00, 0x0A,
+                    ];
+                    let mut entries = Vec::with_capacity(18);
+                    for i in 0..16u8 {
+                        entries.push(RomFsEntry {
+                            path: format!("{i}.txt"),
+                            data: WORD_TXT.to_vec(),
+                        });
+                    }
+                    entries.push(RomFsEntry {
+                        path: String::from("common.txt"),
+                        data: WORD_TXT.to_vec(),
+                    });
+                    entries.push(RomFsEntry {
+                        path: String::from("version.dat"),
+                        data: VERSION_DAT.to_vec(),
+                    });
+                    let image = build_romfs_image(&entries).ok()?;
+                    let storage: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(image));
+                    Some(storage)
+                })
+                .clone()
+        }
+        SYSTEM_DATA_ID_NG_WORD_2 => {
+            static NG_WORD_2: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
+            NG_WORD_2
+                .get_or_init(|| {
+                    const VERSION_DAT: [u8; 4] = [0x00, 0x00, 0x00, 0x1A];
+                    // Minimal gzipped empty Aho-Corasick automaton ("acraw").
+                    const AC_NX_DATA: [u8; 0x2C] = [
+                        0x1F, 0x8B, 0x08, 0x08, 0xD5, 0x2C, 0x09, 0x5C, 0x04, 0x00, 0x61, 0x63,
+                        0x72, 0x61, 0x77, 0x00, 0xED, 0xC1, 0x01, 0x0D, 0x00, 0x00, 0x00, 0xC2,
+                        0x20, 0xFB, 0xA7, 0xB6, 0xC7, 0x07, 0x0C, 0x00, 0x00, 0x00, 0xC8, 0x3B,
+                        0x11, 0x00, 0x1C, 0xC7, 0x00, 0x10, 0x00, 0x00,
+                    ];
+                    let mut entries = Vec::with_capacity(52);
+                    for i in 0..16u8 {
+                        entries.push(RomFsEntry {
+                            path: format!("ac_{i}_b1_nx"),
+                            data: AC_NX_DATA.to_vec(),
+                        });
+                        entries.push(RomFsEntry {
+                            path: format!("ac_{i}_b2_nx"),
+                            data: AC_NX_DATA.to_vec(),
+                        });
+                        entries.push(RomFsEntry {
+                            path: format!("ac_{i}_not_b_nx"),
+                            data: AC_NX_DATA.to_vec(),
+                        });
+                    }
+                    for name in ["ac_common_b1_nx", "ac_common_b2_nx", "ac_common_not_b_nx"] {
+                        entries.push(RomFsEntry {
+                            path: String::from(name),
+                            data: AC_NX_DATA.to_vec(),
+                        });
+                    }
+                    entries.push(RomFsEntry {
+                        path: String::from("version.dat"),
+                        data: VERSION_DAT.to_vec(),
+                    });
+                    let image = build_romfs_image(&entries).ok()?;
+                    let storage: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(image));
+                    Some(storage)
+                })
+                .clone()
+        }
+        _ => None,
     }
 }
 
@@ -4621,6 +4709,34 @@ mod tests {
             .result,
             ResultCode::FS_PATH_NOT_FOUND
         );
+        // Built-in NgWord1 (0x0100000000000806) and NgWord2 (0x0100000000000823) synthesize valid RomFS storages.
+        for data_id in [0x0100_0000_0000_0806_u64, 0x0100_0000_0000_0823_u64] {
+            let mut raw_ng = [0u8; 16];
+            raw_ng[0] = 3; // BuiltInSystem
+            raw_ng[8..16].copy_from_slice(&data_id.to_le_bytes());
+            let ng_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                fsp,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 202, &raw_ng),
+            );
+            assert_eq!(ng_resp.result, ResultCode::SUCCESS);
+            assert_eq!(ng_resp.move_handles.len(), 1);
+            let storage_h = resolve_move_session(&kernel, ng_resp.move_handles[0]);
+            let size_resp = send_cmif(
+                &mut router,
+                &mut kernel,
+                caller,
+                storage_h,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], 4, &[]),
+            );
+            assert_eq!(size_resp.result, ResultCode::SUCCESS);
+            let sz = u64::from_le_bytes(size_resp.raw_out[..8].try_into().unwrap());
+            assert!(sz > crate::services::romfs::ROMFS_FILE_DATA_OFFSET);
+        }
         let cmd_203_rc = send_cmif(
             &mut router,
             &mut kernel,

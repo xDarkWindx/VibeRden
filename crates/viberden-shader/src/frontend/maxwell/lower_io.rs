@@ -1220,31 +1220,36 @@ impl LowerCtx<'_> {
                 self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(ff_u32))
             } else {
                 let attr = attr_from_byte_offset(attr_word.saturating_mul(4), off)?;
-                if matches!(
-                    attr,
-                    AttrId::PointSize | AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
-                ) {
+                if attr == AttrId::PointSize {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: off,
-                        detail: "IPA PointSize/Layer/ViewportIndex/PrimitiveId not valid in fragment stage",
+                        detail: "IPA PointSize not valid in fragment stage",
                     });
                 }
-                let mut v = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
-                if let AttrId::Generic(slot, comp) = attr {
-                    self.record_fragment_generic_imap(slot, comp, off)?;
-                    if self.program.resources.input_generic_imap.get(&slot)
-                        == Some(&PixelImap::Perspective)
-                    {
-                        let pos_w = self.emit(
-                            Some(IrType::F32),
-                            Inst::LoadAttr {
-                                attr: AttrId::Position(3),
-                            },
-                        );
-                        v = self.emit(Some(IrType::F32), Inst::FMul(v, pos_w));
+                if matches!(
+                    attr,
+                    AttrId::Layer | AttrId::ViewportIndex | AttrId::PrimitiveId
+                ) {
+                    let u = self.emit(Some(IrType::U32), Inst::LoadAttr { attr });
+                    self.emit(Some(IrType::F32), Inst::BitcastU32ToF32(u))
+                } else {
+                    let mut v = self.emit(Some(IrType::F32), Inst::LoadAttr { attr });
+                    if let AttrId::Generic(slot, comp) = attr {
+                        self.record_fragment_generic_imap(slot, comp, off)?;
+                        if self.program.resources.input_generic_imap.get(&slot)
+                            == Some(&PixelImap::Perspective)
+                        {
+                            let pos_w = self.emit(
+                                Some(IrType::F32),
+                                Inst::LoadAttr {
+                                    attr: AttrId::Position(3),
+                                },
+                            );
+                            v = self.emit(Some(IrType::F32), Inst::FMul(v, pos_w));
+                        }
                     }
+                    v
                 }
-                v
             }
         };
         if interp_mode == 1 {
@@ -1355,5 +1360,21 @@ mod tests {
             }
         }
         assert!(saw_v2);
+    }
+
+    #[test]
+    fn fs_ipa_layer_viewport_index_and_primitive_id_translate() {
+        let mut cfg = TranslateConfig::default();
+        cfg.device_caps.supports_geometry_shader = true;
+        cfg.device_caps.supports_multi_viewport = true;
+        let hdr_bytes = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        // IPA R0, a[0x60] (PrimitiveId), R1, a[0x64] (Layer), R2, a[0x68] (ViewportIndex).
+        let ipa_prim = (0xE000u64 << 48) | ((0x60u64 / 4) << 30) | PRED_PT | (255u64 << 8);
+        let ipa_layer = (0xE000u64 << 48) | ((0x64u64 / 4) << 30) | PRED_PT | (255u64 << 8) | 1;
+        let ipa_vp = (0xE000u64 << 48) | ((0x68u64 / 4) << 30) | PRED_PT | (255u64 << 8) | 2;
+        let mut bytecode = hdr_bytes.to_vec();
+        bytecode.extend_from_slice(&pack_bundles(&[ipa_prim, ipa_layer, ipa_vp, EXIT]));
+        let res = crate::translate_maxwell_to_spirv(&bytecode, &cfg).unwrap();
+        assert!(!res.spirv.is_empty());
     }
 }

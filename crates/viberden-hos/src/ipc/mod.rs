@@ -29,7 +29,7 @@ use crate::runner::HeadlessGpuCounters;
 use crate::services::audio_renderer::AudioRendererCore;
 use crate::services::{AudioPcmSink, AudioState};
 use crate::services::fsp_srv::SaveDataFsHandle;
-use crate::services::nvdrv::PendingGpuSubmit;
+use crate::services::nvdrv::{PendingGpuSubmit, PendingMultimediaSubmit};
 use crate::services::ro::PendingRoOp;
 use crate::services::romfs::VirtualStorage;
 use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
@@ -726,6 +726,7 @@ pub struct IpcContext<'a> {
     pub(crate) pending_video: Option<PendingVideo>,
     pub(crate) pending_ro: Option<PendingRoOp>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
+    pending_multimedia_submit: Option<PendingMultimediaSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
     pending_audio_out_pcm: Vec<PendingAudioOutPcm>,
     pending_audren_update: Option<PendingAudrenUpdate>,
@@ -962,6 +963,12 @@ impl IpcContext<'_> {
     /// `KernelLock` and outside `Mutex<NvDrvState>`).
     pub fn defer_gpu_submit(&mut self, submit: PendingGpuSubmit) {
         self.pending_gpu_submit = Some(submit);
+    }
+
+    /// Defers a `/dev/nvhost-nvdec` / `/dev/nvhost-vic` Host1x submit to IPC Step 3 (outside
+    /// `KernelLock`, with live guest memory access).
+    pub fn defer_multimedia_submit(&mut self, submit: PendingMultimediaSubmit) {
+        self.pending_multimedia_submit = Some(submit);
     }
 
     /// Defers a chunked `fsp-srv` storage or file read to IPC Step 3 (outside `KernelLock`).
@@ -1301,6 +1308,9 @@ pub struct PreparedIpcWriteback {
     /// Deferred `/dev/nvhost-gpu` `SubmitGpfifo` executed in Step 3 outside `KernelLock` and
     /// `Mutex<NvDrvState>`.
     pub pending_gpu_submit: Option<PendingGpuSubmit>,
+    /// Deferred `/dev/nvhost-nvdec` / `/dev/nvhost-vic` Host1x submit executed in Step 3 outside
+    /// `KernelLock`.
+    pub pending_multimedia_submit: Option<PendingMultimediaSubmit>,
     /// Deferred transfer-memory reads executed in Step 3 outside `KernelLock`.
     pub pending_tmem_reads: Vec<PendingTmemRead>,
     /// Deferred `audout:u` PCM buffer reads executed in Step 3 outside `KernelLock`.
@@ -1331,6 +1341,7 @@ impl PreparedIpcWriteback {
             pending_video: None,
             pending_ro: None,
             pending_gpu_submit: None,
+            pending_multimedia_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -2158,6 +2169,29 @@ impl IpcRouter {
                 }
             }
         }
+        if let Some(mm_submit) = &writeback.pending_multimedia_submit {
+            match Self::execute_pending_multimedia_submit(
+                mm_submit,
+                writeback,
+                hle_mem,
+                tls_out.len().max(IPC_BUFFER_SIZE),
+            ) {
+                Ok(mm_wb) => {
+                    tls_out = mm_wb.tls_out;
+                    patched_out_b = mm_wb.out_b;
+                    patched_out_c = mm_wb.out_c;
+                }
+                Err(rc) => {
+                    self.rollback_writeback(
+                        kernel,
+                        &writeback.created_guest_handles,
+                        &writeback.created_domain_objects,
+                        writeback.converted_domain,
+                    );
+                    return rc;
+                }
+            }
+        }
 
         if let Some(commit) = &writeback.pending_time_commit
             && let Err(rc) = Self::execute_pending_time_commit(commit, phys_writer.as_deref_mut())
@@ -2403,6 +2437,56 @@ impl IpcRouter {
                 let copy_len = patched.len().min(out_header.len());
                 if let (Some(dst), Some(src)) =
                     (patched.get_mut(..copy_len), out_header.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                }
+                patched_out_c = Some(patched);
+            }
+        }
+        Ok(GpuSubmitWriteback {
+            tls_out: reencoded,
+            out_b: patched_out_b,
+            out_c: patched_out_c,
+        })
+    }
+
+    fn execute_pending_multimedia_submit(
+        submit: &PendingMultimediaSubmit,
+        writeback: &PreparedIpcWriteback,
+        hle_mem: &mut dyn GuestMemoryAccess,
+        max_bytes: usize,
+    ) -> Result<GpuSubmitWriteback, ResultCode> {
+        let (nv_res, out_payload) = submit.execute(hle_mem);
+        let raw_out = nv_res.to_le_bytes();
+        let reencoded = wire::build_cmif_response_with_max_bytes(
+            &CmifResponseSpec {
+                result: ResultCode::SUCCESS,
+                raw_out: &raw_out,
+                copy_handles: &[],
+                move_handles: &[],
+                domain_out_objects: if submit.is_domain { Some(&[]) } else { None },
+            },
+            max_bytes,
+        )
+        .map_err(|_| ResultCode::HIPC_INVALID_MESSAGE)?;
+
+        let mut patched_out_b = None;
+        let mut patched_out_c = None;
+        if submit.ioctl_is_out {
+            if let Some((_, buf)) = writeback.out_buffers_b.first() {
+                let mut patched = buf.clone();
+                let copy_len = patched.len().min(out_payload.len());
+                if let (Some(dst), Some(src)) =
+                    (patched.get_mut(..copy_len), out_payload.get(..copy_len))
+                {
+                    dst.copy_from_slice(src);
+                }
+                patched_out_b = Some(patched);
+            } else if let Some((_, buf)) = writeback.out_buffers_c.first() {
+                let mut patched = buf.clone();
+                let copy_len = patched.len().min(out_payload.len());
+                if let (Some(dst), Some(src)) =
+                    (patched.get_mut(..copy_len), out_payload.get(..copy_len))
                 {
                     dst.copy_from_slice(src);
                 }
@@ -2992,6 +3076,9 @@ impl IpcRouter {
         if let Some(submit) = invoked.pending_gpu_submit.as_mut() {
             submit.is_domain = is_domain;
         }
+        if let Some(mm_submit) = invoked.pending_multimedia_submit.as_mut() {
+            mm_submit.is_domain = is_domain;
+        }
         if invoked.direct_storage_write_bytes > 0 {
             self.ipc_diag.max_storage_write_bytes = self
                 .ipc_diag
@@ -3068,6 +3155,11 @@ impl IpcRouter {
                 },
                 pending_gpu_submit: if is_success {
                     invoked.pending_gpu_submit
+                } else {
+                    None
+                },
+                pending_multimedia_submit: if is_success {
+                    invoked.pending_multimedia_submit
                 } else {
                     None
                 },
@@ -3177,6 +3269,7 @@ impl IpcRouter {
                 pending_video: None,
                 pending_ro: None,
                 pending_gpu_submit: None,
+                pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3204,6 +3297,7 @@ impl IpcRouter {
                 pending_video: ctx.pending_video,
                 pending_ro: ctx.pending_ro,
                 pending_gpu_submit: ctx.pending_gpu_submit,
+                pending_multimedia_submit: ctx.pending_multimedia_submit,
                 pending_tmem_reads: ctx.pending_tmem_reads,
                 pending_audio_out_pcm: ctx.pending_audio_out_pcm,
                 pending_audren_update: ctx.pending_audren_update,
@@ -3320,6 +3414,7 @@ impl IpcRouter {
                         pending_video: None,
                         pending_ro: None,
                         pending_gpu_submit: None,
+                        pending_multimedia_submit: None,
                         pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3366,6 +3461,7 @@ impl IpcRouter {
                 pending_video: None,
                 pending_ro: None,
                 pending_gpu_submit: None,
+                pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3445,6 +3541,7 @@ impl IpcRouter {
                 pending_video: None,
                 pending_ro: None,
                 pending_gpu_submit: None,
+                pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3544,6 +3641,7 @@ impl IpcRouter {
                 pending_video: None,
                 pending_ro: None,
                 pending_gpu_submit: None,
+                pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3940,6 +4038,7 @@ fn build_cmif_raw_writeback(
             pending_video: None,
             pending_ro: None,
             pending_gpu_submit: None,
+            pending_multimedia_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -3974,6 +4073,7 @@ fn build_tipc_error_writeback(result: ResultCode) -> PreparedIpcWriteback {
             pending_video: None,
             pending_ro: None,
             pending_gpu_submit: None,
+            pending_multimedia_submit: None,
             pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,
@@ -4030,6 +4130,7 @@ struct HandlerInvokeOutput {
     pub(crate) pending_video: Option<PendingVideo>,
     pub(crate) pending_ro: Option<PendingRoOp>,
     pending_gpu_submit: Option<PendingGpuSubmit>,
+    pending_multimedia_submit: Option<PendingMultimediaSubmit>,
     pending_tmem_reads: Vec<PendingTmemRead>,
     pending_audio_out_pcm: Vec<PendingAudioOutPcm>,
     pending_audren_update: Option<PendingAudrenUpdate>,
@@ -6269,6 +6370,7 @@ mod tests {
                 pending_video: None,
                 pending_ro: None,
                 pending_gpu_submit: None,
+                pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
             pending_audio_out_pcm: Vec::new(),
             pending_audren_update: None,

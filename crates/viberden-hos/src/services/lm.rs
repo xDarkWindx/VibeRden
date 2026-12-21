@@ -6,7 +6,7 @@
 //! - [`LogManager`] (`lm::ILogService`, registered as `"lm"`): `OpenLogger` (cmd `0`).
 //! - [`Logger`] (`lm::ILogger`): `Log` (cmd `0`), `SetDestination` (cmd `1`).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
@@ -23,8 +23,22 @@ pub const LM_PACKET_HEADER_SIZE: usize = 0x18;
 pub const LM_MAX_STORED_ENTRIES: usize = 64;
 /// Maximum UTF-8 byte length extracted from a single `TextLog` chunk.
 pub const LM_MAX_MESSAGE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a formatted reassembled log entry stored in `recent_messages`.
+const LM_MAX_FORMATTED_ENTRY_BYTES: usize = 512;
+/// Maximum concurrent in-flight multi-packet log streams tracked per session.
+const LM_MAX_PENDING_STREAMS: usize = 16;
+/// Maximum reassembled payload bytes per in-flight log stream (`8 KiB`).
+const LM_MAX_PENDING_PAYLOAD_BYTES: usize = 8192;
+
+const LOG_FLAG_HEAD: u8 = 1 << 0;
+const LOG_FLAG_TAIL: u8 = 1 << 1;
 
 const LOG_CHUNK_KEY_TEXT_LOG: u64 = 2;
+const LOG_CHUNK_KEY_LINE_NUMBER: u64 = 3;
+const LOG_CHUNK_KEY_FILE_NAME: u64 = 4;
+const LOG_CHUNK_KEY_FUNCTION_NAME: u64 = 5;
+const LOG_CHUNK_KEY_MODULE_NAME: u64 = 6;
+const LOG_CHUNK_KEY_THREAD_NAME: u64 = 7;
 const LM_MAX_CHUNKS: usize = 64;
 
 /// Static command table for `lm::ILogService` (`"lm"`).
@@ -48,6 +62,14 @@ pub const LOGGER_COMMANDS: &[ServiceCmdMeta] = &[
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LogStreamKey {
+    pid: u64,
+    tid: u64,
+    severity: u8,
+    verbosity: u8,
+}
+
 /// Per-session bounded state for `lm` / `ILogger`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LmState {
@@ -59,6 +81,7 @@ pub struct LmState {
     pub short_packets: u64,
     /// Bounded ring of recent `TextLog` messages extracted from guest log packets.
     pub recent_messages: VecDeque<String>,
+    pending_streams: BTreeMap<LogStreamKey, Vec<u8>>,
 }
 
 impl Default for LmState {
@@ -76,7 +99,15 @@ impl LmState {
             total_packets: 0,
             short_packets: 0,
             recent_messages: VecDeque::new(),
+            pending_streams: BTreeMap::new(),
         }
+    }
+
+    fn push_message(&mut self, msg: String) {
+        if self.recent_messages.len() >= LM_MAX_STORED_ENTRIES {
+            let _ = self.recent_messages.pop_front();
+        }
+        self.recent_messages.push_back(msg);
     }
 
     fn record_packet(&mut self, packet: Option<&[u8]>) {
@@ -89,11 +120,73 @@ impl LmState {
             self.short_packets = self.short_packets.saturating_add(1);
             return;
         }
-        if let Some(msg) = extract_text_log(bytes) {
-            if self.recent_messages.len() >= LM_MAX_STORED_ENTRIES {
-                let _ = self.recent_messages.pop_front();
+        let pid = bytes
+            .get(0..8)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_le_bytes);
+        let tid = bytes
+            .get(8..16)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_le_bytes);
+        let flags = bytes.get(16).copied().unwrap_or(0);
+        let severity = bytes.get(18).copied().unwrap_or(0);
+        let verbosity = bytes.get(19).copied().unwrap_or(0);
+        let payload_len_hdr = bytes
+            .get(20..24)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0_usize, |arr| usize::try_from(u32::from_le_bytes(arr)).unwrap_or(usize::MAX));
+        let raw_payload = bytes.get(LM_PACKET_HEADER_SIZE..).unwrap_or(&[]);
+        let payload = if payload_len_hdr > 0 && payload_len_hdr <= raw_payload.len() {
+            raw_payload.get(..payload_len_hdr).unwrap_or(raw_payload)
+        } else {
+            raw_payload
+        };
+
+        let key = LogStreamKey {
+            pid,
+            tid,
+            severity,
+            verbosity,
+        };
+        let is_head = (flags & LOG_FLAG_HEAD) != 0;
+        let is_tail = (flags & LOG_FLAG_TAIL) != 0;
+
+        if is_head && is_tail {
+            let _ = self.pending_streams.remove(&key);
+            if let Some(msg) = format_log_payload(severity, payload) {
+                self.push_message(msg);
             }
-            self.recent_messages.push_back(msg);
+            return;
+        }
+
+        if is_head {
+            if self.pending_streams.len() >= LM_MAX_PENDING_STREAMS
+                && !self.pending_streams.contains_key(&key)
+                && let Some(oldest) = self.pending_streams.keys().next().copied()
+            {
+                let _ = self.pending_streams.remove(&oldest);
+            }
+            let cap = payload.len().min(LM_MAX_PENDING_PAYLOAD_BYTES);
+            let slice = payload.get(..cap).unwrap_or(&[]);
+            self.pending_streams.insert(key, slice.to_vec());
+        } else if let Some(buf) = self.pending_streams.get_mut(&key) {
+            let room = LM_MAX_PENDING_PAYLOAD_BYTES.saturating_sub(buf.len());
+            let take = payload.len().min(room);
+            if let Some(slice) = payload.get(..take) {
+                buf.extend_from_slice(slice);
+            }
+        } else if is_tail {
+            // Unpaired tail packet: parse standalone best-effort.
+            if let Some(msg) = format_log_payload(severity, payload) {
+                self.push_message(msg);
+            }
+            return;
+        }
+
+        if is_tail && let Some(assembled) = self.pending_streams.remove(&key)
+            && let Some(msg) = format_log_payload(severity, &assembled)
+        {
+            self.push_message(msg);
         }
     }
 }
@@ -112,6 +205,131 @@ fn read_leb128(data: &[u8]) -> Option<(u64, &[u8])> {
         shift = shift.saturating_add(7);
     }
     Some((result, data.get(idx..)?))
+}
+
+const fn severity_label(severity: u8) -> &'static str {
+    match severity {
+        0 => "TRACE",
+        1 => "INFO",
+        2 => "WARN",
+        3 => "ERROR",
+        4 => "FATAL",
+        _ => "LOG",
+    }
+}
+
+fn format_log_payload(severity: u8, payload: &[u8]) -> Option<String> {
+    let mut rest = payload;
+    let mut text = String::new();
+    let mut file_name: Option<String> = None;
+    let mut func_name: Option<String> = None;
+    let mut module_name: Option<String> = None;
+    let mut thread_name: Option<String> = None;
+    let mut line_number: Option<u32> = None;
+
+    for _ in 0..LM_MAX_CHUNKS {
+        if rest.is_empty() {
+            break;
+        }
+        let Some((key, after_key)) = read_leb128(rest) else {
+            break;
+        };
+        let Some((raw_len, after_len)) = read_leb128(after_key) else {
+            break;
+        };
+        let Ok(chunk_len) = usize::try_from(raw_len) else {
+            break;
+        };
+        let read_len = chunk_len.min(after_len.len());
+        let Some((chunk, tail)) = after_len.split_at_checked(read_len) else {
+            break;
+        };
+        rest = tail;
+
+        match key {
+            LOG_CHUNK_KEY_TEXT_LOG if !chunk.is_empty() => {
+                let s = String::from_utf8_lossy(chunk);
+                let room = LM_MAX_FORMATTED_ENTRY_BYTES.saturating_sub(text.len());
+                if room > 0 {
+                    let take = s.len().min(room);
+                    let mut end = take;
+                    while end > 0 && !s.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    if let Some(part) = s.get(..end) {
+                        text.push_str(part);
+                    }
+                }
+            }
+            LOG_CHUNK_KEY_LINE_NUMBER if chunk.len() == 4 => {
+                if let Ok(arr) = <[u8; 4]>::try_from(chunk) {
+                    let n = u32::from_le_bytes(arr);
+                    if n != 0 {
+                        line_number = Some(n);
+                    }
+                }
+            }
+            LOG_CHUNK_KEY_FILE_NAME if !chunk.is_empty() => {
+                file_name = Some(String::from_utf8_lossy(chunk).into_owned());
+            }
+            LOG_CHUNK_KEY_FUNCTION_NAME if !chunk.is_empty() => {
+                func_name = Some(String::from_utf8_lossy(chunk).into_owned());
+            }
+            LOG_CHUNK_KEY_MODULE_NAME if !chunk.is_empty() => {
+                module_name = Some(String::from_utf8_lossy(chunk).into_owned());
+            }
+            LOG_CHUNK_KEY_THREAD_NAME if !chunk.is_empty() => {
+                thread_name = Some(String::from_utf8_lossy(chunk).into_owned());
+            }
+            _ => {}
+        }
+    }
+
+    if text.is_empty() && file_name.is_none() && func_name.is_none() {
+        return None;
+    }
+    if file_name.is_none() && func_name.is_none() && line_number.is_none() && severity <= 1 {
+        // Keep simple `TextLog`-only INFO/TRACE packets verbatim for existing callers/tests.
+        let mut end = text.len().min(LM_MAX_MESSAGE_BYTES);
+        while end > 0 && !text.is_char_boundary(end) {
+            end = end.saturating_sub(1);
+        }
+        return text.get(..end).map(str::to_owned);
+    }
+    let mut out = format!("[{}]", severity_label(severity));
+    if let Some(m) = module_name {
+        out.push(' ');
+        out.push_str(&m);
+    }
+    if let Some(t) = thread_name {
+        out.push_str(" (");
+        out.push_str(&t);
+        out.push(')');
+    }
+    if let Some(f) = file_name {
+        out.push(' ');
+        out.push_str(&f);
+        if let Some(l) = line_number {
+            out.push(':');
+            out.push_str(&l.to_string());
+        }
+    } else if let Some(l) = line_number {
+        out.push_str(" line=");
+        out.push_str(&l.to_string());
+    }
+    if let Some(fn_name) = func_name {
+        out.push(' ');
+        out.push_str(&fn_name);
+    }
+    if !text.is_empty() {
+        out.push_str(" | ");
+        out.push_str(&text);
+    }
+    let mut end = out.len().min(LM_MAX_FORMATTED_ENTRY_BYTES);
+    while end > 0 && !out.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    out.get(..end).map(str::to_owned)
 }
 
 /// Extracts the bounded UTF-8 `TextLog` chunk (`key == 2`) from a Horizon OS `lm` packet, if any.
@@ -229,11 +447,8 @@ impl ServiceHandler for Logger {
             0 => {
                 // `Log`: Horizon's `ILogger::Log` always returns `SUCCESS` (`lm.cpp:105`),
                 // accepting AutoSelect (Type-A or Type-X) log packet buffers without panicking.
-                let packet = req
-                    .buffers_a
-                    .first()
-                    .or_else(|| req.buffers_x.first())
-                    .map(Vec::as_slice);
+                let raw = req.auto_in(0);
+                let packet = (!raw.is_empty()).then_some(raw);
                 if let Ok(mut guard) = self.state.lock() {
                     guard.record_packet(packet);
                 }
@@ -467,5 +682,33 @@ mod tests {
         st.record_packet(Some(&hdr_only));
         assert_eq!(st.short_packets, 0);
         assert_eq!(extract_text_log(&hdr_only), None);
+    }
+
+    #[test]
+    fn lm_reassembles_multi_packet_head_tail_and_uses_autoselect_x_when_a_empty() {
+        let mut st = LmState::new();
+        // Head packet carrying FileName + LineNumber, followed by Tail packet carrying TextLog.
+        let mut head = vec![0_u8; LM_PACKET_HEADER_SIZE];
+        head[16] = 0x01; // Head only
+        head[18] = 3; // Error
+        head.push(4); // FileName
+        head.push(8);
+        head.extend_from_slice(b"test.cpp");
+        head.push(3); // LineNumber
+        head.push(4);
+        head.extend_from_slice(&42_u32.to_le_bytes());
+
+        let mut tail = vec![0_u8; LM_PACKET_HEADER_SIZE];
+        tail[16] = 0x02; // Tail only
+        tail[18] = 3; // Error
+        tail.push(2); // TextLog
+        tail.push(5);
+        tail.extend_from_slice(b"fatal");
+
+        st.record_packet(Some(&head));
+        assert!(st.recent_messages.is_empty());
+        st.record_packet(Some(&tail));
+        assert_eq!(st.recent_messages.len(), 1);
+        assert_eq!(st.recent_messages[0], "[ERROR] test.cpp:42 | fatal");
     }
 }

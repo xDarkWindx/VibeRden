@@ -568,6 +568,12 @@ impl ServiceSet {
         Arc::clone(&self.hid_state)
     }
 
+    /// Returns a shared handle to the per-session [`LmState`] (`lm::ILogger` messages).
+    #[must_use]
+    pub fn lm_state(&self) -> Arc<Mutex<LmState>> {
+        Arc::clone(&self.lm_state)
+    }
+
     /// Returns a shared handle to the per-session [`PlState`].
     #[must_use]
     pub fn pl_state(&self) -> Arc<Mutex<PlState>> {
@@ -1553,7 +1559,8 @@ mod tests {
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
             "bsd:s",
-            "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u", "nsd:u", "pctl", "pctl:a",
+            "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u",
+            "nim:eca", "nsd:u", "ntc", "pctl", "pctl:a",
             "pctl:s", "pctl:r", "sfdnsres", "ssl", "ssl:s", "nsd:a",
         ];
         assert_eq!(

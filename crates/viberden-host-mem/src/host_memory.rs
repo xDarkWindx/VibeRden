@@ -3469,32 +3469,28 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         if skip_producer_land && mark_exclusive_core.is_none() {
             // Fast path for GPU-coherent reads (`DirtySurfaceIndex` already landed exact overlaps):
             // `DeviceMemory::read_physical` uses relaxed byte atomics over a session-lifetime backing
-            // buffer, so we do not need `SessionCoherenceGate` — just validate the mapping epoch
-            // after copying and retry on concurrent remap.
-            for _attempt in 0..=self.max_land_revalidation_retries {
-                let epoch = self.translator.translate_range(addr, len, segments)?;
-                self.validate_segments(addr, len, segments, require_read, false, require_execute)?;
-                let mut offset = 0_usize;
-                for &seg in segments.iter() {
-                    let range = next_segment_range(&mut offset, seg, addr, len)?;
-                    let slice = dst
-                        .get_mut(range)
-                        .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
-                    self.device_memory
-                        .read_physical(seg.paddr, slice)
-                        .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
-                }
-                if self.translator.current_mapping_epoch() != epoch {
-                    self.consume_retry_budget(&mut retries)
-                        .map_err(|kind| fault(addr, len, kind))?;
-                    self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
+            // buffer, so try once lock-free and validate `MappingEpoch` after copying. On a
+            // concurrent mapping change during a large read, fall through to the
+            // `SessionCoherenceGate`-serialized path below so heavy multicore VA churn cannot
+            // livelock the reader into exhausting `max_land_revalidation_retries`.
+            let epoch = self.translator.translate_range(addr, len, segments)?;
+            self.validate_segments(addr, len, segments, require_read, false, require_execute)?;
+            let mut offset = 0_usize;
+            for &seg in segments.iter() {
+                let range = next_segment_range(&mut offset, seg, addr, len)?;
+                let slice = dst
+                    .get_mut(range)
+                    .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                self.device_memory
+                    .read_physical(seg.paddr, slice)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+            }
+            if self.translator.current_mapping_epoch() == epoch {
                 return Ok(());
             }
-            self.max_revalidation_retries_exceeded
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(fault(addr, len, CoherenceFaultKind::ReadbackFailed));
+            self.consume_retry_budget(&mut retries)
+                .map_err(|kind| fault(addr, len, kind))?;
+            self.remap_revalidations.fetch_add(1, Ordering::Relaxed);
         }
 
         let mut needs_shadow_verify = None;

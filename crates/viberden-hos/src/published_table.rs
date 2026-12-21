@@ -251,33 +251,50 @@ impl PublishedPageTable {
             return;
         };
 
-        let mut next = Vec::with_capacity(self.runs.len().saturating_add(1));
-        for &run in &self.runs {
-            let run_start = run.va_start.get();
-            let run_end = run_start.saturating_add(run.len.get());
-            if run_end <= start || run_start >= end {
-                next.push(run);
-                continue;
-            }
+        let first = self
+            .runs
+            .partition_point(|r| r.va_start.get().saturating_add(r.len.get()) <= start);
+        let Some(tail) = self.runs.get(first..) else {
+            return;
+        };
+        let overlap_count = tail.partition_point(|r| r.va_start.get() < end);
+        if overlap_count == 0 {
+            return;
+        }
+        let last = first.saturating_add(overlap_count);
+
+        let mut left_remnant: Option<PublishedVaRun> = None;
+        let mut right_remnant: Option<PublishedVaRun> = None;
+
+        if let Some(&first_run) = self.runs.get(first) {
+            let run_start = first_run.va_start.get();
             if run_start < start {
-                next.push(PublishedVaRun {
-                    va_start: run.va_start,
+                left_remnant = Some(PublishedVaRun {
+                    va_start: first_run.va_start,
                     len: ByteLen::new(start.saturating_sub(run_start)),
-                    paddr: run.paddr,
-                    perms: run.perms,
-                });
-            }
-            if run_end > end {
-                let right_offset = end.saturating_sub(run_start);
-                next.push(PublishedVaRun {
-                    va_start: GuestVAddr::new(end),
-                    len: ByteLen::new(run_end.saturating_sub(end)),
-                    paddr: GuestPAddr::new(run.paddr.get().saturating_add(right_offset)),
-                    perms: run.perms,
+                    paddr: first_run.paddr,
+                    perms: first_run.perms,
                 });
             }
         }
-        self.runs = next;
+        if let Some(last_idx) = last.checked_sub(1)
+            && let Some(&last_run) = self.runs.get(last_idx)
+        {
+            let run_start = last_run.va_start.get();
+            let run_end = run_start.saturating_add(last_run.len.get());
+            if run_end > end {
+                let right_offset = end.saturating_sub(run_start);
+                right_remnant = Some(PublishedVaRun {
+                    va_start: GuestVAddr::new(end),
+                    len: ByteLen::new(run_end.saturating_sub(end)),
+                    paddr: GuestPAddr::new(last_run.paddr.get().saturating_add(right_offset)),
+                    perms: last_run.perms,
+                });
+            }
+        }
+
+        self.runs
+            .splice(first..last, [left_remnant, right_remnant].into_iter().flatten());
     }
 
     fn apply_map(

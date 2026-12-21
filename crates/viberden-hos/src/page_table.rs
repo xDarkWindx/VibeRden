@@ -50,7 +50,11 @@ pub const HOS_MAP_SMALL_END_32: u64 = 1_u64 << 30;
 /// Required alignment for heap resizing and sub-region placement (`2 MiB`).
 pub const HOS_REGION_ALIGNMENT: u64 = 2 * 1024 * 1024;
 /// Default bounded cap on tracked VM regions in a single [`KPageTable`].
-pub const DEFAULT_MAX_VM_REGIONS: usize = 65_536;
+///
+/// UE4 Switch titles (`MallocBinned3`) issue 80,000+ scattered `svcMapPhysicalMemory` calls across
+/// size-class arenas in `alias_region` (Horizon OS allocates `KMemoryBlock` slabs from
+/// `system_resource_size`, holding hundreds of thousands of entries).
+pub const DEFAULT_MAX_VM_REGIONS: usize = 524_288;
 
 const GIB: u64 = 1_u64 << 30;
 const MIN_HEAP_REGION_SIZE: u64 = 8 * GIB;
@@ -640,6 +644,13 @@ impl KPageTable {
         } else {
             Self::build_regions_39(config.dram_layout, code_start, code_end)?
         };
+        // Horizon OS (`k_process.cpp:225-236`): `m_max_process_memory` is bounded by the process's
+        // addressable heap capacity (`heap_region.size` for `Bit32`/`Bit64`, and
+        // `heap_region.size + alias_region.size` for `Bit32WithoutAlias` where `alias_region` is
+        // empty). Without this bound, 32-bit titles query `InfoType::TotalMemorySize`, receive the
+        // 3.285 GiB physical DRAM cap, and fail `svcSetHeapSize` against the 1–2 GiB 32-bit heap
+        // region.
+        let application_memory_limit = application_memory_limit.min(heap_region.size);
 
         Ok(Self {
             clock,
@@ -3507,6 +3518,7 @@ mod tests {
             GuestVAddr::new(HOS_MAP_SMALL_END_32 + GIB)
         );
         assert_eq!(pt32.heap_region().size, ByteLen::new(GIB));
+        assert_eq!(pt32.application_memory_limit(), ByteLen::new(GIB));
         let expected_map_small = RegionBounds::new(
             GuestVAddr::new(HOS_ASLR_START_32),
             ByteLen::new(HOS_MAP_SMALL_END_32 - HOS_ASLR_START_32),
@@ -3530,6 +3542,7 @@ mod tests {
             GuestVAddr::new(HOS_MAP_SMALL_END_32)
         );
         assert_eq!(pt32_na.heap_region().size, ByteLen::new(2 * GIB));
+        assert_eq!(pt32_na.application_memory_limit(), ByteLen::new(2 * GIB));
         assert_eq!(pt32_na.stack_region(), expected_map_small);
         assert_eq!(pt32_na.kernel_map_region(), expected_map_small);
         // Code range past MapSmall (1 GiB) fails closed for 32-bit.

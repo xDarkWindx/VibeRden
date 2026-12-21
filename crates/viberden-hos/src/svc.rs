@@ -1649,6 +1649,38 @@ impl KernelState {
                 affinity_mask,
                 ..
             } => (u64::from(ideal_core.cast_unsigned()), *affinity_mask),
+            SvcRequest::WaitForAddress {
+                addr,
+                arb_type,
+                value,
+                ..
+            } => (addr.get(), (u64::from(*arb_type) << 32) | (value.cast_unsigned() & 0xFFFF_FFFF)),
+            SvcRequest::SignalToAddress {
+                addr,
+                signal_type,
+                value,
+                count,
+            } => (
+                addr.get(),
+                (u64::from(*signal_type) << 48)
+                    | (u64::from(value.cast_unsigned()) << 16)
+                    | (u64::from(count.cast_unsigned()) & 0xFFFF),
+            ),
+            SvcRequest::ArbitrateLock {
+                holding_handle,
+                mutex_addr,
+                ..
+            } => (mutex_addr.get(), u64::from(*holding_handle)),
+            SvcRequest::ArbitrateUnlock { mutex_addr } => (mutex_addr.get(), 0),
+            SvcRequest::WaitProcessWideKeyAtomic {
+                mutex_addr,
+                condvar_addr,
+                ..
+            } => (condvar_addr.get(), mutex_addr.get()),
+            SvcRequest::SignalProcessWideKey {
+                condvar_addr,
+                count,
+            } => (condvar_addr.get(), u64::from(count.cast_unsigned())),
             SvcRequest::Unknown { imm: raw } => (u64::from(*raw), 0),
             _ => (0, 0),
         };

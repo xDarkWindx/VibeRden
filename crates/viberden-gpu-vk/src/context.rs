@@ -467,6 +467,7 @@ impl LogicalDeviceFeatureFlags {
     const DEPTH_BIAS_FORCE_UNORM: u64 = 0x4000_0000;
     const SAMPLER_FILTER_MINMAX: u64 = 0x8000_0000;
     const TRANSFORM_FEEDBACK: u64 = 1 << 32;
+    const SUBGROUP_SIZE_CONTROL: u64 = 1 << 33;
     const ALL: Self = Self(u64::MAX);
 
     const fn contains(self, bit: u64) -> bool {
@@ -676,6 +677,8 @@ struct ProbedOptionalFeatures {
     shader_draw_parameters: bool,
     depth_bias_force_unorm: bool,
     transform_feedback: bool,
+    subgroup_size_control: bool,
+    max_compute_workgroup_subgroups: u32,
 }
 
 /// Whether the device can hold the bindless texture heap: non-uniform sampled image indexing,
@@ -770,8 +773,11 @@ fn probe_optional_ssbo_atomic_features(
     let shader_demote_ok = vk13.shader_demote_to_helper_invocation == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION);
     let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
-    let mut device_props = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
-    // SAFETY: `pdev` reports Vulkan >= 1.3; `props12` stays alive across the call.
+    let mut props_subgroup_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    let mut device_props = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut props12)
+        .push_next(&mut props_subgroup_ctrl);
+    // SAFETY: `pdev` reports Vulkan >= 1.3; `props12` and `props_subgroup_ctrl` stay alive across the call.
     unsafe { instance.get_physical_device_properties2(pdev, &mut device_props) };
     let bindless_heap_ok = allow_features
         .contains(LogicalDeviceFeatureFlags::BINDLESS_TEXTURE_HEAP)
@@ -787,6 +793,14 @@ fn probe_optional_ssbo_atomic_features(
     let transform_feedback_ok = has_transform_feedback_ext
         && transform_fb.transform_feedback == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK);
+    let subgroup_size_control_ok = vk13.subgroup_size_control == vk::TRUE
+        && props_subgroup_ctrl
+            .required_subgroup_size_stages
+            .contains(vk::ShaderStageFlags::COMPUTE)
+        && props_subgroup_ctrl.min_subgroup_size <= 32
+        && props_subgroup_ctrl.max_subgroup_size >= 32
+        && props_subgroup_ctrl.max_compute_workgroup_subgroups > 0
+        && allow_features.contains(LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL);
     Ok(ProbedOptionalFeatures {
         robust_buffer_access2: en_robust2,
         shader_buffer_f32_atomic_add: f32_add_ok,
@@ -800,6 +814,8 @@ fn probe_optional_ssbo_atomic_features(
         shader_draw_parameters: shader_draw_parameters_ok,
         depth_bias_force_unorm: depth_bias_force_unorm_ok,
         transform_feedback: transform_feedback_ok,
+        subgroup_size_control: subgroup_size_control_ok,
+        max_compute_workgroup_subgroups: props_subgroup_ctrl.max_compute_workgroup_subgroups,
     })
 }
 
@@ -810,7 +826,7 @@ fn init_logical_device(
     dev_exts: &[String],
     enable_maint1: bool,
     allow_features: LogicalDeviceFeatureFlags,
-) -> Res<LogicalDeviceFeatureFlags> {
+) -> Res<(LogicalDeviceFeatureFlags, u32)> {
     // SAFETY: `h.instance` and `pdev` are valid handles from physical device enumeration.
     let supported_10 = unsafe { h.instance.get_physical_device_features(pdev) };
     let opt = probe_optional_ssbo_atomic_features(
@@ -884,6 +900,9 @@ fn init_logical_device(
     if opt.transform_feedback {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::TRANSFORM_FEEDBACK;
     }
+    if opt.subgroup_size_control {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL;
+    }
     let mut en11 = vk::PhysicalDeviceVulkan11Features::default()
         .shader_draw_parameters(opt.shader_draw_parameters);
     let mut en12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -900,7 +919,8 @@ fn init_logical_device(
     let mut en13 = vk::PhysicalDeviceVulkan13Features::default()
         .dynamic_rendering(true)
         .synchronization2(true)
-        .shader_demote_to_helper_invocation(opt.shader_demote_to_helper_invocation);
+        .shader_demote_to_helper_invocation(opt.shader_demote_to_helper_invocation)
+        .subgroup_size_control(opt.subgroup_size_control);
     let mut en_maint1 =
         vk::PhysicalDeviceSwapchainMaintenance1FeaturesEXT::default().swapchain_maintenance1(true);
     let mut en_robust2_feat =
@@ -976,7 +996,7 @@ fn init_logical_device(
     // SAFETY: `timeline_semaphore` is enabled on `dev` and `sem_ty` lives across the call.
     h.timeline_semaphore = unsafe { dev.create_semaphore(&sem_info, None) }
         .map_err(|e| vk_err("vkCreateSemaphore", e))?;
-    Ok(enabled_flags)
+    Ok((enabled_flags, opt.max_compute_workgroup_subgroups))
 }
 
 fn depth_stencil_format_features_supported(features: vk::FormatFeatureFlags) -> bool {
@@ -1151,6 +1171,7 @@ pub struct VkHeadlessContext {
     surface_kind: HeadlessSurfaceKind,
     swapchain_maintenance1: bool,
     enabled_features: LogicalDeviceFeatureFlags,
+    max_compute_workgroup_subgroups: u32,
     d24_unorm_s8_supported: bool,
     d32_sfloat_s8_supported: bool,
     _not_send_or_sync: PhantomData<*const ()>,
@@ -1387,7 +1408,7 @@ impl VkHeadlessContext {
             config.require_validation,
             config.device_name_filter.as_deref(),
         )?;
-        let features = init_logical_device(
+        let (features, max_compute_workgroup_subgroups) = init_logical_device(
             guard.0.as_mut().ok_or_else(destroyed_err)?,
             pdev,
             qfi,
@@ -1417,6 +1438,7 @@ impl VkHeadlessContext {
             surface_kind,
             swapchain_maintenance1,
             enabled_features: features,
+            max_compute_workgroup_subgroups,
             d24_unorm_s8_supported,
             d32_sfloat_s8_supported,
             _not_send_or_sync: PhantomData,
@@ -1658,6 +1680,20 @@ impl VkHeadlessContext {
     pub const fn shader_demote_to_helper_invocation_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SHADER_DEMOTE_TO_HELPER_INVOCATION)
+    }
+
+    /// Returns whether Vulkan 1.3 `subgroupSizeControl` was enabled with `COMPUTE` stage support
+    /// for `requiredSubgroupSize = 32`.
+    #[must_use]
+    pub const fn compute_required_subgroup_size_32_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SUBGROUP_SIZE_CONTROL)
+    }
+
+    /// Returns `VkPhysicalDeviceSubgroupSizeControlProperties::maxComputeWorkgroupSubgroups`.
+    #[must_use]
+    pub const fn max_compute_workgroup_subgroups(&self) -> u32 {
+        self.max_compute_workgroup_subgroups
     }
 
     /// Returns whether `VK_FORMAT_D24_UNORM_S8_UINT` is supported with optimal depth-stencil + transfer features.

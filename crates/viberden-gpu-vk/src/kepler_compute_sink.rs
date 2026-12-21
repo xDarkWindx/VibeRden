@@ -3036,6 +3036,57 @@ impl PooledComputeImage {
     }
 }
 
+/// Returns `true` when `spirv` declares any `GroupNonUniform*` subgroup capability and its
+/// `LocalSize` workgroup invocation count fits within `max_compute_workgroup_subgroups * 32`
+/// (satisfying `VUID-VkComputePipelineCreateInfo-stage-04998` for `requiredSubgroupSize = 32`).
+fn spirv_compute_uses_subgroup_and_fits_wave32(
+    spirv: &[u32],
+    max_compute_workgroup_subgroups: u32,
+) -> bool {
+    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_CAPABILITY: u32 = 17;
+    const OP_FUNCTION: u32 = 54;
+    const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+    const CAP_GROUP_NON_UNIFORM_FIRST: u32 = 61;
+    const CAP_GROUP_NON_UNIFORM_LAST: u32 = 68;
+
+    let mut uses_subgroup = false;
+    let mut local_size_invocations: u64 = 1;
+    let mut pos = 5usize;
+    while let Some(&header) = spirv.get(pos) {
+        let wc = usize::try_from(header >> 16).unwrap_or(0);
+        if wc == 0 {
+            break;
+        }
+        let op = header & 0xFFFF;
+        if op == OP_FUNCTION {
+            break;
+        }
+        if op == OP_CAPABILITY
+            && wc >= 2
+            && let Some(&cap) = spirv.get(pos.saturating_add(1))
+            && (CAP_GROUP_NON_UNIFORM_FIRST..=CAP_GROUP_NON_UNIFORM_LAST).contains(&cap)
+        {
+            uses_subgroup = true;
+        } else if op == OP_EXECUTION_MODE
+            && wc >= 6
+            && spirv.get(pos.saturating_add(2)).copied() == Some(EXEC_MODE_LOCAL_SIZE)
+            && let (Some(&lx), Some(&ly), Some(&lz)) = (
+                spirv.get(pos.saturating_add(3)),
+                spirv.get(pos.saturating_add(4)),
+                spirv.get(pos.saturating_add(5)),
+            )
+        {
+            local_size_invocations = u64::from(lx)
+                .saturating_mul(u64::from(ly))
+                .saturating_mul(u64::from(lz));
+        }
+        pos = pos.saturating_add(wc);
+    }
+    let max_invocations = u64::from(max_compute_workgroup_subgroups).saturating_mul(32);
+    uses_subgroup && local_size_invocations <= max_invocations
+}
+
 pub(crate) fn create_compute_pipeline(
     ctx: &VkHeadlessContext,
     spirv: &[u32],
@@ -3108,14 +3159,24 @@ pub(crate) fn create_compute_pipeline(
             return Err(vk_err("vkCreateShaderModule", e));
         }
     };
-    let stage = vk::PipelineShaderStageCreateInfo::default()
+    let mut req_sg_info = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(32);
+    let force_wave32 = ctx.compute_required_subgroup_size_32_enabled()
+        && spirv_compute_uses_subgroup_and_fits_wave32(
+            spirv,
+            ctx.max_compute_workgroup_subgroups(),
+        );
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(c"main");
+    if force_wave32 {
+        stage = stage.push_next(&mut req_sg_info);
+    }
     let cp_info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(pipeline_layout);
-    // SAFETY: `dev`, `module`, and `pipeline_layout` are valid handles.
+    // SAFETY: `dev`, `module`, `pipeline_layout`, and `req_sg_info` (when chained) live across the call.
     let create_res =
         unsafe { dev.create_compute_pipelines(pipeline_cache, &[cp_info], None) };
     // SAFETY: Shader module is no longer needed after `vkCreateComputePipelines` returns.

@@ -618,7 +618,15 @@ pub const DECLARED_SERVICES: &[DeclaredServiceEntry] = &[
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {
+        name: "nim:eca",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
         name: "nsd:u",
+        status: ServiceSupportStatus::Implemented,
+    },
+    DeclaredServiceEntry {
+        name: "ntc",
         status: ServiceSupportStatus::Implemented,
     },
     DeclaredServiceEntry {

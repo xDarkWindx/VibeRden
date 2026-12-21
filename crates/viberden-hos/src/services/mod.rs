@@ -26,6 +26,7 @@ pub mod mm;
 pub mod nfp;
 pub mod ngc;
 pub mod nifm;
+pub mod nim;
 pub mod nsd;
 pub mod nvdec;
 pub mod nvdrv;
@@ -210,6 +211,12 @@ pub use nifm::{
     NIFM_DEFAULT_CLIENT_ID, NIFM_GENERAL_COMMANDS, NIFM_NO_INTERNET_CONNECTION,
     NIFM_REQUEST_COMMANDS, NIFM_STATIC_COMMANDS, NifmGeneralService, NifmRequest, NifmRequestState,
     NifmState, NifmStaticService,
+};
+pub use nim::{
+    EnsureNetworkClockAvailabilityService, NIM_ECA_COMMANDS, NIM_SHOP_ACCESSOR_COMMANDS,
+    NIM_SHOP_ASYNC_COMMANDS, NIM_SHOP_SERVER_COMMANDS, NTC_ENSURE_CLOCK_COMMANDS,
+    NTC_STATIC_COMMANDS, NimEcaService, NtcStaticService, ShopServiceAccessServer,
+    ShopServiceAccessor, ShopServiceAsync,
 };
 pub use nsd::{
     NSD_DEFAULT_ENVIRONMENT_ID, NSD_FQDN_MAX_LEN, NSD_MANAGER_COMMANDS, NSD_RESULT_OFFLINE,
@@ -877,6 +884,11 @@ impl ServiceSet {
                 Box::new(SslService::named(name, Arc::clone(&ssl_state)))
             })?;
         }
+        registry.register("nim:eca", || Box::new(NimEcaService::new()))?;
+        let ntc_clock = self.clock.clone();
+        registry.register("ntc", move || {
+            Box::new(NtcStaticService::new(ntc_clock.clone()))
+        })?;
         Ok(())
     }
 

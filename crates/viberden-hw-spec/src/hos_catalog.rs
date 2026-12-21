@@ -1911,6 +1911,40 @@ const NIFM_REQUEST_CMDS: &[CommandCatalogEntry] = &[
     cmd!(11, "SetConnectionConfirmationOption"),
 ];
 
+const NIM_ECA_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "CreateServerInterface"),
+    cmd!(4, "IsLargeResourceAvailable"),
+    cmd!(5, "CreateServerInterface2"),
+];
+
+const NIM_SHOP_SERVER_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateAccessorInterface")];
+
+const NIM_SHOP_ACCESSOR_CMDS: &[CommandCatalogEntry] = &[cmd!(0, "CreateAsyncInterface")];
+
+const NIM_SHOP_ASYNC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "Cancel"),
+    cmd!(1, "GetSize"),
+    cmd!(2, "Read"),
+    cmd!(3, "GetErrorCode"),
+    cmd!(4, "Request"),
+    cmd!(5, "Prepare"),
+];
+
+const NTC_STATIC_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "OpenEnsureNetworkClockAvailabilityService"),
+    cmd!(100, "SuspendAutonomicTimeCorrection"),
+    cmd!(101, "ResumeAutonomicTimeCorrection"),
+];
+
+const NTC_ENSURE_CLOCK_CMDS: &[CommandCatalogEntry] = &[
+    cmd!(0, "StartTask"),
+    cmd!(1, "GetFinishNotificationEvent"),
+    cmd!(2, "GetResult"),
+    cmd!(3, "Cancel"),
+    cmd!(4, "IsProcessing"),
+    cmd!(5, "GetServerTime"),
+];
+
 /// Named HOS services strictly sorted by [`ServiceCatalogEntry::name`].
 pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
@@ -2161,6 +2195,16 @@ pub const SERVICES: &[ServiceCatalogEntry] = &[
     ServiceCatalogEntry {
         name: "nifm:a",
         root_interface: "nifm::IStaticService",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "nim:eca",
+        root_interface: "nn::nim::detail::IShopServiceAccessServerInterface",
+        tipc_interface: None,
+    },
+    ServiceCatalogEntry {
+        name: "ntc",
+        root_interface: "nn::ntc::detail::service::IStaticService",
         tipc_interface: None,
     },
     ServiceCatalogEntry {
@@ -2750,6 +2794,30 @@ pub const INTERFACES: &[InterfaceCatalogEntry] = &[
     InterfaceCatalogEntry {
         interface: "nn::mii::detail::IStaticService",
         commands: MII_STATIC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::nim::detail::IShopServiceAccessServer",
+        commands: NIM_SHOP_SERVER_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::nim::detail::IShopServiceAccessServerInterface",
+        commands: NIM_ECA_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::nim::detail::IShopServiceAccessor",
+        commands: NIM_SHOP_ACCESSOR_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::nim::detail::IShopServiceAsync",
+        commands: NIM_SHOP_ASYNC_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ntc::detail::service::IEnsureNetworkClockAvailabilityService",
+        commands: NTC_ENSURE_CLOCK_CMDS,
+    },
+    InterfaceCatalogEntry {
+        interface: "nn::ntc::detail::service::IStaticService",
+        commands: NTC_STATIC_CMDS,
     },
     InterfaceCatalogEntry {
         interface: "nn::olsc::srv::IDaemonController",

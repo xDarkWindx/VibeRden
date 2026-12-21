@@ -15876,6 +15876,19 @@ impl Maxwell3dVkSession {
         self.swapchain.as_ref().map(WindowSwapchainCore::stats)
     }
 
+    fn present_sample_view_format(format: vk::Format) -> vk::Format {
+        // The Win32 swapchain (`R8G8B8A8_UNORM` / `B8G8R8A8_UNORM`, `SRGB_NONLINEAR`) displays
+        // sRGB-encoded bytes directly without hardware linear->sRGB encode on store. Sampling an
+        // `*_SRGB` resident RT through an `*_SRGB` view decodes sRGB->linear in hardware and
+        // causes double-gamma (`c^2.2`) darkening; aliasing to the mutable `*_UNORM` twin preserves
+        // the exact sRGB bytes produced by the guest (matching `try_readback_resident_rgba8`).
+        match format {
+            vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+            vk::Format::B8G8R8A8_SRGB => vk::Format::B8G8R8A8_UNORM,
+            other => other,
+        }
+    }
+
     fn present_resident_by_key(
         &mut self,
         key: &ResidentSurfaceKey,
@@ -15898,7 +15911,7 @@ impl Maxwell3dVkSession {
             let view = entry.get_or_create_view(
                 dev,
                 (
-                    key.canonical_format,
+                    Self::present_sample_view_format(key.canonical_format),
                     vk::ImageAspectFlags::COLOR,
                     IDENTITY_SWIZZLE,
                     vk::ImageViewType::TYPE_2D,
@@ -34834,5 +34847,29 @@ mod tests {
             assert!(map_tic_format_to_vk(tf, ct, true).is_err());
         }
         assert!(map_tic_format_to_vk(tf, [ui, ui, ui, ui], false).is_err());
+    }
+
+    #[test]
+    fn present_sample_view_format_aliases_srgb_rts_to_unorm() {
+        assert_eq!(
+            VkMaxwell3dSession::present_sample_view_format(vk::Format::R8G8B8A8_SRGB),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            VkMaxwell3dSession::present_sample_view_format(vk::Format::B8G8R8A8_SRGB),
+            vk::Format::B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            VkMaxwell3dSession::present_sample_view_format(vk::Format::R8G8B8A8_UNORM),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(
+            VkMaxwell3dSession::present_sample_view_format(vk::Format::B8G8R8A8_UNORM),
+            vk::Format::B8G8R8A8_UNORM
+        );
+        assert_eq!(
+            VkMaxwell3dSession::present_sample_view_format(vk::Format::A2B10G10R10_UNORM_PACK32),
+            vk::Format::A2B10G10R10_UNORM_PACK32
+        );
     }
 }

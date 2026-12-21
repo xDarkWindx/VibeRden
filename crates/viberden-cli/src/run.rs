@@ -8695,9 +8695,12 @@ impl LiveInputHub {
         } else {
             None
         };
+        let live_audio_active =
+            log_args.effective_audio() == crate::args::AudioSelection::Wasapi;
         if gamepad == crate::gamepad::GamepadSelection::Off
             && tcp_split.is_none()
             && !has_present_hwnd
+            && !live_audio_active
         {
             return Ok(None);
         }
@@ -8737,14 +8740,15 @@ impl LiveInputHub {
         } else {
             crate::gamepad::XInputPoller::open()
         };
-        let speed_limit_percent = if (has_present_hwnd || log_args.frame_tcp.is_some())
-            && log_args.display.speed_limiter.enabled
-            && log_args.display.speed_limiter.limit_percent > 0
-        {
-            Some(log_args.display.speed_limiter.limit_percent)
-        } else {
-            None
-        };
+        let speed_limit_percent =
+            if (has_present_hwnd || log_args.frame_tcp.is_some() || live_audio_active)
+                && log_args.display.speed_limiter.enabled
+                && log_args.display.speed_limiter.limit_percent > 0
+            {
+                Some(log_args.display.speed_limiter.limit_percent)
+            } else {
+                None
+            };
         Ok(Some(Self {
             gamepad,
             layout: log_args.gamepad_layout,
@@ -15867,12 +15871,13 @@ fn run_guest_image_with_meta(
         if service_diag.hwopus.packets_decoded > 0 || service_diag.hwopus.decoders_opened > 0 {
             let hw = service_diag.hwopus;
             let _ = writer.write_config_line(&format!(
-                "[Audio] hwopus decoders={} packets={} real_frames={} silence_frames={} errors={}",
+                "[Audio] hwopus decoders={} packets={} real_frames={} silence_frames={} errors={} peak={}",
                 hw.decoders_opened,
                 hw.packets_decoded,
                 hw.real_frames_decoded,
                 hw.silence_frames_emitted,
                 hw.decode_errors,
+                hw.peak_abs_sample,
             ));
         }
     }
@@ -16032,12 +16037,13 @@ fn format_final_run_output(
             let hw = service_diag.hwopus;
             let _ = writeln!(
                 text,
-                "hwopus_diag: decoders={} packets={} real_frames={} silence_frames={} errors={}",
+                "hwopus_diag: decoders={} packets={} real_frames={} silence_frames={} errors={} peak={}",
                 hw.decoders_opened,
                 hw.packets_decoded,
                 hw.real_frames_decoded,
                 hw.silence_frames_emitted,
                 hw.decode_errors,
+                hw.peak_abs_sample,
             );
         }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
@@ -24568,6 +24574,29 @@ mod tests {
         drop(f);
         let out = h.join().unwrap().unwrap();
         assert!(out.text.contains("stop_reason: quit_requested"));
+    }
+
+    #[test]
+    fn live_input_hub_paces_headless_wasapi_only_when_speed_limiter_enabled() {
+        let null_args = crate::args::RunLogArgs {
+            audio: Some(crate::args::AudioSelection::Null),
+            ..crate::args::RunLogArgs::default()
+        };
+        assert!(super::LiveInputHub::open(&null_args).unwrap().is_none());
+
+        let wasapi_args = crate::args::RunLogArgs {
+            audio: Some(crate::args::AudioSelection::Wasapi),
+            ..crate::args::RunLogArgs::default()
+        };
+        let hub = super::LiveInputHub::open(&wasapi_args).unwrap().unwrap();
+        assert_eq!(hub.speed_limit_percent(), Some(100));
+
+        let mut unlimited_wasapi = wasapi_args;
+        unlimited_wasapi.display.speed_limiter.enabled = false;
+        let hub_unlim = super::LiveInputHub::open(&unlimited_wasapi)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hub_unlim.speed_limit_percent(), None);
     }
 
     #[test]

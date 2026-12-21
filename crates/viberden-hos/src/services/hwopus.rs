@@ -7,7 +7,7 @@
 //! fallback when built without an Opus backend.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ipc::{
@@ -81,6 +81,8 @@ pub struct HwOpusDiagnostics {
     pub silence_frames_emitted: u64,
     /// Number of packets rejected by the backend decoder.
     pub decode_errors: u64,
+    /// Peak absolute decoded PCM16 sample across all real decoded packets (`0..=32768`).
+    pub peak_abs_sample: u32,
 }
 
 /// Maximum multi-stream Opus channel/stream count (`255`).
@@ -111,6 +113,8 @@ pub struct HwOpusState {
     pub silence_frames_emitted: Arc<AtomicU64>,
     /// Number of packet decode failures reported by the backend.
     pub decode_errors: Arc<AtomicU64>,
+    /// Peak absolute decoded PCM16 sample across all real decoded packets (`0..=32768`).
+    pub peak_abs_sample: Arc<AtomicU32>,
     /// Optional real Opus decoder backend (e.g., FFmpeg `ff_opus_decoder`).
     backend: Option<Arc<dyn HwOpusBackend>>,
 }
@@ -142,6 +146,7 @@ impl HwOpusState {
             real_frames_decoded: self.real_frames_decoded.load(Ordering::Relaxed),
             silence_frames_emitted: self.silence_frames_emitted.load(Ordering::Relaxed),
             decode_errors: self.decode_errors.load(Ordering::Relaxed),
+            peak_abs_sample: self.peak_abs_sample.load(Ordering::Relaxed),
         }
     }
 }
@@ -400,6 +405,7 @@ impl HardwareOpusDecoderManager {
         let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
         let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
         let decode_errors = Arc::clone(&guard.decode_errors);
+        let peak_abs_sample = Arc::clone(&guard.peak_abs_sample);
         drop(guard);
 
         let decoder = match backend {
@@ -425,6 +431,7 @@ impl HardwareOpusDecoderManager {
                     real_frames_decoded,
                     silence_frames_emitted,
                     decode_errors,
+                    peak_abs_sample,
                     decoder,
                 ),
             ))],
@@ -482,6 +489,7 @@ impl HardwareOpusDecoderManager {
         let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
         let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
         let decode_errors = Arc::clone(&guard.decode_errors);
+        let peak_abs_sample = Arc::clone(&guard.peak_abs_sample);
         drop(guard);
 
         let decoder = match backend {
@@ -513,6 +521,7 @@ impl HardwareOpusDecoderManager {
                     real_frames_decoded,
                     silence_frames_emitted,
                     decode_errors,
+                    peak_abs_sample,
                     decoder,
                 ),
             ))],
@@ -625,6 +634,7 @@ pub struct HardwareOpusDecoder {
     real_frames_decoded: Arc<AtomicU64>,
     silence_frames_emitted: Arc<AtomicU64>,
     decode_errors: Arc<AtomicU64>,
+    peak_abs_sample: Arc<AtomicU32>,
     decoder: Option<Box<dyn HwOpusDecoderInstance>>,
     pcm_scratch: Vec<i16>,
 }
@@ -645,11 +655,16 @@ impl HardwareOpusDecoder {
             Arc::new(AtomicU64::new(0)),
             silence_frames_emitted,
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU32::new(0)),
             None,
         )
     }
 
     /// Creates an `IHardwareOpusDecoder` optionally backed by a real Opus decoder instance.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "injects shared diagnostic atomics alongside sample parameters and optional decoder"
+    )]
     #[must_use]
     pub fn with_backend(
         sample_rate: u32,
@@ -658,6 +673,7 @@ impl HardwareOpusDecoder {
         real_frames_decoded: Arc<AtomicU64>,
         silence_frames_emitted: Arc<AtomicU64>,
         decode_errors: Arc<AtomicU64>,
+        peak_abs_sample: Arc<AtomicU32>,
         decoder: Option<Box<dyn HwOpusDecoderInstance>>,
     ) -> Self {
         Self {
@@ -667,6 +683,7 @@ impl HardwareOpusDecoder {
             real_frames_decoded,
             silence_frames_emitted,
             decode_errors,
+            peak_abs_sample,
             decoder,
             pcm_scratch: Vec::new(),
         }
@@ -818,13 +835,18 @@ impl HardwareOpusDecoder {
                 return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
             }
             let mut bytes = Vec::with_capacity(out_byte_len);
+            let mut pkt_peak = 0_u32;
             for &sample in used_pcm {
+                pkt_peak = pkt_peak.max(u32::from(sample.unsigned_abs()));
                 bytes.extend_from_slice(&sample.to_le_bytes());
             }
             // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
             self.packets_decoded.fetch_add(1, Ordering::Relaxed);
             self.real_frames_decoded
                 .fetch_add(u64::from(frames), Ordering::Relaxed);
+            if pkt_peak > 0 {
+                self.peak_abs_sample.fetch_max(pkt_peak, Ordering::Relaxed);
+            }
             (frames, bytes)
         } else {
             // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
@@ -1354,6 +1376,7 @@ mod tests {
         let diag = state.lock().unwrap().diagnostics();
         assert_eq!(diag.real_frames_decoded, 240);
         assert_eq!(diag.silence_frames_emitted, 0);
+        assert_eq!(diag.peak_abs_sample, 1099);
 
         // Multi-stream Ex open verifies mappings slice at offset 0x18.
         let mut ms_ex = vec![0_u8; OPUS_MULTI_STREAM_PARAMETERS_EX_SIZE];

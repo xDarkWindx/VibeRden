@@ -3772,7 +3772,7 @@ impl TextureDecodeCache {
         self.content_stamps
             .get(&content_id)
             .cloned()
-            .unwrap_or_else(|| Arc::from([]))
+            .unwrap_or_else(empty_page_stamps)
     }
 
     #[inline]
@@ -17923,7 +17923,7 @@ struct CbufCacheEntry {
     global_write_epoch: u64,
     region_write_epoch: Option<u64>,
     armed_invalidation_epoch: Option<u64>,
-    page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    page_stamps: Option<Arc<[(PageIndex, ContentEpoch)]>>,
     gmmu_mapping_gen: u64,
     host_mapping_epoch: Option<u64>,
     submit_seq: u64,
@@ -18082,7 +18082,7 @@ impl CbufReadCache {
             } else {
                 entry.gmmu_mapping_gen == inval_gmmu && entry.host_mapping_epoch == cur_host
             };
-            let is_armed = !entry.page_stamps.is_empty();
+            let is_armed = entry.page_stamps.is_some();
             let same_submit = entry.submit_seq == cur_submit_seq;
             // Under fastmem (`cur_armed.is_some()`), CPU writes to unarmed (`ReadWrite`) pages
             // bypass `global_write_epoch` and `region_write_epochs`. Only trust write-epoch
@@ -18136,7 +18136,9 @@ impl CbufReadCache {
                         ));
                     }
                 }
-                if is_armed && bus.validate_gpu_page_epochs(&entry.page_stamps) {
+                if let Some(stamps) = entry.page_stamps.as_deref()
+                    && bus.validate_gpu_page_epochs(stamps)
+                {
                     entry.global_write_epoch = global_ep;
                     entry.armed_invalidation_epoch = cur_armed;
                     entry.submit_seq = cur_submit_seq;
@@ -18158,8 +18160,11 @@ impl CbufReadCache {
                     ));
                 }
             }
-            // Promote large static constant buffers that stayed unchanged across >= 2 submits to
-            // RO-armed tracking BEFORE reading RAM so any subsequent CPU write faults cleanly.
+            // Promote truly static >= 1-page constant buffers (unchanged across >= 120 submits,
+            // i.e. ~20+ frames) to RO-armed tracking BEFORE reading RAM. Never arm dynamic or
+            // per-frame CBs (which can stay clean for 5+ submits within a single multi-submit
+            // frame), and permanently block re-arming once a CB's page is written by the CPU so
+            // `armed_invalidation_epoch` never thrashes under fastmem.
             let mut newly_armed: Option<(Arc<[(PageIndex, ContentEpoch)]>, Option<u64>, Option<u64>)> =
                 None;
             if !is_armed
@@ -18167,8 +18172,8 @@ impl CbufReadCache {
                 && !entry.zeroed_any
                 && cur_armed.is_some()
                 && !same_submit
-                && read_usize >= 512
-                && entry.clean_submits >= 2
+                && read_usize >= 4096
+                && entry.clean_submits >= 120
                 && entry.consecutive_misses == 0
             {
                 let pre_arm_armed = bus.armed_invalidation_epoch();
@@ -18202,7 +18207,11 @@ impl CbufReadCache {
             } else {
                 (cur_gmmu, cur_host)
             };
-            let post_global = bus.global_write_epoch().unwrap_or(global_ep);
+            let post_global = if newly_armed.is_some() {
+                bus.global_write_epoch().unwrap_or(global_ep)
+            } else {
+                global_ep
+            };
             let fresh_slice = &self.read_scratch[..len_usize];
             if let Some(gmmu) = store_gmmu {
                 if entry.gmmu_mapping_gen == gmmu
@@ -18216,14 +18225,16 @@ impl CbufReadCache {
                     if let Some((stamps, pre_arm_armed, pre_arm_global)) = newly_armed
                         && !zeroed_any
                     {
-                        entry.page_stamps = stamps;
+                        entry.page_stamps = Some(stamps);
                         entry.armed_invalidation_epoch =
                             (pre_arm_global == Some(post_global)).then_some(pre_arm_armed).flatten();
                     } else if is_armed {
-                        // Armed pages were invalidated/disarmed even though bytes ended up equal.
-                        entry.page_stamps = Arc::from([]);
+                        // Armed pages were invalidated/disarmed even though bytes ended up equal:
+                        // this page shares writes with CPU data, so stop re-arming it.
+                        entry.page_stamps = None;
                         entry.armed_invalidation_epoch = None;
                         entry.clean_submits = 0;
+                        entry.arm_blocked = true;
                     }
                     entry.global_write_epoch = post_global;
                     entry.submit_seq = cur_submit_seq;
@@ -18310,12 +18321,13 @@ impl CbufReadCache {
                 entry.global_write_epoch = post_global;
                 entry.region_write_epoch = region_write_epoch;
                 entry.armed_invalidation_epoch = None;
-                entry.page_stamps = Arc::from([]);
+                entry.page_stamps = None;
                 entry.gmmu_mapping_gen = gmmu;
                 entry.host_mapping_epoch = store_host;
                 entry.submit_seq = cur_submit_seq;
                 entry.consecutive_misses = next_miss;
                 entry.clean_submits = 0;
+                entry.arm_blocked = true;
                 return Ok((data, cid, zeroed_any, false, false));
             }
             return Ok((CbufData::from_slice(fresh_slice), 0, zeroed_any, false, false));
@@ -18385,7 +18397,7 @@ impl CbufReadCache {
                     global_write_epoch: global_ep,
                     region_write_epoch,
                     armed_invalidation_epoch: None,
-                    page_stamps: Arc::from([]),
+                    page_stamps: None,
                     gmmu_mapping_gen: gmmu,
                     host_mapping_epoch: store_host,
                     submit_seq: cur_submit_seq,

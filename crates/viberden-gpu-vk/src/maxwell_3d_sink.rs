@@ -96,6 +96,7 @@ use crate::resident_surfaces::{
     DirtySurfaceIndex, ResidentSurfaceKey, ResidentSurfaceLayout, ResidentSurfacePackingMeta,
     canonical_resident_color_format, normalize_phys_ranges, ranges_overlap,
 };
+use crate::maxwell_3d_pool::{ShaderBuildCounters, ShaderBuildSnapshot};
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats};
 use crate::{ValidationReport, VkBackendError, VkHeadlessConfig, VkHeadlessContext};
 
@@ -153,6 +154,8 @@ pub struct VkMaxwell3dSinkConfig {
     /// Optional direct WSI swapchain hosted on the sink's single Vulkan context for zero-copy
     /// VRAM-to-swapchain presentation.
     pub window_present: Option<VkMaxwell3dWindowPresentConfig>,
+    /// Counts shader pipeline builds of every session this sink opens.
+    pub shader_builds: Arc<ShaderBuildCounters>,
     /// Enable Turing/Ampere block-linear GOB bit-5/6 swap for Switch 2 (`T239`) surfaces.
     pub turing_gob_swap: bool,
 }
@@ -167,6 +170,7 @@ impl Default for VkMaxwell3dSinkConfig {
             pipeline_cache_path: None,
             residency_mode: GpuResidencyMode::Exact,
             window_present: None,
+            shader_builds: Arc::default(),
             turing_gob_swap: false,
         }
     }
@@ -9482,6 +9486,10 @@ enum WorkerMsg {
         flip_v: bool,
         reply: SyncSender<Result<(), VkBackendError>>,
     },
+    SetWindowDisplay {
+        display: DisplayConfig,
+        reply: SyncSender<Result<(), VkBackendError>>,
+    },
     CaptureWindowScreenshot {
         reply: SyncSender<Result<PresentedScreenshot, VkBackendError>>,
     },
@@ -9876,6 +9884,7 @@ impl WorkerState {
                 self.config.residency_mode == GpuResidencyMode::Resident
                     && self.config.policies.feedback_barrier_mode()
                         == FeedbackBarrierMode::General;
+            session_cfg.shader_builds = Arc::clone(&self.config.shader_builds);
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             session.set_perf_atomics(Arc::clone(&self.perf));
             if let Some(wp) = self.config.window_present.as_ref() {
@@ -11183,6 +11192,9 @@ impl WorkerState {
                 let _ =
                     reply.send(self.handle_present_rgba8_fallback(&src_rgba, src_w, src_h, flip_v));
             }
+            WorkerMsg::SetWindowDisplay { display, reply } => {
+                let _ = reply.send(self.handle_set_window_display(display));
+            }
             WorkerMsg::CaptureWindowScreenshot { reply } => {
                 let _ = reply.send(self.handle_capture_window_screenshot());
             }
@@ -11235,6 +11247,20 @@ impl WorkerState {
             }
         }
         true
+    }
+
+    /// Kept in the config too, so a session opened after this call starts with it.
+    fn handle_set_window_display(&mut self, display: DisplayConfig) -> Result<(), VkBackendError> {
+        let Some(window) = self.config.window_present.as_mut() else {
+            return Err(VkBackendError::SwapchainStateViolation(
+                "window_swapchain_not_attached",
+            ));
+        };
+        window.display = display;
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.set_window_display(display)?;
+        }
+        Ok(())
     }
 
     fn run(mut self, rx: &mpsc::Receiver<WorkerMsg>) {
@@ -13084,6 +13110,7 @@ impl PhysRangeCache {
 #[derive(Clone)]
 pub struct VkMaxwell3dPresentHandle {
     worker_tx: Arc<Mutex<Option<SyncSender<WorkerMsg>>>>,
+    shader_builds: Arc<ShaderBuildCounters>,
     swapchain_stats: Arc<Mutex<SwapchainPresentStats>>,
 }
 
@@ -13177,6 +13204,31 @@ impl VkMaxwell3dPresentHandle {
         reply_rx
             .recv()
             .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Changes filter, anti-aliasing, sharpness and aspect ratio of the hosted window while the
+    /// game runs, and repaints the last frame with them.
+    pub fn set_display(&self, display: DisplayConfig) -> Result<(), VkBackendError> {
+        let tx = self
+            .current_worker_tx()
+            .ok_or(VkBackendError::SwapchainStateViolation(
+                "vk_worker_disconnected",
+            ))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(WorkerMsg::SetWindowDisplay {
+            display,
+            reply: reply_tx,
+        })
+        .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| VkBackendError::SwapchainStateViolation("vk_worker_disconnected"))?
+    }
+
+    /// Returns how many shader pipelines are building and were built in this session.
+    #[must_use]
+    pub fn shader_builds(&self) -> ShaderBuildSnapshot {
+        self.shader_builds.snapshot()
     }
 
     /// Captures a canonical `RGBA8` screenshot of the most recently presented swapchain frame.
@@ -17094,6 +17146,7 @@ impl VkMaxwell3dSink {
         self.config.window_present.as_ref()?;
         Some(VkMaxwell3dPresentHandle {
             worker_tx: Arc::clone(&self.worker_tx_shared),
+            shader_builds: Arc::clone(&self.config.shader_builds),
             swapchain_stats: Arc::clone(&self.swapchain_stats),
         })
     }

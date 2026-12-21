@@ -62,7 +62,10 @@ pub use maxwell_3d::{
     decode_pipeline_cache_blob, encode_pipeline_cache_blob, load_pipeline_cache_from_disk,
     map_rt_format_to_vk, pixel_format_to_maxwell_rt, save_pipeline_cache_to_disk,
 };
-pub use maxwell_3d_pool::{DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH};
+pub use maxwell_3d_pool::{
+    DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, ShaderBuildCounters,
+    ShaderBuildSnapshot,
+};
 pub use maxwell_3d_sink::{
     EarlySsboLandCallback, MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES,
     ShaderDumpTarget, VkMaxwell3dLandHandle,

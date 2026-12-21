@@ -405,6 +405,8 @@ pub(crate) struct WindowSwapchainCore {
     cached_src: Option<CachedSourceSurface>,
     cached_crop: Option<(ScratchImage, u32, u32, vk::Format)>,
     needs_recreate: bool,
+    /// The presentation config changed since the last present, so a still image is stale too.
+    display_changed: bool,
     stats: SwapchainPresentStats,
     #[cfg(test)]
     source_allocations: u64,
@@ -492,6 +494,7 @@ impl WindowSwapchainCore {
             cached_src: None,
             cached_crop: None,
             needs_recreate: false,
+            display_changed: false,
             stats: SwapchainPresentStats::initial(display.vsync),
             #[cfg(test)]
             source_allocations: 0,
@@ -654,6 +657,12 @@ impl WindowSwapchainCore {
         Ok(())
     }
 
+    /// Uses `display` from the next present on.
+    pub(crate) fn set_display(&mut self, display: DisplayConfig) {
+        self.display_changed |= self.display != display;
+        self.display = display;
+    }
+
     pub(crate) fn needs_repaint(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -667,6 +676,7 @@ impl WindowSwapchainCore {
         let live_extent = (params.surface.extent.width, params.surface.extent.height);
         let needs_present = force_repaint
             || self.needs_recreate
+            || self.display_changed
             || has_screenshot
             || self.swapchain.is_none()
             || live_extent != self.stats.last_extent;
@@ -1071,6 +1081,7 @@ impl WindowSwapchainCore {
             &self.display,
         )
         .map_err(|_| E::RecorderStateViolation("invalid_display_config"))?;
+        self.display_changed = false;
         let (_, dev) = dev_handles(ctx)?;
         let cmd = self.present_cmd_buf;
         // SAFETY: Previous submission waited on `submit_fence`, so `cmd` is idle and resettable.

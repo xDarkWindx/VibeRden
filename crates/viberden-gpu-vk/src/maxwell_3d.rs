@@ -45,6 +45,7 @@ use crate::kepler_compute_sink::{
 };
 use crate::maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, PipelineCompilePool,
+    ShaderBuildCounters,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, BoundTexFastHit, BoundTextureSlot, DEPTH_LAYERS,
@@ -2089,6 +2090,8 @@ pub struct Maxwell3dSessionConfig {
     pub worker_threads: usize,
     pub max_prefetch_queue_depth: usize,
     pub max_compiled_pipelines: usize,
+    /// Counts graphics and compute pipeline builds for the frontend's status bar.
+    pub shader_builds: Arc<ShaderBuildCounters>,
     pub initial_pipeline_cache: Option<Vec<u8>>,
     pub residency_mode: GpuResidencyMode,
     /// Keep all resident GPU surfaces in `VK_IMAGE_LAYOUT_GENERAL` and emit post-pass / guest
@@ -2122,6 +2125,7 @@ impl Maxwell3dSessionConfig {
             worker_threads: 2,
             max_prefetch_queue_depth: MAX_PREFETCH_QUEUE_DEPTH,
             max_compiled_pipelines: DEFAULT_MAX_COMPILED_PIPELINES,
+            shader_builds: Arc::default(),
             initial_pipeline_cache: None,
             residency_mode: GpuResidencyMode::Exact,
             use_general_resident_layout: false,
@@ -9025,6 +9029,7 @@ pub struct Maxwell3dVkSession {
     /// the next compute write to a resident storage image in this command buffer.
     general_transfer_read_pending: bool,
     pool: PipelineCompilePool,
+    shader_builds: Arc<ShaderBuildCounters>,
     /// Single-owner zero-alloc pipeline lookup cache mirroring `pool` for standard VS+FS draws
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
     local_pipeline_cache: FxHashMap<u64, Vec<LocalPipelineCacheEntry>>,
@@ -9208,6 +9213,7 @@ impl Maxwell3dVkSession {
             config.worker_threads,
             config.max_prefetch_queue_depth,
             config.max_compiled_pipelines,
+            Arc::clone(&config.shader_builds),
         ) {
             Ok(p) => p,
             Err(e) => {
@@ -9327,6 +9333,7 @@ impl Maxwell3dVkSession {
             gfx_read_ssbo_as_geom: false,
             general_transfer_read_pending: false,
             pool,
+            shader_builds: Arc::clone(&config.shader_builds),
             local_pipeline_cache: FxHashMap::default(),
             last_local_pipeline: None,
             local_pipe_count: 0,
@@ -15869,6 +15876,18 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    /// Presents with `display` from now on and repaints the last frame with it.
+    ///
+    /// Returns `false` when this session hosts no window.
+    pub(crate) fn set_window_display(&mut self, display: DisplayConfig) -> Res<bool> {
+        let Some(core) = self.swapchain.as_mut() else {
+            return Ok(false);
+        };
+        core.set_display(display);
+        self.poll_window_repaint()?;
+        Ok(true)
+    }
+
     /// Returns a snapshot of the attached swapchain's presentation telemetry, if present.
     #[must_use]
     pub(crate) fn swapchain_stats(&self) -> Option<SwapchainPresentStats> {
@@ -20361,6 +20380,7 @@ impl Maxwell3dVkSession {
                 (entry.set_layout, entry.pipeline_layout, entry.pipeline)
             } else {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
+                let _building = self.shader_builds.start();
                 let created = create_compute_pipeline(
                     ctx,
                     &req.spirv,

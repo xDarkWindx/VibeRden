@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 use crate::resident_surfaces::FxHashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -37,6 +37,52 @@ pub const MAX_PREFETCH_QUEUE_DEPTH: usize = 1024;
 
 /// Default hard cap on ready compiled Vulkan graphics pipelines retained in [`PipelineCompilePool`].
 pub const DEFAULT_MAX_COMPILED_PIPELINES: usize = 16_384;
+
+/// Shader pipelines being built and built since the session opened, for the frontend.
+///
+/// Relaxed counters: a reader may see `built` advance before `building` drops, which only shifts a
+/// status label by one poll.
+#[derive(Debug, Default)]
+pub struct ShaderBuildCounters {
+    building: AtomicU32,
+    built: AtomicU64,
+}
+
+/// One reading of [`ShaderBuildCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShaderBuildSnapshot {
+    /// Pipelines queued or compiling right now.
+    pub building: u32,
+    /// Pipelines whose build ended, with or without a pipeline.
+    pub built: u64,
+}
+
+impl ShaderBuildCounters {
+    /// Reads both counters.
+    #[must_use]
+    pub fn snapshot(&self) -> ShaderBuildSnapshot {
+        ShaderBuildSnapshot {
+            building: self.building.load(Ordering::Relaxed),
+            built: self.built.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Counts one build until the returned ticket drops, on every path out of the build.
+    pub(crate) fn start(self: &Arc<Self>) -> ShaderBuildTicket {
+        self.building.fetch_add(1, Ordering::Relaxed);
+        ShaderBuildTicket(Arc::clone(self))
+    }
+}
+
+/// Keeps one build counted as running.
+pub(crate) struct ShaderBuildTicket(Arc<ShaderBuildCounters>);
+
+impl Drop for ShaderBuildTicket {
+    fn drop(&mut self) {
+        self.0.building.fetch_sub(1, Ordering::Relaxed);
+        self.0.built.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 const fn is_prefetch_queue_full(depth: usize, cap: usize) -> bool {
     depth >= cap
@@ -99,6 +145,7 @@ struct CompileJob {
     key: Maxwell3dPipelineKey,
     req: PipelineCompileRequest,
     slot: Arc<InFlightSlot>,
+    _building: ShaderBuildTicket,
 }
 
 struct QueueState {
@@ -205,6 +252,7 @@ struct PoolShared {
     async_prefetches_completed: AtomicU64,
     async_waits_on_inflight: AtomicU64,
     prefetch_queue_full_drops: AtomicU64,
+    shader_builds: Arc<ShaderBuildCounters>,
 }
 
 impl PoolShared {
@@ -323,6 +371,7 @@ impl PipelineCompilePool {
         requested_workers: usize,
         max_queue_depth: usize,
         max_compiled_pipelines: usize,
+        shader_builds: Arc<ShaderBuildCounters>,
     ) -> Res<Self> {
         if max_compiled_pipelines == 0 {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
@@ -348,6 +397,7 @@ impl PipelineCompilePool {
             async_prefetches_completed: AtomicU64::new(0),
             async_waits_on_inflight: AtomicU64::new(0),
             prefetch_queue_full_drops: AtomicU64::new(0),
+            shader_builds,
         });
 
         let worker_count = match mode {
@@ -524,7 +574,12 @@ impl PipelineCompilePool {
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-            q.jobs.push_back(CompileJob { key, req, slot });
+            q.jobs.push_back(CompileJob {
+                key,
+                req,
+                slot,
+                _building: self.shared.shader_builds.start(),
+            });
         }
         self.shared.queue_cv.notify_one();
         Ok(())
@@ -666,6 +721,7 @@ impl PipelineCompilePool {
                 slot.wait()
             }
             Lookup::Compile(slot) => {
+                let _building = self.shared.shader_builds.start();
                 let compiled = compile_maxwell_pipeline_unlocked(
                     &self.shared.dev,
                     self.shared.vk_pipeline_cache,

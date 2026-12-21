@@ -107,6 +107,7 @@ fn opacity_rounds_to_the_nearest_percent() {
         ("0.006", 1),
         ("0.5", 50),
         ("1", 100),
+        ("0.005", 1),
     ] {
         let node = library_node(&format!(r#"{{"type":"image","opacity":{raw}}}"#)).unwrap();
         assert_eq!(node.opacity_percent, percent, "{raw}");
@@ -458,4 +459,57 @@ fn shipped_lichii_package_is_complete() {
         sheet.resolve(&[owner("add"), BUTTON], None).icon_size,
         Some(18.0)
     );
+}
+
+#[test]
+fn sheet_sides_and_single_properties() {
+    let s = sheet(
+        "* { border-color: #000009; max-height: 0; padding: 3px; margin: 1px 2px 3px; }
+         QLabel { padding-top: 5px; padding-right: 6px; padding-left: 7px; }",
+    );
+    let label = SheetElement {
+        types: &["QLabel"],
+        ..SheetElement::default()
+    };
+    let b = s.resolve(&[label], None);
+    assert_eq!(b.border_color, Some(Rgba::rgb(0, 0, 9)));
+    assert_eq!(b.max_height, Some(0.0), "a bare zero needs no unit");
+    assert_eq!(b.padding, [Some(5.0), Some(6.0), Some(3.0), Some(7.0)]);
+    assert_eq!(b.margin, [Some(1.0), Some(2.0), Some(3.0), Some(2.0)]);
+    assert_eq!(s.resolve(&[BUTTON], None).padding, [Some(3.0); 4]);
+    assert_eq!(s.unsupported, BTreeSet::new());
+}
+
+#[test]
+fn gradient_direction_is_the_longer_axis() {
+    for (ends, direction) in [
+        ("x1:0, y1:1, x2:0.5, y2:1", GradientDirection::Horizontal),
+        ("x1:1, y1:0, x2:1, y2:0.5", GradientDirection::Vertical),
+        ("x1:0, y1:0, x2:1, y2:1", GradientDirection::Horizontal),
+    ] {
+        let s = sheet(&format!(
+            "QToolButton {{ background: qlineargradient({ends}, stop:0 #ffffff); }}"
+        ));
+        let Some(SheetFill::Gradient(g)) = s.resolve(&[BUTTON], None).background else {
+            panic!("{ends}");
+        };
+        assert_eq!(g.direction, direction, "{ends}");
+    }
+}
+
+#[test]
+fn sheet_limits_are_inclusive() {
+    let full = 1024 * 1024;
+    let none = BTreeMap::new();
+    assert!(parse_sheet(&" ".repeat(full), &none).is_ok());
+    assert!(parse_sheet(&" ".repeat(full + 1), &none).is_err());
+    let tokens = |n: usize| {
+        let list: Vec<String> = (0..n).map(|i| format!(r##""t{i}":"#ff0000""##)).collect();
+        ui_manifest(&format!(
+            r#""style":{{"sheetTokens":{{{}}}}}"#,
+            list.join(",")
+        ))
+    };
+    assert!(tokens(256).is_ok());
+    assert!(tokens(257).is_err());
 }

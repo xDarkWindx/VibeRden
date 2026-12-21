@@ -141,8 +141,8 @@ const MAX_NPDM_FILE_BYTES: u64 = 0x0010_0000;
 const MAX_EXEFS_MODULE_BYTES: u64 = 0x1000_0000;
 /// Maximum cumulative raw bytes across all NSO modules in an `ExeFS` directory (`512 MiB`).
 const MAX_EXEFS_TOTAL_BYTES: u64 = 0x2000_0000;
-/// Upper bound passed to [`plan_exefs_load`] before sizing the exact `2 MiB`-aligned code region (`1 GiB`).
-const MAX_EXEFS_CODE_REGION_BYTES: u64 = 0x4000_0000;
+/// Upper bound passed to [`plan_exefs_load`] before sizing the exact `2 MiB`-aligned code region (`4 GiB`).
+const MAX_EXEFS_CODE_REGION_BYTES: u64 = 0x1_0000_0000;
 /// Default physical guest DRAM pool allocated for Phase 1 homebrew execution (`128 MiB`).
 const DEFAULT_CLI_DRAM_BYTES: u64 = 128 * 1024 * 1024;
 /// Reserved headroom inside physical DRAM for dynamic TLS / `TransferMemory` pages (`4 MiB`).
@@ -196,6 +196,12 @@ const DYNARMIC_FLAG_PAUTH: u32 = viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_REGALLOC_GUARD: u32 =
     viberden_cpu_dynarmic::abi::CONFIG_FLAG_ENABLE_REGALLOC_BRANCH_GUARD;
+/// `CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR` bit (`1 << 4`): matches real `Tegra`/`Cortex-A57`
+/// execution of `ARMv8` constrained-unpredictable forms (e.g. `STXR W9, W9, [X0]` where `Rs == Rt`,
+/// as in `Vibeden` `arm_dynarmic_64.cpp:332` and `arm_dynarmic_32.cpp:156`).
+#[cfg(feature = "dynarmic")]
+const DYNARMIC_FLAG_DEFINE_UNPREDICTABLE: u32 =
+    viberden_cpu_dynarmic::abi::CONFIG_FLAG_DEFINE_UNPREDICTABLE_BEHAVIOUR;
 /// `CONFIG_FLAG_ALLOW_UNSAFE_OPTIMIZATIONS` bit (`1 << 5`, `dynarmic-fast` + `cpu_accuracy=unsafe` only).
 #[cfg(feature = "dynarmic")]
 const DYNARMIC_FLAG_ALLOW_UNSAFE: u32 =
@@ -1494,7 +1500,7 @@ fn create_host_memory_with_fastmem(dram_bytes: u64) -> Result<CliHostMemory, Str
     create_host_memory_with_fastmem_and_rewatch(dram_bytes, PageRewatchConfig::Always)
 }
 
-#[cfg(feature = "dynarmic")]
+#[cfg(all(test, feature = "dynarmic"))]
 fn create_host_memory_with_fastmem_and_rewatch(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
@@ -1507,6 +1513,21 @@ fn create_host_memory_with_fastmem_for_cores(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
     cpu_core_count: u8,
+) -> Result<CliHostMemory, String> {
+    create_host_memory_with_fastmem_for_cores_bits(
+        dram_bytes,
+        rewatch,
+        cpu_core_count,
+        GUEST_ADDRESS_SPACE_BITS,
+    )
+}
+
+#[cfg(feature = "dynarmic")]
+fn create_host_memory_with_fastmem_for_cores_bits(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+    cpu_core_count: u8,
+    address_space_bits: u32,
 ) -> Result<CliHostMemory, String> {
     let host_page_size =
         probe_host_page_size().map_err(|err| format!("failed to probe host page size: {err}"))?;
@@ -1522,7 +1543,7 @@ fn create_host_memory_with_fastmem_for_cores(
     let (device_mem, arena) = DeviceMemory::new_shared_with_fastmem(
         config.dram_bytes,
         host_page_size,
-        GUEST_ADDRESS_SPACE_BITS,
+        address_space_bits,
     )
     .map_err(|err| format!("failed to allocate shared fastmem DRAM: {err}"))?;
     let raw_host = HostMemory::with_fastmem(
@@ -6880,7 +6901,8 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
         } else {
             0
         },
-        config_flags: if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+        config_flags: DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
+            | if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
             | if regalloc_guard {
                 DYNARMIC_FLAG_REGALLOC_GUARD
             } else {
@@ -6960,7 +6982,8 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
     } else {
         0
     };
-    let flags = if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+    let flags = DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
+        | if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
         | if regalloc_guard {
             DYNARMIC_FLAG_REGALLOC_GUARD
         } else {
@@ -7022,6 +7045,10 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
     platform_facts: PlatformFacts,
     image_kind: DynarmicImageKind,
     mode: CoreExecutionMode,
+    fastmem_arena: Option<Arc<FastmemArena>>,
+    gpu_residency_mode: GpuResidencyMode,
+    fault_site_policy: viberden_policy::FastmemFaultSiteMode,
+    fault_site_is_default: bool,
 ) -> Result<DynarmicA32<E>, String> {
     let lib_path = match image_kind {
         DynarmicImageKind::Fast => fast_library_path(),
@@ -7032,6 +7059,23 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
         .map_err(|err| format!("failed to load {image_kind} image: {err}"))?;
     let monitor = ExclusiveMonitor::new(image.clone(), 1)
         .map_err(|err| format!("failed to create Dynarmic exclusive monitor: {err}"))?;
+    let fast_mode = mode == CoreExecutionMode::Fast;
+    let regalloc_guard = !fast_mode || cfg!(debug_assertions);
+    let fault_mode = if fastmem_arena.is_some() {
+        match fault_site_policy {
+            viberden_policy::FastmemFaultSiteMode::Keep => FastmemFaultSiteMode::Keep as u8,
+            viberden_policy::FastmemFaultSiteMode::ByCause => FastmemFaultSiteMode::ByCause as u8,
+            viberden_policy::FastmemFaultSiteMode::Recompile => {
+                if fault_site_is_default && gpu_residency_mode != GpuResidencyMode::Exact {
+                    FastmemFaultSiteMode::ByCause as u8
+                } else {
+                    FastmemFaultSiteMode::Recompile as u8
+                }
+            }
+        }
+    } else {
+        0
+    };
     let config = ViberdenCpuConfig {
         abi_version: VIBERDEN_DYNARMIC_ABI_VERSION,
         struct_size: 80,
@@ -7047,13 +7091,25 @@ fn create_dynarmic_a32_core<E: CpuEnv>(
         cpu_jit_off_mask: 0,
         host_feature_mask: 0,
         enable_cycle_counting: 1,
-        check_halt_on_memory_access: 1,
+        check_halt_on_memory_access: u8::from(!fast_mode),
         detect_misaligned_vaddr: 0,
-        fastmem_fault_site_mode: 0,
-        config_flags: DYNARMIC_FLAG_REGALLOC_GUARD,
+        fastmem_fault_site_mode: fault_mode,
+        config_flags: DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
+            | if regalloc_guard {
+                DYNARMIC_FLAG_REGALLOC_GUARD
+            } else {
+                0
+            },
     };
-    DynarmicA32::new(image, &monitor, &config, mode)
-        .map_err(|err| format!("failed to create DynarmicA32 core: {err}"))
+    if let Some(arena) = fastmem_arena {
+        let owner = fastmem_arena_owner(arena)
+            .map_err(|err| format!("failed to wrap FastmemArenaOwner: {err}"))?;
+        DynarmicA32::new_with_fastmem(image, &monitor, &config, mode, owner)
+            .map_err(|err| format!("failed to create DynarmicA32 core with fastmem: {err}"))
+    } else {
+        DynarmicA32::new(image, &monitor, &config, mode)
+            .map_err(|err| format!("failed to create DynarmicA32 core: {err}"))
+    }
 }
 
 /// Observable counters for `--frame-tcp` streaming and live HID SHM updates.
@@ -9480,6 +9536,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -9704,6 +9761,7 @@ where
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -9727,6 +9785,11 @@ where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
     let host = Arc::new(create_host_memory(dram_bytes)?);
+    // Single-host runs (`Interp` and `A32 Dynarmic`) never consume `CpuWriteLogBank`
+    // (lockstep `verify-base` uses `run_with_dual_hosts` / `create_host_memory` directly).
+    // Without discard enabled, callback-based writes fill the 65,536-entry ring buffer during
+    // early boot/relocations and fail with `WriteLogFull` (`HostArenaFault`).
+    host.set_write_log_discard(true);
     let run_result = f(&host);
     let teardown_result = teardown_host_memory(&host);
     match (run_result, teardown_result) {
@@ -9979,6 +10042,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
         swapchain_stop.as_ref().map(|(s, d)| (s, *d)),
     );
     watch.write_pending("stop");
+    log_guest_lm_messages(opts.session_log.as_ref(), &booted.service_set.lm_state());
     if let Some((live, _)) = opts.control {
         live.set_svc_breaks(u64::try_from(report.break_events.len()).unwrap_or(u64::MAX));
         if matches!(report.stop_reason, StopReason::MemoryFault { .. }) {
@@ -9998,16 +10062,20 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
 }
 
 #[cfg(feature = "dynarmic")]
-fn run_with_single_host_fastmem<T, F>(
+fn run_with_single_host_fastmem_bits<T, F>(
     dram_bytes: u64,
     rewatch: PageRewatchConfig,
+    address_space_bits: u32,
     f: F,
 ) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
 where
     F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
 {
-    let host = Arc::new(create_host_memory_with_fastmem_and_rewatch(
-        dram_bytes, rewatch,
+    let host = Arc::new(create_host_memory_with_fastmem_for_cores_bits(
+        dram_bytes,
+        rewatch,
+        1,
+        address_space_bits,
     )?);
     let run_result = f(&host);
     let counters = host.counters();
@@ -10019,6 +10087,18 @@ where
         (Err(err), _) => Err(err),
         (Ok(_), Err(td)) => Err(td),
     }
+}
+
+#[cfg(feature = "dynarmic")]
+fn run_with_single_host_fastmem<T, F>(
+    dram_bytes: u64,
+    rewatch: PageRewatchConfig,
+    f: F,
+) -> Result<(T, FastmemSessionDiag, (u64, u64, u64, u64)), String>
+where
+    F: for<'a> FnOnce(&'a Arc<CliHostMemory>) -> Result<T, String>,
+{
+    run_with_single_host_fastmem_bits(dram_bytes, rewatch, GUEST_ADDRESS_SPACE_BITS, f)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -13210,6 +13290,34 @@ impl GuestWatch {
     }
 }
 
+fn log_guest_lm_messages(
+    session_log: Option<&Arc<Mutex<SessionLogWriter>>>,
+    lm_state: &Arc<Mutex<viberden_hos::LmState>>,
+) {
+    let Some(log) = session_log else {
+        return;
+    };
+    let messages: Vec<String> = lm_state.lock().map_or_else(
+        |_| Vec::new(),
+        |g| g.recent_messages.iter().cloned().collect(),
+    );
+    if messages.is_empty() {
+        return;
+    }
+    if let Ok(mut writer) = log.lock() {
+        let written = messages
+            .iter()
+            .try_for_each(|msg| {
+                let single_line = msg.replace('\r', "").replace('\n', "\\n");
+                writer.write_config_line(&format!("[Guest][lm] {single_line}"))
+            })
+            .and_then(|()| writer.flush());
+        if let Err(err) = written {
+            writer.record_deferred_error(err);
+        }
+    }
+}
+
 struct PeriodicStatsState {
     started: Instant,
     last_emit: Instant,
@@ -14895,31 +15003,97 @@ fn execute_run_guest_backend_a32(
                 } else {
                     DynarmicImageKind::Base
                 };
-                run_with_single_host(dram_bytes, |host| {
-                    execute_single_cpu_a32_on_host_with_resources(
-                        host,
-                        image,
-                        resolved.platform,
-                        resolved.dram_layout,
-                        &resolved.policies,
-                        args.argv.as_deref(),
-                        args.max_steps.map(std::num::NonZeroU64::get),
-                        DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
-                        sd_fs,
-                        resources,
-                        runtime,
-                        |facts| create_dynarmic_a32_core(facts, image_kind, CoreExecutionMode::Exact),
-                    )
-                })
-                .map(|(r, g, s)| GuestBackendRunOutput {
-                    report: r,
-                    gpu_exec_diag: g,
-                    service_diag: s,
-                    verify_ok: false,
-                    fastmem_diag: None,
-                    producer_access_diag: None,
-                })
-                .map_err(|e| (e, 0))
+                let use_fast = resolved.policies.cpu_accuracy_mode() != CpuAccuracyMode::Exact;
+                if use_fast {
+                    let rewatch = match resolved.policies.page_rewatch_mode() {
+                        PageRewatchMode::Always => PageRewatchConfig::Always,
+                        PageRewatchMode::Learned => PageRewatchConfig::Learned {
+                            promote_after_consecutive_frames: 3,
+                            demote_after_quiet_frames: 16,
+                        },
+                    };
+                    let residency = resolved.policies.gpu_residency_mode();
+                    let fault_site_policy = resolved.policies.fastmem_fault_site_mode();
+                    let fault_site_is_default = resolved
+                        .policies
+                        .selection(PolicyId::FastmemFaultSite)
+                        .origin
+                        == PolicyOrigin::Default;
+                    run_with_single_host_fastmem_bits(dram_bytes, rewatch, 32, |host| {
+                        let arena = host.fastmem_arena().cloned();
+                        execute_single_cpu_a32_on_host_with_resources(
+                            host,
+                            image,
+                            resolved.platform,
+                            resolved.dram_layout,
+                            &resolved.policies,
+                            args.argv.as_deref(),
+                            args.max_steps.map(std::num::NonZeroU64::get),
+                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                            sd_fs,
+                            resources,
+                            runtime,
+                            |facts| {
+                                create_dynarmic_a32_core(
+                                    facts,
+                                    image_kind,
+                                    CoreExecutionMode::Fast,
+                                    arena,
+                                    residency,
+                                    fault_site_policy,
+                                    fault_site_is_default,
+                                )
+                            },
+                        )
+                    })
+                    .map(|((r, g, s), fastmem_diag, producer_access_diag)| {
+                        GuestBackendRunOutput {
+                            report: r,
+                            gpu_exec_diag: g,
+                            service_diag: s,
+                            verify_ok: false,
+                            fastmem_diag: Some(fastmem_diag),
+                            producer_access_diag: Some(producer_access_diag),
+                        }
+                    })
+                    .map_err(|e| (e, 0))
+                } else {
+                    run_with_single_host(dram_bytes, |host| {
+                        execute_single_cpu_a32_on_host_with_resources(
+                            host,
+                            image,
+                            resolved.platform,
+                            resolved.dram_layout,
+                            &resolved.policies,
+                            args.argv.as_deref(),
+                            args.max_steps.map(std::num::NonZeroU64::get),
+                            DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
+                            sd_fs,
+                            resources,
+                            runtime,
+                            |facts| {
+                                create_dynarmic_a32_core(
+                                    facts,
+                                    image_kind,
+                                    CoreExecutionMode::Exact,
+                                    None,
+                                    GpuResidencyMode::Exact,
+                                    viberden_policy::FastmemFaultSiteMode::Recompile,
+                                    true,
+                                )
+                            },
+                        )
+                    })
+                    .map(|(r, g, s)| GuestBackendRunOutput {
+                        report: r,
+                        gpu_exec_diag: g,
+                        service_diag: s,
+                        verify_ok: false,
+                        fastmem_diag: None,
+                        producer_access_diag: None,
+                    })
+                    .map_err(|e| (e, 0))
+                }
             }
             #[cfg(not(feature = "dynarmic"))]
             {

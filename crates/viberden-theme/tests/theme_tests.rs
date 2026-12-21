@@ -259,7 +259,7 @@ fn discover_shipped_themes_and_resolve_all_four_emuamp_palettes() {
         "unexpected diagnostics: {:?}",
         cat.diagnostics
     );
-    for id in ["emuamp", "studio", "lounge", "terialemen"] {
+    for id in ["emuamp", "studio", "lounge", "terialemen", "lichii"] {
         assert!(cat.get(id).is_some(), "missing shipped theme {id}");
     }
 

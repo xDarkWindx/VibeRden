@@ -1,0 +1,1103 @@
+{
+ "formatVersion": 1,
+ "id": "lichii",
+ "name": "Lichii",
+ "ui": {
+  "nativeFrame": false,
+  "nativeMenuBar": false,
+  "nativeStatusBar": false,
+  "settings": {
+   "cover": true,
+   "sidebarWidth": 264,
+   "title": "Ajustes",
+   "back": {
+    "label": "Biblioteca",
+    "icon": "package:icons/dark/caret-left.png"
+   },
+   "search": {
+    "placeholder": "Buscar ajustes",
+    "icon": "package:icons/dark/magnifying-glass.png"
+   },
+   "categories": {
+    "appearance": {
+     "label": "Aparência",
+     "subtitle": "Tema, cores e overlay de desempenho",
+     "icon": "package:icons/dark/sliders-horizontal.png"
+    },
+    "graphics": {
+     "label": "Gráficos",
+     "subtitle": "Como os jogos são desenhados, e com que velocidade",
+     "icon": "package:icons/dark/monitor.png"
+    },
+    "audio": {
+     "label": "Áudio",
+     "subtitle": "O que você ouve e onde toca",
+     "icon": "package:icons/dark/speaker-high.png"
+    },
+    "system": {
+     "label": "Sistema",
+     "subtitle": "O console em que os jogos pensam que estão rodando",
+     "icon": "package:icons/dark/hard-drives.png"
+    },
+    "filesystem": {
+     "label": "Arquivos",
+     "subtitle": "Onde ficam saves, mods, NAND e cartão SD",
+     "icon": "package:icons/dark/folder-open.png"
+    },
+    "library": {
+     "label": "Biblioteca",
+     "subtitle": "Pastas de jogos, capas e informações",
+     "icon": "package:icons/dark/squares-four.png"
+    },
+    "controls": {
+     "label": "Controles",
+     "subtitle": "Controle e teclado",
+     "icon": "package:icons/dark/game-controller.png"
+    },
+    "emulation": {
+     "label": "Emulação",
+     "subtitle": "Como o VibeRden executa o código dos jogos",
+     "icon": "package:icons/dark/cpu.png"
+    },
+    "logs": {
+     "label": "Logs e diagnósticos",
+     "subtitle": "O que registrar quando algo dá errado",
+     "icon": "package:icons/dark/info.png"
+    }
+   }
+  },
+  "style": {
+   "surface": "#0b0c10",
+   "surfaceAlt": "#12131a",
+   "border": "#34353a",
+   "text": "#ffffff",
+   "textMuted": "#a0a1a3",
+   "accent": "#ff6b95",
+   "focus": "#ff6b95",
+   "radius": 22,
+   "font": "fonts/Lexend-Regular.ttf",
+   "focusGlow": 12,
+   "icons": {
+    "play": "icons/dark/play-fill-on-accent.png",
+    "game-menu": "icons/dark/dots-three.png",
+    "settings": "icons/dark/gear-six.png",
+    "window-minimize": "icons/dark/minus.png",
+    "window-maximize": "icons/dark/square.png",
+    "window-close": "icons/dark/x.png",
+    "open-file": "icons/dark/file.png",
+    "add-directory": "icons/dark/folder-open.png"
+   },
+   "sheet": "package:lichii-dark.qss",
+   "sheetTokens": {
+    "accent": "#ff6b95",
+    "accent115": "#ff6b9573",
+    "accent140": "#ff6b958c",
+    "accent179": "#ff6b95b3",
+    "accent41": "#ff6b9529",
+    "accent89": "#ff6b9559",
+    "accentLight": "#ff8fae",
+    "accentSoft": "#ff6b9524",
+    "appletAccent": "#01fdc9",
+    "appletDisabled": "#909090",
+    "appletDown": "#969696",
+    "appletFocus": "#38bde1",
+    "appletHover": "#3a3d42",
+    "appletInverse": "#2c2c2c",
+    "appletKey": "#504f50",
+    "appletKeyRaised": "#5f5e5f",
+    "appletOnAccent": "#000000",
+    "appletPanel": "#474547",
+    "appletScroll": "#2a2929",
+    "appletSecondary": "#cccccc",
+    "appletText": "#f0f0f0",
+    "appletWindow178": "#292929b2",
+    "appletWindow230": "#292929e6",
+    "closeHover": "#e5484d",
+    "control": "#ffffff1f",
+    "controlHover": "#ffffff2e",
+    "cyan": "#22d3ee",
+    "cyan36": "#22d3ee24",
+    "destructive31": "#ff8fae1f",
+    "destructive56": "#ff8fae38",
+    "disabledThumb": "#6b6d73",
+    "divider": "#ffffff12",
+    "dock": "#60a5fa",
+    "dock36": "#60a5fa24",
+    "field": "#ffffff0f",
+    "fill": "#ffffff14",
+    "fillFaint": "#ffffff0d",
+    "filter": "#a78bfa",
+    "filter36": "#a78bfa24",
+    "gpu": "#f5b942",
+    "gpu36": "#f5b94224",
+    "ink107": "#ffffff6b",
+    "ink18": "#ffffff12",
+    "ink200": "#ffffffc8",
+    "ink230": "#ffffffe6",
+    "ink36": "#ffffff24",
+    "ink5": "#ffffff05",
+    "ink56": "#ffffff38",
+    "ink8": "#ffffff08",
+    "ink89": "#ffffff59",
+    "inputSection": "#232629",
+    "inputSectionRaised": "#31363b",
+    "inputStroke": "#76797c",
+    "inputStrokeSubtle": "#54575b",
+    "inverseInk": "#191a22",
+    "lime": "#a3d95e",
+    "lime36": "#a3d95e24",
+    "magenta": "#e879f9",
+    "magenta36": "#e879f924",
+    "menu": "#181a24",
+    "menuStroke": "#ffffff1f",
+    "onAccent": "#2a0a14",
+    "orange": "#ff8a4c",
+    "orange36": "#ff8a4c24",
+    "panel": "#12131a",
+    "panelDeep": "#0f1016",
+    "primaryDown": "#ff7d95",
+    "primaryHover": "#ff5c7a",
+    "progressFill": "#ff6b95",
+    "recording": "#39ff14",
+    "recordingStroke": "#929192",
+    "rowHover": "#ffffff1a",
+    "settingsBottom": "#171619",
+    "settingsSidebar": "#202125",
+    "settingsSidebarBottom": "#1e1b1f",
+    "settingsTop": "#0f1420",
+    "stroke": "#ffffff2e",
+    "strokeSubtle": "#ffffff14",
+    "text": "#ffffff",
+    "textDisabled": "#ffffff5c",
+    "textFaint": "#ffffff73",
+    "textMuted": "#ffffff8c",
+    "textSecondary": "#ffffff9e",
+    "textSoft": "#ffffffb8",
+    "window": "#0b0c10"
+   },
+   "widgetStyle": "fusion"
+  },
+  "layout": {
+   "type": "column",
+   "children": [
+    {
+     "type": "libraryHost",
+     "grow": 1,
+     "visibleWhen": "idle"
+    },
+    {
+     "type": "gameSurface",
+     "grow": 1,
+     "visibleWhen": "running"
+    }
+   ]
+  }
+ },
+ "library": {
+  "style": {
+   "surface": "#0b0c10",
+   "surfaceAlt": "#12131a",
+   "border": "#34353a",
+   "text": "#ffffff",
+   "textMuted": "#a0a1a3",
+   "accent": "#ff6b95",
+   "focus": "#ff6b95",
+   "radius": 22,
+   "font": "fonts/Lexend-Regular.ttf",
+   "focusGlow": 12,
+   "icons": {
+    "play": "icons/dark/play-fill-on-accent.png",
+    "game-menu": "icons/dark/dots-three.png",
+    "settings": "icons/dark/gear-six.png",
+    "window-minimize": "icons/dark/minus.png",
+    "window-maximize": "icons/dark/square.png",
+    "window-close": "icons/dark/x.png",
+    "open-file": "icons/dark/file.png",
+    "add-directory": "icons/dark/folder-open.png"
+   },
+   "sheet": "package:lichii-dark.qss",
+   "sheetTokens": {
+    "accent": "#ff6b95",
+    "accent115": "#ff6b9573",
+    "accent140": "#ff6b958c",
+    "accent179": "#ff6b95b3",
+    "accent41": "#ff6b9529",
+    "accent89": "#ff6b9559",
+    "accentLight": "#ff8fae",
+    "accentSoft": "#ff6b9524",
+    "appletAccent": "#01fdc9",
+    "appletDisabled": "#909090",
+    "appletDown": "#969696",
+    "appletFocus": "#38bde1",
+    "appletHover": "#3a3d42",
+    "appletInverse": "#2c2c2c",
+    "appletKey": "#504f50",
+    "appletKeyRaised": "#5f5e5f",
+    "appletOnAccent": "#000000",
+    "appletPanel": "#474547",
+    "appletScroll": "#2a2929",
+    "appletSecondary": "#cccccc",
+    "appletText": "#f0f0f0",
+    "appletWindow178": "#292929b2",
+    "appletWindow230": "#292929e6",
+    "closeHover": "#e5484d",
+    "control": "#ffffff1f",
+    "controlHover": "#ffffff2e",
+    "cyan": "#22d3ee",
+    "cyan36": "#22d3ee24",
+    "destructive31": "#ff8fae1f",
+    "destructive56": "#ff8fae38",
+    "disabledThumb": "#6b6d73",
+    "divider": "#ffffff12",
+    "dock": "#60a5fa",
+    "dock36": "#60a5fa24",
+    "field": "#ffffff0f",
+    "fill": "#ffffff14",
+    "fillFaint": "#ffffff0d",
+    "filter": "#a78bfa",
+    "filter36": "#a78bfa24",
+    "gpu": "#f5b942",
+    "gpu36": "#f5b94224",
+    "ink107": "#ffffff6b",
+    "ink18": "#ffffff12",
+    "ink200": "#ffffffc8",
+    "ink230": "#ffffffe6",
+    "ink36": "#ffffff24",
+    "ink5": "#ffffff05",
+    "ink56": "#ffffff38",
+    "ink8": "#ffffff08",
+    "ink89": "#ffffff59",
+    "inputSection": "#232629",
+    "inputSectionRaised": "#31363b",
+    "inputStroke": "#76797c",
+    "inputStrokeSubtle": "#54575b",
+    "inverseInk": "#191a22",
+    "lime": "#a3d95e",
+    "lime36": "#a3d95e24",
+    "magenta": "#e879f9",
+    "magenta36": "#e879f924",
+    "menu": "#181a24",
+    "menuStroke": "#ffffff1f",
+    "onAccent": "#2a0a14",
+    "orange": "#ff8a4c",
+    "orange36": "#ff8a4c24",
+    "panel": "#12131a",
+    "panelDeep": "#0f1016",
+    "primaryDown": "#ff7d95",
+    "primaryHover": "#ff5c7a",
+    "progressFill": "#ff6b95",
+    "recording": "#39ff14",
+    "recordingStroke": "#929192",
+    "rowHover": "#ffffff1a",
+    "settingsBottom": "#171619",
+    "settingsSidebar": "#202125",
+    "settingsSidebarBottom": "#1e1b1f",
+    "settingsTop": "#0f1420",
+    "stroke": "#ffffff2e",
+    "strokeSubtle": "#ffffff14",
+    "text": "#ffffff",
+    "textDisabled": "#ffffff5c",
+    "textFaint": "#ffffff73",
+    "textMuted": "#ffffff8c",
+    "textSecondary": "#ffffff9e",
+    "textSoft": "#ffffffb8",
+    "window": "#0b0c10"
+   }
+  },
+  "layout": {
+   "id": "home",
+   "type": "stack",
+   "children": [
+    {
+     "id": "backdrop",
+     "type": "stack",
+     "children": [
+      {
+       "type": "gradient",
+       "direction": "vertical",
+       "stops": [
+        [
+         0,
+         "#0b0c10"
+        ]
+       ],
+       "id": "window-fill"
+      },
+      {
+       "id": "art-area",
+       "type": "column",
+       "children": [
+        {
+         "id": "art-band",
+         "type": "stack",
+         "grow": 2,
+         "children": [
+          {
+           "type": "row",
+           "children": [
+            {
+             "type": "gradient",
+             "stops": [
+              [
+               0,
+               "#00000000"
+              ]
+             ],
+             "grow": 14
+            },
+            {
+             "id": "hero-art",
+             "type": "image",
+             "grow": 86,
+             "sources": [
+              "screenshot"
+             ],
+             "fit": "cover",
+             "opacity": 0.9,
+             "transition": 220
+            }
+           ]
+          },
+          {
+           "type": "row",
+           "children": [
+            {
+             "type": "gradient",
+             "stops": [
+              [
+               0,
+               "#00000000"
+              ]
+             ],
+             "grow": 14
+            },
+            {
+             "type": "gradient",
+             "direction": "horizontal",
+             "stops": [
+              [
+               0,
+               "#0b0c10"
+              ],
+              [
+               1,
+               "#0b0c1000"
+              ]
+             ],
+             "id": "edge-fade",
+             "grow": 25
+            },
+            {
+             "type": "gradient",
+             "stops": [
+              [
+               0,
+               "#00000000"
+              ]
+             ],
+             "grow": 61
+            }
+           ]
+          }
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "grow": 1
+        }
+       ]
+      },
+      {
+       "type": "gradient",
+       "direction": "horizontal",
+       "stops": [
+        [
+         0,
+         "#090a10f7"
+        ],
+        [
+         0.28,
+         "#090a10d9"
+        ],
+        [
+         0.6,
+         "#090a1040"
+        ],
+        [
+         1,
+         "#090a1033"
+        ]
+       ],
+       "id": "scrim-across"
+      },
+      {
+       "id": "scrim-down",
+       "type": "column",
+       "children": [
+        {
+         "type": "gradient",
+         "direction": "vertical",
+         "stops": [
+          [
+           0,
+           "#090a1099"
+          ],
+          [
+           0.14,
+           "#090a1000"
+          ],
+          [
+           0.49,
+           "#090a1000"
+          ],
+          [
+           0.7,
+           "#090a10ed"
+          ],
+          [
+           1,
+           "#0d0e14"
+          ]
+         ],
+         "grow": 2,
+         "dither": true
+        },
+        {
+         "type": "gradient",
+         "direction": "vertical",
+         "stops": [
+          [
+           0,
+           "#0d0e14"
+          ]
+         ],
+         "grow": 1
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "id": "page",
+     "type": "column",
+     "children": [
+      {
+       "id": "topbar",
+       "type": "row",
+       "gap": 10,
+       "dragWindow": true,
+       "minSize": [
+        0,
+        64
+       ],
+       "maxSize": [
+        0,
+        64
+       ],
+       "children": [
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          12,
+          0
+         ],
+         "maxSize": [
+          12,
+          0
+         ]
+        },
+        {
+         "id": "wordmark",
+         "type": "text",
+         "text": "VibeRden",
+         "look": {
+          "font": "fonts/CalSans-Regular.ttf",
+          "size": 14
+         }
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          11,
+          0
+         ],
+         "maxSize": [
+          11,
+          0
+         ]
+        },
+        {
+         "id": "platforms",
+         "type": "actions",
+         "maxSize": [
+          0,
+          40
+         ],
+         "items": [
+          {
+           "command": "platform-all",
+           "label": "Todos"
+          },
+          {
+           "command": "platform-switch2",
+           "label": "Switch 2"
+          },
+          {
+           "command": "platform-switch1",
+           "label": "Switch 1"
+          }
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "grow": 1
+        },
+        {
+         "id": "search",
+         "type": "search",
+         "placeholder": "Buscar",
+         "icon": "package:icons/dark/magnifying-glass.png",
+         "shortcutHint": true,
+         "minSize": [
+          145,
+          40
+         ],
+         "maxSize": [
+          300,
+          40
+         ],
+         "grow": 1
+        },
+        {
+         "id": "add",
+         "type": "actions",
+         "presentation": "menu",
+         "buttonIcon": "package:icons/dark/plus.png",
+         "items": [
+          "open-file",
+          "add-directory"
+         ]
+        },
+        {
+         "id": "settings-button",
+         "type": "actions",
+         "presentation": "iconButtons",
+         "items": [
+          "settings"
+         ]
+        },
+        {
+         "id": "more",
+         "type": "actions",
+         "presentation": "menu",
+         "buttonIcon": "package:icons/dark/dots-three.png",
+         "items": [
+          "menu-file",
+          "menu-emulation",
+          "menu-view",
+          "menu-tools",
+          "menu-help"
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          2,
+          0
+         ],
+         "maxSize": [
+          2,
+          0
+         ]
+        },
+        {
+         "id": "window-controls",
+         "type": "actions",
+         "presentation": "iconButtons",
+         "items": [
+          "window-minimize",
+          "window-maximize"
+         ]
+        },
+        {
+         "id": "window-close",
+         "type": "actions",
+         "presentation": "iconButtons",
+         "items": [
+          "window-close"
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          4,
+          0
+         ],
+         "maxSize": [
+          4,
+          0
+         ]
+        },
+        {
+         "type": "text",
+         "text": "Lexend",
+         "visible": false,
+         "look": {
+          "font": "fonts/Lexend-Medium.ttf"
+         }
+        },
+        {
+         "type": "text",
+         "text": "Lexend",
+         "visible": false,
+         "look": {
+          "font": "fonts/Lexend-Bold.ttf"
+         }
+        }
+       ]
+      },
+      {
+       "id": "hero",
+       "type": "row",
+       "minSize": [
+        0,
+        180
+       ],
+       "maxSize": [
+        0,
+        260
+       ],
+       "grow": 1,
+       "children": [
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          40,
+          0
+         ],
+         "maxSize": [
+          40,
+          0
+         ]
+        },
+        {
+         "type": "column",
+         "gap": 12,
+         "grow": 1,
+         "children": [
+          {
+           "type": "gradient",
+           "stops": [
+            [
+             0,
+             "#00000000"
+            ]
+           ],
+           "minSize": [
+            0,
+            12
+           ],
+           "maxSize": [
+            0,
+            12
+           ]
+          },
+          {
+           "id": "hero-meta",
+           "type": "row",
+           "gap": 12,
+           "children": [
+            {
+             "id": "platform-chip",
+             "type": "text",
+             "field": "platform",
+             "look": {
+              "font": "fonts/Lexend-SemiBold.ttf"
+             }
+            },
+            {
+             "id": "playtime",
+             "type": "text",
+             "field": "playTime",
+             "format": "duration",
+             "suffix": " jogados",
+             "fallback": "Ainda não jogado"
+            },
+            {
+             "type": "gradient",
+             "stops": [
+              [
+               0,
+               "#00000000"
+              ]
+             ],
+             "grow": 1
+            }
+           ]
+          },
+          {
+           "id": "hero-title",
+           "type": "text",
+           "field": "title",
+           "minSize": [
+            0,
+            50
+           ],
+           "maxSize": [
+            0,
+            56
+           ],
+           "look": {
+            "font": "fonts/CalSans-Regular.ttf",
+            "size": 32
+           }
+          },
+          {
+           "type": "gradient",
+           "stops": [
+            [
+             0,
+             "#00000000"
+            ]
+           ],
+           "minSize": [
+            0,
+            8
+           ],
+           "maxSize": [
+            0,
+            8
+           ]
+          },
+          {
+           "id": "hero-actions",
+           "type": "row",
+           "gap": 10,
+           "children": [
+            {
+             "id": "hero-play",
+             "type": "actions",
+             "items": [
+              {
+               "command": "play",
+               "label": "Jogar"
+              }
+             ],
+             "emphasis": "primary"
+            },
+            {
+             "id": "hero-menu",
+             "type": "actions",
+             "presentation": "iconButtons",
+             "items": [
+              "game-menu"
+             ]
+            },
+            {
+             "type": "gradient",
+             "stops": [
+              [
+               0,
+               "#00000000"
+              ]
+             ],
+             "grow": 1
+            }
+           ]
+          },
+          {
+           "type": "gradient",
+           "stops": [
+            [
+             0,
+             "#00000000"
+            ]
+           ],
+           "grow": 1
+          }
+         ]
+        },
+        {
+         "type": "column",
+         "children": [
+          {
+           "type": "gradient",
+           "stops": [
+            [
+             0,
+             "#00000000"
+            ]
+           ],
+           "grow": 1
+          },
+          {
+           "id": "hero-icon",
+           "type": "image",
+           "sources": [
+            "icon"
+           ],
+           "whenMissing": "hero-art",
+           "fit": "contain",
+           "radius": 14,
+           "opacity": 0.88,
+           "transition": 220,
+           "minSize": [
+            198,
+            198
+           ],
+           "maxSize": [
+            198,
+            198
+           ]
+          },
+          {
+           "type": "gradient",
+           "stops": [
+            [
+             0,
+             "#00000000"
+            ]
+           ],
+           "grow": 1
+          }
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          150,
+          0
+         ],
+         "maxSize": [
+          150,
+          0
+         ]
+        }
+       ]
+      },
+      {
+       "id": "library-header",
+       "type": "row",
+       "gap": 10,
+       "minSize": [
+        0,
+        48
+       ],
+       "maxSize": [
+        0,
+        48
+       ],
+       "children": [
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          40,
+          0
+         ],
+         "maxSize": [
+          40,
+          0
+         ]
+        },
+        {
+         "id": "library-label",
+         "type": "text",
+         "text": "Biblioteca"
+        },
+        {
+         "id": "library-count",
+         "type": "text",
+         "field": "gameCount"
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "grow": 1
+        },
+        {
+         "id": "sort",
+         "type": "actions",
+         "presentation": "dropdown",
+         "buttonIcon": "package:icons/dark/arrows-down-up.png",
+         "items": [
+          {
+           "command": "sort-title",
+           "label": "Nome"
+          },
+          {
+           "command": "sort-recent",
+           "label": "Jogados recentemente"
+          },
+          {
+           "command": "sort-playtime",
+           "label": "Tempo de jogo"
+          }
+         ]
+        },
+        {
+         "id": "card-size",
+         "type": "actions",
+         "presentation": "menu",
+         "buttonLabel": "Tamanho das capas",
+         "buttonIcon": "package:icons/dark/squares-four.png",
+         "items": [
+          {
+           "command": "card-size-small",
+           "label": "Pequeno"
+          },
+          {
+           "command": "card-size-medium",
+           "label": "Médio"
+          },
+          {
+           "command": "card-size-large",
+           "label": "Grande"
+          }
+         ]
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          40,
+          0
+         ],
+         "maxSize": [
+          40,
+          0
+         ]
+        }
+       ]
+      },
+      {
+       "id": "games-row",
+       "type": "row",
+       "grow": 3,
+       "children": [
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          28,
+          0
+         ],
+         "maxSize": [
+          28,
+          0
+         ]
+        },
+        {
+         "id": "games",
+         "type": "collection",
+         "view": "grid",
+         "grow": 1,
+         "cardSize": 192,
+         "artRadius": 14,
+         "rowFields": [
+          {
+           "field": "icon"
+          }
+         ],
+         "cardLook": {
+          "hoverFill": "#ffffff1a",
+          "selectedFill": "#fffffff2",
+          "ring": "#ff6b95",
+          "ringWidth": 3,
+          "glow": "#ff6b958c",
+          "padding": 4
+         }
+        },
+        {
+         "type": "gradient",
+         "stops": [
+          [
+           0,
+           "#00000000"
+          ]
+         ],
+         "minSize": [
+          28,
+          0
+         ],
+         "maxSize": [
+          28,
+          0
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ }
+}

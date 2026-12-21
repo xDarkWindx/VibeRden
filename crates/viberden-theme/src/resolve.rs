@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     Breakpoint, GraphPosition, LayoutNode, OverlayAnchor, OverlayBlock, OverlayOverride,
-    OverlayStyle, Patch, ThemeError, ThemeManifest, ThemeStyle, VariantBody,
+    OverlayStyle, Patch, SettingsSpec, ThemeError, ThemeManifest, ThemeStyle, VariantBody,
 };
 
 /// Concrete resolved UI layer ready for rendering.
@@ -22,6 +22,8 @@ pub struct ResolvedUi {
     pub native_menu_bar: bool,
     /// Whether the native window frame should be visible.
     pub native_frame: bool,
+    /// Settings-window layout, when the theme arranges it.
+    pub settings: Option<SettingsSpec>,
 }
 
 impl ResolvedUi {
@@ -121,6 +123,7 @@ pub fn resolve_ui(
         native_status_bar: ui.native_status_bar,
         native_menu_bar: ui.native_menu_bar,
         native_frame: ui.native_frame,
+        settings: ui.settings.clone(),
     })
 }
 

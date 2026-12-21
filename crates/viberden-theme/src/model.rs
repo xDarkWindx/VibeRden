@@ -67,6 +67,8 @@ pub struct UiLayer {
     pub native_menu_bar: bool,
     /// Whether the native window frame is shown (default `true`).
     pub native_frame: bool,
+    /// Optional settings-window layout (`settings`).
+    pub settings: Option<SettingsSpec>,
     /// Named layout variants.
     pub variants: Vec<NamedVariant>,
     /// Responsive viewport breakpoints.
@@ -253,6 +255,10 @@ pub struct ThemeStyle {
     pub background: Option<BackgroundImage>,
     /// Optional status chip color overrides.
     pub status_chips: BTreeMap<String, StatusChipColors>,
+    /// Optional package-relative `.qss` style sheet (`sheet`).
+    pub sheet: Option<String>,
+    /// Colors replacing `@name@` in the sheet (`sheetTokens`).
+    pub sheet_tokens: BTreeMap<String, Rgba>,
 }
 
 impl ThemeStyle {
@@ -320,6 +326,12 @@ impl ThemeStyle {
         }
         for (k, v) in &other.status_chips {
             self.status_chips.insert(k.clone(), *v);
+        }
+        if other.sheet.is_some() {
+            self.sheet.clone_from(&other.sheet);
+        }
+        for (k, v) in &other.sheet_tokens {
+            self.sheet_tokens.insert(k.clone(), *v);
         }
     }
 }
@@ -424,6 +436,123 @@ pub enum ActionEmphasis {
     Primary,
 }
 
+/// How an `actions` node shows its items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActionPresentation {
+    /// One labeled button per item.
+    #[default]
+    Buttons,
+    /// One button that opens a menu with the items.
+    Menu,
+    /// One icon-only button per item.
+    IconButtons,
+    /// One button showing the active item, which opens a menu with the items.
+    Dropdown,
+}
+
+/// Axis a `gradient` node runs along.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GradientDirection {
+    /// Left to right.
+    #[default]
+    Horizontal,
+    /// Top to bottom.
+    Vertical,
+}
+
+/// Fill of a `gradient` node; a single stop is a plain color and a transparent one is a spacer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GradientSpec {
+    /// `(position 0..=1, color)` in ascending order.
+    pub stops: Vec<(f32, Rgba)>,
+    /// Axis.
+    pub direction: GradientDirection,
+}
+
+/// One entry of `image.sources[]`, tried in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// File inside the theme package.
+    Package(String),
+    /// Box art of the selected game.
+    Cover,
+    /// Screenshot of the selected game.
+    Screenshot,
+    /// Transparent logo of the selected game.
+    Logo,
+    /// Icon of the selected game.
+    Icon,
+}
+
+/// Colors and ring of a card in a `grid`/`carousel` collection (`cardLook`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardLook {
+    /// Card fill at rest.
+    pub fill: Option<Rgba>,
+    /// Card fill under the pointer.
+    pub hover_fill: Option<Rgba>,
+    /// Card fill when selected.
+    pub selected_fill: Option<Rgba>,
+    /// Selection ring color.
+    pub ring: Option<Rgba>,
+    /// Selection ring width (`0..=8`).
+    pub ring_width: Option<u8>,
+    /// Glow color around the selected card.
+    pub glow: Option<Rgba>,
+    /// Space between the card edge and the art (`0..=32`).
+    pub padding: Option<u8>,
+}
+
+/// Label, subtitle and icon of one settings category.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsCategory {
+    /// Replaces the category name.
+    pub label: Option<String>,
+    /// Line below the page heading.
+    pub subtitle: Option<String>,
+    /// Package-relative icon.
+    pub icon: Option<String>,
+}
+
+/// Settings window arrangement (`ui.settings`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsSpec {
+    /// Covers the main window instead of floating over it.
+    pub cover: bool,
+    /// Sidebar width in points (`120..=480`).
+    pub sidebar_width: Option<u16>,
+    /// Sidebar title.
+    pub title: Option<String>,
+    /// Label of the button that returns to the library.
+    pub back_label: Option<String>,
+    /// Icon of the button that returns to the library.
+    pub back_icon: Option<String>,
+    /// Whether the sidebar has a search field.
+    pub search: bool,
+    /// Search placeholder.
+    pub search_placeholder: Option<String>,
+    /// Search icon.
+    pub search_icon: Option<String>,
+    /// Per-category texts and icons, keyed by [`SETTINGS_CATEGORY_IDS`].
+    pub categories: BTreeMap<String, SettingsCategory>,
+}
+
+/// Categories a theme can name. The first six are shared with Vibeden; `general` and `cpu` also
+/// stand in for `appearance` and `emulation`, so one package serves both emulators.
+pub const SETTINGS_CATEGORY_IDS: &[&str] = &[
+    "general",
+    "system",
+    "cpu",
+    "graphics",
+    "audio",
+    "controls",
+    "appearance",
+    "filesystem",
+    "library",
+    "emulation",
+    "logs",
+];
+
 /// Action button entry (`actions.items[]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionItem {
@@ -489,6 +618,10 @@ pub enum LayoutNodeKind {
 
 /// Layout tree node (`THEMES.md §2`).
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag mirrors one boolean key of the theme format"
+)]
 pub struct LayoutNode {
     /// Node kind.
     pub kind: LayoutNodeKind,
@@ -536,6 +669,48 @@ pub struct LayoutNode {
     pub view: Option<CollectionView>,
     /// Collection row fields (`collection`).
     pub row_fields: Vec<RowField>,
+    /// Whether dragging an empty spot of this node moves the window.
+    pub drag_window: bool,
+    /// Fill of a `gradient` node.
+    pub gradient: GradientSpec,
+    /// How `actions` shows its items.
+    pub presentation: ActionPresentation,
+    /// Label of a `menu`/`dropdown` button.
+    pub button_label: Option<String>,
+    /// Icon of a `menu`/`dropdown` button.
+    pub button_icon: Option<String>,
+    /// Sources of an `image`, tried in order.
+    pub sources: Vec<ImageSource>,
+    /// How an `image` fills its box.
+    pub fit: ImageFit,
+    /// Corner radius of an `image`.
+    pub radius: Option<u8>,
+    /// Opacity of an `image`, in percent.
+    pub opacity_percent: u8,
+    /// Cross-fade when an `image` changes, in milliseconds.
+    pub transition_ms: u16,
+    /// Shows this `image` only while the image node with this id has nothing to show.
+    pub when_missing: Option<String>,
+    /// Fixed text of a `text` node.
+    pub text: Option<String>,
+    /// Shown before a `text` value.
+    pub prefix: Option<String>,
+    /// Shown after a `text` value.
+    pub suffix: Option<String>,
+    /// Shown when a `text` field has no value.
+    pub fallback: Option<String>,
+    /// Icon inside a `search` node.
+    pub icon: Option<String>,
+    /// Placeholder of a `search` node.
+    pub placeholder: Option<String>,
+    /// Whether a `search` node shows its keyboard shortcut.
+    pub shortcut_hint: bool,
+    /// Card width in points (`collection`); `None` fits the available space.
+    pub card_size: Option<u16>,
+    /// Corner radius of the card art (`collection`).
+    pub art_radius: Option<u8>,
+    /// Card colors (`collection`).
+    pub card_look: CardLook,
     /// Child nodes.
     pub children: Vec<Self>,
 }
@@ -568,8 +743,48 @@ impl LayoutNode {
             setting_key: None,
             view: None,
             row_fields: Vec::new(),
+            drag_window: false,
+            gradient: GradientSpec {
+                stops: Vec::new(),
+                direction: GradientDirection::Horizontal,
+            },
+            presentation: ActionPresentation::Buttons,
+            button_label: None,
+            button_icon: None,
+            sources: Vec::new(),
+            fit: ImageFit::Contain,
+            radius: None,
+            opacity_percent: 100,
+            transition_ms: 0,
+            when_missing: None,
+            text: None,
+            prefix: None,
+            suffix: None,
+            fallback: None,
+            icon: None,
+            placeholder: None,
+            shortcut_hint: false,
+            card_size: None,
+            art_radius: None,
+            card_look: CardLook {
+                fill: None,
+                hover_fill: None,
+                selected_fill: None,
+                ring: None,
+                ring_width: None,
+                glow: None,
+                padding: None,
+            },
             children: Vec::new(),
         }
+    }
+
+    /// Whether any visible `actions` node in this subtree offers `command`.
+    #[must_use]
+    pub fn offers_command(&self, command: &str) -> bool {
+        self.visible
+            && (self.items.iter().any(|item| item.command == command)
+                || self.children.iter().any(|c| c.offers_command(command)))
     }
 
     /// Finds a node by `id` anywhere in this subtree.

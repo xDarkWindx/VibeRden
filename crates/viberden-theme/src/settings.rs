@@ -377,6 +377,76 @@ impl LibraryViewMode {
     }
 }
 
+/// Order of the games in views that let the player choose it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LibrarySort {
+    /// Alphabetical.
+    #[default]
+    Title,
+    /// Last played first.
+    Recent,
+    /// Longest played first.
+    PlayTime,
+}
+
+impl LibrarySort {
+    /// Canonical lowercase config token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Recent => "recent",
+            Self::PlayTime => "playtime",
+        }
+    }
+
+    /// Parses a config token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "title" => Some(Self::Title),
+            "recent" => Some(Self::Recent),
+            "playtime" => Some(Self::PlayTime),
+            _ => None,
+        }
+    }
+}
+
+/// Size of the cards in a themed grid, relative to what the theme asks for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CardSize {
+    /// Three quarters.
+    Small,
+    /// The theme's own size.
+    #[default]
+    Medium,
+    /// Five quarters.
+    Large,
+}
+
+impl CardSize {
+    /// Canonical lowercase config token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    /// Parses a config token.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "small" => Some(Self::Small),
+            "medium" => Some(Self::Medium),
+            "large" => Some(Self::Large),
+            _ => None,
+        }
+    }
+}
+
 /// Returns whether `layout` is valid for `platform`.
 ///
 /// - Switch 1 supports `auto`, `4gb`, `6gb`, `8gb` (rejects `12gb`).
@@ -470,6 +540,10 @@ pub struct GuiSettings {
     pub library_theme: String,
     /// Active library view mode.
     pub library_variant: LibraryViewMode,
+    /// Order of the games in a themed grid.
+    pub library_sort: LibrarySort,
+    /// Card size in a themed grid.
+    pub card_size: CardSize,
     /// Active overlay theme ID (default `"emuamp"`).
     pub overlay_theme: String,
     /// Active overlay palette/color choice ID (default `"phosphor"`).
@@ -530,6 +604,8 @@ impl Default for GuiSettings {
             ui_palette: String::from("phosphor"),
             library_theme: String::from("emuamp"),
             library_variant: LibraryViewMode::List,
+            library_sort: LibrarySort::Title,
+            card_size: CardSize::Medium,
             overlay_theme: String::from("emuamp"),
             overlay_palette: String::from("phosphor"),
             show_overlay: true,
@@ -780,6 +856,13 @@ impl GuiSettings {
         let _ = writeln!(out, "ui_palette={}", self.ui_palette);
         let _ = writeln!(out, "library_theme={}", self.library_theme);
         let _ = writeln!(out, "library_variant={}", self.library_variant.as_str());
+        // Older builds reject keys they do not know, so these appear only once the player changes them.
+        if self.library_sort != LibrarySort::default() {
+            let _ = writeln!(out, "library_sort={}", self.library_sort.as_str());
+        }
+        if self.card_size != CardSize::default() {
+            let _ = writeln!(out, "card_size={}", self.card_size.as_str());
+        }
         let _ = writeln!(out, "overlay_theme={}", self.overlay_theme);
         let _ = writeln!(out, "overlay_palette={}", self.overlay_palette);
         let _ = writeln!(out, "show_overlay={}", self.show_overlay);
@@ -895,6 +978,18 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
             cfg.library_variant = LibraryViewMode::parse(val).ok_or_else(|| SettingsError {
                 line,
                 message: format!("invalid library_variant `{val}`"),
+            })?;
+        }
+        "library_sort" => {
+            cfg.library_sort = LibrarySort::parse(val).ok_or_else(|| SettingsError {
+                line,
+                message: format!("invalid library_sort `{val}`"),
+            })?;
+        }
+        "card_size" => {
+            cfg.card_size = CardSize::parse(val).ok_or_else(|| SettingsError {
+                line,
+                message: format!("invalid card_size `{val}`"),
             })?;
         }
         "overlay_theme" => cfg.overlay_theme = require_nonempty(val, key, line)?,
@@ -1156,6 +1251,29 @@ mod tests {
         assert!(GuiSettings::from_kv_str("gamepad_slot=9\n").is_err());
         assert!(GuiSettings::from_kv_str("gamepad_layout=ps5\n").is_err());
         assert!(GuiSettings::from_kv_str("key_unknown=Z\n").is_err());
+    }
+
+    #[test]
+    fn library_sort_and_card_size_are_written_only_when_changed() {
+        let mut cfg = GuiSettings::default();
+        let kv = cfg.to_kv_string();
+        assert!(!kv.contains("library_sort") && !kv.contains("card_size"));
+
+        cfg.library_sort = LibrarySort::PlayTime;
+        cfg.card_size = CardSize::Large;
+        assert_eq!(GuiSettings::from_kv_str(&cfg.to_kv_string()).unwrap(), cfg);
+        for sort in [
+            LibrarySort::Title,
+            LibrarySort::Recent,
+            LibrarySort::PlayTime,
+        ] {
+            assert_eq!(LibrarySort::parse(sort.as_str()), Some(sort));
+        }
+        for size in [CardSize::Small, CardSize::Medium, CardSize::Large] {
+            assert_eq!(CardSize::parse(size.as_str()), Some(size));
+        }
+        assert!(GuiSettings::from_kv_str("library_sort=size\n").is_err());
+        assert!(GuiSettings::from_kv_str("card_size=huge\n").is_err());
     }
 
     #[test]

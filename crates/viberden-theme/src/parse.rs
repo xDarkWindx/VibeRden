@@ -5,11 +5,12 @@ use std::collections::BTreeSet;
 use crate::color::Rgba;
 use crate::json::{JsonValue, parse_json};
 use crate::model::{
-    ActionEmphasis, ActionItem, BackgroundImage, Breakpoint, CollectionView, Density, ImageFit,
-    LayoutNode, LayoutNodeKind, LibraryLayer, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, NamedVariant,
-    NineSliceFrame, NodeLook, OptionChoice, OptionGroup, Patch, PatchSet, RowField,
-    ShaderStateEntry, ShaderStateSpec, StatusChipColors, TextAlign, ThemeError, ThemeManifest,
-    ThemeStyle, TitleBarSpec, UiLayer, VariantBody, VisibleWhen,
+    ActionEmphasis, ActionItem, ActionPresentation, BackgroundImage, Breakpoint, CardLook,
+    CollectionView, Density, GradientDirection, ImageFit, ImageSource, LayoutNode, LayoutNodeKind,
+    LibraryLayer, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, NamedVariant, NineSliceFrame, NodeLook,
+    OptionChoice, OptionGroup, Patch, PatchSet, RowField, SETTINGS_CATEGORY_IDS, SettingsCategory,
+    SettingsSpec, ShaderStateEntry, ShaderStateSpec, StatusChipColors, TextAlign, ThemeError,
+    ThemeManifest, ThemeStyle, TitleBarSpec, UiLayer, VariantBody, VisibleWhen,
 };
 use crate::parse_overlay::parse_overlay_layer;
 use crate::path::{is_valid_id, parse_package_ref, validate_relative_path};
@@ -158,6 +159,7 @@ fn parse_ui_layer(val: &JsonValue, path: &str) -> Result<UiLayer, ThemeError> {
             "nativeStatusBar" => layer.native_status_bar = require_bool(v, &fp)?,
             "nativeMenuBar" => layer.native_menu_bar = require_bool(v, &fp)?,
             "nativeFrame" => layer.native_frame = require_bool(v, &fp)?,
+            "settings" => layer.settings = Some(parse_settings_spec(v, &fp)?),
             "variants" => layer.variants = parse_variants(v, true, &fp)?,
             "breakpoints" => layer.breakpoints = parse_breakpoints(v, &fp)?,
             "options" => layer.options = parse_options(v, true, &fp)?,
@@ -255,6 +257,8 @@ fn parse_style(val: &JsonValue, is_ui: bool, path: &str) -> Result<ThemeStyle, T
             "font" => s.font = Some(parse_font_value(v, &fp)?),
             "icons" => s.icons = parse_icons(v, &fp)?,
             "frame" => s.frame = Some(parse_nine_slice(v, &fp)?),
+            "sheet" => s.sheet = Some(parse_sheet_ref(v, &fp)?),
+            "sheetTokens" => s.sheet_tokens = parse_sheet_tokens(v, &fp)?,
             "widgetStyle" if is_ui => s.widget_style = Some(parse_widget_style(v, &fp)?),
             "iconSet" if is_ui => s.icon_set = Some(parse_icon_set(v, &fp)?),
             "fontAntialias" if is_ui => s.font_antialias = Some(require_bool(v, &fp)?),
@@ -392,11 +396,7 @@ fn parse_background(val: &JsonValue, path: &str) -> Result<BackgroundImage, Them
                 image = Some(rel.to_owned());
             }
             "fit" => {
-                fit = match require_str(v, &fp)? {
-                    "contain" => ImageFit::Contain,
-                    "cover" => ImageFit::Cover,
-                    other => return Err(ThemeError::new(fp, format!("unknown fit `{other}`"))),
-                };
+                fit = parse_fit(v, &fp)?;
             }
             _ => {
                 return Err(ThemeError::new(fp, format!("unknown background key `{k}`")));
@@ -830,17 +830,298 @@ fn parse_layout_node(
                     )?);
                 }
             }
-            // Accepted node-specific metadata keys from THEMES.md §2 that do not affect core layout structure.
-            "type" | "presentation" | "buttonLabel" | "buttonIcon" | "dragWindow" | "sources"
-            | "fit" | "align" | "effects" | "radius" | "opacity" | "transition" | "whenMissing"
-            | "format" | "count" | "glyphs" | "icon" | "prefix" | "suffix" | "fallback"
-            | "text" | "placeholder" | "shortcutHint" | "cardRows" | "cardSize" | "artRadius"
-            | "cardLook" | "focusAnchor" | "neighborScale" | "overlap" | "visibleNeighbors"
-            | "tilt" | "tiltStep" | "stops" | "direction" | "dither" => {}
-            _ => return Err(ThemeError::new(fp, format!("unknown node key `{k}`"))),
+            // Accepted node-specific metadata keys from THEMES.md §2 that no view reads yet.
+            "type" | "align" | "effects" | "format" | "count" | "glyphs" | "cardRows"
+            | "focusAnchor" | "neighborScale" | "overlap" | "visibleNeighbors" | "tilt"
+            | "tiltStep" | "dither" => {}
+            _ => parse_leaf_key(&mut node, k, v, fp)?,
         }
     }
+    if kind == LayoutNodeKind::Gradient && node.gradient.stops.is_empty() {
+        return Err(ThemeError::new(path, "gradient missing `stops`"));
+    }
+    if (node.button_label.is_some() || node.button_icon.is_some())
+        && !matches!(
+            node.presentation,
+            ActionPresentation::Menu | ActionPresentation::Dropdown
+        )
+    {
+        return Err(ThemeError::new(
+            path,
+            "`buttonLabel` and `buttonIcon` require presentation `menu` or `dropdown`",
+        ));
+    }
     Ok(node)
+}
+
+/// Reads the keys only leaf nodes have, so the container reader above stays short.
+fn parse_leaf_key(
+    node: &mut LayoutNode,
+    key: &str,
+    v: &JsonValue,
+    fp: String,
+) -> Result<(), ThemeError> {
+    match key {
+        "dragWindow" => node.drag_window = require_bool(v, &fp)?,
+        "stops" => node.gradient.stops = parse_gradient_stops(v, &fp)?,
+        "direction" => {
+            node.gradient.direction = match require_str(v, &fp)? {
+                "horizontal" => GradientDirection::Horizontal,
+                "vertical" => GradientDirection::Vertical,
+                other => return Err(ThemeError::new(fp, format!("unknown direction `{other}`"))),
+            };
+        }
+        "presentation" => {
+            node.presentation = match require_str(v, &fp)? {
+                "buttons" => ActionPresentation::Buttons,
+                "menu" => ActionPresentation::Menu,
+                "iconButtons" => ActionPresentation::IconButtons,
+                "dropdown" => ActionPresentation::Dropdown,
+                other => {
+                    return Err(ThemeError::new(
+                        fp,
+                        format!("unknown presentation `{other}`"),
+                    ));
+                }
+            };
+        }
+        "buttonLabel" => node.button_label = Some(require_str(v, &fp)?.to_owned()),
+        "buttonIcon" => node.button_icon = Some(parse_image_ref(v, &fp)?),
+        "sources" => node.sources = parse_image_sources(v, &fp)?,
+        "fit" => node.fit = parse_fit(v, &fp)?,
+        "radius" => node.radius = Some(parse_u8_range(v, 0, 64, &fp)?),
+        "opacity" => node.opacity_percent = parse_percent(v, &fp)?,
+        "transition" => node.transition_ms = parse_u16_range(v, 0, 1000, &fp)?,
+        "whenMissing" => {
+            let raw = require_str(v, &fp)?;
+            if !is_valid_id(raw) {
+                return Err(ThemeError::new(fp, format!("invalid node id `{raw}`")));
+            }
+            node.when_missing = Some(raw.to_owned());
+        }
+        "text" => node.text = Some(require_str(v, &fp)?.to_owned()),
+        "prefix" => node.prefix = Some(require_str(v, &fp)?.to_owned()),
+        "suffix" => node.suffix = Some(require_str(v, &fp)?.to_owned()),
+        "fallback" => node.fallback = Some(require_str(v, &fp)?.to_owned()),
+        "icon" => node.icon = Some(parse_image_ref(v, &fp)?),
+        "placeholder" => node.placeholder = Some(require_str(v, &fp)?.to_owned()),
+        "shortcutHint" => node.shortcut_hint = require_bool(v, &fp)?,
+        "cardSize" => {
+            node.card_size = if v.as_str() == Some("fit") {
+                None
+            } else {
+                Some(parse_u16_range(v, 32, 512, &fp)?)
+            };
+        }
+        "artRadius" => node.art_radius = Some(parse_u8_range(v, 0, 64, &fp)?),
+        "cardLook" => node.card_look = parse_card_look(v, &fp)?,
+        _ => return Err(ThemeError::new(fp, format!("unknown node key `{key}`"))),
+    }
+    Ok(())
+}
+
+fn parse_image_ref(val: &JsonValue, path: &str) -> Result<String, ThemeError> {
+    parse_package_ref(require_str(val, path)?)
+        .map(str::to_owned)
+        .map_err(|e| ThemeError::new(path, e.to_string()))
+}
+
+fn parse_fit(val: &JsonValue, path: &str) -> Result<ImageFit, ThemeError> {
+    match require_str(val, path)? {
+        "contain" => Ok(ImageFit::Contain),
+        "cover" => Ok(ImageFit::Cover),
+        other => Err(ThemeError::new(path, format!("unknown fit `{other}`"))),
+    }
+}
+
+/// Reads a `0..=1` number as a whole percentage.
+fn parse_percent(val: &JsonValue, path: &str) -> Result<u8, ThemeError> {
+    let n = val
+        .as_f64()
+        .filter(|n| (0.0..=1.0).contains(n))
+        .ok_or_else(|| ThemeError::new(path, "expected number in 0..=1"))?;
+    let percent = (0..=100u8)
+        .find(|p| f64::from(*p) + 0.5 > n * 100.0)
+        .unwrap_or(100);
+    Ok(percent)
+}
+
+fn parse_gradient_stops(val: &JsonValue, path: &str) -> Result<Vec<(f32, Rgba)>, ThemeError> {
+    let arr = val
+        .as_array()
+        .filter(|a| !a.is_empty() && a.len() <= 16)
+        .ok_or_else(|| ThemeError::new(path, "expected 1 to 16 stops [position, color]"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    let mut last = 0.0f32;
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = format!("{path}[{idx}]");
+        let pair = item.as_array().filter(|p| p.len() == 2);
+        let (Some(at), Some(color)) = (pair.and_then(|p| p.first()), pair.and_then(|p| p.get(1)))
+        else {
+            return Err(ThemeError::new(ip, "expected [position, color]"));
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "positions are screen fractions, f32 precision is ample"
+        )]
+        let at = at.as_f64().map_or(f32::NAN, |n| n as f32);
+        if !(last..=1.0).contains(&at) {
+            return Err(ThemeError::new(
+                ip,
+                "expected a position from 0 to 1, not below the previous stop",
+            ));
+        }
+        last = at;
+        out.push((at, parse_rgba(color, &ip)?));
+    }
+    Ok(out)
+}
+
+fn parse_image_sources(val: &JsonValue, path: &str) -> Result<Vec<ImageSource>, ThemeError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| ThemeError::new(path, "expected array of image sources"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let ip = format!("{path}[{idx}]");
+        out.push(match require_str(item, &ip)? {
+            "cover" => ImageSource::Cover,
+            "screenshot" => ImageSource::Screenshot,
+            "logo" => ImageSource::Logo,
+            "icon" => ImageSource::Icon,
+            _ => ImageSource::Package(parse_image_ref(item, &ip)?),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_card_look(val: &JsonValue, path: &str) -> Result<CardLook, ThemeError> {
+    let mut look = CardLook::default();
+    for (k, v) in require_object(val, path)? {
+        let fp = format!("{path}.{k}");
+        match k.as_str() {
+            "fill" => look.fill = Some(parse_rgba(v, &fp)?),
+            "hoverFill" => look.hover_fill = Some(parse_rgba(v, &fp)?),
+            "selectedFill" => look.selected_fill = Some(parse_rgba(v, &fp)?),
+            "ring" => look.ring = Some(parse_rgba(v, &fp)?),
+            "ringWidth" => look.ring_width = Some(parse_u8_range(v, 0, 8, &fp)?),
+            "glow" => look.glow = Some(parse_rgba(v, &fp)?),
+            "padding" => look.padding = Some(parse_u8_range(v, 0, 32, &fp)?),
+            _ => return Err(ThemeError::new(fp, format!("unknown cardLook key `{k}`"))),
+        }
+    }
+    Ok(look)
+}
+
+fn parse_sheet_ref(val: &JsonValue, path: &str) -> Result<String, ThemeError> {
+    let rel = parse_image_ref(val, path)?;
+    let is_qss = std::path::Path::new(&rel)
+        .extension()
+        .is_some_and(|ext| ext == "qss");
+    if !is_qss {
+        return Err(ThemeError::new(
+            path,
+            "expected package:<relative path>.qss",
+        ));
+    }
+    Ok(rel)
+}
+
+fn parse_sheet_tokens(
+    val: &JsonValue,
+    path: &str,
+) -> Result<std::collections::BTreeMap<String, Rgba>, ThemeError> {
+    let obj = require_object(val, path)?;
+    if obj.len() > 256 {
+        return Err(ThemeError::new(path, "at most 256 sheet tokens allowed"));
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (k, v) in obj {
+        let fp = format!("{path}.{k}");
+        let valid = (1..=64).contains(&k.len())
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        if !valid {
+            return Err(ThemeError::new(
+                fp,
+                "token names are 1 to 64 letters, digits or `-`",
+            ));
+        }
+        out.insert(k.clone(), parse_rgba(v, &fp)?);
+    }
+    Ok(out)
+}
+
+fn parse_settings_spec(val: &JsonValue, path: &str) -> Result<SettingsSpec, ThemeError> {
+    let mut spec = SettingsSpec::default();
+    for (k, v) in require_object(val, path)? {
+        let fp = format!("{path}.{k}");
+        match k.as_str() {
+            "cover" => spec.cover = require_bool(v, &fp)?,
+            "sidebarWidth" => spec.sidebar_width = Some(parse_u16_range(v, 120, 480, &fp)?),
+            "title" => spec.title = Some(require_str(v, &fp)?.to_owned()),
+            "back" => {
+                for (bk, bv) in require_object(v, &fp)? {
+                    let bp = format!("{fp}.{bk}");
+                    match bk.as_str() {
+                        "label" => spec.back_label = Some(require_str(bv, &bp)?.to_owned()),
+                        "icon" => spec.back_icon = Some(parse_image_ref(bv, &bp)?),
+                        _ => return Err(ThemeError::new(bp, format!("unknown back key `{bk}`"))),
+                    }
+                }
+                if spec.back_label.is_none() && spec.back_icon.is_none() {
+                    return Err(ThemeError::new(
+                        fp,
+                        "a back button needs a label or an icon",
+                    ));
+                }
+            }
+            "search" => {
+                spec.search = true;
+                for (sk, sv) in require_object(v, &fp)? {
+                    let sp = format!("{fp}.{sk}");
+                    match sk.as_str() {
+                        "placeholder" => {
+                            spec.search_placeholder = Some(require_str(sv, &sp)?.to_owned());
+                        }
+                        "icon" => spec.search_icon = Some(parse_image_ref(sv, &sp)?),
+                        _ => return Err(ThemeError::new(sp, format!("unknown search key `{sk}`"))),
+                    }
+                }
+            }
+            "categories" => {
+                for (id, cv) in require_object(v, &fp)? {
+                    let cp = format!("{fp}.{id}");
+                    if !SETTINGS_CATEGORY_IDS.contains(&id.as_str()) {
+                        return Err(ThemeError::new(
+                            cp,
+                            format!(
+                                "unknown category; accepted: {}",
+                                SETTINGS_CATEGORY_IDS.join(", ")
+                            ),
+                        ));
+                    }
+                    let mut cat = SettingsCategory::default();
+                    for (ck, item) in require_object(cv, &cp)? {
+                        let ip = format!("{cp}.{ck}");
+                        match ck.as_str() {
+                            "label" => cat.label = Some(require_str(item, &ip)?.to_owned()),
+                            "subtitle" => cat.subtitle = Some(require_str(item, &ip)?.to_owned()),
+                            "icon" => cat.icon = Some(parse_image_ref(item, &ip)?),
+                            _ => {
+                                return Err(ThemeError::new(
+                                    ip,
+                                    format!("unknown category key `{ck}`"),
+                                ));
+                            }
+                        }
+                    }
+                    spec.categories.insert(id.clone(), cat);
+                }
+            }
+            _ => return Err(ThemeError::new(fp, format!("unknown settings key `{k}`"))),
+        }
+    }
+    Ok(spec)
 }
 
 fn parse_patch(val: &JsonValue, path: &str) -> Result<Patch, ThemeError> {

@@ -1001,6 +1001,7 @@ fn resolve_active_layers_for(
             native_status_bar: true,
             native_menu_bar: true,
             native_frame: true,
+            settings: None,
         });
     let lib_res = lib_pkg
         .and_then(|p| resolve_library(&p.manifest, None, &lib_opts, viewport_w, viewport_h).ok())

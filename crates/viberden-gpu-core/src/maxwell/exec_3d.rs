@@ -218,6 +218,12 @@ pub struct Maxwell3dDrawSnapshot {
     pub blend_color_bits: [u32; 4],
     /// `VertexB` (`SP[1]`) shader program binding.
     pub vertex_program: Maxwell3dShaderProgramSnapshot,
+    /// `TessControl` (`SP[2]`) optional shader program binding.
+    pub tcs_program: Maxwell3dShaderProgramSnapshot,
+    /// `TessEval` (`SP[3]`) optional shader program binding.
+    pub tes_program: Maxwell3dShaderProgramSnapshot,
+    /// `Geometry` (`SP[4]`) optional shader program binding.
+    pub gs_program: Maxwell3dShaderProgramSnapshot,
     /// Fragment/Pixel (`SP[5]`) shader program binding.
     pub fragment_program: Maxwell3dShaderProgramSnapshot,
     /// Bound per-stage constant buffer slots (`[stage][0..18]`).
@@ -303,6 +309,12 @@ pub struct Maxwell3dDrawSnapshot {
 }
 
 impl Maxwell3dDrawSnapshot {
+    /// Returns `true` when any optional graphics stage (`TCS`, `TES`, or `GS`) is enabled.
+    #[must_use]
+    pub const fn has_optional_shader_stages(&self) -> bool {
+        self.tcs_program.enabled || self.tes_program.enabled || self.gs_program.enabled
+    }
+
     /// Returns the 64-word (`256`-byte) inline root table for constant buffer `bank` (`24..=31`),
     /// if this draw originated from Ampere 3D (`0xC797`) and `bank` is in `24..=31`.
     #[must_use]
@@ -513,13 +525,14 @@ fn build_draw_snapshot_common(
     vertex_first: u32,
     vertex_count: u32,
 ) -> Result<Maxwell3dDrawSnapshot, GpuExecError> {
-    if state.shader_offsets[0].is_some()
-        || state.shader_offsets[2].is_some()
-        || state.shader_offsets[3].is_some()
-        || state.shader_offsets[4].is_some()
-    {
+    let vertex_a_enabled = if state.is_ampere_shader {
+        state.ampere_shader_addresses[0].is_some()
+    } else {
+        state.shader_offsets[0].is_some()
+    };
+    if vertex_a_enabled {
         return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_optional_shader_stages",
+            op: "maxwell3d_vertex_a_shader_stage",
         });
     }
     if (state.user_clip_enable & state.user_clip_op) != 0 {
@@ -533,17 +546,26 @@ fn build_draw_snapshot_common(
                 op: "maxwell3d_msaa_mode_reserved",
             }
         })?;
-    let (vertex_program, fragment_program) = if state.is_ampere_shader {
-        (
-            resolve_ampere_shader_program(state.ampere_shader_addresses[1]),
-            resolve_ampere_shader_program(state.ampere_shader_addresses[5]),
-        )
-    } else {
-        (
-            resolve_shader_program(state.program_region, state.shader_offsets[1])?,
-            resolve_shader_program(state.program_region, state.shader_offsets[5])?,
-        )
-    };
+    let (vertex_program, tcs_program, tes_program, gs_program, fragment_program) =
+        if state.is_ampere_shader {
+            (
+                resolve_ampere_shader_program(state.ampere_shader_addresses[1]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[2]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[3]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[4]),
+                resolve_ampere_shader_program(state.ampere_shader_addresses[5]),
+            )
+        } else {
+            let [tcs, tes, gs] =
+                resolve_optional_stage_programs(state.program_region, &state.shader_offsets)?;
+            (
+                resolve_shader_program(state.program_region, state.shader_offsets[1])?,
+                tcs,
+                tes,
+                gs,
+                resolve_shader_program(state.program_region, state.shader_offsets[5])?,
+            )
+        };
     let rt0 = state.render_target_slots.first().copied().flatten();
     let viewport = Maxwell3dViewportSnapshot {
         scale: [
@@ -584,6 +606,9 @@ fn build_draw_snapshot_common(
         blend_states: state.blend_states,
         blend_color_bits: state.blend_color_bits,
         vertex_program,
+        tcs_program,
+        tes_program,
+        gs_program,
         fragment_program,
         const_buffers: state.const_buffers,
         tic_pool: state.tic_pool,
@@ -2214,20 +2239,26 @@ mod tests {
         assert_eq!(run_draw(&mut bus, None, false).unwrap(), 1);
         assert_eq!(run_draw(&mut bus, None, true).unwrap(), 1);
 
-        // Active VertexA (slot 0), TCS (slot 2), TES (slot 3), or GS (slot 4) fails closed in
-        // BOTH DrawArrays and DrawIndexed (#297 [B3], #298 [B3]).
+        // Active VertexA (slot 0) still fails closed; TCS (slot 2), TES (slot 3), and GS (slot 4)
+        // propagate into `Maxwell3dDrawSnapshot` for downstream Vulkan execution.
+        for indexed in [false, true] {
+            assert_eq!(
+                run_draw(&mut bus, Some(maxwell3d_reg::PIPELINES_BASE), indexed),
+                Err(GpuExecError::UnsupportedOp {
+                    op: "maxwell3d_vertex_a_shader_stage",
+                }),
+                "VertexA indexed={indexed}"
+            );
+        }
         for opt_reg in [
-            maxwell3d_reg::PIPELINES_BASE,
             maxwell3d_reg::PIPELINE_TCS_BASE,
             maxwell3d_reg::PIPELINE_TES_BASE,
             maxwell3d_reg::PIPELINE_GS_BASE,
         ] {
             for indexed in [false, true] {
                 assert_eq!(
-                    run_draw(&mut bus, Some(opt_reg), indexed),
-                    Err(GpuExecError::UnsupportedOp {
-                        op: "maxwell3d_optional_shader_stages",
-                    }),
+                    run_draw(&mut bus, Some(opt_reg), indexed).unwrap(),
+                    1,
                     "stage reg 0x{opt_reg:04x} indexed={indexed}"
                 );
             }

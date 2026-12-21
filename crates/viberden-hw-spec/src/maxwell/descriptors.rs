@@ -549,10 +549,19 @@ impl TicDescriptor {
         bits_u32::<0, 7>(words[0]) == 0
     }
 
+    /// Extracts the raw 48-bit GPU virtual base address (`w2[0..16) << 32 | w1`) from an 8-word
+    /// TIC entry without validating enum bitfields.
+    #[must_use]
+    pub const fn raw_address(words: &[u32; 8]) -> GpuVAddr {
+        GpuVAddr::new(
+            ((bits_u32::<0, 16>(words[2]) as u64) << 32).wrapping_add(words[1] as u64),
+        )
+    }
+
     /// Decodes an 8-word (32-byte) Maxwell TIC entry, failing closed on any reserved enum or
     /// 32-bit buffer width overflow.
     pub fn decode(words: [u32; 8]) -> Result<Self, MaxwellSpecError> {
-        let [w0, w1, w2, w3, w4, w5, _w6, w7] = words;
+        let [w0, _w1, w2, w3, w4, w5, _w6, w7] = words;
         let format = TextureFormat::from_raw(bits_u32::<0, 7>(w0))?;
         let component_types = [
             ComponentType::try_from_u32(bits_u32::<7, 3>(w0))?,
@@ -566,8 +575,7 @@ impl TicDescriptor {
             SwizzleSource::try_from_u32(bits_u32::<25, 3>(w0))?,
             SwizzleSource::try_from_u32(bits_u32::<28, 3>(w0))?,
         ];
-        let address =
-            GpuVAddr::new((u64::from(bits_u32::<0, 16>(w2)) << 32).wrapping_add(u64::from(w1)));
+        let address = Self::raw_address(&words);
         let header_version = TicHeaderVersion::try_from_u32(bits_u32::<21, 3>(w2))?;
         let texture_type = TextureType::try_from_u32(bits_u32::<23, 4>(w4))?;
 
@@ -894,6 +902,13 @@ mod tests {
         assert!(TicDescriptor::is_null_header(&[0x0002_4900, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
         assert!(TicDescriptor::is_null_header(&[0; 8]));
         assert!(!TicDescriptor::is_null_header(&[0x0002_4908, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
+        // Poison-filled descriptor slot (e.g. 0x7fbfffff) fails decode but raw_address extracts 48-bit VA.
+        let poison = [0x7FBF_FFFFu32; 8];
+        assert!(TicDescriptor::decode(poison).is_err());
+        assert_eq!(
+            TicDescriptor::raw_address(&poison),
+            GpuVAddr::new(0x0000_FFFF_7FBF_FFFF)
+        );
     }
 
     #[test]

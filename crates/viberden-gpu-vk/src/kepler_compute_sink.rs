@@ -1133,14 +1133,23 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             reqs.push(make_null_compute_storage_image(img)?);
             continue;
         }
-        let tic = TicDescriptor::decode(tic_words).map_err(|spec_err| {
-            if let Some(slot) = last_err.as_deref_mut() {
-                *slot = Some(format!(
-                    "kepler_compute_invalid_tic_descriptor (storage_image): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+        let tic = match TicDescriptor::decode(tic_words) {
+            Ok(t) => t,
+            Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+                reqs.push(make_null_compute_storage_image(img)?);
+                continue;
+            }
+            Err(spec_err) => {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format!(
+                        "kepler_compute_invalid_tic_descriptor (storage_image): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                    ));
+                }
+                return Err(GpuExecError::InvalidSurface(
+                    "kepler_compute_invalid_tic_descriptor",
                 ));
             }
-            GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor")
-        })?;
+        };
         if tic_format_info(tic.format).is_none_or(|i| i.is_compressed) {
             if let Some(slot) = last_err.as_deref_mut() {
                 *slot = Some(format!(
@@ -1663,14 +1672,26 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
             continue;
         }
-        let tic = TicDescriptor::decode(tic_words).map_err(|spec_err| {
-            if let Some(slot) = last_err.as_deref_mut() {
-                *slot = Some(format!(
-                    "kepler_compute_invalid_tic_descriptor (sampled_texture): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+        let tic = match TicDescriptor::decode(tic_words) {
+            Ok(t) => t,
+            Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
+                if let Some(c) = null_tex_counter.as_deref_mut() {
+                    *c = c.saturating_add(1);
+                }
+                reqs.push(make_null_compute_texture(tex.binding, tex.target, sampler));
+                continue;
+            }
+            Err(spec_err) => {
+                if let Some(slot) = last_err.as_deref_mut() {
+                    *slot = Some(format!(
+                        "kepler_compute_invalid_tic_descriptor (sampled_texture): {spec_err:?} tic_index={tic_index} words={tic_words:08x?}"
+                    ));
+                }
+                return Err(GpuExecError::InvalidSurface(
+                    "kepler_compute_invalid_tic_descriptor",
                 ));
             }
-            GpuExecError::InvalidSurface("kepler_compute_invalid_tic_descriptor")
-        })?;
+        };
         if (!tex.query_only && tic.address.get() == 0)
             || tic.width == 0
             || tic.height == 0

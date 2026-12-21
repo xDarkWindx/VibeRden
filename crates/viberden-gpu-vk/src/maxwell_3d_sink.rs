@@ -5305,6 +5305,7 @@ impl DescriptorPoolCache {
         cur_global: u64,
         dirty_ssbos: &DirtySsboIndex,
         bus: &mut dyn GpuMemoryBus,
+        last_vk_error: Option<&mut Option<String>>,
     ) -> Result<
         Option<(
             &mut CachedTicSlot,
@@ -5408,23 +5409,40 @@ impl DescriptorPoolCache {
             let slot_val = if TicDescriptor::is_null_header(&words) {
                 CachedTicSlot::Null
             } else {
-                let tic = TicDescriptor::decode(words)
-                    .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
-                if tic.width == 0
-                    || tic.height == 0
-                    || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
-                {
-                    CachedTicSlot::Null
-                } else {
-                    let footprint = compute_tic_cache_footprint(&tic);
-                    CachedTicSlot::Decoded {
-                        header_words: words,
-                        tic: Box::new(tic),
-                        footprint,
-                        phys_ranges: None,
-                        first_phys: None,
-                        fast_static: None,
-                        fast_resident: None,
+                match TicDescriptor::decode(words) {
+                    Ok(tic) => {
+                        if tic.width == 0
+                            || tic.height == 0
+                            || (tic.texture_type == TextureType::Texture3D && tic.depth == 0)
+                        {
+                            CachedTicSlot::Null
+                        } else {
+                            let footprint = compute_tic_cache_footprint(&tic);
+                            CachedTicSlot::Decoded {
+                                header_words: words,
+                                tic: Box::new(tic),
+                                footprint,
+                                phys_ranges: None,
+                                first_phys: None,
+                                fast_static: None,
+                                fast_resident: None,
+                            }
+                        }
+                    }
+                    Err(e) if tic_raw_address_is_unmapped(&words, bus) => {
+                        let _ = e;
+                        CachedTicSlot::Null
+                    }
+                    Err(e) => {
+                        if let Some(slot) = last_vk_error {
+                            *slot = Some(format!(
+                                "id={header_id} pool=0x{:x} err={e} words=[0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x}]",
+                                pool.address.get(),
+                                words[0], words[1], words[2], words[3],
+                                words[4], words[5], words[6], words[7],
+                            ));
+                        }
+                        return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_tic"));
                     }
                 }
             };
@@ -5438,6 +5456,22 @@ impl DescriptorPoolCache {
             .as_mut()
             .map(|s| (s, reg_info, page_stamp, (GpuVAddr::new(desc_va), words))))
     }
+}
+
+/// Returns `true` when an undecodable TIC descriptor has a null or unmapped raw GPU VA.
+///
+/// Games may leave unused descriptor pool slots filled with sentinel/poison words (e.g.
+/// `0x7fbfffff`) when a statically-declared sampler is only accessed on untaken shader branches.
+/// Matching Tegra Maxwell hardware (`Vibeden` `IsValidEntry`), unmapped/zero-address TIC slots
+/// bind as a null view (`0`) instead of aborting the draw, while mapped descriptors with invalid
+/// fields still fail closed.
+pub(crate) fn tic_raw_address_is_unmapped(words: &[u32; 8], bus: &mut dyn GpuMemoryBus) -> bool {
+    let addr = TicDescriptor::raw_address(words);
+    if addr.get() == 0 {
+        return true;
+    }
+    let mut probe = [0u8; 1];
+    bus.read_gpu(addr, &mut probe).is_err()
 }
 
 #[expect(
@@ -5955,7 +5989,14 @@ fn fetch_maxwell_textures_2d_inner_diag(
                 dirty_ssbos_arc.as_deref(),
             )
             && let Some((tic_slot, tic_reg_info, tic_page_stamp, tic_desc_entry)) =
-                pc.get_tic_slot_mut(header_pool, header_id, cur_g, dirty_ssbos_ref, bus)?
+                pc.get_tic_slot_mut(
+                    header_pool,
+                    header_id,
+                    cur_g,
+                    dirty_ssbos_ref,
+                    bus,
+                    last_vk_error.as_deref_mut(),
+                )?
         {
             if let Some(we) = out_watched_epochs.as_deref_mut() {
                 we.push_region(tic_reg_info);
@@ -7145,8 +7186,28 @@ fn resolve_tic_texture(
             stage, slot, target, sampler,
         )));
     }
-    let tic = TicDescriptor::decode(header_words)
-        .map_err(|_| GpuExecError::InvalidSurface("maxwell3d_invalid_tic"))?;
+    let tic = match TicDescriptor::decode(header_words) {
+        Ok(t) => t,
+        Err(_) if tic_raw_address_is_unmapped(&header_words, bus) => {
+            if let Some(c) = null_tex_counter {
+                c.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(Some(make_null_decoded_texture_2d(
+                stage, slot, target, sampler,
+            )));
+        }
+        Err(e) => {
+            if let Some(slot) = last_vk_error {
+                *slot = Some(format!(
+                    "id={header_id} pool=0x{:x} err={e} words=[0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x},0x{:08x}]",
+                    header_pool.address.get(),
+                    header_words[0], header_words[1], header_words[2], header_words[3],
+                    header_words[4], header_words[5], header_words[6], header_words[7],
+                ));
+            }
+            return Err(GpuExecError::InvalidSurface("maxwell3d_invalid_tic"));
+        }
+    };
     if (!query_only && tic.address.get() == 0)
         || tic.width == 0
         || tic.height == 0

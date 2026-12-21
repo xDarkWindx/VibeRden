@@ -3889,6 +3889,7 @@ fn format_gpu_exec_error_label(
             tag @ ("maxwell3d_vk_backend_error"
             | "maxwell3d_vs_translate_failed"
             | "maxwell3d_fs_translate_failed"
+            | "maxwell3d_invalid_tic"
             | "vk_worker_async_error"),
         ) => {
             if let Some(detail) = vk_3d_error {

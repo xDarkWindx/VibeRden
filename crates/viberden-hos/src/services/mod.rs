@@ -155,8 +155,9 @@ pub use hid::{
 };
 pub use hwopus::{
     HWOPUS_BUFFER_TOO_SMALL, HWOPUS_DECODER_COMMANDS, HWOPUS_INPUT_DATA_TOO_SMALL,
-    HWOPUS_INVALID_CHANNEL_COUNT, HWOPUS_INVALID_SAMPLE_RATE, HWOPUS_MANAGER_COMMANDS,
-    HardwareOpusDecoder, HardwareOpusDecoderManager, HwOpusState, OPUS_DEFAULT_FRAME_SAMPLES_48KHZ,
+    HWOPUS_INVALID_CHANNEL_COUNT, HWOPUS_INVALID_DATA, HWOPUS_INVALID_SAMPLE_RATE,
+    HWOPUS_MANAGER_COMMANDS, HardwareOpusDecoder, HardwareOpusDecoderManager, HwOpusBackend,
+    HwOpusDecoderInstance, HwOpusDiagnostics, HwOpusState, OPUS_DEFAULT_FRAME_SAMPLES_48KHZ,
     OPUS_MULTI_STREAM_PARAMETERS_EX_SIZE, OPUS_MULTI_STREAM_PARAMETERS_SIZE,
     OPUS_PACKET_HEADER_SIZE, OPUS_PARAMETERS_EX_SIZE, OPUS_PARAMETERS_SIZE, OPUS_STREAM_COUNT_MAX,
     compute_multi_stream_work_buffer_size, compute_work_buffer_size,
@@ -344,6 +345,8 @@ pub struct ServiceDiagnostics {
     pub ssl_offline_rejections: u64,
     /// `IAudioOut` buffers released immediately without real-time PCM consumption pacing.
     pub audout_instant_releases: u64,
+    /// `hwopus` hardware Opus decoder counters (real vs silence fallback).
+    pub hwopus: HwOpusDiagnostics,
 }
 
 impl ServiceDiagnostics {
@@ -526,6 +529,12 @@ impl ServiceSet {
         Arc::clone(&self.audio_state)
     }
 
+    /// Returns a shared handle to the per-session [`HwOpusState`].
+    #[must_use]
+    pub fn hwopus_state(&self) -> Arc<Mutex<HwOpusState>> {
+        Arc::clone(&self.hwopus_state)
+    }
+
     /// Returns a shared handle to the per-session [`BsdState`].
     #[must_use]
     pub fn bsd_state(&self) -> Arc<Mutex<BsdState>> {
@@ -638,6 +647,10 @@ impl ServiceSet {
             .audio_state
             .lock()
             .map_or(0, |g| g.audout_instant_releases());
+        let hwopus = self
+            .hwopus_state
+            .lock()
+            .map_or_else(|_| HwOpusDiagnostics::default(), |g| g.diagnostics());
         ServiceDiagnostics {
             bsd_offline_rejections,
             bsd_infinite_timeout_immediate_returns,
@@ -647,6 +660,7 @@ impl ServiceSet {
             nsd_offline_rejections,
             ssl_offline_rejections,
             audout_instant_releases,
+            hwopus,
         }
     }
 
@@ -2437,6 +2451,7 @@ mod tests {
                 nsd_offline_rejections: 0,
                 ssl_offline_rejections: 0,
                 audout_instant_releases: 1,
+                hwopus: HwOpusDiagnostics::default(),
             }
         );
         assert_eq!(snap.total_offline_network_rejections(), 4);

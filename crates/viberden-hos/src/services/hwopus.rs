@@ -3,8 +3,10 @@
 //! Reference: `Vibeden/src/core/hle/service/audio/hardware_opus_decoder_manager.cpp`,
 //! `hardware_opus_decoder.cpp`, `errors.h`, and `audio_core/opus/{decoder_manager.cpp, decoder.cpp, parameters.h}`.
 //! Provides pure-Rust validated work-buffer sizing, big-endian `OpusPacketHeader` framing
-//! validation, and clean zero-PCM silence fallback with a diagnostic counter.
+//! validation, pluggable real Opus decoding via [`HwOpusBackend`], and clean zero-PCM silence
+//! fallback when built without an Opus backend.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +30,58 @@ pub const HWOPUS_INPUT_DATA_TOO_SMALL: ResultCode = hwopus_err(8);
 pub const HWOPUS_INVALID_SAMPLE_RATE: ResultCode = hwopus_err(1001);
 /// Horizon OS `hwopus` result code: invalid channel count (`module = 111, desc = 1002`).
 pub const HWOPUS_INVALID_CHANNEL_COUNT: ResultCode = hwopus_err(1002);
+/// Horizon OS `hwopus` result code: corrupted/invalid Opus packet (`module = 111, desc = 1005`).
+pub const HWOPUS_INVALID_DATA: ResultCode = hwopus_err(1005);
+
+/// Maximum RFC 6716 Opus packet duration in 48 kHz frames (`120 ms`).
+const OPUS_MAX_PACKET_FRAMES_48KHZ: usize = 5_760;
+
+/// Stateful Opus decoder instance owned by a single `IHardwareOpusDecoder` session.
+pub trait HwOpusDecoderInstance: Send + fmt::Debug {
+    /// Decodes one raw RFC 6716 Opus packet into interleaved signed 16-bit PCM in `out_pcm`,
+    /// returning the number of decoded frames per channel.
+    fn decode_i16(
+        &mut self,
+        packet: &[u8],
+        reset: bool,
+        out_pcm: &mut [i16],
+    ) -> Result<u32, ResultCode>;
+}
+
+/// Session-level host Opus decoding backend (Layer 2 bridge injected by the CLI/runtime).
+pub trait HwOpusBackend: Send + Sync + fmt::Debug {
+    /// Opens a single-stream (1 or 2 channel) Opus decoder.
+    fn open_single(
+        &self,
+        sample_rate: u32,
+        channel_count: u32,
+    ) -> Result<Box<dyn HwOpusDecoderInstance>, ResultCode>;
+
+    /// Opens a multi-stream Opus decoder using the caller channel mapping (`len >= channel_count`).
+    fn open_multi(
+        &self,
+        sample_rate: u32,
+        channel_count: u32,
+        total_streams: u32,
+        stereo_streams: u32,
+        mapping: &[u8],
+    ) -> Result<Box<dyn HwOpusDecoderInstance>, ResultCode>;
+}
+
+/// Point-in-time snapshot of `hwopus` session telemetry.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HwOpusDiagnostics {
+    /// Number of decoder sessions opened.
+    pub decoders_opened: u64,
+    /// Number of packets processed (real + silence fallback).
+    pub packets_decoded: u64,
+    /// Number of PCM frames decoded by a real [`HwOpusBackend`].
+    pub real_frames_decoded: u64,
+    /// Number of silence PCM frames emitted when no backend was attached.
+    pub silence_frames_emitted: u64,
+    /// Number of packets rejected by the backend decoder.
+    pub decode_errors: u64,
+}
 
 /// Maximum multi-stream Opus channel/stream count (`255`).
 pub const OPUS_STREAM_COUNT_MAX: u32 = 255;
@@ -44,15 +98,21 @@ pub const OPUS_PACKET_HEADER_SIZE: usize = 0x8;
 /// Default 20ms frame sample count at 48 kHz (`960`).
 pub const OPUS_DEFAULT_FRAME_SAMPLES_48KHZ: u32 = 960;
 
-/// Shared per-session `hwopus` diagnostic state.
+/// Shared per-session `hwopus` diagnostic and backend state.
 #[derive(Debug, Default)]
 pub struct HwOpusState {
     /// Number of decoder sessions opened.
     pub decoders_opened: u64,
-    /// Number of packets decoded (silence fallback).
+    /// Number of packets decoded (real + silence fallback).
     pub packets_decoded: Arc<AtomicU64>,
-    /// Number of silence PCM frames emitted.
+    /// Number of PCM frames decoded by a real [`HwOpusBackend`].
+    pub real_frames_decoded: Arc<AtomicU64>,
+    /// Number of silence PCM frames emitted (when no backend is attached).
     pub silence_frames_emitted: Arc<AtomicU64>,
+    /// Number of packet decode failures reported by the backend.
+    pub decode_errors: Arc<AtomicU64>,
+    /// Optional real Opus decoder backend (e.g., FFmpeg `ff_opus_decoder`).
+    backend: Option<Arc<dyn HwOpusBackend>>,
 }
 
 impl HwOpusState {
@@ -60,6 +120,29 @@ impl HwOpusState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attaches a real Opus decoding backend for all subsequently opened decoders.
+    pub fn set_backend(&mut self, backend: Arc<dyn HwOpusBackend>) {
+        self.backend = Some(backend);
+    }
+
+    /// Returns whether a real Opus decoding backend is attached.
+    #[must_use]
+    pub fn has_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// Captures a point-in-time [`HwOpusDiagnostics`] snapshot.
+    #[must_use]
+    pub fn diagnostics(&self) -> HwOpusDiagnostics {
+        HwOpusDiagnostics {
+            decoders_opened: self.decoders_opened,
+            packets_decoded: self.packets_decoded.load(Ordering::Relaxed),
+            real_frames_decoded: self.real_frames_decoded.load(Ordering::Relaxed),
+            silence_frames_emitted: self.silence_frames_emitted.load(Ordering::Relaxed),
+            decode_errors: self.decode_errors.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -122,7 +205,7 @@ pub const HWOPUS_DECODER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 0,
         name: "DecodeInterleavedOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 1,
@@ -132,7 +215,7 @@ pub const HWOPUS_DECODER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 2,
         name: "DecodeInterleavedForMultiStreamOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 3,
@@ -142,32 +225,32 @@ pub const HWOPUS_DECODER_COMMANDS: &[ServiceCmdMeta] = &[
     ServiceCmdMeta {
         cmd_id: 4,
         name: "DecodeInterleavedWithPerfOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 5,
         name: "DecodeInterleavedForMultiStreamWithPerfOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 6,
         name: "DecodeInterleavedWithPerfAndResetOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 7,
         name: "DecodeInterleavedForMultiStreamWithPerfAndResetOld",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 8,
         name: "DecodeInterleaved",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
     ServiceCmdMeta {
         cmd_id: 9,
         name: "DecodeInterleavedForMultiStream",
-        status: ServiceCmdStatus::StubOk,
+        status: ServiceCmdStatus::Implemented,
     },
 ];
 
@@ -309,24 +392,42 @@ impl HardwareOpusDecoderManager {
         if let Err(rc) = compute_work_buffer_size(sample_rate, channel_count, use_large) {
             return IpcResponse::err(rc);
         }
-        let Ok(mut guard) = self.state.lock() else {
+        let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        let backend = guard.backend.clone();
         let packets_decoded = Arc::clone(&guard.packets_decoded);
+        let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
         let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
+        let decode_errors = Arc::clone(&guard.decode_errors);
         drop(guard);
+
+        let decoder = match backend {
+            Some(b) => match b.open_single(sample_rate, channel_count) {
+                Ok(dec) => Some(dec),
+                Err(rc) => return IpcResponse::err(rc),
+            },
+            None => None,
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        }
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::Interface(Box::new(HardwareOpusDecoder::new(
-                sample_rate,
-                channel_count,
-                packets_decoded,
-                silence_frames_emitted,
-            )))],
+            out_objects: vec![OutObject::Interface(Box::new(
+                HardwareOpusDecoder::with_backend(
+                    sample_rate,
+                    channel_count,
+                    packets_decoded,
+                    real_frames_decoded,
+                    silence_frames_emitted,
+                    decode_errors,
+                    decoder,
+                ),
+            ))],
             always_move_handles: false,
         }
     }
@@ -365,24 +466,56 @@ impl HardwareOpusDecoderManager {
         ) {
             return IpcResponse::err(rc);
         }
-        let Ok(mut guard) = self.state.lock() else {
+        let map_off = if is_ex { 0x18_usize } else { 0x10_usize };
+        let ch_usize = usize::try_from(channel_count).unwrap_or(0);
+        let Some(map_end) = map_off.checked_add(ch_usize) else {
+            return IpcResponse::err(HWOPUS_INVALID_CHANNEL_COUNT);
+        };
+        let Some(mapping) = params.get(map_off..map_end) else {
+            return IpcResponse::err(ResultCode::CMIF_INVALID_IN_RAW_SIZE);
+        };
+        let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
         };
-        guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        let backend = guard.backend.clone();
         let packets_decoded = Arc::clone(&guard.packets_decoded);
+        let real_frames_decoded = Arc::clone(&guard.real_frames_decoded);
         let silence_frames_emitted = Arc::clone(&guard.silence_frames_emitted);
+        let decode_errors = Arc::clone(&guard.decode_errors);
         drop(guard);
+
+        let decoder = match backend {
+            Some(b) => match b.open_multi(
+                sample_rate,
+                channel_count,
+                total_streams,
+                stereo_streams,
+                mapping,
+            ) {
+                Ok(dec) => Some(dec),
+                Err(rc) => return IpcResponse::err(rc),
+            },
+            None => None,
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.decoders_opened = guard.decoders_opened.saturating_add(1);
+        }
         IpcResponse {
             result: ResultCode::SUCCESS,
             raw_out: Vec::new(),
             out_buffers_b: Vec::new(),
             out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::Interface(Box::new(HardwareOpusDecoder::new(
-                sample_rate,
-                channel_count,
-                packets_decoded,
-                silence_frames_emitted,
-            )))],
+            out_objects: vec![OutObject::Interface(Box::new(
+                HardwareOpusDecoder::with_backend(
+                    sample_rate,
+                    channel_count,
+                    packets_decoded,
+                    real_frames_decoded,
+                    silence_frames_emitted,
+                    decode_errors,
+                    decoder,
+                ),
+            ))],
             always_move_handles: false,
         }
     }
@@ -483,29 +616,59 @@ impl ServiceHandler for HardwareOpusDecoderManager {
     }
 }
 
-/// Horizon OS `nn::codec::detail::IHardwareOpusDecoder` silence-fallback decoder.
+/// Horizon OS `nn::codec::detail::IHardwareOpusDecoder` decoder session.
 #[derive(Debug)]
 pub struct HardwareOpusDecoder {
     sample_rate: u32,
     channel_count: u32,
     packets_decoded: Arc<AtomicU64>,
+    real_frames_decoded: Arc<AtomicU64>,
     silence_frames_emitted: Arc<AtomicU64>,
+    decode_errors: Arc<AtomicU64>,
+    decoder: Option<Box<dyn HwOpusDecoderInstance>>,
+    pcm_scratch: Vec<i16>,
 }
 
 impl HardwareOpusDecoder {
-    /// Creates a new `IHardwareOpusDecoder`.
+    /// Creates a silence-fallback `IHardwareOpusDecoder`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         sample_rate: u32,
         channel_count: u32,
         packets_decoded: Arc<AtomicU64>,
         silence_frames_emitted: Arc<AtomicU64>,
     ) -> Self {
+        Self::with_backend(
+            sample_rate,
+            channel_count,
+            packets_decoded,
+            Arc::new(AtomicU64::new(0)),
+            silence_frames_emitted,
+            Arc::new(AtomicU64::new(0)),
+            None,
+        )
+    }
+
+    /// Creates an `IHardwareOpusDecoder` optionally backed by a real Opus decoder instance.
+    #[must_use]
+    pub fn with_backend(
+        sample_rate: u32,
+        channel_count: u32,
+        packets_decoded: Arc<AtomicU64>,
+        real_frames_decoded: Arc<AtomicU64>,
+        silence_frames_emitted: Arc<AtomicU64>,
+        decode_errors: Arc<AtomicU64>,
+        decoder: Option<Box<dyn HwOpusDecoderInstance>>,
+    ) -> Self {
         Self {
             sample_rate,
             channel_count,
             packets_decoded,
+            real_frames_decoded,
             silence_frames_emitted,
+            decode_errors,
+            decoder,
+            pcm_scratch: Vec::new(),
         }
     }
 
@@ -569,11 +732,12 @@ impl HardwareOpusDecoder {
         Ok(frame_samples.saturating_mul(frame_count))
     }
 
-    fn decode_silence(
-        &self,
+    fn decode(
+        &mut self,
         ctx: &mut IpcContext<'_>,
         req: &IpcRequest<'_>,
         with_perf: bool,
+        allow_reset: bool,
     ) -> IpcResponse {
         let Some(input) = req.buffers_a.first() else {
             return IpcResponse::err(HWOPUS_INPUT_DATA_TOO_SMALL);
@@ -601,33 +765,79 @@ impl HardwareOpusDecoder {
             return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
         };
 
-        let total_samples = match self.parse_packet_sample_count(packet) {
+        let expected_samples = match self.parse_packet_sample_count(packet) {
             Ok(samples) => samples,
             Err(rc) => return IpcResponse::err(rc),
         };
         let out_cap = req.buffer_b_lens.first().copied().unwrap_or(0);
-        let bytes_per_sample_frame = (self.channel_count as usize).saturating_mul(2);
-        let Some(pcm_bytes) = (total_samples as usize).checked_mul(bytes_per_sample_frame) else {
+        let chs_usize = usize::try_from(self.channel_count).unwrap_or(0);
+        let bytes_per_sample_frame = chs_usize.saturating_mul(2);
+        let Some(expected_pcm_bytes) =
+            (expected_samples as usize).checked_mul(bytes_per_sample_frame)
+        else {
             return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
         };
-        if pcm_bytes > crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC {
+        if expected_pcm_bytes > crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC {
             return IpcResponse::err(ResultCode::KERNEL_OUT_OF_MEMORY);
         }
-        if out_cap < pcm_bytes {
+        if out_cap < expected_pcm_bytes {
             return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
         }
         let read_u32 = u32::try_from(total_read).unwrap_or(u32::MAX);
 
-        // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
-        self.packets_decoded.fetch_add(1, Ordering::Relaxed);
-        self.silence_frames_emitted
-            .fetch_add(u64::from(total_samples), Ordering::Relaxed);
-
-        ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+        let (decoded_samples, pcm_out_bytes) = if let Some(decoder) = self.decoder.as_mut() {
+            let cap_frames = out_cap
+                .checked_div(bytes_per_sample_frame)
+                .unwrap_or(0)
+                .min(OPUS_MAX_PACKET_FRAMES_48KHZ);
+            let scratch_samples = cap_frames.saturating_mul(chs_usize);
+            if self.pcm_scratch.len() < scratch_samples {
+                self.pcm_scratch.resize(scratch_samples, 0);
+            }
+            let Some(pcm_slice) = self.pcm_scratch.get_mut(..scratch_samples) else {
+                return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
+            };
+            let reset = allow_reset && req.raw_in.first().copied().unwrap_or(0) != 0;
+            let frames = match decoder.decode_i16(packet, reset, pcm_slice) {
+                Ok(n) => n,
+                Err(rc) => {
+                    self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    return IpcResponse::err(rc);
+                }
+            };
+            let total_i16 = usize::try_from(frames)
+                .unwrap_or(0)
+                .saturating_mul(chs_usize);
+            let Some(used_pcm) = pcm_slice.get(..total_i16) else {
+                self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
+            };
+            let out_byte_len = total_i16.saturating_mul(2);
+            if out_byte_len > out_cap || out_byte_len > crate::ipc::MAX_BUFFER_COPY_BYTES_PER_DESC {
+                self.decode_errors.fetch_add(1, Ordering::Relaxed);
+                return IpcResponse::err(HWOPUS_BUFFER_TOO_SMALL);
+            }
+            let mut bytes = Vec::with_capacity(out_byte_len);
+            for &sample in used_pcm {
+                bytes.extend_from_slice(&sample.to_le_bytes());
+            }
+            // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
+            self.packets_decoded.fetch_add(1, Ordering::Relaxed);
+            self.real_frames_decoded
+                .fetch_add(u64::from(frames), Ordering::Relaxed);
+            (frames, bytes)
+        } else {
+            // Relaxed ordering: diagnostic counters only, never used for cross-thread synchronization.
+            self.packets_decoded.fetch_add(1, Ordering::Relaxed);
+            self.silence_frames_emitted
+                .fetch_add(u64::from(expected_samples), Ordering::Relaxed);
+            ctx.record_stub_ok(self.interface_name(), req.cmd_id);
+            (expected_samples, vec![0_u8; expected_pcm_bytes])
+        };
 
         let mut raw_out = Vec::with_capacity(if with_perf { 16 } else { 8 });
         raw_out.extend_from_slice(&read_u32.to_le_bytes());
-        raw_out.extend_from_slice(&total_samples.to_le_bytes());
+        raw_out.extend_from_slice(&decoded_samples.to_le_bytes());
         if with_perf {
             raw_out.extend_from_slice(&0_u64.to_le_bytes());
         }
@@ -638,7 +848,7 @@ impl HardwareOpusDecoder {
             out_buffers_b: if req.buffer_b_lens.is_empty() {
                 Vec::new()
             } else {
-                vec![(0, vec![0_u8; pcm_bytes])]
+                vec![(0, pcm_out_bytes)]
             },
             out_buffers_c: Vec::new(),
             out_objects: Vec::new(),
@@ -662,12 +872,13 @@ impl ServiceHandler for HardwareOpusDecoder {
 
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
-            0 | 2 => self.decode_silence(ctx, req, false),
+            0 | 2 => self.decode(ctx, req, false, false),
             1 | 3 => {
                 ctx.record_stub_ok(self.interface_name(), req.cmd_id);
                 IpcResponse::ok()
             }
-            4..=9 => self.decode_silence(ctx, req, true),
+            4 | 5 => self.decode(ctx, req, true, false),
+            6..=9 => self.decode(ctx, req, true, true),
             _ => {
                 ctx.record_unimplemented(self.interface_name(), req.cmd_id, req);
                 IpcResponse::err(ResultCode::KERNEL_NOT_IMPLEMENTED)
@@ -1014,5 +1225,161 @@ mod tests {
             &build_cmif_req(false, &[], &[], &a_over, &b_big, &[], 8, &[0]),
         );
         assert_eq!(over_resp.result, HWOPUS_INPUT_DATA_TOO_SMALL);
+    }
+
+    #[test]
+    fn hwopus_real_backend_decodes_pcm_forwards_reset_and_multistream_mapping() {
+        #[derive(Debug)]
+        struct MockOpusInst {
+            channels: u32,
+            last_reset: Arc<Mutex<Vec<bool>>>,
+        }
+        impl HwOpusDecoderInstance for MockOpusInst {
+            fn decode_i16(
+                &mut self,
+                _packet: &[u8],
+                reset: bool,
+                out_pcm: &mut [i16],
+            ) -> Result<u32, ResultCode> {
+                self.last_reset.lock().unwrap().push(reset);
+                let frames = 240_usize;
+                let total = frames * usize::try_from(self.channels).unwrap();
+                for (i, slot) in out_pcm.iter_mut().take(total).enumerate() {
+                    *slot = i16::try_from((i % 100) + 1000).unwrap();
+                }
+                Ok(u32::try_from(frames).unwrap())
+            }
+        }
+        #[derive(Debug, Default)]
+        struct MockOpusBackend {
+            resets: Arc<Mutex<Vec<bool>>>,
+            seen_mappings: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl HwOpusBackend for MockOpusBackend {
+            fn open_single(
+                &self,
+                _sr: u32,
+                ch: u32,
+            ) -> Result<Box<dyn HwOpusDecoderInstance>, ResultCode> {
+                Ok(Box::new(MockOpusInst {
+                    channels: ch,
+                    last_reset: Arc::clone(&self.resets),
+                }))
+            }
+            fn open_multi(
+                &self,
+                _sr: u32,
+                ch: u32,
+                _tot: u32,
+                _st: u32,
+                mapping: &[u8],
+            ) -> Result<Box<dyn HwOpusDecoderInstance>, ResultCode> {
+                self.seen_mappings.lock().unwrap().push(mapping.to_vec());
+                Ok(Box::new(MockOpusInst {
+                    channels: ch,
+                    last_reset: Arc::clone(&self.resets),
+                }))
+            }
+        }
+
+        let (mut kernel, caller) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let backend = Arc::new(MockOpusBackend::default());
+        let state = Arc::new(Mutex::new(HwOpusState::new()));
+        state
+            .lock()
+            .unwrap()
+            .set_backend(Arc::clone(&backend) as Arc<dyn HwOpusBackend>);
+        let state_ref = Arc::clone(&state);
+        router
+            .registry_mut()
+            .register("hwopus", move || {
+                Box::new(HardwareOpusDecoderManager::with_state(Arc::clone(
+                    &state_ref,
+                )))
+            })
+            .unwrap();
+        let (_gh, mgr) = open_direct_session(&mut kernel, &mut router, "hwopus");
+        let mut mem = MockGuestMem::new();
+
+        // Single-stream decode with reset=true (cmd=8).
+        let mut params = Vec::new();
+        params.extend_from_slice(&48_000_u32.to_le_bytes());
+        params.extend_from_slice(&2_u32.to_le_bytes());
+        let dec_mh = *send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &[], &[], &[], 0, &params),
+        )
+        .move_handles
+        .first()
+        .unwrap();
+        let dec_sess = resolve_move_session(&kernel, dec_mh);
+
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&2_u32.to_be_bytes());
+        pkt.extend_from_slice(&0_u32.to_be_bytes());
+        pkt.extend_from_slice(&[0x88, 0x00]); // CELT 5ms = 240 samples
+        mem.write_raw(BUF_A0_VA, &pkt);
+        let a0 = [BufferDescriptorABW {
+            address: BUF_A0_VA,
+            size: u64::try_from(pkt.len()).unwrap(),
+            flags: 0,
+        }];
+        let b0 = [BufferDescriptorABW {
+            address: BUF_B0_VA,
+            size: 4096,
+            flags: 0,
+        }];
+        let resp = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            dec_sess,
+            &mut mem,
+            &build_cmif_req(false, &[], &[], &a0, &b0, &[], 8, &[1]),
+        );
+        assert_eq!(resp.result, ResultCode::SUCCESS);
+        let decoded_samples =
+            u32::from_le_bytes(resp.raw_out.get(4..8).unwrap().try_into().unwrap());
+        assert_eq!(decoded_samples, 240);
+        let pcm_bytes = mem.read_raw(BUF_B0_VA, 4);
+        assert_eq!(i16::from_le_bytes([pcm_bytes[0], pcm_bytes[1]]), 1000);
+        assert_eq!(i16::from_le_bytes([pcm_bytes[2], pcm_bytes[3]]), 1001);
+        assert_eq!(*backend.resets.lock().unwrap(), vec![true]);
+
+        let diag = state.lock().unwrap().diagnostics();
+        assert_eq!(diag.real_frames_decoded, 240);
+        assert_eq!(diag.silence_frames_emitted, 0);
+
+        // Multi-stream Ex open verifies mappings slice at offset 0x18.
+        let mut ms_ex = vec![0_u8; OPUS_MULTI_STREAM_PARAMETERS_EX_SIZE];
+        ms_ex[0..4].copy_from_slice(&48_000_u32.to_le_bytes());
+        ms_ex[4..8].copy_from_slice(&6_u32.to_le_bytes());
+        ms_ex[8..12].copy_from_slice(&4_u32.to_le_bytes());
+        ms_ex[12..16].copy_from_slice(&2_u32.to_le_bytes());
+        ms_ex[0x18..0x1E].copy_from_slice(&[0, 4, 1, 2, 3, 5]);
+        mem.write_raw(BUF_X0_VA, &ms_ex);
+        let x0 = [BufferDescriptorX {
+            counter: 0,
+            address: BUF_X0_VA,
+            size: u16::try_from(OPUS_MULTI_STREAM_PARAMETERS_EX_SIZE).unwrap(),
+        }];
+        let open_ms = send_cmif(
+            &mut router,
+            &mut kernel,
+            caller,
+            mgr,
+            &mut mem,
+            &build_cmif_req(false, &[], &x0, &[], &[], &[], 6, &[]),
+        );
+        assert_eq!(open_ms.result, ResultCode::SUCCESS);
+        assert_eq!(
+            *backend.seen_mappings.lock().unwrap(),
+            vec![vec![0, 4, 1, 2, 3, 5]]
+        );
     }
 }

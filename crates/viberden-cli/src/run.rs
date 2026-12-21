@@ -5781,6 +5781,63 @@ fn map_boot_segments_and_regions<P: MappingPublisher>(
 }
 
 #[derive(Debug)]
+struct FfmpegHwOpusDecoder {
+    inner: viberden_video_dec::OpusDecoder,
+}
+
+impl viberden_hos::services::HwOpusDecoderInstance for FfmpegHwOpusDecoder {
+    fn decode_i16(
+        &mut self,
+        packet: &[u8],
+        reset: bool,
+        out_pcm: &mut [i16],
+    ) -> Result<u32, viberden_hos::ResultCode> {
+        self.inner
+            .decode_i16(packet, reset, out_pcm)
+            .map_err(|err| match err {
+                viberden_video_dec::DecoderError::BufferTooSmall => {
+                    viberden_hos::services::HWOPUS_BUFFER_TOO_SMALL
+                }
+                _ => viberden_hos::services::HWOPUS_INVALID_DATA,
+            })
+    }
+}
+
+#[derive(Debug)]
+struct FfmpegHwOpusBackend;
+
+impl viberden_hos::services::HwOpusBackend for FfmpegHwOpusBackend {
+    fn open_single(
+        &self,
+        sample_rate: u32,
+        channel_count: u32,
+    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode> {
+        let inner = viberden_video_dec::OpusDecoder::open_single(sample_rate, channel_count)
+            .map_err(|_| viberden_hos::services::HWOPUS_INVALID_DATA)?;
+        Ok(Box::new(FfmpegHwOpusDecoder { inner }))
+    }
+
+    fn open_multi(
+        &self,
+        sample_rate: u32,
+        channel_count: u32,
+        total_streams: u32,
+        stereo_streams: u32,
+        mapping: &[u8],
+    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode> {
+        let inner = viberden_video_dec::OpusDecoder::open_multi(
+            sample_rate,
+            channel_count,
+            total_streams,
+            stereo_streams,
+            mapping,
+        )
+        .map_err(|_| viberden_hos::services::HWOPUS_INVALID_DATA)?;
+        Ok(Box::new(FfmpegHwOpusDecoder { inner }))
+    }
+}
+
+#[derive(Debug)]
 struct HostAudioPcmSink {
     mixer: Arc<viberden_audio_host::HostAudioMixer>,
     audren_diags: Mutex<BTreeMap<u32, viberden_hos::services::audio_renderer::AudrenDiagStats>>,
@@ -6270,6 +6327,13 @@ fn init_boot_services_and_shmem<P: MappingPublisher>(
         .lock()
         .map_err(|_| String::from("video backend: poisoned nvdrv state"))?
         .set_video_backend(Arc::new(viberden_video_dec::NativeBackend));
+    if viberden_video_dec::BACKEND == "ffmpeg" {
+        service_set
+            .hwopus_state()
+            .lock()
+            .map_err(|_| String::from("hwopus backend: poisoned hwopus state"))?
+            .set_backend(Arc::new(FfmpegHwOpusBackend));
+    }
     Ok(BootServicesInit {
         ipc,
         hid_shmem_paddr: hid_paddr,
@@ -15731,7 +15795,7 @@ fn run_guest_image_with_meta(
     let audio_summary = host_audio
         .as_ref()
         .map(|out| (out.backend().as_str(), out.diagnostics(), audren_diag));
-    if let Some((backend, diag, _)) = audio_summary
+    if let Some((backend, diag, audren)) = audio_summary
         && let Some(log_arc) = session_log.as_ref()
         && let Ok(mut writer) = log_arc.lock()
     {
@@ -15744,6 +15808,38 @@ fn run_guest_image_with_meta(
             diag.overrun_drops,
             diag.active_streams,
         ));
+        if let Some(ar) = audren {
+            let _ = writer.write_config_line(&format!(
+                "[Audio] audren_diag rev={} updates={} frames={} v_start={} v_ran={} decoded={} fmt=0x{:x} pk_dec={} pk_vol={} pk_voices={} pk_final={} aux={} aux_pk={} dir={} split={} dev_sinks={}",
+                ar.last_rev,
+                ar.updates,
+                ar.active_frames,
+                ar.voices_started,
+                ar.voices_ran,
+                ar.decoded_samples,
+                ar.fmt_mask,
+                ar.peak_decoded,
+                ar.peak_post_vol,
+                ar.peak_after_voices,
+                ar.peak_final_mix,
+                ar.aux_calls,
+                ar.aux_ret_peak,
+                ar.direct_routes,
+                ar.splitter_routes,
+                ar.device_sink_calls,
+            ));
+        }
+        if service_diag.hwopus.packets_decoded > 0 || service_diag.hwopus.decoders_opened > 0 {
+            let hw = service_diag.hwopus;
+            let _ = writer.write_config_line(&format!(
+                "[Audio] hwopus decoders={} packets={} real_frames={} silence_frames={} errors={}",
+                hw.decoders_opened,
+                hw.packets_decoded,
+                hw.real_frames_decoded,
+                hw.silence_frames_emitted,
+                hw.decode_errors,
+            ));
+        }
     }
     drop(host_audio);
     finish_run_session_artifacts(
@@ -15896,6 +15992,18 @@ fn format_final_run_output(
                     ar.device_sink_calls,
                 );
             }
+        }
+        if service_diag.hwopus.packets_decoded > 0 || service_diag.hwopus.decoders_opened > 0 {
+            let hw = service_diag.hwopus;
+            let _ = writeln!(
+                text,
+                "hwopus_diag: decoders={} packets={} real_frames={} silence_frames={} errors={}",
+                hw.decoders_opened,
+                hw.packets_decoded,
+                hw.real_frames_decoded,
+                hw.silence_frames_emitted,
+                hw.decode_errors,
+            );
         }
         let _ = writeln!(text, "pl_shared_font={pl_font_source}");
         if let Some(nand_dir) = args.log.nand_dir.as_deref() {

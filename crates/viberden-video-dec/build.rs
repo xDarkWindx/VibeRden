@@ -15,6 +15,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VIBERDEN_FFMPEG_DIR");
     println!("cargo:rerun-if-changed=bridge/video_dec_bridge.c");
     println!("cargo:rerun-if-changed=bridge/video_dec_bridge.h");
+    println!("cargo:rerun-if-changed=bridge/opus_dec_bridge.c");
+    println!("cargo:rerun-if-changed=bridge/opus_dec_bridge.h");
     let Some(dir) = env::var_os("VIBERDEN_FFMPEG_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -26,6 +28,7 @@ fn main() {
     let lib = dir.join("lib");
     cc::Build::new()
         .file("bridge/video_dec_bridge.c")
+        .file("bridge/opus_dec_bridge.c")
         .include("bridge")
         .include(&include)
         .warnings(true)

@@ -47,7 +47,7 @@ pub(crate) fn backend_version() -> String {
         .into_owned()
 }
 
-fn backend_error(code: i32) -> DecoderError {
+pub(crate) fn backend_error(code: i32) -> DecoderError {
     let mut buf = [0 as c_char; 128];
     // SAFETY: `buf` is writable for `buf.len()` bytes; av_strerror NUL-terminates within it.
     let _ = unsafe { vr_dec_strerror(code, buf.as_mut_ptr(), buf.len()) };

@@ -102,6 +102,8 @@ pub enum DecoderError {
     UnsupportedFormat(i32),
     /// The backend returned a picture whose planes cannot be described safely.
     MalformedFrame,
+    /// Caller-supplied output buffer cannot hold the decoded samples.
+    BufferTooSmall,
 }
 
 impl fmt::Display for DecoderError {
@@ -119,6 +121,7 @@ impl fmt::Display for DecoderError {
             Self::PacketTooLarge(len) => write!(f, "packet of {len} bytes is too large"),
             Self::UnsupportedFormat(format) => write!(f, "unsupported pixel format {format}"),
             Self::MalformedFrame => write!(f, "decoder returned a malformed picture"),
+            Self::BufferTooSmall => write!(f, "output buffer is too small for decoded samples"),
         }
     }
 }
@@ -331,4 +334,6 @@ mod tests {
 }
 
 mod backend;
+pub mod opus;
 pub use backend::NativeBackend;
+pub use opus::OpusDecoder;

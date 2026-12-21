@@ -4467,6 +4467,7 @@ impl CliMaxwellGpuBackend {
             device_name_filter: gpu_adapter.clone(),
             resolution_scale,
             pipeline_cache_path: verified_cache_path,
+            shader_builds: Arc::default(),
             window_present,
             turing_gob_swap,
         });
@@ -5993,6 +5994,15 @@ fn system_language_to_hos_code(language: viberden_session::SystemLanguage) -> u6
         .unwrap_or(viberden_hos::services::LANG_EN_US)
 }
 
+const fn docked_to_operation_mode(
+    docked: viberden_session::DockedMode,
+) -> viberden_hos::services::OperationMode {
+    match docked {
+        viberden_session::DockedMode::Docked => viberden_hos::services::OperationMode::Docked,
+        viberden_session::DockedMode::Handheld => viberden_hos::services::OperationMode::Handheld,
+    }
+}
+
 fn apply_session_locale_to_services(
     service_set: &mut ServiceSet,
     locale: &viberden_session::SystemLocaleConfig,
@@ -6001,13 +6011,9 @@ fn apply_session_locale_to_services(
     let region_code =
         viberden_hos::services::SystemRegionCode::from_locale_name(locale.region.as_str())
             .unwrap_or(viberden_hos::services::SystemRegionCode::Usa);
-    let op_mode = match locale.docked_mode {
-        viberden_session::DockedMode::Docked => viberden_hos::services::OperationMode::Docked,
-        viberden_session::DockedMode::Handheld => viberden_hos::services::OperationMode::Handheld,
-    };
     service_set.set_locale(lang_code, region_code);
     service_set.set_profile_name(&locale.profile_name);
-    service_set.set_operation_mode(op_mode);
+    service_set.set_operation_mode(docked_to_operation_mode(locale.docked_mode));
 }
 
 fn format_display_config_log(
@@ -8667,7 +8673,23 @@ struct LiveInputHub {
     disconnect_logged: bool,
     speed_limit_percent: Option<u16>,
     audio_mixer: Option<Arc<viberden_audio_host::HostAudioMixer>>,
+    live: LiveSession,
 }
+
+/// What the frontend changes in a running game, and what it is told back.
+#[derive(Default)]
+struct LiveSession {
+    applet_state: Option<Arc<Mutex<viberden_hos::services::AppletState>>>,
+    session_log: Option<Arc<Mutex<SessionLogWriter>>>,
+    /// Picture settings the window presents with.
+    display: viberden_session::DisplayConfig,
+    control: viberden_session::LiveControl,
+    shader_builds: Option<viberden_gpu_vk::ShaderBuildSnapshot>,
+    next_shader_report: Option<Instant>,
+}
+
+/// Keeps the status bar current without a packet per compiled pipeline.
+const SHADER_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl LiveInputHub {
     #[cfg(test)]
@@ -8768,11 +8790,103 @@ impl LiveInputHub {
             disconnect_logged: false,
             speed_limit_percent,
             audio_mixer: None,
+            live: LiveSession {
+                display: effective_display,
+                control: viberden_session::LiveControl::new(
+                    &effective_display,
+                    log_args.controller,
+                    log_args.locale.docked_mode,
+                ),
+                ..LiveSession::default()
+            },
         }))
     }
 
     fn attach_audio_mixer(&mut self, mixer: Arc<viberden_audio_host::HostAudioMixer>) {
         self.audio_mixer = Some(mixer);
+    }
+
+    fn attach_session_log(&mut self, log: Arc<Mutex<SessionLogWriter>>) {
+        self.live.session_log = Some(log);
+    }
+
+    /// Applies what changed in a live control packet and logs the outcome of each part.
+    fn apply_live_control(
+        &mut self,
+        packet: [u8; viberden_session::LIVE_CONTROL_PACKET_SIZE],
+        hid_state: Option<&viberden_hos::HidSharedState>,
+    ) {
+        let Some(next) = viberden_session::LiveControl::decode(packet) else {
+            self.log_live(&format!("refused packet={packet:02x?}"));
+            return;
+        };
+        let before = std::mem::replace(&mut self.live.control, next);
+        let display = next.apply_to_display(self.live.display);
+        if display != self.live.display {
+            let outcome = self.present_handle.as_ref().map_or_else(
+                || String::from("not_applied reason=no_window_swapchain"),
+                |handle| match handle.set_display(display) {
+                    Ok(()) => String::from("applied"),
+                    Err(err) => format!("not_applied reason=\"{err}\""),
+                },
+            );
+            self.live.display = display;
+            self.log_live(&format!(
+                "{outcome} {}",
+                format_display_config_log(&display, display.present_filter)
+                    .trim_start_matches("[Log] ")
+            ));
+        }
+        if next.controller != before.controller {
+            let outcome = hid_state.map_or("not_applied reason=no_hid_state", |hid| {
+                apply_controller_style_to_hid_state(hid, next.controller);
+                "applied"
+            });
+            self.log_live(&format!("{outcome} controller={}", next.controller));
+        }
+        if next.docked_mode != before.docked_mode {
+            let outcome = match self.live.applet_state.as_ref().map(|state| state.lock()) {
+                Some(Ok(mut applet)) => {
+                    applet.change_operation_mode(docked_to_operation_mode(next.docked_mode));
+                    "applied"
+                }
+                Some(Err(_)) => "not_applied reason=applet_state_poisoned",
+                None => "not_applied reason=no_applet_state",
+            };
+            self.log_live(&format!("{outcome} docked_mode={}", next.docked_mode));
+        }
+    }
+
+    fn log_live(&self, what: &str) {
+        if let Some(log) = self.live.session_log.as_ref()
+            && let Ok(mut writer) = log.lock()
+            && let Err(err) = writer
+                .write_config_line(&format!("[Live] {what}"))
+                .and_then(|()| writer.flush())
+        {
+            writer.record_deferred_error(err);
+        }
+    }
+
+    /// Tells the frontend how many shader pipelines are building, at most ten times a second.
+    fn report_shader_builds(&mut self, now: Instant) {
+        if self.live.next_shader_report.is_some_and(|due| now < due) {
+            return;
+        }
+        self.live.next_shader_report = now.checked_add(SHADER_REPORT_INTERVAL);
+        let Some(builds) = self
+            .present_handle
+            .as_ref()
+            .map(VkMaxwell3dPresentHandle::shader_builds)
+        else {
+            return;
+        };
+        if self.live.shader_builds != Some(builds)
+            && let Some(writer) = self.telemetry_writer.as_mut()
+            && writer.send_shader_builds(builds)
+        {
+            self.live.shader_builds = Some(builds);
+        }
     }
 
     const fn speed_limit_percent(&self) -> Option<u16> {
@@ -9070,12 +9184,17 @@ impl LiveInputHub {
             self.device_poll.next_remote = now.checked_add(DevicePoll::ACTIVE_INTERVAL);
             if let Some(input) = self.frame_input.as_mut() {
                 let _ = input.poll_inputs();
+                let live = input.take_pending_live();
                 if let Some(audio_ctrl) = input.take_pending_audio()
                     && let Some(mixer) = self.audio_mixer.as_ref()
                 {
                     mixer.set_master_volume(audio_ctrl.effective_gain());
                 }
+                if let Some(packet) = live {
+                    self.apply_live_control(packet, hid_state);
+                }
             }
+            self.report_shader_builds(now);
         }
         if let Some(poller) = self.xinput.as_ref()
             && self.device_poll.next_xinput.is_none_or(|due| now >= due)
@@ -9378,14 +9497,18 @@ impl<'a> SingleCpuRuntimeOptions<'a> {
     }
 }
 
-fn attach_present_handle_to_live_input(
+fn attach_session_to_live_input(
     live_input: Option<&Arc<Mutex<LiveInputHub>>>,
     handle: Option<&VkMaxwell3dPresentHandle>,
+    service_set: &ServiceSet,
 ) {
-    if let (Some(hub_arc), Some(present_handle)) = (live_input, handle)
+    if let Some(hub_arc) = live_input
         && let Ok(mut hub) = hub_arc.lock()
     {
-        hub.attach_present_handle(present_handle.clone());
+        hub.live.applet_state = Some(service_set.applet_state());
+        if let Some(present_handle) = handle {
+            hub.attach_present_handle(present_handle.clone());
+        }
     }
 }
 
@@ -9541,7 +9664,7 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
+    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -9766,7 +9889,7 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
+    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -10002,7 +10125,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
+    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -11396,7 +11519,7 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_present_handle_to_live_input(opts.live_input.as_ref(), present_handle.as_ref());
+    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -15731,6 +15854,9 @@ fn run_guest_image_with_meta(
             Ok(hub) => hub.map(|mut h| {
                 if let Some(out) = host_audio.as_ref() {
                     h.attach_audio_mixer(out.mixer());
+                }
+                if let Some(log) = session_log.as_ref() {
+                    h.attach_session_log(Arc::clone(log));
                 }
                 if let Some(ctrl) = control_ctx.as_ref() {
                     ctrl.live.hid_attached.store(true, Ordering::Release);
@@ -25419,6 +25545,7 @@ mod tests {
             disconnect_logged: false,
             speed_limit_percent: None,
             audio_mixer: None,
+            live: super::LiveSession::default(),
         };
         let local_a = viberden_hos::HidInputSample {
             buttons: viberden_hos::npad_button::A,
@@ -25709,6 +25836,7 @@ mod tests {
             disconnect_logged: false,
             speed_limit_percent: None,
             audio_mixer: None,
+            live: super::LiveSession::default(),
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
         let local_a = viberden_hos::HidInputSample {
@@ -26391,6 +26519,7 @@ mod tests {
             disconnect_logged: false,
             speed_limit_percent: None,
             audio_mixer: None,
+            live: super::LiveSession::default(),
         }
     }
 
@@ -26767,7 +26896,47 @@ mod tests {
             disconnect_logged: false,
             speed_limit_percent: None,
             audio_mixer: None,
+            live: super::LiveSession::default(),
         }
+    }
+
+    #[test]
+    fn live_control_changes_controller_and_dock_mode_and_refuses_bad_packets() {
+        use viberden_hos::services::{OperationMode, hid::HidNpadStyle};
+        use viberden_session::{ControllerStyle, DockedMode, LiveControl};
+        let hid = viberden_hos::HidSharedState::new();
+        let services = viberden_hos::services::ServiceSet::new();
+        let hub = std::sync::Arc::new(std::sync::Mutex::new(dummy_live_input_hub()));
+        super::attach_session_to_live_input(Some(&hub), None, &services);
+        let mut hub = hub.lock().unwrap();
+        let mode = || services.applet_state().lock().unwrap().operation_mode;
+        let player = || {
+            let slot = hid.publication_config().players[0];
+            (slot.enabled, slot.style)
+        };
+        let next = LiveControl {
+            controller: ControllerStyle::DualJoycon,
+            docked_mode: DockedMode::Handheld,
+            present_filter: viberden_policy::PresentFilterMode::Fsr1,
+            ..LiveControl::default()
+        };
+        services.set_operation_mode(OperationMode::Docked);
+        hub.apply_live_control(next.encode(), Some(&hid));
+        assert_eq!(player(), (true, HidNpadStyle::JoyDual));
+        assert_eq!(mode(), OperationMode::Handheld);
+        assert_eq!(
+            hub.live.display.present_filter,
+            viberden_policy::PresentFilterMode::Fsr1
+        );
+
+        // A refused packet changes nothing, and an unchanged field is not applied again.
+        let mut bad = LiveControl::default().encode();
+        bad[8] = 99;
+        hub.apply_live_control(bad, Some(&hid));
+        assert_eq!(player(), (true, HidNpadStyle::JoyDual));
+        services.set_operation_mode(OperationMode::Docked);
+        hub.apply_live_control(next.encode(), Some(&hid));
+        assert_eq!(mode(), OperationMode::Docked);
     }
 
     #[test]

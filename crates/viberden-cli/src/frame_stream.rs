@@ -11,6 +11,8 @@
 //!   `magic[4] = b"VRIN"`, `buttons: u64`, `left_x: i32`, `left_y: i32`, `right_x: i32`, `right_y: i32`.
 //! - Inbound `VRKB` (44 bytes):
 //!   `magic[4] = b"VRKB"`, `modifier: u64`, `keys: [u64; 4]`.
+//! - Outbound `VRSH` (36 bytes): `magic[4] = b"VRSH"`, `building: u32`, `built: u64`, zeros.
+//! - Inbound `VRLC`: see [`viberden_session::LiveControl`].
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -23,6 +25,7 @@ use viberden_gpu_core::maxwell::{
     unswizzle_subrect_with_gob_swap,
 };
 use viberden_hos::{HidInputSample, HidKeyboardSample, PresentedFrameInfo};
+use viberden_session::{LIVE_CONTROL_MAGIC, LIVE_CONTROL_PACKET_SIZE};
 
 /// Byte size of an outbound `VRFR` frame header or zero-pixel `VRTM` telemetry packet (`36` bytes).
 pub(crate) const VRFR_HEADER_SIZE: usize = 36;
@@ -37,6 +40,18 @@ pub(crate) const VRIN_PACKET_SIZE: usize = 28;
 pub(crate) const VRKB_PACKET_SIZE: usize = 44;
 /// Byte size of an inbound `VRAU` live audio volume/mute packet (`8` bytes).
 pub(crate) const VRAU_PACKET_SIZE: usize = 8;
+/// Wire magic for 36-byte zero-pixel `VRSH` shader build packets (`building: u32`, `built: u64`).
+pub(crate) const VRSH_MAGIC: [u8; 4] = *b"VRSH";
+
+/// Encodes a zero-pixel `VRSH` packet in little-endian wire format.
+#[must_use]
+pub(crate) fn encode_vrsh(builds: viberden_gpu_vk::ShaderBuildSnapshot) -> [u8; VRFR_HEADER_SIZE] {
+    let mut out = [0u8; VRFR_HEADER_SIZE];
+    out[0..4].copy_from_slice(&VRSH_MAGIC);
+    out[4..8].copy_from_slice(&builds.building.to_le_bytes());
+    out[8..16].copy_from_slice(&builds.built.to_le_bytes());
+    out
+}
 
 /// Tegra X1 block-linear log2 block height used by Switch VI display layers (`16` GOBs = `128` rows).
 pub(crate) const SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2: u8 = 4;
@@ -67,6 +82,7 @@ pub(crate) const TRANSFORM_FLIP_V: u32 = 0x02;
 const TRANSFORM_SUPPORTED_MASK: u32 = TRANSFORM_FLIP_H | TRANSFORM_FLIP_V;
 
 const MAX_INBOUND_RING_BYTES: usize = 4096;
+type LiveControlPacket = [u8; LIVE_CONTROL_PACKET_SIZE];
 const MAX_INBOUND_BYTES_PER_POLL: usize = MAX_INBOUND_RING_BYTES;
 
 /// Outbound `VRFR` / `VRTM` frame metadata header.
@@ -712,6 +728,7 @@ pub(crate) struct FrameStreamInputReader {
     latest_npad: Option<HidInputSample>,
     latest_keyboard: Option<HidKeyboardSample>,
     pending_audio: Option<LiveAudioControl>,
+    pending_live: Option<LiveControlPacket>,
     disconnect: Arc<StreamDisconnectState>,
 }
 
@@ -720,6 +737,7 @@ impl FrameStreamInputReader {
         self.latest_npad = None;
         self.latest_keyboard = None;
         self.pending_audio = None;
+        self.pending_live = None;
         self.rx_buf.clear();
     }
 
@@ -741,6 +759,7 @@ impl FrameStreamInputReader {
             &mut self.latest_npad,
             &mut self.latest_keyboard,
             &mut self.pending_audio,
+            &mut self.pending_live,
         ) {
             Ok(out) => out,
             Err(reason) => {
@@ -758,6 +777,15 @@ impl FrameStreamInputReader {
             return None;
         }
         self.pending_audio.take()
+    }
+
+    /// Takes the latest live control packet, still undecoded so its reader reports a refused one.
+    #[must_use]
+    pub(crate) fn take_pending_live(&mut self) -> Option<LiveControlPacket> {
+        if self.disconnect.is_disconnected() {
+            return None;
+        }
+        self.pending_live.take()
     }
 
     /// Returns the most recent `VRIN` sample received, or `None` once disconnected.
@@ -891,11 +919,25 @@ impl FrameStreamWriter {
         if self.disconnect.is_disconnected() {
             return false;
         }
-        let bytes = rate.encode_vrrt();
+        self.send_metadata(&rate.encode_vrrt())
+    }
+
+    /// Sends a `VRSH` shader build packet. Returns `true` when the socket accepted it.
+    pub(crate) fn send_shader_builds(
+        &mut self,
+        builds: viberden_gpu_vk::ShaderBuildSnapshot,
+    ) -> bool {
+        if self.disconnect.is_disconnected() {
+            return false;
+        }
+        self.send_metadata(&encode_vrsh(builds))
+    }
+
+    fn send_metadata(&mut self, bytes: &[u8; VRFR_HEADER_SIZE]) -> bool {
         match write_frame_nonblocking(
             &mut self.stream,
             &mut self.tx_tail,
-            &bytes,
+            bytes,
             &[],
             FRAME_WRITE_BUDGET,
         ) {
@@ -969,6 +1011,7 @@ impl FrameStreamClient {
                 latest_npad: None,
                 latest_keyboard: None,
                 pending_audio: None,
+                pending_live: None,
                 disconnect: Arc::clone(&disconnect),
             },
             writer: FrameStreamWriter {
@@ -1024,6 +1067,7 @@ impl FrameStreamClient {
         latest_npad: &mut Option<HidInputSample>,
         latest_keyboard: &mut Option<HidKeyboardSample>,
         pending_audio: &mut Option<LiveAudioControl>,
+        pending_live: &mut Option<LiveControlPacket>,
         out: &mut Vec<InboundInputPacket>,
     ) {
         while rx_buf.len() >= 4 {
@@ -1055,6 +1099,12 @@ impl FrameStreamClient {
                     out.push(InboundInputPacket::Audio(audio));
                 }
                 rx_buf.drain(..VRAU_PACKET_SIZE);
+            } else if magic == Some(LIVE_CONTROL_MAGIC.as_slice()) {
+                let Some(packet) = rx_buf.first_chunk::<LIVE_CONTROL_PACKET_SIZE>() else {
+                    break;
+                };
+                *pending_live = Some(*packet);
+                rx_buf.drain(..LIVE_CONTROL_PACKET_SIZE);
             } else {
                 // Re-sync one byte forward on unknown framing bytes.
                 rx_buf.drain(..1);
@@ -1076,6 +1126,7 @@ impl FrameStreamClient {
             latest_npad,
             latest_keyboard,
             &mut ignored_audio,
+            &mut None,
         )
     }
 
@@ -1085,6 +1136,7 @@ impl FrameStreamClient {
         latest_npad: &mut Option<HidInputSample>,
         latest_keyboard: &mut Option<HidKeyboardSample>,
         pending_audio: &mut Option<LiveAudioControl>,
+        pending_live: &mut Option<LiveControlPacket>,
     ) -> Result<Vec<InboundInputPacket>, String> {
         let mut out = Vec::new();
         if let Some(reason) = drain_rx_nonblocking(reader, MAX_INBOUND_BYTES_PER_POLL, |chunk| {
@@ -1092,7 +1144,14 @@ impl FrameStreamClient {
             // polls (at most VRKB_PACKET_SIZE - 1 = 43 B) can never be evicted by the
             // 4096 B ring cap when the next poll fills the per-poll byte budget.
             Self::append_rx_bytes_to(rx_buf, chunk);
-            Self::parse_rx_packets(rx_buf, latest_npad, latest_keyboard, pending_audio, &mut out);
+            Self::parse_rx_packets(
+                rx_buf,
+                latest_npad,
+                latest_keyboard,
+                pending_audio,
+                pending_live,
+                &mut out,
+            );
         }) {
             return Err(reason);
         }
@@ -1240,6 +1299,37 @@ mod tests {
         assert_eq!(decode_vrkb_packet(&vrkb[..VRKB_PACKET_SIZE]), expected_vrkb);
         assert_eq!(decode_vrkb_packet(&vrkb), expected_vrkb);
         assert!(FrameStreamClient::connect("192.168.1.10:19876".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn live_control_packets_survive_a_split_read_and_keep_the_stream_in_step() {
+        let live = [
+            b'V', b'R', b'L', b'C', 5, 2, 40, 1, 3, 1, 0, 0,
+        ];
+        let mut rx = live[..7].to_vec();
+        let (mut pad, mut keys, mut audio, mut pending) = (None, None, None, None);
+        let mut out = Vec::new();
+        FrameStreamClient::parse_rx_packets(
+            &mut rx, &mut pad, &mut keys, &mut audio, &mut pending, &mut out,
+        );
+        assert_eq!((rx.len(), pending), (7, None));
+        rx.extend_from_slice(&live[7..]);
+        rx.extend_from_slice(b"VRAU\x32\x00\x01\x00");
+        FrameStreamClient::parse_rx_packets(
+            &mut rx, &mut pad, &mut keys, &mut audio, &mut pending, &mut out,
+        );
+        assert_eq!((rx.len(), pending), (0, Some(live)));
+        assert_eq!(audio.map(|a| a.volume_percent), Some(50));
+    }
+
+    #[test]
+    fn shader_build_packet_layout() {
+        let packet = encode_vrsh(viberden_gpu_vk::ShaderBuildSnapshot {
+            building: 3,
+            built: 0x1_0000_0002,
+        });
+        assert_eq!(&packet[..16], b"VRSH\x03\0\0\0\x02\0\0\0\x01\0\0\0");
+        assert!(packet[16..].iter().all(|b| *b == 0));
     }
 
     #[test]

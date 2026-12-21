@@ -746,7 +746,8 @@ mod tests {
             EXIT,
         ])
         .unwrap();
-        assert!(f2f_s.iter().any(|i| matches!(i, Inst::Select { .. })));
+        assert!(f2f_s.iter().any(|i| matches!(i, Inst::FMax(_, _))));
+        assert!(f2f_s.iter().any(|i| matches!(i, Inst::FMin(_, _))));
         assert!(f2f_s.iter().any(|i| matches!(i, Inst::FCeil(_))));
         let f2f_constbuf = lower_fs(&[(0x4CA8u64 << 48) | (11u64 << 39) | PT | w32, EXIT]).unwrap();
         assert!(

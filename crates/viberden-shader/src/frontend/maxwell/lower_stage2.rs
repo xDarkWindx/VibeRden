@@ -744,14 +744,15 @@ mod tests {
         assert!(
             !m_abs
                 .iter()
-                .any(|i| matches!(i, Inst::FNeg(_) | Inst::Select { .. }))
+                .any(|i| matches!(i, Inst::FNeg(_) | Inst::FMin(_, _) | Inst::FMax(_, _)))
         );
         let m_neg =
             lower_fs(&[(0x5080u64 << 48) | (1u64 << 48) | (2u64 << 20) | PT, EXIT]).unwrap();
         assert!(m_neg.iter().any(|i| matches!(i, Inst::FNeg(_))));
         let m_sat =
             lower_fs(&[(0x5080u64 << 48) | (1u64 << 50) | (3u64 << 20) | PT, EXIT]).unwrap();
-        assert!(m_sat.iter().any(|i| matches!(i, Inst::Select { .. })));
+        assert!(m_sat.iter().any(|i| matches!(i, Inst::FMax(_, _))));
+        assert!(m_sat.iter().any(|i| matches!(i, Inst::FMin(_, _))));
         for (op_id, check) in [
             (
                 0u64,

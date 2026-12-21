@@ -978,44 +978,12 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn apply_fp_sat(&mut self, val: ValueId) -> ValueId {
+        // Maxwell `.SAT` clamps to [0.0, 1.0] and flushes NaN to +0.0. Since Inst::FMax/FMin
+        // lower to GLSL.std.450 NMax/NMin, NMin(NMax(val, 0.0), 1.0) maps NaN -> 0.0.
         let zero = self.const_f32(0.0);
         let one = self.const_f32(1.0);
-        let lt_zero = self.emit(
-            Some(IrType::U1),
-            Inst::CmpF32 {
-                op: CmpOp::Lt,
-                ordered: true,
-                lhs: val,
-                rhs: zero,
-            },
-        );
-        let clamped_lo = self.emit(
-            Some(IrType::F32),
-            Inst::Select {
-                cond: lt_zero,
-                if_true: zero,
-                if_false: val,
-                ty: IrType::F32,
-            },
-        );
-        let gt_one = self.emit(
-            Some(IrType::U1),
-            Inst::CmpF32 {
-                op: CmpOp::Gt,
-                ordered: true,
-                lhs: clamped_lo,
-                rhs: one,
-            },
-        );
-        self.emit(
-            Some(IrType::F32),
-            Inst::Select {
-                cond: gt_one,
-                if_true: one,
-                if_false: clamped_lo,
-                ty: IrType::F32,
-            },
-        )
+        let clamped_lo = self.emit(Some(IrType::F32), Inst::FMax(val, zero));
+        self.emit(Some(IrType::F32), Inst::FMin(clamped_lo, one))
     }
 
     pub(super) fn read_cbuf_u32(&mut self, raw: u64, offset: u32) -> Result<ValueId, ShaderError> {
@@ -2375,7 +2343,7 @@ mod tests {
                 .flat_map(|b| &b.insts)
                 .any(|i| matches!(i.inst, Inst::LoadAttrIndexed { .. }))
         );
-        // IPA with sat (bit 51 = 1) -> emits apply_fp_sat Select clamp.
+        // IPA with sat (bit 51 = 1) -> emits apply_fp_sat NMax/NMin clamp.
         let p_sat = lower_maxwell(
             &fs_hdr,
             &pack_bundles(&[ipa_base | (1u64 << 51), exit_pt()]),
@@ -2388,7 +2356,15 @@ mod tests {
                 .blocks
                 .iter()
                 .flat_map(|b| &b.insts)
-                .any(|i| matches!(i.inst, Inst::Select { .. }))
+                .any(|i| matches!(i.inst, Inst::FMax(_, _)))
+        );
+        assert!(
+            p_sat
+                .program
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i.inst, Inst::FMin(_, _)))
         );
     }
 

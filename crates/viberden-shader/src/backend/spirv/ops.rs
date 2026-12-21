@@ -292,6 +292,8 @@ pub(super) const GLSL_FMA: u32 = 50;
 pub(super) const GLSL_UNPACK_HALF_2X16: u32 = 62;
 pub(super) const GLSL_FIND_SMSB: u32 = 74;
 pub(super) const GLSL_FIND_UMSB: u32 = 75;
+pub(super) const GLSL_NMIN: u32 = 79;
+pub(super) const GLSL_NMAX: u32 = 80;
 
 pub(super) fn push_op(out: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let word_count = u32::try_from(operands.len().saturating_add(1)).unwrap_or(u32::MAX);

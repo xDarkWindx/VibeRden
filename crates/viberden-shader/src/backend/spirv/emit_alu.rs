@@ -6,7 +6,7 @@ use crate::backend::spirv::emit::{SpirvBuilder, VarKey};
 use crate::backend::spirv::emit_io::emit_extract_u32_partition;
 use crate::backend::spirv::ops::{
     GLSL_CEIL, GLSL_COS, GLSL_EXP2, GLSL_FABS, GLSL_FIND_SMSB, GLSL_FIND_UMSB, GLSL_FLOOR,
-    GLSL_FMA, GLSL_FMAX, GLSL_FMIN, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_ROUND_EVEN, GLSL_SABS,
+    GLSL_FMA, GLSL_INVERSE_SQRT, GLSL_LOG2, GLSL_NMAX, GLSL_NMIN, GLSL_ROUND_EVEN, GLSL_SABS,
     GLSL_SIN, GLSL_SMAX, GLSL_SMIN, GLSL_SQRT, GLSL_TRUNC, GLSL_UMAX, GLSL_UMIN,
     GLSL_UNPACK_HALF_2X16, OP_BIT_COUNT, OP_BIT_REVERSE, OP_BITCAST, OP_BITFIELD_INSERT,
     OP_BITFIELD_S_EXTRACT, OP_BITFIELD_U_EXTRACT, OP_BITWISE_AND, OP_BITWISE_OR, OP_BITWISE_XOR,
@@ -151,8 +151,10 @@ pub(super) fn emit_alu_inst(
         Inst::FCos(a) => emit_glsl_unary(b, GLSL_COS, b.ty_f32, a, val_map)?,
         Inst::FExp2(a) => emit_glsl_unary(b, GLSL_EXP2, b.ty_f32, a, val_map)?,
         Inst::FLog2(a) => emit_glsl_unary(b, GLSL_LOG2, b.ty_f32, a, val_map)?,
-        Inst::FMin(a, c) => emit_glsl_binary(b, GLSL_FMIN, b.ty_f32, a, c, val_map)?,
-        Inst::FMax(a, c) => emit_glsl_binary(b, GLSL_FMAX, b.ty_f32, a, c, val_map)?,
+        // Maxwell/Ampere FMNMX and .SAT return the non-NaN operand (NaN saturates to +0.0).
+        // GLSL.std.450 NMin/NMax guarantee non-NaN selection, whereas FMin/FMax leave NaN undefined.
+        Inst::FMin(a, c) => emit_glsl_binary(b, GLSL_NMIN, b.ty_f32, a, c, val_map)?,
+        Inst::FMax(a, c) => emit_glsl_binary(b, GLSL_NMAX, b.ty_f32, a, c, val_map)?,
         Inst::FRoundEven(a) => emit_glsl_unary(b, GLSL_ROUND_EVEN, b.ty_f32, a, val_map)?,
         Inst::FFloor(a) => emit_glsl_unary(b, GLSL_FLOOR, b.ty_f32, a, val_map)?,
         Inst::FCeil(a) => emit_glsl_unary(b, GLSL_CEIL, b.ty_f32, a, val_map)?,

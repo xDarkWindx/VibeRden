@@ -1934,7 +1934,12 @@ pub(crate) fn locate_cli_binary() -> PathBuf {
 )]
 #[must_use]
 pub(crate) fn resolve_host_user_dirs() -> UserDataDirs {
-    let viberden_user_dir = std::env::var_os("VIBERDEN_USER_DIR");
+    // Tests that launch a game must not leave logs among the user's own.
+    let viberden_user_dir = if cfg!(test) {
+        Some(std::env::temp_dir().join("viberden-gui-tests").into())
+    } else {
+        std::env::var_os("VIBERDEN_USER_DIR")
+    };
     let windows_appdata = std::env::var_os("APPDATA");
     let windows_local_appdata = std::env::var_os("LOCALAPPDATA");
     let unix_xdg_data_home = std::env::var_os("XDG_DATA_HOME");
@@ -3178,7 +3183,7 @@ mod tests {
 
         // Live host resolution smoke test.
         let host_dirs = resolve_host_user_dirs();
-        assert!(!host_dirs.root().as_os_str().is_empty());
+        assert!(host_dirs.root().starts_with(std::env::temp_dir()));
         assert_eq!(
             legacy_exe_config_path("viberden-gui.cfg")
                 .and_then(|p| p.file_name().map(std::ffi::OsStr::to_os_string)),
@@ -3618,6 +3623,33 @@ mod tests {
         game.read_exact(&mut packet).unwrap();
         assert_eq!(packet, encode_vrau(35, true));
         runner.input_mailbox.close();
+        runner.input_mailbox.publish_live(first.encode());
+        assert_eq!(
+            runner.input_mailbox.state.lock().unwrap().pending_live,
+            None
+        );
         runner.status = RunStatus::Idle;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn telemetry_measures_the_emulator_process_only_while_it_runs() {
+        let mut runner = CliRunner::default();
+        let child = Command::new("cmd")
+            .args(["/C", "ping", "-n", "6", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        *runner.child.lock().unwrap() = Some(child);
+        assert_eq!(runner.telemetry().usage, None);
+        runner.status = RunStatus::Running {
+            title: String::from("TestGame"),
+            path: PathBuf::new(),
+        };
+        let usage = runner.telemetry().usage;
+        runner.stop();
+        runner.wait_for_stop();
+        assert!(usage.unwrap().memory_bytes > 100_000, "{usage:?}");
     }
 }

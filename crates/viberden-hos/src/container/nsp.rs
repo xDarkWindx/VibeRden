@@ -288,6 +288,7 @@ mod tests {
         NcaEncryptionType, NcaSectionCrypto, NcaSectionReader,
     };
     use crate::container::pfs0::build_synthetic_pfs0;
+    use crate::container::{build_synthetic_xci, read_package_control};
 
     struct SyntheticNcaSpec<'a> {
         content_type: NcaContentType,
@@ -446,6 +447,107 @@ mod tests {
         keys.key_area_key_application[2] = Some(kak_app);
         keys.titlekek[2] = Some(titlekek);
         (keys, header_key, kak_app, titlekek)
+    }
+
+    /// Flat `RomFS` image: header, file table, data.
+    fn build_flat_romfs(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut table, mut data) = (Vec::new(), Vec::new());
+        for (name, bytes) in files {
+            let mut entry = vec![0u8; 0x20];
+            entry[0x08..0x10].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            entry[0x10..0x18].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            entry[0x1C..0x20].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            entry.extend_from_slice(name.as_bytes());
+            entry.resize(entry.len().next_multiple_of(4), 0);
+            table.extend_from_slice(&entry);
+            data.extend_from_slice(bytes);
+        }
+        let mut image = vec![0u8; 0x50];
+        image[0x38..0x40].copy_from_slice(&0x50u64.to_le_bytes());
+        image[0x40..0x48].copy_from_slice(&(table.len() as u64).to_le_bytes());
+        image[0x48..0x50].copy_from_slice(&(0x50 + table.len() as u64).to_le_bytes());
+        image.extend_from_slice(&table);
+        image.extend_from_slice(&data);
+        image
+    }
+
+    #[test]
+    fn package_control_reads_title_icon_and_npdm_from_nsp_and_xci() {
+        let (keys, header_key, kak_app, titlekek) = test_keys();
+        let section_key = [0x9du8; 16];
+        let rights_id = [0x5au8; 16];
+        let mut nacp = vec![0u8; 0x4000];
+        // American English is blank: the next language that has a name is used, with its publisher.
+        nacp[0x300..0x306].copy_from_slice(b" Name ");
+        nacp[0x500..0x503].copy_from_slice(b"Pub");
+        nacp[0x3060..0x3065].copy_from_slice(b"1.2.3");
+        let romfs = build_flat_romfs(&[
+            ("icon_Japanese.dat", b"JP-ICON"),
+            ("control.nacp", &nacp),
+            ("icon_AmericanEnglish.dat", b"US-ICON!"),
+            ("icon_French.dat", b"FR"),
+        ]);
+        let nca = |content_type, title_id, rights_id, romfs_payload| {
+            build_synthetic_nca(&SyntheticNcaSpec {
+                content_type,
+                title_id,
+                key_generation_old: 3,
+                key_generation_new: 0,
+                rights_id,
+                encryption_type: NcaEncryptionType::AesCtr as u8,
+                exefs_files: (content_type == NcaContentType::Program)
+                    .then_some(&[("main", b"CODE".as_slice()), ("main.npdm", b"META-NPDM")]),
+                romfs_payload,
+                section_key_plain: section_key,
+                kak_app,
+                header_key,
+            })
+        };
+        let control = nca(
+            NcaContentType::Control,
+            0x0100_0000_0001_0000,
+            [0; 16],
+            Some(&romfs[..]),
+        );
+        let second = nca(
+            NcaContentType::Control,
+            0x0100_0000_0001_0001,
+            [0; 16],
+            None,
+        );
+        let program = nca(
+            NcaContentType::Program,
+            0x0100_0000_0001_0000,
+            rights_id,
+            None,
+        );
+        let ticket = build_synthetic_rsa2048_ticket(
+            rights_id,
+            Aes128::new(&titlekek).encrypt_block(&section_key),
+        );
+        let files: [(&str, &[u8]); 4] = [
+            ("second.nca", &second),
+            ("control.nca", &control),
+            ("program.nca", &program),
+            ("key.tik", &ticket),
+        ];
+        for image in [build_synthetic_pfs0(&files), build_synthetic_xci(&files)] {
+            let read = read_package_control(Cursor::new(image), &keys).unwrap();
+            assert_eq!(read.title_id, 0x0100_0000_0001_0000);
+            assert_eq!(read.title.as_deref(), Some("Name"));
+            assert_eq!(read.publisher.as_deref(), Some("Pub"));
+            assert_eq!(read.version.as_deref(), Some("1.2.3"));
+            assert_eq!(read.icon.as_deref(), Some(b"US-ICON!".as_slice()));
+            assert_eq!(read.npdm.as_deref(), Some(b"META-NPDM".as_slice()));
+        }
+
+        let only_program = build_synthetic_pfs0(&[("program.nca", &program), ("key.tik", &ticket)]);
+        assert!(matches!(
+            read_package_control(Cursor::new(only_program), &keys),
+            Err(ContainerError::InvalidField(_))
+        ));
+        let no_ticket = build_synthetic_pfs0(&files[..3]);
+        assert!(read_package_control(Cursor::new(no_ticket), &keys).is_err());
     }
 
     #[test]

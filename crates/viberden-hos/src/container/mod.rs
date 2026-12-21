@@ -4,6 +4,7 @@
 //! dependencies and fail-closed validation on untrusted guest/container bytes.
 
 pub mod bktr;
+pub mod control;
 pub mod crypto;
 pub mod keys;
 pub mod nca;
@@ -23,6 +24,7 @@ pub use bktr::{
     BktrRelocationEntry, MAX_BKTR_ENTRIES, MAX_BKTR_TABLE_BYTES, build_synthetic_bktr_aes_ctr_ex,
     build_synthetic_bktr_indirect,
 };
+pub use control::{PackageControl, read_package_control};
 pub use crypto::{
     AES_BLOCK_SIZE, Aes128, CryptoError, NintendoAes128Xts, XTS_SECTOR_SIZE, aes_128_ctr_apply,
     sha256,

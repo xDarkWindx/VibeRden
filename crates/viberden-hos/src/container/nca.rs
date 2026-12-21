@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 use crate::container::crypto::{Aes128, NintendoAes128Xts, aes_128_ctr_apply};
 use crate::container::keys::KeySet;
-use crate::container::pfs0::Pfs0View;
+use crate::container::pfs0::{Pfs0Archive, Pfs0View};
 use crate::container::{
     ContainerError, check_range, read_array, read_u16_le, read_u32_le, read_u64_le,
 };
@@ -626,6 +626,54 @@ impl<R: Read + Seek> NcaArchive<R> {
         } else {
             Err(ContainerError::MissingExefs)
         }
+    }
+
+    /// Reads only `main.npdm` from the `ExeFS`, without loading the modules beside it.
+    ///
+    /// Returns `Ok(None)` if no partition of this NCA has the file.
+    pub fn read_npdm(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, ContainerError> {
+        for (section, fs_hdr) in self.header.sections.iter().zip(&self.header.fs_headers) {
+            let (Some(section), Some(fs_hdr)) = (section, fs_hdr) else {
+                continue;
+            };
+            if fs_hdr.fs_type != NcaFsType::PartitionFs {
+                continue;
+            }
+            let crypto = match fs_hdr.encryption_type {
+                NcaEncryptionType::None => NcaSectionCrypto::None,
+                NcaEncryptionType::AesCtr => NcaSectionCrypto::AesCtr {
+                    key: self.section_key,
+                    iv_upper8: fs_hdr.ctr_iv_upper8,
+                },
+                // A patch section holds differences, not a readable partition.
+                NcaEncryptionType::AesCtrEx => continue,
+            };
+            let _ = check_range(
+                fs_hdr.data_offset_in_section,
+                fs_hdr.data_size,
+                section.size,
+            )?;
+            let nca_offset = section
+                .offset
+                .checked_add(fs_hdr.data_offset_in_section)
+                .ok_or(ContainerError::Overflow)?;
+            let stream_offset = self
+                .base_offset
+                .checked_add(nca_offset)
+                .ok_or(ContainerError::Overflow)?;
+            let mut partition = Pfs0Archive::open(NcaSectionReader::new(
+                &mut self.reader,
+                stream_offset,
+                nca_offset,
+                fs_hdr.data_size,
+                crypto,
+            ))?;
+            let npdm = partition.entries().iter().find(|e| e.name == "main.npdm");
+            if let Some(entry) = npdm.cloned() {
+                return partition.read_entry_bounded(&entry, max_bytes).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Locates the IVFC level-6 `RomFS` byte range and CTR parameters for lazy streaming.

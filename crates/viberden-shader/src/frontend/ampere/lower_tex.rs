@@ -140,10 +140,18 @@ impl AmpereLowerCtx<'_> {
                     *slot = Some(val);
                 }
             } else {
+                // Ampere TEX/TLD always splits outputs into `(dest, dest+1)` and
+                // `(dest_b, dest_b+1)`: `dest_b == REG_RZ` intentionally discards channels 2..3.
                 let target = if stored < 2 {
-                    dest.saturating_add(stored)
-                } else {
+                    if dest < REG_RZ {
+                        dest.saturating_add(stored)
+                    } else {
+                        REG_RZ
+                    }
+                } else if dest_b < REG_RZ {
                     dest_b.saturating_add(stored.saturating_sub(2))
+                } else {
+                    REG_RZ
                 };
                 if target < REG_RZ {
                     self.write_f32(target, val, guard);
@@ -271,12 +279,13 @@ impl AmpereLowerCtx<'_> {
                 };
             }
         } else {
+            let coord_u8 = u8::try_from(coord_count).unwrap_or(u8::MAX);
             for (k, slot) in regs.iter_mut().take(count).enumerate() {
                 let k_u8 = u8::try_from(k).unwrap_or(0);
                 *slot = if k < coord_count {
                     src_a.saturating_add(k_u8)
                 } else {
-                    src_b
+                    src_b.saturating_add(k_u8.saturating_sub(coord_u8))
                 };
             }
         }
@@ -437,12 +446,19 @@ impl AmpereLowerCtx<'_> {
         let (target, coord_count) = decode_tex_dim(insn.bits(61, 3), insn.offset)?;
         let dest_b = u8::try_from(insn.bits(64, 8)).unwrap_or(REG_RZ);
         let mask = insn.bits(72, 4);
+        let texel_offset = insn.bits(76, 1) != 0;
         let half = insn.bits(79, 1) != 0;
         let lod_mode = insn.bits(87, 3);
         if mask == 0 {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,
                 detail: "Ampere TLD empty channel mask",
+            });
+        }
+        if texel_offset && target != TexTarget::Color2D {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn.offset,
+                detail: "Ampere TLD.AOFFI only supported on 2D textures",
             });
         }
         let mut heap_handle = None;
@@ -468,15 +484,27 @@ impl AmpereLowerCtx<'_> {
         let has_lod = lod_mode == 3;
         let count = coord_count.saturating_add(usize::from(has_lod));
         let mut regs = [REG_RZ; 8];
-        for (k, slot) in regs.iter_mut().take(count).enumerate() {
-            let k_u8 = u8::try_from(k).unwrap_or(0);
-            *slot = if count <= 2 {
-                if k == 0 { src_a } else { src_b }
-            } else if k < 2 {
-                src_a.saturating_add(k_u8)
-            } else {
-                src_b.saturating_add(k_u8.saturating_sub(2))
-            };
+        let mut offset_reg = src_b;
+        if texel_offset {
+            // 2D AOFFI layout (`Vibeden/lowering/texture_fetch.h:216-231`): coordinates in
+            // `src_a..src_a+1`, optional level in `src_b`, packed 4-bit signed offset next.
+            regs[0] = src_a;
+            regs[1] = src_a.saturating_add(1);
+            if has_lod {
+                regs[2] = src_b;
+                offset_reg = src_b.saturating_add(1);
+            }
+        } else {
+            for (k, slot) in regs.iter_mut().take(count).enumerate() {
+                let k_u8 = u8::try_from(k).unwrap_or(0);
+                *slot = if count <= 2 {
+                    if k == 0 { src_a } else { src_b }
+                } else if k < 2 {
+                    src_a.saturating_add(k_u8)
+                } else {
+                    src_b.saturating_add(k_u8.saturating_sub(2))
+                };
+            }
         }
         let reg_at = |i: usize| regs.get(i).copied().unwrap_or(REG_RZ);
         let mut next = 0usize;
@@ -524,6 +552,32 @@ impl AmpereLowerCtx<'_> {
         } else {
             self.const_u32(0)
         };
+        let offset = if texel_offset {
+            let packed = self.read_u32(offset_reg);
+            let c0 = self.const_u32(0);
+            let c4 = self.const_u32(4);
+            let ox = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: packed,
+                    offset: c0,
+                    count: c4,
+                    signed: true,
+                },
+            );
+            let oy = self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: packed,
+                    offset: c4,
+                    count: c4,
+                    signed: true,
+                },
+            );
+            [Some(ox), Some(oy), None]
+        } else {
+            [None, None, None]
+        };
         let sample = self.emit(
             Some(IrType::Vec4F32),
             Inst::FetchTex {
@@ -534,7 +588,7 @@ impl AmpereLowerCtx<'_> {
                 coords,
                 lod,
                 sample_index: None,
-                offset: [None, None, None],
+                offset,
             },
         );
         self.write_tex_results(dest, dest_b, mask, half, false, sample, guard);

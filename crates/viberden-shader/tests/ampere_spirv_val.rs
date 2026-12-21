@@ -1955,3 +1955,113 @@ fn ampere_loop_induction_pointer_high_word_and_predicate_spill_origins_validate(
     assert_eq!(slots, vec![(0, 0x160), (0, 0x178), (0, 0x180), (0, 0x188)]);
     assert_spirv_val_passes("ampere_loop_induction_high_word_pred_spill", &res.spirv);
 }
+
+#[test]
+fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
+    use viberden_shader::frontend::ampere::lower_ampere;
+    use viberden_shader::ir::Inst;
+
+    // 1. Non-scalar TEX with both explicit LOD + depth compare reads distinct consecutive
+    //    registers `src_b` (LOD) and `src_b + 1` (dref).
+    // 2. TLD 2D.LL.AOFFI (bit 76 = 1, lod_mode = 3) unpacks signed 4-bit offsets from `src_b + 1`.
+    // 3. Split TEX with `dest_b == RZ (255)` discards channels 2..3 instead of clobbering `dest+2`.
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+    let tex_drop_hi = enc_tex_bindless_ur(0, 255, 10, 11, 2, 1, 0xF, 0);
+    let tex_vec_lod_dref = {
+        // Non-scalar (bit 60 = 0), 2D (dim=1), mask=1, dref (bit 78 = 1), explicit LOD (lod_mode=3)
+        let w1 = 12u32 | ((2u32 & 0x3F) << 8) | (1u32 << 29);
+        let w2 = 255u32 | (1u32 << 8) | (1u32 << 14) | (7u32 << 17) | (3u32 << 23) | (1u32 << 27);
+        [pt_w0(0xF60, 14, 10), w1, w2, 0]
+    };
+    let tld_2d_ll_aoffi = {
+        // 0xB66 bound TLD 2D.LL.AOFFI: bank=0, off=0x20 (word 8), bit 60=1, dim=1,
+        // dest=16, dest_b=22 (channels 0..1 -> R16..R17, channels 2..3 -> R22..R23),
+        // mask=0xF, bit 76 (AOFFI)=1, lod_mode=3
+        let w1 = 20u32 | (8u32 << 8) | (1u32 << 28) | (1u32 << 29);
+        let w2 = 22u32 | (0xFu32 << 8) | (1u32 << 12) | (7u32 << 17) | (3u32 << 23);
+        [pt_w0(0xB66, 16, 18), w1, w2, 0]
+    };
+    let insns: &[[u32; 4]] = &[
+        enc_uldc(2, 0, 0x10, 4),
+        enc_mov32i(2, 0x3F80_0000), // sentinel 1.0f in R2 must survive tex_drop_hi!
+        enc_mov32i(10, 0.25f32.to_bits()),
+        enc_mov32i(11, 0.75f32.to_bits()),
+        enc_mov32i(12, 1.0f32.to_bits()), // LOD for vec TEX
+        enc_mov32i(13, 0.5f32.to_bits()), // dref for vec TEX
+        tex_drop_hi,
+        tex_vec_lod_dref,
+        enc_mov32i(18, 4),    // TLD x
+        enc_mov32i(19, 8),    // TLD y
+        enc_mov32i(20, 0),    // TLD lod
+        enc_mov32i(21, 0x12), // TLD AOFFI (+2, +1)
+        tld_2d_ll_aoffi,
+        // Route R2 (untouched sentinel), R14 (vec TEX dref), R16, R23 to RT0
+        [pt_w0(0x202, 0, 0), 2, 0xF << 8, 0],
+        [pt_w0(0x202, 1, 0), 14, 0xF << 8, 0],
+        [pt_w0(0x202, 2, 0), 16, 0xF << 8, 0],
+        [pt_w0(0x202, 3, 0), 23, 0xF << 8, 0],
+        enc_exit(),
+    ];
+    let stream = build_ampere_stream(fs_hdr, insns);
+    let res = translate_ampere_to_spirv(&stream, &TranslateConfig::default())
+        .expect("TEX vector extra regs + TLD.AOFFI");
+    assert_spirv_val_passes("ampere_tex_vec_and_tld_aoffi", &res.spirv);
+
+    let header = MaxwellHeader::parse(&fs_hdr).expect("fragment header");
+    let code = pack_instructions(insns);
+    let prog = lower_ampere(&header, &code, &TranslateConfig::default())
+        .expect("lower")
+        .program;
+    let insts: Vec<&Inst> = prog
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().map(|n| &n.inst))
+        .collect();
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            Inst::FetchTex {
+                offset: [Some(_), Some(_), None],
+                ..
+            }
+        )),
+        "TLD.AOFFI must populate 2D texel offset in FetchTex"
+    );
+    // Vector TEX with explicit LOD (1.0 in R12) + dref (0.5 in R13) must read distinct values.
+    let vec_dref_distinct = insts.iter().any(|i| {
+        matches!(
+            i,
+            Inst::SampleTex {
+                lod: viberden_shader::ir::TexLodMode::ExplicitLod(l),
+                dref: Some(d),
+                ..
+            } if l != d
+        )
+    });
+    assert!(
+        vec_dref_distinct,
+        "non-scalar TEX with LOD + dref must read consecutive registers from src_b"
+    );
+    // Output color target 0 channel 0 (from R2) must still come from the constant 1.0f sentinel,
+    // proving `dest_b == RZ` discarded channels 2..3 without clobbering R2.
+    let rt0_r_val = insts.iter().find_map(|i| match i {
+        Inst::StoreAttr {
+            attr: viberden_shader::ir::AttrId::ColorTarget(0, 0),
+            value,
+        } => Some(*value),
+        _ => None,
+    });
+    let const_one_used = rt0_r_val.is_some_and(|v| {
+        prog.blocks.iter().flat_map(|b| b.insts.iter()).any(|n| {
+            n.id == v
+                && matches!(
+                    n.inst,
+                    Inst::BitcastU32ToF32(src) if prog.blocks.iter().flat_map(|b| b.insts.iter()).any(|m| m.id == src && matches!(m.inst, Inst::ConstU32(0x3F80_0000)))
+                )
+        })
+    });
+    assert!(
+        const_one_used,
+        "TEX with dest_b == RZ must discard channels 2..3 and preserve live R2"
+    );
+}

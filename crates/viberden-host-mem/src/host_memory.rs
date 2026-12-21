@@ -1162,6 +1162,12 @@ pub struct HostMemory<T, L> {
     /// When `true` (single-host non-verify runs), skips enqueuing `CpuWriteLogBank` entries while
     /// preserving writer registration validation and all coherence/epoch updates.
     write_log_discard: AtomicBool,
+    /// When `true` (`cpu_accuracy=fast` with inline fastmem exclusives), Dynarmic's own
+    /// `ExclusiveMonitor` has already verified and cleared the exclusive reservation before
+    /// invoking `MemoryWriteExclusive*` fallback callbacks on protected pages; perform a direct
+    /// hardware atomic compare-exchange instead of requiring a Rust `PhysicalExclusiveMonitor`
+    /// reservation.
+    fastmem_inline_exclusives: AtomicBool,
     producer_write_lands: AtomicU64,
     producer_read_lands: AtomicU64,
     producer_overlay_hits: AtomicU64,
@@ -1330,6 +1336,7 @@ impl<T, L> HostMemory<T, L> {
             fastmem_cb_marked: AtomicU64::new(0),
             producer_cpu_write_overlay: AtomicBool::new(false),
             write_log_discard: AtomicBool::new(false),
+            fastmem_inline_exclusives: AtomicBool::new(false),
             producer_write_lands: AtomicU64::new(0),
             producer_read_lands: AtomicU64::new(0),
             producer_overlay_hits: AtomicU64::new(0),
@@ -1338,6 +1345,14 @@ impl<T, L> HostMemory<T, L> {
             armed_invalidation_epoch: AtomicU64::new(0),
             region_write_epochs,
         })
+    }
+
+    /// Configures whether inline fastmem exclusives (`VIBERDEN_CFG_FASTMEM_EXCLUSIVE_ACCESS`)
+    /// own exclusive reservations in Dynarmic's monitor, so `write_exclusive` fallbacks perform a
+    /// direct hardware atomic compare-exchange against `DeviceMemory`.
+    pub fn set_fastmem_inline_exclusives(&self, enabled: bool) {
+        self.fastmem_inline_exclusives
+            .store(enabled, Ordering::Release);
     }
 
     /// Returns the attached active fastmem [`FastmemArena`] only when it shares physical DRAM
@@ -4130,9 +4145,58 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         };
 
         let (mut state, _) = self.prepare_write_phase1(addr, len, writer, true, None, segments)?;
-        let (committed, cleared_pages) =
+        let (committed, cleared_pages) = if self.fastmem_inline_exclusives.load(Ordering::Acquire) {
+            let committed = if let &[seg] = segments.as_slice() {
+                self.device_memory
+                    .atomic_compare_exchange_bytes(seg.paddr, expected, value)
+                    .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?
+            } else {
+                let mut current = [0_u8; 16];
+                let mut offset = 0_usize;
+                for &seg in segments.iter() {
+                    let range = next_segment_range(&mut offset, seg, addr, len)?;
+                    let dst_slice = current
+                        .get_mut(range)
+                        .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                    self.device_memory
+                        .read_physical(seg.paddr, dst_slice)
+                        .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                }
+                if current.get(..len_usize) != Some(expected) {
+                    false
+                } else {
+                    let mut write_off = 0_usize;
+                    for &seg in segments.iter() {
+                        let range = next_segment_range(&mut write_off, seg, addr, len)?;
+                        let src_slice = value
+                            .get(range)
+                            .ok_or_else(|| fault(addr, len, CoherenceFaultKind::Other))?;
+                        self.device_memory
+                            .write_physical(seg.paddr, src_slice)
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
+                    }
+                    true
+                }
+            };
+            let mut cleared = Vec::new();
+            if committed {
+                for &seg in segments.iter() {
+                    cleared.extend(
+                        self.exclusive_monitor
+                            .invalidate_physical_range_returning_cleared(seg.paddr, seg.len),
+                    );
+                }
+            }
+            (committed, cleared)
+        } else {
             self.exclusive_monitor
                 .commit_segments_with_lock(core_id, segments, || {
+                    if let &[seg] = segments.as_slice() {
+                        return self
+                            .device_memory
+                            .atomic_compare_exchange_bytes(seg.paddr, expected, value)
+                            .map_err(|_| fault(addr, len, CoherenceFaultKind::Other));
+                    }
                     let mut current = [0_u8; 16];
                     let mut offset = 0_usize;
                     for &seg in segments.iter() {
@@ -4158,7 +4222,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                             .map_err(|_| fault(addr, len, CoherenceFaultKind::Other))?;
                     }
                     Ok(true)
-                })?;
+                })?
+        };
 
         if !committed {
             self.sync_cleared_exclusive_pages(&state.ledger, &cleared_pages);

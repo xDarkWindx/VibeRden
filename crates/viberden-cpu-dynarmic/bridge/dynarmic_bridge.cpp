@@ -106,6 +106,7 @@ template <typename UserConfig>
 void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config) {
     if (config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_BY_CAUSE) {
         uc.recompile_on_fastmem_failure = true;
+        uc.recompile_on_exclusive_fastmem_failure = true;
         const uint64_t arena_base = reinterpret_cast<uintptr_t>(config->fastmem_arena_ptr);
         const uint64_t arena_end =
             (config->fastmem_arena_size <= UINT64_MAX - arena_base)
@@ -132,6 +133,7 @@ void ConfigureFastmemFaultPolicy(UserConfig& uc, const ViberdenCpuConfig* config
     } else {
         uc.recompile_on_fastmem_failure =
             config->fastmem_fault_site_mode == VIBERDEN_FASTMEM_FAULT_RECOMPILE;
+        uc.recompile_on_exclusive_fastmem_failure = uc.recompile_on_fastmem_failure;
     }
 }
 
@@ -514,6 +516,90 @@ struct ViberdenDynarmicHandle final : Dynarmic::A64::UserCallbacks {
             SignalCallbackPanic(true);
         }
         return {0, 0};
+    }
+
+    bool MemoryWriteExclusive8(Dynarmic::A64::VAddr vaddr, std::uint8_t value, std::uint8_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_8(active_user_data, vaddr, value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive16(Dynarmic::A64::VAddr vaddr, std::uint16_t value, std::uint16_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_16(active_user_data, vaddr, value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive32(Dynarmic::A64::VAddr vaddr, std::uint32_t value, std::uint32_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_32(active_user_data, vaddr, value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive64(Dynarmic::A64::VAddr vaddr, std::uint64_t value, std::uint64_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_64(active_user_data, vaddr, value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive128(
+        Dynarmic::A64::VAddr vaddr,
+        Dynarmic::A64::Vector value,
+        Dynarmic::A64::Vector expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_128(
+            active_user_data, vaddr, value[0], value[1], expected[0], expected[1], &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
     }
 
     bool MemoryWriteExclusiveDirect8(Dynarmic::A64::VAddr vaddr, std::uint8_t value) override {
@@ -1615,6 +1701,74 @@ struct ViberdenDynarmicA32Handle final : public Dynarmic::A32::UserCallbacks {
             SignalCallbackPanic(true);
         }
         return 0;
+    }
+
+    bool MemoryWriteExclusive8(Dynarmic::A32::VAddr vaddr, std::uint8_t value, std::uint8_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_8(
+            active_user_data, static_cast<uint64_t>(vaddr), value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive16(Dynarmic::A32::VAddr vaddr, std::uint16_t value, std::uint16_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_16(
+            active_user_data, static_cast<uint64_t>(vaddr), value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive32(Dynarmic::A32::VAddr vaddr, std::uint32_t value, std::uint32_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_32(
+            active_user_data, static_cast<uint64_t>(vaddr), value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
+    }
+
+    bool MemoryWriteExclusive64(Dynarmic::A32::VAddr vaddr, std::uint64_t value, std::uint64_t expected) override {
+        ClearLocalExclusive();
+        uint8_t ok = 0;
+        ViberdenMemoryFaultOut fault{};
+        const uint32_t st = cb.memory_write_exclusive_64(
+            active_user_data, static_cast<uint64_t>(vaddr), value, expected, &ok, &fault);
+        if (st == VIBERDEN_CB_OK) {
+            return ok != 0;
+        }
+        if (st == VIBERDEN_CB_FAULT) {
+            SignalMemoryFault(fault);
+        } else {
+            SignalCallbackPanic(true);
+        }
+        return false;
     }
 
     bool MemoryWriteExclusiveDirect8(Dynarmic::A32::VAddr vaddr, std::uint8_t value) override {

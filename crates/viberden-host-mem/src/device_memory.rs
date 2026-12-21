@@ -11,7 +11,7 @@ use std::slice;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(test)]
 static TEST_DROPPED_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
@@ -500,6 +500,138 @@ impl DeviceMemory {
             }
             Err(obs) => Ok(Err(u32::from_le(obs))),
         }
+    }
+
+    /// Atomically compares and exchanges an aligned `1`, `2`, `4`, `8`, or `16`-byte value in
+    /// physical RAM (`SeqCst`), marking the containing guest page dirty on success.
+    ///
+    /// Synchronizes coherently with concurrent fastmem guest CPU cores executing hardware
+    /// `lock cmpxchg` / `lock cmpxchg16b` over the shared backing section.
+    pub(crate) fn atomic_compare_exchange_bytes(
+        &self,
+        paddr: GuestPAddr,
+        expected: &[u8],
+        desired: &[u8],
+    ) -> Result<bool, HostMemoryError> {
+        let len_usize = desired.len();
+        if expected.len() != len_usize
+            || !matches!(len_usize, 1 | 2 | 4 | 8 | 16)
+            || (paddr.get() & (u64::try_from(len_usize).unwrap_or(1) - 1)) != 0
+        {
+            return Err(HostMemoryError::PhysicalRangeOverflow {
+                paddr,
+                len: ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)),
+            });
+        }
+        let (start, end) =
+            self.validate_physical_range(paddr, ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)))?;
+        let base = self.atomic_slice().as_ptr();
+        // SAFETY: `self` owns a page-aligned (`>= 4096` B) live backing allocation covering
+        // `[start, end)`, and `start` is naturally aligned for `len_usize`.
+        let cell_ptr = unsafe { base.add(start) };
+        let ok = match len_usize {
+            1 => {
+                let Some((&exp, &des)) = expected.first().zip(desired.first()) else {
+                    return Ok(false);
+                };
+                // SAFETY: `cell_ptr` points to a valid live `AtomicU8` in `self.atomic_slice()`.
+                let atomic = unsafe { &*cell_ptr };
+                atomic
+                    .compare_exchange(exp, des, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            }
+            2 => {
+                let (Ok(exp_b), Ok(des_b)) = (<[u8; 2]>::try_from(expected), <[u8; 2]>::try_from(desired))
+                else {
+                    return Ok(false);
+                };
+                // SAFETY: `cell_ptr` is 2-byte aligned and valid for 2 bytes; `DeviceMemory`
+                // never creates `&mut` references over its backing.
+                let atomic = unsafe { AtomicU16::from_ptr(cell_ptr.cast::<u16>().cast_mut()) };
+                atomic
+                    .compare_exchange(
+                        u16::from_ne_bytes(exp_b),
+                        u16::from_ne_bytes(des_b),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            }
+            4 => {
+                let (Ok(exp_b), Ok(des_b)) = (<[u8; 4]>::try_from(expected), <[u8; 4]>::try_from(desired))
+                else {
+                    return Ok(false);
+                };
+                // SAFETY: `cell_ptr` is 4-byte aligned and valid for 4 bytes; `DeviceMemory`
+                // never creates `&mut` references over its backing.
+                let atomic = unsafe { AtomicU32::from_ptr(cell_ptr.cast::<u32>().cast_mut()) };
+                atomic
+                    .compare_exchange(
+                        u32::from_ne_bytes(exp_b),
+                        u32::from_ne_bytes(des_b),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            }
+            8 => {
+                let (Ok(exp_b), Ok(des_b)) = (<[u8; 8]>::try_from(expected), <[u8; 8]>::try_from(desired))
+                else {
+                    return Ok(false);
+                };
+                // SAFETY: `cell_ptr` is 8-byte aligned and valid for 8 bytes; `DeviceMemory`
+                // never creates `&mut` references over its backing.
+                let atomic = unsafe { AtomicU64::from_ptr(cell_ptr.cast::<u64>().cast_mut()) };
+                atomic
+                    .compare_exchange(
+                        u64::from_ne_bytes(exp_b),
+                        u64::from_ne_bytes(des_b),
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+            }
+            16 => {
+                let (Ok(exp_b), Ok(des_b)) =
+                    (<[u8; 16]>::try_from(expected), <[u8; 16]>::try_from(desired))
+                else {
+                    return Ok(false);
+                };
+                #[cfg(all(target_arch = "x86_64", target_feature = "cmpxchg16b"))]
+                {
+                    let exp_val = u128::from_ne_bytes(exp_b);
+                    let des_val = u128::from_ne_bytes(des_b);
+                    // SAFETY: `cell_ptr` is 16-byte aligned and valid for 16 bytes inside
+                    // `DeviceMemory`, and `cmpxchg16b` is enabled by target_feature.
+                    let prev = unsafe {
+                        std::arch::x86_64::cmpxchg16b(
+                            cell_ptr.cast::<u128>().cast_mut(),
+                            exp_val,
+                            des_val,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                    };
+                    prev == exp_val
+                }
+                #[cfg(not(all(target_arch = "x86_64", target_feature = "cmpxchg16b")))]
+                {
+                    let mut cur = [0_u8; 16];
+                    self.read_physical(paddr, &mut cur)?;
+                    if cur == exp_b {
+                        self.write_physical(paddr, &des_b)?;
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        if ok {
+            self.mark_dirty_range(start, end);
+        }
+        Ok(ok)
     }
 
     /// Writes `src` into physical RAM using relaxed byte atomics.

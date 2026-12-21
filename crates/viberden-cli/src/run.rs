@@ -14937,6 +14937,9 @@ fn execute_run_guest_backend(
                         args.max_steps.is_some() || cpu_accuracy == CpuAccuracyMode::Exact;
                     run_with_multicore_host_fastmem(dram_bytes, rewatch, core_count, |host| {
                         let arena = host.fastmem_arena().cloned();
+                        host.set_fastmem_inline_exclusives(
+                            mode == CoreExecutionMode::Fast && arena.is_some(),
+                        );
                         execute_multicore_cpu_on_host_with_resources(
                             host,
                             image,
@@ -14979,6 +14982,9 @@ fn execute_run_guest_backend(
                 } else {
                     run_with_single_host_fastmem(dram_bytes, rewatch, |host| {
                         let arena = host.fastmem_arena().cloned();
+                        host.set_fastmem_inline_exclusives(
+                            mode == CoreExecutionMode::Fast && arena.is_some(),
+                        );
                         execute_single_cpu_on_host_with_resources(
                             host,
                             image,

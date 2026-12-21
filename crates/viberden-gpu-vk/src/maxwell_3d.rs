@@ -18224,7 +18224,9 @@ impl Maxwell3dVkSession {
                     || (req.desc.stencil_state.enable
                         && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
                             || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
-                let fast_pass_key = if !req.rts.is_empty() && req.rts.len() <= MAX_COLOR_ATTACHMENTS
+                let fast_pass_key = if !req.rts.is_empty()
+                    && req.rts.len() <= MAX_COLOR_ATTACHMENTS
+                    && (req.rts.iter().any(Option::is_some) || req.zeta.is_some())
                 {
                     let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
                     let mut ok = true;

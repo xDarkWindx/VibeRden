@@ -24403,32 +24403,54 @@ fn check_cross_class_storage_image_aliases_with_extra_tex(
         reject_overlapping_writable_ssbos_diag(storage_img_ranges, bus, last_err.as_deref_mut()),
         alias_rejects,
     )?;
-    let mut other_ranges = ssbo_ranges.to_vec();
+    let mut other_ranges: Vec<(viberden_gpu_core::GpuVAddrRange, bool, String)> = ssbo_ranges
+        .iter()
+        .map(|&(r, w)| (r, w, "ssbo".to_string()))
+        .collect();
     for tex in textures_2d {
         if !tex.guest_ranges.is_empty() {
-            other_ranges.extend(tex.guest_ranges.iter().copied().map(|r| (r, false)));
+            other_ranges.extend(
+                tex.guest_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| (r, false, "tex".to_string())),
+            );
         } else if let Some(r) = tex.guest_range {
-            other_ranges.push((r, false));
+            other_ranges.push((r, false, "tex".to_string()));
         }
     }
     for &r in extra_tex_ranges {
-        other_ranges.push((r, false));
+        other_ranges.push((r, false, "resident_tex".to_string()));
     }
-    for rt in rts.iter().flatten() {
-        other_ranges.push((rt.range, true));
+    for (slot, opt_rt) in rts.iter().enumerate() {
+        if let Some(rt) = opt_rt {
+            other_ranges.push((
+                rt.range,
+                true,
+                format!(
+                    "rt[{slot}]({}x{}x{} fmt=0x{:x} vol={})",
+                    rt.width, rt.height, rt.depth, rt.format, rt.is_volume
+                ),
+            ));
+        }
     }
     if let Some(z) = active_zeta {
-        other_ranges.push((z.range, true));
+        other_ranges.push((
+            z.range,
+            true,
+            format!("zeta({}x{}x{} fmt=0x{:x})", z.width, z.height, z.depth, z.format),
+        ));
     }
     for &(img_r, img_w) in storage_img_ranges {
-        for &(other_r, other_w) in &other_ranges {
-            if (img_w || other_w) && gpu_ranges_alias(img_r, other_r, bus)? {
+        for (other_r, other_w, other_kind) in &other_ranges {
+            if (img_w || *other_w) && gpu_ranges_alias(img_r, *other_r, bus)? {
                 if let Some(slot) = last_err.as_deref_mut() {
                     *slot = Some(format!(
-                        "maxwell3d_ssbo_overlapping_writable_alias: storage_image=0x{:x}+0x{:x} (writable={}) aliases other=0x{:x}+0x{:x} (writable={})",
+                        "maxwell3d_ssbo_overlapping_writable_alias: storage_image=0x{:x}+0x{:x} (writable={}) aliases {}=0x{:x}+0x{:x} (writable={})",
                         img_r.gpu_va().get(),
                         img_r.len().get(),
                         img_w,
+                        other_kind,
                         other_r.gpu_va().get(),
                         other_r.len().get(),
                         other_w,
@@ -25783,6 +25805,7 @@ type RtPixelReadback = (Vec<Option<Vec<u8>>>, Vec<Vec<u8>>, Vec<Option<Vec<u8>>>
 
 fn read_all_rt_pixels(
     rts: &[Option<Maxwell3dRenderTarget>],
+    formats: &[MaxwellRtFormat],
     fb_w: u32,
     fb_h: u32,
     turing_gob_swap: bool,
@@ -25792,12 +25815,15 @@ fn read_all_rt_pixels(
     let mut full_rt_pixels = Vec::with_capacity(rts.len());
     let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
     let mut swizzled_rt_pixels = Vec::with_capacity(rts.len());
-    for opt_rt in rts {
+    for (slot, opt_rt) in rts.iter().enumerate() {
         let Some(rt) = opt_rt else {
+            let bpp = formats
+                .get(slot)
+                .map_or(4usize, |f| usize::try_from(f.bytes_per_pixel()).unwrap_or(4));
             let dummy_len = usize::try_from(fb_w)
                 .ok()
                 .and_then(|w| w.checked_mul(usize::try_from(fb_h).ok()?))
-                .and_then(|px| px.checked_mul(4))
+                .and_then(|px| px.checked_mul(bpp))
                 .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
             full_rt_pixels.push(None);
             swizzled_rt_pixels.push(None);
@@ -30314,7 +30340,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             }
             self.recycle_missed_preamble(cached);
         }
-        let ctx = validate_draw_preconditions_into(
+        let mut ctx = validate_draw_preconditions_into(
             cmd,
             bus,
             std::mem::take(&mut self.scratch_ctx_rts),
@@ -30638,6 +30664,48 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             None
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_sh_ns, t_sh);
+        // On Maxwell hardware, an RT slot whose fragment shader emits no color output
+        // (`SPH.omap.target[slot] == 0`) or whose `color_write_mask == 0` (or when rasterizer
+        // discard is active) is never modified by the ROP (matching Vibeden's
+        // `fragment_store_mask`). Zero its Vulkan blend mask (avoiding undefined writes) and
+        // unbind it as `VK_NULL_HANDLE` whenever safe for pipeline output-type matching so
+        // untouched RTs neither dirty resident VRAM nor falsely alias storage images/textures.
+        if !ctx.rts.is_empty() {
+            let mut fs_color_mask = 0u8;
+            for attr in &fs_tr.resources.output_attrs {
+                if let viberden_shader::ir::AttrId::ColorTarget(slot, _) = *attr
+                    && slot < 8
+                {
+                    fs_color_mask |= 1u8 << slot;
+                }
+            }
+            for (slot, opt_rt) in ctx.rts.iter_mut().enumerate() {
+                if opt_rt.is_none() {
+                    continue;
+                }
+                let fs_writes = slot < 8 && (fs_color_mask & (1u8 << slot)) != 0;
+                let blend_writes = blend_states
+                    .get(slot)
+                    .is_some_and(|b| (b.color_write_mask & 0x0F) != 0);
+                if !fs_writes || !cmd.rasterize_enable {
+                    *opt_rt = None;
+                    if let Some(blend) = blend_states.get_mut(slot) {
+                        *blend = BlendState {
+                            color_write_mask: 0,
+                            ..BlendState::default()
+                        };
+                    }
+                } else if !blend_writes {
+                    let is_float_output = ctx.formats.get(slot).is_some_and(|&f| {
+                        crate::maxwell_3d::color_output_type_for_rt(f)
+                            == viberden_shader::ColorOutputType::Float
+                    });
+                    if is_float_output {
+                        *opt_rt = None;
+                    }
+                }
+            }
+        }
         let mut vertex_layout = std::mem::take(&mut self.scratch_vertex_layout);
         map_maxwell_vertex_layout_for_inputs_into(
             &cmd.vertex_streams,
@@ -30975,6 +31043,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
         let (mut full_rt_pixels, mut initial_rt_pixels, mut swizzled_rt_pixels) =
             read_all_rt_pixels(
                 &ctx.rts,
+                &ctx.formats,
                 ctx.pixel_width,
                 ctx.height,
                 self.config.turing_gob_swap,

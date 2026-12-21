@@ -15109,12 +15109,12 @@ impl VkMaxwell3dSink {
             (Vec::new(), Vec::new())
         };
         let t_alias = timers_enabled.then(Instant::now);
-        let (uint_tex_mask, sint_tex_mask) = if sampled_textures.is_empty() {
-            (0, 0)
+        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask) = if sampled_textures.is_empty() {
+            (0, 0, 0)
         } else {
             compute_sampled_tex_type_masks(&sampled_textures)
         };
-        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
+        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 || unnormalized_tex_mask != 0 {
             compute_sink.retranslate_for_resident(
                 &snapshot.qmd,
                 &code,
@@ -15122,6 +15122,7 @@ impl VkMaxwell3dSink {
                 isa,
                 uint_tex_mask,
                 sint_tex_mask,
+                unnormalized_tex_mask,
             )?
         } else {
             tr

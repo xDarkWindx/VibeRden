@@ -939,6 +939,7 @@ pub(crate) struct ComputeSampledTextureReq {
     pub(crate) mip_regions: Arc<[Maxwell3dMipCopyRegion]>,
     pub(crate) pixels: Arc<[u8]>,
     pub(crate) metadata_only: bool,
+    pub(crate) normalized_coords: bool,
     pub(crate) sampler: Maxwell3dSamplerConfig,
     /// When set, binds an existing resident VRAM surface directly instead of uploading `pixels`.
     pub(crate) resident_surface: Option<crate::resident_surfaces::ResidentSurfaceKey>,
@@ -1585,6 +1586,7 @@ fn make_null_compute_texture(
         }]),
         pixels,
         metadata_only: false,
+        normalized_coords: true,
         sampler,
         resident_surface: None,
         resident_assemble: None,
@@ -1592,9 +1594,11 @@ fn make_null_compute_texture(
     }
 }
 
-pub(crate) fn compute_sampled_tex_type_masks(textures: &[ComputeSampledTextureReq]) -> (u128, u128) {
+pub(crate) fn compute_sampled_tex_type_masks(
+    textures: &[ComputeSampledTextureReq],
+) -> (u128, u128, u128) {
     let base_binding = viberden_shader::texture_2d_descriptor_binding(ShaderStage::Compute, 0);
-    let (mut uint_mask, mut sint_mask) = (0u128, 0u128);
+    let (mut uint_mask, mut sint_mask, mut unnorm_mask) = (0u128, 0u128, 0u128);
     for tex in textures {
         let slot = tex.binding.saturating_sub(base_binding);
         if slot < 128 {
@@ -1604,9 +1608,12 @@ pub(crate) fn compute_sampled_tex_type_masks(textures: &[ComputeSampledTextureRe
             } else if crate::maxwell_3d_sink::is_sint_vk_format(tex.vk_format) {
                 sint_mask |= bit;
             }
+            if !tex.normalized_coords {
+                unnorm_mask |= bit;
+            }
         }
     }
-    (uint_mask, sint_mask)
+    (uint_mask, sint_mask, unnorm_mask)
 }
 
 #[cfg(test)]
@@ -1858,17 +1865,13 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 mip_regions: Arc::from([]),
                 pixels: Arc::from([]),
                 metadata_only: true,
+                normalized_coords: true,
                 sampler,
                 resident_surface: None,
                 resident_assemble: None,
                 content_id: 0,
             });
             continue;
-        }
-        if !tic.normalized_coords {
-            return Err(GpuExecError::UnsupportedOp {
-                op: "kepler_compute_unnormalized_texture_coords",
-            });
         }
         if sampler_uses_mirror_clamp(&sampler) && !limits.sampler_mirror_clamp_to_edge {
             return Err(GpuExecError::UnsupportedOp {
@@ -2019,6 +2022,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                         mip_regions: Arc::from([]),
                         pixels: Arc::from([]),
                         metadata_only: false,
+                        normalized_coords: tic.normalized_coords,
                         sampler,
                         resident_surface: Some(surface_key),
                         resident_assemble: None,
@@ -2153,6 +2157,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                         mip_regions: Arc::from([]),
                         pixels: Arc::from([]),
                         metadata_only: false,
+                        normalized_coords: tic.normalized_coords,
                         sampler,
                         resident_surface: None,
                         resident_assemble: Some(ComputeMipAssembleReq {
@@ -2283,6 +2288,7 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
             mip_regions: decoded.mip_regions,
             pixels: decoded.pixels,
             metadata_only: false,
+            normalized_coords: tic.normalized_coords,
             sampler,
             resident_surface: None,
             resident_assemble: None,
@@ -4465,6 +4471,7 @@ struct ComputeTranslateCacheKey {
     local_memory_size: u64,
     uint_tex_mask: u128,
     sint_tex_mask: u128,
+    unnormalized_tex_mask: u128,
     sampled_buffer_tex_mask: u128,
 }
 
@@ -4848,6 +4855,7 @@ error={err_msg}
             0,
             0,
             0,
+            0,
         )?;
         if let Some(t) = t_sh {
             self.perf.shader_ns = self
@@ -4858,6 +4866,10 @@ error={err_msg}
         Ok((final_arc, code_hash, isa, tr))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards typed and unnormalized sampled texture masks for resident compute retranslation"
+    )]
     pub(crate) fn retranslate_for_resident(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -4866,6 +4878,7 @@ error={err_msg}
         isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
+        unnormalized_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_arc_and_hash(
             qmd,
@@ -4875,6 +4888,7 @@ error={err_msg}
             isa,
             uint_tex_mask,
             sint_tex_mask,
+            unnormalized_tex_mask,
             0,
         )
     }
@@ -4962,9 +4976,13 @@ error={err_msg}
         code: &[u8],
         isa: ShaderIsa,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
-        self.translate_compute_cached_with_tex_masks(qmd, code, isa, 0, 0, 0)
+        self.translate_compute_cached_with_tex_masks(qmd, code, isa, 0, 0, 0, 0)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards typed, unnormalized, and buffer texture masks to cached translation"
+    )]
     fn translate_compute_cached_with_tex_masks(
         &mut self,
         qmd: &viberden_gpu_core::QmdDescriptor,
@@ -4972,6 +4990,7 @@ error={err_msg}
         isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
+        unnormalized_tex_mask: u128,
         sampled_buffer_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         self.translate_compute_cached_with_arc_and_hash(
@@ -4982,6 +5001,7 @@ error={err_msg}
             isa,
             uint_tex_mask,
             sint_tex_mask,
+            unnormalized_tex_mask,
             sampled_buffer_tex_mask,
         )
     }
@@ -4999,6 +5019,7 @@ error={err_msg}
         isa: ShaderIsa,
         uint_tex_mask: u128,
         sint_tex_mask: u128,
+        unnormalized_tex_mask: u128,
         sampled_buffer_tex_mask: u128,
     ) -> Result<CachedComputeTranslation, GpuExecError> {
         let local_memory_size = u64::from(qmd.shader_local_memory_low_size)
@@ -5013,6 +5034,7 @@ error={err_msg}
             local_memory_size,
             uint_tex_mask,
             sint_tex_mask,
+            unnormalized_tex_mask,
             sampled_buffer_tex_mask,
         };
         self.translation_cache_seq = self.translation_cache_seq.saturating_add(1);
@@ -5029,6 +5051,7 @@ error={err_msg}
         translate_config.isa = isa;
         translate_config.uint_tex_mask = uint_tex_mask;
         translate_config.sint_tex_mask = sint_tex_mask;
+        translate_config.unnormalized_tex_mask = unnormalized_tex_mask;
         translate_config.sampled_buffer_tex_mask = sampled_buffer_tex_mask;
         let translated = match isa {
             ShaderIsa::Maxwell => {
@@ -5321,6 +5344,7 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             0,
             0,
             0,
+            0,
         )?;
         self.perf.shader_ns = self
             .perf
@@ -5421,14 +5445,16 @@ impl KeplerComputeSink for VkKeplerComputeSink {
             .tex_ns
             .saturating_add(u64::try_from(t_tex.elapsed().as_nanos()).unwrap_or(u64::MAX));
         let t_alias = std::time::Instant::now();
-        let (uint_tex_mask, sint_tex_mask) = compute_sampled_tex_type_masks(&sampled_textures);
-        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 {
+        let (uint_tex_mask, sint_tex_mask, unnormalized_tex_mask) =
+            compute_sampled_tex_type_masks(&sampled_textures);
+        let tr = if uint_tex_mask != 0 || sint_tex_mask != 0 || unnormalized_tex_mask != 0 {
             self.translate_compute_cached_with_tex_masks(
                 &snapshot.qmd,
                 &code,
                 isa,
                 uint_tex_mask,
                 sint_tex_mask,
+                unnormalized_tex_mask,
                 0,
             )?
         } else {

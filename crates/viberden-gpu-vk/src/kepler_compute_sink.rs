@@ -117,6 +117,7 @@ pub(crate) struct ComputeDeviceLimits {
     pub(crate) work_group_invocations: u32,
     pub(crate) shared_memory_size: u32,
     pub(crate) sampler_mirror_clamp_to_edge: bool,
+    pub(crate) sampler_filter_minmax: bool,
     pub(crate) storage_image_extended_formats: bool,
     pub(crate) min_subgroup_size: u32,
     pub(crate) subgroup_size: u32,
@@ -133,6 +134,7 @@ impl Default for ComputeDeviceLimits {
             work_group_invocations: 128,
             shared_memory_size: 16_384,
             sampler_mirror_clamp_to_edge: false,
+            sampler_filter_minmax: false,
             storage_image_extended_formats: false,
             min_subgroup_size: 32,
             subgroup_size: 32,
@@ -150,6 +152,7 @@ impl ComputeDeviceLimits {
     pub(crate) fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
+        sampler_filter_minmax: bool,
         storage_image_extended_formats: bool,
         min_subgroup_size: u32,
         subgroup_size: u32,
@@ -162,6 +165,7 @@ impl ComputeDeviceLimits {
             work_group_invocations: limits.max_compute_work_group_invocations,
             shared_memory_size: limits.max_compute_shared_memory_size,
             sampler_mirror_clamp_to_edge,
+            sampler_filter_minmax,
             storage_image_extended_formats,
             min_subgroup_size,
             subgroup_size,
@@ -1888,6 +1892,11 @@ pub(crate) fn fetch_compute_textures_2d_with_resident<B: AsRef<[u8]>>(
                 op: "kepler_compute_sampler_mirror_clamp_unsupported",
             });
         }
+        if sampler.reduction_mode_create_info().is_some() && !limits.sampler_filter_minmax {
+            return Err(GpuExecError::UnsupportedOp {
+                op: "kepler_compute_sampler_filter_minmax_unsupported",
+            });
+        }
         // Fast path: match a single-mip (mip 0 or res_min == eff_max) 2D/2DArray resident VRAM
         // surface directly (zero landing, zero CPU detile, zero staging upload).
         let eff_max_mip = if tic.texture_type == TextureType::Texture2DNoMipmap {
@@ -3328,10 +3337,22 @@ pub(crate) fn create_transient_image_pooled(
             }
         };
         let sampler = if let Some(sc) = desc.sampler_cfg {
-            let info = sc
-                .for_view_format(desc.vk_format)
-                .to_vk_create_info(false, 1.0, 0.0);
-            // SAFETY: `dev` is live and `info` has no dangling pointers.
+            let eff_sc = sc.for_view_format(desc.vk_format);
+            let mut reduction_info = eff_sc.reduction_mode_create_info();
+            if reduction_info.is_some() && !ctx.sampler_filter_minmax_enabled() {
+                // SAFETY: Roll back view, image, memory on error.
+                unsafe { dev.destroy_image_view(view, None) };
+                // SAFETY: View was just destroyed.
+                unsafe { dev.destroy_image(image, None) };
+                // SAFETY: Image was just destroyed.
+                unsafe { dev.free_memory(memory, None) };
+                return Err(E::UnsupportedDeviceFeature("sampler_filter_minmax"));
+            }
+            let mut info = eff_sc.to_vk_create_info(false, 1.0, 0.0);
+            if let Some(ref mut ri) = reduction_info {
+                info = info.push_next(ri);
+            }
+            // SAFETY: `dev` is live and `info` (plus optional `reduction_info`) stay alive across the call.
             match unsafe { dev.create_sampler(&info, None) } {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -5273,6 +5294,7 @@ error={err_msg}
                                 ComputeDeviceLimits::from_vk_limits(
                                     &props.limits,
                                     lim.sampler_mirror_clamp_to_edge,
+                                    lim.sampler_filter_minmax,
                                     lim.storage_image_extended_formats,
                                     lim.min_subgroup_size,
                                     lim.subgroup_size,
@@ -6468,6 +6490,7 @@ mod tests {
         };
         let lim = ComputeDeviceLimits::from_vk_limits(
             &vk_lim,
+            true,
             true,
             true,
             32,

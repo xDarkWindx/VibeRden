@@ -463,7 +463,8 @@ impl LogicalDeviceFeatureFlags {
     const SHADER_FLOAT16: u32 = 0x1000_0000;
     const SHADER_DRAW_PARAMETERS: u32 = 0x2000_0000;
     const DEPTH_BIAS_FORCE_UNORM: u32 = 0x4000_0000;
-    const ALL: Self = Self(0x7FFF_FFFF);
+    const SAMPLER_FILTER_MINMAX: u32 = 0x8000_0000;
+    const ALL: Self = Self(0xFFFF_FFFF);
 
     const fn contains(self, bit: u32) -> bool {
         (self.0 & bit) != 0
@@ -663,6 +664,7 @@ struct ProbedOptionalFeatures {
     shader_buffer_f32_atomic_add: bool,
     shader_buffer_i64_atomics: bool,
     sampler_mirror_clamp_to_edge: bool,
+    sampler_filter_minmax: bool,
     shader_viewport_index_layer: bool,
     shader_demote_to_helper_invocation: bool,
     bindless_texture_heap: bool,
@@ -736,6 +738,8 @@ fn probe_optional_ssbo_atomic_features(
 
     let mirror_clamp_ok = vk12.sampler_mirror_clamp_to_edge == vk::TRUE
         && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE);
+    let sampler_filter_minmax_ok = vk12.sampler_filter_minmax == vk::TRUE
+        && allow_features.contains(LogicalDeviceFeatureFlags::SAMPLER_FILTER_MINMAX);
     let viewport_index_layer_ok = select_viewport_index_layer_feature(
         multi_viewport_10,
         vk12.shader_output_viewport_index,
@@ -773,6 +777,7 @@ fn probe_optional_ssbo_atomic_features(
         shader_buffer_f32_atomic_add: f32_add_ok,
         shader_buffer_i64_atomics: i64_atom_ok,
         sampler_mirror_clamp_to_edge: mirror_clamp_ok,
+        sampler_filter_minmax: sampler_filter_minmax_ok,
         shader_viewport_index_layer: viewport_index_layer_ok,
         shader_demote_to_helper_invocation: shader_demote_ok,
         bindless_texture_heap: bindless_heap_ok,
@@ -835,6 +840,9 @@ fn init_logical_device(
     if opt.sampler_mirror_clamp_to_edge {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE;
     }
+    if opt.sampler_filter_minmax {
+        enabled_flags.0 |= LogicalDeviceFeatureFlags::SAMPLER_FILTER_MINMAX;
+    }
     if opt.shader_viewport_index_layer {
         enabled_flags.0 |= LogicalDeviceFeatureFlags::SHADER_VIEWPORT_INDEX_LAYER;
         en10 = en10.multi_viewport(true);
@@ -861,6 +869,7 @@ fn init_logical_device(
         .shader_float16(opt.shader_float16)
         .shader_buffer_int64_atomics(opt.shader_buffer_i64_atomics)
         .sampler_mirror_clamp_to_edge(opt.sampler_mirror_clamp_to_edge)
+        .sampler_filter_minmax(opt.sampler_filter_minmax)
         .shader_output_viewport_index(opt.shader_viewport_index_layer)
         .shader_output_layer(opt.shader_viewport_index_layer)
         .shader_sampled_image_array_non_uniform_indexing(opt.bindless_texture_heap)
@@ -1519,6 +1528,13 @@ impl VkHeadlessContext {
     pub const fn sampler_mirror_clamp_to_edge_enabled(&self) -> bool {
         self.enabled_features
             .contains(LogicalDeviceFeatureFlags::SAMPLER_MIRROR_CLAMP_TO_EDGE)
+    }
+
+    /// Returns whether Vulkan 1.2 `samplerFilterMinmax` was enabled on the logical device.
+    #[must_use]
+    pub const fn sampler_filter_minmax_enabled(&self) -> bool {
+        self.enabled_features
+            .contains(LogicalDeviceFeatureFlags::SAMPLER_FILTER_MINMAX)
     }
 
     /// Returns whether Vulkan 1.2 `shaderOutputViewportIndex` + `shaderOutputLayer` were enabled.

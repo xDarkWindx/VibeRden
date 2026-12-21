@@ -690,6 +690,25 @@ impl Maxwell3dBorderColor {
     }
 }
 
+/// Sampler texel reduction mode (`VkSamplerReductionMode`, Vulkan 1.2 core).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Maxwell3dSamplerReduction {
+    #[default]
+    WeightedAverage,
+    Min,
+    Max,
+}
+
+impl Maxwell3dSamplerReduction {
+    pub(crate) const fn to_vk(self) -> vk::SamplerReductionMode {
+        match self {
+            Self::WeightedAverage => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+            Self::Min => vk::SamplerReductionMode::MIN,
+            Self::Max => vk::SamplerReductionMode::MAX,
+        }
+    }
+}
+
 /// Full sampler parameters for a combined image sampler bound to descriptor set 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Maxwell3dSamplerConfig {
@@ -705,12 +724,13 @@ pub struct Maxwell3dSamplerConfig {
     pub compare_op: Option<CompareOp>,
     pub max_anisotropy_bits: u32,
     pub border_color: Maxwell3dBorderColor,
+    pub reduction: Maxwell3dSamplerReduction,
 }
 
 impl Maxwell3dSamplerConfig {
     /// The sampler actually applied to a view of `vk_format`. Integer formats have no filtering:
     /// Tegra point-samples them whatever the TSC says, and Vulkan forbids LINEAR filtering,
-    /// LINEAR mipmapping and anisotropy on them (VUID-vkCmdDraw-magFilter-04553).
+    /// LINEAR mipmapping, anisotropy and min/max reduction on them (VUID-vkCmdDraw-magFilter-04553).
     #[must_use]
     pub const fn for_view_format(mut self, vk_format: vk::Format) -> Self {
         if crate::maxwell_3d_sink::is_uint_vk_format(vk_format)
@@ -720,8 +740,23 @@ impl Maxwell3dSamplerConfig {
             self.mag_filter = Maxwell3dFilter::Nearest;
             self.mipmap_mode = Maxwell3dMipmapMode::Nearest;
             self.max_anisotropy_bits = 1.0f32.to_bits();
+            self.reduction = Maxwell3dSamplerReduction::WeightedAverage;
         }
         self
+    }
+
+    /// Optional `VkSamplerReductionModeCreateInfo` to chain onto `VkSamplerCreateInfo::pNext`.
+    /// Omitted when `reduction` is `WeightedAverage` or when depth comparison is active
+    /// (`VUID-VkSamplerCreateInfo-pNext-06726` forbids `MIN`/`MAX` with `compareEnable = VK_TRUE`).
+    #[must_use]
+    pub(crate) fn reduction_mode_create_info(
+        self,
+    ) -> Option<vk::SamplerReductionModeCreateInfo<'static>> {
+        if self.reduction == Maxwell3dSamplerReduction::WeightedAverage || self.compare_op.is_some()
+        {
+            return None;
+        }
+        Some(vk::SamplerReductionModeCreateInfo::default().reduction_mode(self.reduction.to_vk()))
     }
 }
 
@@ -740,6 +775,7 @@ impl Default for Maxwell3dSamplerConfig {
             compare_op: None,
             max_anisotropy_bits: 1.0_f32.to_bits(),
             border_color: Maxwell3dBorderColor::FloatTransparentBlack,
+            reduction: Maxwell3dSamplerReduction::WeightedAverage,
         }
     }
 }
@@ -2565,6 +2601,7 @@ mod tests {
             compare_op: Some(CompareOp::LessOrEqual),
             max_anisotropy_bits: 8.0_f32.to_bits(),
             border_color: Maxwell3dBorderColor::IntOpaqueWhite,
+            reduction: super::Maxwell3dSamplerReduction::WeightedAverage,
         };
         let full_ci = full.to_vk_create_info(true, 16.0, 15.0);
         assert_eq!(full_ci.mipmap_mode, vk::SamplerMipmapMode::LINEAR);

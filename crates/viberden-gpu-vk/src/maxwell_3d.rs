@@ -556,6 +556,8 @@ pub struct Maxwell3dDeviceLimits {
     pub max_sampler_lod_bias: f32,
     /// Whether Vulkan 1.2 `samplerMirrorClampToEdge` is enabled on the logical device.
     pub sampler_mirror_clamp_to_edge: bool,
+    /// Whether Vulkan 1.2 `samplerFilterMinmax` is enabled on the logical device.
+    pub sampler_filter_minmax: bool,
     /// Whether Vulkan 1.2 `shaderOutputViewportIndex` + `shaderOutputLayer` are enabled.
     pub shader_viewport_index_layer: bool,
     /// Whether Vulkan 1.0 `shaderStorageImageReadWithoutFormat` is enabled.
@@ -743,6 +745,7 @@ impl Maxwell3dDeviceLimits {
             max_sampler_anisotropy: limits.max_sampler_anisotropy,
             max_sampler_lod_bias: limits.max_sampler_lod_bias,
             sampler_mirror_clamp_to_edge: false,
+            sampler_filter_minmax: false,
             shader_viewport_index_layer: false,
             storage_image_read_without_format: false,
             storage_image_write_without_format: false,
@@ -906,6 +909,7 @@ impl Maxwell3dDeviceLimits {
         out.vertex_pipeline_stores_and_atomics =
             context.vertex_pipeline_stores_and_atomics_enabled();
         out.sampler_mirror_clamp_to_edge = context.sampler_mirror_clamp_to_edge_enabled();
+        out.sampler_filter_minmax = context.sampler_filter_minmax_enabled();
         out.shader_viewport_index_layer = context.shader_viewport_index_layer_enabled();
         out.storage_image_read_without_format =
             context.shader_storage_image_read_without_format_enabled();
@@ -9357,6 +9361,7 @@ impl Maxwell3dVkSession {
             crate::kepler_compute_sink::ComputeDeviceLimits::from_vk_limits(
                 &props.limits,
                 ctx.sampler_mirror_clamp_to_edge_enabled(),
+                ctx.sampler_filter_minmax_enabled(),
                 self.device_limits.storage_image_extended_formats,
                 self.device_limits.min_subgroup_size,
                 self.device_limits.subgroup_size,
@@ -9984,6 +9989,9 @@ impl Maxwell3dVkSession {
         if uses_mirror_clamp && !limits.sampler_mirror_clamp_to_edge {
             return Err(E::UnsupportedDeviceFeature("sampler_mirror_clamp_to_edge"));
         }
+        if upload.sampler.reduction_mode_create_info().is_some() && !limits.sampler_filter_minmax {
+            return Err(E::UnsupportedDeviceFeature("sampler_filter_minmax"));
+        }
         Ok(())
     }
 
@@ -10033,12 +10041,19 @@ impl Maxwell3dVkSession {
                 }
             }
         }
-        let sampler_info = cfg.to_vk_create_info(
+        let mut reduction_info = cfg.reduction_mode_create_info();
+        if reduction_info.is_some() && !self.device_limits.sampler_filter_minmax {
+            return Err(E::UnsupportedDeviceFeature("sampler_filter_minmax"));
+        }
+        let mut sampler_info = cfg.to_vk_create_info(
             self.device_limits.sampler_anisotropy(),
             self.device_limits.max_sampler_anisotropy,
             self.device_limits.max_sampler_lod_bias,
         );
-        // SAFETY: `dev` is live and `sampler_info` is valid.
+        if let Some(ref mut ri) = reduction_info {
+            sampler_info = sampler_info.push_next(ri);
+        }
+        // SAFETY: `dev` is live and `sampler_info` (plus optional `reduction_info`) stay alive across the call.
         let sampler = unsafe { dev.create_sampler(&sampler_info, None) }
             .map_err(|e| vk_err("vkCreateSampler", e))?;
         self.sampler_cache.insert(
@@ -23522,6 +23537,7 @@ mod tests {
             framebuffer_depth_sample_counts: 0x0F,
             framebuffer_stencil_sample_counts: 0x0F,
             sampler_mirror_clamp_to_edge: true,
+            sampler_filter_minmax: true,
             shader_viewport_index_layer: true,
             storage_image_read_without_format: true,
             storage_image_write_without_format: true,

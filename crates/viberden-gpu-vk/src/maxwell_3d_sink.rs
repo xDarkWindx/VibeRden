@@ -1829,11 +1829,11 @@ fn map_tsc_max_anisotropy(raw: u8) -> f32 {
 pub(crate) fn build_sampler_from_tsc(
     tsc: &TscDescriptor,
 ) -> Result<Maxwell3dSamplerConfig, GpuExecError> {
-    if tsc.reduction != SamplerReduction::WeightedAverage {
-        return Err(GpuExecError::UnsupportedOp {
-            op: "maxwell3d_tsc_sampler_reduction_unsupported",
-        });
-    }
+    let reduction = match tsc.reduction {
+        SamplerReduction::WeightedAverage => crate::Maxwell3dSamplerReduction::WeightedAverage,
+        SamplerReduction::Min => crate::Maxwell3dSamplerReduction::Min,
+        SamplerReduction::Max => crate::Maxwell3dSamplerReduction::Max,
+    };
     // Per Vibeden `vk_texture_cache.cpp:4211-4219` (#280 [D4]), `WrapMode::Clamp` uses mag_filter.
     let is_linear = tsc.mag_filter == TextureFilter::Linear;
     let address_u = map_tsc_wrap(tsc.wrap[0], is_linear)?;
@@ -1874,6 +1874,7 @@ pub(crate) fn build_sampler_from_tsc(
         compare_op,
         max_anisotropy_bits: map_tsc_max_anisotropy(tsc.max_anisotropy_raw).to_bits(),
         border_color,
+        reduction,
     })
 }
 

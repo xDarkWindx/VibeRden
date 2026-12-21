@@ -4078,6 +4078,218 @@ fn read_u32_le_slice(px: &[u8], off: usize) -> Result<u32, GpuExecError> {
     Ok(u32::from_le_bytes(arr))
 }
 
+fn decode_f16_to_f64(bits: u16) -> f64 {
+    let sign = u32::from(bits & 0x8000).wrapping_shl(16);
+    let exp = u32::from(bits.wrapping_shr(10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let shift = frac.leading_zeros().wrapping_sub(21);
+            let new_frac = frac.wrapping_shl(shift) & 0x03FF;
+            let new_exp = 113_u32.wrapping_sub(shift);
+            sign | new_exp.wrapping_shl(23) | new_frac.wrapping_shl(13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | frac.wrapping_shl(13)
+    } else {
+        sign | exp.wrapping_add(112).wrapping_shl(23) | frac.wrapping_shl(13)
+    };
+    f64::from(f32::from_bits(f32_bits))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "IEEE-754 binary32 to binary16 narrowing with explicit range and rounding handling"
+)]
+fn encode_f64_to_f16(v: f64) -> u16 {
+    let bits = (v as f32).to_bits();
+    let sign = ((bits.wrapping_shr(16)) & 0x8000) as u16;
+    let exp = ((bits.wrapping_shr(23)) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 255 {
+        let payload = if frac != 0 {
+            ((frac.wrapping_shr(13)) as u16).max(1)
+        } else {
+            0
+        };
+        return sign | 0x7C00 | payload;
+    }
+    let unbiased = exp.wrapping_sub(127);
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let round_bias = 0x0FFF_u32.wrapping_add((frac.wrapping_shr(13)) & 1);
+        let rounded = frac.wrapping_add(round_bias);
+        let h_exp = (unbiased.wrapping_add(15) as u32).wrapping_add(rounded.wrapping_shr(23));
+        if h_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        let h_frac = (rounded.wrapping_shr(13)) & 0x03FF;
+        return sign | ((h_exp.wrapping_shl(10) | h_frac) as u16);
+    }
+    if unbiased >= -25 {
+        let mant = 0x0080_0000_u32 | frac;
+        let shift = (-1_i32).wrapping_sub(unbiased) as u32;
+        let half = 1_u32.wrapping_shl(shift.wrapping_sub(1));
+        let mask = 1_u32.wrapping_shl(shift).wrapping_sub(1);
+        let rem = mant & mask;
+        let mut q = mant.wrapping_shr(shift);
+        if rem > half || (rem == half && (q & 1) != 0) {
+            q = q.wrapping_add(1);
+        }
+        return sign | (q as u16);
+    }
+    sign
+}
+
+fn decode_ufloat_to_f64(raw: u32, mant_bits: u32) -> f64 {
+    let mant_mask = 1_u32.wrapping_shl(mant_bits).wrapping_sub(1);
+    let exp = raw.wrapping_shr(mant_bits) & 0x1F;
+    let frac = raw & mant_mask;
+    let shift_to_23 = 23_u32.wrapping_sub(mant_bits);
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            0
+        } else {
+            let lead = frac.leading_zeros().wrapping_sub(31_u32.wrapping_sub(mant_bits));
+            let new_frac = frac.wrapping_shl(lead) & mant_mask;
+            let new_exp = 113_u32.wrapping_sub(lead);
+            new_exp.wrapping_shl(23) | new_frac.wrapping_shl(shift_to_23)
+        }
+    } else if exp == 31 {
+        0x7F80_0000 | frac.wrapping_shl(shift_to_23)
+    } else {
+        exp.wrapping_add(112).wrapping_shl(23) | frac.wrapping_shl(shift_to_23)
+    };
+    f64::from(f32::from_bits(f32_bits))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "unsigned small-float (11/10-bit) quantization with explicit NaN, negative, and overflow clamping"
+)]
+fn encode_f64_to_ufloat(v: f64, mant_bits: u32) -> u32 {
+    let vf = v as f32;
+    let mant_mask = 1_u32.wrapping_shl(mant_bits).wrapping_sub(1);
+    if vf.is_nan() {
+        return 0x1F_u32.wrapping_shl(mant_bits) | 1_u32.wrapping_shl(mant_bits.wrapping_sub(1));
+    }
+    if vf <= 0.0 {
+        return 0;
+    }
+    if vf.is_infinite() {
+        return 0x1F_u32.wrapping_shl(mant_bits);
+    }
+    let max_finite = 30_u32.wrapping_shl(mant_bits) | mant_mask;
+    let bits = vf.to_bits();
+    let exp = ((bits.wrapping_shr(23)) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    let unbiased = exp.wrapping_sub(127);
+    if unbiased > 15 {
+        return max_finite;
+    }
+    let shift_from_23 = 23_u32.wrapping_sub(mant_bits);
+    if unbiased >= -14 {
+        let half = 1_u32.wrapping_shl(shift_from_23.wrapping_sub(1));
+        let round_bias = half
+            .wrapping_sub(1)
+            .wrapping_add(frac.wrapping_shr(shift_from_23) & 1);
+        let rounded = frac.wrapping_add(round_bias);
+        let u_exp = (unbiased.wrapping_add(15) as u32).wrapping_add(rounded.wrapping_shr(23));
+        if u_exp >= 31 {
+            return max_finite;
+        }
+        let u_frac = rounded.wrapping_shr(shift_from_23) & mant_mask;
+        return u_exp.wrapping_shl(mant_bits) | u_frac;
+    }
+    let min_subnorm_exp = (-14_i32).wrapping_sub(mant_bits as i32).wrapping_sub(1);
+    if unbiased >= min_subnorm_exp {
+        let mant = 0x0080_0000_u32 | frac;
+        let shift = (-14_i32)
+            .wrapping_sub(unbiased)
+            .wrapping_add(shift_from_23 as i32) as u32;
+        if shift < 32 {
+            let half = 1_u32.wrapping_shl(shift.wrapping_sub(1));
+            let mask = 1_u32.wrapping_shl(shift).wrapping_sub(1);
+            let rem = mant & mask;
+            let mut q = mant.wrapping_shr(shift);
+            if rem > half || (rem == half && (q & 1) != 0) {
+                q = q.wrapping_add(1);
+            }
+            return q;
+        }
+    }
+    0
+}
+
+fn decode_snorm_i8(v: i8) -> f64 {
+    (f64::from(v) / 127.0).clamp(-1.0, 1.0)
+}
+
+fn decode_snorm_i16(v: i16) -> f64 {
+    (f64::from(v) / 32767.0).clamp(-1.0, 1.0)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped finite [-1.0, 1.0] signed-normalized integer quantization"
+)]
+fn quantize_snorm_i8(v: f64) -> u8 {
+    ((v.clamp(-1.0, 1.0) * 127.0).round() as i8).cast_unsigned()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped finite [-1.0, 1.0] signed-normalized integer quantization"
+)]
+fn quantize_snorm_i16(v: f64) -> [u8; 2] {
+    ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped signed integer channel quantization with exact lossless round-trip in f64"
+)]
+fn quantize_sint_i8(v: f64) -> u8 {
+    ((v * 128.0).round().clamp(-128.0, 127.0) as i8).cast_unsigned()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped signed integer channel quantization with exact lossless round-trip in f64"
+)]
+fn quantize_sint_i16(v: f64) -> [u8; 2] {
+    ((v * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped signed integer channel quantization with exact lossless round-trip in f64"
+)]
+fn quantize_sint_i32(v: f64) -> [u8; 4] {
+    ((v * 2_147_483_648.0)
+        .round()
+        .clamp(-2_147_483_648.0, 2_147_483_647.0) as i32)
+        .to_le_bytes()
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "clamped unsigned 32-bit channel quantization with exact lossless round-trip in f64"
+)]
+fn quantize_unorm_u32(v: f64) -> [u8; 4] {
+    ((v.clamp(0.0, 1.0) * 4_294_967_295.0)
+        .round()
+        .clamp(0.0, 4_294_967_295.0) as u32)
+        .to_le_bytes()
+}
+
 fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
     match format {
         // A8R8G8B8_UNORM (0xCF), A8R8G8B8_SRGB (0xD0): LE bytes [B, G, R, A].
@@ -4104,8 +4316,8 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 1.0,
             ])
         }
-        // A8B8G8R8_UNORM (0xD5), A8B8G8R8_SRGB (0xD6): LE bytes [R, G, B, A].
-        0xD5 | 0xD6 => {
+        // A8B8G8R8_UNORM (0xD5), A8B8G8R8_SRGB (0xD6), A8B8G8R8_UINT (0xD9): LE bytes [R, G, B, A].
+        0xD5 | 0xD6 | 0xD9 => {
             let [r, g, b, a]: [u8; 4] = px
                 .try_into()
                 .map_err(|_| GpuExecError::InvalidSurface("RGBA8 pixel len"))?;
@@ -4115,6 +4327,66 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 f64::from(b) / 255.0,
                 f64::from(a) / 255.0,
             ])
+        }
+        // A8B8G8R8_SNORM (0xD7)
+        0xD7 => {
+            let [r, g, b, a]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RGBA8_SNORM pixel len"))?;
+            Ok([
+                decode_snorm_i8(r.cast_signed()),
+                decode_snorm_i8(g.cast_signed()),
+                decode_snorm_i8(b.cast_signed()),
+                decode_snorm_i8(a.cast_signed()),
+            ])
+        }
+        // A8B8G8R8_SINT (0xD8)
+        0xD8 => {
+            let [r, g, b, a]: [u8; 4] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RGBA8_SINT pixel len"))?;
+            Ok([
+                f64::from(r.cast_signed()) / 128.0,
+                f64::from(g.cast_signed()) / 128.0,
+                f64::from(b.cast_signed()) / 128.0,
+                f64::from(a.cast_signed()) / 128.0,
+            ])
+        }
+        // A2B10G10R10_UNORM (0xD1), A2B10G10R10_UINT (0xD2)
+        0xD1 | 0xD2 => {
+            let packed = read_u32_le_slice(px, 0)?;
+            let r = packed & 0x3FF;
+            let g = packed.wrapping_shr(10) & 0x3FF;
+            let b = packed.wrapping_shr(20) & 0x3FF;
+            let a = packed.wrapping_shr(30) & 0x3;
+            Ok([
+                f64::from(r) / 1023.0,
+                f64::from(g) / 1023.0,
+                f64::from(b) / 1023.0,
+                f64::from(a) / 3.0,
+            ])
+        }
+        // A2R10G10B10_UNORM (0xDF)
+        0xDF => {
+            let packed = read_u32_le_slice(px, 0)?;
+            let b = packed & 0x3FF;
+            let g = packed.wrapping_shr(10) & 0x3FF;
+            let r = packed.wrapping_shr(20) & 0x3FF;
+            let a = packed.wrapping_shr(30) & 0x3;
+            Ok([
+                f64::from(r) / 1023.0,
+                f64::from(g) / 1023.0,
+                f64::from(b) / 1023.0,
+                f64::from(a) / 3.0,
+            ])
+        }
+        // B10G11R11_FLOAT (0xE0)
+        0xE0 => {
+            let packed = read_u32_le_slice(px, 0)?;
+            let r = decode_ufloat_to_f64(packed & 0x7FF, 6);
+            let g = decode_ufloat_to_f64(packed.wrapping_shr(11) & 0x7FF, 6);
+            let b = decode_ufloat_to_f64(packed.wrapping_shr(22) & 0x3FF, 5);
+            Ok([r, g, b, 1.0])
         }
         // X8B8G8R8_UNORM (0xF9), X8B8G8R8_SRGB (0xFA): LE bytes [R, G, B, X], alpha = 1.0.
         0xF9 | 0xFA => {
@@ -4166,6 +4438,20 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 .ok_or(GpuExecError::InvalidSurface("R8 pixel len"))?;
             Ok([f64::from(r) / 255.0, 0.0, 0.0, 1.0])
         }
+        // R8_SNORM (0xF4)
+        0xF4 => {
+            let r = *px
+                .first()
+                .ok_or(GpuExecError::InvalidSurface("R8_SNORM pixel len"))?;
+            Ok([decode_snorm_i8(r.cast_signed()), 0.0, 0.0, 1.0])
+        }
+        // R8_SINT (0xF5)
+        0xF5 => {
+            let r = *px
+                .first()
+                .ok_or(GpuExecError::InvalidSurface("R8_SINT pixel len"))?;
+            Ok([f64::from(r.cast_signed()) / 128.0, 0.0, 0.0, 1.0])
+        }
         // R8G8_UNORM (0xEA), R8G8_UINT (0xED)
         0xEA | 0xED => {
             let [r, g]: [u8; 2] = px
@@ -4173,16 +4459,73 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 .map_err(|_| GpuExecError::InvalidSurface("RG8 pixel len"))?;
             Ok([f64::from(r) / 255.0, f64::from(g) / 255.0, 0.0, 1.0])
         }
+        // R8G8_SNORM (0xEB)
+        0xEB => {
+            let [r, g]: [u8; 2] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RG8_SNORM pixel len"))?;
+            Ok([
+                decode_snorm_i8(r.cast_signed()),
+                decode_snorm_i8(g.cast_signed()),
+                0.0,
+                1.0,
+            ])
+        }
+        // R8G8_SINT (0xEC)
+        0xEC => {
+            let [r, g]: [u8; 2] = px
+                .try_into()
+                .map_err(|_| GpuExecError::InvalidSurface("RG8_SINT pixel len"))?;
+            Ok([
+                f64::from(r.cast_signed()) / 128.0,
+                f64::from(g.cast_signed()) / 128.0,
+                0.0,
+                1.0,
+            ])
+        }
         // R16_UNORM (0xEE), R16_UINT (0xF1)
         0xEE | 0xF1 => {
             let r = read_u16_le_slice(px, 0)?;
             Ok([f64::from(r) / 65535.0, 0.0, 0.0, 1.0])
+        }
+        // R16_SNORM (0xEF)
+        0xEF => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            Ok([decode_snorm_i16(r), 0.0, 0.0, 1.0])
+        }
+        // R16_SINT (0xF0)
+        0xF0 => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            Ok([f64::from(r) / 32768.0, 0.0, 0.0, 1.0])
+        }
+        // R16_FLOAT (0xF2)
+        0xF2 => {
+            let r = decode_f16_to_f64(read_u16_le_slice(px, 0)?);
+            Ok([r, 0.0, 0.0, 1.0])
         }
         // R16G16_UNORM (0xDA), R16G16_UINT (0xDD)
         0xDA | 0xDD => {
             let r = read_u16_le_slice(px, 0)?;
             let g = read_u16_le_slice(px, 2)?;
             Ok([f64::from(r) / 65535.0, f64::from(g) / 65535.0, 0.0, 1.0])
+        }
+        // R16G16_SNORM (0xDB)
+        0xDB => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            let g = read_u16_le_slice(px, 2)?.cast_signed();
+            Ok([decode_snorm_i16(r), decode_snorm_i16(g), 0.0, 1.0])
+        }
+        // R16G16_SINT (0xDC)
+        0xDC => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            let g = read_u16_le_slice(px, 2)?.cast_signed();
+            Ok([f64::from(r) / 32768.0, f64::from(g) / 32768.0, 0.0, 1.0])
+        }
+        // R16G16_FLOAT (0xDE)
+        0xDE => {
+            let r = decode_f16_to_f64(read_u16_le_slice(px, 0)?);
+            let g = decode_f16_to_f64(read_u16_le_slice(px, 2)?);
+            Ok([r, g, 0.0, 1.0])
         }
         // R16G16B16A16_UNORM (0xC6), R16G16B16A16_UINT (0xC9)
         0xC6 | 0xC9 => {
@@ -4197,16 +4540,86 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 f64::from(a) / 65535.0,
             ])
         }
+        // R16G16B16A16_SNORM (0xC7)
+        0xC7 => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            let g = read_u16_le_slice(px, 2)?.cast_signed();
+            let b = read_u16_le_slice(px, 4)?.cast_signed();
+            let a = read_u16_le_slice(px, 6)?.cast_signed();
+            Ok([
+                decode_snorm_i16(r),
+                decode_snorm_i16(g),
+                decode_snorm_i16(b),
+                decode_snorm_i16(a),
+            ])
+        }
+        // R16G16B16A16_SINT (0xC8)
+        0xC8 => {
+            let r = read_u16_le_slice(px, 0)?.cast_signed();
+            let g = read_u16_le_slice(px, 2)?.cast_signed();
+            let b = read_u16_le_slice(px, 4)?.cast_signed();
+            let a = read_u16_le_slice(px, 6)?.cast_signed();
+            Ok([
+                f64::from(r) / 32768.0,
+                f64::from(g) / 32768.0,
+                f64::from(b) / 32768.0,
+                f64::from(a) / 32768.0,
+            ])
+        }
+        // R16G16B16A16_FLOAT (0xCA), R16G16B16X16_FLOAT (0xCE)
+        0xCA | 0xCE => {
+            let r = decode_f16_to_f64(read_u16_le_slice(px, 0)?);
+            let g = decode_f16_to_f64(read_u16_le_slice(px, 2)?);
+            let b = decode_f16_to_f64(read_u16_le_slice(px, 4)?);
+            let a = if format == 0xCE {
+                1.0
+            } else {
+                decode_f16_to_f64(read_u16_le_slice(px, 6)?)
+            };
+            Ok([r, g, b, a])
+        }
         // R32_FLOAT (0xE5)
         0xE5 => {
             let r = f32::from_bits(read_u32_le_slice(px, 0)?);
             Ok([f64::from(r), 0.0, 0.0, 1.0])
+        }
+        // R32_SINT (0xE3)
+        0xE3 => {
+            let r = read_u32_le_slice(px, 0)?.cast_signed();
+            Ok([f64::from(r) / 2_147_483_648.0, 0.0, 0.0, 1.0])
+        }
+        // R32_UINT (0xE4)
+        0xE4 => {
+            let r = read_u32_le_slice(px, 0)?;
+            Ok([f64::from(r) / 4_294_967_295.0, 0.0, 0.0, 1.0])
         }
         // R32G32_FLOAT (0xCB)
         0xCB => {
             let r = f32::from_bits(read_u32_le_slice(px, 0)?);
             let g = f32::from_bits(read_u32_le_slice(px, 4)?);
             Ok([f64::from(r), f64::from(g), 0.0, 1.0])
+        }
+        // R32G32_SINT (0xCC)
+        0xCC => {
+            let r = read_u32_le_slice(px, 0)?.cast_signed();
+            let g = read_u32_le_slice(px, 4)?.cast_signed();
+            Ok([
+                f64::from(r) / 2_147_483_648.0,
+                f64::from(g) / 2_147_483_648.0,
+                0.0,
+                1.0,
+            ])
+        }
+        // R32G32_UINT (0xCD)
+        0xCD => {
+            let r = read_u32_le_slice(px, 0)?;
+            let g = read_u32_le_slice(px, 4)?;
+            Ok([
+                f64::from(r) / 4_294_967_295.0,
+                f64::from(g) / 4_294_967_295.0,
+                0.0,
+                1.0,
+            ])
         }
         // R32G32B32A32_FLOAT (0xC0), R32G32B32X32_FLOAT (0xC3)
         0xC0 | 0xC3 => {
@@ -4219,6 +4632,40 @@ fn decode_pixel_rgba(format: u32, px: &[u8]) -> Result<[f64; 4], GpuExecError> {
                 f64::from(f32::from_bits(read_u32_le_slice(px, 12)?))
             };
             Ok([f64::from(r), f64::from(g), f64::from(b), a])
+        }
+        // R32G32B32A32_SINT (0xC1), R32G32B32X32_SINT (0xC4)
+        0xC1 | 0xC4 => {
+            let r = read_u32_le_slice(px, 0)?.cast_signed();
+            let g = read_u32_le_slice(px, 4)?.cast_signed();
+            let b = read_u32_le_slice(px, 8)?.cast_signed();
+            let a = if format == 0xC4 {
+                1.0
+            } else {
+                f64::from(read_u32_le_slice(px, 12)?.cast_signed()) / 2_147_483_648.0
+            };
+            Ok([
+                f64::from(r) / 2_147_483_648.0,
+                f64::from(g) / 2_147_483_648.0,
+                f64::from(b) / 2_147_483_648.0,
+                a,
+            ])
+        }
+        // R32G32B32A32_UINT (0xC2), R32G32B32X32_UINT (0xC5)
+        0xC2 | 0xC5 => {
+            let r = read_u32_le_slice(px, 0)?;
+            let g = read_u32_le_slice(px, 4)?;
+            let b = read_u32_le_slice(px, 8)?;
+            let a = if format == 0xC5 {
+                1.0
+            } else {
+                f64::from(read_u32_le_slice(px, 12)?) / 4_294_967_295.0
+            };
+            Ok([
+                f64::from(r) / 4_294_967_295.0,
+                f64::from(g) / 4_294_967_295.0,
+                f64::from(b) / 4_294_967_295.0,
+                a,
+            ])
         }
         _ => Err(GpuExecError::UnsupportedOp {
             op: "fermi2d_format_conversion",
@@ -4280,7 +4727,7 @@ fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), 
             out.copy_from_slice(&bytes);
             Ok(())
         }
-        0xD5 | 0xD6 => {
+        0xD5 | 0xD6 | 0xD9 => {
             let bytes = [
                 quantize_unorm_u8(r),
                 quantize_unorm_u8(g),
@@ -4288,6 +4735,52 @@ fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), 
                 quantize_unorm_u8(a),
             ];
             out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xD7 => {
+            let bytes = [
+                quantize_snorm_i8(r),
+                quantize_snorm_i8(g),
+                quantize_snorm_i8(b),
+                quantize_snorm_i8(a),
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xD8 => {
+            let bytes = [
+                quantize_sint_i8(r),
+                quantize_sint_i8(g),
+                quantize_sint_i8(b),
+                quantize_sint_i8(a),
+            ];
+            out.copy_from_slice(&bytes);
+            Ok(())
+        }
+        0xD1 | 0xD2 => {
+            let rv = u32::from(quantize_bits(r, 1023.0));
+            let gv = u32::from(quantize_bits(g, 1023.0));
+            let bv = u32::from(quantize_bits(b, 1023.0));
+            let av = u32::from(quantize_bits(a, 3.0));
+            let packed = rv | gv.wrapping_shl(10) | bv.wrapping_shl(20) | av.wrapping_shl(30);
+            out.copy_from_slice(&packed.to_le_bytes());
+            Ok(())
+        }
+        0xDF => {
+            let bv = u32::from(quantize_bits(b, 1023.0));
+            let gv = u32::from(quantize_bits(g, 1023.0));
+            let rv = u32::from(quantize_bits(r, 1023.0));
+            let av = u32::from(quantize_bits(a, 3.0));
+            let packed = bv | gv.wrapping_shl(10) | rv.wrapping_shl(20) | av.wrapping_shl(30);
+            out.copy_from_slice(&packed.to_le_bytes());
+            Ok(())
+        }
+        0xE0 => {
+            let rv = encode_f64_to_ufloat(r, 6);
+            let gv = encode_f64_to_ufloat(g, 6);
+            let bv = encode_f64_to_ufloat(b, 5);
+            let packed = rv | gv.wrapping_shl(11) | bv.wrapping_shl(22);
+            out.copy_from_slice(&packed.to_le_bytes());
             Ok(())
         }
         0xF9 | 0xFA => {
@@ -4324,18 +4817,67 @@ fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), 
             out.copy_from_slice(&[quantize_unorm_u8(r)]);
             Ok(())
         }
+        0xF4 => {
+            out.copy_from_slice(&[quantize_snorm_i8(r)]);
+            Ok(())
+        }
+        0xF5 => {
+            out.copy_from_slice(&[quantize_sint_i8(r)]);
+            Ok(())
+        }
         0xEA | 0xED => {
             out.copy_from_slice(&[quantize_unorm_u8(r), quantize_unorm_u8(g)]);
+            Ok(())
+        }
+        0xEB => {
+            out.copy_from_slice(&[quantize_snorm_i8(r), quantize_snorm_i8(g)]);
+            Ok(())
+        }
+        0xEC => {
+            out.copy_from_slice(&[quantize_sint_i8(r), quantize_sint_i8(g)]);
             Ok(())
         }
         0xEE | 0xF1 => {
             out.copy_from_slice(&quantize_unorm_u16(r).to_le_bytes());
             Ok(())
         }
+        0xEF => {
+            out.copy_from_slice(&quantize_snorm_i16(r));
+            Ok(())
+        }
+        0xF0 => {
+            out.copy_from_slice(&quantize_sint_i16(r));
+            Ok(())
+        }
+        0xF2 => {
+            out.copy_from_slice(&encode_f64_to_f16(r).to_le_bytes());
+            Ok(())
+        }
         0xDA | 0xDD => {
             let mut buf = [0u8; 4];
             buf[0..2].copy_from_slice(&quantize_unorm_u16(r).to_le_bytes());
             buf[2..4].copy_from_slice(&quantize_unorm_u16(g).to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xDB => {
+            let mut buf = [0u8; 4];
+            buf[0..2].copy_from_slice(&quantize_snorm_i16(r));
+            buf[2..4].copy_from_slice(&quantize_snorm_i16(g));
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xDC => {
+            let mut buf = [0u8; 4];
+            buf[0..2].copy_from_slice(&quantize_sint_i16(r));
+            buf[2..4].copy_from_slice(&quantize_sint_i16(g));
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xDE => {
+            let mut buf = [0u8; 4];
+            buf[0..2].copy_from_slice(&encode_f64_to_f16(r).to_le_bytes());
+            buf[2..4].copy_from_slice(&encode_f64_to_f16(g).to_le_bytes());
             out.copy_from_slice(&buf);
             Ok(())
         }
@@ -4348,14 +4890,64 @@ fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), 
             out.copy_from_slice(&buf);
             Ok(())
         }
+        0xC7 => {
+            let mut buf = [0u8; 8];
+            buf[0..2].copy_from_slice(&quantize_snorm_i16(r));
+            buf[2..4].copy_from_slice(&quantize_snorm_i16(g));
+            buf[4..6].copy_from_slice(&quantize_snorm_i16(b));
+            buf[6..8].copy_from_slice(&quantize_snorm_i16(a));
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xC8 => {
+            let mut buf = [0u8; 8];
+            buf[0..2].copy_from_slice(&quantize_sint_i16(r));
+            buf[2..4].copy_from_slice(&quantize_sint_i16(g));
+            buf[4..6].copy_from_slice(&quantize_sint_i16(b));
+            buf[6..8].copy_from_slice(&quantize_sint_i16(a));
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xCA | 0xCE => {
+            let mut buf = [0u8; 8];
+            buf[0..2].copy_from_slice(&encode_f64_to_f16(r).to_le_bytes());
+            buf[2..4].copy_from_slice(&encode_f64_to_f16(g).to_le_bytes());
+            buf[4..6].copy_from_slice(&encode_f64_to_f16(b).to_le_bytes());
+            let av = if format == 0xCE { 1.0 } else { a };
+            buf[6..8].copy_from_slice(&encode_f64_to_f16(av).to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
         0xE5 => {
             out.copy_from_slice(&(r as f32).to_bits().to_le_bytes());
+            Ok(())
+        }
+        0xE3 => {
+            out.copy_from_slice(&quantize_sint_i32(r));
+            Ok(())
+        }
+        0xE4 => {
+            out.copy_from_slice(&quantize_unorm_u32(r));
             Ok(())
         }
         0xCB => {
             let mut buf = [0u8; 8];
             buf[0..4].copy_from_slice(&(r as f32).to_bits().to_le_bytes());
             buf[4..8].copy_from_slice(&(g as f32).to_bits().to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xCC => {
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&quantize_sint_i32(r));
+            buf[4..8].copy_from_slice(&quantize_sint_i32(g));
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xCD => {
+            let mut buf = [0u8; 8];
+            buf[0..4].copy_from_slice(&quantize_unorm_u32(r));
+            buf[4..8].copy_from_slice(&quantize_unorm_u32(g));
             out.copy_from_slice(&buf);
             Ok(())
         }
@@ -4366,6 +4958,34 @@ fn encode_pixel_rgba(format: u32, rgba: [f64; 4], out: &mut [u8]) -> Result<(), 
             buf[8..12].copy_from_slice(&(b as f32).to_bits().to_le_bytes());
             let av = if format == 0xC3 { 1.0_f32 } else { a as f32 };
             buf[12..16].copy_from_slice(&av.to_bits().to_le_bytes());
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xC1 | 0xC4 => {
+            let mut buf = [0u8; 16];
+            buf[0..4].copy_from_slice(&quantize_sint_i32(r));
+            buf[4..8].copy_from_slice(&quantize_sint_i32(g));
+            buf[8..12].copy_from_slice(&quantize_sint_i32(b));
+            let av = if format == 0xC4 {
+                i32::MAX.to_le_bytes()
+            } else {
+                quantize_sint_i32(a)
+            };
+            buf[12..16].copy_from_slice(&av);
+            out.copy_from_slice(&buf);
+            Ok(())
+        }
+        0xC2 | 0xC5 => {
+            let mut buf = [0u8; 16];
+            buf[0..4].copy_from_slice(&quantize_unorm_u32(r));
+            buf[4..8].copy_from_slice(&quantize_unorm_u32(g));
+            buf[8..12].copy_from_slice(&quantize_unorm_u32(b));
+            let av = if format == 0xC5 {
+                u32::MAX.to_le_bytes()
+            } else {
+                quantize_unorm_u32(a)
+            };
+            buf[12..16].copy_from_slice(&av);
             out.copy_from_slice(&buf);
             Ok(())
         }
@@ -7208,8 +7828,8 @@ mod tests {
         assert_eq!(&flipped[16..20], &t0);
         assert_eq!(&flipped[20..24], &t0);
 
-        // Bilinear on 0xD1 (requires RGBA decode) and cross-format 0xD1 -> 0xD5 must still fail closed.
-        let err_bilerp = run_gpfifo_fermi2d_linear(
+        // Bilinear on 0xD1 (A2B10G10R10_UNORM) and cross-format 0xD1 -> 0xD5 now decode/encode.
+        run_gpfifo_fermi2d_linear(
             &mut bus,
             pb_va,
             3,
@@ -7235,15 +7855,9 @@ mod tests {
                 src_y0: 0,
             },
         )
-        .unwrap_err();
-        assert_eq!(
-            err_bilerp,
-            GpuExecError::UnsupportedOp {
-                op: "fermi2d_format_conversion"
-            }
-        );
+        .unwrap();
 
-        let err_xform = run_gpfifo_fermi2d_linear(
+        run_gpfifo_fermi2d_linear(
             &mut bus,
             pb_va,
             4,
@@ -7269,9 +7883,27 @@ mod tests {
                 src_y0: 0,
             },
         )
-        .unwrap_err();
+        .unwrap();
+
+        // All 54 MaxwellRtFormat variants decode and encode cleanly without `fermi2d_format_conversion`.
+        for fmt in viberden_hw_spec::maxwell::ALL_MAXWELL_RT_FORMATS {
+            let bpp = usize::try_from(fmt.bytes_per_pixel()).unwrap();
+            let raw_in = vec![0x3C_u8; bpp];
+            let rgba = super::decode_pixel_rgba(fmt.raw(), &raw_in).unwrap();
+            let mut raw_out = vec![0_u8; bpp];
+            super::encode_pixel_rgba(fmt.raw(), rgba, &mut raw_out).unwrap();
+            let rgba2 = super::decode_pixel_rgba(fmt.raw(), &raw_out).unwrap();
+            assert_eq!(rgba.len(), rgba2.len());
+        }
+        // Unknown format code still fails closed with `fermi2d_format_conversion`.
         assert_eq!(
-            err_xform,
+            super::decode_pixel_rgba(0x99, &[0; 4]).unwrap_err(),
+            GpuExecError::UnsupportedOp {
+                op: "fermi2d_format_conversion"
+            }
+        );
+        assert_eq!(
+            super::encode_pixel_rgba(0x99, [0.0; 4], &mut [0; 4]).unwrap_err(),
             GpuExecError::UnsupportedOp {
                 op: "fermi2d_format_conversion"
             }

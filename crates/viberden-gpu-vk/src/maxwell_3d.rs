@@ -1022,14 +1022,13 @@ impl Maxwell3dVertexLayout {
                 .iter()
                 .find(|s| s.binding == attr.binding)
                 .ok_or(E::RecorderStateViolation("vertex_attr_missing_stream"))?;
-            if stream.stride == 0 {
-                return Err(E::RecorderStateViolation("vertex_layout_zero_stride"));
-            }
             let end = attr
                 .offset
                 .checked_add(attr.format.byte_size())
                 .ok_or(E::RecorderStateViolation("vertex_attr_offset_overflow"))?;
-            if end > stream.stride {
+            // Vulkan 1.3 and Tegra Maxwell explicitly allow `stride == 0` for constant/repeating
+            // vertex streams; bounds checks still enforce `vb.len() >= attr.offset + size`.
+            if stream.stride != 0 && end > stream.stride {
                 return Err(E::RecorderStateViolation("vertex_attr_exceeds_stride"));
             }
         }
@@ -26483,7 +26482,7 @@ mod tests {
             ))
         );
 
-        // Zero-stride stream referenced by attribute fails closed.
+        // Zero-stride stream (constant/repeating vertex attribute) is valid in Tegra Maxwell & Vulkan 1.3.
         let zero_stride = Maxwell3dVertexLayout::single_stream(
             0,
             vec![Maxwell3dVertexAttribute {
@@ -26493,11 +26492,14 @@ mod tests {
                 offset: 0,
             }],
         );
+        assert_eq!(zero_stride.validate(), Ok(()));
         assert_eq!(
-            zero_stride.validate(),
-            Err(VkBackendError::RecorderStateViolation(
-                "vertex_layout_zero_stride"
-            ))
+            validate_non_indexed_vertex_bounds(&zero_stride, &[(0, vec![0u8; 4])], 0, 12, 0, 1),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_non_indexed_vertex_bounds(&zero_stride, &[(0, vec![0u8; 3])], 0, 12, 0, 1),
+            Ok(false)
         );
 
         // Binding index >= max_vertex_input_bindings fails closed.

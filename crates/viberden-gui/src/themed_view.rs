@@ -968,35 +968,9 @@ impl View<'_, '_> {
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Comma)) {
             self.commands.push(ThemedCommand::OpenSettings);
         }
-        if ctx.wants_keyboard_input() || ctx.memory(egui::Memory::any_popup_open) {
-            return;
-        }
-        let Some(at) = self
-            .selected
-            .and_then(|s| self.shown.iter().position(|i| *i == s))
-        else {
-            return;
-        };
-        let columns = self.state.columns.max(1);
-        let pressed = |key| ctx.input(|i| i.key_pressed(key));
-        let mut next = at;
-        for (key, forward, step) in [
-            (Key::ArrowRight, true, 1),
-            (Key::ArrowLeft, false, 1),
-            (Key::ArrowDown, true, columns),
-            (Key::ArrowUp, false, columns),
-        ] {
-            if pressed(key) {
-                next = step_selection(next, forward, step, self.shown.len());
-            }
-        }
-        if next != at {
-            *self.selected = self.shown.get(next).copied();
-            self.state.reveal = true;
-        }
-        if pressed(Key::Enter)
-            && let Some(idx) = *self.selected
-        {
+        let keys = browse_keys(ctx, &self.shown, self.selected, self.state.columns);
+        self.state.reveal |= keys.moved;
+        if let Some(idx) = keys.launch {
             self.commands.push(ThemedCommand::Launch(idx));
         }
     }
@@ -1098,6 +1072,50 @@ fn default_label(command: &str) -> Option<&'static str> {
         "window-close" => "Fechar",
         _ => return None,
     })
+}
+
+/// What the keyboard did in a library.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BrowseKeys {
+    /// The selection moved, so it has to be scrolled into view.
+    pub(crate) moved: bool,
+    /// Game to start.
+    pub(crate) launch: Option<usize>,
+}
+
+/// Arrows move the selection through `shown`, laid out in `columns`, and Enter starts the game.
+pub(crate) fn browse_keys(
+    ctx: &egui::Context,
+    shown: &[usize],
+    selected: &mut Option<usize>,
+    columns: usize,
+) -> BrowseKeys {
+    if ctx.wants_keyboard_input() || ctx.memory(egui::Memory::any_popup_open) {
+        return BrowseKeys::default();
+    }
+    let Some(at) = selected.and_then(|s| shown.iter().position(|i| *i == s)) else {
+        return BrowseKeys::default();
+    };
+    let pressed = |key| ctx.input(|i| i.key_pressed(key));
+    let columns = columns.max(1);
+    let mut next = at;
+    for (key, forward, step) in [
+        (Key::ArrowRight, true, 1),
+        (Key::ArrowLeft, false, 1),
+        (Key::ArrowDown, true, columns),
+        (Key::ArrowUp, false, columns),
+    ] {
+        if pressed(key) {
+            next = step_selection(next, forward, step, shown.len());
+        }
+    }
+    if next != at {
+        *selected = shown.get(next).copied();
+    }
+    BrowseKeys {
+        moved: next != at,
+        launch: selected.filter(|_| pressed(Key::Enter)),
+    }
 }
 
 fn step_selection(at: usize, forward: bool, step: usize, len: usize) -> usize {

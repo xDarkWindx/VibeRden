@@ -1,21 +1,22 @@
 //! Authentic `EmuAmp` Winamp-deck skin powered by Vibeden v1 9-slice art, TTF fonts, and 4 palettes.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use eframe::egui::{self, Color32, FontId, Margin, Rect, RichText, Sense, Stroke, Vec2, pos2};
 use viberden_theme::{
     GuiSettings, NineSliceFrame, NodeLook, ResolvedLibrary, ResolvedOverlay, ResolvedUi,
-    ThemePackage,
+    ThemeCatalog, ThemePackage,
 };
 
 use crate::assets::ThemeAssetCache;
+use crate::bar_menus::{LiveCommand, appearance_menu, input_menu, picture_menu, toggle_dock};
+use crate::clock::local_hhmm;
 use crate::game_props::{GameMenuAction, game_context_menu};
+use crate::game_view::show_game;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{
-    paint_contained_art, paint_live_video, paint_nine_slice, paint_title_bar, to_color32,
-};
+use crate::nine_slice::{paint_contained_art, paint_nine_slice, paint_title_bar, to_color32};
 use crate::overlay_view::paint_overlay_panel;
-use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
+use crate::runner::{CliRunner, LiveTelemetry};
+use crate::standard_view::RunningInput;
+use crate::themed_view::browse_keys;
 
 /// Panel visibility state for `EmuAmp`'s collapsible/closable top panels.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +37,6 @@ pub(crate) struct EmuAmpPanelState {
     pub(crate) controls: PanelVisibility,
     /// Visibility of `VIBERDEN OVERLAY MONITOR`.
     pub(crate) monitor: PanelVisibility,
-    /// Preview overlay inside monitor even while idle.
-    pub(crate) preview_overlay: bool,
 }
 
 impl EmuAmpPanelState {
@@ -45,6 +44,12 @@ impl EmuAmpPanelState {
     pub(crate) const fn restore_all(&mut self) {
         self.controls = PanelVisibility::Open;
         self.monitor = PanelVisibility::Open;
+    }
+
+    /// True while the monitor shows the performance card, so none is needed over the game.
+    #[must_use]
+    pub(crate) const fn monitor_open(&self) -> bool {
+        matches!(self.monitor, PanelVisibility::Open)
     }
 
     /// True if any top panel is currently closed or collapsed.
@@ -93,25 +98,21 @@ pub(crate) enum EmuAmpCommand {
     RestartGame,
     StopGame,
     OpenSettings,
-    CycleTheme,
-    CyclePalette,
-    CycleOverlay,
+    SaveSettings,
+    ToggleLog,
+    DismissNotice,
     AddFolder,
     LaunchIndex(usize),
     GameMenu(usize, GameMenuAction),
-    /// Adjusts master volume / mute live from the status bar (persists when `persist` is true).
-    SetAudioLive {
-        volume_percent: u16,
-        muted: bool,
-        persist: bool,
-    },
+    /// A setting of the status bar, live when a game runs.
+    Live(LiveCommand),
 }
 
-/// Output of one `EmuAmp` frame: discrete commands plus optional native swapchain rect.
+/// Output of one `EmuAmp` frame: commands, and where the game is seen.
 #[derive(Debug, Default)]
 pub(crate) struct EmuAmpViewOutput {
     pub(crate) commands: Vec<EmuAmpCommand>,
-    pub(crate) native_video_rect: Option<Rect>,
+    pub(crate) video_rect: Option<Rect>,
 }
 
 /// Renders the full `EmuAmp` Winamp-deck interface.
@@ -126,22 +127,24 @@ pub(crate) fn show_emuamp_view(
     lib_res: &ResolvedLibrary,
     ov_res: &ResolvedOverlay,
     assets: &mut ThemeAssetCache,
-    settings: &GuiSettings,
-    runtime: &RuntimeSettings,
+    settings: &mut GuiSettings,
+    catalog: &ThemeCatalog,
     panel_state: &mut EmuAmpPanelState,
     sort_mode: &mut PlaylistSort,
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
-    status_banner: Option<&str>,
+    running: &RunningInput<'_>,
+    notice: Option<&str>,
 ) -> EmuAmpViewOutput {
+    let RunningInput {
+        runner,
+        telemetry,
+        input_label,
+        ..
+    } = *running;
     let mut actions = Vec::new();
-    let mut native_video_rect = None;
+    let mut video_rect = None;
     let surface = ui_res
         .style
         .surface
@@ -161,10 +164,9 @@ pub(crate) fn show_emuamp_view(
                 pkg,
                 ui_res,
                 assets,
-                runtime,
-                runner,
-                telemetry,
-                input_label,
+                settings,
+                catalog,
+                running,
                 panel_state,
                 &mut actions,
             );
@@ -200,6 +202,7 @@ pub(crate) fn show_emuamp_view(
                     runner,
                     telemetry,
                     input_label,
+                    running.runtime.docked_label(),
                     log_badge.as_deref(),
                     &mut actions,
                 );
@@ -214,7 +217,7 @@ pub(crate) fn show_emuamp_view(
                 .inner_margin(Margin::same(2)),
         )
         .show(ctx, |ui| {
-            native_video_rect = render_screen_panel(
+            video_rect = render_screen_panel(
                 ui,
                 pkg,
                 ui_res,
@@ -225,19 +228,15 @@ pub(crate) fn show_emuamp_view(
                 games,
                 selected_idx,
                 search,
-                runner,
-                telemetry,
-                input_label,
-                live_texture,
-                show_console_log,
-                status_banner,
+                running,
+                notice,
                 &mut actions,
             );
         });
 
     EmuAmpViewOutput {
         commands: actions,
-        native_video_rect,
+        video_rect,
     }
 }
 
@@ -255,6 +254,7 @@ fn render_top_strip(
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
     input_label: &str,
+    docked_label: &str,
     log_badge: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
@@ -291,6 +291,7 @@ fn render_top_strip(
             runner,
             telemetry,
             input_label,
+            docked_label,
             log_badge,
         );
     } else if panel_state.controls != PanelVisibility::Closed {
@@ -307,6 +308,7 @@ fn render_top_strip(
             runner,
             telemetry,
             input_label,
+            docked_label,
             log_badge,
         );
     }
@@ -438,6 +440,7 @@ fn render_monitor_panel(
     runner: &CliRunner,
     telemetry: &LiveTelemetry,
     input_label: &str,
+    docked_label: &str,
     log_badge: Option<&str>,
 ) {
     let Some(node) = ui_res.find_node("monitor") else {
@@ -449,12 +452,7 @@ fn render_monitor_panel(
     }
 
     let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    let click = child_ui.interact(inner, egui::Id::new("emuamp_mon_toggle"), Sense::click());
-    if click.double_clicked() {
-        panel_state.preview_overlay = !panel_state.preview_overlay;
-    }
-
-    if runner.is_running() || panel_state.preview_overlay {
+    if runner.is_running() {
         paint_overlay_panel(
             &mut child_ui,
             ov_res,
@@ -505,7 +503,7 @@ fn render_monitor_panel(
                 .find_node("standby-docked")
                 .and_then(|n| n.look.as_ref()),
             assets,
-            "DOCKED",
+            &docked_label.to_uppercase(),
             false,
         );
     });
@@ -561,12 +559,8 @@ fn render_screen_panel(
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
-    status_banner: Option<&str>,
+    running: &RunningInput<'_>,
+    notice: Option<&str>,
     actions: &mut Vec<EmuAmpCommand>,
 ) -> Option<Rect> {
     let rect = ui.available_rect_before_wrap();
@@ -575,25 +569,35 @@ fn render_screen_panel(
     let palette = EmuAmpLibColors::from_resolved(lib_res);
 
     ui.painter().rect_filled(inner, 0.0, palette.bg);
+    if running.runner.is_running() || running.runner.is_stopping() {
+        let mut game_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        return Some(show_game(
+            &mut game_ui,
+            running.runner,
+            running.live_texture,
+        ));
+    }
     let content_rect = inner.shrink(6.0);
     let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-
-    if let Some(msg) = status_banner {
-        child_ui.colored_label(Color32::from_rgb(255, 200, 90), msg);
+    let keys_look = ui_res
+        .find_node("keys-status")
+        .and_then(|n| n.look.as_ref());
+    if let Some(notice) = notice {
+        child_ui.horizontal(|ui| {
+            for (label, command) in [
+                ("FECHAR", EmuAmpCommand::DismissNotice),
+                ("VER LOG", EmuAmpCommand::ToggleLog),
+            ] {
+                let size = Vec2::new(64.0, 22.0);
+                if paint_tactile_button(ui, size, pkg, keys_look, None, label, assets) {
+                    actions.push(command);
+                }
+            }
+            let text = RichText::new(notice).color(Color32::from_rgb(255, 200, 90));
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(notice);
+        });
         child_ui.add_space(4.0);
-    }
-    if runner.is_running() || runner.is_stopping() {
-        return render_emuamp_running_screen(
-            &mut child_ui,
-            runner,
-            telemetry,
-            input_label,
-            live_texture,
-            show_console_log,
-            palette.text,
-            palette.focus,
-            actions,
-        );
     }
 
     let total_w = child_ui.available_width();
@@ -619,13 +623,26 @@ fn render_screen_panel(
         }
     }
 
+    let shown: Vec<usize> = filtered.iter().map(|(idx, _)| *idx).collect();
+    if selected_idx.is_none_or(|s| !shown.contains(&s)) {
+        *selected_idx = shown.first().copied();
+    }
+    let keys = browse_keys(ui.ctx(), &shown, selected_idx, 1);
+    if let Some(idx) = keys.launch {
+        actions.push(EmuAmpCommand::LaunchIndex(idx));
+    }
+
     child_ui.spacing_mut().item_spacing.x = 0.0;
     child_ui.horizontal_top(|ui| {
         render_emuamp_playlist(
             ui,
+            pkg,
+            keys_look,
+            assets,
             list_w,
             &filtered,
             selected_idx,
+            keys.moved,
             search,
             sort_mode,
             &palette,
@@ -636,6 +653,8 @@ fn render_screen_panel(
         ui.add_space(gap);
         render_emuamp_preview(
             ui,
+            pkg,
+            keys_look,
             preview_w,
             &filtered,
             *selected_idx,
@@ -702,9 +721,13 @@ impl EmuAmpLibColors {
 )]
 fn render_emuamp_playlist(
     ui: &mut egui::Ui,
+    pkg: &ThemePackage,
+    keys_look: Option<&NodeLook>,
+    assets: &mut ThemeAssetCache,
     list_w: f32,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
+    reveal: bool,
     search: &mut String,
     sort_mode: &mut PlaylistSort,
     palette: &EmuAmpLibColors,
@@ -721,21 +744,19 @@ fn render_emuamp_playlist(
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(search)
-                        .hint_text("Filtrar playlist...")
-                        .desired_width((list_w - 208.0).max(90.0)),
+                        .hint_text("Buscar na playlist...")
+                        .desired_width((list_w - 214.0).max(90.0)),
                 );
-                if ui
-                    .button(format!("↕ {}", sort_mode.label()))
-                    .on_hover_text("Alternar ordenação (Nome / Tipo / Tamanho)")
-                    .clicked()
-                {
+                let sort = format!("ORDEM: {}", sort_mode.label().to_uppercase());
+                let mut key = |ui: &mut egui::Ui, width, label: &str| {
+                    let size = Vec2::new(width, 22.0);
+                    paint_tactile_button(ui, size, pkg, keys_look, None, label, assets)
+                };
+                if key(ui, 122.0, &sort) {
                     *sort_mode = sort_mode.next();
                 }
-                if ui.button("+ Pasta").clicked() {
+                if key(ui, 68.0, "+ PASTA") {
                     actions.push(EmuAmpCommand::AddFolder);
-                }
-                if ui.button("+ NRO").clicked() {
-                    actions.push(EmuAmpCommand::OpenFile);
                 }
             });
             ui.add_space(4.0);
@@ -748,7 +769,7 @@ fn render_emuamp_playlist(
                         ui.add_space(24.0);
                         ui.label(
                             RichText::new(
-                                "Playlist vazia — clique em LOAD ou + Pasta para adicionar jogos.",
+                                "Nenhum jogo aqui. Use + PASTA para adicionar sua biblioteca ou LOAD para abrir um arquivo.",
                             )
                             .font(title_font.clone())
                             .color(palette.muted),
@@ -761,6 +782,9 @@ fn render_emuamp_playlist(
                         let (row_rect, resp) =
                             ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
                         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if is_sel && reveal {
+                            resp.scroll_to_me(None);
+                        }
                         let hovered = resp.hovered();
                         let row_bg = if is_sel {
                             palette.accent
@@ -840,6 +864,8 @@ fn render_emuamp_playlist(
 )]
 fn render_emuamp_preview(
     ui: &mut egui::Ui,
+    pkg: &ThemePackage,
+    keys_look: Option<&NodeLook>,
     preview_w: f32,
     filtered: &[(usize, &GameEntry)],
     selected_idx: Option<usize>,
@@ -972,18 +998,18 @@ fn render_emuamp_preview(
                         {
                             actions.push(EmuAmpCommand::LaunchIndex(idx));
                         }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("DETALHES")
-                                        .font(meta_font.clone())
-                                        .color(palette.text),
-                                )
-                                .min_size(Vec2::new(84.0, 26.0)),
-                            )
-                            .clicked()
-                        {
-                            actions.push(EmuAmpCommand::OpenSettings);
+                        ui.add_space(6.0);
+                        let size = Vec2::new(104.0, 26.0);
+                        if paint_tactile_button(
+                            ui,
+                            size,
+                            pkg,
+                            keys_look,
+                            None,
+                            "PROPRIEDADES",
+                            assets,
+                        ) {
+                            actions.push(EmuAmpCommand::GameMenu(idx, GameMenuAction::Configure));
                         }
                     });
                 });
@@ -1005,129 +1031,19 @@ fn format_meta_line(meta: &viberden_theme::LibraryMetadata) -> String {
     parts.join("  •  ")
 }
 
+/// The bar at the bottom: settings at the left, the game in the middle, sound and time at the right.
 #[expect(
     clippy::too_many_arguments,
-    reason = "running screen shows slim telemetry bar plus native/TCP video viewport or console log"
-)]
-fn render_emuamp_running_screen(
-    ui: &mut egui::Ui,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
-    text_col: Color32,
-    accent: Color32,
-    actions: &mut Vec<EmuAmpCommand>,
-) -> Option<Rect> {
-    ui.horizontal(|ui| {
-        let info = if runner.is_stopping() {
-            format!("PARANDO: {}...", runner.active_title())
-        } else if telemetry.frame_num > 0 {
-            let fps_label = if telemetry.target_fps > 0 {
-                format!("{:.1}/{} FPS", telemetry.fps, telemetry.target_fps)
-            } else {
-                format!("{:.1} FPS", telemetry.fps)
-            };
-            format!(
-                "EXECUTANDO: {}  •  Frame #{}  •  {}x{}  •  {}",
-                runner.active_title(),
-                telemetry.frame_num,
-                telemetry.width,
-                telemetry.height,
-                fps_label
-            )
-        } else {
-            format!(
-                "EXECUTANDO: {}  ({})  •  Aguardando primeiro quadro...",
-                runner.active_title(),
-                runner.formatted_active_time()
-            )
-        };
-        ui.label(RichText::new(info).strong().color(accent));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if runner.is_stopping() {
-                ui.add_enabled(false, egui::Button::new("PARANDO..."));
-            } else {
-                let toggle_lbl = if *show_console_log { "Vídeo" } else { "Log" };
-                if ui.button(toggle_lbl).clicked() {
-                    *show_console_log = !*show_console_log;
-                }
-                if ui.button("REINICIAR").clicked() {
-                    actions.push(EmuAmpCommand::RestartGame);
-                }
-                if ui.button("PARAR").clicked() {
-                    actions.push(EmuAmpCommand::StopGame);
-                }
-            }
-        });
-    });
-    if runner.is_running() {
-        let hint = format!(
-            "INPUT: {input_label}  •  WASD: LS • Setas: D-Pad • Z/Enter: A • X: B • C/V: X/Y • Espaço: +"
-        );
-        ui.label(
-            RichText::new(hint)
-                .size(11.0)
-                .color(text_col.linear_multiply(0.75)),
-        );
-    }
-    ui.separator();
-    if runner.is_running() && !*show_console_log && runner.is_using_native_swapchain() {
-        let avail = ui.available_size();
-        let (rect, resp) = ui.allocate_exact_size(avail.max(Vec2::splat(1.0)), Sense::click());
-        if resp.clicked() {
-            ui.memory_mut(|m| {
-                if let Some(focused) = m.focused() {
-                    m.surrender_focus(focused);
-                }
-            });
-        }
-        // Dark backing prevents bright flashes during resize transitions while Vulkan owns the surface.
-        ui.painter()
-            .rect_filled(rect, 0.0, Color32::from_rgb(0x08, 0x09, 0x0C));
-        return Some(rect);
-    }
-    if runner.is_running()
-        && !*show_console_log
-        && let Some((tex, size)) = live_texture
-    {
-        paint_live_video(ui, tex, *size);
-    } else {
-        let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(16.0);
-        let total_rows = runner.log_lines.len();
-        egui::ScrollArea::vertical()
-            .id_salt("emuamp_console_log_scroll")
-            .stick_to_bottom(true)
-            .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                for idx in row_range {
-                    if let Some(line) = runner.log_lines.get(idx) {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(line).monospace().size(12.0).color(text_col),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                    }
-                }
-            });
-    }
-    None
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "status deck renders runtime display/locale badges, live FPS/resolution, input, and clock"
+    reason = "the deck opens the menus of the settings and shows the running game"
 )]
 fn render_status_deck(
     ui: &mut egui::Ui,
     pkg: &ThemePackage,
     ui_res: &ResolvedUi,
     assets: &mut ThemeAssetCache,
-    runtime: &RuntimeSettings,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
+    settings: &mut GuiSettings,
+    catalog: &ThemeCatalog,
+    running: &RunningInput<'_>,
     panel_state: &mut EmuAmpPanelState,
     actions: &mut Vec<EmuAmpCommand>,
 ) {
@@ -1138,211 +1054,173 @@ fn render_status_deck(
             paint_nine_slice(ui.painter(), rect, tex, frame, scale, Color32::WHITE);
         }
     }
-
-    let btn_look = ui_res
-        .find_node("keys-status")
-        .and_then(|n| n.look.as_ref());
-    let chip_backend = ui_res
-        .find_node("chip-backend")
-        .and_then(|n| n.look.as_ref());
-    let chip_docked = ui_res
-        .find_node("chip-docked")
-        .and_then(|n| n.look.as_ref());
-    let chip_input = ui_res.find_node("chip-input").and_then(|n| n.look.as_ref());
-    let chip_shader = ui_res.find_node("chip-shader");
-    let chip_clock = ui_res.find_node("chip-clock").and_then(|n| n.look.as_ref());
-
     let inner = rect.shrink2(Vec2::new(4.0, 2.0));
-    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
     let h = inner.height().max(18.0);
-    row_ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        if paint_tactile_button(
-            ui,
-            Vec2::new(64.0, h),
-            pkg,
-            btn_look,
-            None,
-            "AJUSTES",
-            assets,
-        ) {
+    let mut row_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row_ui.spacing_mut().item_spacing.x = 3.0;
+    render_deck_sound(&mut row_ui, h, pkg, ui_res, assets, running, actions);
+    row_ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let keys = ui_res
+            .find_node("keys-status")
+            .and_then(|n| n.look.as_ref());
+        let mut key = |ui: &mut egui::Ui, width, label: &str| {
+            tactile_button(ui, Vec2::new(width, h), pkg, keys, None, label, assets)
+        };
+        if key(ui, 64.0, "AJUSTES").clicked() {
             actions.push(EmuAmpCommand::OpenSettings);
         }
-        if paint_tactile_button(ui, Vec2::new(50.0, h), pkg, btn_look, None, "TEMA", assets) {
-            actions.push(EmuAmpCommand::CycleTheme);
+        let appearance = key(ui, 78.0, "APARÊNCIA");
+        if appearance_menu(ui, &appearance, true, settings, catalog) {
+            actions.push(EmuAmpCommand::SaveSettings);
         }
-        if paint_tactile_button(
-            ui,
-            Vec2::new(58.0, h),
-            pkg,
-            btn_look,
-            None,
-            "PALETA",
-            assets,
-        ) {
-            actions.push(EmuAmpCommand::CyclePalette);
+        if key(ui, 40.0, "LOG").clicked() {
+            actions.push(EmuAmpCommand::ToggleLog);
         }
-        if paint_tactile_button(ui, Vec2::new(36.0, h), pkg, btn_look, None, "OV", assets) {
-            actions.push(EmuAmpCommand::CycleOverlay);
-            panel_state.preview_overlay = true;
-        }
-        if panel_state.any_hidden()
-            && paint_tactile_button(
-                ui,
-                Vec2::new(64.0, h),
-                pkg,
-                btn_look,
-                None,
-                "PAINÉIS",
-                assets,
-            )
-        {
+        if panel_state.any_hidden() && key(ui, 64.0, "PAINÉIS").clicked() {
             panel_state.restore_all();
         }
+        render_deck_chips(ui, h, pkg, ui_res, assets, settings, running, actions);
+    });
+}
 
-        paint_chip(
-            ui,
-            Vec2::new(56.0, h),
-            pkg,
-            chip_backend,
-            None,
-            "Vulkan",
-            assets,
-        );
-        paint_chip(
-            ui,
-            Vec2::new(66.0, h),
-            pkg,
-            chip_docked,
-            None,
-            runtime.docked_label(),
-            assets,
-        );
-        let filter_badge = runtime.format_filter_aa_badge();
-        paint_chip(
-            ui,
-            Vec2::new(112.0, h),
-            pkg,
-            chip_input,
-            None,
-            &filter_badge,
-            assets,
-        );
-        let shd_img = chip_shader
+/// Picture, controller and dock mode, which open their menus, then what the game is doing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chips need the theme's art and the settings their menus change"
+)]
+fn render_deck_chips(
+    ui: &mut egui::Ui,
+    h: f32,
+    pkg: &ThemePackage,
+    ui_res: &ResolvedUi,
+    assets: &mut ThemeAssetCache,
+    settings: &GuiSettings,
+    running: &RunningInput<'_>,
+    actions: &mut Vec<EmuAmpCommand>,
+) {
+    let runtime = running.runtime;
+    let mut chip = |ui: &mut egui::Ui, node: &str, min: f32, label: &str| {
+        let node = ui_res.find_node(node);
+        let look = node.and_then(|n| n.look.as_ref());
+        let icon = node
             .and_then(|n| n.states.as_ref())
             .and_then(|s| s.idle.as_ref())
             .and_then(|e| e.image.as_deref());
-        let perf_chip_text = if runner.is_stopping() {
-            String::from("PARANDO...")
-        } else if runner.is_running() && telemetry.fps > 0.0 {
-            if telemetry.width > 0 && telemetry.height > 0 {
-                if telemetry.target_fps > 0 {
-                    format!(
-                        "{}x{} {:.0}/{}FPS",
-                        telemetry.width, telemetry.height, telemetry.fps, telemetry.target_fps
-                    )
-                } else {
-                    format!(
-                        "{}x{} {:.0}FPS",
-                        telemetry.width, telemetry.height, telemetry.fps
-                    )
-                }
-            } else if telemetry.target_fps > 0 {
-                format!("{:.1}/{} FPS", telemetry.fps, telemetry.target_fps)
-            } else {
-                format!("{:.1} FPS", telemetry.fps)
-            }
-        } else {
-            format!("{input_label} • SHD OK")
-        };
-        paint_chip(
-            ui,
-            Vec2::new(136.0, h),
-            pkg,
-            chip_shader.and_then(|n| n.look.as_ref()),
-            shd_img,
-            &perf_chip_text,
-            assets,
+        let font = assets.font_id(
+            look.and_then(|l| l.font.as_deref()),
+            f32::from(look.and_then(|l| l.size).unwrap_or(10)) + 1.0,
         );
+        let text = ui.fonts(|f| f.layout_no_wrap(label.to_owned(), font, Color32::WHITE));
+        let icon_w = if icon.is_some() { 13.0 } else { 0.0 };
+        // What does not fit any more is left out whole instead of being cut.
+        let width = (text.size().x + icon_w + 12.0).max(min);
+        let fits = ui.available_width() >= width;
+        fits.then(|| paint_chip(ui, Vec2::new(width, h), pkg, look, icon, label, assets))
+    };
 
-        // Right-aligned live clock + live audio volume/mute controls on the status bar.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let clock_str = current_hhmm_utc();
-            paint_lcd_box(
-                ui,
-                Vec2::new(58.0, h),
-                pkg,
-                chip_clock,
-                assets,
-                &clock_str,
-                true,
-            );
+    // First, so it is the last one a narrow window drops.
+    let telemetry = running.telemetry;
+    if let Some(shaders) = telemetry.shaders.notice() {
+        let _ = chip(ui, "chip-shader", 0.0, &shaders);
+    }
+    let mut live = Vec::new();
+    if let Some(button) = chip(ui, "chip-input", 0.0, &runtime.format_filter_aa_badge()) {
+        let button = button.on_hover_text("Filtro, suavização, proporção e nitidez");
+        picture_menu(ui, &button, runtime, &mut live);
+    }
+    if let Some(button) = chip(ui, "chip-input", 0.0, running.input_label) {
+        let button = button.on_hover_text(
+            "Controle no jogo e de onde vem a entrada\n\
+             Teclado padrão: WASD analógico, setas direcional, Z/Enter A, X B, C/V X/Y, Espaço +",
+        );
+        input_menu(ui, &button, runtime, settings, &mut live);
+    }
+    if let Some(button) = chip(ui, "chip-docked", 0.0, runtime.docked_label())
+        && button
+            .on_hover_text("Clique para trocar entre a base (TV) e o modo portátil")
+            .clicked()
+    {
+        live.push(toggle_dock(runtime));
+    }
+    if running.runner.is_running() && telemetry.width > 0 {
+        let size = format!("{}x{}", telemetry.width, telemetry.height);
+        let _ = chip(ui, "chip-backend", 0.0, &size);
+    }
+    actions.extend(live.into_iter().map(EmuAmpCommand::Live));
+}
 
-            ui.add_space(4.0);
-            let muted = runtime.audio.muted;
-            let mut vol = runtime.audio.volume_percent;
-            let vol_text = if muted {
-                String::from("MUDO")
-            } else {
-                format!("{vol}%")
-            };
-            let vol_lbl = ui.add_sized(
-                Vec2::new(38.0, h),
-                egui::Label::new(
-                    RichText::new(vol_text)
-                        .size(10.5)
-                        .monospace()
-                        .color(if muted {
-                            Color32::from_rgb(240, 140, 80)
-                        } else {
-                            Color32::from_rgb(228, 212, 180)
-                        }),
-                )
-                .sense(Sense::click()),
-            );
-            if vol_lbl.double_clicked() {
-                actions.push(EmuAmpCommand::SetAudioLive {
-                    volume_percent: viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT,
-                    muted: false,
-                    persist: true,
-                });
-            }
-            vol_lbl.on_hover_text("Duplo clique para restaurar 100%");
-
-            ui.scope(|ui| {
-                ui.spacing_mut().slider_width = 72.0;
-                let slider = ui.add(
-                    egui::Slider::new(&mut vol, 0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT)
-                        .show_value(false),
-                );
-                if slider.changed() || slider.drag_stopped() {
-                    actions.push(EmuAmpCommand::SetAudioLive {
-                        volume_percent: vol,
-                        muted,
-                        persist: slider.drag_stopped() || slider.lost_focus(),
-                    });
-                }
-                slider.on_hover_text("Volume mestre ao vivo (0%–200%)");
-            });
-
-            let mute_label = if muted { "MUDO" } else { "SOM" };
-            if paint_tactile_button(
-                ui,
-                Vec2::new(42.0, h),
-                pkg,
-                btn_look,
-                None,
-                mute_label,
-                assets,
-            ) {
-                actions.push(EmuAmpCommand::SetAudioLive {
-                    volume_percent: runtime.audio.volume_percent,
-                    muted: !muted,
-                    persist: true,
-                });
-            }
+/// Clock and volume, from the right edge.
+fn render_deck_sound(
+    ui: &mut egui::Ui,
+    h: f32,
+    pkg: &ThemePackage,
+    ui_res: &ResolvedUi,
+    assets: &mut ThemeAssetCache,
+    running: &RunningInput<'_>,
+    actions: &mut Vec<EmuAmpCommand>,
+) {
+    let clock = ui_res.find_node("chip-clock").and_then(|n| n.look.as_ref());
+    paint_lcd_box(
+        ui,
+        Vec2::new(58.0, h),
+        pkg,
+        clock,
+        assets,
+        &local_hhmm(),
+        true,
+    );
+    ui.add_space(4.0);
+    let audio = &running.runtime.audio;
+    let muted = audio.muted;
+    let mut volume = audio.volume_percent;
+    let mut set = |volume_percent, muted, persist| {
+        actions.push(EmuAmpCommand::Live(LiveCommand::Audio {
+            volume_percent,
+            muted,
+            persist,
+        }));
+    };
+    let text = RichText::new(format!("{volume}%"))
+        .size(10.5)
+        .monospace()
+        .color(if muted {
+            Color32::from_rgb(140, 130, 112)
+        } else {
+            Color32::from_rgb(228, 212, 180)
         });
-    });
+    let label = ui
+        .add_sized(
+            Vec2::new(38.0, h),
+            egui::Label::new(text)
+                .selectable(false)
+                .sense(Sense::click()),
+        )
+        .on_hover_text("Duplo clique volta para 100%");
+    if label.double_clicked() {
+        set(viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT, false, true);
+    }
+    ui.spacing_mut().slider_width = 72.0;
+    let slider = ui
+        .add_enabled(
+            !muted,
+            egui::Slider::new(&mut volume, 0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT)
+                .show_value(false),
+        )
+        .on_hover_text("Volume, de 0% a 200%");
+    if slider.changed() || slider.drag_stopped() {
+        set(volume, muted, !slider.dragged());
+    }
+    let keys = ui_res
+        .find_node("keys-status")
+        .and_then(|n| n.look.as_ref());
+    let mute = if muted { "MUDO" } else { "SOM" };
+    if paint_tactile_button(ui, Vec2::new(42.0, h), pkg, keys, None, mute, assets) {
+        set(audio.volume_percent, !muted, true);
+    }
 }
 
 fn paint_panel_shell(
@@ -1567,6 +1445,18 @@ fn paint_tactile_button(
     label: &str,
     assets: &mut ThemeAssetCache,
 ) -> bool {
+    tactile_button(ui, size, pkg, look, icon_path, label, assets).clicked()
+}
+
+fn tactile_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    pkg: &ThemePackage,
+    look: Option<&NodeLook>,
+    icon_path: Option<&str>,
+    label: &str,
+    assets: &mut ThemeAssetCache,
+) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let pressed = resp.is_pointer_button_down_on();
     let frame: Option<&NineSliceFrame> = if pressed {
@@ -1621,7 +1511,11 @@ fn paint_tactile_button(
             color,
         );
     }
-    resp.clicked()
+    if resp.hovered() && !pressed {
+        ui.painter()
+            .rect_filled(rect, 0.0, Color32::from_white_alpha(14));
+    }
+    resp
 }
 
 fn paint_chip(
@@ -1632,8 +1526,8 @@ fn paint_chip(
     icon_path: Option<&str>,
     label: &str,
     assets: &mut ThemeAssetCache,
-) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let ppp = ui.ctx().pixels_per_point();
     if let Some(frame) = look.and_then(|l| l.frame.as_ref())
         && let Some((tex, scale)) = assets.get_texture(ui.ctx(), pkg, &frame.image, ppp)
@@ -1667,14 +1561,5 @@ fn paint_chip(
         font,
         color,
     );
-}
-
-fn current_hhmm_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mins_today = (secs / 60) % (24 * 60);
-    let hours = mins_today / 60;
-    let mins = mins_today % 60;
-    format!("{hours:02}:{mins:02}")
+    resp
 }

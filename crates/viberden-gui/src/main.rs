@@ -4,9 +4,12 @@
 
 mod app;
 mod assets;
+mod bar_menus;
+mod clock;
 mod emuamp_view;
 mod flex;
 mod game_props;
+mod game_view;
 mod gamepad;
 mod library;
 mod metadata;
@@ -14,6 +17,7 @@ mod nine_slice;
 mod overlay_view;
 mod package_scan;
 mod playtime;
+mod process_usage;
 mod runner;
 mod settings_page;
 mod settings_ui;

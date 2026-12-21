@@ -4,6 +4,9 @@
 //! GPU frames present without CPU readback or TCP pixel streaming. Mouse hits pass through via
 //! `HTTRANSPARENT` and `MA_NOACTIVATE` so clicking the game never steals keyboard focus from the
 //! parent `eframe` window.
+//!
+//! A child window always covers what its parent draws. The overlay, menus and windows of the GUI
+//! show over the game because the child's window region leaves their rectangles out.
 
 use eframe::egui;
 
@@ -83,6 +86,66 @@ pub(crate) struct ViewportSyncActions {
     pub(crate) set_visible: Option<bool>,
 }
 
+/// Clips `holes` to `video` and moves them to the child's own coordinates.
+///
+/// The order is fixed and duplicates go, so the same picture always compares equal.
+#[must_use]
+pub(crate) fn local_holes(
+    video: ViewportPhysicalRect,
+    holes: &[ViewportPhysicalRect],
+) -> Vec<ViewportPhysicalRect> {
+    let mut out: Vec<ViewportPhysicalRect> = holes
+        .iter()
+        .filter_map(|hole| {
+            let x0 = hole.x.saturating_sub(video.x).max(0);
+            let y0 = hole.y.saturating_sub(video.y).max(0);
+            let right = hole.x.saturating_add(hole.width).saturating_sub(video.x);
+            let bottom = hole.y.saturating_add(hole.height).saturating_sub(video.y);
+            let local = ViewportPhysicalRect {
+                x: x0,
+                y: y0,
+                width: right.min(video.width).saturating_sub(x0),
+                height: bottom.min(video.height).saturating_sub(y0),
+            };
+            local.is_valid().then_some(local)
+        })
+        .collect();
+    out.sort_unstable_by_key(|r| (r.y, r.x, r.height, r.width));
+    out.dedup();
+    out
+}
+
+/// Region the child has now, so Windows is asked only when the picture changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ViewportRegionState {
+    size: (i32, i32),
+    holes: Vec<ViewportPhysicalRect>,
+}
+
+impl ViewportRegionState {
+    /// Returns `true` when the child needs a new region for `holes` in `video`.
+    #[must_use]
+    pub(crate) fn update(
+        &mut self,
+        video: ViewportPhysicalRect,
+        holes: &[ViewportPhysicalRect],
+    ) -> bool {
+        let holes = local_holes(video, holes);
+        // Without holes the child has no region at all, whatever its size.
+        let size = if holes.is_empty() {
+            (0, 0)
+        } else {
+            (video.width, video.height)
+        };
+        let next = Self { size, holes };
+        if *self == next {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
 /// Pure deduplication state ensuring `SetWindowPos` and `ShowWindow` run only on real changes.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ViewportSyncState {
@@ -93,6 +156,9 @@ pub(crate) struct ViewportSyncState {
 impl ViewportSyncState {
     /// Computes the minimal geometry and visibility transitions needed for `(rect, visible)`.
     ///
+    /// A hidden viewport follows its rectangle too, so the game builds its first picture in the right
+    /// size.
+    ///
     /// A degenerate (`width < 1 || height < 1`) rectangle never triggers a resize and forces the
     /// viewport hidden so the swapchain is never resized to zero dimensions.
     #[must_use]
@@ -102,7 +168,7 @@ impl ViewportSyncState {
         visible: bool,
     ) -> ViewportSyncActions {
         let effective_visible = visible && rect.is_valid();
-        let set_rect = if effective_visible && self.last_rect != Some(rect) {
+        let set_rect = if rect.is_valid() && self.last_rect != Some(rect) {
             self.last_rect = Some(rect);
             Some(rect)
         } else {
@@ -127,7 +193,7 @@ mod imp {
     use std::marker::PhantomData;
     use std::ptr;
 
-    use super::{ViewportPhysicalRect, ViewportSyncState};
+    use super::{ViewportPhysicalRect, ViewportRegionState, ViewportSyncState};
 
     const CS_OWNDC: u32 = 0x0020;
     const WS_CHILD: u32 = 0x4000_0000;
@@ -213,6 +279,20 @@ mod imp {
         ) -> i32;
         fn ShowWindow(h_wnd: isize, n_cmd_show: i32) -> i32;
         fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn SetWindowRgn(h_wnd: isize, h_rgn: isize, b_redraw: i32) -> i32;
+    }
+
+    const RGN_DIFF: i32 = 4;
+
+    #[expect(
+        unsafe_code,
+        reason = "Win32 gdi32 imports for the region that leaves the GUI's own areas out"
+    )]
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+        fn CombineRgn(dst: isize, src1: isize, src2: isize, mode: i32) -> i32;
+        fn DeleteObject(object: isize) -> i32;
     }
 
     #[expect(
@@ -277,6 +357,7 @@ mod imp {
         hwnd: isize,
         hwnd_raw: u64,
         sync_state: ViewportSyncState,
+        region: ViewportRegionState,
         // Win32 HWNDs are thread-affine and must only be mutated/destroyed on the creating UI thread.
         _thread_affine: PhantomData<*mut ()>,
     }
@@ -349,6 +430,7 @@ mod imp {
                 hwnd,
                 hwnd_raw,
                 sync_state: ViewportSyncState::default(),
+                region: ViewportRegionState::default(),
                 _thread_affine: PhantomData,
             })
         }
@@ -364,7 +446,15 @@ mod imp {
             unsafe_code,
             reason = "positions and shows/hides the owned Win32 child HWND via SetWindowPos/ShowWindow"
         )]
-        pub(crate) fn sync(&mut self, rect: ViewportPhysicalRect, visible: bool) {
+        pub(crate) fn sync(
+            &mut self,
+            rect: ViewportPhysicalRect,
+            visible: bool,
+            holes: &[ViewportPhysicalRect],
+        ) {
+            if visible && self.region.update(rect, holes) {
+                self.apply_region();
+            }
             let actions = self.sync_state.plan(rect, visible);
             // Reposition BEFORE showing so the swapchain surface never flashes at stale coordinates.
             if let Some(r) = actions.set_rect {
@@ -385,6 +475,38 @@ mod imp {
                 let cmd = if show { SW_SHOWNOACTIVATE } else { SW_HIDE };
                 // SAFETY: `self.hwnd` is a live child HWND owned by `self` on this UI thread.
                 let _ = unsafe { ShowWindow(self.hwnd, cmd) };
+            }
+        }
+
+        #[expect(
+            unsafe_code,
+            reason = "builds the child's window region from plain rectangles"
+        )]
+        fn apply_region(&self) {
+            if self.region.holes.is_empty() {
+                // SAFETY: `self.hwnd` is a live child HWND owned by `self`; a NULL region is the
+                // whole window.
+                let _ = unsafe { SetWindowRgn(self.hwnd, 0, 1) };
+                return;
+            }
+            let (width, height) = self.region.size;
+            // SAFETY: Creating a region reads only these numbers. It is given away below.
+            let region = unsafe { CreateRectRgn(0, 0, width, height) };
+            for hole in &self.region.holes {
+                let right = hole.x.saturating_add(hole.width);
+                let bottom = hole.y.saturating_add(hole.height);
+                // SAFETY: Creating a region reads only these numbers.
+                let part = unsafe { CreateRectRgn(hole.x, hole.y, right, bottom) };
+                // SAFETY: Both regions belong to this thread, and GDI refuses a NULL one.
+                let _ = unsafe { CombineRgn(region, region, part, RGN_DIFF) };
+                // SAFETY: `part` was created above, is selected nowhere and is deleted once.
+                let _ = unsafe { DeleteObject(part) };
+            }
+            // SAFETY: `self.hwnd` is a live child HWND owned by `self`, and `region` is valid or NULL.
+            let given = unsafe { SetWindowRgn(self.hwnd, region, 1) };
+            if given == 0 {
+                // SAFETY: Windows owns `region` only after success, so here it is still ours.
+                let _ = unsafe { DeleteObject(region) };
             }
         }
     }
@@ -468,7 +590,12 @@ mod imp {
         }
 
         /// Updates local dedup state without issuing OS calls.
-        pub(crate) fn sync(&mut self, rect: ViewportPhysicalRect, visible: bool) {
+        pub(crate) fn sync(
+            &mut self,
+            rect: ViewportPhysicalRect,
+            visible: bool,
+            _holes: &[ViewportPhysicalRect],
+        ) {
             let _ = self.sync_state.plan(rect, visible);
         }
     }
@@ -586,6 +713,48 @@ mod tests {
         assert_eq!(egui_rect_to_physical(base, -1.5), None);
         assert_eq!(egui_rect_to_physical(base, f32::NAN), None);
         assert_eq!(egui_rect_to_physical(base, f32::INFINITY), None);
+    }
+
+    const fn phys(x: i32, y: i32, width: i32, height: i32) -> ViewportPhysicalRect {
+        ViewportPhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn holes_are_clipped_to_the_video_and_kept_in_its_coordinates() {
+        let video = phys(100, 50, 800, 400);
+        let holes = [
+            phys(700, 300, 500, 500),
+            phys(90, 40, 30, 30),
+            phys(90, 40, 30, 30),
+            // Outside, or only touching an edge.
+            phys(0, 0, 100, 600),
+            phys(900, 60, 10, 10),
+            phys(200, 450, 10, 10),
+        ];
+        assert_eq!(
+            local_holes(video, &holes),
+            [phys(0, 0, 20, 20), phys(600, 250, 200, 150)]
+        );
+    }
+
+    #[test]
+    fn the_region_changes_only_with_the_picture() {
+        let mut region = ViewportRegionState::default();
+        let video = phys(0, 40, 800, 400);
+        assert!(!region.update(video, &[]));
+        assert!(!region.update(phys(0, 40, 900, 500), &[]));
+        let menu = phys(10, 60, 100, 50);
+        assert!(region.update(video, &[menu]));
+        assert!(!region.update(video, &[menu]));
+        // The rest of the window belongs to the region too, so a resize needs a new one.
+        assert!(region.update(phys(0, 40, 900, 400), &[menu]));
+        assert!(region.update(video, &[]));
+        assert!(!region.update(video, &[]));
     }
 
     #[test]

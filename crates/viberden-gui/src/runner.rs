@@ -16,12 +16,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use viberden_policy::{GpuResidencyMode, read_env_policy};
 pub(crate) use viberden_session::RuntimeSettings;
-use viberden_session::{UserDataDirs, UserDataEnv};
+use viberden_session::{LIVE_CONTROL_PACKET_SIZE, LiveControl, UserDataDirs, UserDataEnv};
 use viberden_theme::{GuiSettings, MAX_SETTINGS_BYTES};
+
+use crate::process_usage::{ProcessUsage, UsageSampler};
 
 const MAX_LOG_LINES: usize = 500;
 const VRFR_MAGIC: &[u8; 4] = b"VRFR";
 const VRTM_MAGIC: &[u8; 4] = b"VRTM";
+/// Shader compilation report.
+const VRSH_MAGIC: &[u8; 4] = b"VRSH";
 const VRRT_MAGIC: &[u8; 4] = b"VRRT";
 const VRFR_HEADER_SIZE: usize = 36;
 const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
@@ -250,6 +254,68 @@ impl RollingPerfWindow {
     }
 }
 
+/// How long a finished shader still counts as being compiled. One that takes a few milliseconds
+/// would otherwise never be seen.
+const SHADER_NOTICE: Duration = Duration::from_secs(1);
+
+/// Shader compilation as the emulator reports it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShaderActivity {
+    building: u32,
+    built: u64,
+    /// When recent shaders finished and how many, oldest first.
+    recent: VecDeque<(Instant, u64)>,
+}
+
+impl ShaderActivity {
+    fn report(&mut self, building: u32, built: u64, now: Instant) {
+        self.forget_old(now);
+        let finished = built.saturating_sub(self.built);
+        if finished > 0 {
+            self.recent.push_back((now, finished));
+        }
+        self.building = building;
+        self.built = built;
+    }
+
+    fn forget_old(&mut self, now: Instant) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= SHADER_NOTICE)
+        {
+            self.recent.pop_front();
+        }
+    }
+
+    /// Shaders compiled in this session.
+    #[must_use]
+    pub(crate) const fn built(&self) -> u64 {
+        self.built
+    }
+
+    /// Shaders being compiled around `now`; zero when none is.
+    #[must_use]
+    pub(crate) fn compiling(&self, now: Instant) -> u64 {
+        self.recent
+            .iter()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < SHADER_NOTICE)
+            .fold(u64::from(self.building), |sum, (_, n)| {
+                sum.saturating_add(*n)
+            })
+    }
+
+    /// Text for a status bar, or nothing when no shader is being compiled.
+    #[must_use]
+    pub(crate) fn notice(&self) -> Option<String> {
+        match self.compiling(Instant::now()) {
+            0 => None,
+            1 => Some(String::from("Compilando: 1 shader")),
+            n => Some(format!("Compilando: {n} shaders")),
+        }
+    }
+}
+
 /// Real-time telemetry snapshot populated from incoming `VRFR` / `VRTM` stream headers.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LiveTelemetry {
@@ -277,6 +343,10 @@ pub(crate) struct LiveTelemetry {
     pub(crate) refresh_hz: u32,
     /// Bounded 60-sample FPS and frametime rolling window for the overlay monitor.
     pub(crate) perf_window: RollingPerfWindow,
+    /// Shaders being compiled and compiled so far.
+    pub(crate) shaders: ShaderActivity,
+    /// Memory and CPU of the emulator process, when Windows tells.
+    pub(crate) usage: Option<ProcessUsage>,
 }
 
 impl LiveTelemetry {
@@ -288,15 +358,6 @@ impl LiveTelemetry {
         } else {
             60
         }
-    }
-
-    /// Returns the target per-frame budget in milliseconds (`33.33 ms` at 30 FPS, `16.67 ms` at 60 FPS).
-    #[must_use]
-    pub(crate) fn target_frametime_ms(&self) -> f32 {
-        let target = u16::try_from(self.effective_target_fps())
-            .unwrap_or(60)
-            .max(1);
-        1000.0 / f32::from(target)
     }
 }
 
@@ -327,6 +388,7 @@ struct PendingLaunch {
 struct InputMailboxState {
     pending: Option<[u8; VRIN_PACKET_SIZE]>,
     pending_audio: Option<[u8; VRAU_PACKET_SIZE]>,
+    pending_live: Option<[u8; LIVE_CONTROL_PACKET_SIZE]>,
     closed: bool,
 }
 
@@ -362,9 +424,19 @@ impl InputMailbox {
         }
     }
 
+    fn publish_live(&self, pkt: [u8; LIVE_CONTROL_PACKET_SIZE]) {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.closed
+        {
+            guard.pending_live = Some(pkt);
+            self.cv.notify_one();
+        }
+    }
+
     fn close(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.closed = true;
+            guard.pending_live = None;
             guard.pending = None;
             guard.pending_audio = None;
             self.cv.notify_all();
@@ -417,6 +489,8 @@ pub(crate) struct CliRunner {
     input_mailbox: Arc<InputMailbox>,
     last_input: ControllerInputState,
     last_audio: Option<(u16, bool)>,
+    last_live: Option<LiveControl>,
+    usage: UsageSampler,
     launch_seq: u64,
     active_control_pipe: Option<String>,
     active_log_file: Option<PathBuf>,
@@ -548,6 +622,8 @@ impl Default for CliRunner {
             input_mailbox: InputMailbox::new(),
             last_input: ControllerInputState::default(),
             last_audio: None,
+            last_live: None,
+            usage: UsageSampler::default(),
             launch_seq: 0,
             active_control_pipe: None,
             active_log_file: None,
@@ -631,10 +707,13 @@ impl CliRunner {
 
     /// Returns a snapshot of the live telemetry counters and FPS sparkline history.
     #[must_use]
-    pub(crate) fn telemetry(&self) -> LiveTelemetry {
-        self.telemetry
+    pub(crate) fn telemetry(&mut self) -> LiveTelemetry {
+        let mut snapshot = self
+            .telemetry
             .lock()
-            .map_or_else(|_| LiveTelemetry::default(), |t| t.clone())
+            .map_or_else(|_| LiveTelemetry::default(), |t| t.clone());
+        snapshot.usage = self.sample_usage();
+        snapshot
     }
 
     /// Publishes a 28-byte `VRIN` packet to the non-blocking input writer thread whenever state changes.
@@ -656,6 +735,29 @@ impl CliRunner {
         self.last_audio = Some(pair);
         self.input_mailbox
             .publish_audio(encode_vrau(clamped, muted));
+    }
+
+    /// Sends the settings a running game accepts, unless it already has them.
+    pub(crate) fn send_live_control(&mut self, control: LiveControl) {
+        if !self.is_running() || self.last_live == Some(control) {
+            return;
+        }
+        self.last_live = Some(control);
+        self.input_mailbox.publish_live(control.encode());
+    }
+
+    /// Measures the emulator process, at most once a second.
+    pub(crate) fn sample_usage(&mut self) -> Option<ProcessUsage> {
+        if !self.is_running() {
+            return None;
+        }
+        // The watcher thread holds the lock only for moments; the last value serves until then.
+        if let Ok(guard) = self.child.try_lock()
+            && let Some(child) = guard.as_ref()
+        {
+            self.usage.sample(child, Instant::now());
+        }
+        self.usage.latest()
     }
 
     /// Polls queued output lines, background stop completions, and exit events without blocking the UI thread.
@@ -786,6 +888,8 @@ impl CliRunner {
         self.input_mailbox = InputMailbox::new();
         self.last_input = ControllerInputState::default();
         self.last_audio = None;
+        self.last_live = None;
+        self.usage = UsageSampler::default();
         self.receiver_stop.store(true, Ordering::Release);
         self.receiver_stop = Arc::new(AtomicBool::new(false));
         self.child = Arc::new(Mutex::new(None));
@@ -1252,20 +1356,33 @@ fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     thread::spawn(move || {
         loop {
-            let (input_pkt, audio_pkt) = {
+            let (input_pkt, audio_pkt, live_pkt) = {
                 let Ok(guard) = mailbox.state.lock() else {
                     return;
                 };
                 let Ok(mut guard) = mailbox.cv.wait_while(guard, |s| {
-                    s.pending.is_none() && s.pending_audio.is_none() && !s.closed
+                    s.pending.is_none()
+                        && s.pending_audio.is_none()
+                        && s.pending_live.is_none()
+                        && !s.closed
                 }) else {
                     return;
                 };
                 if guard.closed {
                     return;
                 }
-                (guard.pending.take(), guard.pending_audio.take())
+                (
+                    guard.pending.take(),
+                    guard.pending_audio.take(),
+                    guard.pending_live.take(),
+                )
             };
+            if let Some(pkt) = live_pkt
+                && stream.write_all(&pkt).is_err()
+            {
+                mailbox.close();
+                return;
+            }
             if let Some(pkt) = input_pkt
                 && stream.write_all(&pkt).is_err()
             {
@@ -1334,6 +1451,13 @@ fn receive_vrfr_stream<R: Read>(
                 t.target_fps = target_fps;
                 t.swap_interval = swap_interval;
                 t.refresh_hz = refresh_hz;
+            }
+            egui_ctx.request_repaint();
+            continue;
+        }
+        if let Some((building, built)) = decode_vrsh_header(&hdr_buf) {
+            if let Ok(mut t) = telemetry.lock() {
+                t.shaders.report(building, built, Instant::now());
             }
             egui_ctx.request_repaint();
             continue;
@@ -1487,6 +1611,14 @@ fn decode_vrrt_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u32)>
         swap_interval,
         refresh_hz,
     ))
+}
+
+/// Shaders being compiled and shaders compiled, from a zero-pixel `VRSH` packet.
+fn decode_vrsh_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u64)> {
+    if bytes.get(0..4) != Some(VRSH_MAGIC.as_slice()) {
+        return None;
+    }
+    Some((read_le_u32(bytes, 4)?, read_le_u64(bytes, 8)?))
 }
 
 fn decode_vrtm_header(bytes: &[u8; VRFR_HEADER_SIZE]) -> Option<(u32, u32, u64, u64, u32, u32)> {
@@ -3384,5 +3516,108 @@ mod tests {
         stop.store(true, Ordering::Release);
         receiver.join().unwrap();
         drop(client);
+    }
+
+    #[test]
+    fn a_finished_shader_shows_for_a_moment_and_stays_counted() {
+        let start = Instant::now();
+        let at = |ms| start.checked_add(Duration::from_millis(ms)).unwrap();
+        let mut shaders = ShaderActivity::default();
+        assert_eq!(shaders.notice(), None);
+        shaders.report(2, 5, start);
+        assert_eq!(shaders.compiling(at(999)), 7);
+        assert_eq!(shaders.compiling(at(1000)), 2);
+        shaders.report(0, 6, at(500));
+        assert_eq!(shaders.compiling(at(600)), 6);
+        assert_eq!(shaders.compiling(at(1000)), 1);
+        shaders.report(0, 6, at(1500));
+        assert!(shaders.recent.is_empty());
+        assert_eq!((shaders.compiling(at(1500)), shaders.built()), (0, 6));
+    }
+
+    #[test]
+    fn shader_notice_counts_in_words() {
+        let mut shaders = ShaderActivity::default();
+        shaders.report(1, 0, Instant::now());
+        assert_eq!(shaders.notice().unwrap(), "Compilando: 1 shader");
+        shaders.report(3, 0, Instant::now());
+        assert_eq!(shaders.notice().unwrap(), "Compilando: 3 shaders");
+    }
+
+    #[test]
+    fn vrsh_packet_reaches_the_shader_count() {
+        let mut packet = [0u8; VRFR_HEADER_SIZE];
+        copy_bytes(&mut packet, 0, VRSH_MAGIC);
+        copy_bytes(&mut packet, 4, &3u32.to_le_bytes());
+        copy_bytes(&mut packet, 8, &41u64.to_le_bytes());
+        assert_eq!(decode_vrsh_header(&packet), Some((3, 41)));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(&packet).unwrap();
+        drop(client);
+        let telemetry = Arc::new(Mutex::new(LiveTelemetry::default()));
+        receive_vrfr_stream(
+            &mut server,
+            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(None)),
+            &telemetry,
+            &Arc::new(AtomicBool::new(false)),
+            &egui::Context::default(),
+        );
+        let shaders = telemetry.lock().unwrap().shaders.clone();
+        assert_eq!((shaders.building, shaders.built()), (3, 41));
+
+        copy_bytes(&mut packet, 0, VRTM_MAGIC);
+        assert_eq!(decode_vrsh_header(&packet), None);
+    }
+
+    #[test]
+    fn a_running_game_receives_each_setting_change_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut game, _) = listener.accept().unwrap();
+        game.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let mut runner = CliRunner::default();
+        spawn_input_writer(stream, Arc::clone(&runner.input_mailbox));
+
+        let settings = RuntimeSettings::default();
+        let first = LiveControl::new(
+            &settings.display,
+            settings.controller,
+            settings.locale.docked_mode,
+        );
+        let second = LiveControl {
+            controller: ControllerStyle::Handheld,
+            ..first
+        };
+        assert_ne!(first, second);
+        let mut read = || {
+            let mut packet = [0u8; LIVE_CONTROL_PACKET_SIZE];
+            game.read_exact(&mut packet).ok()?;
+            LiveControl::decode(packet)
+        };
+
+        runner.send_live_control(first);
+        assert_eq!(read(), None, "no game is running");
+        runner.status = RunStatus::Running {
+            title: String::from("TestGame"),
+            path: PathBuf::new(),
+        };
+        runner.send_live_control(first);
+        assert_eq!(read(), Some(first));
+        runner.send_live_control(first);
+        assert_eq!(read(), None, "nothing changed");
+        runner.send_live_control(second);
+        assert_eq!(read(), Some(second));
+
+        runner.send_audio_control(35, true);
+        let mut packet = [0u8; 8];
+        game.read_exact(&mut packet).unwrap();
+        assert_eq!(packet, encode_vrau(35, true));
+        runner.input_mailbox.close();
+        runner.status = RunStatus::Idle;
     }
 }

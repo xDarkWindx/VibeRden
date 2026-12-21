@@ -947,7 +947,7 @@ const fn vsync_label(mode: VSyncMode) -> &'static str {
     }
 }
 
-const fn aspect_ratio_label(mode: AspectRatioMode) -> &'static str {
+pub(crate) const fn aspect_ratio_label(mode: AspectRatioMode) -> &'static str {
     match mode {
         AspectRatioMode::Default16x9 => "Padrão (16:9)",
         AspectRatioMode::Stretch => "Esticar (Preencher Janela)",
@@ -1438,7 +1438,7 @@ fn render_key_bindings_table(
         });
 }
 
-const fn gamepad_slot_label(slot: GamepadSlot) -> &'static str {
+pub(crate) const fn gamepad_slot_label(slot: GamepadSlot) -> &'static str {
     match slot {
         GamepadSlot::Auto => "Automático (1º conectado)",
         GamepadSlot::Slot1 => "Xbox #1",
@@ -1449,7 +1449,7 @@ const fn gamepad_slot_label(slot: GamepadSlot) -> &'static str {
     }
 }
 
-const fn gamepad_layout_label(layout: GamepadLayout) -> &'static str {
+pub(crate) const fn gamepad_layout_label(layout: GamepadLayout) -> &'static str {
     match layout {
         GamepadLayout::Switch => "Switch Pro Controller (A↔B, X↔Y)",
         GamepadLayout::Xbox => "Xbox (direto 1:1)",

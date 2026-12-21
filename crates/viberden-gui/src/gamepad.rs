@@ -12,7 +12,7 @@ use viberden_theme::{
 
 use crate::runner::{
     BTN_A, BTN_B, BTN_DOWN, BTN_L, BTN_LEFT, BTN_MINUS, BTN_PLUS, BTN_R, BTN_RIGHT, BTN_STICK_L,
-    BTN_STICK_R, BTN_UP, BTN_X, BTN_Y, BTN_ZL, BTN_ZR, ControllerInputState, format_active_buttons,
+    BTN_STICK_R, BTN_UP, BTN_X, BTN_Y, BTN_ZL, BTN_ZR, ControllerInputState,
 };
 
 /// `XInput` button bitmasks (`XInput.h`).
@@ -369,28 +369,11 @@ pub(crate) const fn merge_controller_inputs(
 pub(crate) fn format_input_source_label(
     controller: viberden_session::ControllerStyle,
     connected_slot: Option<u8>,
-    state: &ControllerInputState,
 ) -> String {
-    let style_label = controller.spec().label;
-    let base = match connected_slot {
-        Some(slot) => format!("{style_label} (Xbox #{slot})"),
-        None => format!("{style_label} (Teclado)"),
-    };
-    let mut active = Vec::new();
-    let btns = format_active_buttons(state.buttons);
-    if !btns.is_empty() {
-        active.push(btns);
-    }
-    if state.left_x != 0 || state.left_y != 0 {
-        active.push(String::from("LS"));
-    }
-    if state.right_x != 0 || state.right_y != 0 {
-        active.push(String::from("RS"));
-    }
-    if active.is_empty() {
-        base
-    } else {
-        format!("{base} [{}]", active.join(" "))
+    let style = controller.spec().label;
+    match connected_slot {
+        Some(slot) => format!("{style} (Xbox #{slot})"),
+        None => format!("{style} (Teclado)"),
     }
 }
 
@@ -774,30 +757,15 @@ mod tests {
     }
 
     #[test]
-    fn format_input_source_label_reflects_controller_style_and_active_controls() {
-        let idle = ControllerInputState::default();
+    fn input_label_names_the_controller_and_its_source() {
+        use viberden_session::ControllerStyle;
         assert_eq!(
-            format_input_source_label(
-                viberden_session::ControllerStyle::ProController,
-                None,
-                &idle
-            ),
+            format_input_source_label(ControllerStyle::ProController, None),
             "Pro Controller (Teclado)"
         );
-        let active = ControllerInputState {
-            buttons: BTN_A,
-            left_x: 10_000,
-            left_y: 0,
-            right_x: 0,
-            right_y: -5_000,
-        };
         assert_eq!(
-            format_input_source_label(
-                viberden_session::ControllerStyle::Handheld,
-                Some(1),
-                &active
-            ),
-            "Handheld (Xbox #1) [A LS RS]"
+            format_input_source_label(ControllerStyle::Handheld, Some(1)),
+            "Handheld (Xbox #1)"
         );
     }
 

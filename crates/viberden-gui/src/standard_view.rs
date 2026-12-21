@@ -1,23 +1,29 @@
 //! Clean, friendly Portuguese UI for standard Vibeden themes (`classic`, `studio`, `lounge`, `terialemen`, custom).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use viberden_session::DockedMode;
 use viberden_theme::{
-    GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedOverlay,
-    ResolvedUi, ThemeCatalog,
+    GuiSettings, LayoutNode, LayoutNodeKind, LibraryViewMode, ResolvedLibrary, ResolvedUi,
+    ThemeCatalog,
 };
 
 use crate::assets::ThemeAssetCache;
+use crate::bar_menus::{LiveCommand, appearance_menu, input_menu, picture_menu, toggle_dock};
+use crate::clock::local_hhmm;
 use crate::game_props::{GameMenuAction, game_context_menu};
+use crate::game_view::show_game;
 use crate::library::{GameEntry, format_size, platform_label};
-use crate::nine_slice::{paint_contained_art, paint_live_video, to_color32, to_color32_alpha};
-use crate::overlay_view::paint_overlay_panel;
+use crate::nine_slice::{paint_contained_art, to_color32};
 use crate::runner::{CliRunner, LiveTelemetry, RuntimeSettings};
-use crate::settings_ui::{
-    first_overlay_palette_default, library_view_label, overlay_palette_choices, sync_linked_layers,
-    theme_display_name, ui_palette_choices,
-};
+use crate::settings_ui::library_view_label;
+use crate::themed_view::browse_keys;
+
+const GRID_GAP: f32 = 12.0;
+/// Smallest card; the cards of a row share what is left of its width.
+const GRID_CARD: f32 = 150.0;
+/// Height of a card below its cover.
+const GRID_TEXT: f32 = 48.0;
+const LIST_ROW: f32 = 46.0;
 
 /// Discrete command emitted by the standard themed UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,20 +35,31 @@ pub(crate) enum StandardCommand {
     GameMenu(usize, GameMenuAction),
     StopGame,
     RestartGame,
+    ToggleFullscreen,
+    ToggleLog,
+    DismissNotice,
     SaveSettings,
-    /// Adjusts master volume / mute live from the status bar (persists when `persist` is true).
-    SetAudioLive {
-        volume_percent: u16,
-        muted: bool,
-        persist: bool,
-    },
+    /// A setting of the status bar, live when a game runs.
+    Live(LiveCommand),
 }
 
-/// Output of one standard-view frame: discrete commands plus optional native swapchain rect.
+/// Output of one frame: commands, and where the game is seen.
 #[derive(Debug, Default)]
 pub(crate) struct StandardViewOutput {
     pub(crate) commands: Vec<StandardCommand>,
-    pub(crate) native_video_rect: Option<egui::Rect>,
+    pub(crate) video_rect: Option<egui::Rect>,
+}
+
+/// What the status bar and the running view show.
+#[derive(Clone, Copy)]
+pub(crate) struct RunningInput<'a> {
+    /// Settings of the running game, or of the next one.
+    pub(crate) runtime: &'a RuntimeSettings,
+    pub(crate) runner: &'a CliRunner,
+    pub(crate) telemetry: &'a LiveTelemetry,
+    pub(crate) input_label: &'a str,
+    pub(crate) live_texture: Option<&'a (egui::TextureHandle, [usize; 2])>,
+    pub(crate) log_open: bool,
 }
 
 struct StdPalette {
@@ -92,102 +109,71 @@ impl StdPalette {
     }
 }
 
-/// Shows only the running game, its log and the status bar, for a view that draws its own top.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a subset of what the standard view shows"
-)]
+/// Text colour that stays readable on the accent, which a theme may make as light as it likes.
+fn on_accent(pal: &StdPalette) -> Color32 {
+    let [r, g, b, _] = pal.accent.to_array().map(u32::from);
+    let light = [(r, 299), (g, 587), (b, 114)]
+        .into_iter()
+        .fold(0_u32, |sum, (channel, weight)| {
+            sum.saturating_add(channel.saturating_mul(weight))
+        });
+    if light > 160_000 {
+        Color32::from_rgb(16, 18, 22)
+    } else {
+        Color32::WHITE
+    }
+}
+
+/// Shows the running game with its bars, for a theme that draws its own window bar.
 pub(crate) fn show_running_view(
     ctx: &egui::Context,
-    settings: &mut GuiSettings,
-    runtime: &RuntimeSettings,
+    settings: &GuiSettings,
     ui_resolved: &ResolvedUi,
     lib_resolved: &ResolvedLibrary,
-    ov_resolved: &ResolvedOverlay,
-    assets: &ThemeAssetCache,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
+    running: &RunningInput<'_>,
 ) -> StandardViewOutput {
-    let mut out = StandardViewOutput::default();
     let pal = StdPalette::from_resolved(ui_resolved, lib_resolved);
-    render_bottom_status_bar(
-        ctx,
-        settings,
-        runtime,
-        runner,
-        telemetry,
-        input_label,
-        show_console_log,
-        &pal,
-        &mut out.commands,
-    );
-    egui::CentralPanel::default()
-        .frame(
-            egui::Frame::NONE
-                .fill(pal.surface)
-                .inner_margin(Margin::same(8)),
-        )
-        .show(ctx, |ui| {
-            out.native_video_rect = render_runner_panel(
-                ui,
-                settings,
-                ov_resolved,
-                assets,
-                runner,
-                telemetry,
-                input_label,
-                live_texture,
-                show_console_log,
-                &pal,
-                &mut out.commands,
-            );
-        });
+    let mut out = StandardViewOutput::default();
+    render_bottom_status_bar(ctx, settings, running, &pal, &mut out.commands);
+    render_running_bar(ctx, running, false, &pal, &mut out.commands);
+    out.video_rect = Some(render_game(ctx, running));
     out
 }
 
-/// Renders the standard themed UI (top toolbar, container-aware library views, and docked idle overlay).
+/// Renders the standard themed UI: library with its toolbar, or the running game with its bar.
 #[expect(
     clippy::too_many_arguments,
-    reason = "standard view renders toolbar, container-aware library views, artwork, and docked overlay"
+    reason = "standard view renders toolbar, container-aware library views and artwork"
 )]
 pub(crate) fn show_standard_view(
     ctx: &egui::Context,
     settings: &mut GuiSettings,
-    runtime: &RuntimeSettings,
     catalog: &ThemeCatalog,
     ui_resolved: &ResolvedUi,
     lib_resolved: &ResolvedLibrary,
-    ov_resolved: &ResolvedOverlay,
     assets: &mut ThemeAssetCache,
     games: &[GameEntry],
     selected_idx: &mut Option<usize>,
     search: &mut String,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
-    status_banner: Option<&str>,
+    running: &RunningInput<'_>,
+    notice: Option<&str>,
 ) -> StandardViewOutput {
-    let mut actions = Vec::new();
-    let mut native_video_rect = None;
     let pal = StdPalette::from_resolved(ui_resolved, lib_resolved);
-
-    render_top_bar(ctx, settings, catalog, search, &pal, &mut actions);
-    render_bottom_status_bar(
-        ctx,
-        settings,
-        runtime,
-        runner,
-        telemetry,
-        input_label,
-        show_console_log,
-        &pal,
-        &mut actions,
-    );
+    let mut out = StandardViewOutput::default();
+    render_bottom_status_bar(ctx, settings, running, &pal, &mut out.commands);
+    if running.runner.is_running() || running.runner.is_stopping() {
+        render_running_bar(ctx, running, true, &pal, &mut out.commands);
+        if let Some(notice) = notice {
+            render_notice(ctx, notice, &pal, &mut out.commands);
+        }
+        out.video_rect = Some(render_game(ctx, running));
+        return out;
+    }
+    let actions = &mut out.commands;
+    render_top_bar(ctx, settings, catalog, search, &pal, actions);
+    if let Some(notice) = notice {
+        render_notice(ctx, notice, &pal, actions);
+    }
 
     // Respect theme UI `hints` container (e.g. Lounge, Terialemen) when declared.
     if ui_resolved
@@ -196,18 +182,10 @@ pub(crate) fn show_standard_view(
         .is_some_and(|n| tree_has_visible_kind(n, LayoutNodeKind::Hints))
     {
         egui::TopBottomPanel::bottom("std_hints_bar")
-            .frame(
-                egui::Frame::NONE
-                    .fill(pal.surface_alt)
-                    .stroke(Stroke::new(1.0_f32, pal.border))
-                    .inner_margin(Margin::symmetric(12, 4)),
-            )
+            .frame(bar_frame(&pal))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Enter / Duplo clique: Jogar  •  Buscar  •  ⚙ Ajustes")
-                        .small()
-                        .color(pal.muted),
-                );
+                let hints = "Setas: escolher  •  Enter: jogar  •  Botão direito: opções do jogo";
+                ui.label(RichText::new(hints).small().color(pal.muted));
             });
     }
 
@@ -216,7 +194,6 @@ pub(crate) fn show_standard_view(
         .layout
         .as_ref()
         .is_none_or(|n| !tree_has_hidden_details(n));
-    let dock_idle_overlay = settings.show_overlay && !runner.is_running();
 
     egui::CentralPanel::default()
         .frame(
@@ -225,65 +202,33 @@ pub(crate) fn show_standard_view(
                 .inner_margin(Margin::same(12)),
         )
         .show(ctx, |ui| {
-            if let Some(msg) = status_banner {
-                ui.colored_label(Color32::from_rgb(255, 185, 80), msg);
-                ui.add_space(6.0);
-            }
-            if runner.is_running() || runner.is_stopping() {
-                native_video_rect = render_runner_panel(
-                    ui,
-                    settings,
-                    ov_resolved,
-                    assets,
-                    runner,
-                    telemetry,
-                    input_label,
-                    live_texture,
-                    show_console_log,
-                    &pal,
-                    &mut actions,
-                );
-                return;
-            }
-            if !runner.log_lines.is_empty() {
-                let _ = render_runner_panel(
-                    ui,
-                    settings,
-                    ov_resolved,
-                    assets,
-                    runner,
-                    telemetry,
-                    input_label,
-                    None,
-                    show_console_log,
-                    &pal,
-                    &mut actions,
-                );
-                ui.add_space(8.0);
-            }
-
             let needle = search.trim().to_lowercase();
             let filtered: Vec<(usize, &GameEntry)> = games
                 .iter()
                 .enumerate()
                 .filter(|(_, g)| needle.is_empty() || g.title.to_lowercase().contains(&needle))
                 .collect();
-
             if filtered.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.label(
-                        RichText::new("Nenhum jogo ou homebrew encontrado")
-                            .size(18.0)
-                            .color(pal.text),
-                    );
-                    ui.label(
-                        RichText::new("Clique em '+ Abrir NRO' ou '+ Pasta' para começar.")
-                            .color(pal.muted),
-                    );
-                });
+                render_empty(ui, games.is_empty(), &pal);
                 return;
             }
+            let columns = match settings.library_variant {
+                LibraryViewMode::List => 1,
+                LibraryViewMode::Grid => grid_columns(ui.available_width()).0,
+                LibraryViewMode::Carousel => filtered.len(),
+            };
+            let shown: Vec<usize> = filtered.iter().map(|(idx, _)| *idx).collect();
+            if selected_idx.is_none_or(|s| !shown.contains(&s)) {
+                *selected_idx = shown.first().copied();
+            }
+            let keys = browse_keys(ctx, &shown, selected_idx, columns);
+            if let Some(idx) = keys.launch {
+                actions.push(StandardCommand::LaunchIndex(idx));
+            }
+            let reveal = keys
+                .moved
+                .then(|| shown.iter().position(|i| Some(*i) == *selected_idx))
+                .flatten();
 
             match settings.library_variant {
                 LibraryViewMode::List => render_list_view(
@@ -292,31 +237,77 @@ pub(crate) fn show_standard_view(
                     selected_idx,
                     settings,
                     show_details,
-                    dock_idle_overlay.then_some(ov_resolved),
+                    reveal,
                     assets,
                     &pal,
-                    &mut actions,
+                    actions,
                 ),
                 LibraryViewMode::Grid => {
-                    render_grid_view(ui, &filtered, selected_idx, assets, &pal, &mut actions);
+                    render_grid_view(ui, &filtered, selected_idx, reveal, assets, &pal, actions);
                 }
-                LibraryViewMode::Carousel => render_carousel_view(
-                    ui,
-                    &filtered,
-                    selected_idx,
-                    settings,
-                    dock_idle_overlay.then_some(ov_resolved),
-                    assets,
-                    &pal,
-                    &mut actions,
-                ),
+                LibraryViewMode::Carousel => {
+                    render_carousel_view(
+                        ui,
+                        &filtered,
+                        selected_idx,
+                        settings,
+                        assets,
+                        &pal,
+                        actions,
+                    );
+                }
             }
         });
+    out
+}
 
-    StandardViewOutput {
-        commands: actions,
-        native_video_rect,
-    }
+fn bar_frame(pal: &StdPalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.surface_alt)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .inner_margin(Margin::symmetric(10, 6))
+}
+
+fn render_empty(ui: &mut egui::Ui, no_games: bool, pal: &StdPalette) {
+    let (title, hint) = if no_games {
+        (
+            "Nenhum jogo na biblioteca",
+            "Use \"+ Pasta\" para escolher onde seus jogos estão, ou \"Abrir jogo\" para iniciar um arquivo.",
+        )
+    } else {
+        ("Nenhum jogo com esse nome", "Limpe a busca para ver todos.")
+    };
+    ui.vertical_centered(|ui| {
+        ui.add_space(60.0);
+        ui.label(RichText::new(title).size(18.0).color(pal.text));
+        ui.label(RichText::new(hint).color(pal.muted));
+    });
+}
+
+/// Why something did not work, until the user closes it.
+fn render_notice(
+    ctx: &egui::Context,
+    notice: &str,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    egui::TopBottomPanel::top("std_notice")
+        .frame(bar_frame(pal))
+        .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Fechar").clicked() {
+                    actions.push(StandardCommand::DismissNotice);
+                }
+                if ui.button("Ver log").clicked() {
+                    actions.push(StandardCommand::ToggleLog);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let warn = Color32::from_rgb(255, 185, 80);
+                    ui.add(egui::Label::new(RichText::new(notice).color(warn)).truncate())
+                        .on_hover_text(notice);
+                });
+            });
+        });
 }
 
 fn render_top_bar(
@@ -328,346 +319,121 @@ fn render_top_bar(
     actions: &mut Vec<StandardCommand>,
 ) {
     egui::TopBottomPanel::top("std_top_bar")
-        .frame(
-            egui::Frame::NONE
-                .fill(pal.surface_alt)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .inner_margin(Margin::symmetric(10, 7)),
-        )
+        .frame(bar_frame(pal))
         .show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("VibeRden")
-                        .strong()
-                        .size(16.0)
-                        .color(pal.accent),
-                );
-                ui.separator();
-
-                egui::ComboBox::from_id_salt("std_theme_pick")
-                    .selected_text(format!(
-                        "Tema: {}",
-                        theme_display_name(catalog, &settings.ui_theme)
-                    ))
-                    .show_ui(ui, |ui| {
-                        if let Some(emu) = catalog.get("emuamp")
-                            && ui
-                                .selectable_value(
-                                    &mut settings.ui_theme,
-                                    emu.manifest.id.clone(),
-                                    &emu.manifest.name,
-                                )
-                                .changed()
-                        {
-                            sync_linked_layers(settings, catalog);
-                            actions.push(StandardCommand::SaveSettings);
-                        }
-                        for pkg in catalog.ui_packages() {
-                            if pkg.manifest.id == "emuamp" {
-                                continue;
-                            }
-                            if ui
-                                .selectable_value(
-                                    &mut settings.ui_theme,
-                                    pkg.manifest.id.clone(),
-                                    &pkg.manifest.name,
-                                )
-                                .changed()
-                            {
-                                sync_linked_layers(settings, catalog);
-                                actions.push(StandardCommand::SaveSettings);
-                            }
-                        }
-                    });
-
-                if let Some(choices) = ui_palette_choices(catalog, &settings.ui_theme) {
-                    let cur = choices
-                        .iter()
-                        .find(|(id, _)| id == &settings.ui_palette)
-                        .map_or(settings.ui_palette.as_str(), |(_, n)| n.as_str());
-                    egui::ComboBox::from_id_salt("std_pal_pick")
-                        .selected_text(format!("Paleta: {cur}"))
-                        .show_ui(ui, |ui| {
-                            for (cid, cname) in &choices {
-                                if ui
-                                    .selectable_value(&mut settings.ui_palette, cid.clone(), cname)
-                                    .changed()
-                                {
-                                    if settings.overlay_theme == settings.ui_theme {
-                                        settings.overlay_palette.clone_from(cid);
-                                    }
-                                    actions.push(StandardCommand::SaveSettings);
-                                }
-                            }
-                        });
-                }
-
-                render_overlay_pickers(ui, settings, catalog, actions);
-
-                ui.separator();
-                for mode in [
-                    LibraryViewMode::List,
-                    LibraryViewMode::Grid,
-                    LibraryViewMode::Carousel,
-                ] {
-                    if ui
-                        .selectable_value(
-                            &mut settings.library_variant,
-                            mode,
-                            library_view_label(mode),
-                        )
-                        .changed()
-                    {
-                        actions.push(StandardCommand::SaveSettings);
-                    }
-                }
-
-                ui.separator();
-                ui.add(
-                    egui::TextEdit::singleline(search)
-                        .hint_text("Buscar jogo...")
-                        .desired_width(130.0),
-                );
-                if ui.button("+ Abrir NRO").clicked() {
-                    actions.push(StandardCommand::OpenFile);
-                }
-                if ui.button("+ Pasta").clicked() {
-                    actions.push(StandardCommand::AddFolder);
-                }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⚙ Ajustes").clicked() {
                     actions.push(StandardCommand::OpenSettings);
                 }
-            });
-        });
-}
-
-fn render_overlay_pickers(
-    ui: &mut egui::Ui,
-    settings: &mut GuiSettings,
-    catalog: &ThemeCatalog,
-    actions: &mut Vec<StandardCommand>,
-) {
-    egui::ComboBox::from_id_salt("std_ov_pick")
-        .selected_text(format!(
-            "Overlay: {}",
-            theme_display_name(catalog, &settings.overlay_theme)
-        ))
-        .show_ui(ui, |ui| {
-            for pkg in catalog.overlay_packages() {
-                if ui
-                    .selectable_value(
-                        &mut settings.overlay_theme,
-                        pkg.manifest.id.clone(),
-                        &pkg.manifest.name,
-                    )
-                    .changed()
-                {
-                    if let Some(def) =
-                        first_overlay_palette_default(catalog, &settings.overlay_theme)
-                    {
-                        settings.overlay_palette = def;
-                    }
+                let appearance = ui.button("Aparência ⏷");
+                if appearance_menu(ui, &appearance, false, settings, catalog) {
                     actions.push(StandardCommand::SaveSettings);
                 }
-            }
-        });
-
-    if let Some(ov_choices) = overlay_palette_choices(catalog, &settings.overlay_theme) {
-        let cur = ov_choices
-            .iter()
-            .find(|(id, _)| id == &settings.overlay_palette)
-            .map_or(settings.overlay_palette.as_str(), |(_, n)| n.as_str());
-        egui::ComboBox::from_id_salt("std_ov_pal_pick")
-            .selected_text(cur)
-            .show_ui(ui, |ui| {
-                for (cid, cname) in &ov_choices {
-                    if ui
-                        .selectable_value(&mut settings.overlay_palette, cid.clone(), cname)
-                        .changed()
-                    {
-                        actions.push(StandardCommand::SaveSettings);
-                    }
+                if ui
+                    .button("+ Pasta")
+                    .on_hover_text("Adiciona uma pasta de jogos à biblioteca")
+                    .clicked()
+                {
+                    actions.push(StandardCommand::AddFolder);
                 }
+                if ui
+                    .button("Abrir jogo")
+                    .on_hover_text("Inicia um arquivo .nro, .nsp ou .xci")
+                    .clicked()
+                {
+                    actions.push(StandardCommand::OpenFile);
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("VibeRden")
+                                .strong()
+                                .size(16.0)
+                                .color(pal.accent),
+                        )
+                        .selectable(false),
+                    );
+                    ui.add_space(6.0);
+                    for mode in [
+                        LibraryViewMode::List,
+                        LibraryViewMode::Grid,
+                        LibraryViewMode::Carousel,
+                    ] {
+                        let label = library_view_label(mode);
+                        if ui
+                            .selectable_value(&mut settings.library_variant, mode, label)
+                            .changed()
+                        {
+                            actions.push(StandardCommand::SaveSettings);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    let width = ui.available_width().clamp(60.0, 320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(search)
+                            .hint_text("Buscar jogo...")
+                            .desired_width(width),
+                    );
+                });
             });
-    }
-
-    if ui.checkbox(&mut settings.show_overlay, "Overlay").changed() {
-        actions.push(StandardCommand::SaveSettings);
-    }
+        });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "runner panel renders telemetry header, live input bar, native/TCP video surface, docked overlay, and console log"
-)]
-fn render_runner_panel(
-    ui: &mut egui::Ui,
-    settings: &GuiSettings,
-    ov_resolved: &ResolvedOverlay,
-    assets: &ThemeAssetCache,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    live_texture: Option<&(egui::TextureHandle, [usize; 2])>,
-    show_console_log: &mut bool,
+/// Name of the game and what can be done with it.
+fn render_running_bar(
+    ctx: &egui::Context,
+    running: &RunningInput<'_>,
+    show_title: bool,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
-) -> Option<egui::Rect> {
-    let mut native_video_rect = None;
-    egui::Frame::NONE
-        .fill(pal.surface_alt)
-        .stroke(Stroke::new(1.0_f32, pal.border))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let header = if runner.is_stopping() {
-                    format!("⏹ Parando {}...", runner.active_title())
-                } else if telemetry.frame_num > 0 && runner.is_running() {
-                    format!(
-                        "▶ {}  •  Frame #{}  •  {}x{}  •  {:.1} FPS",
-                        runner.active_title(),
-                        telemetry.frame_num,
-                        telemetry.width,
-                        telemetry.height,
-                        telemetry.fps
-                    )
-                } else {
-                    format!(
-                        "▶ {} ({})",
-                        runner.active_title(),
-                        runner.formatted_active_time()
-                    )
-                };
-                ui.label(RichText::new(header).strong().color(pal.accent));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if runner.is_stopping() {
-                        ui.add_enabled(false, egui::Button::new("Parando..."));
-                    } else {
-                        if runner.is_running() {
-                            let lbl = if *show_console_log { "Vídeo" } else { "Log" };
-                            if ui.button(lbl).clicked() {
-                                *show_console_log = !*show_console_log;
-                            }
-                        }
-                        if ui.button("Reiniciar").clicked() {
-                            actions.push(StandardCommand::RestartGame);
-                        }
-                        if runner.is_running() && ui.button("Parar").clicked() {
-                            actions.push(StandardCommand::StopGame);
-                        }
+) {
+    let runner = running.runner;
+    egui::TopBottomPanel::top("std_running_bar")
+        .frame(bar_frame(pal))
+        .show(ctx, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!runner.is_stopping(), |ui| {
+                    if ui.button("⏹ Parar").clicked() {
+                        actions.push(StandardCommand::StopGame);
+                    }
+                    if ui.button("Reiniciar").clicked() {
+                        actions.push(StandardCommand::RestartGame);
+                    }
+                    if ui.button("Tela cheia").on_hover_text("F11").clicked() {
+                        actions.push(StandardCommand::ToggleFullscreen);
+                    }
+                    if ui.button("⚙ Ajustes").clicked() {
+                        actions.push(StandardCommand::OpenSettings);
+                    }
+                });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let time = RichText::new(runner.formatted_active_time())
+                        .monospace()
+                        .color(pal.muted);
+                    ui.add(egui::Label::new(time).selectable(false));
+                    if show_title {
+                        let title = RichText::new(runner.active_title())
+                            .strong()
+                            .color(pal.text);
+                        ui.add(egui::Label::new(title).truncate().selectable(false));
                     }
                 });
             });
-            if runner.is_running() {
-                let hint = format!(
-                    "INPUT: {input_label}  •  WASD: LS • Setas: D-Pad • Z/Enter: A • X: B • C/V: X/Y • Espaço: +"
-                );
-                ui.label(RichText::new(hint).size(11.0).color(pal.muted));
-            }
-            ui.separator();
-            if runner.is_running() && !*show_console_log && runner.is_using_native_swapchain() {
-                native_video_rect = Some(render_native_viewport_pane(
-                    ui,
-                    settings,
-                    ov_resolved,
-                    assets,
-                    runner,
-                    telemetry,
-                ));
-            } else if runner.is_running()
-                && !*show_console_log
-                && let Some((tex, size)) = live_texture
-            {
-                paint_live_video(ui, tex, *size);
-            } else {
-                let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(15.0);
-                let total_rows = runner.log_lines.len();
-                egui::ScrollArea::vertical()
-                    .id_salt("std_console_log_scroll")
-                    .max_height(if runner.is_running() || runner.is_stopping() {
-                        ui.available_height()
-                    } else {
-                        140.0
-                    })
-                    .stick_to_bottom(true)
-                    .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                        for idx in row_range {
-                            if let Some(line) = runner.log_lines.get(idx) {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(line)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(pal.text),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                            }
-                        }
-                    });
-            }
         });
-    native_video_rect
 }
 
-fn render_native_viewport_pane(
-    ui: &mut egui::Ui,
-    settings: &GuiSettings,
-    ov_resolved: &ResolvedOverlay,
-    assets: &ThemeAssetCache,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-) -> egui::Rect {
-    let pane_h = ui.available_height().max(1.0);
-    if settings.show_overlay {
-        let log_badge = settings.active_log_badge();
-        let mut video_rect = egui::Rect::ZERO;
-        ui.horizontal_top(|ui| {
-            // Dock the themed overlay beside the child HWND instead of floating an egui::Area
-            // on top of it, preventing Win32 airspace overlap.
-            ui.vertical(|ui| {
-                paint_overlay_panel(
-                    ui,
-                    ov_resolved,
-                    assets,
-                    runner.elapsed_secs(),
-                    true,
-                    telemetry,
-                    log_badge.as_deref(),
-                    false,
-                );
-            });
-            ui.add_space(6.0);
-            video_rect = allocate_native_video_canvas(ui, pane_h);
-        });
-        video_rect
-    } else {
-        allocate_native_video_canvas(ui, pane_h)
-    }
-}
-
-fn allocate_native_video_canvas(ui: &mut egui::Ui, pane_height: f32) -> egui::Rect {
-    let avail = ui.available_size();
-    let size = Vec2::new(avail.x.max(1.0), avail.y.max(pane_height).max(1.0));
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    if resp.clicked() {
-        // Clicking the game viewport releases any top-bar TextEdit focus so keyboard play resumes.
-        ui.memory_mut(|m| {
-            if let Some(focused) = m.focused() {
-                m.surrender_focus(focused);
-            }
-        });
-    }
-    // Dark backing prevents bright flashes during resize transitions while Vulkan owns the surface.
-    ui.painter()
-        .rect_filled(rect, 0.0, Color32::from_rgb(0x08, 0x09, 0x0C));
-    rect
+fn render_game(ctx: &egui::Context, running: &RunningInput<'_>) -> egui::Rect {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE)
+        .show(ctx, |ui| {
+            show_game(ui, running.runner, running.live_texture)
+        })
+        .inner
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "list view renders thumbnail rows alongside the details + docked overlay sidebar"
+    reason = "list view renders thumbnail rows alongside the details sidebar"
 )]
 fn render_list_view(
     ui: &mut egui::Ui,
@@ -675,7 +441,7 @@ fn render_list_view(
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
     show_details: bool,
-    docked_overlay: Option<&ResolvedOverlay>,
+    reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
@@ -693,12 +459,22 @@ fn render_list_view(
         total_w
     };
 
+    ui.spacing_mut().item_spacing.x = 0.0;
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(list_w, ui.available_height()),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
-                render_list_rows(ui, filtered, selected_idx, settings, assets, pal, actions);
+                render_list_rows(
+                    ui,
+                    filtered,
+                    selected_idx,
+                    settings,
+                    reveal,
+                    assets,
+                    pal,
+                    actions,
+                );
             },
         );
         if show_details {
@@ -707,12 +483,12 @@ fn render_list_view(
                 Vec2::new(details_w, ui.available_height()),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     render_details_sidebar(
                         ui,
                         filtered,
                         *selected_idx,
                         settings,
-                        docked_overlay,
                         assets,
                         pal,
                         actions,
@@ -723,219 +499,223 @@ fn render_list_view(
     });
 }
 
+/// Selects, starts or opens the menu of the game whose row or card is `resp`.
+fn use_entry(
+    resp: &egui::Response,
+    idx: usize,
+    game: &GameEntry,
+    selected_idx: &mut Option<usize>,
+    actions: &mut Vec<StandardCommand>,
+) {
+    if resp.clicked() || resp.secondary_clicked() {
+        *selected_idx = Some(idx);
+    }
+    if resp.double_clicked() {
+        actions.push(StandardCommand::LaunchIndex(idx));
+    }
+    if let Some(action) = game_context_menu(resp, game) {
+        actions.push(StandardCommand::GameMenu(idx, action));
+    }
+}
+
+/// Background and border of a row or a card.
+fn paint_entry(ui: &egui::Ui, resp: &egui::Response, selected: bool, pal: &StdPalette) {
+    let tint = if selected {
+        Some(0.22)
+    } else if resp.hovered() {
+        Some(0.10)
+    } else {
+        None
+    };
+    let radius = CornerRadius::same(pal.radius);
+    let painter = ui.painter();
+    painter.rect_filled(resp.rect, radius, pal.surface_alt);
+    if let Some(tint) = tint {
+        painter.rect_filled(resp.rect, radius, pal.accent.gamma_multiply(tint));
+    }
+    let stroke = if selected {
+        Stroke::new(2.0_f32, pal.focus)
+    } else {
+        Stroke::new(1.0_f32, pal.border)
+    };
+    painter.rect_stroke(resp.rect, radius, stroke, egui::StrokeKind::Inside);
+    if selected && pal.focus_glow > 0 {
+        painter.rect_stroke(
+            resp.rect.expand(1.0),
+            CornerRadius::same(pal.radius.saturating_add(1)),
+            Stroke::new(2.0_f32, pal.focus.gamma_multiply(0.3)),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+fn line(text: impl Into<RichText>, color: Color32) -> egui::Label {
+    egui::Label::new(text.into().color(color))
+        .truncate()
+        .selectable(false)
+}
+
+/// Rows of a scrolled list, drawing only the visible ones; `reveal` scrolls to a row.
+fn show_rows(
+    ui: &mut egui::Ui,
+    id: &str,
+    row_h: f32,
+    rows: usize,
+    reveal: Option<usize>,
+    mut add: impl FnMut(&mut egui::Ui, usize),
+) {
+    let step = row_h + ui.spacing().item_spacing.y;
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false]);
+    if let Some(row) = reveal {
+        // Centred, so the rows around the selection stay in view while the arrows move it.
+        let top = u16::try_from(row).map_or(0.0, f32::from) * step;
+        let offset = top - (ui.available_height() - step) / 2.0;
+        area = area.vertical_scroll_offset(offset.max(0.0));
+    }
+    area.show_rows(ui, row_h, rows, |ui, range| {
+        for row in range {
+            add(ui, row);
+        }
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rows need the selection, art cache and palette of the view"
+)]
 fn render_list_rows(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
+    reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt("std_list_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            for &(idx, game) in filtered {
-                let is_sel = *selected_idx == Some(idx);
-                let fill = if is_sel {
-                    to_color32_alpha(
-                        viberden_theme::Rgba::rgb(pal.accent.r(), pal.accent.g(), pal.accent.b()),
-                        50,
-                    )
-                } else {
-                    pal.surface_alt
-                };
-                let resp = egui::Frame::NONE
-                    .fill(fill)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_sel { pal.focus } else { pal.border },
-                    ))
-                    .corner_radius(CornerRadius::same(pal.radius.min(8)))
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let tex = game
-                                .artwork
-                                .thumbnail
-                                .as_ref()
-                                .and_then(|s| assets.get_game_art(ui.ctx(), s));
-                            paint_contained_art(
-                                ui,
-                                Vec2::splat(32.0),
-                                tex,
-                                pal.surface,
-                                pal.border,
-                                6,
-                                game.kind.label(),
-                                pal.muted,
-                            );
-                            ui.add_space(6.0);
-                            ui.vertical(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&game.title).strong().color(pal.text),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
-                                let sub = format_row_subtitle(game, settings);
-                                ui.add(
-                                    egui::Label::new(RichText::new(sub).small().color(pal.muted))
-                                        .truncate()
-                                        .selectable(false),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(format_size(game.size_bytes))
-                                                .small()
-                                                .color(pal.muted),
-                                        )
-                                        .selectable(false),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(game.kind.label())
-                                                .small()
-                                                .strong()
-                                                .color(pal.accent),
-                                        )
-                                        .selectable(false),
-                                    );
-                                },
-                            );
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                if resp.clicked() {
-                    *selected_idx = Some(idx);
-                }
-                if resp.double_clicked() {
-                    *selected_idx = Some(idx);
-                    actions.push(StandardCommand::LaunchIndex(idx));
-                }
-                if let Some(action) = game_context_menu(&resp, game) {
-                    *selected_idx = Some(idx);
-                    actions.push(StandardCommand::GameMenu(idx, action));
-                }
-                ui.add_space(4.0);
-            }
-        });
+    ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+    show_rows(
+        ui,
+        "std_list_scroll",
+        LIST_ROW,
+        filtered.len(),
+        reveal,
+        |ui, row| {
+            let Some(&(idx, game)) = filtered.get(row) else {
+                return;
+            };
+            let size = Vec2::new(ui.available_width() - 4.0, LIST_ROW);
+            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+            paint_entry(ui, &resp, *selected_idx == Some(idx), pal);
+            let mut row_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(Vec2::new(10.0, 6.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let art = game.artwork.thumbnail.as_ref();
+            let tex = art.and_then(|s| assets.get_game_art(ui.ctx(), s));
+            paint_contained_art(
+                &mut row_ui,
+                Vec2::splat(34.0),
+                tex,
+                pal.surface,
+                pal.border,
+                6,
+                game.kind.label(),
+                pal.muted,
+            );
+            row_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let kind = RichText::new(game.kind.label()).small().strong();
+                ui.add(line(kind, pal.accent));
+                let size = RichText::new(format_size(game.size_bytes)).small();
+                ui.add(line(size, pal.muted));
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    ui.add(line(RichText::new(&game.title).strong(), pal.text));
+                    let sub = RichText::new(format_row_subtitle(game, settings)).small();
+                    ui.add(line(sub, pal.muted));
+                });
+            });
+            use_entry(&resp, idx, game, selected_idx, actions);
+        },
+    );
+}
+
+/// How many cards fit side by side, and how wide each one gets.
+fn grid_columns(width: f32) -> (usize, f32) {
+    // The scroll bar takes its place from the last card.
+    let width = (width - 12.0).max(GRID_CARD);
+    let mut columns = 1_u16;
+    while f32::from(columns) * (GRID_CARD + GRID_GAP) + GRID_CARD <= width {
+        columns = columns.saturating_add(1);
+    }
+    let gaps = f32::from(columns.saturating_sub(1)) * GRID_GAP;
+    (
+        usize::from(columns),
+        ((width - gaps) / f32::from(columns)).floor(),
+    )
 }
 
 fn render_grid_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
+    reveal: Option<usize>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
-    egui::ScrollArea::vertical()
-        .id_salt("std_grid_scroll")
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
-                for &(idx, game) in filtered {
-                    let is_sel = *selected_idx == Some(idx);
-                    let frame = egui::Frame::NONE
-                        .fill(pal.surface_alt)
-                        .stroke(Stroke::new(
-                            if is_sel { 2.0_f32 } else { 1.0_f32 },
-                            if is_sel { pal.focus } else { pal.border },
-                        ))
-                        .corner_radius(CornerRadius::same(pal.radius))
-                        .inner_margin(Margin::same(8));
-                    let resp = frame
-                        .show(ui, |ui| {
-                            ui.set_min_size(Vec2::new(152.0, 210.0));
-                            ui.set_max_width(156.0);
-                            ui.vertical_centered(|ui| {
-                                let tex = game
-                                    .artwork
-                                    .thumbnail
-                                    .as_ref()
-                                    .and_then(|s| assets.get_game_art(ui.ctx(), s));
-                                paint_contained_art(
-                                    ui,
-                                    Vec2::new(136.0, 136.0),
-                                    tex,
-                                    pal.surface,
-                                    pal.border,
-                                    pal.radius.min(8),
-                                    game.kind.label(),
-                                    pal.muted,
-                                );
-                                ui.add_space(6.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&game.title).strong().color(pal.text),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} • {}",
-                                        game.kind.label(),
-                                        format_size(game.size_bytes)
-                                    ))
-                                    .small()
-                                    .color(pal.muted),
-                                );
-                            });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
-                    if is_sel && pal.focus_glow > 0 {
-                        ui.painter().rect_stroke(
-                            resp.rect.expand(2.0),
-                            CornerRadius::same(pal.radius.saturating_add(2)),
-                            Stroke::new(
-                                2.0_f32,
-                                Color32::from_rgba_unmultiplied(
-                                    pal.focus.r(),
-                                    pal.focus.g(),
-                                    pal.focus.b(),
-                                    80,
-                                ),
-                            ),
-                            egui::StrokeKind::Outside,
-                        );
-                    }
-                    if resp.clicked() {
-                        *selected_idx = Some(idx);
-                    }
-                    if resp.double_clicked() {
-                        actions.push(StandardCommand::LaunchIndex(idx));
-                    }
-                    if let Some(action) = game_context_menu(&resp, game) {
-                        *selected_idx = Some(idx);
-                        actions.push(StandardCommand::GameMenu(idx, action));
-                    }
+    let (columns, card_w) = grid_columns(ui.available_width());
+    let cover = card_w - 16.0;
+    let card = Vec2::new(card_w, 8.0 + cover + GRID_TEXT);
+    ui.spacing_mut().item_spacing = Vec2::splat(GRID_GAP);
+    show_rows(
+        ui,
+        "std_grid_scroll",
+        card.y,
+        filtered.len().div_ceil(columns),
+        reveal.and_then(|at| at.checked_div(columns)),
+        |ui, row| {
+            ui.horizontal(|ui| {
+                let start = row.saturating_mul(columns);
+                for &(idx, game) in filtered.iter().skip(start).take(columns) {
+                    let (rect, resp) = ui.allocate_exact_size(card, egui::Sense::click());
+                    paint_entry(ui, &resp, *selected_idx == Some(idx), pal);
+                    let mut inner = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(rect.shrink(8.0))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                    );
+                    inner.spacing_mut().item_spacing.y = 4.0;
+                    let art = game.artwork.thumbnail.as_ref();
+                    let tex = art.and_then(|s| assets.get_game_art(ui.ctx(), s));
+                    paint_contained_art(
+                        &mut inner,
+                        Vec2::splat(cover),
+                        tex,
+                        pal.surface,
+                        pal.border,
+                        pal.radius.min(8),
+                        game.kind.label(),
+                        pal.muted,
+                    );
+                    inner.add(line(RichText::new(&game.title).strong(), pal.text));
+                    let about = format!("{} • {}", game.kind.label(), format_size(game.size_bytes));
+                    inner.add(line(RichText::new(about).small(), pal.muted));
+                    use_entry(&resp, idx, game, selected_idx, actions);
                 }
             });
-        });
+        },
+    );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "carousel view renders hero details, docked overlay preview, and cover strip"
-)]
 fn render_carousel_view(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: &mut Option<usize>,
     settings: &GuiSettings,
-    docked_overlay: Option<&ResolvedOverlay>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
@@ -947,16 +727,7 @@ fn render_carousel_view(
         *selected_idx = Some(idx);
     }
 
-    render_details_sidebar(
-        ui,
-        filtered,
-        *selected_idx,
-        settings,
-        docked_overlay,
-        assets,
-        pal,
-        actions,
-    );
+    render_details_sidebar(ui, filtered, *selected_idx, settings, assets, pal, actions);
     ui.add_space(12.0);
 
     egui::ScrollArea::horizontal()
@@ -1020,16 +791,11 @@ fn render_carousel_view(
         });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "details sidebar renders cover art, metadata, synopsis, play CTA, and docked idle overlay"
-)]
 fn render_details_sidebar(
     ui: &mut egui::Ui,
     filtered: &[(usize, &GameEntry)],
     selected_idx: Option<usize>,
     settings: &GuiSettings,
-    docked_overlay: Option<&ResolvedOverlay>,
     assets: &mut ThemeAssetCache,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
@@ -1109,35 +875,19 @@ fn render_details_sidebar(
                 .wrap(),
             );
             ui.add_space(8.0);
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("▶ JOGAR").strong().color(Color32::WHITE))
+            ui.horizontal(|ui| {
+                let play =
+                    egui::Button::new(RichText::new("▶ Jogar").strong().color(on_accent(pal)))
                         .fill(pal.accent)
-                        .min_size(Vec2::new(120.0, 30.0)),
-                )
-                .clicked()
-            {
-                actions.push(StandardCommand::LaunchIndex(idx));
-            }
-
-            // Dock idle overlay preview neatly inside the sidebar so it never covers the game list.
-            if let Some(ov) = docked_overlay {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.label(RichText::new("Prévia do Overlay").small().color(pal.muted));
-                ui.add_space(4.0);
-                let log_badge = settings.active_log_badge();
-                paint_overlay_panel(
-                    ui,
-                    ov,
-                    assets,
-                    0.0,
-                    false,
-                    &LiveTelemetry::default(),
-                    log_badge.as_deref(),
-                    true,
-                );
-            }
+                        .min_size(Vec2::new(120.0, 30.0));
+                if ui.add(play).clicked() {
+                    actions.push(StandardCommand::LaunchIndex(idx));
+                }
+                let properties = egui::Button::new("Propriedades").min_size(Vec2::new(0.0, 30.0));
+                if ui.add(properties).clicked() {
+                    actions.push(StandardCommand::GameMenu(idx, GameMenuAction::Configure));
+                }
+            });
         });
 }
 
@@ -1172,188 +922,183 @@ fn tree_has_hidden_details(node: &LayoutNode) -> bool {
     }
     node.children.iter().any(tree_has_hidden_details)
 }
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "status bar combines runtime display/locale badges, live runner telemetry, and theme palette"
-)]
 fn render_bottom_status_bar(
     ctx: &egui::Context,
     settings: &GuiSettings,
-    runtime: &RuntimeSettings,
-    runner: &CliRunner,
-    telemetry: &LiveTelemetry,
-    input_label: &str,
-    show_console_log: &mut bool,
+    running: &RunningInput<'_>,
     pal: &StdPalette,
     actions: &mut Vec<StandardCommand>,
 ) {
     egui::TopBottomPanel::bottom("std_status_bar")
-        .exact_height(26.0)
-        .frame(
-            egui::Frame::NONE
-                .fill(pal.surface_alt)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .inner_margin(Margin::symmetric(10, 3)),
-        )
+        .exact_height(28.0)
+        .frame(bar_frame(pal).inner_margin(Margin::symmetric(8, 3)))
         .show(ctx, |ui| {
             // The bar keeps its height when a theme makes the widgets elsewhere larger.
             let compact = egui::Spacing::default();
             ui.spacing_mut().interact_size = compact.interact_size;
             ui.spacing_mut().button_padding = compact.button_padding;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if ui
-                    .small_button(RichText::new("⚙ Ajustes").color(pal.text))
-                    .clicked()
-                {
-                    actions.push(StandardCommand::OpenSettings);
-                }
-                if ui
-                    .small_button(
-                        RichText::new(if *show_console_log { "Console" } else { "Menu" })
-                            .color(pal.muted),
-                    )
-                    .clicked()
-                {
-                    *show_console_log = !*show_console_log;
-                }
-                ui.separator();
-                ui.label(RichText::new("Vulkan").small().strong().color(pal.accent));
-                ui.separator();
-                let residency = crate::runner::effective_gpu_residency(
-                    settings,
-                    crate::runner::inherited_env_policy(),
-                );
-                let (res_label, res_color, res_strong) = match residency {
-                    viberden_policy::GpuResidencyMode::Exact => ("Exact", pal.muted, false),
-                    viberden_policy::GpuResidencyMode::Resident => {
-                        ("Resident", Color32::from_rgb(80, 235, 130), true)
-                    }
-                    viberden_policy::GpuResidencyMode::Verify => {
-                        ("Verify", Color32::from_rgb(245, 195, 70), true)
-                    }
-                };
-                let mut res_rich = RichText::new(res_label).small().color(res_color);
-                if res_strong {
-                    res_rich = res_rich.strong();
-                }
-                ui.label(res_rich);
-                ui.separator();
-                ui.label(
-                    RichText::new(runtime.docked_label())
-                        .small()
-                        .color(pal.text),
-                );
-                ui.separator();
-                ui.label(
-                    RichText::new(runtime.format_filter_aa_badge())
-                        .small()
-                        .color(pal.text),
-                );
-                ui.separator();
-                let res_text = if runner.is_running() && telemetry.width > 0 && telemetry.height > 0
-                {
-                    format!("{}x{}", telemetry.width, telemetry.height)
-                } else {
-                    String::from("--")
-                };
-                ui.label(RichText::new(res_text).small().color(pal.muted));
-                ui.separator();
-                ui.label(RichText::new(input_label).small().color(pal.muted));
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let clock = if runner.is_running() {
-                        runner.formatted_active_time()
-                    } else {
-                        current_hhmm_utc()
-                    };
-                    ui.label(RichText::new(clock).small().monospace().color(pal.muted));
-                    ui.separator();
-                    let (fps_text, fps_color) = if runner.is_stopping() {
-                        (String::from("PARANDO..."), Color32::from_rgb(245, 195, 70))
-                    } else if runner.is_running() && telemetry.fps > 0.0 {
-                        (
-                            format!("{:.1} FPS", telemetry.fps),
-                            Color32::from_rgb(80, 235, 130),
-                        )
-                    } else if runner.is_running() {
-                        (String::from("-- FPS"), pal.muted)
-                    } else {
-                        (String::from("IDLE"), pal.muted)
-                    };
-                    ui.label(RichText::new(fps_text).small().monospace().color(fps_color));
-                    ui.separator();
-                    let muted = runtime.audio.muted;
-                    let mut vol = runtime.audio.volume_percent;
-                    let vol_text = if muted {
-                        String::from("Mudo")
-                    } else {
-                        format!("{vol}%")
-                    };
-                    let vol_lbl = ui.add(
-                        egui::Label::new(RichText::new(vol_text).small().monospace().color(
-                            if muted {
-                                Color32::from_rgb(240, 140, 80)
-                            } else {
-                                pal.text
-                            },
-                        ))
-                        .sense(egui::Sense::click()),
-                    );
-                    if vol_lbl.double_clicked() {
-                        actions.push(StandardCommand::SetAudioLive {
-                            volume_percent: viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT,
-                            muted: false,
-                            persist: true,
-                        });
-                    }
-                    vol_lbl.on_hover_text("Duplo clique para restaurar 100%");
-                    ui.scope(|ui| {
-                        ui.spacing_mut().slider_width = 72.0;
-                        let slider = ui.add(
-                            egui::Slider::new(
-                                &mut vol,
-                                0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT,
-                            )
-                            .show_value(false),
-                        );
-                        if slider.changed() || slider.drag_stopped() {
-                            actions.push(StandardCommand::SetAudioLive {
-                                volume_percent: vol,
-                                muted,
-                                persist: slider.drag_stopped() || slider.lost_focus(),
-                            });
-                        }
-                        slider.on_hover_text("Volume mestre ao vivo (0%–200%)");
-                    });
-                    if ui
-                        .small_button(RichText::new(if muted { "Mudo" } else { "Som" }).color(
-                            if muted {
-                                Color32::from_rgb(240, 140, 80)
-                            } else {
-                                pal.text
-                            },
-                        ))
-                        .clicked()
-                    {
-                        actions.push(StandardCommand::SetAudioLive {
-                            volume_percent: runtime.audio.volume_percent,
-                            muted: !muted,
-                            persist: true,
-                        });
-                    }
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_status_right(ui, running, pal, actions);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    render_status_left(ui, settings, running, pal, actions);
                 });
             });
         });
 }
 
-fn current_hhmm_utc() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let mins_total = secs / 60;
-    let hh = (mins_total / 60) % 24;
-    let mm = mins_total % 60;
-    format!("{hh:02}:{mm:02}")
+fn bar_button(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).small().color(color)).small())
+}
+
+/// What can be changed while the game runs, then what it is doing.
+fn render_status_left(
+    ui: &mut egui::Ui,
+    settings: &GuiSettings,
+    running: &RunningInput<'_>,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    let runtime = running.runtime;
+    let mut live = Vec::new();
+    let picture = bar_button(ui, &runtime.format_filter_aa_badge(), pal.text)
+        .on_hover_text("Filtro, suavização, proporção e nitidez");
+    picture_menu(ui, &picture, runtime, &mut live);
+    let input = bar_button(ui, running.input_label, pal.text).on_hover_text(
+        "Controle no jogo e de onde vem a entrada\n\
+         Teclado padrão: WASD analógico, setas direcional, Z/Enter A, X B, C/V X/Y, Espaço +",
+    );
+    input_menu(ui, &input, runtime, settings, &mut live);
+    let docked = runtime.locale.docked_mode == DockedMode::Docked;
+    let dock_label = if docked { "Na base" } else { "Portátil" };
+    if bar_button(ui, dock_label, pal.text)
+        .on_hover_text("Clique para trocar entre a base (TV) e o modo portátil")
+        .clicked()
+    {
+        live.push(toggle_dock(runtime));
+    }
+    if bar_button(
+        ui,
+        "Log",
+        if running.log_open {
+            pal.accent
+        } else {
+            pal.muted
+        },
+    )
+    .on_hover_text("Mostra o que o emulador escreve")
+    .clicked()
+    {
+        actions.push(StandardCommand::ToggleLog);
+    }
+    let residency =
+        crate::runner::effective_gpu_residency(settings, crate::runner::inherited_env_policy());
+    if residency != viberden_policy::GpuResidencyMode::Exact {
+        let text = RichText::new(format!("{residency:?}")).small();
+        ui.add(line(text, Color32::from_rgb(245, 195, 70)))
+            .on_hover_text("Residência de GPU fora do padrão (Ajustes > Emulação)");
+    }
+    if let Some(shaders) = running.telemetry.shaders.notice() {
+        ui.separator();
+        let warn = Color32::from_rgb(245, 195, 70);
+        ui.add(line(RichText::new(shaders).size(12.0).strong(), warn))
+            .on_hover_text("O jogo pode engasgar enquanto shaders novos são compilados");
+    }
+    actions.extend(live.into_iter().map(StandardCommand::Live));
+}
+
+/// Clock, volume and speed, from the right edge.
+fn render_status_right(
+    ui: &mut egui::Ui,
+    running: &RunningInput<'_>,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    let small = |text: String| RichText::new(text).small().monospace();
+    ui.add(line(small(local_hhmm()), pal.muted));
+    ui.separator();
+    render_volume(ui, running.runtime, pal, actions);
+    let telemetry = running.telemetry;
+    let runner = running.runner;
+    if !runner.is_running() {
+        return;
+    }
+    ui.separator();
+    let stats = telemetry.perf_window.summary();
+    if telemetry.frame_num > 0 {
+        let measured = stats.sample_count > 0;
+        let fps = 1000.0 / stats.avg_frametime_ms.max(0.1);
+        let fps = if measured {
+            format!("{fps:.0} FPS")
+        } else {
+            String::from("-- FPS")
+        };
+        ui.add(line(small(fps).strong(), pal.text));
+        if telemetry.width > 0 {
+            let size = format!("{}x{}", telemetry.width, telemetry.height);
+            ui.add(line(small(size), pal.muted))
+                .on_hover_text("Resolução em que o jogo desenha");
+        }
+    } else {
+        ui.add(line(small(String::from("Carregando")), pal.muted));
+    }
+}
+
+fn render_volume(
+    ui: &mut egui::Ui,
+    runtime: &RuntimeSettings,
+    pal: &StdPalette,
+    actions: &mut Vec<StandardCommand>,
+) {
+    let muted = runtime.audio.muted;
+    let mut volume = runtime.audio.volume_percent;
+    let mut set = |volume_percent, muted, persist| {
+        actions.push(StandardCommand::Live(LiveCommand::Audio {
+            volume_percent,
+            muted,
+            persist,
+        }));
+    };
+    let label = RichText::new(format!("{volume:>3}%")).small().monospace();
+    let label = ui
+        .add(line(label, if muted { pal.muted } else { pal.text }).sense(egui::Sense::click()))
+        .on_hover_text("Duplo clique volta para 100%");
+    if label.double_clicked() {
+        set(viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT, false, true);
+    }
+    ui.spacing_mut().slider_width = 72.0;
+    let slider = ui
+        .add_enabled(
+            !muted,
+            egui::Slider::new(&mut volume, 0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT)
+                .show_value(false),
+        )
+        .on_hover_text("Volume, de 0% a 200%");
+    if slider.changed() || slider.drag_stopped() {
+        set(volume, muted, !slider.dragged());
+    }
+    let (icon, hint) = if muted {
+        ("🔇", "Ativar o som")
+    } else {
+        ("🔊", "Silenciar")
+    };
+    if bar_button(ui, icon, pal.text).on_hover_text(hint).clicked() {
+        set(runtime.audio.volume_percent, !muted, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_cards_fill_the_width_and_wrap() {
+        for (width, columns) in [(100.0, 1), (323.0, 1), (324.0, 2), (1136.0, 7)] {
+            let (n, card) = grid_columns(width);
+            assert_eq!(n, columns, "{width}");
+            assert!(card >= GRID_CARD, "{width}");
+            let used = f32::from(u16::try_from(n).unwrap()) * (card + GRID_GAP) - GRID_GAP;
+            assert!(used <= width.max(162.0) - 12.0, "{width}: {used}");
+        }
+    }
 }

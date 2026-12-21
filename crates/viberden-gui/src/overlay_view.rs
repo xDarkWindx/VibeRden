@@ -1,53 +1,128 @@
 //! Performance overlay renderer (both embedded in `EmuAmp`'s monitor panel and floating by anchor).
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, Margin, Pos2, Stroke, Vec2, pos2};
-use viberden_theme::{GraphPosition, OverlayAnchor, OverlayBlock, ResolvedOverlay};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2, pos2, vec2};
+use viberden_theme::{
+    GraphPosition, OverlayAnchor, OverlayBlock, OverlayStyle, ResolvedOverlay, Rgba,
+};
 
 use crate::assets::ThemeAssetCache;
 use crate::nine_slice::{to_color32, to_color32_alpha};
-use crate::runner::{LiveTelemetry, PerfWindowStats};
+use crate::runner::LiveTelemetry;
 
-/// Renders the performance overlay anchored as a floating HUD over the viewport.
+/// Draws the overlay over the picture of the game, at the corner the theme chose.
+///
+/// Dragging moves it inside `video`, a double click brings it back.
 pub(crate) fn show_floating_overlay(
     ctx: &egui::Context,
+    video: Rect,
     resolved: &ResolvedOverlay,
     assets: &ThemeAssetCache,
     elapsed_secs: f32,
-    is_running: bool,
     telemetry: &LiveTelemetry,
     log_badge: Option<&str>,
 ) {
-    let margin = f32::from(resolved.margin);
-    let (align, offset) = match resolved.anchor {
-        OverlayAnchor::TopLeft => (Align2::LEFT_TOP, Vec2::new(margin, margin + 44.0)),
-        OverlayAnchor::Top => (Align2::CENTER_TOP, Vec2::new(0.0, margin + 44.0)),
-        OverlayAnchor::TopRight => (Align2::RIGHT_TOP, Vec2::new(-margin, margin + 44.0)),
-        OverlayAnchor::Left => (Align2::LEFT_CENTER, Vec2::new(margin, 0.0)),
-        OverlayAnchor::Right => (Align2::RIGHT_CENTER, Vec2::new(-margin, 0.0)),
-        OverlayAnchor::BottomLeft => (Align2::LEFT_BOTTOM, Vec2::new(margin, -margin - 24.0)),
-        OverlayAnchor::Bottom => (Align2::CENTER_BOTTOM, Vec2::new(0.0, -margin - 24.0)),
-        OverlayAnchor::BottomRight => (Align2::RIGHT_BOTTOM, Vec2::new(-margin, -margin - 24.0)),
-    };
-
-    egui::Area::new(egui::Id::new("viberden_floating_overlay"))
-        .anchor(align, offset)
-        .movable(true)
-        .interactable(true)
+    let id = egui::Id::new("viberden_floating_overlay");
+    let moved_id = id.with("moved");
+    let mut moved: Vec2 = ctx.data(|d| d.get_temp(moved_id)).unwrap_or_default();
+    let (align, corner) = anchor_in(video, resolved.anchor, f32::from(resolved.margin));
+    let area = egui::Area::new(id)
+        .pivot(align)
+        .fixed_pos(pos2(corner.x + moved.x, corner.y + moved.y))
+        .constrain_to(video)
+        .order(egui::Order::Middle)
         .show(ctx, |ui| {
             paint_overlay_panel(
                 ui,
                 resolved,
                 assets,
                 elapsed_secs,
-                is_running,
+                true,
                 telemetry,
                 log_badge,
                 false,
             );
         });
+    let resp = area.response.interact(egui::Sense::click_and_drag());
+    if resp.dragged() {
+        let by = resp.drag_delta();
+        // Only as far as the card really went, or it would stick at the edge on the way back.
+        let shown = align.pos_in_rect(&resp.rect);
+        moved = vec2(shown.x - corner.x + by.x, shown.y - corner.y + by.y);
+    }
+    if resp.double_clicked() {
+        moved = Vec2::ZERO;
+    }
+    ctx.data_mut(|d| d.insert_temp(moved_id, moved));
+    if resp.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
 }
 
-/// Renders the performance overlay card (used both embedded in `EmuAmp` and floating).
+/// Point of `video` the card hangs from and which corner of the card touches it.
+fn anchor_in(video: Rect, anchor: OverlayAnchor, margin: f32) -> (Align2, Pos2) {
+    let align = match anchor {
+        OverlayAnchor::TopLeft => Align2::LEFT_TOP,
+        OverlayAnchor::Top => Align2::CENTER_TOP,
+        OverlayAnchor::TopRight => Align2::RIGHT_TOP,
+        OverlayAnchor::Left => Align2::LEFT_CENTER,
+        OverlayAnchor::Right => Align2::RIGHT_CENTER,
+        OverlayAnchor::BottomLeft => Align2::LEFT_BOTTOM,
+        OverlayAnchor::Bottom => Align2::CENTER_BOTTOM,
+        OverlayAnchor::BottomRight => Align2::RIGHT_BOTTOM,
+    };
+    (align, align.pos_in_rect(&video.shrink(margin)))
+}
+
+/// Colours of the card after the theme's own choices.
+struct OverlayColors {
+    text: Color32,
+    label: Color32,
+    fps: Color32,
+    frametime: Color32,
+    good: Color32,
+    warn: Color32,
+    bad: Color32,
+    graph: Color32,
+}
+
+impl OverlayColors {
+    fn new(style: &OverlayStyle) -> Self {
+        let pick = |color: Option<Rgba>, default| color.map_or(default, to_color32);
+        Self {
+            text: pick(style.text, Color32::WHITE),
+            label: pick(style.label, Color32::from_rgb(160, 175, 190)),
+            fps: pick(style.fps, Color32::from_rgb(57, 255, 20)),
+            frametime: pick(style.frametime, Color32::from_rgb(92, 238, 255)),
+            good: pick(style.good, Color32::from_rgb(80, 235, 130)),
+            warn: pick(style.warn, Color32::from_rgb(245, 200, 80)),
+            bad: pick(style.bad, Color32::from_rgb(255, 82, 104)),
+            graph: pick(style.graph, Color32::from_rgba_unmultiplied(4, 8, 6, 220)),
+        }
+    }
+
+    /// Whether the game keeps its pace. The theme's FPS colour belongs to the graph line, and one
+    /// theme makes it red.
+    fn for_fps(&self, fps: f32, target: f32) -> Color32 {
+        if fps >= target * 0.9 {
+            self.good
+        } else if fps >= target * 0.7 {
+            self.warn
+        } else {
+            self.bad
+        }
+    }
+}
+
+/// One line of the card.
+struct Metric {
+    label: &'static str,
+    value: String,
+    color: Color32,
+}
+
+/// Draws the overlay card: floating over the game, or filling the monitor of `EmuAmp`.
 #[expect(
     clippy::too_many_arguments,
     reason = "overlay panel takes resolved style, font cache, live telemetry, and optional log badge"
@@ -60,149 +135,152 @@ pub(crate) fn paint_overlay_panel(
     is_running: bool,
     telemetry: &LiveTelemetry,
     log_badge: Option<&str>,
-    embedded: bool,
+    fill: bool,
 ) {
     let st = &resolved.style;
-    let bg = st
-        .background
-        .map_or(Color32::from_rgba_unmultiplied(12, 16, 20, 230), to_color32);
-    let text_col = st.text.map_or(Color32::WHITE, to_color32);
-    let label_col = st
-        .label
-        .map_or(Color32::from_rgb(160, 175, 190), to_color32);
-    let fps_col = st.fps.map_or(Color32::from_rgb(57, 255, 20), to_color32);
-    let ft_col = st
-        .frametime
-        .map_or(Color32::from_rgb(92, 238, 255), to_color32);
-    let good_col = st.good.map_or(fps_col, to_color32);
-    let graph_bg = st
-        .graph
-        .map_or(Color32::from_rgba_unmultiplied(4, 8, 6, 220), to_color32);
-
+    let colors = OverlayColors::new(st);
     let radius = st.radius.unwrap_or(6);
-    let pad = i8::try_from(st.padding.unwrap_or(6)).unwrap_or(6);
+    let pad = f32::from(st.padding.unwrap_or(6));
+    let gap = f32::from(st.gap.unwrap_or(5));
     let stroke = st.border.map_or(Stroke::NONE, |b| {
         Stroke::new(f32::from(b.width), to_color32(b.color))
     });
-
-    let font_scale = if resolved.scale < 0.85 {
-        0.82_f32
-    } else if resolved.scale > 1.2 {
-        1.25_f32
+    // The monitor has a size of its own, so a theme's scale is only for the floating card.
+    let font_size = if fill {
+        12.0
     } else {
-        1.0_f32
+        13.0 * card_scale(resolved.scale)
     };
-    let font_size = if embedded {
-        11.0 * font_scale
-    } else {
-        12.5 * font_scale
-    };
-    let font = assets.font_id(resolved.font.as_deref().or(Some("Monospace")), font_size);
+    let family = resolved.font.as_deref().or(Some("Monospace"));
+    let font = assets.font_id(family, font_size);
 
-    let frame = egui::Frame::NONE
-        .fill(bg)
-        .stroke(stroke)
-        .corner_radius(CornerRadius::same(radius))
-        .inner_margin(Margin::same(pad));
-
-    let resp = frame.show(ui, |ui| {
-        let has_graph = resolved.blocks.contains(&OverlayBlock::Graph);
-        let metrics: Vec<OverlayBlock> = resolved
-            .blocks
-            .iter()
-            .copied()
-            .filter(|&b| b != OverlayBlock::Graph)
-            .collect();
-
-        match resolved.graph_position {
-            GraphPosition::Left if has_graph => {
-                ui.horizontal_top(|ui| {
-                    paint_sparkline(ui, graph_bg, fps_col, telemetry, is_running, embedded);
-                    ui.add_space(f32::from(st.gap.unwrap_or(5)));
-                    paint_metric_grid(
-                        ui,
-                        &metrics,
-                        resolved.columns,
-                        &font,
-                        label_col,
-                        text_col,
-                        fps_col,
-                        ft_col,
-                        good_col,
-                        elapsed_secs,
-                        is_running,
-                        telemetry,
-                    );
-                });
-            }
-            GraphPosition::Right if has_graph => {
-                ui.horizontal_top(|ui| {
-                    paint_metric_grid(
-                        ui,
-                        &metrics,
-                        resolved.columns,
-                        &font,
-                        label_col,
-                        text_col,
-                        fps_col,
-                        ft_col,
-                        good_col,
-                        elapsed_secs,
-                        is_running,
-                        telemetry,
-                    );
-                    ui.add_space(f32::from(st.gap.unwrap_or(5)));
-                    paint_sparkline(ui, graph_bg, fps_col, telemetry, is_running, embedded);
-                });
-            }
-            _ => {
-                paint_metric_grid(
-                    ui,
-                    &metrics,
-                    resolved.columns,
-                    &font,
-                    label_col,
-                    text_col,
-                    fps_col,
-                    ft_col,
-                    good_col,
-                    elapsed_secs,
-                    is_running,
-                    telemetry,
-                );
-                if has_graph {
-                    ui.add_space(3.0);
-                    paint_sparkline(ui, graph_bg, fps_col, telemetry, is_running, embedded);
-                }
-            }
-        }
-        if !embedded {
-            let stats = telemetry.perf_window.summary();
-            ui.add_space(3.0);
-            paint_perf_stats_row(ui, &stats, &font, label_col, fps_col, ft_col, is_running);
-            ui.add_space(2.0);
-            paint_telemetry_bar(ui, telemetry, is_running, graph_bg, good_col, label_col);
-        }
-        if let Some(badge) = log_badge {
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(badge)
-                    .font(assets.font_id(
-                        resolved.font.as_deref().or(Some("Monospace")),
-                        (font_size - 1.0).max(9.5),
-                    ))
-                    .color(st.warn.map_or(Color32::from_rgb(245, 200, 80), to_color32)),
-            );
-        }
+    let mut metrics: Vec<Metric> = resolved
+        .blocks
+        .iter()
+        .filter_map(|&block| metric(block, elapsed_secs, is_running, telemetry, &colors))
+        .collect();
+    let compiling = telemetry.shaders.compiling(Instant::now());
+    if compiling > 0 && !resolved.blocks.contains(&OverlayBlock::Shaders) {
+        metrics.push(shader_metric(telemetry, compiling, &colors));
+    }
+    let cells: Vec<_> = metrics
+        .into_iter()
+        .map(|m| {
+            ui.fonts(|f| {
+                (
+                    f.layout_no_wrap(m.label.to_owned(), font.clone(), colors.label),
+                    f.layout_no_wrap(m.value, font.clone(), m.color),
+                )
+            })
+        })
+        .collect();
+    let badge = log_badge.map(|text| {
+        let small = assets.font_id(family, (font_size - 1.5).max(9.5));
+        ui.fonts(|f| f.layout_no_wrap(text.to_owned(), small, colors.warn))
     });
+
+    // Every column has the width of the widest line, with room for the numbers to grow.
+    let value_room = ui.fonts(|f| {
+        f.layout_no_wrap(String::from("00.0 ms"), font.clone(), colors.text)
+            .size()
+            .x
+    });
+    let label_w = widest(cells.iter().map(|(l, _)| l.size().x));
+    let value_w = widest(cells.iter().map(|(_, v)| v.size().x)).max(value_room);
+    let row_h = widest(cells.iter().map(|(l, _)| l.size().y)) + 2.0;
+    let columns: u8 = if resolved.columns >= 2 && cells.len() > 1 {
+        2
+    } else {
+        1
+    };
+    let column_w = label_w + 6.0 + value_w;
+    let rows = cells.len().div_ceil(usize::from(columns));
+    let grid = vec2(
+        column_w * f32::from(columns) + gap * 2.0 * f32::from(columns.saturating_sub(1)),
+        row_h * u16::try_from(rows).map_or(0.0, f32::from),
+    );
+    let badge_size = badge.as_ref().map_or(Vec2::ZERO, |b| b.size());
+
+    let has_graph = resolved.blocks.contains(&OverlayBlock::Graph);
+    let beside = has_graph && resolved.graph_position != GraphPosition::Inline;
+    let graph_h = if beside {
+        (grid.y + badge_size.y).max(34.0)
+    } else {
+        30.0
+    };
+    let (outer, graph_w) = if fill {
+        let outer = ui.available_size();
+        let rest = if beside { grid.x + gap } else { 0.0 };
+        (outer, (outer.x - pad * 2.0 - rest).max(40.0))
+    } else {
+        let text_w = grid.x.max(badge_size.x);
+        let graph_w = if beside { 104.0 } else { text_w.max(104.0) };
+        let inner = match (has_graph, beside) {
+            (false, _) => vec2(text_w, grid.y + badge_size.y),
+            (true, true) => vec2(text_w + gap + graph_w, graph_h),
+            (true, false) => vec2(graph_w, grid.y + badge_size.y + gap + graph_h),
+        };
+        (vec2(inner.x + pad * 2.0, inner.y + pad * 2.0), graph_w)
+    };
+
+    let (rect, _) = ui.allocate_exact_size(outer, egui::Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect.expand(8.0));
+    let background = st
+        .background
+        .map_or(Color32::from_rgba_unmultiplied(12, 16, 20, 230), to_color32);
+    painter.rect(
+        rect,
+        CornerRadius::same(radius),
+        background,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink(pad);
+    let left = beside && resolved.graph_position == GraphPosition::Left;
+    let text_x = if left {
+        inner.left() + graph_w + gap
+    } else {
+        inner.left()
+    };
+    let mut at = pos2(text_x, inner.top());
+    let mut column = 0_u8;
+    for (label, value) in cells {
+        let x = at.x + (column_w + gap * 2.0) * f32::from(column);
+        painter.galley(pos2(x, at.y), label, colors.label);
+        painter.galley(pos2(x + label_w + 6.0, at.y), value, colors.text);
+        column = column.saturating_add(1);
+        if column >= columns {
+            column = 0;
+            at.y += row_h;
+        }
+    }
+    if column > 0 {
+        at.y += row_h;
+    }
+    if let Some(badge) = badge {
+        painter.galley(at, badge, colors.warn);
+    }
+    if has_graph {
+        let min = match (beside, left) {
+            (true, true) => inner.min,
+            (true, false) => pos2(inner.left() + grid.x + gap, inner.top()),
+            _ => pos2(inner.left(), at.y + badge_size.y + gap),
+        };
+        let bottom = if fill || beside {
+            inner.bottom()
+        } else {
+            min.y + graph_h
+        };
+        let graph = Rect::from_min_max(min, pos2(min.x + graph_w, bottom.max(min.y + 4.0)));
+        paint_sparkline(&painter, graph, &colors, telemetry, is_running);
+    }
 
     // Subtle outer glow halo (e.g. Neon theme) drawn around the overlay border.
     if let Some(glow) = st.glow
         && glow.radius > 0
     {
-        let glow_rect = resp.response.rect.expand(f32::from(glow.radius) * 0.25);
-        ui.painter().rect_stroke(
-            glow_rect,
+        painter.rect_stroke(
+            rect.expand(f32::from(glow.radius) * 0.25),
             CornerRadius::same(radius.saturating_add(2)),
             Stroke::new(2.0_f32, to_color32_alpha(glow.color, 90)),
             egui::StrokeKind::Outside,
@@ -210,167 +288,145 @@ pub(crate) fn paint_overlay_panel(
     }
 }
 
+/// The theme's scale within what stays readable and still leaves the game visible.
 #[expect(
-    clippy::too_many_arguments,
-    reason = "metric grid takes resolved theme colors and live runtime state"
+    clippy::cast_possible_truncation,
+    reason = "the value is clamped and only sizes a font"
 )]
-fn paint_metric_grid(
-    ui: &mut egui::Ui,
-    blocks: &[OverlayBlock],
-    columns: u8,
-    font: &egui::FontId,
-    label_col: Color32,
-    text_col: Color32,
-    fps_col: Color32,
-    ft_col: Color32,
-    good_col: Color32,
-    elapsed_secs: f32,
-    is_running: bool,
-    telemetry: &LiveTelemetry,
-) {
-    let cols = if columns >= 2 { 2usize } else { 1usize };
-    egui::Grid::new(ui.id().with("ov_grid"))
-        .num_columns(cols)
-        .spacing(Vec2::new(10.0, 2.0))
-        .show(ui, |ui| {
-            for (idx, &block) in blocks.iter().enumerate() {
-                let (lbl, val, val_col) = format_block(
-                    block,
-                    elapsed_secs,
-                    is_running,
-                    telemetry,
-                    text_col,
-                    fps_col,
-                    ft_col,
-                    good_col,
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(egui::RichText::new(lbl).font(font.clone()).color(label_col));
-                    ui.label(egui::RichText::new(val).font(font.clone()).color(val_col));
-                });
-                if idx.saturating_add(1).checked_rem(cols) == Some(0) {
-                    ui.end_row();
-                }
-            }
-        });
+fn card_scale(scale: f64) -> f32 {
+    scale.clamp(0.8, 1.6) as f32
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "block formatter takes runtime state, live telemetry, and theme colors"
-)]
-fn format_block(
+fn widest(widths: impl Iterator<Item = f32>) -> f32 {
+    widths.fold(0.0, f32::max)
+}
+
+fn shader_metric(telemetry: &LiveTelemetry, compiling: u64, colors: &OverlayColors) -> Metric {
+    let (value, color) = if compiling > 0 {
+        (format!("+{compiling}"), colors.warn)
+    } else {
+        (telemetry.shaders.built().to_string(), colors.text)
+    };
+    Metric {
+        label: "SHD",
+        value,
+        color,
+    }
+}
+
+/// The line of `block`, or nothing when the emulator does not report it.
+fn metric(
     block: OverlayBlock,
     elapsed_secs: f32,
     is_running: bool,
     telemetry: &LiveTelemetry,
-    text_col: Color32,
-    fps_col: Color32,
-    ft_col: Color32,
-    good_col: Color32,
-) -> (&'static str, String, Color32) {
-    match block {
-        OverlayBlock::Fps => (
-            "FPS",
-            if is_running && telemetry.fps > 0.0 {
-                if telemetry.target_fps > 0 {
-                    format!("{:.1}/{}", telemetry.fps, telemetry.target_fps)
-                } else {
-                    format!("{:.1}", telemetry.fps)
-                }
-            } else if is_running {
-                String::from("--")
+    colors: &OverlayColors,
+) -> Option<Metric> {
+    let stats = telemetry.perf_window.summary();
+    let live = is_running && stats.sample_count > 0;
+    let usage = telemetry.usage;
+    let waiting = || String::from("--");
+    let number = |v: f32| if live { format!("{v:.0}") } else { waiting() };
+    let (label, value, color) = match block {
+        OverlayBlock::Fps => {
+            // Frames over time: the mean of single-frame rates overstates an uneven game.
+            let fps = if live {
+                1000.0 / stats.avg_frametime_ms.max(0.1)
             } else {
-                String::from("IDLE")
-            },
-            fps_col,
-        ),
-        OverlayBlock::Frametime => (
-            "FT",
-            if is_running && telemetry.frametime_ms > 0.0 {
+                0.0
+            };
+            let target = u16::try_from(telemetry.effective_target_fps()).map_or(60.0, f32::from);
+            let value = if live {
+                format!("{fps:.0}/{target:.0}")
+            } else {
+                waiting()
+            };
+            let color = if live {
+                colors.for_fps(fps, target)
+            } else {
+                colors.text
+            };
+            ("FPS", value, color)
+        }
+        OverlayBlock::Frametime => {
+            let value = if live {
                 format!("{:.1} ms", telemetry.frametime_ms)
             } else {
-                String::from("-- ms")
-            },
-            ft_col,
-        ),
-        OverlayBlock::Vram => (
-            "3D",
-            if is_running {
-                format!("{}d/{}c", telemetry.draws_3d, telemetry.clears_3d)
-            } else {
-                String::from("Vulkan")
-            },
-            text_col,
-        ),
+                waiting()
+            };
+            ("MS", value, colors.frametime)
+        }
         OverlayBlock::Ram => (
-            "FRM",
-            if is_running {
-                format!("#{}", telemetry.frame_num)
-            } else {
-                String::from("Auto")
-            },
-            text_col,
+            "RAM",
+            usage.map_or_else(waiting, |u| gigabytes(u.memory_bytes)),
+            colors.text,
         ),
-        OverlayBlock::Shaders => ("SHD", String::from("PRONTO"), good_col),
-        OverlayBlock::Tail => {
-            let stats = telemetry.perf_window.summary();
-            (
-                "MIN",
-                if is_running && stats.sample_count > 0 {
-                    format!("{:.1}", stats.min_fps)
-                } else {
-                    String::from("--")
-                },
-                good_col,
-            )
+        OverlayBlock::RamFree => (
+            "LIVRE",
+            usage.map_or_else(waiting, |u| gigabytes(u.free_bytes)),
+            colors.text,
+        ),
+        OverlayBlock::Cpu => (
+            "CPU",
+            usage
+                .and_then(|u| u.cpu_percent)
+                .map_or_else(waiting, |p| format!("{p:.0}%")),
+            colors.text,
+        ),
+        OverlayBlock::Shaders => {
+            return Some(shader_metric(
+                telemetry,
+                telemetry.shaders.compiling(Instant::now()),
+                colors,
+            ));
         }
-        OverlayBlock::Header => ("TEMPO", format!("{:.0}s", elapsed_secs.max(0.0)), text_col),
-        OverlayBlock::Threads => ("THR", String::from("EXACT"), text_col),
-        OverlayBlock::Settling => ("PACE", String::from("OK"), good_col),
-        OverlayBlock::Policies => ("POL", String::from("EXACT"), text_col),
-        OverlayBlock::Stats => {
-            let stats = telemetry.perf_window.summary();
-            (
-                "AVG",
-                if is_running && stats.sample_count > 0 {
-                    format!("{:.1}", stats.avg_fps)
-                } else {
-                    String::from("--")
-                },
-                text_col,
-            )
-        }
-        OverlayBlock::RamFree => ("FREE", String::from("--"), text_col),
-        OverlayBlock::Cpu => ("CPU", String::from("--"), text_col),
-        OverlayBlock::VramFree => ("VFREE", String::from("--"), text_col),
-        OverlayBlock::Graph => ("", String::new(), text_col),
+        OverlayBlock::Tail => ("MIN", number(stats.min_fps), colors.text),
+        OverlayBlock::Stats => ("MED", number(stats.avg_fps), colors.text),
+        OverlayBlock::Header => ("TEMPO", clock(elapsed_secs), colors.text),
+        // The emulator does not report these yet, and an invented value would mislead.
+        OverlayBlock::Vram
+        | OverlayBlock::VramFree
+        | OverlayBlock::Threads
+        | OverlayBlock::Settling
+        | OverlayBlock::Policies
+        | OverlayBlock::Graph => return None,
+    };
+    Some(Metric {
+        label,
+        value,
+        color,
+    })
+}
+
+fn clock(secs: f32) -> String {
+    let total = Duration::try_from_secs_f32(secs.max(0.0)).map_or(0, |d| d.as_secs());
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
     }
 }
 
+fn gigabytes(bytes: u64) -> String {
+    let mib = u32::try_from(bytes / (1024 * 1024)).map_or(f64::INFINITY, f64::from);
+    format!("{:.1} GB", mib / 1024.0)
+}
+
 fn paint_sparkline(
-    ui: &mut egui::Ui,
-    bg: Color32,
-    line_col: Color32,
+    painter: &egui::Painter,
+    rect: Rect,
+    colors: &OverlayColors,
     telemetry: &LiveTelemetry,
     is_running: bool,
-    embedded: bool,
 ) {
-    let desired = if embedded {
-        Vec2::new(84.0, 44.0)
-    } else {
-        Vec2::new(110.0, 40.0)
+    let faint = |alpha| {
+        Stroke::new(
+            1.0_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+        )
     };
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, bg);
-    painter.rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
-        egui::StrokeKind::Inside,
-    );
+    painter.rect(rect, 2.0, colors.graph, faint(28), egui::StrokeKind::Inside);
 
     let history = telemetry.perf_window.fps_samples();
     if is_running && history.len() >= 2 {
@@ -391,7 +447,7 @@ fn paint_sparkline(
                 pos2(rect.min.x + 2.0, guide_y),
                 pos2(rect.max.x - 2.0, guide_y),
             ],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            faint(26),
         );
         let mut pts: Vec<Pos2> = Vec::with_capacity(history.len());
         for (i, &fps_sample) in history.iter().enumerate() {
@@ -401,159 +457,127 @@ fn paint_sparkline(
             let y = rect.max.y - 2.0 - norm * (rect.height() - 4.0);
             pts.push(pos2(x, y));
         }
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, line_col)));
+        painter.add(egui::Shape::line(pts, Stroke::new(1.5_f32, colors.fps)));
     } else {
         let mid_y = rect.center().y;
         painter.line_segment(
             [pos2(rect.min.x + 2.0, mid_y), pos2(rect.max.x - 2.0, mid_y)],
-            Stroke::new(1.2_f32, line_col),
+            Stroke::new(1.2_f32, colors.fps),
         );
     }
-}
-
-fn paint_perf_stats_row(
-    ui: &mut egui::Ui,
-    stats: &PerfWindowStats,
-    font: &egui::FontId,
-    label_col: Color32,
-    fps_col: Color32,
-    ft_col: Color32,
-    is_running: bool,
-) {
-    let small_font = egui::FontId::new((font.size - 1.5).max(9.5), font.family.clone());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if is_running && stats.sample_count > 0 {
-            ui.label(
-                egui::RichText::new(format!(
-                    "MIN {:.0}  AVG {:.0}  MAX {:.0}",
-                    stats.min_fps, stats.avg_fps, stats.max_fps
-                ))
-                .font(small_font.clone())
-                .color(fps_col),
-            );
-            ui.label(
-                egui::RichText::new(format!("FT {:.1}ms", stats.avg_frametime_ms))
-                    .font(small_font)
-                    .color(ft_col),
-            );
-        } else {
-            ui.label(
-                egui::RichText::new("MIN --  AVG --  MAX --  FT --")
-                    .font(small_font)
-                    .color(label_col),
-            );
-        }
-    });
-}
-
-fn paint_telemetry_bar(
-    ui: &mut egui::Ui,
-    telemetry: &LiveTelemetry,
-    is_running: bool,
-    bg: Color32,
-    fill_col: Color32,
-    label_col: Color32,
-) {
-    let desired = Vec2::new(172.0, 12.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, bg);
-    painter.rect_stroke(
-        rect,
-        2.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
-        egui::StrokeKind::Inside,
-    );
-
-    let (fill_frac, caption) = format_telemetry_bar(telemetry, is_running);
-    if fill_frac > 0.0 {
-        let bar_w = ((rect.width() - 2.0) * fill_frac.clamp(0.0, 1.0)).max(2.0);
-        let fill_rect = egui::Rect::from_min_size(
-            pos2(rect.min.x + 1.0, rect.min.y + 1.0),
-            Vec2::new(bar_w, (rect.height() - 2.0).max(2.0)),
-        );
-        painter.rect_filled(
-            fill_rect,
-            1.5,
-            Color32::from_rgba_unmultiplied(fill_col.r(), fill_col.g(), fill_col.b(), 85),
-        );
-    }
-    painter.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        caption,
-        egui::FontId::monospace(9.0),
-        label_col,
-    );
-}
-
-/// Computes normalized fill fraction (`0.0..=1.0`) and compact memory/shader caption for the bar.
-#[must_use]
-pub(crate) fn format_telemetry_bar(telemetry: &LiveTelemetry, is_running: bool) -> (f32, String) {
-    if !is_running {
-        return (0.0, String::from("MEM --  SHD OK"));
-    }
-    let fb_bytes = u64::from(telemetry.width)
-        .saturating_mul(u64::from(telemetry.height))
-        .saturating_mul(4);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "display-only MiB metric for compact telemetry bar"
-    )]
-    let fb_mib = fb_bytes as f64 / (1024.0 * 1024.0);
-    // Frame budget utilization against detected target frame time (33.33 ms at 30 FPS,
-    // 16.67 ms at 60 FPS), capped at 100%.
-    let budget_ms = telemetry.target_frametime_ms();
-    let frac = (telemetry.frametime_ms / budget_ms).clamp(0.0, 1.0);
-    let label = if fb_bytes > 0 {
-        format!("FB {fb_mib:.1}MiB  3D {}d  SHD OK", telemetry.draws_3d)
-    } else {
-        format!(
-            "3D {}d/{}c  SHD OK",
-            telemetry.draws_3d, telemetry.clears_3d
-        )
-    };
-    (frac, label)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process_usage::ProcessUsage;
+
+    fn value_of(block: OverlayBlock, running: bool, t: &LiveTelemetry) -> Option<String> {
+        let colors = OverlayColors::new(&OverlayStyle::default());
+        metric(block, 3_725.0, running, t, &colors).map(|m| m.value)
+    }
 
     #[test]
-    fn telemetry_bar_formats_idle_and_active_framebuffer_metrics() {
-        let idle = LiveTelemetry::default();
-        let (frac_idle, label_idle) = format_telemetry_bar(&idle, false);
-        assert_eq!(frac_idle, 0.0);
-        assert_eq!(label_idle, "MEM --  SHD OK");
-
-        let active = LiveTelemetry {
-            width: 1280,
-            height: 720,
-            frametime_ms: 8.335,
-            draws_3d: 42,
-            clears_3d: 2,
-            ..LiveTelemetry::default()
-        };
-        let (frac_active, label_active) = format_telemetry_bar(&active, true);
-        assert!((frac_active - 0.5).abs() < 0.01);
-        assert!(label_active.contains("FB 3.5MiB"));
-        assert!(label_active.contains("3D 42d"));
-        assert!(label_active.contains("SHD OK"));
-
-        let active_30 = LiveTelemetry {
-            width: 1280,
-            height: 720,
-            frametime_ms: 16.667,
+    fn blocks_show_measured_values_or_nothing() {
+        let mut t = LiveTelemetry {
             target_fps: 30,
-            swap_interval: 2,
-            refresh_hz: 60,
-            draws_3d: 42,
-            clears_3d: 2,
+            frametime_ms: 40.0,
             ..LiveTelemetry::default()
         };
-        let (frac_30, _) = format_telemetry_bar(&active_30, true);
-        assert!((frac_30 - 0.5).abs() < 0.01);
+        // Half the frames take 20 ms and half 60 ms: 25 frames a second, not the mean of 50 and 17.
+        for _ in 0..10 {
+            t.perf_window.push(50.0, 20.0);
+            t.perf_window.push(16.7, 60.0);
+        }
+        t.usage = Some(ProcessUsage {
+            memory_bytes: 1536 * 1024 * 1024,
+            free_bytes: 8 * 1024 * 1024 * 1024,
+            cpu_percent: Some(12.6),
+        });
+        let of = |block| value_of(block, true, &t);
+        assert_eq!(of(OverlayBlock::Fps).unwrap(), "25/30");
+        assert_eq!(of(OverlayBlock::Frametime).unwrap(), "40.0 ms");
+        assert_eq!(of(OverlayBlock::Tail).unwrap(), "17");
+        assert_eq!(of(OverlayBlock::Stats).unwrap(), "33");
+        assert_eq!(of(OverlayBlock::Ram).unwrap(), "1.5 GB");
+        assert_eq!(of(OverlayBlock::RamFree).unwrap(), "8.0 GB");
+        assert_eq!(of(OverlayBlock::Cpu).unwrap(), "13%");
+        assert_eq!(of(OverlayBlock::Header).unwrap(), "1:02:05");
+        assert_eq!(of(OverlayBlock::Shaders).unwrap(), "0");
+        for unknown in [
+            OverlayBlock::Vram,
+            OverlayBlock::VramFree,
+            OverlayBlock::Threads,
+            OverlayBlock::Settling,
+            OverlayBlock::Policies,
+        ] {
+            assert_eq!(of(unknown), None);
+        }
+
+        let idle = LiveTelemetry::default();
+        for block in [
+            OverlayBlock::Fps,
+            OverlayBlock::Frametime,
+            OverlayBlock::Ram,
+            OverlayBlock::Cpu,
+            OverlayBlock::Tail,
+        ] {
+            assert_eq!(value_of(block, false, &idle).unwrap(), "--");
+        }
+        assert_eq!(clock(65.4), "01:05");
+    }
+
+    #[test]
+    fn fps_color_follows_the_target() {
+        let colors = OverlayColors::new(&OverlayStyle::default());
+        assert_eq!(colors.for_fps(27.0, 30.0), colors.good);
+        assert_eq!(colors.for_fps(26.9, 30.0), colors.warn);
+        assert_eq!(colors.for_fps(42.0, 60.0), colors.warn);
+        assert_eq!(colors.for_fps(41.0, 60.0), colors.bad);
+    }
+
+    #[test]
+    fn the_card_hangs_from_the_corner_of_the_picture() {
+        let video = Rect::from_min_max(pos2(10.0, 40.0), pos2(810.0, 440.0));
+        for (anchor, x, y) in [
+            (OverlayAnchor::TopLeft, 18.0, 48.0),
+            (OverlayAnchor::Top, 410.0, 48.0),
+            (OverlayAnchor::TopRight, 802.0, 48.0),
+            (OverlayAnchor::Left, 18.0, 240.0),
+            (OverlayAnchor::Right, 802.0, 240.0),
+            (OverlayAnchor::BottomLeft, 18.0, 432.0),
+            (OverlayAnchor::Bottom, 410.0, 432.0),
+            (OverlayAnchor::BottomRight, 802.0, 432.0),
+        ] {
+            let (align, corner) = anchor_in(video, anchor, 8.0);
+            assert_eq!(corner, pos2(x, y), "{anchor:?}");
+            // Any card pivoted there stays inside the picture.
+            let card = align.anchor_size(corner, vec2(100.0, 50.0));
+            assert!(video.contains_rect(card), "{anchor:?}");
+        }
+    }
+
+    #[test]
+    fn shaders_in_progress_replace_the_total() {
+        let colors = OverlayColors::new(&OverlayStyle::default());
+        let t = LiveTelemetry::default();
+        let busy = shader_metric(&t, 3, &colors);
+        assert_eq!((busy.value.as_str(), busy.color), ("+3", colors.warn));
+        let quiet = shader_metric(&t, 0, &colors);
+        assert_eq!((quiet.value.as_str(), quiet.color), ("0", colors.text));
+    }
+
+    #[test]
+    fn a_running_game_without_a_frame_shows_no_rate() {
+        let t = LiveTelemetry::default();
+        assert_eq!(value_of(OverlayBlock::Fps, true, &t).unwrap(), "--");
+    }
+
+    #[test]
+    fn card_text_stays_readable_and_columns_fit_the_widest_line() {
+        let scales = [0.1, 1.25, 9.0].map(|s| (card_scale(s) * 100.0).round());
+        assert_eq!(scales, [80.0, 125.0, 160.0]);
+        assert_eq!(widest([3.0, 7.0, 5.0].into_iter()), 7.0);
+        assert_eq!(widest(std::iter::empty()), 0.0);
     }
 }

@@ -12,11 +12,13 @@ use viberden_theme::{
 };
 
 use crate::assets::{ThemeAssetCache, load_theme_catalog};
+use crate::bar_menus::{LiveCommand, change_live, follow_settings, live_control};
 use crate::emuamp_view::{EmuAmpCommand, EmuAmpPanelState, PlaylistSort, show_emuamp_view};
 use crate::game_props::{
     GameMenuAction, GamePropsTab, GamePropsWindow, effective_runtime, game_mod_dir, game_save_dir,
     open_in_file_manager,
 };
+use crate::game_view::show_fullscreen_game;
 use crate::gamepad::{
     CompiledKeyBindings, GamepadPoller, format_input_source_label, merge_controller_inputs,
 };
@@ -35,15 +37,23 @@ use crate::settings_page::show_settings_page;
 use crate::settings_ui::{
     AudioUiState, ControlsPreviewState, PerfLabUiState, SettingsActions, SettingsData, SettingsTab,
     file_dialog_for_dir, file_dialog_for_file, show_settings_window, sync_linked_layers,
-    ui_palette_choices,
 };
 use crate::skin::{Skin, style_from_sheet};
-use crate::standard_view::{StandardCommand, show_running_view, show_standard_view};
+use crate::standard_view::{RunningInput, StandardCommand, show_running_view, show_standard_view};
 use crate::themed_view::{
     ThemedCommand, ThemedInput, ThemedState, drag_window, draws_close_button, resize_by_edges,
     show_running_bar, show_themed_view, themed_layout, toggle_maximized, window_buttons,
 };
 use crate::win32_viewport::{Win32ChildViewport, egui_rect_to_physical};
+
+/// How long the way out of full screen stays on the picture.
+const FULLSCREEN_HINT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long the window draws at startup without waiting for an event. Windows drops what is drawn
+/// before it shows the window, which then stays white until the mouse moves over it.
+const STARTUP_REPAINT: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_REPAINT_STEP: std::time::Duration = std::time::Duration::from_millis(50);
+/// An idle window still draws at this pace, for its clock and to recover a lost first picture.
+const IDLE_REPAINT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ThemeResolveKey {
@@ -196,6 +206,35 @@ impl ThemeLayerCache {
     }
 }
 
+/// Settings the running game has, or the next one gets.
+fn shown_runtime<'a>(
+    runner: &CliRunner,
+    game: Option<&'a RuntimeSettings>,
+    global: &'a RuntimeSettings,
+) -> &'a RuntimeSettings {
+    game.filter(|_| runner.is_running() || runner.is_stopping())
+        .unwrap_or(global)
+}
+
+/// What every interface shows of the running game. A macro because a method would borrow all of the
+/// app while the interface changes other parts of it.
+macro_rules! running_input {
+    ($app:ident, $telemetry:expr, $input_label:expr) => {
+        RunningInput {
+            runtime: shown_runtime(
+                &$app.runner,
+                $app.active_runtime.as_ref(),
+                &$app.runtime_settings,
+            ),
+            runner: &$app.runner,
+            telemetry: $telemetry,
+            input_label: $input_label,
+            live_texture: $app.live_texture.as_ref(),
+            log_open: $app.show_console_log,
+        }
+    };
+}
+
 /// Top-level VibeRden desktop GUI application.
 pub(crate) struct VibeRdenApp {
     user_dirs: UserDataDirs,
@@ -225,7 +264,11 @@ pub(crate) struct VibeRdenApp {
     settings_tab: SettingsTab,
     perf_lab: PerfLabUiState,
     audio_ui: AudioUiState,
-    fullscreen: bool,
+    /// Since when the window covers the screen.
+    fullscreen: Option<std::time::Instant>,
+    started_at: std::time::Instant,
+    /// Whether a game was on the last frame.
+    game_was_running: bool,
     status_banner: Option<String>,
     diagnostics: Vec<String>,
     game_props: GamePropsWindow,
@@ -337,7 +380,9 @@ impl VibeRdenApp {
             settings_tab: SettingsTab::Appearance,
             perf_lab: PerfLabUiState::default(),
             audio_ui: AudioUiState::default(),
-            fullscreen: false,
+            fullscreen: None,
+            started_at: std::time::Instant::now(),
+            game_was_running: false,
             status_banner: load_err.or(runtime_load_err).or(play_problem),
             diagnostics,
             game_props: GamePropsWindow::default(),
@@ -423,18 +468,126 @@ impl VibeRdenApp {
             .filter(|&h| h != 0)
     }
 
-    fn sync_native_viewport(&mut self, ctx: &egui::Context, video_rect: Option<egui::Rect>) {
-        let popup_open = ctx.memory(egui::Memory::any_popup_open);
-        let phys_rect = video_rect.and_then(|r| egui_rect_to_physical(r, ctx.pixels_per_point()));
+    /// Places the game's window, leaving out everything that floats over the picture.
+    ///
+    /// Until the first picture it stays hidden: an empty window shows what was there before.
+    fn sync_native_viewport(
+        &mut self,
+        ctx: &egui::Context,
+        video_rect: Option<egui::Rect>,
+        has_picture: bool,
+    ) {
+        let Some(viewport) = &mut self.native_viewport else {
+            return;
+        };
+        let scale = ctx.pixels_per_point();
+        let video = video_rect.and_then(|r| egui_rect_to_physical(r, scale));
         let visible = self.runner.is_running()
             && self.runner.is_using_native_swapchain()
-            && !self.show_console_log
-            && !self.settings_open
-            && !popup_open
-            && phys_rect.is_some();
-        if let Some(ref mut vp) = self.native_viewport {
-            vp.sync(phys_rect.unwrap_or_default(), visible);
+            && has_picture
+            && video.is_some();
+        let holes: Vec<_> = if visible {
+            ctx.memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .filter(|layer| layer.order != egui::Order::Background)
+                    .filter_map(|layer| m.area_rect(layer.id))
+                    .filter_map(|rect| egui_rect_to_physical(rect, scale))
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
+        viewport.sync(video.unwrap_or_default(), visible, &holes);
+    }
+
+    /// Settings the running game has, or the next one gets.
+    fn shown_runtime(&self) -> &RuntimeSettings {
+        shown_runtime(
+            &self.runner,
+            self.active_runtime.as_ref(),
+            &self.runtime_settings,
+        )
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on.then(std::time::Instant::now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn apply_live_command(&mut self, command: LiveCommand) {
+        match command {
+            LiveCommand::Control { control, persist } => {
+                let game = self
+                    .active_runtime
+                    .as_mut()
+                    .filter(|_| self.runner.is_running());
+                change_live(&mut self.runtime_settings, game, control);
+                self.runner.send_live_control(control);
+                if persist {
+                    self.persist_settings();
+                }
+            }
+            LiveCommand::Slot(slot) => {
+                self.settings.gamepad_slot = slot;
+                self.persist_settings();
+            }
+            LiveCommand::Layout(layout) => {
+                self.settings.gamepad_layout = layout;
+                self.persist_settings();
+            }
+            LiveCommand::Audio {
+                volume_percent,
+                muted,
+                persist,
+            } => self.apply_live_audio(volume_percent, muted, persist),
+            LiveCommand::OpenControls => {
+                self.settings_tab = SettingsTab::Controls;
+                self.settings_open = true;
+            }
         }
+    }
+
+    /// What the user should know: a failed action, or a game that ended with an error.
+    fn notice(&self) -> Option<String> {
+        self.status_banner
+            .clone()
+            .or_else(|| match self.runner.status {
+                RunStatus::Finished {
+                    ref title,
+                    exit_code,
+                } if exit_code != Some(0) => Some(format!(
+                    "{title} terminou com erro (código {})",
+                    exit_code.map_or_else(|| String::from("interrompido"), |c| c.to_string())
+                )),
+                _ => None,
+            })
+    }
+
+    fn dismiss_notice(&mut self) {
+        self.status_banner = None;
+        if matches!(self.runner.status, RunStatus::Finished { .. }) {
+            self.runner.status = RunStatus::Idle;
+        }
+    }
+
+    fn stop_game(&mut self) {
+        self.live_texture = None;
+        self.last_uploaded_image = None;
+        self.runner.stop();
+    }
+
+    fn restart_game(&mut self, ctx: &egui::Context) {
+        self.live_texture = None;
+        self.last_uploaded_image = None;
+        let runtime = self
+            .active_runtime
+            .clone()
+            .unwrap_or_else(|| self.runtime_settings.clone());
+        let present_hwnd = self.present_hwnd();
+        self.runner
+            .restart(&self.settings, &runtime, present_hwnd, ctx);
     }
 
     fn persist_settings(&mut self) {
@@ -538,7 +691,6 @@ impl VibeRdenApp {
         self.status_banner = None;
         self.live_texture = None;
         self.last_uploaded_image = None;
-        self.show_console_log = false;
         self.game_props = GamePropsWindow::default();
         let present_hwnd = self.present_hwnd();
         self.runner.launch(
@@ -656,9 +808,8 @@ impl VibeRdenApp {
             self.persist_settings();
             self.live_texture = None;
             self.last_uploaded_image = None;
-            self.show_console_log = false;
             self.game_props = GamePropsWindow::default();
-            self.active_runtime = None;
+            self.active_runtime = Some(self.runtime_settings.clone());
             // Counted with the library's record when the file is in it.
             self.playing = Some(
                 self.games
@@ -691,71 +842,6 @@ impl VibeRdenApp {
                 self.persist_settings();
                 self.rescan_library(ctx);
             }
-        }
-    }
-
-    fn cycle_ui_theme(&mut self) {
-        let ids: Vec<String> = self
-            .catalog
-            .ui_packages()
-            .map(|p| p.manifest.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let next_idx = ids
-            .iter()
-            .position(|id| id == &self.settings.ui_theme)
-            .map_or(0, |i| next_wrapping_index(i, ids.len()));
-        if let Some(next_id) = ids.get(next_idx) {
-            self.settings.ui_theme.clone_from(next_id);
-            sync_linked_layers(&mut self.settings, &self.catalog);
-            self.persist_settings();
-        }
-    }
-
-    fn cycle_ui_palette(&mut self) {
-        let Some(choices) = ui_palette_choices(&self.catalog, &self.settings.ui_theme) else {
-            return;
-        };
-        if choices.is_empty() {
-            return;
-        }
-        let next_idx = choices
-            .iter()
-            .position(|(id, _)| id == &self.settings.ui_palette)
-            .map_or(0, |i| next_wrapping_index(i, choices.len()));
-        if let Some((next_id, _)) = choices.get(next_idx) {
-            self.settings.ui_palette.clone_from(next_id);
-            if self.settings.overlay_theme == self.settings.ui_theme {
-                self.settings.overlay_palette.clone_from(next_id);
-            }
-            self.persist_settings();
-        }
-    }
-
-    fn cycle_overlay_theme(&mut self) {
-        let ids: Vec<String> = self
-            .catalog
-            .overlay_packages()
-            .map(|p| p.manifest.id.clone())
-            .collect();
-        if ids.is_empty() {
-            return;
-        }
-        let next_idx = ids
-            .iter()
-            .position(|id| id == &self.settings.overlay_theme)
-            .map_or(0, |i| next_wrapping_index(i, ids.len()));
-        if let Some(next_id) = ids.get(next_idx) {
-            self.settings.overlay_theme.clone_from(next_id);
-            if let Some(def) = crate::settings_ui::first_overlay_palette_default(
-                &self.catalog,
-                &self.settings.overlay_theme,
-            ) {
-                self.settings.overlay_palette = def;
-            }
-            self.persist_settings();
         }
     }
 
@@ -793,9 +879,7 @@ impl VibeRdenApp {
         if self.settings_open {
             self.compiled_keys.sync(&self.settings.key_bindings);
         }
-        let allow_kb = self.remapping_action.is_none()
-            && !ctx.wants_keyboard_input()
-            && (!self.runner.is_running() || !self.show_console_log);
+        let allow_kb = self.remapping_action.is_none() && !ctx.wants_keyboard_input();
         let kb_state = if allow_kb {
             self.compiled_keys.sample(ctx)
         } else {
@@ -817,11 +901,7 @@ impl VibeRdenApp {
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
-        format_input_source_label(
-            self.runtime_settings.controller,
-            self.connected_gamepad_slot,
-            &self.live_input,
-        )
+        format_input_source_label(self.shown_runtime().controller, self.connected_gamepad_slot)
     }
 
     fn handle_emuamp_commands(&mut self, ctx: &egui::Context, commands: Vec<EmuAmpCommand>) {
@@ -829,37 +909,18 @@ impl VibeRdenApp {
             match cmd {
                 EmuAmpCommand::OpenFile => self.open_file_and_run(ctx),
                 EmuAmpCommand::ToggleFullscreen => {
-                    self.fullscreen = !self.fullscreen;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    self.set_fullscreen(ctx, self.fullscreen.is_none());
                 }
-                EmuAmpCommand::RestartGame => {
-                    self.live_texture = None;
-                    self.last_uploaded_image = None;
-                    let runtime = self
-                        .active_runtime
-                        .clone()
-                        .unwrap_or_else(|| self.runtime_settings.clone());
-                    let present_hwnd = self.present_hwnd();
-                    self.runner
-                        .restart(&self.settings, &runtime, present_hwnd, ctx);
-                }
-                EmuAmpCommand::StopGame => {
-                    self.live_texture = None;
-                    self.last_uploaded_image = None;
-                    self.runner.stop();
-                }
+                EmuAmpCommand::RestartGame => self.restart_game(ctx),
+                EmuAmpCommand::StopGame => self.stop_game(),
                 EmuAmpCommand::OpenSettings => self.settings_open = true,
-                EmuAmpCommand::CycleTheme => self.cycle_ui_theme(),
-                EmuAmpCommand::CyclePalette => self.cycle_ui_palette(),
-                EmuAmpCommand::CycleOverlay => self.cycle_overlay_theme(),
+                EmuAmpCommand::SaveSettings => self.persist_settings(),
+                EmuAmpCommand::ToggleLog => self.show_console_log = !self.show_console_log,
+                EmuAmpCommand::DismissNotice => self.dismiss_notice(),
                 EmuAmpCommand::AddFolder => self.add_folder_dialog(ctx),
                 EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 EmuAmpCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
-                EmuAmpCommand::SetAudioLive {
-                    volume_percent,
-                    muted,
-                    persist,
-                } => self.apply_live_audio(volume_percent, muted, persist),
+                EmuAmpCommand::Live(command) => self.apply_live_command(command),
             }
         }
     }
@@ -887,31 +948,18 @@ impl VibeRdenApp {
                 StandardCommand::OpenFile => self.open_file_and_run(ctx),
                 StandardCommand::AddFolder => self.add_folder_dialog(ctx),
                 StandardCommand::OpenSettings => self.settings_open = true,
-                StandardCommand::StopGame => {
-                    self.live_texture = None;
-                    self.last_uploaded_image = None;
-                    self.runner.stop();
+                StandardCommand::StopGame => self.stop_game(),
+                StandardCommand::RestartGame => self.restart_game(ctx),
+                StandardCommand::ToggleFullscreen => {
+                    self.set_fullscreen(ctx, self.fullscreen.is_none());
                 }
-                StandardCommand::RestartGame => {
-                    self.live_texture = None;
-                    self.last_uploaded_image = None;
-                    let runtime = self
-                        .active_runtime
-                        .clone()
-                        .unwrap_or_else(|| self.runtime_settings.clone());
-                    let present_hwnd = self.present_hwnd();
-                    self.runner
-                        .restart(&self.settings, &runtime, present_hwnd, ctx);
-                }
+                StandardCommand::ToggleLog => self.show_console_log = !self.show_console_log,
+                StandardCommand::DismissNotice => self.dismiss_notice(),
                 StandardCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 StandardCommand::GameMenu(idx, action) => {
                     self.handle_game_menu(idx, action, ctx);
                 }
-                StandardCommand::SetAudioLive {
-                    volume_percent,
-                    muted,
-                    persist,
-                } => self.apply_live_audio(volume_percent, muted, persist),
+                StandardCommand::Live(command) => self.apply_live_command(command),
             }
         }
     }
@@ -922,6 +970,8 @@ impl VibeRdenApp {
         telemetry: &crate::runner::LiveTelemetry,
         input_label: &str,
     ) -> Option<egui::Rect> {
+        let notice = self.notice();
+        let running = running_input!(self, telemetry, input_label);
         let out = if let (Some(emu_pkg), Some(layers)) =
             (self.catalog.get("emuamp"), self.layer_cache.current())
         {
@@ -932,25 +982,47 @@ impl VibeRdenApp {
                 &layers.library,
                 &layers.overlay,
                 &mut self.assets,
-                &self.settings,
-                &self.runtime_settings,
+                &mut self.settings,
+                &self.catalog,
                 &mut self.emuamp_panels,
                 &mut self.playlist_sort,
                 &self.games,
                 &mut self.selected_idx,
                 &mut self.search,
-                &self.runner,
-                telemetry,
-                input_label,
-                self.live_texture.as_ref(),
-                &mut self.show_console_log,
-                self.status_banner.as_deref(),
+                &running,
+                notice.as_deref(),
             )
         } else {
             crate::emuamp_view::EmuAmpViewOutput::default()
         };
         self.handle_emuamp_commands(ctx, out.commands);
-        out.native_video_rect
+        out.video_rect
+    }
+
+    fn show_standard(
+        &mut self,
+        ctx: &egui::Context,
+        telemetry: &crate::runner::LiveTelemetry,
+        input_label: &str,
+    ) -> Option<egui::Rect> {
+        let notice = self.notice();
+        let running = running_input!(self, telemetry, input_label);
+        let layers = self.layer_cache.current()?;
+        let out = show_standard_view(
+            ctx,
+            &mut self.settings,
+            &self.catalog,
+            &layers.ui,
+            &layers.library,
+            &mut self.assets,
+            &self.games,
+            &mut self.selected_idx,
+            &mut self.search,
+            &running,
+            notice.as_deref(),
+        );
+        self.handle_standard_commands(ctx, out.commands);
+        out.video_rect
     }
 
     /// Hides the native frame while the theme draws the window buttons, and brings it back after.
@@ -974,6 +1046,7 @@ impl VibeRdenApp {
         telemetry: &crate::runner::LiveTelemetry,
         input_label: &str,
     ) -> Option<egui::Rect> {
+        let notice = self.notice();
         let layers = self.layer_cache.current()?;
         let layout = layers.themed_layout()?;
         let covered = self.settings_open && layers.ui.settings.as_ref().is_some_and(|s| s.cover);
@@ -982,19 +1055,6 @@ impl VibeRdenApp {
         }
         let skin = skin_of(layers, &mut self.assets, &self.catalog)?;
         let themes = theme_names(&self.catalog);
-        let notice = self
-            .status_banner
-            .clone()
-            .or_else(|| match self.runner.status {
-                RunStatus::Finished {
-                    ref title,
-                    exit_code,
-                } if exit_code != Some(0) && !self.show_console_log => Some(format!(
-                    "{title} terminou com erro (código {})",
-                    exit_code.map_or_else(|| String::from("interrompido"), |c| c.to_string())
-                )),
-                _ => None,
-            });
         let input = ThemedInput {
             games: &self.games,
             play_times: &self.play_times,
@@ -1015,43 +1075,16 @@ impl VibeRdenApp {
                 &mut self.selected_idx,
                 &mut self.search,
             );
-            if self.show_console_log {
-                show_log_window(ctx, &mut self.show_console_log, &self.runner.log_lines);
-            }
             self.handle_themed_commands(ctx, commands);
             return None;
         }
         let title = self.runner.active_title().to_owned();
         let commands = show_running_bar(ctx, skin, layout, &input, &mut self.themed, &title);
-        let out = show_running_view(
-            ctx,
-            &mut self.settings,
-            &self.runtime_settings,
-            &layers.ui,
-            &layers.library,
-            &layers.overlay,
-            &self.assets,
-            &self.runner,
-            telemetry,
-            input_label,
-            self.live_texture.as_ref(),
-            &mut self.show_console_log,
-        );
-        if self.settings.show_overlay && !self.runner.is_using_native_swapchain() {
-            let log_badge = self.settings.active_log_badge();
-            show_floating_overlay(
-                ctx,
-                &layers.overlay,
-                &self.assets,
-                self.runner.elapsed_secs(),
-                true,
-                telemetry,
-                log_badge.as_deref(),
-            );
-        }
+        let running = running_input!(self, telemetry, input_label);
+        let out = show_running_view(ctx, &self.settings, &layers.ui, &layers.library, &running);
         self.handle_themed_commands(ctx, commands);
         self.handle_standard_commands(ctx, out.commands);
-        out.native_video_rect
+        out.video_rect
     }
 
     fn show_themed_settings(&mut self, ctx: &egui::Context) -> SettingsActions {
@@ -1119,6 +1152,38 @@ impl VibeRdenApp {
         actions
     }
 
+    /// Leaves full screen with the game, by F11 or by a double click on the picture.
+    fn follow_fullscreen(&mut self, ctx: &egui::Context) {
+        let playing = self.runner.is_running() || self.runner.is_stopping();
+        let toggled =
+            self.remapping_action.is_none() && ctx.input(|i| i.key_pressed(egui::Key::F11));
+        let clicked = self.fullscreen.is_some()
+            && ctx.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            })
+            && !ctx.is_pointer_over_area();
+        if toggled || (clicked && playing) {
+            self.set_fullscreen(ctx, self.fullscreen.is_none());
+        } else if self.fullscreen.is_some() && self.game_was_running && !playing {
+            self.set_fullscreen(ctx, false);
+        }
+        self.game_was_running = playing;
+    }
+
+    /// Hands what the settings window changed to the running game.
+    fn send_settings_to_game(&mut self, before: viberden_session::LiveControl) {
+        let after = live_control(&self.runtime_settings);
+        if before != after
+            && self.runner.is_running()
+            && let Some(game) = &mut self.active_runtime
+        {
+            follow_settings(game, before, after);
+        }
+        let control = live_control(self.shown_runtime());
+        self.runner.send_live_control(control);
+    }
+
     fn handle_themed_commands(&mut self, ctx: &egui::Context, commands: Vec<ThemedCommand>) {
         for command in commands {
             match command {
@@ -1150,8 +1215,7 @@ impl VibeRdenApp {
                     self.persist_settings();
                 }
                 ThemedCommand::ToggleFullscreen => {
-                    self.fullscreen = !self.fullscreen;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                    self.set_fullscreen(ctx, self.fullscreen.is_none());
                 }
                 ThemedCommand::ToggleLog => self.show_console_log = !self.show_console_log,
                 ThemedCommand::OpenUserFolder => {
@@ -1159,12 +1223,7 @@ impl VibeRdenApp {
                         self.status_banner = Some(err);
                     }
                 }
-                ThemedCommand::DismissNotice => {
-                    self.status_banner = None;
-                    if matches!(self.runner.status, RunStatus::Finished { .. }) {
-                        self.runner.status = RunStatus::Idle;
-                    }
-                }
+                ThemedCommand::DismissNotice => self.dismiss_notice(),
                 ThemedCommand::Minimize => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
@@ -1182,6 +1241,11 @@ impl VibeRdenApp {
 impl eframe::App for VibeRdenApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.start_queued_game(ctx);
+        ctx.request_repaint_after(if self.started_at.elapsed() < STARTUP_REPAINT {
+            STARTUP_REPAINT_STEP
+        } else {
+            IDLE_REPAINT
+        });
         let input_label = self.poll_live_input_and_video(ctx);
         self.track_play_time();
         self.poll_package_scan(ctx);
@@ -1214,55 +1278,46 @@ impl eframe::App for VibeRdenApp {
         self.sync_window_frame(ctx, themed);
 
         let use_emuamp = self.settings.ui_theme == "emuamp" && self.catalog.get("emuamp").is_some();
-        let video_rect = if use_emuamp {
+        let live_before = live_control(&self.runtime_settings);
+        self.follow_fullscreen(ctx);
+        let playing = self.runner.is_running() || self.runner.is_stopping();
+        let alone = self.fullscreen.filter(|_| playing);
+        let video_rect = if let Some(since) = alone {
+            let hint = since.elapsed() < FULLSCREEN_HINT;
+            Some(show_fullscreen_game(
+                ctx,
+                &self.runner,
+                self.live_texture.as_ref(),
+                hint,
+            ))
+        } else if use_emuamp {
             self.show_emuamp(ctx, &telemetry, &input_label)
         } else if themed {
             self.show_themed(ctx, &telemetry, &input_label)
         } else {
-            let out = if let Some(layers) = self.layer_cache.current() {
-                show_standard_view(
-                    ctx,
-                    &mut self.settings,
-                    &self.runtime_settings,
-                    &self.catalog,
-                    &layers.ui,
-                    &layers.library,
-                    &layers.overlay,
-                    &mut self.assets,
-                    &self.games,
-                    &mut self.selected_idx,
-                    &mut self.search,
-                    &self.runner,
-                    &telemetry,
-                    &input_label,
-                    self.live_texture.as_ref(),
-                    &mut self.show_console_log,
-                    self.status_banner.as_deref(),
-                )
-            } else {
-                crate::standard_view::StandardViewOutput::default()
-            };
-            self.handle_standard_commands(ctx, out.commands);
-            // Float overlay ONLY while a game runs in legacy TCP video mode; native swapchain
-            // docks the overlay beside the child HWND to avoid Win32 airspace overlap.
-            if self.settings.show_overlay
-                && self.runner.is_running()
-                && !self.runner.is_using_native_swapchain()
-                && let Some(layers) = self.layer_cache.current()
-            {
-                let log_badge = self.settings.active_log_badge();
-                show_floating_overlay(
-                    ctx,
-                    &layers.overlay,
-                    &self.assets,
-                    self.runner.elapsed_secs(),
-                    true,
-                    &telemetry,
-                    log_badge.as_deref(),
-                );
-            }
-            out.native_video_rect
+            self.show_standard(ctx, &telemetry, &input_label)
         };
+        // The monitor of EmuAmp already shows the same card.
+        let in_monitor = use_emuamp && alone.is_none() && self.emuamp_panels.monitor_open();
+        if self.settings.show_overlay
+            && self.runner.is_running()
+            && !in_monitor
+            && let Some(video) = video_rect
+            && let Some(layers) = self.layer_cache.current()
+        {
+            show_floating_overlay(
+                ctx,
+                video,
+                &layers.overlay,
+                &self.assets,
+                self.runner.elapsed_secs(),
+                &telemetry,
+                self.settings.active_log_badge().as_deref(),
+            );
+        }
+        if self.show_console_log {
+            show_log_window(ctx, &mut self.show_console_log, &self.runner.log_lines);
+        }
 
         // Secret shortcut: Ctrl+Shift+P opens/toggles the hidden Performance Lab tab in Settings.
         if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P)) {
@@ -1302,6 +1357,7 @@ impl eframe::App for VibeRdenApp {
                 },
             )
         };
+        self.send_settings_to_game(live_before);
         if cfg_act.audio_live_changed && self.runner.is_running() {
             self.runner.send_audio_control(
                 self.runtime_settings.audio.volume_percent,
@@ -1329,7 +1385,7 @@ impl eframe::App for VibeRdenApp {
         if props.rescan_library {
             self.rescan_library(ctx);
         }
-        self.sync_native_viewport(ctx, video_rect);
+        self.sync_native_viewport(ctx, video_rect, telemetry.frame_num > 0);
         if self.themed.frame_hidden {
             resize_by_edges(ctx);
         }
@@ -1528,11 +1584,6 @@ fn apply_egui_visuals(
         style_from_sheet(&mut style, &skin);
     }
     ctx.set_style(style);
-}
-
-const fn next_wrapping_index(current: usize, len: usize) -> usize {
-    let next = current.saturating_add(1);
-    if next < len { next } else { 0 }
 }
 
 #[expect(

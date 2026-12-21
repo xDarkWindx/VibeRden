@@ -105,6 +105,7 @@ struct TestJitEnv {
     write_exclusive_attempts: u32,
     interrupt_after_write_exclusive_attempts: Option<(u32, CpuInterruptHandle, InterruptMask)>,
     clear_exclusive_calls: u32,
+    write_u128_calls: u64,
     ic_ops: Vec<(InstructionCacheOp, GuestVAddr)>,
     cntpct_value: u64,
 }
@@ -122,6 +123,7 @@ impl TestJitEnv {
             write_exclusive_attempts: 0,
             interrupt_after_write_exclusive_attempts: None,
             clear_exclusive_calls: 0,
+            write_u128_calls: 0,
             ic_ops: Vec::new(),
             cntpct_value: 0,
         }
@@ -302,6 +304,7 @@ impl CpuEnv for TestJitEnv {
     }
 
     fn write_u128(&mut self, addr: GuestVAddr, val: u128) -> Result<(), CpuMemoryFault> {
+        self.write_u128_calls += 1;
         self.write_checked(addr, &val.to_le_bytes())
     }
 
@@ -3662,4 +3665,96 @@ fn real_jit_fastmem_fault_by_cause_keeps_rw_raced_sites() {
     host.read_physical_bytes(GuestPAddr::new(0), &mut phys_bytes)
         .unwrap();
     assert_eq!(u64::from_le_bytes(phys_bytes), val2);
+}
+
+/// Runs `ldrb w9, [x1], #step; subs x2, x2, #1; strb w9, [x8], #step; b.ne; svc #0` on the fast
+/// image. Returns the memory page and the context after it, and how many 16-byte stores it made.
+fn run_byte_copy(
+    step: i64,
+    source: u64,
+    destination: u64,
+    count: u64,
+    jit_off_mask: u64,
+) -> (Vec<u8>, CpuContext, u64) {
+    // The process registry holds one kind of image, the base one in these tests.
+    static FAST_IMAGE: crate::ImageRegistry = crate::ImageRegistry::new();
+    let img = FAST_IMAGE
+        .load_from_path(DynarmicImageKind::Fast, crate::fast_library_path())
+        .expect("viberden_dynarmic_fast must load and pass C ABI v1 handshake");
+    let mon = ExclusiveMonitor::new(img.clone(), 1).unwrap();
+    let mut cfg = base_config(&mon, 0);
+    cfg.cpu_jit_off_mask = jit_off_mask;
+    let mut core =
+        DynarmicA64::<TestJitEnv>::new(img, &mon, &cfg, CoreExecutionMode::Exact).unwrap();
+
+    let (code, data) = (0x1000_u64, 0x4000_u64);
+    let mut env = TestJitEnv::new(1_000_000);
+    env.map_page(code, PagePerms::RWX);
+    env.map_page(data, PagePerms::RW);
+    let pattern: Vec<u8> = (0..4096_u32)
+        .map(|i| (i.wrapping_mul(167) >> 3) as u8)
+        .collect();
+    env.write_raw_bytes(data, &pattern);
+    let imm9 = (step as u32 & 0x1FF) << 12;
+    env.write_insns(
+        code,
+        &[
+            0x3840_0400 | imm9 | (1 << 5) | 9,
+            0xF100_0400 | (2 << 5) | 2,
+            0x3800_0400 | imm9 | (8 << 5) | 9,
+            0x54FF_FFA1,
+            0xD400_0001,
+        ],
+    );
+    let mut ctx = CpuContext {
+        pc: GuestVAddr::new(code),
+        ..CpuContext::default()
+    };
+    ctx.x[1] = data + source;
+    ctx.x[2] = count;
+    ctx.x[8] = data + destination;
+    core.set_context(&ctx).unwrap();
+    let halt = core.run(&mut env);
+    assert_eq!(halt, HaltReason::Svc { imm: 0 });
+    let page = env.pages.get(&data).unwrap().data.to_vec();
+    (page, core.context().unwrap(), env.write_u128_calls)
+}
+
+#[test]
+fn real_jit_wide_byte_copy_matches_the_loop_as_written() {
+    const BYTE_COPY_OFF: u64 = 1 << 24;
+    let pattern: Vec<u8> = (0..4096_u32)
+        .map(|i| (i.wrapping_mul(167) >> 3) as u8)
+        .collect();
+    for step in [1_i64, -1] {
+        // A store that a later load reads back must be seen by it, so the distance matters both ways.
+        for distance in [-300_i64, -17, -16, -15, -2, -1, 0, 1, 2, 15, 16, 17, 300] {
+            for count in [1_u64, 2, 15, 16, 17, 18, 31, 32, 33, 34, 100, 257] {
+                let source = 1000_u64;
+                let destination = source.checked_add_signed(distance).unwrap();
+                let mut expected = pattern.clone();
+                for i in 0..i64::try_from(count).unwrap() {
+                    let at = |base: u64| {
+                        usize::try_from(base.checked_add_signed(i * step).unwrap()).unwrap()
+                    };
+                    expected[at(destination)] = expected[at(source)];
+                }
+                let case = format!("step {step}, distance {distance}, count {count}");
+                let (page, ctx, wide) = run_byte_copy(step, source, destination, count, 0);
+                assert!(page == expected, "{case}: wrong bytes");
+                let ahead = distance * step;
+                let safe = !(0..16).contains(&ahead);
+                let wide_expected = if safe { (count - 1) / 16 } else { 0 };
+                assert_eq!(wide, wide_expected, "{case}: 16-byte stores");
+                let (page, as_written, wide) =
+                    run_byte_copy(step, source, destination, count, BYTE_COPY_OFF);
+                assert!(
+                    page == expected,
+                    "{case}: wrong bytes with the optimization off"
+                );
+                assert_eq!(ctx, as_written, "{case}: registers or flags differ");
+                assert_eq!(wide, 0, "{case}: the switch did not turn it off");
+            }
+        }
+    }
 }

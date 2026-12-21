@@ -3,7 +3,7 @@
 // EDEN_JIT_OFF (boot): a comma list of JIT optimizations to turn off, to bisect a miscompile in one
 // build. Unset, empty, or "none": all on (default). "all" turns every listed one off. Names: superblock, irfold, bitfield, memdisp, leascale, xmmhints, fusecb,
 // fpflags, fpucomis, termregs, selfloop, directpin, regmove, xmmfastmem, addlea, inlinersb,
-// upperzero (and its two consumers alone: uzstore, uzalias). An unknown name is logged as an error and ignored (nothing else turns off).
+// bytecopy, upperzero (and its two consumers alone: uzstore, uzalias). An unknown name is logged as an error and ignored (nothing else turns off).
 // Off means the code path before the optimization (the commits c502c8d, f334540); what stays on
 // regardless: the five pinned registers (EDEN_JIT_PIN_REGS), RSB size 32, the 4-entry indirect
 // slots (EDEN_JIT_INDIRECT_CACHE), AVX 3-operand forms.
@@ -39,6 +39,7 @@ enum class JitOpt : unsigned {
     UpperZero,   ///< XMM upper-zero tracking that skips zeroing moves (all of what follows)
     UzStore,     ///< only the SetS/SetD stores of a whole XMM trusted to be zero above
     UzAlias,     ///< only the ZeroExtendWordToLong/LongToQuad aliases onto the same XMM
+    ByteCopy,    ///< frontend: byte-by-byte copy loops run 16 bytes at a time
     Count,
 };
 
@@ -48,7 +49,7 @@ inline constexpr std::string_view names[] = {
     "superblock", "irfold",   "bitfield", "memdisp",   "leascale",   "xmmhints",
     "fusecb",     "fpflags",  "fpucomis", "termregs",  "selfloop",   "directpin",
     "regmove",    "xmmfastmem", "addlea", "inlinersb", "upperzero",
-    "uzstore",    "uzalias",
+    "uzstore",    "uzalias",  "bytecopy",
 };
 static_assert(std::size(names) == static_cast<size_t>(JitOpt::Count));
 

@@ -48,6 +48,9 @@ struct TranslationOptions {
     /// this translated block (enables superblock B-following and tiny leaf BL inlining when set).
     std::vector<std::pair<u64, u64>>* code_ranges = nullptr;
     bool enable_superblock = true;
+
+    /// Runs byte-by-byte copy loops 16 bytes at a time when nobody can tell the difference.
+    bool enable_wide_byte_copy = false;
 };
 
 /**

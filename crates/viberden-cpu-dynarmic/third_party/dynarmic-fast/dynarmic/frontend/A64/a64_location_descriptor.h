@@ -21,6 +21,15 @@
 
 namespace Dynarmic::A64 {
 
+/// Which translation of the code at a location a block is. A step and the two halves of a byte copy
+/// loop (see TranslateByteCopyLoop) share the PC of the ordinary block and must not replace it.
+enum class BlockKind : u64 {
+    Normal = 0,
+    SingleStep = 1,
+    ByteCopyWide = 2,
+    ByteCopyNarrow = 3,
+};
+
 /**
  * LocationDescriptor describes the location of a basic block.
  * The location is not solely based on the PC because other flags influence the way
@@ -34,21 +43,24 @@ public:
     static constexpr size_t fpcr_shift = 37;
     static constexpr size_t single_stepping_bit = 57;
     static_assert((pc_mask & (u64(fpcr_mask) << fpcr_shift) & (u64(1) << single_stepping_bit)) == 0);
+    static constexpr u64 kind_mask = 3;
+    static_assert(((pc_mask | (u64(fpcr_mask) << fpcr_shift)) & (kind_mask << single_stepping_bit)) == 0);
 
     LocationDescriptor(u64 pc, FP::FPCR fpcr, bool single_stepping = false)
-            : pc(pc & pc_mask), fpcr(fpcr.Value() & fpcr_mask), single_stepping(single_stepping) {}
+            : pc(pc & pc_mask), fpcr(fpcr.Value() & fpcr_mask), kind(single_stepping ? BlockKind::SingleStep : BlockKind::Normal) {}
 
     explicit LocationDescriptor(const IR::LocationDescriptor& o)
             : pc(o.Value() & pc_mask)
             , fpcr((o.Value() >> fpcr_shift) & fpcr_mask)
-            , single_stepping(mcl::bit::get_bit<single_stepping_bit>(o.Value())) {}
+            , kind(static_cast<BlockKind>((o.Value() >> single_stepping_bit) & kind_mask)) {}
 
     u64 PC() const { return mcl::bit::sign_extend<pc_bit_count>(pc); }
     FP::FPCR FPCR() const { return fpcr; }
-    bool SingleStepping() const { return single_stepping; }
+    bool SingleStepping() const { return kind == BlockKind::SingleStep; }
+    BlockKind Kind() const { return kind; }
 
     bool operator==(const LocationDescriptor& o) const {
-        return std::tie(pc, fpcr, single_stepping) == std::tie(o.pc, o.fpcr, o.single_stepping);
+        return std::tie(pc, fpcr, kind) == std::tie(o.pc, o.fpcr, o.kind);
     }
 
     bool operator!=(const LocationDescriptor& o) const {
@@ -56,23 +68,29 @@ public:
     }
 
     LocationDescriptor SetPC(u64 new_pc) const {
-        return LocationDescriptor(new_pc, fpcr, single_stepping);
+        return LocationDescriptor(new_pc, fpcr, SingleStepping());
     }
 
     LocationDescriptor AdvancePC(int amount) const {
-        return LocationDescriptor(static_cast<u64>(pc + amount), fpcr, single_stepping);
+        return LocationDescriptor(static_cast<u64>(pc + amount), fpcr, SingleStepping());
     }
 
     LocationDescriptor SetSingleStepping(bool new_single_stepping) const {
         return LocationDescriptor(pc, fpcr, new_single_stepping);
     }
 
+    LocationDescriptor SetKind(BlockKind new_kind) const {
+        LocationDescriptor result = *this;
+        result.kind = new_kind;
+        return result;
+    }
+
     u64 UniqueHash() const noexcept {
         // This value MUST BE UNIQUE.
         // This calculation has to match up with EmitTerminalPopRSBHint
         const u64 fpcr_u64 = static_cast<u64>(fpcr.Value()) << fpcr_shift;
-        const u64 single_stepping_u64 = static_cast<u64>(single_stepping) << single_stepping_bit;
-        return pc | fpcr_u64 | single_stepping_u64;
+        const u64 kind_u64 = static_cast<u64>(kind) << single_stepping_bit;
+        return pc | fpcr_u64 | kind_u64;
     }
 
     operator IR::LocationDescriptor() const {
@@ -82,7 +100,7 @@ public:
 private:
     u64 pc;         ///< Current program counter value.
     FP::FPCR fpcr;  ///< Floating point control register.
-    bool single_stepping;
+    BlockKind kind;
 };
 
 /**

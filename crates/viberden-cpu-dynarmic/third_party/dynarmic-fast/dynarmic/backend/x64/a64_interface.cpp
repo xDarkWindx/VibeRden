@@ -863,7 +863,8 @@ private:
                             .enable_pauth_returns = conf.enable_pauth_returns,
                             .address_space_bits = conf.page_table_address_space_bits,
                             .code_ranges = &block_code_ranges,
-                            .enable_superblock = !JitOptOff(JitOpt::Superblock)});
+                            .enable_superblock = !JitOptOff(JitOpt::Superblock),
+                            .enable_wide_byte_copy = shared == nullptr && !JitOptOff(JitOpt::ByteCopy)});
             Optimization::Optimize(ir_block, conf, polyfill_options);
         } catch (const std::exception& error) {
             LOG_CRITICAL(Core_ARM, "JIT translate of {:#x} (core {}) threw: {}",
@@ -881,10 +882,33 @@ private:
             code_dump.Record(ir_block, bdesc.entrypoint, bdesc.size, emitter.last_far_entry,
                              emitter.last_far_size, false, get_code);
         }
+        const bool picks_byte_copy = LinksToByteCopy(ir_block.terminal);
         if (emitter.chain_successors) {
             ChainSuccessors(get_code);
         }
+        if (picks_byte_copy) {
+            CompileByteCopy(arch_descriptor);
+        }
         return bdesc.entrypoint;
+    }
+
+    /// Whether the block just translated picks between the two halves of a byte copy loop.
+    static bool LinksToByteCopy(const IR::Term::Terminal& terminal) {
+        const auto* const check = std::get_if<IR::Term::CheckBit>(&terminal);
+        const auto* const link = check != nullptr ? std::get_if<IR::Term::LinkBlock>(&check->then_) : nullptr;
+        return link != nullptr && A64::LocationDescriptor{link->next}.Kind() == A64::BlockKind::ByteCopyNarrow;
+    }
+
+    /// Compiles both halves with the block that picks one. A link to a missing block goes through the
+    /// dispatcher, which only knows the PC: it would find the picking block again, forever. All three
+    /// cover the same guest code, so an invalidation also takes them together.
+    void CompileByteCopy(const A64::LocationDescriptor& picker) {
+        for (const auto kind : {A64::BlockKind::ByteCopyNarrow, A64::BlockKind::ByteCopyWide}) {
+            const auto half = picker.SetKind(kind);
+            if (!emitter.GetBasicBlock(half)) {
+                CompileBlock(half);
+            }
+        }
     }
 
     /// EDEN_JIT_CHAIN=1: while the block just emitted ends in a link slot to a
@@ -913,7 +937,8 @@ private:
                                 .enable_pauth_returns = conf.enable_pauth_returns,
                                 .address_space_bits = conf.page_table_address_space_bits,
                                 .code_ranges = &block_code_ranges,
-                            .enable_superblock = !JitOptOff(JitOpt::Superblock)});
+                            .enable_superblock = !JitOptOff(JitOpt::Superblock),
+                            .enable_wide_byte_copy = shared == nullptr && !JitOptOff(JitOpt::ByteCopy)});
                 Optimization::Optimize(ir_block, conf, polyfill_options);
             } catch (const std::exception& error) {
                 LOG_CRITICAL(Core_ARM, "JIT translate of chained {:#x} (core {}) threw: {}",
@@ -930,6 +955,10 @@ private:
             if (code_dump.Active()) [[unlikely]] {
                 code_dump.Record(ir_block, bdesc.entrypoint, bdesc.size, emitter.last_far_entry,
                                  emitter.last_far_size, true, get_code);
+            }
+            if (LinksToByteCopy(ir_block.terminal)) {
+                CompileByteCopy(next_descriptor);
+                return;
             }
         }
     }

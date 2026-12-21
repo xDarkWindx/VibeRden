@@ -19,6 +19,107 @@
 
 namespace Dynarmic::A64 {
 
+namespace {
+
+/// `ldrb wT, [xS], #step; subs xN, xN, #1; strb wT, [xD], #step; b.ne <the ldrb>`: how the guest's
+/// memmove copies what it cannot align.
+struct ByteCopyLoop {
+    static constexpr u64 instructions = 4;
+    static constexpr u64 wide_bytes = 16;
+
+    Reg value, source, destination, count;
+    bool backward;
+};
+
+std::optional<ByteCopyLoop> MatchByteCopyLoop(u64 pc, const MemoryReadCodeFuncType& memory_read_code) {
+    const auto load = memory_read_code(pc);
+    if (!load) {
+        return std::nullopt;
+    }
+    const bool backward = (*load & 0xFFFF'FC00u) == 0x385F'F400u;
+    if (!backward && (*load & 0xFFFF'FC00u) != 0x3840'1400u) {
+        return std::nullopt;
+    }
+    const auto subtract = memory_read_code(pc + 4);
+    const auto store = memory_read_code(pc + 8);
+    const auto branch = memory_read_code(pc + 12);
+    if (!subtract || !store || branch != std::optional<u32>{0x54FF'FFA1u} ||
+        (*subtract & 0xFFFF'FC00u) != 0xF100'0400u ||
+        (*store & 0xFFFF'FC00u) != (backward ? 0x381F'F400u : 0x3800'1400u)) {
+        return std::nullopt;
+    }
+    const u32 value = *load & 31;
+    const u32 source = (*load >> 5) & 31;
+    const u32 count = *subtract & 31;
+    const u32 destination = (*store >> 5) & 31;
+    // Register 31 is SP or XZR here, and a register with two roles is not a plain copy.
+    if (((*subtract >> 5) & 31) != count || (*store & 31) != value ||
+        value == 31 || source == 31 || count == 31 || destination == 31 ||
+        value == source || value == count || value == destination ||
+        source == count || source == destination || count == destination) {
+        return std::nullopt;
+    }
+    return ByteCopyLoop{Reg(value), Reg(source), Reg(destination), Reg(count), backward};
+}
+
+/// The ordinary location of the loop only picks how to run it: ByteCopyWide while more than 16 bytes
+/// are left and a byte stored is never one of the next 16 loaded, ByteCopyNarrow (the loop as
+/// written) for everything else. ByteCopyNarrow always runs last, so it leaves the flags and the
+/// value register as the guest expects; a halt resumes at the ordinary location.
+void TranslateByteCopyLoop(IR::Block& block, LocationDescriptor descriptor, const ByteCopyLoop& loop,
+                           const MemoryReadCodeFuncType& memory_read_code, TranslationOptions options) {
+    const u64 pc = descriptor.PC();
+    const auto wide = descriptor.SetKind(BlockKind::ByteCopyWide);
+    const auto narrow = descriptor.SetKind(BlockKind::ByteCopyNarrow);
+    options.code_ranges->emplace_back(pc, pc + ByteCopyLoop::instructions * 4);
+    TranslatorVisitor visitor{block, descriptor, std::move(options)};
+    auto& ir = visitor.ir;
+
+    if (descriptor.Kind() == BlockKind::ByteCopyNarrow) {
+        for (u64 i = 0; i + 1 < ByteCopyLoop::instructions; ++i) {
+            const auto decoder = Decode<TranslatorVisitor, bool>(visitor, *memory_read_code(pc + i * 4));
+            ASSERT(decoder && *decoder);
+            ir.current_location = ir.current_location->AdvancePC(4);
+        }
+        block.CycleCount() = ByteCopyLoop::instructions;
+        ir.current_location = descriptor.AdvancePC(ByteCopyLoop::instructions * 4);
+        ir.SetTerm(IR::Term::If{IR::Cond::NE, IR::Term::LinkBlock{narrow}, IR::Term::LinkBlock{*ir.current_location}});
+        block.SetEndLocation(*ir.current_location);
+        return;
+    }
+
+    // Nonzero while more than 16 bytes are left.
+    const auto more_than_wide = [&](const IR::U64& count) -> IR::U64 {
+        return ir.LogicalShiftRight(IR::U64(ir.Sub(count, ir.Imm64(1))), ir.Imm8(4));
+    };
+    const IR::U64 source = visitor.X(64, loop.source);
+    const IR::U64 destination = visitor.X(64, loop.destination);
+    const IR::U64 count = visitor.X(64, loop.count);
+
+    if (descriptor.Kind() == BlockKind::ByteCopyWide) {
+        constexpr u64 bytes = ByteCopyLoop::wide_bytes;
+        const IR::U64 below = ir.Imm64(loop.backward ? u64(0) - (bytes - 1) : 0);
+        const IR::U64 step = ir.Imm64(loop.backward ? u64(0) - bytes : bytes);
+        const auto data = visitor.Mem(ir.Add(source, below), bytes, IR::AccType::NORMAL);
+        visitor.Mem(ir.Add(destination, below), bytes, IR::AccType::NORMAL, data);
+        const IR::U64 left = ir.Sub(count, ir.Imm64(bytes));
+        visitor.X(64, loop.source, ir.Add(source, step));
+        visitor.X(64, loop.destination, ir.Add(destination, step));
+        visitor.X(64, loop.count, left);
+        ir.SetCheckBit(ir.IsZero(more_than_wide(left)));
+        block.CycleCount() = ByteCopyLoop::instructions * bytes;
+    } else {
+        // How far the stores run ahead of the loads, without the tag byte of the addresses.
+        const IR::U64 ahead = loop.backward ? ir.Sub(source, destination) : ir.Sub(destination, source);
+        const IR::U64 apart = ir.LogicalShiftRight(IR::U64(ir.LogicalShiftLeft(ahead, ir.Imm8(8))), ir.Imm8(12));
+        ir.SetCheckBit(ir.IsZero(ir.MinUnsigned(apart, more_than_wide(count))));
+    }
+    ir.SetTerm(IR::Term::CheckBit{IR::Term::LinkBlock{narrow}, IR::Term::LinkBlock{wide}});
+    block.SetEndLocation(descriptor.AdvancePC(ByteCopyLoop::instructions * 4));
+}
+
+}  // namespace
+
 void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFuncType memory_read_code, TranslationOptions options) {
     constexpr std::size_t kMaxBlockInstructions = 72;
     const bool single_step = descriptor.SingleStepping();
@@ -26,6 +127,12 @@ void Translate(IR::Block& block, LocationDescriptor descriptor, MemoryReadCodeFu
     if (code_ranges != nullptr) {
         code_ranges->clear();
     }
+    if (options.enable_wide_byte_copy && !single_step && code_ranges != nullptr) {
+        if (const auto loop = MatchByteCopyLoop(descriptor.PC(), memory_read_code)) {
+            return TranslateByteCopyLoop(block, descriptor, *loop, memory_read_code, std::move(options));
+        }
+    }
+    // Reached by a copy loop only if its code changed since it was linked: an ordinary block then.
     const bool allow_superblock = options.enable_superblock && !single_step &&
                                   code_ranges != nullptr;
     TranslatorVisitor visitor{block, descriptor, std::move(options)};

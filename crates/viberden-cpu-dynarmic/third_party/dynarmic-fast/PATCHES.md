@@ -16,8 +16,11 @@
 - Replaced all `EDEN_JIT_*` / `FRITCHII_JIT_*` `std::getenv` reads in `a64_emit_x64.cpp`,
   `a64_interface.cpp`, `emit_x64_vector_floating_point.cpp`, `fritchii_cheap_barriers.h`, and
   `jit_opt_off.h` with deterministic defaults and C ABI v1 `cpu_jit_off_mask` control
-  (`viberden_dynarmic_opt_bit_by_name` bits `5..=23` for the 19 `JitOpt` passes).
+  (`viberden_dynarmic_opt_bit_by_name` bits `5..=24` for the 20 `JitOpt` passes).
 - Kept `kMaxBlockInstructions = 72` (matching `max_superblock_insns`) with unconditional
   `LinkBlock` termination on cap exit and `enable_cycle_counting` safety on `LinkBlockFast`.
 - Kept `MAX_NUM_CPU_CORES = 256` with 64-byte cache-line-aligned `ExclusiveMonitor::Reservation`
   slots.
+- Added `JitOpt::ByteCopy` (`bytecopy`, `TranslateByteCopyLoop`): a byte-by-byte copy loop, which the
+  guest's `memmove` falls back to for unaligned moves, copies 16 bytes per turn while the result is the
+  same. `LocationDescriptor` gained a `BlockKind` for the blocks that share the loop's PC.

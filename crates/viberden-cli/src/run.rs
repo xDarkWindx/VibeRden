@@ -1601,15 +1601,28 @@ fn image_handle_from_id(image_id: u64) -> Option<ImageHandle> {
 }
 
 /// Maps a [`GuestAccessError`] from [`HostMemoryAccessGuard`] to [`GpuExecError`], preserving
-/// coherence failures as `InvalidSurface("gpu_coherence_fault")` rather than `UnmappedGpuVa`.
+/// coherence failures with direction and [`CoherenceFaultKind`] rather than `UnmappedGpuVa`.
 const fn map_guest_access_error(
     err: GuestAccessError,
     gpu_va: GpuVAddr,
     len: ByteLen,
+    is_write: bool,
 ) -> GpuExecError {
     match err {
-        GuestAccessError::CoherenceFault { .. } => {
-            GpuExecError::InvalidSurface("gpu_coherence_fault")
+        GuestAccessError::CoherenceFault { kind, .. } => {
+            let tag = match (is_write, kind) {
+                (false, CoherenceFaultKind::WriteLogFull) => "gpu_coherence_fault_read_write_log_full",
+                (false, CoherenceFaultKind::UnknownWriter) => "gpu_coherence_fault_read_unknown_writer",
+                (false, CoherenceFaultKind::LedgerError) => "gpu_coherence_fault_read_ledger",
+                (false, CoherenceFaultKind::ReadbackFailed) => "gpu_coherence_fault_read_readback",
+                (false, CoherenceFaultKind::Other) => "gpu_coherence_fault_read_other",
+                (true, CoherenceFaultKind::WriteLogFull) => "gpu_coherence_fault_write_write_log_full",
+                (true, CoherenceFaultKind::UnknownWriter) => "gpu_coherence_fault_write_unknown_writer",
+                (true, CoherenceFaultKind::LedgerError) => "gpu_coherence_fault_write_ledger",
+                (true, CoherenceFaultKind::ReadbackFailed) => "gpu_coherence_fault_write_readback",
+                (true, CoherenceFaultKind::Other) => "gpu_coherence_fault_write_other",
+            };
+            GpuExecError::InvalidSurface(tag)
         }
         GuestAccessError::Unmapped { .. }
         | GuestAccessError::PermissionDenied { .. }
@@ -2428,7 +2441,12 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                 });
             }
             primary.read_bytes_gpu_coherent(guest_va, head).map_err(|err| {
-                map_guest_access_error(err, GpuVAddr::new(cur_gpu_va), ByteLen::new(chunk_u64))
+                map_guest_access_error(
+                    err,
+                    GpuVAddr::new(cur_gpu_va),
+                    ByteLen::new(chunk_u64),
+                    false,
+                )
             })?;
             cur_gpu_va = cur_gpu_va
                 .checked_add(chunk_u64)
@@ -2730,6 +2748,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             err,
                             GpuVAddr::new(cur_gpu_va),
                             ByteLen::new(chunk_u64),
+                            true,
                         )
                     })?;
             }

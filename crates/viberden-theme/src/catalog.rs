@@ -68,7 +68,7 @@ const BUILTIN_OVERLAY_PADRAO_JSON: &str = r##"{
     "anchor": "topLeft",
     "margin": 10,
     "style": {"radius": 10, "padding": 9, "gap": 6, "graph": "#000000", "fps": "#ff0000",
-              "frametime": "#0000ff"},
+              "frametime": "#6ea8ff"},
     "variants": {
       "minimo": {"blocks": ["fps", "frametime"]}
     }

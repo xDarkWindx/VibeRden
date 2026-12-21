@@ -456,7 +456,7 @@ mod tests {
             let mut entry = vec![0u8; 0x20];
             entry[0x08..0x10].copy_from_slice(&(data.len() as u64).to_le_bytes());
             entry[0x10..0x18].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
-            entry[0x1C..0x20].copy_from_slice(&(name.len() as u32).to_le_bytes());
+            entry[0x1C..0x20].copy_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
             entry.extend_from_slice(name.as_bytes());
             entry.resize(entry.len().next_multiple_of(4), 0);
             table.extend_from_slice(&entry);
@@ -465,7 +465,7 @@ mod tests {
         let mut image = vec![0u8; 0x50];
         image[0x38..0x40].copy_from_slice(&0x50u64.to_le_bytes());
         image[0x40..0x48].copy_from_slice(&(table.len() as u64).to_le_bytes());
-        image[0x48..0x50].copy_from_slice(&(0x50 + table.len() as u64).to_le_bytes());
+        image[0x48..0x50].copy_from_slice(&(table.len() as u64).saturating_add(0x50).to_le_bytes());
         image.extend_from_slice(&table);
         image.extend_from_slice(&data);
         image

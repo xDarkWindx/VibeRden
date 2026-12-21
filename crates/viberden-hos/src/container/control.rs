@@ -89,7 +89,7 @@ pub fn read_package_control<R: Read + Seek>(
     };
 
     let mut tickets = Vec::new();
-    for f in files.iter().filter(|f| f.name.ends_with(".tik")) {
+    for f in files.iter().filter(|f| has_extension(&f.name, "tik")) {
         let raw = read_at(&mut reader, f.offset, f.size, MAX_TICKET_BYTES)?;
         // A personalized ticket only matters if the control NCA needs it, which fails below.
         if let Ok(ticket) = parse_common_ticket(&raw) {
@@ -101,7 +101,7 @@ pub fn read_package_control<R: Read + Seek>(
     let min_size = u64::try_from(NCA_HEADER_SIZE).map_err(|_| ContainerError::Overflow)?;
     for f in files
         .iter()
-        .filter(|f| f.name.ends_with(".nca") && f.size >= min_size)
+        .filter(|f| has_extension(&f.name, "nca") && f.size >= min_size)
     {
         let mut raw = [0u8; NCA_HEADER_SIZE];
         reader.seek(SeekFrom::Start(f.offset))?;
@@ -212,9 +212,17 @@ fn romfs_files<R: Read + Seek>(romfs: &mut R) -> Result<Vec<(String, u64, u64)>,
     Ok(files)
 }
 
+fn has_extension(name: &str, extension: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+}
+
 fn read_nacp(nacp: &[u8], out: &mut PackageControl) {
     let found = nacp
-        .chunks_exact(NACP_TITLE_SIZE)
+        .as_chunks::<NACP_TITLE_SIZE>()
+        .0
+        .iter()
         .take(NACP_TITLE_COUNT)
         .find_map(|entry| {
             let name = read_text::<NACP_NAME_SIZE>(entry, 0)?;

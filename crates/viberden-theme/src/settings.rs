@@ -969,7 +969,15 @@ impl GuiSettings {
     }
 }
 
+fn invalid_value(val: &str, key: &str, line: usize) -> SettingsError {
+    SettingsError {
+        line,
+        message: format!("invalid {key} `{val}`"),
+    }
+}
+
 fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<(), SettingsError> {
+    let invalid = || invalid_value(val, key, line);
     match key {
         "ui_theme" => cfg.ui_theme = require_nonempty(val, key, line)?,
         "ui_palette" => cfg.ui_palette = require_nonempty(val, key, line)?,
@@ -980,18 +988,8 @@ fn apply_kv(cfg: &mut GuiSettings, key: &str, val: &str, line: usize) -> Result<
                 message: format!("invalid library_variant `{val}`"),
             })?;
         }
-        "library_sort" => {
-            cfg.library_sort = LibrarySort::parse(val).ok_or_else(|| SettingsError {
-                line,
-                message: format!("invalid library_sort `{val}`"),
-            })?;
-        }
-        "card_size" => {
-            cfg.card_size = CardSize::parse(val).ok_or_else(|| SettingsError {
-                line,
-                message: format!("invalid card_size `{val}`"),
-            })?;
-        }
+        "library_sort" => cfg.library_sort = LibrarySort::parse(val).ok_or_else(invalid)?,
+        "card_size" => cfg.card_size = CardSize::parse(val).ok_or_else(invalid)?,
         "overlay_theme" => cfg.overlay_theme = require_nonempty(val, key, line)?,
         "overlay_palette" => cfg.overlay_palette = require_nonempty(val, key, line)?,
         "show_overlay" => cfg.show_overlay = parse_bool(val, key, line)?,

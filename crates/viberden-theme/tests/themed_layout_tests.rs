@@ -222,6 +222,7 @@ fn settings_page_and_sheet_reach_the_resolved_ui() {
     }
 }
 
+#[expect(clippy::unwrap_used, reason = "a helper of tests, which may fail")]
 fn sheet(text: &str) -> StyleSheet {
     let tokens = BTreeMap::from([("ink".to_owned(), Rgba::new(1, 2, 3, 4))]);
     parse_sheet(text, &tokens).unwrap()

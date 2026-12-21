@@ -157,7 +157,11 @@ mod tests {
             ..PackageIndexEntry::default()
         };
         let index = out_dir.join(PackageIndexEntry::FILE_NAME);
-        fs::write(&index, PackageIndexEntry::format_index(&[other.clone()])).unwrap();
+        fs::write(
+            &index,
+            PackageIndexEntry::format_index(std::slice::from_ref(&other)),
+        )
+        .unwrap();
 
         let args = LibraryScanArgs { keys, out_dir };
         let list = format!("{0}\n\n{0}\n", package.display());

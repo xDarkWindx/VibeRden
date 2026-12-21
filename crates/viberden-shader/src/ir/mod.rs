@@ -1136,6 +1136,9 @@ pub struct IrProgram {
     pub tess_eval: Option<TessEvalInfo>,
     pub compute_local_size: [u32; 3],
     pub y_negate: bool,
+    /// Emits `OpCapability DenormFlushToZero` + `OpExecutionMode %main DenormFlushToZero 32`
+    /// (`SPV_KHR_float_controls`) when every FP32 arithmetic/compare/convert op uses FTZ.
+    pub fp32_denorm_flush: bool,
     pub blocks: Vec<Block>,
     pub locals: Vec<LocalVar>,
     pub resources: ResourceInfo,
@@ -1157,6 +1160,7 @@ impl IrProgram {
             tess_eval: None,
             compute_local_size: [1, 1, 1],
             y_negate: false,
+            fp32_denorm_flush: false,
             blocks: Vec::new(),
             locals: Vec::new(),
             resources: ResourceInfo::default(),

@@ -582,6 +582,8 @@ pub struct Maxwell3dDeviceLimits {
     pub bindless_texture_heap: bool,
     /// Whether Vulkan 1.2 `shaderFloat16` is enabled.
     pub shader_float16: bool,
+    /// Whether Vulkan 1.2 `shaderDenormFlushToZeroFloat32` is supported.
+    pub shader_fp32_denorm_flush: bool,
     /// Host `VkPhysicalDeviceLimits::minTexelGatherOffset` (signed).
     pub min_texel_gather_offset: i32,
     /// Host `VkPhysicalDeviceLimits::maxTexelGatherOffset`.
@@ -751,6 +753,7 @@ impl Maxwell3dDeviceLimits {
             shader_demote_to_helper_invocation: false,
             bindless_texture_heap: false,
             shader_float16: false,
+            shader_fp32_denorm_flush: false,
             min_texel_gather_offset: limits.min_texel_gather_offset,
             max_texel_gather_offset: limits.max_texel_gather_offset,
             framebuffer_color_sample_counts: limits.framebuffer_color_sample_counts.as_raw(),
@@ -813,6 +816,7 @@ impl Maxwell3dDeviceLimits {
             supports_demote_to_helper_invocation: self.shader_demote_to_helper_invocation,
             supports_dual_src_blend: self.dual_src_blend,
             supports_bindless_texture_heap: self.bindless_texture_heap,
+            supports_fp32_denorm_flush: self.shader_fp32_denorm_flush,
             min_storage_buffer_offset_align: self.effective_ssbo_offset_align(),
             subgroup_size: self.subgroup_size,
         }
@@ -843,9 +847,11 @@ impl Maxwell3dDeviceLimits {
         let (h, _) = dev_handles(context)?;
         let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
         let mut subgroup_size_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut vk12_props = vk::PhysicalDeviceVulkan12Properties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut subgroup_props)
-            .push_next(&mut subgroup_size_ctrl);
+            .push_next(&mut subgroup_size_ctrl)
+            .push_next(&mut vk12_props);
         // SAFETY: `h.instance` and `h.physical_device` are live Vulkan 1.3 handles and `props2`
         // points to valid stack-allocated subgroup property structs for the duration of the call.
         unsafe {
@@ -912,6 +918,7 @@ impl Maxwell3dDeviceLimits {
             context.shader_demote_to_helper_invocation_enabled();
         out.bindless_texture_heap = context.bindless_texture_heap_enabled();
         out.shader_float16 = context.shader_float16_enabled();
+        out.shader_fp32_denorm_flush = vk12_props.shader_denorm_flush_to_zero_float32 == vk::TRUE;
         out.min_subgroup_size = Self::effective_min_subgroup_size(
             subgroup_props.subgroup_size,
             subgroup_size_ctrl.min_subgroup_size,

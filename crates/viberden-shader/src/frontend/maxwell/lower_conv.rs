@@ -464,8 +464,16 @@ impl LowerCtx<'_> {
         let ftz = ((raw >> 44) & 1) != 0;
         let sat = ((raw >> 50) & 1) != 0;
         let mut input = self.apply_fp_mods(src, FpMods::from_bits(raw, 49, 45));
+        let passthrough_f32_ftz =
+            ftz && src_size == 2 && dst_size == 2 && matches!(((raw >> 39) & 0x0F) & 0x0B, 0 | 3);
         if ftz {
-            input = self.flush_subnormal_f32(input);
+            input = if passthrough_f32_ftz {
+                // Pass-through F2F.F32.F32.FTZ emits no FP arithmetic instruction, so
+                // DenormFlushToZero execution mode alone would not flush a subnormal bit pattern.
+                self.flush_subnormal_f32_sw(input)
+            } else {
+                self.flush_subnormal_f32(input)
+            };
         }
         let mut res = if src_size == dst_size {
             let rounding_op = ((raw >> 39) & 0x0F) & 0x0B;

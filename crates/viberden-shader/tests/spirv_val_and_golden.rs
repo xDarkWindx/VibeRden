@@ -5429,3 +5429,19 @@ fn maxwell_iset_cc_x_and_isetp_x_validate_with_spirv_val() {
         Err(ShaderError::UnsupportedFeature { .. })
     ));
 }
+
+#[test]
+fn maxwell_hw_fp32_denorm_flush_validates_with_spirv_val() {
+    let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+    let fadd_ftz = (0x5C58u64 << 48) | (1u64 << 44) | (2u64 << 20) | PRED_PT | (1u64 << 8);
+    let stream = build_stream(fs_hdr, &[fadd_ftz, enc_exit()]);
+    let hw_cfg = TranslateConfig {
+        device_caps: DeviceCaps {
+            supports_fp32_denorm_flush: true,
+            ..DeviceCaps::default()
+        },
+        ..TranslateConfig::default()
+    };
+    let res = translate_maxwell_to_spirv(&stream, &hw_cfg).expect("hw fp32 ftz translate");
+    assert_spirv_val_ok("maxwell_hw_fp32_denorm_flush", &res.spirv);
+}

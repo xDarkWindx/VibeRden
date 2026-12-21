@@ -346,6 +346,10 @@ pub struct DeviceCaps {
     /// image/sampler array indexing with update-after-bind and partially bound bindings. Gates
     /// texture handles that are not one constant buffer word.
     pub supports_bindless_texture_heap: bool,
+    /// `VkPhysicalDeviceVulkan12Properties::shaderDenormFlushToZeroFloat32`: enables SPIR-V
+    /// `OpCapability DenormFlushToZero` + `OpExecutionMode %main DenormFlushToZero 32` for
+    /// pure-FTZ FP32 shaders instead of per-instruction software subnormal flush sequences.
+    pub supports_fp32_denorm_flush: bool,
     /// Host `VkPhysicalDeviceLimits::minStorageBufferOffsetAlignment` (power of two in `16..=256` B).
     /// Enters [`ShaderCacheKey`] because Model `(a)` SSBO accesses compute
     /// `sub_offset = low_u32(cbuf_addr) & (align - 1)` directly in the shader (`#239 [B1]`).
@@ -376,6 +380,7 @@ impl Default for DeviceCaps {
             supports_demote_to_helper_invocation: false,
             supports_dual_src_blend: false,
             supports_bindless_texture_heap: false,
+            supports_fp32_denorm_flush: false,
             min_storage_buffer_offset_align: 16,
             subgroup_size: 32,
         }
@@ -459,6 +464,9 @@ impl DeviceCaps {
         }
         if self.supports_bindless_texture_heap {
             bits = bits.wrapping_add(1 << 28);
+        }
+        if self.supports_fp32_denorm_flush {
+            bits = bits.wrapping_add(1 << 29);
         }
         bits
     }
@@ -1571,6 +1579,7 @@ mod tests {
             supports_demote_to_helper_invocation: true,
             supports_dual_src_blend: true,
             supports_bindless_texture_heap: false,
+            supports_fp32_denorm_flush: false,
             min_storage_buffer_offset_align: 64,
             subgroup_size: 64,
         };

@@ -128,6 +128,8 @@ pub(super) struct LowerCtx<'a> {
     pub(super) user_clip_enable: u8,
     pub(super) y_negate: bool,
     pub(super) demote_to_helper_invocation: bool,
+    /// When `true`, hardware `OpExecutionMode %main DenormFlushToZero 32` handles FP32 FTZ.
+    pub(super) hw_fp32_ftz: bool,
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     zero_u32: ValueId,
@@ -169,6 +171,7 @@ impl<'a> LowerCtx<'a> {
             user_clip_enable: 0,
             y_negate: false,
             demote_to_helper_invocation: false,
+            hw_fp32_ftz: false,
             program,
             cur_block: entry,
             zero_u32,
@@ -208,6 +211,7 @@ impl<'a> LowerCtx<'a> {
             user_clip_enable: 0,
             y_negate: false,
             demote_to_helper_invocation: false,
+            hw_fp32_ftz: false,
             program,
             cur_block: entry,
             zero_u32: ValueId(0),
@@ -1071,6 +1075,13 @@ impl<'a> LowerCtx<'a> {
     }
 
     pub(super) fn flush_subnormal_f32(&mut self, val: ValueId) -> ValueId {
+        if self.hw_fp32_ftz {
+            return val;
+        }
+        self.flush_subnormal_f32_sw(val)
+    }
+
+    pub(super) fn flush_subnormal_f32_sw(&mut self, val: ValueId) -> ValueId {
         let raw_bits = self.emit(Some(IrType::U32), Inst::BitcastF32ToU32(val));
         let abs_mask = self.const_u32(0x7FFF_FFFF);
         let abs_bits = self.emit(Some(IrType::U32), Inst::BitAnd(raw_bits, abs_mask));
@@ -1447,6 +1458,80 @@ fn is_block_effectively_terminated(
     program.is_block_terminated_for_discard(bid, demote_to_helper_invocation)
 }
 
+/// Returns `true` when `words` contains at least one FTZ/FMZ FP32 instruction and zero
+/// denorm-preserving (non-FTZ) FP32 arithmetic, comparison, or conversion instructions, so
+/// SPIR-V `OpExecutionMode %main DenormFlushToZero 32` is exact for the entire entry point.
+fn can_use_hw_fp32_ftz(words: &[DecodedWord]) -> bool {
+    let mut has_ftz = false;
+    for &word in words {
+        let Ok(decoded) = decode_instruction(word.offset, word.raw) else {
+            continue;
+        };
+        if decoded.pred.is_always_false() {
+            continue;
+        }
+        let raw = word.raw;
+        let op_ftz = match decoded.opcode {
+            MaxwellOpcode::FaddReg
+            | MaxwellOpcode::FaddCbuf
+            | MaxwellOpcode::FaddImm
+            | MaxwellOpcode::Fswzadd
+            | MaxwellOpcode::FmnmxReg
+            | MaxwellOpcode::FmnmxCbuf
+            | MaxwellOpcode::FmnmxImm => Some(((raw >> 44) & 1) != 0),
+            MaxwellOpcode::Fadd32i
+            | MaxwellOpcode::FsetReg
+            | MaxwellOpcode::FsetCbuf
+            | MaxwellOpcode::FsetImm => Some(((raw >> 55) & 1) != 0),
+            MaxwellOpcode::FmulReg | MaxwellOpcode::FmulCbuf | MaxwellOpcode::FmulImm => {
+                Some(((raw >> 44) & 3) != 0)
+            }
+            MaxwellOpcode::Fmul32i
+            | MaxwellOpcode::FfmaReg
+            | MaxwellOpcode::FfmaCr
+            | MaxwellOpcode::FfmaRc
+            | MaxwellOpcode::FfmaImm
+            | MaxwellOpcode::Ffma32i => Some(((raw >> 53) & 3) != 0),
+            MaxwellOpcode::FsetpReg
+            | MaxwellOpcode::FsetpCbuf
+            | MaxwellOpcode::FsetpImm
+            | MaxwellOpcode::FcmpReg
+            | MaxwellOpcode::FcmpRc
+            | MaxwellOpcode::FcmpCr
+            | MaxwellOpcode::FcmpImm => Some(((raw >> 47) & 1) != 0),
+            MaxwellOpcode::F2iReg | MaxwellOpcode::F2iCbuf if ((raw >> 10) & 3) == 2 => {
+                Some(((raw >> 44) & 1) != 0)
+            }
+            MaxwellOpcode::F2fReg | MaxwellOpcode::F2fCbuf | MaxwellOpcode::F2fImm => {
+                let dst_size = (raw >> 8) & 3;
+                let src_size = (raw >> 10) & 3;
+                if (src_size == 2 || dst_size == 2) && src_size != 3 && dst_size != 3 {
+                    Some(((raw >> 44) & 1) != 0)
+                } else {
+                    None
+                }
+            }
+            MaxwellOpcode::Hset2Reg | MaxwellOpcode::Hset2Cbuf | MaxwellOpcode::Hset2Imm
+                if ((raw >> 28) & 3) == 3 =>
+            {
+                Some(((raw >> 54) & 1) != 0)
+            }
+            MaxwellOpcode::Hsetp2Reg | MaxwellOpcode::Hsetp2Cbuf | MaxwellOpcode::Hsetp2Imm
+                if ((raw >> 28) & 3) == 3 =>
+            {
+                Some(((raw >> 6) & 1) != 0)
+            }
+            _ => None,
+        };
+        match op_ftz {
+            Some(true) => has_ftz = true,
+            Some(false) => return false,
+            None => {}
+        }
+    }
+    has_ftz
+}
+
 pub fn lower_maxwell(
     header: &MaxwellHeader,
     code: &[u8],
@@ -1474,19 +1559,29 @@ pub fn lower_maxwell(
 
     let (code, jump_tables) = split_jump_tables(code);
     let words = decode_bundles(code)?;
+    let hw_fp32_ftz = config.device_caps.supports_fp32_denorm_flush && can_use_hw_fp32_ftz(&words);
     if cfg::needs_general_cfg(&words, config.demote_to_helper_invocation) {
-        let mut out =
-            cfg::lower_maxwell_general_cfg(header, &words, &jump_tables, config, geometry_info)?;
+        let mut out = cfg::lower_maxwell_general_cfg(
+            header,
+            &words,
+            &jump_tables,
+            config,
+            geometry_info,
+            hw_fp32_ftz,
+        )?;
         out.program.tess_control = tess_control_info;
         out.program.tess_eval = tess_eval_info;
         out.program.compute_local_size = config.compute_local_size;
         out.program.y_negate = config.y_negate;
+        out.program.fp32_denorm_flush = hw_fp32_ftz;
         return Ok(out);
     }
     let mut ctx = LowerCtx::new(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.y_negate = config.y_negate;
     ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
+    ctx.hw_fp32_ftz = hw_fp32_ftz;
+    ctx.program.fp32_denorm_flush = hw_fp32_ftz;
     ctx.program.geometry = geometry_info;
     ctx.program.tess_control = tess_control_info;
     ctx.program.tess_eval = tess_eval_info;

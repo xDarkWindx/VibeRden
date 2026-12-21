@@ -19,7 +19,8 @@ use crate::backend::spirv::ops::{
     BUILTIN_SUBGROUP_LT_MASK, BUILTIN_TESS_COORD, BUILTIN_TESS_LEVEL_INNER,
     BUILTIN_TESS_LEVEL_OUTER, BUILTIN_VERTEX_INDEX, BUILTIN_VIEWPORT_INDEX, BUILTIN_WORKGROUP_ID, DEC_ARRAY_STRIDE, DEC_BINDING, DEC_BLOCK,
     DEC_BUILT_IN, DEC_DESCRIPTOR_SET, DEC_FLAT, DEC_INDEX, DEC_LOCATION, DEC_NO_PERSPECTIVE,
-    DEC_NON_UNIFORM, DEC_OFFSET, DEC_PATCH, EXEC_MODE_DEPTH_REPLACING,
+    DEC_NON_UNIFORM, DEC_OFFSET, DEC_PATCH, EXEC_MODE_DENORM_FLUSH_TO_ZERO,
+    EXEC_MODE_DEPTH_REPLACING,
     EXEC_MODE_EARLY_FRAGMENT_TESTS, EXEC_MODE_INPUT_LINES, EXEC_MODE_INPUT_LINES_ADJACENCY,
     EXEC_MODE_INPUT_POINTS, EXEC_MODE_INPUT_TRIANGLES_ADJACENCY, EXEC_MODE_INVOCATIONS,
     EXEC_MODE_ISOLINES, EXEC_MODE_LOCAL_SIZE, EXEC_MODE_ORIGIN_UPPER_LEFT,
@@ -2235,6 +2236,13 @@ fn emit_stage_execution_modes(
         }
         _ => {}
     }
+    if b.ir_program.fp32_denorm_flush {
+        push_op(
+            words,
+            OP_EXECUTION_MODE,
+            &[main_fn_id, EXEC_MODE_DENORM_FLUSH_TO_ZERO, 32],
+        );
+    }
 }
 
 fn assemble_spirv_module(
@@ -2279,6 +2287,15 @@ fn assemble_spirv_module(
             &mut words,
             OP_EXTENSION,
             &encode_literal_string("SPV_EXT_descriptor_indexing"),
+        );
+    }
+    if b.capabilities
+        .contains(SpvCapabilities::DENORM_FLUSH_TO_ZERO)
+    {
+        push_op(
+            &mut words,
+            OP_EXTENSION,
+            &encode_literal_string("SPV_KHR_float_controls"),
         );
     }
 
@@ -2512,6 +2529,9 @@ pub fn emit_spirv_with_config(
     };
 
     let mut b = SpirvBuilder::new(program, config, *caps);
+    if program.fp32_denorm_flush {
+        b.capabilities.enable(SpvCapabilities::DENORM_FLUSH_TO_ZERO);
+    }
     validate_stage_metadata(&mut b, program)?;
     let fixed_ps = if b.stage == ShaderStage::Vertex {
         b.config.fixed_state_point_size
@@ -5045,5 +5065,84 @@ mod tests {
                 .iter()
                 .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0))
         );
+    }
+
+    #[test]
+    fn hw_fp32_denorm_flush_emits_execution_mode_and_elides_sw_ftz() {
+        use crate::backend::spirv::ops::{CAP_DENORM_FLUSH_TO_ZERO, OP_CAPABILITY};
+        use crate::frontend::maxwell::pack_bundles;
+        use crate::header::MaxwellHeader;
+        use crate::translate_maxwell_to_spirv;
+
+        const PT: u64 = 7 << 16;
+        const EXIT: u64 = (0xE300u64 << 48) | PT | 0x0F;
+        // FADD.FTZ R0, R1, R2 (bit 44 = FTZ)
+        let fadd_ftz = (0x5C58u64 << 48) | (1u64 << 44) | (2u64 << 20) | PT | (1u64 << 8);
+        // FADD R0, R1, R2 (non-FTZ)
+        let fadd_preserve = (0x5C58u64 << 48) | (2u64 << 20) | PT | (1u64 << 8);
+
+        let hdr = MaxwellHeader::synthetic_fragment(&[], 0xF, false);
+        let mut pure_ftz_stream = hdr.to_vec();
+        pure_ftz_stream.extend_from_slice(&pack_bundles(&[fadd_ftz, EXIT]));
+        let mut mixed_stream = hdr.to_vec();
+        mixed_stream.extend_from_slice(&pack_bundles(&[fadd_ftz, fadd_preserve, EXIT]));
+
+        let hw_cfg = TranslateConfig {
+            device_caps: DeviceCaps {
+                supports_fp32_denorm_flush: true,
+                ..DeviceCaps::default()
+            },
+            ..TranslateConfig::default()
+        };
+        let sw_cfg = TranslateConfig::default();
+
+        // Pure-FTZ shader with hardware FTZ support emits DenormFlushToZero 32 and drops SW FTZ.
+        let hw_res = translate_maxwell_to_spirv(&pure_ftz_stream, &hw_cfg).unwrap();
+        validate_spirv_structure(&hw_res.spirv).unwrap();
+        let hw_insts = spv_insts(&hw_res.spirv);
+        assert!(hw_insts.iter().any(|&(op, w)| {
+            op == OP_CAPABILITY && w.first() == Some(&CAP_DENORM_FLUSH_TO_ZERO)
+        }));
+        assert!(hw_insts.iter().any(|&(op, w)| {
+            op == OP_EXECUTION_MODE
+                && w.get(1) == Some(&EXEC_MODE_DENORM_FLUSH_TO_ZERO)
+                && w.get(2) == Some(&32)
+        }));
+        assert!(
+            !hw_insts
+                .iter()
+                .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0x0080_0000))
+        );
+
+        // Default caps (no HW FTZ) keeps software FTZ without DenormFlushToZero execution mode.
+        let sw_res = translate_maxwell_to_spirv(&pure_ftz_stream, &sw_cfg).unwrap();
+        validate_spirv_structure(&sw_res.spirv).unwrap();
+        let sw_insts = spv_insts(&sw_res.spirv);
+        assert!(
+            !sw_insts
+                .iter()
+                .any(|&(op, w)| op == OP_EXECUTION_MODE && w.get(1) == Some(&EXEC_MODE_DENORM_FLUSH_TO_ZERO))
+        );
+        assert!(
+            sw_insts
+                .iter()
+                .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0x0080_0000))
+        );
+
+        // Mixed FTZ + non-FTZ shader falls back to per-instruction software FTZ even on HW FTZ GPU.
+        let mixed_res = translate_maxwell_to_spirv(&mixed_stream, &hw_cfg).unwrap();
+        validate_spirv_structure(&mixed_res.spirv).unwrap();
+        let mixed_insts = spv_insts(&mixed_res.spirv);
+        assert!(
+            !mixed_insts
+                .iter()
+                .any(|&(op, w)| op == OP_EXECUTION_MODE && w.get(1) == Some(&EXEC_MODE_DENORM_FLUSH_TO_ZERO))
+        );
+        assert!(
+            mixed_insts
+                .iter()
+                .any(|&(op, w)| op == OP_CONSTANT && w.get(2) == Some(&0x0080_0000))
+        );
+        assert_ne!(hw_res.cache_key, sw_res.cache_key);
     }
 }

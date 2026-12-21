@@ -708,6 +708,7 @@ pub(super) fn lower_maxwell_general_cfg(
     jump_tables: &[u32],
     config: &TranslateConfig,
     geometry_info: Option<crate::ir::GeometryInfo>,
+    hw_fp32_ftz: bool,
 ) -> Result<MaxwellLowerOutput, ShaderError> {
     let offset_to_idx: BTreeMap<u32, usize> = words
         .iter()
@@ -736,14 +737,28 @@ pub(super) fn lower_maxwell_general_cfg(
     };
     let cfg_blocks = discoverer.discover_all()?;
 
-    let first = lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Plain);
+    let first = lower_cfg_blocks(
+        header,
+        &cfg_blocks,
+        config,
+        geometry_info,
+        hw_fp32_ftz,
+        Pass::Plain,
+    );
     match first {
         Ok((out, _)) => return Ok(out),
         Err((err, false)) => return Err(err),
         Err((_, true)) => {}
     }
     // Some pointer or handle comes from another block: learn where registers come from, then retry.
-    let flows = match lower_cfg_blocks(header, &cfg_blocks, config, geometry_info, Pass::Probe) {
+    let flows = match lower_cfg_blocks(
+        header,
+        &cfg_blocks,
+        config,
+        geometry_info,
+        hw_fp32_ftz,
+        Pass::Probe,
+    ) {
         Ok((_, flows)) => flows,
         // Something else in the program is not supported either: that is what to report.
         Err((other, _)) => return Err(other),
@@ -754,6 +769,7 @@ pub(super) fn lower_maxwell_general_cfg(
         &cfg_blocks,
         config,
         geometry_info,
+        hw_fp32_ftz,
         Pass::WithOrigins(&origins),
     )
     .map(|(out, _)| out)
@@ -787,12 +803,15 @@ fn lower_cfg_blocks(
     cfg_blocks: &[CfgBlock],
     config: &TranslateConfig,
     geometry_info: Option<crate::ir::GeometryInfo>,
+    hw_fp32_ftz: bool,
     pass: Pass<'_>,
 ) -> Result<(MaxwellLowerOutput, Vec<BlockFlow>), (ShaderError, bool)> {
     let mut ctx = LowerCtx::new_for_cfg(header, config.ir_visit_budget, config.device_caps);
     ctx.user_clip_enable = config.user_clip_enable;
     ctx.y_negate = config.y_negate;
     ctx.demote_to_helper_invocation = config.demote_to_helper_invocation;
+    ctx.hw_fp32_ftz = hw_fp32_ftz;
+    ctx.program.fp32_denorm_flush = hw_fp32_ftz;
     ctx.program.geometry = geometry_info;
     ctx.probing_origins = matches!(pass, Pass::Probe);
     let entry_block = ctx.cur_block();

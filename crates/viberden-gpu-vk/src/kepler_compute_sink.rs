@@ -4245,6 +4245,9 @@ fn pack_compute_caps_bits(caps: &ShaderDeviceCaps) -> u64 {
     if caps.supports_float16 {
         bits |= 1 << 5;
     }
+    if caps.supports_fp32_denorm_flush {
+        bits |= 1 << 6;
+    }
     bits |= u64::from(caps.min_storage_buffer_offset_align) << 16;
     bits |= u64::from(caps.subgroup_size) << 40;
     bits

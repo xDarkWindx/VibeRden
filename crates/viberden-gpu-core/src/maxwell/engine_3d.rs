@@ -5552,8 +5552,11 @@ impl Maxwell3dEngine {
         let tile_mode = self.regs.read(base.wrapping_add(5));
         let depth_reg = self.regs.read(base.wrapping_add(6));
         let depth = low_u16(depth_reg).max(1);
-        let is_volume =
-            ((tile_mode.wrapping_shr(16) & 1) != 0) || ((depth_reg.wrapping_shr(16) & 1) != 0);
+        let is_pitch_linear = (tile_mode.wrapping_shr(12) & 1) != 0;
+        // Maxwell hardware classifies an RT as 3D volume strictly via
+        // `TILE_MODE.dim_control == DefineDepthSize` on block-linear surfaces
+        // (`Vibeden/src/video_core/texture_cache/image_info.cpp:173`), not `depth_reg` bit 16.
+        let is_volume = !is_pitch_linear && ((tile_mode.wrapping_shr(16) & 1) != 0);
         let layer_stride = self.regs.read(base.wrapping_add(7)).saturating_mul(4);
         let (layout, byte_len) = if !is_volume && depth > 1 && layer_stride > 0 {
             let (layout, slice_len) =
@@ -5604,7 +5607,8 @@ impl Maxwell3dEngine {
         let width = self.regs.read(sz);
         let height = self.regs.read(sz.wrapping_add(1));
         let sz_depth_reg = self.regs.read(sz.wrapping_add(2));
-        let is_volume = (tile_mode.wrapping_shr(16) & 1) != 0;
+        let is_pitch_linear = (tile_mode.wrapping_shr(12) & 1) != 0;
+        let is_volume = !is_pitch_linear && ((tile_mode.wrapping_shr(16) & 1) != 0);
         let array_size_is_one = (sz_depth_reg.wrapping_shr(16) & 1) != 0;
         let depth = if !is_volume && array_size_is_one {
             1

@@ -30087,13 +30087,27 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             return Ok(());
         }
         let color_is_volume = any_color
-            && cmd
-                .rt
-                .is_some_and(|rt| rt.is_volume && rt.depth > 1);
+            && cmd.rt.is_some_and(|rt| {
+                rt.is_volume
+                    && rt.depth > 1
+                    && matches!(
+                        rt.layout,
+                        Maxwell3dSurfaceLayout::BlockLinear {
+                            block_depth_log2, ..
+                        } if block_depth_log2 > 0
+                    )
+            });
         let ds_is_volume = any_ds
-            && cmd
-                .zeta
-                .is_some_and(|z| z.is_volume && z.depth > 1);
+            && cmd.zeta.is_some_and(|z| {
+                z.is_volume
+                    && z.depth > 1
+                    && matches!(
+                        z.layout,
+                        Maxwell3dSurfaceLayout::BlockLinear {
+                            block_depth_log2, ..
+                        } if block_depth_log2 > 0
+                    )
+            });
         if color_is_volume || ds_is_volume {
             if any_color && cmd.rt.is_some_and(|rt| cmd.layer >= rt.depth.max(1)) {
                 cmd.clear_r = false;

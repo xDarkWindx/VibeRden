@@ -5817,6 +5817,20 @@ mod tests {
     }
 
     #[test]
+    fn only_an_ipc_request_lends_the_core_until_the_loan_ends() {
+        let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
+        let (_, waiter) = spawn_pinned_thread(&mut k, main_t, 50, 1);
+        let (_, sender) = spawn_pinned_thread(&mut k, main_t, 30, 1);
+        assert!(!k.lend_core_during_request(u16::from(SvcId::GetSystemTick.as_u8()), sender));
+        assert_eq!(k.scheduler().running_thread(1), Some(sender));
+
+        assert!(k.lend_core_during_request(u16::from(SvcId::SendSyncRequest.as_u8()), sender));
+        assert_eq!(k.scheduler().running_thread(1), Some(waiter));
+        k.end_core_loan();
+        assert_eq!(k.scheduler().running_thread(1), Some(sender));
+    }
+
+    #[test]
     fn transitive_mutex_priority_inheritance_boosts_preempts_and_restores() {
         let (mut k, main_t) = make_kernel(PlatformFacts::SWITCH1, DramLayout::Gb4);
 

@@ -784,13 +784,86 @@ impl FileSystemProxy {
     }
 }
 
+const SYSTEM_DATA_ID_MII_MODEL: u64 = 0x0100_0000_0000_0802;
 const SYSTEM_DATA_ID_NG_WORD_1: u64 = 0x0100_0000_0000_0806;
+const SYSTEM_DATA_ID_SYSTEM_VERSION: u64 = 0x0100_0000_0000_0809;
 const SYSTEM_DATA_ID_NG_WORD_2: u64 = 0x0100_0000_0000_0823;
 
-/// Synthesizes built-in Horizon OS system data archives required by `nn::ngc::ProfanityFilter`
-/// (`NgWord1` / `NgWord2`) as valid read-only RomFS level-3 [`VirtualStorage`] images.
+/// Synthesizes built-in Horizon OS system data archives (`MiiModel`, `NgWord1`, `SystemVersion`,
+/// `NgWord2`) as valid read-only `RomFS` level-3 [`VirtualStorage`] images
+/// (`Vibeden/src/core/file_sys/system_archive/`).
 fn synthesize_builtin_system_data_archive(data_id: u64) -> Option<Arc<dyn VirtualStorage>> {
     match data_id {
+        SYSTEM_DATA_ID_MII_MODEL => {
+            static MII_MODEL: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
+            MII_MODEL
+                .get_or_init(|| {
+                    const NFTR_STANDARD: [u8; 0x10] = [
+                        b'N', b'F', b'T', b'R', 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00,
+                    ];
+                    const NFSR_STANDARD: [u8; 0x10] = [
+                        b'N', b'F', b'S', b'R', 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00,
+                    ];
+                    let entries = vec![
+                        RomFsEntry {
+                            path: String::from("NXTextureLowLinear.dat"),
+                            data: NFTR_STANDARD.to_vec(),
+                        },
+                        RomFsEntry {
+                            path: String::from("NXTextureLowSRGB.dat"),
+                            data: NFTR_STANDARD.to_vec(),
+                        },
+                        RomFsEntry {
+                            path: String::from("NXTextureMidLinear.dat"),
+                            data: NFTR_STANDARD.to_vec(),
+                        },
+                        RomFsEntry {
+                            path: String::from("NXTextureMidSRGB.dat"),
+                            data: NFTR_STANDARD.to_vec(),
+                        },
+                        RomFsEntry {
+                            path: String::from("ShapeHigh.dat"),
+                            data: NFSR_STANDARD.to_vec(),
+                        },
+                        RomFsEntry {
+                            path: String::from("ShapeMid.dat"),
+                            data: NFSR_STANDARD.to_vec(),
+                        },
+                    ];
+                    let image = build_romfs_image(&entries).ok()?;
+                    let storage: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(image));
+                    Some(storage)
+                })
+                .clone()
+        }
+        SYSTEM_DATA_ID_SYSTEM_VERSION => {
+            static SYSTEM_VERSION: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
+            SYSTEM_VERSION
+                .get_or_init(|| {
+                    let mut hdr = [0u8; 0x100];
+                    let set_slice = |buf: &mut [u8; 0x100], off: usize, src: &[u8]| {
+                        if let Some(end) = off.checked_add(src.len())
+                            && let Some(dst) = buf.get_mut(off..end)
+                        {
+                            dst.copy_from_slice(src);
+                        }
+                    };
+                    set_slice(&mut hdr, 0, &[19, 0, 1, 0, 19, 0, 0, 0]);
+                    set_slice(&mut hdr, 0x08, b"NX");
+                    set_slice(&mut hdr, 0x68, b"19.0.1");
+                    set_slice(&mut hdr, 0x80, b"NintendoSDK Firmware for NX 19.0.1-1.0");
+                    let entries = vec![RomFsEntry {
+                        path: String::from("file"),
+                        data: hdr.to_vec(),
+                    }];
+                    let image = build_romfs_image(&entries).ok()?;
+                    let storage: Arc<dyn VirtualStorage> = Arc::new(MemoryStorage::new(image));
+                    Some(storage)
+                })
+                .clone()
+        }
         SYSTEM_DATA_ID_NG_WORD_1 => {
             static NG_WORD_1: OnceLock<Option<Arc<dyn VirtualStorage>>> = OnceLock::new();
             NG_WORD_1
@@ -4709,8 +4782,14 @@ mod tests {
             .result,
             ResultCode::FS_PATH_NOT_FOUND
         );
-        // Built-in NgWord1 (0x0100000000000806) and NgWord2 (0x0100000000000823) synthesize valid RomFS storages.
-        for data_id in [0x0100_0000_0000_0806_u64, 0x0100_0000_0000_0823_u64] {
+        // Built-in MiiModel (0802), NgWord1 (0806), SystemVersion (0809), and NgWord2 (0823)
+        // synthesize valid RomFS storages.
+        for data_id in [
+            0x0100_0000_0000_0802_u64,
+            0x0100_0000_0000_0806_u64,
+            0x0100_0000_0000_0809_u64,
+            0x0100_0000_0000_0823_u64,
+        ] {
             let mut raw_ng = [0u8; 16];
             raw_ng[0] = 3; // BuiltInSystem
             raw_ng[8..16].copy_from_slice(&data_id.to_le_bytes());

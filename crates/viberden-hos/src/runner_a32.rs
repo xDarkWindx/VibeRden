@@ -23,6 +23,7 @@ use crate::runner::{
     GuestRunnerEnv, IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig,
     RunnerError, RunnerQuantumProgress, StepClock, StopReason,
 };
+use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::{KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc_a32};
 use crate::svc_table::apply_pending_writeback_a32;
@@ -151,6 +152,8 @@ where
     next_core_cursor: u8,
     /// The last SVC of this turn was a yield: the next turn goes to the next core.
     yielded_turn: bool,
+    /// Thread that borrows its core while the owner's IPC request is served.
+    core_borrower: Option<KernelObjectHandle>,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
     clock: StepClock,
@@ -221,6 +224,7 @@ where
             active_thread: None,
             next_core_cursor: 0,
             yielded_turn: false,
+            core_borrower: None,
             time_shmem_paddr: None,
             diagnostics: None,
             clock: StepClock::default(),
@@ -497,7 +501,11 @@ where
                 if ts.remaining_quantum == 0 {
                     ts.remaining_quantum = self.config.quantum_ticks;
                 }
-                ts.remaining_quantum
+                if self.core_borrower == Some(thread_handle) {
+                    ts.remaining_quantum.min(CORE_LOAN_TICKS)
+                } else {
+                    ts.remaining_quantum
+                }
             };
             let (use_step, budget) = if let Some(limit) = max_steps {
                 let steps_left = limit.saturating_sub(total_steps);
@@ -547,6 +555,10 @@ where
                 return Ok(self.build_report(stop, total_steps));
             }
 
+            if self.core_borrower == Some(thread_handle) {
+                self.core_borrower = None;
+                self.kernel.end_core_loan();
+            }
             self.update_core_cursor(selected_core, thread_handle);
 
             // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
@@ -857,6 +869,11 @@ where
             SvcOutcome::Continue => {}
         }
 
+        if self.core_borrower.is_none() && self.kernel.lend_core_during_request(imm, caller) {
+            self.core_borrower =
+                caller_core.and_then(|core| self.kernel.scheduler().running_thread(core));
+        }
+
         let current_state = self
             .kernel
             .objects()
@@ -1049,6 +1066,7 @@ mod tests {
         ram: BTreeMap<u64, u8>,
         ticks_remaining: u64,
         last_budget: u64,
+        budgets: Vec<u64>,
         ticks_executed: u64,
         cntpct: u64,
         pending_icache: IcacheDrain,
@@ -1061,6 +1079,7 @@ mod tests {
                 ram: BTreeMap::new(),
                 ticks_remaining: 0,
                 last_budget: 0,
+                budgets: Vec::new(),
                 ticks_executed: 0,
                 cntpct: 0,
                 pending_icache: IcacheDrain::None,
@@ -1236,6 +1255,7 @@ mod tests {
         fn set_ticks_remaining(&mut self, ticks: u64) {
             self.ticks_remaining = ticks;
             self.last_budget = ticks;
+            self.budgets.push(ticks);
             self.ticks_executed = 0;
         }
 
@@ -2277,6 +2297,69 @@ mod tests {
         let _ = mc.run_until_stop(2).unwrap();
         assert_eq!(mc.active_thread, Some(h2));
         assert_eq!(mc.next_core_cursor, 0);
+    }
+
+    #[test]
+    fn ipc_request_lends_the_core_for_a_bounded_turn() {
+        let request = u16::from(SvcId::SendSyncRequest.as_u8());
+        let exit = u16::from(SvcId::ExitProcess.as_u8());
+        let (mut m, sender) = make_machine(
+            vec![],
+            RunnerConfig {
+                quantum_ticks: 1_000_000,
+                max_run_overshoot_guard: 0,
+                ..RunnerConfig::default()
+            },
+        );
+        let entry = GuestVAddr::new(CODE_BASE.get() + 0x400);
+        let stack_top = GuestVAddr::new(STACK_TOP.get() - 0x4000);
+        let tls_va = GuestVAddr::new(m.threads[&sender].tls_va.get() + 0x200);
+        let create = m.kernel.dispatch_svc(
+            sender,
+            SvcRequest::CreateThread(ThreadCreateParams {
+                entry,
+                arg: 0,
+                stack_top,
+                tls_addr: tls_va,
+                priority: 59,
+                ideal_core: 0,
+                affinity_mask: 0,
+            }),
+            None,
+        );
+        let SvcPayload::Handle(guest_handle) = create.payload else {
+            panic!("waiter create");
+        };
+        let handle = guest_handle.raw();
+        let waiter = m
+            .kernel
+            .handle_table()
+            .resolve_without_pseudo(handle)
+            .unwrap();
+        let _ = m
+            .kernel
+            .dispatch_svc(sender, SvcRequest::StartThread { handle }, None);
+        m.threads.insert(
+            waiter,
+            ThreadExecStateA32 {
+                ctx: build_initial_cpu_context_a32(entry, 0, stack_top, tls_va),
+                tls_va,
+                pending_writeback: PendingSvcWriteback::None,
+                remaining_quantum: 0,
+            },
+        );
+
+        // One script for all threads: the waiter runs between two turns of the sender.
+        m.core.actions = VecDeque::from(vec![
+            ScriptedAction::simple(1, HaltReason::Svc { imm: request }),
+            ScriptedAction::simple(1, HaltReason::TicksExhausted),
+            ScriptedAction::simple(1, HaltReason::Svc { imm: exit }),
+        ]);
+        let report = m.run_until_stop(1_000_000_000).unwrap();
+        assert_eq!(report.stop_reason, StopReason::ProcessExited);
+        assert_eq!(m.env.budgets, [1_000_000, CORE_LOAN_TICKS, 999_999]);
+        assert_eq!(m.active_thread, Some(sender));
+        assert_eq!(m.threads[&waiter].remaining_quantum, 999_999);
     }
 
     #[test]

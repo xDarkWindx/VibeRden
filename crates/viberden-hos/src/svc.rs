@@ -1190,6 +1190,30 @@ impl KernelState {
         &mut self.scheduler
     }
 
+    /// Lends the core of `caller` to a waiting thread when SVC `imm` was an IPC request.
+    ///
+    /// Returns `true` when another thread took the core. The runner then gives it at most
+    /// [`CORE_LOAN_TICKS`](crate::scheduler::CORE_LOAN_TICKS) and calls [`Self::end_core_loan`].
+    pub(crate) fn lend_core_during_request(
+        &mut self,
+        imm: u16,
+        caller: KernelObjectHandle,
+    ) -> bool {
+        const REQUESTS: [SvcId; 2] = [
+            SvcId::SendSyncRequest,
+            SvcId::SendSyncRequestWithUserBuffer,
+        ];
+        REQUESTS.iter().any(|id| u16::from(id.as_u8()) == imm)
+            && self
+                .scheduler
+                .lend_core_during_request(&mut self.objects, caller)
+    }
+
+    /// Gives a lent core back to the thread that priority order puts there.
+    pub(crate) fn end_core_loan(&mut self) {
+        self.scheduler.reschedule(&mut self.objects);
+    }
+
     /// Returns the 256-entry SVC call histogram (`svc_counts[imm]`).
     #[must_use]
     pub const fn svc_counts(&self) -> &[u64; 256] {

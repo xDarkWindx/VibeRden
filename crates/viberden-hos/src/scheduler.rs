@@ -24,6 +24,9 @@ const SYSTEM_CORE_PREEMPTION_PRIORITY: u8 = 63;
 /// Preemption rotations per second.
 pub(crate) const PREEMPTION_ROTATIONS_PER_SECOND: u64 = 100;
 
+/// Longest run, in quantum ticks, of a thread that borrows a core during an IPC request.
+pub(crate) const CORE_LOAN_TICKS: u64 = 10_000;
+
 /// Horizon `svcSleepThread(0)`: yield to an equal-or-higher priority thread on the same core.
 const YIELD_WITHOUT_CORE_MIGRATION: i64 = 0;
 /// Horizon `svcSleepThread(-1)`: yield allowing migration across cores in `affinity_mask`.
@@ -1032,6 +1035,42 @@ impl KernelScheduler {
         }
     }
 
+    /// Lets the best ready thread borrow the core of `handle`, which has just sent an IPC request.
+    ///
+    /// The console blocks the sender until the service answers, so a thread of lower priority on
+    /// the same core runs meanwhile. Requests are answered at once here; without this, a guest
+    /// thread that waits for a state its busier neighbour only holds between requests never sees
+    /// it. The sender stays first in line: the caller ends the loan with [`Self::reschedule`]
+    /// after at most [`CORE_LOAN_TICKS`]. Returns `false`, at no cost, when nobody waits for the core.
+    pub(crate) fn lend_core_during_request(
+        &mut self,
+        objects: &mut KernelObjectStore,
+        handle: KernelObjectHandle,
+    ) -> bool {
+        if self.ready_queue.is_empty() {
+            return false;
+        }
+        let Some(core) = get_thread(objects, handle)
+            .ok()
+            .and_then(|t| t.current_core)
+        else {
+            return false;
+        };
+        let Some(next) = self
+            .pick_best_ready_for_core(objects, core, false)
+            .and_then(|pos| self.ready_queue.remove(pos))
+        else {
+            return false;
+        };
+        if let Ok(sender) = get_thread_mut(objects, handle) {
+            sender.state = ThreadState::Runnable;
+            sender.current_core = None;
+        }
+        self.ready_queue.push_front(handle);
+        self.assign_running(objects, core, next);
+        true
+    }
+
     fn yield_without_core_migration(
         &mut self,
         objects: &mut KernelObjectStore,
@@ -1384,6 +1423,56 @@ mod tests {
                 .ideal_core,
             4
         );
+    }
+
+    #[test]
+    fn core_loan_goes_to_the_best_waiting_thread_and_keeps_the_sender_first_in_line() {
+        let mut objects: KernelObjectStore =
+            SlotMap::with_max_slots(DEFAULT_MAX_KERNEL_OBJECTS).unwrap();
+        let mut sched = KernelScheduler::new(PlatformFacts::SWITCH1);
+        let mut start = |sched: &mut KernelScheduler, priority: u8, core: i32| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, core, 1 << core))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let sender = start(&mut sched, 44, 0);
+        let other_core = start(&mut sched, 44, 1);
+        // Waits only for core 1, so the loan of core 0 is not for it.
+        let _waits_elsewhere = start(&mut sched, 44, 1);
+        assert!(!sched.lend_core_during_request(&mut objects, sender));
+        assert_eq!(sched.running_thread(0), Some(sender));
+
+        let mut start = |sched: &mut KernelScheduler, priority: u8| {
+            let handle = sched
+                .create_thread(&mut objects, make_params(priority, 0, 1))
+                .unwrap();
+            sched.start_thread(&mut objects, handle).unwrap();
+            handle
+        };
+        let lowest = start(&mut sched, 59);
+        let equal = start(&mut sched, 44);
+        assert!(!sched.lend_core_during_request(&mut objects, lowest));
+
+        assert!(sched.lend_core_during_request(&mut objects, sender));
+        assert_eq!(sched.running_thread(0), Some(equal));
+        assert_eq!(sched.running_thread(1), Some(other_core));
+        let sent = objects.get(sender).unwrap().as_thread().unwrap();
+        assert_eq!(
+            (sent.state, sent.current_core),
+            (ThreadState::Runnable, None)
+        );
+
+        // The borrower blocks: the sender comes back before the threads that already waited.
+        sched
+            .sleep_thread(&mut objects, equal, 1_000_000, 0, PlatformFacts::SWITCH1)
+            .unwrap();
+        assert_eq!(sched.running_thread(0), Some(sender));
+        assert!(sched.lend_core_during_request(&mut objects, sender));
+        assert_eq!(sched.running_thread(0), Some(lowest));
+        sched.reschedule(&mut objects);
+        assert_eq!(sched.running_thread(0), Some(sender));
     }
 
     #[test]

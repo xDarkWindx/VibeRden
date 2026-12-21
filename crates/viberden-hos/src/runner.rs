@@ -29,6 +29,7 @@ use crate::kernel_objects::{KObject, ThreadState};
 use crate::page_table::{PageTableError, ZeroedPhysicalReceipt};
 use crate::published_table::MappingChangeBatch;
 use crate::result::ResultCode;
+use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::{BreakEvent, KernelState, SvcId};
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
 
@@ -415,6 +416,8 @@ where
     next_core_cursor: u8,
     /// The last SVC of this turn was a yield: the next turn goes to the next core.
     yielded_turn: bool,
+    /// Thread that borrows its core while the owner's IPC request is served.
+    core_borrower: Option<KernelObjectHandle>,
     tls_allocator: TlsSlotAllocator,
     time_shmem_paddr: Option<GuestPAddr>,
     diagnostics: Option<Arc<GuestDiagnostics>>,
@@ -489,6 +492,7 @@ where
             active_thread: None,
             next_core_cursor: 0,
             yielded_turn: false,
+            core_borrower: None,
             tls_allocator,
             time_shmem_paddr: None,
             diagnostics: None,
@@ -829,7 +833,11 @@ where
                 if ts.remaining_quantum == 0 {
                     ts.remaining_quantum = self.config.quantum_ticks;
                 }
-                ts.remaining_quantum
+                if self.core_borrower == Some(next_handle) {
+                    ts.remaining_quantum.min(CORE_LOAN_TICKS)
+                } else {
+                    ts.remaining_quantum
+                }
             };
             let (use_step, initial_budget) = if let Some(limit) = max_steps {
                 let steps_left = limit.saturating_sub(total_steps);
@@ -881,6 +889,10 @@ where
                 return Ok(self.build_report(stop_reason, total_steps));
             }
 
+            if self.core_borrower == Some(next_handle) {
+                self.core_borrower = None;
+                self.kernel.end_core_loan();
+            }
             self.update_core_cursor(selected_core, next_handle);
 
             // Post-check `max_steps` ONLY after dispatching the already-produced `HaltReason`.
@@ -1221,6 +1233,11 @@ where
                 }
             }
             SvcOutcome::Continue => {}
+        }
+
+        if self.core_borrower.is_none() && self.kernel.lend_core_during_request(imm, caller) {
+            self.core_borrower =
+                caller_core.and_then(|core| self.kernel.scheduler().running_thread(core));
         }
 
         let current_state = self
@@ -2382,6 +2399,49 @@ mod tests {
         let report = machine.run_until_stop(1_000).unwrap();
         assert_eq!(report.stop_reason, StopReason::ProcessExited);
         assert_eq!(machine.thread_state(worker_h).unwrap().ctx.x[10], 1);
+    }
+
+    /// The console blocks the sender of an IPC request, so its core runs whoever waits for it.
+    #[test]
+    fn ipc_request_lends_the_core_to_a_lower_priority_thread_and_takes_it_back() {
+        let sender_pc = GuestVAddr::new(HOS_ASLR_START_39);
+        let waiter_pc = GuestVAddr::new(HOS_ASLR_START_39 + 0x100);
+        let request = op_svc(u16::from(SvcId::SendSyncRequest.as_u8()));
+        let exit = op_svc(u16::from(SvcId::ExitProcess.as_u8()));
+        let run = |sender: &[u32], waiter: &[u32]| {
+            let mut env = MockRunnerEnv::new();
+            env.load_code(sender_pc, sender);
+            env.load_code(waiter_pc, waiter);
+            let (mut machine, sender_h) = build_machine(
+                sender_pc,
+                env,
+                RunnerConfig {
+                    quantum_ticks: 1_000_000,
+                    ticks_per_step: 1,
+                    ..RunnerConfig::default()
+                },
+            );
+            let waiter_ctx = CpuContext {
+                pc: waiter_pc,
+                sp: 0x3000_0000,
+                tpidrro_el0: 0x4000_0200,
+                ..CpuContext::default()
+            };
+            let (waiter_h, _) = spawn_extra_thread(&mut machine, waiter_pc, 59, 0, waiter_ctx);
+            let report = machine.run_until_stop(100_000).unwrap();
+            assert_eq!(report.stop_reason, StopReason::ProcessExited);
+            [sender_h, waiter_h].map(|h| machine.thread_state(h).unwrap().ctx.x[10])
+        };
+
+        // The sender polls with requests until the waiter, which it outranks, does something.
+        let [_, waiter_steps] = run(&[request, OP_B_BACK1], &[OP_ADD_X10_1, exit]);
+        assert_eq!(waiter_steps, 1);
+
+        // A waiter that never stops gives the core back after the loan, and only then.
+        let [sender_steps, waiter_steps] =
+            run(&[request, OP_ADD_X10_1, exit], &[OP_ADD_X10_1, OP_B_BACK1]);
+        assert_eq!(sender_steps, 1);
+        assert_eq!(waiter_steps, crate::scheduler::CORE_LOAN_TICKS / 2);
     }
 
     /// Regression `#50 [B]`: all 3 `max_steps = 1` edge cases in BOTH `run` and `step` modes.

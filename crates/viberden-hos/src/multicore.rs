@@ -35,6 +35,7 @@ use crate::runner::{
     IcacheDrain, MappingPublisher, PendingSvcWriteback, RunReport, RunnerConfig, RunnerError,
     RunnerQuantumProgress, StopReason, ThreadExecState, build_live_a64_thread_context,
 };
+use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
 use crate::SvcId;
@@ -789,6 +790,8 @@ fn run_core_worker<C, E, P, I, H>(
 {
     let core_idx = usize::from(core_id);
     let mut loaded_thread: Option<KernelObjectHandle> = None;
+    // This core runs a thread that only borrows it while the owner's IPC request is served.
+    let mut core_is_lent = false;
 
     loop {
         let (run_handle, budget, tick_now) = {
@@ -970,7 +973,11 @@ fn run_core_worker<C, E, P, I, H>(
                 // Consume any stale BREAK_LOOP raised before this lock acquisition — every
                 // scheduler/icache/checkpoint condition that raised it was handled above.
                 let _ = core.take_interrupt(InterruptMask::BREAK_LOOP);
-                let budget = st.config.quantum_ticks;
+                let budget = if core_is_lent {
+                    st.config.quantum_ticks.min(CORE_LOAN_TICKS)
+                } else {
+                    st.config.quantum_ticks
+                };
                 let tick_now = clock.now_ticks();
                 break (next_handle, budget, tick_now);
             }
@@ -1005,7 +1012,15 @@ fn run_core_worker<C, E, P, I, H>(
         }
 
         match halt {
-            HaltReason::TicksExhausted | HaltReason::StepComplete => {}
+            HaltReason::TicksExhausted | HaltReason::StepComplete => {
+                if std::mem::take(&mut core_is_lent) {
+                    let before = st.snapshot_running_cores();
+                    st.kernel.end_core_loan();
+                    if st.notify_changed_cores(&before, Some(core_idx), interrupts) {
+                        sched_cv.notify_all();
+                    }
+                }
+            }
             HaltReason::Interrupt(active) => {
                 if active.contains(InterruptMask::STOP) {
                     if let Some(prev) = loaded_thread.take() {
@@ -1213,6 +1228,12 @@ fn run_core_worker<C, E, P, I, H>(
                         }
                     }
                     SvcOutcome::Continue => {}
+                }
+
+                if std::mem::take(&mut core_is_lent) {
+                    st.kernel.end_core_loan();
+                } else {
+                    core_is_lent = st.kernel.lend_core_during_request(imm, run_handle);
                 }
 
                 let current_state = st

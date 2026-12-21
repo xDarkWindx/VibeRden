@@ -482,7 +482,8 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b = extract_half_source(insn, if insn.form() == 1 { 1 } else { 2 })?;
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b = extract_half_source(insn, b_which)?;
         let saturate = insn.bits(77, 1) != 0;
         let to_float = insn.bits(78, 1) != 0;
         if to_float {
@@ -511,7 +512,8 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b = extract_half_source(insn, 1)?;
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b = extract_half_source(insn, b_which)?;
         let saturate = insn.bits(77, 1) != 0;
         let (lo_a, hi_a) = self.eval_half_lanes(a, insn.offset)?;
         let (lo_b, hi_b) = self.eval_half_lanes(b, insn.offset)?;
@@ -537,39 +539,80 @@ impl AmpereLowerCtx<'_> {
         let c = extract_half_source(insn, 2)?;
         let saturate = insn.bits(77, 1) != 0;
         let relu = insn.bits(79, 1) != 0;
-        let negate_hi_b = insn.bits(86, 1) != 0;
+        let h0_nh1 = insn.bits(86, 1) != 0;
         let (lo_a, hi_a) = self.eval_half_lanes(a, insn.offset)?;
-        let (lo_b, mut hi_b) = self.eval_half_lanes(b, insn.offset)?;
-        if negate_hi_b {
-            hi_b = self.emit(Some(IrType::F32), Inst::FNeg(hi_b));
-        }
+        let (raw_lo_b, raw_hi_b) = self.eval_half_lanes(b, insn.offset)?;
+        let (lo_b, hi_b) = if h0_nh1 {
+            // Ampere H0_NH1 (bit 86) swaps the two FP16 halves of B and negates the new low half:
+            // `(lo, hi) -> (-hi, lo)` (commutes with uniform abs/negate applied to both lanes).
+            (
+                self.emit(Some(IrType::F32), Inst::FNeg(raw_hi_b)),
+                raw_lo_b,
+            )
+        } else {
+            (raw_lo_b, raw_hi_b)
+        };
         let (lo_c, hi_c) = self.eval_half_lanes(c, insn.offset)?;
         let mut lo = self.emit(Some(IrType::F32), Inst::FFma(lo_a, lo_b, lo_c));
         let mut hi = self.emit(Some(IrType::F32), Inst::FFma(hi_a, hi_b, hi_c));
         if relu {
-            let zero = self.const_f32(0.0f32.to_bits());
-            let clamp_relu = |ctx: &mut Self, v: ValueId| -> ValueId {
-                let is_neg = ctx.emit(
-                    Some(IrType::U1),
-                    Inst::CmpF32 {
-                        op: CmpOp::Lt,
-                        ordered: true,
-                        lhs: v,
-                        rhs: zero,
-                    },
-                );
-                ctx.emit(
-                    Some(IrType::F32),
-                    Inst::Select {
-                        cond: is_neg,
-                        if_true: zero,
-                        if_false: v,
-                        ty: IrType::F32,
-                    },
-                )
-            };
-            lo = clamp_relu(self, lo);
-            hi = clamp_relu(self, hi);
+            // Ampere trailing predicate `bits[90:87]` gates `.RELU` per-thread:
+            // `7` (`PT`) always clamps, `15` (`!PT`) skips clamping (preserving negative values
+            // and `-0.0`), and `P0..P6` / `!P0..P6` selects between clamped and raw FMA output.
+            let relu_pred_raw = insn.bits(87, 4);
+            if relu_pred_raw != 15 {
+                let zero = self.const_f32(0.0f32.to_bits());
+                let clamp_relu = |ctx: &mut Self, v: ValueId| -> ValueId {
+                    // Ordered `v <= +0.0` turns negative lanes and `-0.0` into `+0.0` while
+                    // preserving `+Inf` and NaN unchanged.
+                    let is_le_zero = ctx.emit(
+                        Some(IrType::U1),
+                        Inst::CmpF32 {
+                            op: CmpOp::Le,
+                            ordered: true,
+                            lhs: v,
+                            rhs: zero,
+                        },
+                    );
+                    ctx.emit(
+                        Some(IrType::F32),
+                        Inst::Select {
+                            cond: is_le_zero,
+                            if_true: zero,
+                            if_false: v,
+                            ty: IrType::F32,
+                        },
+                    )
+                };
+                let lo_clamped = clamp_relu(self, lo);
+                let hi_clamped = clamp_relu(self, hi);
+                if relu_pred_raw == 7 {
+                    lo = lo_clamped;
+                    hi = hi_clamped;
+                } else {
+                    let pred_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
+                    let pred_neg = insn.bits(90, 1) != 0;
+                    let apply_relu = self.read_pred(pred_idx, pred_neg);
+                    lo = self.emit(
+                        Some(IrType::F32),
+                        Inst::Select {
+                            cond: apply_relu,
+                            if_true: lo_clamped,
+                            if_false: lo,
+                            ty: IrType::F32,
+                        },
+                    );
+                    hi = self.emit(
+                        Some(IrType::F32),
+                        Inst::Select {
+                            cond: apply_relu,
+                            if_true: hi_clamped,
+                            if_false: hi,
+                            ty: IrType::F32,
+                        },
+                    );
+                }
+            }
         }
         if saturate {
             lo = self.saturate_f32(lo);
@@ -587,7 +630,8 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b = extract_half_source(insn, 1)?;
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b = extract_half_source(insn, b_which)?;
         let pred_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
         let pred_neg = insn.bits(90, 1) != 0;
         let select_min = self.read_pred(pred_idx, pred_neg);
@@ -619,7 +663,8 @@ impl AmpereLowerCtx<'_> {
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
         let a = extract_half_source(insn, 0)?;
-        let b = extract_half_source(insn, 1)?;
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b = extract_half_source(insn, b_which)?;
         let set_op = insn.bits(69, 2);
         let horizontal = insn.bits(71, 1) != 0;
         let compare = insn.bits(76, 4);
@@ -632,17 +677,18 @@ impl AmpereLowerCtx<'_> {
         let accum = self.read_pred(accum_idx, accum_neg);
         let cmp_lo = self.emit_fp_compare(lo_a, lo_b, compare);
         let cmp_hi = self.emit_fp_compare(hi_a, hi_b, compare);
-        let res_lo = self.combine_predicates(cmp_lo, accum, set_op, insn.offset)?;
-        let res_hi = self.combine_predicates(cmp_hi, accum, set_op, insn.offset)?;
-        if horizontal {
-            let both = self.emit(Some(IrType::U1), Inst::LogicalAnd(res_lo, res_hi));
+        // Horizontal H_AND and its complement precede the accumulator combine (matching Maxwell).
+        let (lhs, rhs) = if horizontal {
+            let both = self.emit(Some(IrType::U1), Inst::LogicalAnd(cmp_lo, cmp_hi));
             let not_both = self.emit(Some(IrType::U1), Inst::LogicalNot(both));
-            self.write_pred(dest_a, both, guard);
-            self.write_pred(dest_b, not_both, guard);
+            (both, not_both)
         } else {
-            self.write_pred(dest_a, res_lo, guard);
-            self.write_pred(dest_b, res_hi, guard);
-        }
+            (cmp_lo, cmp_hi)
+        };
+        let res_a = self.combine_predicates(lhs, accum, set_op, insn.offset)?;
+        let res_b = self.combine_predicates(rhs, accum, set_op, insn.offset)?;
+        self.write_pred(dest_a, res_a, guard);
+        self.write_pred(dest_b, res_b, guard);
         Ok(())
     }
 
@@ -696,5 +742,144 @@ impl AmpereLowerCtx<'_> {
         let packed = self.emit(Some(IrType::U32), Inst::BitOr(lo_u16, hi_shifted));
         self.write_u32(dst, packed, guard);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::contract::TranslateConfig;
+    use crate::frontend::ampere::decode::pack_instructions;
+    use crate::frontend::ampere::lower::lower_ampere;
+    use crate::header::MaxwellHeader;
+    use crate::ir::{CmpOp, Inst, IrProgram, IrType};
+
+    const EXIT: [u32; 4] = [0x0000_794D, 0, 0x0000_0000, 0];
+
+    fn lower_compute(insns: &[[u32; 4]]) -> IrProgram {
+        let mut all = insns.to_vec();
+        all.push(EXIT);
+        let bytes = pack_instructions(&all);
+        let hdr = MaxwellHeader::parse(&MaxwellHeader::synthetic_fragment(&[], 0xF, false))
+            .expect("synthetic fragment header");
+        lower_ampere(&hdr, &bytes, &TranslateConfig::default())
+            .expect("Ampere lowering should succeed")
+            .program
+    }
+
+    fn all_insts(prog: &IrProgram) -> Vec<(crate::ir::ValueId, Inst)> {
+        prog.blocks
+            .iter()
+            .flat_map(|b| b.insts.iter().map(|n| (n.id, n.inst.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn hfma2_h0_nh1_swaps_b_lanes_and_negates_new_low_half() {
+        // HFMA2.H0_NH1 R4, R1, R2, R3 (op12=0x231, PT guard = 7<<12, bit 86 = word2 bit 22).
+        let w0 = 0x231 | (7 << 12) | (4 << 16) | (1 << 24);
+        let w1 = 2u32; // src B = R2
+        let w2 = 3u32 | (1u32 << (86 - 64)); // src C = R3, H0_NH1 = 1
+        let prog = lower_compute(&[[w0, w1, w2, 0]]);
+        let insts = all_insts(&prog);
+
+        // Locate the two FFma instructions: lo uses FNeg(hi_b) and hi uses raw lo_b.
+        let ffmas: Vec<(crate::ir::ValueId, crate::ir::ValueId, crate::ir::ValueId)> = insts
+            .iter()
+            .filter_map(|(_, inst)| match *inst {
+                Inst::FFma(a, b, c) => Some((a, b, c)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ffmas.len(), 2);
+
+        let find_inst = |id: crate::ir::ValueId| -> &Inst {
+            &insts
+                .iter()
+                .find(|(vid, _)| *vid == id)
+                .expect("value id exists")
+                .1
+        };
+        // Low-lane B input must be FNeg(UnpackHalf2x16 { high: true }).
+        let Inst::FNeg(neg_src) = *find_inst(ffmas[0].1) else {
+            panic!("expected FNeg on low-lane B input for H0_NH1");
+        };
+        assert!(matches!(
+            *find_inst(neg_src),
+            Inst::UnpackHalf2x16 { high: true, .. }
+        ));
+        // High-lane B input must be the original low half (UnpackHalf2x16 { high: false }).
+        assert!(matches!(
+            *find_inst(ffmas[1].1),
+            Inst::UnpackHalf2x16 { high: false, .. }
+        ));
+    }
+
+    #[test]
+    fn hfma2_relu_honors_trailing_predicate_pt_not_pt_and_p0() {
+        // Base HFMA2.RELU R4, R1, R2, R3 (bit 79 = word2 bit 15).
+        let base_w0 = 0x231 | (7 << 12) | (4 << 16) | (1 << 24);
+        let base_w1 = 2u32;
+        let base_w2 = 3u32 | (1u32 << (79 - 64));
+
+        // 1) bits[90:87] = 15 (!PT): ReLU must NOT clamp.
+        let prog_skip = lower_compute(&[[base_w0, base_w1, base_w2 | (15u32 << (87 - 64)), 0]]);
+        let skip_cmps = all_insts(&prog_skip)
+            .iter()
+            .filter(|(_, i)| matches!(i, Inst::CmpF32 { op: CmpOp::Le, .. }))
+            .count();
+        assert_eq!(skip_cmps, 0, "!PT must disable HFMA2.RELU clamping");
+
+        // 2) bits[90:87] = 7 (PT): ReLU clamps both lanes with 2 Selects (no conditional outer Select).
+        let prog_pt = lower_compute(&[[base_w0, base_w1, base_w2 | (7u32 << (87 - 64)), 0]]);
+        let pt_selects = all_insts(&prog_pt)
+            .iter()
+            .filter(|(_, i)| matches!(i, Inst::Select { ty: IrType::F32, .. }))
+            .count();
+        assert_eq!(pt_selects, 2, "PT must emit only the 2 lane ReLU selects");
+
+        // 3) bits[90:87] = 0 (P0): ReLU emits 2 clamp selects + 2 predicate-gated selects = 4.
+        let prog_p0 = lower_compute(&[[base_w0, base_w1, base_w2, 0]]);
+        let p0_selects = all_insts(&prog_p0)
+            .iter()
+            .filter(|(_, i)| matches!(i, Inst::Select { ty: IrType::F32, .. }))
+            .count();
+        assert_eq!(
+            p0_selects, 4,
+            "P0 must emit 2 ReLU clamp selects plus 2 predicate-gated selects"
+        );
+    }
+
+    #[test]
+    fn hsetp2_imm_reads_immediate_operand_and_horizontal_combines_after_not() {
+        // HSETP2.GT.AND P0, P1, R1, imm32(0x3C00_3C00), P2 (op12=0x434 form=2, horizontal bit 71 = 1).
+        let w0 = 0x434 | (7 << 12) | (1 << 24);
+        let imm_bits = 0x3C00_3C00u32;
+        // set_op = 0 (AND) at bits 69..70, horizontal = 1 at bit 71, compare = 4 (GT) at bits 76..79,
+        // dest_a = P0 (81..83), dest_b = P1 (84..86), accum = P2 (87..89).
+        let w2 = (1u32 << (71 - 64))
+            | (4u32 << (76 - 64))
+            | (1u32 << (84 - 64))
+            | (2u32 << (87 - 64));
+        let prog = lower_compute(&[[w0, imm_bits, w2, 0]]);
+        let insts = all_insts(&prog);
+
+        assert!(
+            insts
+                .iter()
+                .any(|(_, i)| matches!(i, Inst::ConstU32(v) if *v == imm_bits)),
+            "0x434 HSETP2 must unpack its 32-bit immediate operand"
+        );
+        // With horizontal=1, LogicalNot must happen BEFORE the final LogicalAnd with accum P2.
+        let not_pos = insts
+            .iter()
+            .position(|(_, i)| matches!(i, Inst::LogicalNot(_)))
+            .expect("horizontal HSETP2 must emit LogicalNot");
+        let and_after_not = insts[not_pos + 1..]
+            .iter()
+            .any(|(_, i)| matches!(i, Inst::LogicalAnd(_, _)));
+        assert!(
+            and_after_not,
+            "horizontal HSETP2 must apply accumulator combine after LogicalNot"
+        );
     }
 }

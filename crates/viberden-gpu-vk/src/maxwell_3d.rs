@@ -7292,7 +7292,7 @@ pub(crate) struct ResidentGraphicsStorageImageReq {
 
 /// Draw request for [`Maxwell3dVkSession::execute_resident_draw`].
 pub(crate) struct ResidentDrawRequest<'a> {
-    pub(crate) rts: &'a [ResidentRtAttachmentReq],
+    pub(crate) rts: &'a [Option<ResidentRtAttachmentReq>],
     pub(crate) zeta: Option<&'a ResidentZetaAttachmentReq>,
     /// Render area `(width, height)` used when both `rts` and `zeta` are absent (targetless draws).
     pub(crate) fallback_render_extent: (u32, u32),
@@ -17050,7 +17050,7 @@ impl Maxwell3dVkSession {
 
         // Protect all RTs, ZETA, and bound resident textures from LRU eviction during this draw (`[D3]`).
         let protected_handles = &mut scratch.protected_handles;
-        for rt in req.rts {
+        for rt in req.rts.iter().flatten() {
             if let Some(h) = rt
                 .handle
                 .or_else(|| self.resident_surfaces.handle_for_key(&rt.key))
@@ -17131,7 +17131,12 @@ impl Maxwell3dVkSession {
         // Ensure all RT and ZETA resident entries exist and upload initial data for misses.
         let rt_handles = &mut scratch.rt_handles;
         let rt_upload_bufs = &mut scratch.rt_upload_bufs;
-        for rt in req.rts {
+        for opt_rt in req.rts {
+            let Some(rt) = opt_rt else {
+                rt_handles.push(None);
+                rt_upload_bufs.push(None);
+                continue;
+            };
             let h = if rt.initial_pixels.is_none()
                 && let Some(cand_h) = rt.handle
                 && let Some(entry) = self.resident_surfaces.get_mut_by_handle(cand_h)
@@ -17500,7 +17505,7 @@ impl Maxwell3dVkSession {
         } else {
             let mut render_w = u32::MAX;
             let mut render_h = u32::MAX;
-            for rt in req.rts {
+            for rt in req.rts.iter().flatten() {
                 render_w = render_w.min(rt.key.width);
                 render_h = render_h.min(rt.key.height);
             }
@@ -17527,16 +17532,24 @@ impl Maxwell3dVkSession {
                 target_formats_stack[0] = (t0.rt_format, t0.supports_blend);
                 &target_formats_stack[..1]
             } else if req.rts.len() <= MAX_COLOR_ATTACHMENTS {
-                for (i, rt) in req.rts.iter().enumerate() {
-                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                    target_formats_stack[i] = (rt.rt_format, supports_blend);
+                for (i, opt_rt) in req.rts.iter().enumerate() {
+                    if let Some(rt) = opt_rt {
+                        let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                        target_formats_stack[i] = (rt.rt_format, supports_blend);
+                    } else {
+                        target_formats_stack[i] = (MaxwellRtFormat::A8B8G8R8Unorm, true);
+                    }
                 }
                 &target_formats_stack[..req.rts.len()]
             } else {
                 target_formats_heap = Vec::with_capacity(req.rts.len());
-                for rt in req.rts {
-                    let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                    target_formats_heap.push((rt.rt_format, supports_blend));
+                for opt_rt in req.rts {
+                    if let Some(rt) = opt_rt {
+                        let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
+                        target_formats_heap.push((rt.rt_format, supports_blend));
+                    } else {
+                        target_formats_heap.push((MaxwellRtFormat::A8B8G8R8Unorm, true));
+                    }
                 }
                 &target_formats_heap
             };
@@ -18199,12 +18212,16 @@ impl Maxwell3dVkSession {
                 {
                     let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
                     let mut ok = true;
-                    for (i, rt) in req.rts.iter().enumerate() {
-                        if let Some(h) = rt_handles.get(i).copied().flatten() {
-                            rts_arr[i] = Some((h, rt.vk_format));
+                    for (i, opt_rt) in req.rts.iter().enumerate() {
+                        if let Some(rt) = opt_rt {
+                            if let Some(h) = rt_handles.get(i).copied().flatten() {
+                                rts_arr[i] = Some((h, rt.vk_format));
+                            } else {
+                                ok = false;
+                                break;
+                            }
                         } else {
-                            ok = false;
-                            break;
+                            rts_arr[i] = None;
                         }
                     }
                     ok.then(|| ActivePassFastKey {
@@ -18226,11 +18243,13 @@ impl Maxwell3dVkSession {
                         Lay::COLOR_ATTACHMENT_OPTIMAL
                     };
                     let rts_ready = fk.rts[..usize::from(fk.rt_count)].iter().all(|slot| {
-                        slot.is_some_and(|(h, _)| {
-                            self.resident_surfaces
-                                .get_by_handle(h)
-                                .is_some_and(|e| e.current_layout == rt_layout)
-                        })
+                        match slot {
+                            None => true,
+                            Some((h, _)) => self
+                                .resident_surfaces
+                                .get_by_handle(*h)
+                                .is_some_and(|e| e.current_layout == rt_layout),
+                        }
                     });
                     let zeta_ready = match fk.zeta {
                         Some((zh, zw)) => {
@@ -18268,7 +18287,17 @@ impl Maxwell3dVkSession {
                 let mut render_w = u32::MAX;
                 let mut render_h = u32::MAX;
                 let mut all_layouts_ready = true;
-                for (i, rt) in req.rts.iter().enumerate() {
+                for (i, opt_rt) in req.rts.iter().enumerate() {
+                    let Some(rt) = opt_rt else {
+                        if color_att_count < MAX_COLOR_ATTACHMENTS {
+                            color_view_keys[color_att_count] =
+                                (vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
+                            color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
+                                .image_view(vk::ImageView::null());
+                            color_att_count += 1;
+                        }
+                        continue;
+                    };
                     render_w = render_w.min(rt.key.width);
                     render_h = render_h.min(rt.key.height);
                     let h = rt_handles[i].ok_or_else(finished_err)?;
@@ -18662,7 +18691,10 @@ impl Maxwell3dVkSession {
         for (key, img) in pending_textures {
             self.insert_resident_texture(key, img, &mut transient.retired_textures);
         }
-        for (i, rt) in req.rts.iter().enumerate() {
+        for (i, opt_rt) in req.rts.iter().enumerate() {
+            let Some(rt) = opt_rt else {
+                continue;
+            };
             if let Some(h) = rt_handles.get(i).copied().flatten() {
                 self.apply_coherence_with_rollback_by_handle(
                     h,

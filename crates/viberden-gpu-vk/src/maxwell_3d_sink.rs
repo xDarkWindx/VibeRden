@@ -9078,7 +9078,7 @@ struct LastDrawPreambleCache {
 /// Immutable resident RT + ZETA attachment requirements shared across consecutive draws hitting
 /// [`RtZetaMemo`], avoiding per-draw `ResidentSurfaceKey` and `empty_page_stamps()` `Arc` clones.
 struct CachedRtZetaReqs {
-    rts: Vec<ResidentRtAttachmentReq>,
+    rts: Vec<Option<ResidentRtAttachmentReq>>,
     zeta: Option<ResidentZetaAttachmentReq>,
 }
 
@@ -9088,7 +9088,7 @@ struct WorkerResidentDrawReq {
     heap: Option<BindlessHeapFetch>,
     cached_preamble: Option<Arc<CachedDrawPreamblePayload>>,
     cached_rt_zeta: Option<Arc<CachedRtZetaReqs>>,
-    rts: Vec<ResidentRtAttachmentReq>,
+    rts: Vec<Option<ResidentRtAttachmentReq>>,
     zeta: Option<ResidentZetaAttachmentReq>,
     resident_textures: Vec<ResidentTexBinding>,
     normal_tex_banks: [Option<Arc<[DecodedTexture2d]>>; 2],
@@ -10205,7 +10205,7 @@ impl WorkerState {
             map_worker_storage_images(&req.storage_images)
         };
         let kind = make_draw_kind(&req.kind, req.instance_count, req.first_instance);
-        let req_rts: &[ResidentRtAttachmentReq] = req
+        let req_rts: &[Option<ResidentRtAttachmentReq>] = req
             .cached_rt_zeta
             .as_deref()
             .map_or(req.rts.as_slice(), |c| c.rts.as_slice());
@@ -11338,7 +11338,7 @@ pub struct VkMaxwell3dSink {
     scratch_cbuf_ids: Vec<u64>,
     scratch_resident_ubos: Vec<(ShaderStage, u32, u64, u64, usize)>,
     scratch_blend_states: Vec<BlendState>,
-    scratch_resident_rts: Vec<ResidentRtAttachmentReq>,
+    scratch_resident_rts: Vec<Option<ResidentRtAttachmentReq>>,
     scratch_resident_textures: Vec<ResidentTexBinding>,
     scratch_normal_textures: Vec<DecodedTexture2d>,
     scratch_vertex_layout: Maxwell3dVertexLayout,
@@ -11356,9 +11356,9 @@ pub struct VkMaxwell3dSink {
     scratch_compute_dirty_rw_targets: Vec<(u64, u64, u64, u64)>,
     scratch_compute_newly_dirty_ssbos: Vec<(u64, Arc<[(u64, u64)]>)>,
     scratch_worker_ssbos: Vec<(ShaderStage, u32, WorkerSsboSlice)>,
-    scratch_ctx_rts: Vec<Maxwell3dRenderTarget>,
+    scratch_ctx_rts: Vec<Option<Maxwell3dRenderTarget>>,
     scratch_ctx_formats: Vec<MaxwellRtFormat>,
-    scratch_rt_keys: Vec<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat)>,
+    scratch_rt_keys: Vec<Option<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat)>>,
     scratch_active_write_ranges: Vec<(u64, u64)>,
     scratch_res_tex_bindings: Vec<(ResidentTexBinding, bool)>,
     scratch_res_tex_ranges: Vec<viberden_gpu_core::GpuVAddrRange>,
@@ -24258,11 +24258,12 @@ fn fetch_stage_graphics_storage_images_resident(
 }
 
 #[cfg(test)]
+#[cfg(test)]
 fn check_cross_class_storage_image_aliases(
     storage_img_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     ssbo_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     textures_2d: &[DecodedTexture2d],
-    rts: &[Maxwell3dRenderTarget],
+    rts: &[Option<Maxwell3dRenderTarget>],
     active_zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     bus: &dyn GpuMemoryBus,
     alias_rejects: &mut u64,
@@ -24289,7 +24290,7 @@ fn check_cross_class_storage_image_aliases_with_extra_tex(
     ssbo_ranges: &[(viberden_gpu_core::GpuVAddrRange, bool)],
     textures_2d: &[DecodedTexture2d],
     extra_tex_ranges: &[viberden_gpu_core::GpuVAddrRange],
-    rts: &[Maxwell3dRenderTarget],
+    rts: &[Option<Maxwell3dRenderTarget>],
     active_zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
     bus: &dyn GpuMemoryBus,
     alias_rejects: &mut u64,
@@ -24313,7 +24314,7 @@ fn check_cross_class_storage_image_aliases_with_extra_tex(
     for &r in extra_tex_ranges {
         other_ranges.push((r, false));
     }
-    for rt in rts {
+    for rt in rts.iter().flatten() {
         other_ranges.push((rt.range, true));
     }
     if let Some(z) = active_zeta {
@@ -25382,7 +25383,7 @@ fn resolve_worker_draw_kind(
 
 #[derive(Debug, PartialEq, Eq)]
 struct ValidatedDrawContext {
-    rts: Vec<Maxwell3dRenderTarget>,
+    rts: Vec<Option<Maxwell3dRenderTarget>>,
     formats: Vec<MaxwellRtFormat>,
     pixel_width: u32,
     height: u32,
@@ -25411,7 +25412,7 @@ fn validate_draw_preconditions(
 fn validate_draw_preconditions_into(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
-    mut rts: Vec<Maxwell3dRenderTarget>,
+    mut rts: Vec<Option<Maxwell3dRenderTarget>>,
     mut formats: Vec<MaxwellRtFormat>,
     mut alias_cache: Option<(&mut Vec<RtAliasValidKey>, &mut PhysRangeCache)>,
 ) -> Result<ValidatedDrawContext, GpuExecError> {
@@ -25460,15 +25461,21 @@ fn validate_draw_preconditions_into(
         &[]
     };
     for opt_rt in color_slots {
-        let rt = opt_rt.ok_or(GpuExecError::InvalidSurface("maxwell3d_draw_missing_rt"))?;
-        let (w, raw_format) = rt_pixel_width_and_format(&rt)?;
-        let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
-        target_dims = Some(match target_dims {
-            None => (w, rt.height),
-            Some((w0, h0)) => (w0.min(w), h0.min(rt.height)),
-        });
-        rts.push(rt);
-        formats.push(format);
+        if let Some(rt) = *opt_rt {
+            let (w, raw_format) = rt_pixel_width_and_format(&rt)?;
+            let format = raw_format.effective_with_framebuffer_srgb(cmd.framebuffer_srgb);
+            target_dims = Some(match target_dims {
+                None => (w, rt.height),
+                Some((w0, h0)) => (w0.min(w), h0.min(rt.height)),
+            });
+            rts.push(Some(rt));
+            formats.push(format);
+        } else {
+            // Hardware ignores disabled/null RT slots inside RT_CONTROL; Vulkan dynamic rendering
+            // binds VK_NULL_HANDLE with an empty color write mask at the same slot index.
+            rts.push(None);
+            formats.push(map_maxwell_rt_format(DEPTH_ONLY_COLOR_FORMAT)?);
+        }
     }
     if !has_color {
         let dims = if let Some(zeta) = cmd.zeta {
@@ -25509,7 +25516,8 @@ fn validate_draw_preconditions_into(
     // Check pairwise physical aliasing among active RTs and ZETA. When mapping epochs are
     // available, memoize validated `(rt_ranges, zeta_range)` tuples (8-entry LRU) and resolve
     // each unique range at most once through `PhysRangeCache` on a miss.
-    let need_alias_check = rts.len() > 1 || (!rts.is_empty() && zeta_checked.is_some());
+    let active_rt_count = rts.iter().flatten().count();
+    let need_alias_check = active_rt_count > 1 || (active_rt_count > 0 && zeta_checked.is_some());
     if need_alias_check {
         let mut cache_hit = false;
         let cache_key = if let Some((ref mut cache, _)) = alias_cache
@@ -25517,8 +25525,8 @@ fn validate_draw_preconditions_into(
             && let (Some(gmmu_gen), host_epoch) = effective_mapping_epochs(bus)
         {
             let mut rt_ranges = [None; MAX_COLOR_ATTACHMENTS];
-            for (dst, rt) in rt_ranges.iter_mut().zip(rts.iter()) {
-                *dst = Some(rt.range);
+            for (dst, opt_rt) in rt_ranges.iter_mut().zip(rts.iter()) {
+                *dst = opt_rt.map(|rt| rt.range);
             }
             let key = RtAliasValidKey {
                 gmmu_gen,
@@ -25540,8 +25548,8 @@ fn validate_draw_preconditions_into(
         };
         if !cache_hit {
             if let Some((ref mut cache, ref mut phys_cache)) = alias_cache {
-                let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(rts.len());
-                for rt in &rts {
+                let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(active_rt_count);
+                for rt in rts.iter().flatten() {
                     let phys = phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
                     for prev_phys in &rt_phys {
                         if ranges_overlap(prev_phys, &phys) {
@@ -25565,15 +25573,18 @@ fn validate_draw_preconditions_into(
                     }
                 }
             } else {
-                for (i, rt) in rts.iter().enumerate() {
-                    for prev in rts.get(..i).unwrap_or(&[]) {
+                for (i, opt_rt) in rts.iter().enumerate() {
+                    let Some(rt) = opt_rt else {
+                        continue;
+                    };
+                    for prev in rts.get(..i).unwrap_or(&[]).iter().flatten() {
                         if gpu_ranges_alias(prev.range, rt.range, bus)? {
                             return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
                         }
                     }
                 }
                 if let Some(z) = zeta_checked {
-                    for rt in &rts {
+                    for rt in rts.iter().flatten() {
                         if gpu_ranges_alias(rt.range, z.range, bus)? {
                             return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
                         }
@@ -25660,7 +25671,7 @@ fn map_draw_blend_states_into(
 type RtPixelReadback = (Vec<Option<Vec<u8>>>, Vec<Vec<u8>>, Vec<Option<Vec<u8>>>);
 
 fn read_all_rt_pixels(
-    rts: &[Maxwell3dRenderTarget],
+    rts: &[Option<Maxwell3dRenderTarget>],
     fb_w: u32,
     fb_h: u32,
     turing_gob_swap: bool,
@@ -25670,7 +25681,18 @@ fn read_all_rt_pixels(
     let mut full_rt_pixels = Vec::with_capacity(rts.len());
     let mut cropped_rt_pixels = Vec::with_capacity(rts.len());
     let mut swizzled_rt_pixels = Vec::with_capacity(rts.len());
-    for rt in rts {
+    for opt_rt in rts {
+        let Some(rt) = opt_rt else {
+            let dummy_len = usize::try_from(fb_w)
+                .ok()
+                .and_then(|w| w.checked_mul(usize::try_from(fb_h).ok()?))
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(GpuExecError::InvalidSurface("maxwell3d_rt_size_overflow"))?;
+            full_rt_pixels.push(None);
+            swizzled_rt_pixels.push(None);
+            cropped_rt_pixels.push(vec![0u8; dummy_len]);
+            continue;
+        };
         let (full, swizzled) =
             read_rt_pixels_with_swizzled_inner(rt, bus, Some(scratch), turing_gob_swap)?;
         swizzled_rt_pixels.push(swizzled);
@@ -26658,10 +26680,7 @@ impl VkMaxwell3dSink {
                     && m.depth_format == (if need_ds { Some(depth_format) } else { None })
                     && m.zeta_writes == zeta_writes
                     && m.formats[..m.fmt_len] == ctx.formats[..]
-                    && m.rts[..m.rt_len]
-                        .iter()
-                        .zip(ctx.rts.iter())
-                        .all(|(a, b)| *a == Some(*b))
+                    && m.rts[..m.rt_len] == ctx.rts[..]
             })
         {
             if pos > 0 {
@@ -26672,11 +26691,15 @@ impl VkMaxwell3dSink {
             active_write_ranges.extend_from_slice(&m.active_write_ranges);
             cached_rt_zeta_hit = Some((Arc::clone(&m.cached_reqs), m.hit_count, m.zeta));
         } else {
-            for (rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
-                let (key, footprint) =
-                    build_rt_resident_key(rt, fmt, &mut self.phys_range_cache, bus)?;
-                active_write_ranges.extend_from_slice(&key.phys_ranges);
-                rt_keys.push((key, footprint, *rt, fmt));
+            for (opt_rt, fmt) in ctx.rts.iter().zip(ctx.formats.iter().copied()) {
+                if let Some(rt) = opt_rt {
+                    let (key, footprint) =
+                        build_rt_resident_key(rt, fmt, &mut self.phys_range_cache, bus)?;
+                    active_write_ranges.extend_from_slice(&key.phys_ranges);
+                    rt_keys.push(Some((key, footprint, *rt, fmt)));
+                } else {
+                    rt_keys.push(None);
+                }
             }
             zeta_key_info = if need_ds {
                 let zeta = cmd
@@ -26699,6 +26722,7 @@ impl VkMaxwell3dSink {
             };
             let mut target_keys: Vec<(&ResidentSurfaceKey, bool)> = rt_keys
                 .iter()
+                .flatten()
                 .map(|(k, _, _, _)| (k, false))
                 .collect();
             if let Some((ref zk, _, _)) = zeta_key_info {
@@ -28579,7 +28603,7 @@ impl VkMaxwell3dSink {
                 }
             }
             non_ssbo_ranges.extend(resident_tex_ranges.iter().copied());
-            non_ssbo_ranges.extend(ctx.rts.iter().map(|rt| rt.range));
+            non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
             if let Some(z) = active_zeta_target {
                 non_ssbo_ranges.push(z.range);
             }
@@ -28746,7 +28770,7 @@ impl VkMaxwell3dSink {
         };
         let mut resident_rts = std::mem::take(&mut self.scratch_resident_rts);
         resident_rts.clear();
-        let mut all_rt_dirty_handles: Option<Vec<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat, ImageHandle)>> =
+        let mut all_rt_dirty_handles: Option<Vec<Option<(ResidentSurfaceKey, u64, Maxwell3dRenderTarget, MaxwellRtFormat, ImageHandle)>>> =
             (!is_verify && cached_rt_zeta_hit.is_none() && cur_gmmu_for_memo.is_some() && cur_mirror_for_memo != 0)
                 .then(|| Vec::with_capacity(rt_keys.len()));
         let mut memo_zeta_entry: Option<(ResidentSurfaceKey, u64, viberden_gpu_core::Maxwell3dZetaTarget, ImageHandle)> = None;
@@ -28757,7 +28781,24 @@ impl VkMaxwell3dSink {
                 self.resident_rt_hits.fetch_add(hit_count, Ordering::Relaxed);
                 (Some(cached_reqs), None, true)
             } else {
-            for (key, footprint, rt, fmt) in &rt_keys {
+            for opt_rt_key in &rt_keys {
+                let Some((key, footprint, rt, fmt)) = opt_rt_key else {
+                    if let Some(ref mut v) = all_rt_dirty_handles {
+                        v.push(None);
+                    }
+                    if is_verify {
+                        let dummy_len = usize::try_from(ctx.pixel_width)
+                            .ok()
+                            .and_then(|w| w.checked_mul(usize::try_from(ctx.height).ok()?))
+                            .and_then(|px| px.checked_mul(4))
+                            .ok_or(GpuExecError::InvalidSurface(
+                                "maxwell3d_rt_size_overflow",
+                            ))?;
+                        verify_pre_rt_pixels.push(vec![0u8; dummy_len]);
+                    }
+                    resident_rts.push(None);
+                    continue;
+                };
                 let (is_hit, is_dirty, snap_handle) = {
                     let snap = lookup_snap(&self.cached_snap_by_key, key);
                     let dirty = snap.is_some_and(|s| s.dirty_on_gpu);
@@ -28779,7 +28820,7 @@ impl VkMaxwell3dSink {
                 };
                 if is_dirty && let Some(h) = snap_handle {
                     if let Some(ref mut v) = all_rt_dirty_handles {
-                        v.push((key.clone(), *footprint, *rt, *fmt, h));
+                        v.push(Some((key.clone(), *footprint, *rt, *fmt, h)));
                     }
                 } else {
                     all_rt_dirty_handles = None;
@@ -28814,7 +28855,7 @@ impl VkMaxwell3dSink {
                 } else {
                     bus.region_write_epoch_for_gpu_range(rt.address, ByteLen::new(*footprint))
                 };
-                resident_rts.push(ResidentRtAttachmentReq {
+                resident_rts.push(Some(ResidentRtAttachmentReq {
                     handle: snap_handle,
                     key: key.clone(),
                     rt_format: *fmt,
@@ -28826,7 +28867,7 @@ impl VkMaxwell3dSink {
                     },
                     region_write_epoch,
                     page_stamps: Arc::from(page_stamps),
-                });
+                }));
             }
 
             let z_req = if let Some((ref key, footprint, zeta)) = zeta_key_info {
@@ -28916,26 +28957,32 @@ impl VkMaxwell3dSink {
                 && (!need_ds || memo_zeta_entry.is_some())
             {
                 let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
-                for (i, &rt) in ctx.rts.iter().enumerate() {
-                    rts_arr[i] = Some(rt);
+                for (i, &opt_rt) in ctx.rts.iter().enumerate() {
+                    rts_arr[i] = opt_rt;
                 }
                 let mut fmts_arr = [MaxwellRtFormat::A8B8G8R8Unorm; MAX_COLOR_ATTACHMENTS];
                 fmts_arr[..ctx.formats.len()].copy_from_slice(&ctx.formats);
                 let mut memo_rts = Vec::with_capacity(rt_entries.len());
-                for (key, _fp, rt, fmt, h) in &rt_entries {
-                    memo_rts.push(ResidentRtAttachmentReq {
-                        handle: Some(*h),
-                        key: key.clone(),
-                        rt_format: *fmt,
-                        vk_format: map_rt_format_to_vk(*fmt),
-                        initial_pixels: None,
-                        packing_meta: ResidentSurfacePackingMeta::Color {
-                            rt: *rt,
-                            effective_format: *fmt,
-                        },
-                        region_write_epoch: None,
-                        page_stamps: empty_page_stamps(),
-                    });
+                let mut rt_hit_count = 0u64;
+                for opt_entry in &rt_entries {
+                    if let Some((key, _fp, rt, fmt, h)) = opt_entry {
+                        rt_hit_count = rt_hit_count.saturating_add(1);
+                        memo_rts.push(Some(ResidentRtAttachmentReq {
+                            handle: Some(*h),
+                            key: key.clone(),
+                            rt_format: *fmt,
+                            vk_format: map_rt_format_to_vk(*fmt),
+                            initial_pixels: None,
+                            packing_meta: ResidentSurfacePackingMeta::Color {
+                                rt: *rt,
+                                effective_format: *fmt,
+                            },
+                            region_write_epoch: None,
+                            page_stamps: empty_page_stamps(),
+                        }));
+                    } else {
+                        memo_rts.push(None);
+                    }
                 }
                 let memo_zeta = memo_zeta_entry.as_ref().map(|(key, _fp, zeta, h)| {
                     ResidentZetaAttachmentReq {
@@ -28949,9 +28996,7 @@ impl VkMaxwell3dSink {
                         page_stamps: empty_page_stamps(),
                     }
                 });
-                let hit_count = u64::try_from(memo_rts.len())
-                    .unwrap_or(u64::MAX)
-                    .saturating_add(u64::from(memo_zeta.is_some()));
+                let hit_count = rt_hit_count.saturating_add(u64::from(memo_zeta.is_some()));
                 let cached_reqs = Arc::new(CachedRtZetaReqs {
                     rts: memo_rts,
                     zeta: memo_zeta,
@@ -28972,9 +29017,11 @@ impl VkMaxwell3dSink {
                         land_epoch: cur_land_for_memo,
                         cached_reqs,
                         hit_count,
-                        active_write_ranges: if zeta_writes || !rt_keys.is_empty() {
+                        active_write_ranges: if zeta_writes
+                            || rt_keys.iter().any(Option::is_some)
+                        {
                             let mut r = Vec::new();
-                            for (k, ..) in &rt_keys {
+                            for (k, ..) in rt_keys.iter().flatten() {
                                 r.extend_from_slice(&k.phys_ranges);
                             }
                             if zeta_writes && let Some((ref zk, ..)) = zeta_key_info {
@@ -29124,8 +29171,8 @@ impl VkMaxwell3dSink {
         };
         let has_any_resident_write = cached_rt_zeta
             .as_ref()
-            .is_some_and(|c| !c.rts.is_empty() || c.zeta.is_some())
-            || !rt_keys.is_empty()
+            .is_some_and(|c| c.rts.iter().any(Option::is_some) || c.zeta.is_some())
+            || rt_keys.iter().any(Option::is_some)
             || zeta_key_info.is_some()
             || !writable_rsi_phys.is_empty();
         let req = if let Some(mut req) = recycled_req {
@@ -29312,6 +29359,7 @@ impl VkMaxwell3dSink {
         let all_rts_already_dirty = memo_hit_all_dirty
             || rt_keys
                 .iter()
+                .flatten()
                 .all(|(k, ..)| lookup_snap(&self.cached_snap_by_key, k).is_some_and(|s| s.dirty_on_gpu));
         let zeta_already_dirty = memo_hit_all_dirty
             || zeta_key_info.as_ref().is_none_or(|(zk, ..)| {
@@ -29387,7 +29435,9 @@ impl VkMaxwell3dSink {
         let t_post = self.perf.start_timer();
 
         let work_seq = self.next_work_seq();
-        for ((img_id, _, newly_dirty), (key, _, _, _)) in out.rt_ids().iter().zip(rt_keys.iter()) {
+        for ((img_id, _, newly_dirty), (key, _, _, _)) in
+            out.rt_ids().iter().zip(rt_keys.iter().flatten())
+        {
             if *newly_dirty {
                 bus.mark_gpu_image_producer_ranges(*img_id, &key.phys_ranges, work_seq)?;
             }
@@ -29443,8 +29493,9 @@ impl VkMaxwell3dSink {
             {
                 let (exact_rts, exact_depth_opt, exact_stencil_opt, _, _) =
                     self.finish_worker_reply(v_rx.recv())?;
-                for ((key, _, _, _), exact_px) in rt_keys.iter().zip(exact_rts.iter()) {
-                    if let Some((res_px, _)) = self.readback_resident_surface_for_verify(key)?
+                for (opt_key, exact_px) in rt_keys.iter().zip(exact_rts.iter()) {
+                    if let Some((key, _, _, _)) = opt_key
+                        && let Some((res_px, _)) = self.readback_resident_surface_for_verify(key)?
                         && res_px != *exact_px
                     {
                         self.rt_verify_mismatches.fetch_add(1, Ordering::Relaxed);
@@ -30170,6 +30221,14 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             });
         } else {
             map_draw_blend_states_into(cmd, ctx.rts.len(), &mut blend_states)?;
+            for (opt_rt, blend) in ctx.rts.iter().zip(blend_states.iter_mut()) {
+                if opt_rt.is_none() {
+                    *blend = BlendState {
+                        color_write_mask: 0,
+                        ..BlendState::default()
+                    };
+                }
+            }
         }
 
         let t_sh = self.perf.start_timer();
@@ -30768,7 +30827,7 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
                     non_ssbo_ranges.push(r);
                 }
             }
-            non_ssbo_ranges.extend(ctx.rts.iter().map(|rt| rt.range));
+            non_ssbo_ranges.extend(ctx.rts.iter().flatten().map(|rt| rt.range));
             if let Some((z, _, _, _)) = zeta_state.as_ref() {
                 non_ssbo_ranges.push(z.range);
             }
@@ -30912,8 +30971,8 @@ impl Maxwell3dDrawSink for VkMaxwell3dSink {
             self.finish_worker_reply(reply_rx.recv())?;
         let has_target_overlap = {
             let mut spans: Vec<(u64, u64)> = Vec::with_capacity(ctx.rts.len().saturating_add(1));
-            for (rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {
-                if let Some(swiz) = swiz_opt.as_ref() {
+            for (opt_rt, swiz_opt) in ctx.rts.iter().zip(swizzled_rt_pixels.iter()) {
+                if let (Some(rt), Some(swiz)) = (opt_rt, swiz_opt.as_ref()) {
                     let s = rt.address.get();
                     spans.push((s, s.saturating_add(u64::try_from(swiz.len()).unwrap_or(0))));
                 }
@@ -31037,7 +31096,7 @@ fn write_draw_readbacks_to_bus(
     reason = "writes back color, depth/stencil, and SSBO readbacks with min-extent subrect merging"
 )]
 fn write_draw_readbacks_to_bus_gob_swap(
-    rts: &[Maxwell3dRenderTarget],
+    rts: &[Option<Maxwell3dRenderTarget>],
     full_rt_pixels: &mut [Option<Vec<u8>>],
     swizzled_rt_pixels: &mut [Option<Vec<u8>>],
     fb_w: u32,
@@ -31067,13 +31126,23 @@ fn write_draw_readbacks_to_bus_gob_swap(
             })?;
         }
     }
-    for (idx, ((rt, raw), full)) in rts
+    for (idx, ((opt_rt, raw), full)) in rts
         .iter()
         .zip(rt_pixels_out)
         .zip(full_rt_pixels.iter_mut())
         .enumerate()
     {
         let mut pre_swizzled = swizzled_rt_pixels.get_mut(idx).and_then(Option::take);
+        let Some(rt) = opt_rt else {
+            scratch.return_rt_linear(raw);
+            if let Some(full_buf) = full.take() {
+                scratch.return_rt_linear(full_buf);
+            }
+            if let Some(swiz) = pre_swizzled {
+                scratch.return_rt_swizzled(swiz);
+            }
+            continue;
+        };
         let (rt_w, fmt) = rt_pixel_width_and_format(rt)?;
         if rt_w == fb_w && rt.height == fb_h {
             write_rt_readback_with_swizzled_mut_gob_swap(

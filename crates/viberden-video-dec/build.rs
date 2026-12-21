@@ -22,6 +22,9 @@ fn main() {
         .map(PathBuf::from)
     else {
         println!("cargo:rustc-env=VIBERDEN_VIDEO_DEC_BACKEND=none");
+        println!(
+            "cargo:warning=built without a video decoder: movies in games stay grey or black; set VIBERDEN_FFMPEG_DIR"
+        );
         return;
     };
     let include = dir.join("include");

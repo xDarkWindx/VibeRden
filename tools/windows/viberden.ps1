@@ -596,11 +596,17 @@ function Initialize-FfmpegEnv {
     if ($env:VIBERDEN_FFMPEG_DIR) {
         return
     }
-    $parentDir = Split-Path -Parent $RepoRoot
-    $candidates = @(
-        (Join-Path $parentDir 'Vibeden\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'),
-        (Join-Path $parentDir 'Vibeden-pai\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64')
-    )
+    # A worktree can live anywhere; the Vibeden cache is next to the main checkout.
+    $roots = @($RepoRoot)
+    $commonDir = & git -C $RepoRoot rev-parse --path-format=absolute --git-common-dir 2>$null
+    if ($LASTEXITCODE -eq 0 -and $commonDir) {
+        $roots += Split-Path -Parent $commonDir
+    }
+    $candidates = foreach ($root in $roots) {
+        $parentDir = Split-Path -Parent $root
+        Join-Path $parentDir 'Vibeden\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'
+        Join-Path $parentDir 'Vibeden-pai\.cache\cpm\ffmpeg\9.0.2-av1-1-windows-amd64'
+    }
     foreach ($dir in $candidates) {
         $avcodec = Join-Path (Join-Path $dir 'lib') 'avcodec.lib'
         $header = Join-Path (Join-Path (Join-Path $dir 'include') 'libavcodec') 'avcodec.h'

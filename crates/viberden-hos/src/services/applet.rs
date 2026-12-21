@@ -14,6 +14,7 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_types::KernelObjectHandle;
@@ -30,6 +31,7 @@ use crate::services::nvdrv::NvDrvState;
 use crate::services::set::LANG_EN_US;
 use crate::services::stubs::ApmState;
 use crate::services::vi::{DEFAULT_DISPLAY_ID, DisplayResolution, ViState};
+use crate::svc::KernelState;
 
 /// Default deterministic Applet Resource User ID (`ARUID`) assigned per session.
 pub const DEFAULT_SESSION_ARUID: u64 = 1;
@@ -69,6 +71,10 @@ pub const AM_FATAL_SECTION_IMBALANCE: ResultCode = match ResultCode::from_parts(
 
 /// Horizon OS `AppletMessage::DetectShortPressingHomeButton` (`20`, `am_types.h`).
 pub const APPLET_MESSAGE_SHORT_PRESS_HOME_BUTTON: u32 = 20;
+/// Horizon OS `AppletMessage::OperationModeChanged` (`30`, `am_types.h`).
+pub const APPLET_MESSAGE_OPERATION_MODE_CHANGED: u32 = 30;
+/// Horizon OS `AppletMessage::PerformanceModeChanged` (`31`, `am_types.h`).
+pub const APPLET_MESSAGE_PERFORMANCE_MODE_CHANGED: u32 = 31;
 /// Horizon OS `AppletMessage::StartupLogoDisappeared` (`95`, `am_types.h`).
 pub const APPLET_MESSAGE_STARTUP_LOGO_DISAPPEARED: u32 = 95;
 
@@ -281,6 +287,12 @@ pub struct AppletState {
     sleep_lock_event: AppletSystemEventState,
     /// Shared HDCP authentication state-change event (`GetHdcpAuthenticationStateChangeEvent`).
     hdcp_state_changed_event: AppletSystemEventState,
+    /// Shared `GetDefaultDisplayResolutionChangeEvent` event, signaled when the console is docked
+    /// or undocked.
+    resolution_change_event: AppletSystemEventState,
+    /// Set when the user docked or undocked the console and the guest was not told yet. Outside the
+    /// lock's data so the per-slice check costs one load.
+    operation_mode_unsignaled: Arc<AtomicBool>,
     /// Whether LCD backlight-off mode is enabled (`SetLcdBacklightOffEnabled`).
     pub lcd_backlight_off_enabled: bool,
     /// Whether short-pressing the HOME button is blocked (`!SetHandlingHomeButtonShortPressedEnabled`).
@@ -392,7 +404,7 @@ impl AppletState {
 
     /// Creates a deterministic default [`AppletState`] sharing `vi_state` and `apm_state`.
     #[must_use]
-    pub const fn with_shared(
+    pub fn with_shared(
         vi_state: Arc<Mutex<ViState>>,
         apm_state: Arc<Mutex<ApmState>>,
     ) -> Self {
@@ -432,6 +444,12 @@ impl AppletState {
                 handle: None,
                 holders: 0,
             },
+            resolution_change_event: AppletSystemEventState {
+                focus_state_changed_pending: false,
+                handle: None,
+                holders: 0,
+            },
+            operation_mode_unsignaled: Arc::default(),
             lcd_backlight_off_enabled: false,
             home_button_short_pressed_blocked: false,
             request_exit_to_library_applet_at_execute_next_program_enabled: false,
@@ -519,6 +537,61 @@ impl AppletState {
             OperationMode::Docked => AppletPerformanceMode::Boost,
             OperationMode::Handheld => AppletPerformanceMode::Normal,
         };
+    }
+
+    /// Docks or undocks the console under a running game: queues the messages the guest enabled and
+    /// leaves the events to [`Self::signal_operation_mode_change`].
+    ///
+    /// Returns `false` when the console already was in `mode`.
+    pub fn change_operation_mode(&mut self, mode: OperationMode) -> bool {
+        if self.operation_mode == mode {
+            return false;
+        }
+        self.set_operation_mode(mode);
+        for (enabled, message) in [
+            (
+                self.notifications.operation_mode_changed,
+                APPLET_MESSAGE_OPERATION_MODE_CHANGED,
+            ),
+            (
+                self.notifications.performance_mode_changed,
+                APPLET_MESSAGE_PERFORMANCE_MODE_CHANGED,
+            ),
+        ] {
+            // The guest reads the mode itself after the message, so one pending copy is enough.
+            if enabled && !self.message_queue.contains(&message) {
+                self.message_queue.push_back(message);
+            }
+        }
+        self.operation_mode_unsignaled
+            .store(true, Ordering::Release);
+        true
+    }
+
+    /// Returns the flag raised by [`Self::change_operation_mode`].
+    #[must_use]
+    pub(crate) fn operation_mode_unsignaled(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.operation_mode_unsignaled)
+    }
+
+    /// Signals the guest events of a pending [`Self::change_operation_mode`].
+    pub(crate) fn signal_operation_mode_change(&self, kernel: &mut KernelState) {
+        if !self
+            .operation_mode_unsignaled
+            .swap(false, Ordering::AcqRel)
+        {
+            return;
+        }
+        let message = self
+            .system_event
+            .handle
+            .filter(|_| self.should_signal_system_event());
+        for event in [message, self.resolution_change_event.handle]
+            .into_iter()
+            .flatten()
+        {
+            let _ = kernel.signal_event_object(event);
+        }
     }
 
     /// Returns `true` when the applet system event should be signaled
@@ -1985,30 +2058,6 @@ impl CommonStateGetter {
         IpcResponse::ok()
     }
 
-    fn get_or_create_event(
-        slot: &mut Option<KernelObjectHandle>,
-        ctx: &mut IpcContext<'_>,
-    ) -> IpcResponse {
-        let obj_h = if let Some(existing) = *slot {
-            existing
-        } else {
-            match ctx.create_owned_event(false) {
-                Ok(h) => {
-                    *slot = Some(h);
-                    h
-                }
-                Err(rc) => return IpcResponse::err(rc),
-            }
-        };
-        IpcResponse {
-            result: ResultCode::SUCCESS,
-            raw_out: Vec::new(),
-            out_buffers_b: Vec::new(),
-            out_buffers_c: Vec::new(),
-            out_objects: vec![OutObject::CopyHandle(obj_h)],
-            always_move_handles: false,
-        }
-    }
     fn handle_default_display_resolution(&self) -> IpcResponse {
         let Ok(guard) = self.state.lock() else {
             return IpcResponse::err(ResultCode::KERNEL_INVALID_STATE);
@@ -2048,6 +2097,31 @@ impl CommonStateGetter {
         }
     }
 
+    fn get_or_create_event(
+        slot: &mut Option<KernelObjectHandle>,
+        ctx: &mut IpcContext<'_>,
+    ) -> IpcResponse {
+        let obj_h = if let Some(existing) = *slot {
+            existing
+        } else {
+            match ctx.create_owned_event(false) {
+                Ok(h) => {
+                    *slot = Some(h);
+                    h
+                }
+                Err(rc) => return IpcResponse::err(rc),
+            }
+        };
+        IpcResponse {
+            result: ResultCode::SUCCESS,
+            raw_out: Vec::new(),
+            out_buffers_b: Vec::new(),
+            out_buffers_c: Vec::new(),
+            out_objects: vec![OutObject::CopyHandle(obj_h)],
+            always_move_handles: false,
+        }
+    }
+
     fn make_lock_accessor(&self) -> IpcResponse {
         IpcResponse {
             result: ResultCode::SUCCESS,
@@ -2077,7 +2151,12 @@ impl CommonStateGetter {
             53 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = true),
             54 => self.handle_unit_state_cmd(|s| s.power_flags.vr_mode_enabled = false),
             60 => self.handle_default_display_resolution(),
-            61 => Self::get_or_create_event(&mut self.resolution_change_event, ctx),
+            61 => Self::acquire_shared_event(
+                &self.state,
+                &mut self.resolution_change_event,
+                ctx,
+                |s| (&mut s.resolution_change_event, false),
+            ),
             62 => IpcResponse::ok_raw(
                 HDCP_AUTHENTICATION_STATE_AUTHENTICATED
                     .to_le_bytes()
@@ -2253,9 +2332,9 @@ impl ServiceHandler for CommonStateGetter {
         Self::release_shared_event(&self.state, &mut self.hdcp_state_changed_event, ctx, |s| {
             &mut s.hdcp_state_changed_event
         });
-        if let Some(obj_h) = self.resolution_change_event.take() {
-            let _ = ctx.release_service_ref(obj_h);
-        }
+        Self::release_shared_event(&self.state, &mut self.resolution_change_event, ctx, |s| {
+            &mut s.resolution_change_event
+        });
     }
 }
 
@@ -9179,5 +9258,117 @@ mod tests {
             assert_eq!(resp.result, ResultCode::SUCCESS);
             assert_eq!(resp.raw_out.first().copied(), Some(0u8));
         }
+    }
+
+    #[test]
+    fn docking_a_running_game_tells_the_guest_once() {
+        use crate::services::test_harness::resolve_move_session;
+        let (mut kernel, caller, state, mut router, mut mem, proxy) = setup_applet_csg_test();
+        let open = build_cmif_req(false, &[], &[], &[], &[], &[], 0, &[]);
+        let csg_h =
+            send_cmif(&mut router, &mut kernel, caller, proxy, &mut mem, &open).move_handles[0];
+        let csg = resolve_move_session(&kernel, csg_h);
+        let mut call = |kernel: &mut KernelState, cmd: u32| {
+            send_cmif(
+                &mut router,
+                kernel,
+                caller,
+                csg,
+                &mut mem,
+                &build_cmif_req(false, &[], &[], &[], &[], &[], cmd, &[]),
+            )
+        };
+        macro_rules! messages {
+            () => {{
+                let mut out: Vec<u32> = Vec::new();
+                loop {
+                    let resp = call(&mut kernel, 1);
+                    if resp.result != ResultCode::SUCCESS {
+                        break out;
+                    }
+                    out.push(u32::from_le_bytes(resp.raw_out[0..4].try_into().unwrap()));
+                }
+            }};
+        }
+        assert_eq!(call(&mut kernel, 0).result, ResultCode::SUCCESS);
+        assert_eq!(call(&mut kernel, 61).result, ResultCode::SUCCESS);
+        let _ = messages!();
+        let signaled = |kernel: &KernelState| {
+            let guard = state.lock().unwrap();
+            [guard.system_event.handle, guard.resolution_change_event.handle].map(|h| {
+                kernel
+                    .objects()
+                    .get(h.unwrap())
+                    .unwrap()
+                    .as_event()
+                    .unwrap()
+                    .signaled
+            })
+        };
+        assert_eq!(signaled(&kernel), [false, false]);
+
+        // The same mode is no change.
+        assert!(
+            !state
+                .lock()
+                .unwrap()
+                .change_operation_mode(OperationMode::Handheld)
+        );
+        state
+            .lock()
+            .unwrap()
+            .signal_operation_mode_change(&mut kernel);
+        assert_eq!(signaled(&kernel), [false, false]);
+
+        // Without the notifications only the resolution event moves.
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .change_operation_mode(OperationMode::Docked)
+        );
+        state
+            .lock()
+            .unwrap()
+            .signal_operation_mode_change(&mut kernel);
+        assert_eq!(signaled(&kernel), [false, true]);
+        assert_eq!(call(&mut kernel, 5).raw_out[0], 1);
+        assert!(messages!().is_empty());
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.notifications.operation_mode_changed = true;
+            guard.notifications.performance_mode_changed = true;
+            assert!(guard.change_operation_mode(OperationMode::Handheld));
+            assert!(guard.change_operation_mode(OperationMode::Docked));
+            guard.signal_operation_mode_change(&mut kernel);
+        }
+        assert_eq!(signaled(&kernel), [true, true]);
+        assert_eq!(messages!(), [30, 31]);
+        assert_eq!(signaled(&kernel), [false, true]);
+    }
+
+    #[test]
+    fn the_router_delivers_a_pending_dock_change() {
+        let (mut kernel, _) = make_kernel(PlatformFacts::SWITCH1);
+        let mut router = IpcRouter::new().unwrap();
+        let set = crate::services::ServiceSet::new();
+        router.attach_service_set(&set);
+        let applet = set.applet_state();
+        let event = kernel.create_owned_event_object(false).unwrap();
+        applet.lock().unwrap().resolution_change_event.handle = Some(event);
+        applet
+            .lock()
+            .unwrap()
+            .change_operation_mode(OperationMode::Docked);
+        router.advance_periodic_events(1, &mut kernel);
+        let signaled = kernel
+            .objects()
+            .get(event)
+            .unwrap()
+            .as_event()
+            .unwrap()
+            .signaled;
+        assert!(signaled);
     }
 }

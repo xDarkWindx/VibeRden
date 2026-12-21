@@ -12,6 +12,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use viberden_hw_spec::PlatformFacts;
@@ -27,7 +28,7 @@ use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
 use crate::services::audio_renderer::AudioRendererCore;
-use crate::services::{AudioPcmSink, AudioState};
+use crate::services::{AppletState, AudioPcmSink, AudioState};
 use crate::services::fsp_srv::SaveDataFsHandle;
 use crate::services::nvdrv::{PendingGpuSubmit, PendingMultimediaSubmit};
 use crate::services::ro::PendingRoOp;
@@ -1546,6 +1547,7 @@ pub struct IpcRouter {
     hid_shared_memory_paddr: Option<GuestPAddr>,
     time_shared_memory_paddr: Option<GuestPAddr>,
     vi_state: Option<Arc<Mutex<ViState>>>,
+    applet_state: Option<(Arc<AtomicBool>, Arc<Mutex<AppletState>>)>,
     audio_state: Option<Arc<Mutex<AudioState>>>,
     nvdrv_state: Option<Arc<Mutex<NvDrvState>>>,
     nvdrv_syncpoint_notify: Option<Arc<crate::services::nvdrv::SyncpointNotify>>,
@@ -1597,6 +1599,7 @@ impl IpcRouter {
             hid_shared_memory_paddr: None,
             time_shared_memory_paddr: None,
             vi_state: None,
+            applet_state: None,
             audio_state: None,
             nvdrv_state: None,
             nvdrv_syncpoint_notify: None,
@@ -1612,6 +1615,12 @@ impl IpcRouter {
     /// snapshots live headless GPU/display counters into [`crate::runner::RunReport`].
     pub fn attach_service_set(&mut self, set: &ServiceSet) {
         self.vi_state = Some(set.vi_state());
+        let applet = set.applet_state();
+        let unsignaled = applet
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .operation_mode_unsignaled();
+        self.applet_state = Some((unsignaled, applet));
         let audio_state = set.audio_state();
         audio_state
             .lock()
@@ -3919,6 +3928,14 @@ impl IpcBridge for IpcRouter {
             st.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .signal_due_events(now_tick, kernel);
+        }
+        if let Some((unsignaled, applet)) = &self.applet_state
+            && unsignaled.load(Ordering::Acquire)
+        {
+            applet
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .signal_operation_mode_change(kernel);
         }
     }
 

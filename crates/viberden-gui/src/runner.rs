@@ -27,6 +27,20 @@ const VRFR_HEADER_SIZE: usize = 36;
 const TELEMETRY_REPAINT_INTERVAL: Duration = Duration::from_millis(16);
 const VRIN_MAGIC: &[u8; 4] = b"VRIN";
 const VRIN_PACKET_SIZE: usize = 28;
+const VRAU_MAGIC: &[u8; 4] = b"VRAU";
+pub(crate) const VRAU_PACKET_SIZE: usize = 8;
+
+/// Encodes an 8-byte `VRAU` live audio volume/mute packet sent from GUI -> CLI.
+#[must_use]
+pub(crate) fn encode_vrau(volume_percent: u16, muted: bool) -> [u8; VRAU_PACKET_SIZE] {
+    let vol = volume_percent.min(viberden_session::MAX_AUDIO_VOLUME_PERCENT);
+    let mut out = [0_u8; VRAU_PACKET_SIZE];
+    out[0..4].copy_from_slice(VRAU_MAGIC);
+    out[4..6].copy_from_slice(&vol.to_le_bytes());
+    out[6] = u8::from(muted);
+    out[7] = 0;
+    out
+}
 const MAX_VIDEO_WIDTH: usize = 3840;
 const MAX_VIDEO_HEIGHT: usize = 2160;
 pub(crate) const PERF_WINDOW_CAP: usize = 60;
@@ -310,10 +324,11 @@ struct PendingLaunch {
 #[derive(Default)]
 struct InputMailboxState {
     pending: Option<[u8; VRIN_PACKET_SIZE]>,
+    pending_audio: Option<[u8; VRAU_PACKET_SIZE]>,
     closed: bool,
 }
 
-/// 1-slot latest-input mailbox decoupling the GUI UI thread from blocking TCP socket writes.
+/// Latest-state mailbox decoupling the GUI UI thread from blocking TCP socket writes (`VRIN` + `VRAU`).
 struct InputMailbox {
     state: Mutex<InputMailboxState>,
     cv: Condvar,
@@ -336,10 +351,20 @@ impl InputMailbox {
         }
     }
 
+    fn publish_audio(&self, pkt: [u8; VRAU_PACKET_SIZE]) {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.closed
+        {
+            guard.pending_audio = Some(pkt);
+            self.cv.notify_one();
+        }
+    }
+
     fn close(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.closed = true;
             guard.pending = None;
+            guard.pending_audio = None;
             self.cv.notify_all();
         }
     }
@@ -389,6 +414,7 @@ pub(crate) struct CliRunner {
     telemetry: Arc<Mutex<LiveTelemetry>>,
     input_mailbox: Arc<InputMailbox>,
     last_input: ControllerInputState,
+    last_audio: Option<(u16, bool)>,
     launch_seq: u64,
     active_control_pipe: Option<String>,
     active_log_file: Option<PathBuf>,
@@ -519,6 +545,7 @@ impl Default for CliRunner {
             telemetry: Arc::new(Mutex::new(LiveTelemetry::default())),
             input_mailbox: InputMailbox::new(),
             last_input: ControllerInputState::default(),
+            last_audio: None,
             launch_seq: 0,
             active_control_pipe: None,
             active_log_file: None,
@@ -615,6 +642,17 @@ impl CliRunner {
         }
         self.last_input = state;
         self.input_mailbox.publish(state.encode_vrin());
+    }
+
+    /// Publishes an 8-byte `VRAU` live audio volume/mute packet to the running game session.
+    pub(crate) fn send_audio_control(&mut self, volume_percent: u16, muted: bool) {
+        let clamped = volume_percent.min(viberden_session::MAX_AUDIO_VOLUME_PERCENT);
+        let pair = (clamped, muted);
+        if self.last_audio == Some(pair) {
+            return;
+        }
+        self.last_audio = Some(pair);
+        self.input_mailbox.publish_audio(encode_vrau(clamped, muted));
     }
 
     /// Polls queued output lines, background stop completions, and exit events without blocking the UI thread.
@@ -744,6 +782,7 @@ impl CliRunner {
         self.input_mailbox.close();
         self.input_mailbox = InputMailbox::new();
         self.last_input = ControllerInputState::default();
+        self.last_audio = None;
         self.receiver_stop.store(true, Ordering::Release);
         self.receiver_stop = Arc::new(AtomicBool::new(false));
         self.child = Arc::new(Mutex::new(None));
@@ -869,6 +908,7 @@ impl CliRunner {
         self.receiver_stop.store(true, Ordering::Release);
         self.input_mailbox.close();
         self.last_input = ControllerInputState::default();
+        self.last_audio = None;
         let dropped_frame = self.latest_frame.lock().ok().and_then(|mut f| f.take());
         drop(dropped_frame);
 
@@ -1209,25 +1249,29 @@ fn spawn_input_writer(mut stream: TcpStream, mailbox: Arc<InputMailbox>) {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     thread::spawn(move || {
         loop {
-            let pkt = {
+            let (input_pkt, audio_pkt) = {
                 let Ok(guard) = mailbox.state.lock() else {
                     return;
                 };
-                let Ok(mut guard) = mailbox
-                    .cv
-                    .wait_while(guard, |s| s.pending.is_none() && !s.closed)
-                else {
+                let Ok(mut guard) = mailbox.cv.wait_while(guard, |s| {
+                    s.pending.is_none() && s.pending_audio.is_none() && !s.closed
+                }) else {
                     return;
                 };
                 if guard.closed {
                     return;
                 }
-                guard.pending.take()
+                (guard.pending.take(), guard.pending_audio.take())
             };
-            let Some(pkt) = pkt else {
-                continue;
-            };
-            if stream.write_all(&pkt).is_err() {
+            if let Some(pkt) = input_pkt
+                && stream.write_all(&pkt).is_err()
+            {
+                mailbox.close();
+                return;
+            }
+            if let Some(pkt) = audio_pkt
+                && stream.write_all(&pkt).is_err()
+            {
                 mailbox.close();
                 return;
             }

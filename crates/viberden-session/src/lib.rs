@@ -11,6 +11,7 @@
 //! - Unified benchmark-validity calculation across build cleanliness, policies, guest health,
 //!   and intrusive tools.
 
+pub mod audio;
 pub mod display;
 pub mod health;
 pub mod input;
@@ -21,6 +22,10 @@ pub mod settings;
 pub mod source;
 pub mod surface;
 
+pub use audio::{
+    AudioBackendMode, AudioConfig, DEFAULT_AUDIO_DEVICE_ID, DEFAULT_AUDIO_VOLUME_PERCENT,
+    MAX_AUDIO_DEVICE_ID_BYTES, MAX_AUDIO_VOLUME_PERCENT,
+};
 pub use display::{
     AspectRatioMode, DEFAULT_FSR_SHARPNESS_PERCENT, DEFAULT_PROFILE_NAME, DisplayConfig,
     DisplayConfigError, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,

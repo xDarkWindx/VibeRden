@@ -2797,6 +2797,7 @@ dependencies = [
  "libloading",
  "raw-window-handle",
  "rfd",
+ "viberden-audio-host",
  "viberden-build-info",
  "viberden-hos",
  "viberden-policy",

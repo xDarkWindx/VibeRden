@@ -99,6 +99,12 @@ pub(crate) enum EmuAmpCommand {
     AddFolder,
     LaunchIndex(usize),
     GameMenu(usize, GameMenuAction),
+    /// Adjusts master volume / mute live from the status bar (persists when `persist` is true).
+    SetAudioLive {
+        volume_percent: u16,
+        muted: bool,
+        persist: bool,
+    },
 }
 
 /// Output of one `EmuAmp` frame: discrete commands plus optional native swapchain rect.
@@ -1259,7 +1265,7 @@ fn render_status_deck(
             assets,
         );
 
-        // Right-aligned 7-segment DSEG7Classic live clock
+        // Right-aligned live clock + live audio volume/mute controls on the status bar.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let clock_str = current_hhmm_utc();
             paint_lcd_box(
@@ -1271,6 +1277,70 @@ fn render_status_deck(
                 &clock_str,
                 true,
             );
+
+            ui.add_space(4.0);
+            let muted = runtime.audio.muted;
+            let mut vol = runtime.audio.volume_percent;
+            let vol_text = if muted {
+                String::from("MUDO")
+            } else {
+                format!("{vol}%")
+            };
+            let vol_lbl = ui.add_sized(
+                Vec2::new(38.0, h),
+                egui::Label::new(
+                    RichText::new(vol_text)
+                        .size(10.5)
+                        .monospace()
+                        .color(if muted {
+                            Color32::from_rgb(240, 140, 80)
+                        } else {
+                            Color32::from_rgb(228, 212, 180)
+                        }),
+                )
+                .sense(Sense::click()),
+            );
+            if vol_lbl.double_clicked() {
+                actions.push(EmuAmpCommand::SetAudioLive {
+                    volume_percent: viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT,
+                    muted: false,
+                    persist: true,
+                });
+            }
+            vol_lbl.on_hover_text("Duplo clique para restaurar 100%");
+
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = 72.0;
+                let slider = ui.add(
+                    egui::Slider::new(&mut vol, 0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT)
+                        .show_value(false),
+                );
+                if slider.changed() || slider.drag_stopped() {
+                    actions.push(EmuAmpCommand::SetAudioLive {
+                        volume_percent: vol,
+                        muted,
+                        persist: slider.drag_stopped() || slider.lost_focus(),
+                    });
+                }
+                slider.on_hover_text("Volume mestre ao vivo (0%–200%)");
+            });
+
+            let mute_label = if muted { "MUDO" } else { "SOM" };
+            if paint_tactile_button(
+                ui,
+                Vec2::new(42.0, h),
+                pkg,
+                btn_look,
+                None,
+                mute_label,
+                assets,
+            ) {
+                actions.push(EmuAmpCommand::SetAudioLive {
+                    volume_percent: runtime.audio.volume_percent,
+                    muted: !muted,
+                    persist: true,
+                });
+            }
         });
     });
 }

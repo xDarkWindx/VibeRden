@@ -13,7 +13,7 @@ use viberden_theme::{
     MAX_SETTINGS_BYTES,
 };
 
-use crate::args::{CpuBackend, RunArgs, RunTarget};
+use crate::args::{AudioSelection, CpuBackend, RunArgs, RunTarget};
 use crate::gamepad::{GamepadLayout, GamepadSelection};
 
 /// Persisted GUI and runtime configuration loaded from `UserDataDirs` (or legacy `<exe_dir>`).
@@ -394,9 +394,27 @@ fn apply_runtime_settings_to_run(
     if !args.log.explicit.controller {
         args.log.controller = rt.controller;
     }
+    if args.log.audio_device.is_none()
+        && let Some(dev_id) = rt.audio.explicit_device_id()
+    {
+        args.log.audio_device = Some(dev_id.to_owned());
+    }
+    if args.log.audio_volume.is_none() {
+        args.log.audio_volume = Some(rt.audio.volume_percent);
+    }
+    if args.log.audio_muted.is_none() {
+        args.log.audio_muted = Some(rt.audio.muted);
+    }
     // Presentation-stream options are only wired when `--frame-tcp` or `--present-hwnd` is active;
     // omit them in headless CLI runs so saved GUI preferences never trip fail-closed headless checks.
     if args.log.frame_tcp.is_some() || args.log.present_hwnd.is_some() {
+        if args.log.audio.is_none() {
+            args.log.audio = Some(match rt.audio.backend {
+                viberden_session::AudioBackendMode::Auto => AudioSelection::Auto,
+                viberden_session::AudioBackendMode::Wasapi => AudioSelection::Wasapi,
+                viberden_session::AudioBackendMode::Off => AudioSelection::Off,
+            });
+        }
         let env_raw = env_policy.as_ref().ok().and_then(|o| o.as_deref());
         if !args.log.present_filter_explicit && !policy_has_key(env_raw, "present_filter") {
             args.log.display.present_filter = rt.display.present_filter;

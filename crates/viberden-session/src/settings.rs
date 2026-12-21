@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use viberden_policy::PresentFilterMode;
 
+use crate::audio::{AudioBackendMode, AudioConfig, DEFAULT_AUDIO_DEVICE_ID};
 use crate::display::{
     AspectRatioMode, DisplayConfig, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
     SystemLanguage, SystemLocaleConfig, SystemRegion, VSyncMode,
@@ -22,6 +23,8 @@ pub const MAX_RUNTIME_SETTINGS_BYTES: usize = 65_536;
 pub struct RuntimeSettings {
     /// Declarative presentation filter, AA, FSR sharpness, `VSync`, aspect ratio, fullscreen, and speed limiter.
     pub display: DisplayConfig,
+    /// Declarative host audio backend, endpoint device ID, master volume, and mute state.
+    pub audio: AudioConfig,
     /// Declarative console mode (`Docked`/`Handheld`), language, region, and time zone.
     pub locale: SystemLocaleConfig,
     /// Declarative Player 1 Horizon OS controller style (`--controller`).
@@ -70,6 +73,19 @@ impl RuntimeSettings {
             "speed_limit_percent={}",
             self.display.speed_limiter.limit_percent
         );
+        let _ = writeln!(out, "audio_backend={}", self.audio.backend.as_str());
+        let dev = self.audio.device_id.trim();
+        let _ = writeln!(
+            out,
+            "audio_device={}",
+            if dev.is_empty() {
+                DEFAULT_AUDIO_DEVICE_ID
+            } else {
+                dev
+            }
+        );
+        let _ = writeln!(out, "audio_volume_percent={}", self.audio.volume_percent);
+        let _ = writeln!(out, "audio_muted={}", self.audio.muted);
         let _ = writeln!(out, "docked_mode={}", self.locale.docked_mode.as_str());
         let _ = writeln!(out, "language={}", self.locale.language.as_str());
         let _ = writeln!(out, "region={}", self.locale.region.as_str());
@@ -100,6 +116,9 @@ impl RuntimeSettings {
         self.display
             .validate()
             .map_err(|e| format!("invalid display config: {e}"))?;
+        self.audio
+            .validate()
+            .map_err(|e| format!("invalid audio config: {e}"))?;
         self.locale
             .validate()
             .map_err(|e| format!("invalid locale config: {e}"))?;
@@ -189,6 +208,27 @@ impl RuntimeSettings {
                         .parse::<u16>()
                         .map_err(|_| format!("invalid speed_limit_percent `{val}`"))?;
                 }
+                "audio_backend" => {
+                    cfg.audio.backend = AudioBackendMode::from_str(val)
+                        .map_err(|e| format!("invalid audio_backend: {e}"))?;
+                }
+                "audio_device" => {
+                    if val.is_empty() {
+                        cfg.audio.device_id = String::from(DEFAULT_AUDIO_DEVICE_ID);
+                    } else {
+                        val.clone_into(&mut cfg.audio.device_id);
+                    }
+                }
+                "audio_volume_percent" => {
+                    cfg.audio.volume_percent = val
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid audio_volume_percent `{val}`"))?;
+                }
+                "audio_muted" => {
+                    cfg.audio.muted = val
+                        .parse::<bool>()
+                        .map_err(|_| format!("invalid audio_muted `{val}`"))?;
+                }
                 "docked_mode" => {
                     cfg.locale.docked_mode = DockedMode::from_str(val)
                         .map_err(|e| format!("invalid docked_mode: {e}"))?;
@@ -241,7 +281,8 @@ impl RuntimeSettings {
     /// leaving host directories and mod toggles to their own owners.
     #[must_use]
     pub fn to_game_override_kv(&self) -> String {
-        const HOST_KEYS: [&str; 5] = [
+        const HOST_KEYS: [&str; 6] = [
+            "audio_device=",
             "nand_dir=",
             "save_dir=",
             "mod_dir=",
@@ -298,6 +339,7 @@ mod tests {
     use viberden_policy::PresentFilterMode;
 
     use super::{MAX_RUNTIME_SETTINGS_BYTES, RuntimeSettings};
+    use crate::audio::AudioBackendMode;
     use crate::display::{
         AspectRatioMode, DockedMode, FullscreenMode, PresentAaMode, ResolutionScale,
         SystemLanguage, SystemRegion, VSyncMode,
@@ -320,6 +362,10 @@ mod tests {
         rt.display.fullscreen = FullscreenMode::BorderlessWindowed;
         rt.display.speed_limiter.enabled = false;
         rt.display.speed_limiter.limit_percent = 200;
+        rt.audio.backend = AudioBackendMode::Wasapi;
+        rt.audio.device_id = String::from("{0.0.0.00000000}.{test-audio-dev}");
+        rt.audio.volume_percent = 135;
+        rt.audio.muted = true;
         rt.locale.docked_mode = DockedMode::Handheld;
         rt.locale.language = SystemLanguage::Japanese;
         rt.locale.region = SystemRegion::Japan;

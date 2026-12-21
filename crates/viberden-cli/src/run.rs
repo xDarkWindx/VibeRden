@@ -8666,6 +8666,7 @@ struct LiveInputHub {
     frame_decode_errors: u64,
     disconnect_logged: bool,
     speed_limit_percent: Option<u16>,
+    audio_mixer: Option<Arc<viberden_audio_host::HostAudioMixer>>,
 }
 
 impl LiveInputHub {
@@ -8762,7 +8763,12 @@ impl LiveInputHub {
             frame_decode_errors: 0,
             disconnect_logged: false,
             speed_limit_percent,
+            audio_mixer: None,
         }))
+    }
+
+    fn attach_audio_mixer(&mut self, mixer: Arc<viberden_audio_host::HostAudioMixer>) {
+        self.audio_mixer = Some(mixer);
     }
 
     const fn speed_limit_percent(&self) -> Option<u16> {
@@ -9060,6 +9066,11 @@ impl LiveInputHub {
             self.device_poll.next_remote = now.checked_add(DevicePoll::ACTIVE_INTERVAL);
             if let Some(input) = self.frame_input.as_mut() {
                 let _ = input.poll_inputs();
+                if let Some(audio_ctrl) = input.take_pending_audio()
+                    && let Some(mixer) = self.audio_mixer.as_ref()
+                {
+                    mixer.set_master_volume(audio_ctrl.effective_gain());
+                }
             }
         }
         if let Some(poller) = self.xinput.as_ref()
@@ -14868,7 +14879,7 @@ struct SessionLogContext<'a> {
     guest_arch: GuestArch,
     meta: RunSessionMeta,
     host_gpu: Option<Result<&'a viberden_gpu_vk::VkAdapterSummary, &'a str>>,
-    audio_backend: (&'a str, Option<&'a str>),
+    audio_backend: (&'a str, Option<&'a str>, Option<&'a str>, u16, bool),
 }
 
 fn open_run_session_log(
@@ -14948,15 +14959,25 @@ fn open_run_session_log(
             .as_deref()
             .unwrap_or("unavailable")
     ))?;
-    if let Some(note) = ctx.audio_backend.1 {
-        writer.write_config_line(&format!(
-            "[Audio] backend={} note=\"{}\"",
-            ctx.audio_backend.0,
-            sanitize_host_log_field(note)
-        ))?;
-    } else {
-        writer.write_config_line(&format!("[Audio] backend={}", ctx.audio_backend.0))?;
+    let (audio_kind, audio_dev, audio_note, audio_vol, audio_muted) = ctx.audio_backend;
+    let mut audio_line = format!(
+        "[Audio] backend={audio_kind} volume={audio_vol}% muted={audio_muted}"
+    );
+    if let Some(dev) = audio_dev {
+        let _ = write!(
+            audio_line,
+            " device=\"{}\"",
+            sanitize_host_log_field(dev)
+        );
     }
+    if let Some(note) = audio_note {
+        let _ = write!(
+            audio_line,
+            " note=\"{}\"",
+            sanitize_host_log_field(note)
+        );
+    }
+    writer.write_config_line(&audio_line)?;
     let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
     writer.write_config_line(&format_host_gpu_log_line(gpu_res))?;
     let exe_display = std::env::current_exe()
@@ -15635,9 +15656,14 @@ fn run_guest_image_with_meta(
     let host_gpu = probed_gpu
         .as_ref()
         .map(|res| res.as_ref().map_err(String::as_str));
+    let host_audio_cfg = args.log.host_audio_config();
     let host_audio = match args.log.effective_audio() {
-        crate::args::AudioSelection::Wasapi => Some(viberden_audio_host::HostAudioOutput::open_default()),
-        crate::args::AudioSelection::Null => Some(viberden_audio_host::HostAudioOutput::open_null()),
+        crate::args::AudioSelection::Wasapi => {
+            Some(viberden_audio_host::HostAudioOutput::open_with_config(host_audio_cfg.clone()))
+        }
+        crate::args::AudioSelection::Null => {
+            Some(viberden_audio_host::HostAudioOutput::open_null_with_config(&host_audio_cfg))
+        }
         crate::args::AudioSelection::Auto | crate::args::AudioSelection::Off => None,
     };
     let host_pcm_sink = host_audio
@@ -15647,8 +15673,14 @@ fn run_guest_image_with_meta(
         .as_ref()
         .map(|s| Arc::clone(s) as Arc<dyn viberden_hos::services::AudioPcmSink>);
     let audio_backend_label = match host_audio.as_ref() {
-        Some(out) => (out.backend().as_str(), out.init_note()),
-        None => ("off", None),
+        Some(out) => (
+            out.backend().as_str(),
+            out.active_device_name(),
+            out.init_note(),
+            host_audio_cfg.volume_percent,
+            host_audio_cfg.muted,
+        ),
+        None => ("off", None, None, host_audio_cfg.volume_percent, host_audio_cfg.muted),
     };
     let session_log = open_run_session_log(
         args,
@@ -15693,6 +15725,9 @@ fn run_guest_image_with_meta(
     let live_input =
         match LiveInputHub::open_with_filter(&args.log, resolved.policies.present_filter_mode()) {
             Ok(hub) => hub.map(|mut h| {
+                if let Some(out) = host_audio.as_ref() {
+                    h.attach_audio_mixer(out.mixer());
+                }
                 if let Some(ctrl) = control_ctx.as_ref() {
                     ctrl.live.hid_attached.store(true, Ordering::Release);
                     h.attach_control(Arc::clone(&ctrl.ctrl_state));
@@ -25354,6 +25389,7 @@ mod tests {
             frame_decode_errors: 0,
             disconnect_logged: false,
             speed_limit_percent: None,
+            audio_mixer: None,
         };
         let local_a = viberden_hos::HidInputSample {
             buttons: viberden_hos::npad_button::A,
@@ -25643,6 +25679,7 @@ mod tests {
             frame_decode_errors: 0,
             disconnect_logged: false,
             speed_limit_percent: None,
+            audio_mixer: None,
         };
         let neutral_npad = viberden_hos::HidInputSample::default();
         let local_a = viberden_hos::HidInputSample {
@@ -25849,7 +25886,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -25880,7 +25917,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -26324,6 +26361,7 @@ mod tests {
             frame_decode_errors: 0,
             disconnect_logged: false,
             speed_limit_percent: None,
+            audio_mixer: None,
         }
     }
 
@@ -26699,6 +26737,7 @@ mod tests {
             frame_decode_errors: 0,
             disconnect_logged: false,
             speed_limit_percent: None,
+            audio_mixer: None,
         }
     }
 
@@ -30663,7 +30702,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -30773,7 +30812,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -30821,7 +30860,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -31244,7 +31283,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: Some(Ok(&gpu)),
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -31279,7 +31318,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: Some(Err("vulkan icd unavailable")),
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -31406,7 +31445,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -32121,7 +32160,7 @@ mod tests {
                 guest_arch: viberden_types::GuestArch::A64,
                 meta: super::RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();
@@ -32581,7 +32620,7 @@ mod tests {
                 guest_arch: GuestArch::A64,
                 meta: RunSessionMeta::default(),
                 host_gpu: None,
-                audio_backend: ("null", None),
+                audio_backend: ("null", None, None, 100, false),
             },
         )
         .unwrap();

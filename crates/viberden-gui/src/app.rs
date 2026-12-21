@@ -30,8 +30,8 @@ use crate::runner::{
     settings_file_path,
 };
 use crate::settings_ui::{
-    ControlsPreviewState, PerfLabUiState, SettingsTab, file_dialog_for_dir, file_dialog_for_file,
-    show_settings_window, sync_linked_layers, ui_palette_choices,
+    AudioUiState, ControlsPreviewState, PerfLabUiState, SettingsTab, file_dialog_for_dir,
+    file_dialog_for_file, show_settings_window, sync_linked_layers, ui_palette_choices,
 };
 use crate::standard_view::{StandardCommand, show_standard_view};
 use crate::win32_viewport::{Win32ChildViewport, egui_rect_to_physical};
@@ -172,6 +172,7 @@ pub(crate) struct VibeRdenApp {
     settings_open: bool,
     settings_tab: SettingsTab,
     perf_lab: PerfLabUiState,
+    audio_ui: AudioUiState,
     fullscreen: bool,
     status_banner: Option<String>,
     diagnostics: Vec<String>,
@@ -269,6 +270,7 @@ impl VibeRdenApp {
             settings_open: false,
             settings_tab: SettingsTab::Appearance,
             perf_lab: PerfLabUiState::default(),
+            audio_ui: AudioUiState::default(),
             fullscreen: false,
             status_banner: load_err.or(runtime_load_err),
             diagnostics,
@@ -726,7 +728,28 @@ impl VibeRdenApp {
                 EmuAmpCommand::AddFolder => self.add_folder_dialog(),
                 EmuAmpCommand::LaunchIndex(idx) => self.launch_game_at(idx, ctx, true),
                 EmuAmpCommand::GameMenu(idx, action) => self.handle_game_menu(idx, action, ctx),
+                EmuAmpCommand::SetAudioLive {
+                    volume_percent,
+                    muted,
+                    persist,
+                } => self.apply_live_audio(volume_percent, muted, persist),
             }
+        }
+    }
+
+    fn apply_live_audio(&mut self, volume_percent: u16, muted: bool, persist: bool) {
+        let clamped = volume_percent.min(viberden_session::MAX_AUDIO_VOLUME_PERCENT);
+        self.runtime_settings.audio.volume_percent = clamped;
+        self.runtime_settings.audio.muted = muted;
+        if let Some(active) = self.active_runtime.as_mut() {
+            active.audio.volume_percent = clamped;
+            active.audio.muted = muted;
+        }
+        if self.runner.is_running() {
+            self.runner.send_audio_control(clamped, muted);
+        }
+        if persist {
+            self.persist_settings();
         }
     }
 
@@ -757,6 +780,11 @@ impl VibeRdenApp {
                 StandardCommand::GameMenu(idx, action) => {
                     self.handle_game_menu(idx, action, ctx);
                 }
+                StandardCommand::SetAudioLive {
+                    volume_percent,
+                    muted,
+                    persist,
+                } => self.apply_live_audio(volume_percent, muted, persist),
             }
         }
     }
@@ -892,7 +920,14 @@ impl eframe::App for VibeRdenApp {
             },
             &mut self.remapping_action,
             &mut self.perf_lab,
+            &mut self.audio_ui,
         );
+        if cfg_act.audio_live_changed && self.runner.is_running() {
+            self.runner.send_audio_control(
+                self.runtime_settings.audio.volume_percent,
+                self.runtime_settings.audio.muted,
+            );
+        }
         if was_settings_open || self.settings_open || cfg_act.save_settings {
             self.compiled_keys.sync(&self.settings.key_bindings);
         }

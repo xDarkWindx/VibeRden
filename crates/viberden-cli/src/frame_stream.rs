@@ -35,6 +35,8 @@ pub(crate) const VRRT_MAGIC: [u8; 4] = *b"VRRT";
 pub(crate) const VRIN_PACKET_SIZE: usize = 28;
 /// Byte size of an inbound `VRKB` keyboard packet (`44` bytes).
 pub(crate) const VRKB_PACKET_SIZE: usize = 44;
+/// Byte size of an inbound `VRAU` live audio volume/mute packet (`8` bytes).
+pub(crate) const VRAU_PACKET_SIZE: usize = 8;
 
 /// Tegra X1 block-linear log2 block height used by Switch VI display layers (`16` GOBs = `128` rows).
 pub(crate) const SWITCH_DISPLAY_BLOCK_HEIGHT_LOG2: u8 = 4;
@@ -131,10 +133,33 @@ impl DisplayRatePacket {
 }
 
 /// Decoded inbound control/input packet from `front-gui`.
+/// Live host audio volume/mute update delivered over an inbound `VRAU` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LiveAudioControl {
+    /// Master volume percentage (`0..=200`).
+    pub(crate) volume_percent: u16,
+    /// When `true`, mutes playback while preserving `volume_percent`.
+    pub(crate) muted: bool,
+}
+
+impl LiveAudioControl {
+    /// Linear master gain (`0.0..=2.0`) to apply to `HostAudioMixer`.
+    #[must_use]
+    pub(crate) fn effective_gain(self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            f32::from(self.volume_percent.min(viberden_audio_host::MAX_MASTER_VOLUME_PERCENT))
+                / 100.0
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InboundInputPacket {
     Npad(HidInputSample),
     Keyboard(HidKeyboardSample),
+    Audio(LiveAudioControl),
 }
 
 /// Outcome of a bounded non-blocking `VRFR` frame write.
@@ -526,6 +551,22 @@ pub(crate) fn decode_vrkb_packet(bytes: &[u8]) -> Option<HidKeyboardSample> {
     Some(HidKeyboardSample { modifier, keys })
 }
 
+/// Decodes an 8-byte `VRAU` live audio control packet (`b"VRAU"`, `volume_percent: u16 LE`,
+/// `muted: u8`, `reserved: u8`).
+#[must_use]
+pub(crate) fn decode_vrau_packet(bytes: &[u8]) -> Option<LiveAudioControl> {
+    if bytes.len() < VRAU_PACKET_SIZE || bytes.get(0..4) != Some(b"VRAU".as_slice()) {
+        return None;
+    }
+    let volume_percent = u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?)
+        .min(viberden_audio_host::MAX_MASTER_VOLUME_PERCENT);
+    let muted = *bytes.get(6)? != 0;
+    Some(LiveAudioControl {
+        volume_percent,
+        muted,
+    })
+}
+
 /// Writes as much of `bytes` as `budget` allows and returns how much went out.
 ///
 /// With `give_up_untouched` a peer that accepts nothing is not waited for.
@@ -664,12 +705,13 @@ impl StreamDisconnectState {
     }
 }
 
-/// Non-blocking inbound `VRIN` / `VRKB` reader half of a split [`FrameStreamClient`].
+/// Non-blocking inbound `VRIN` / `VRKB` / `VRAU` reader half of a split [`FrameStreamClient`].
 pub(crate) struct FrameStreamInputReader {
     stream: TcpStream,
     rx_buf: Vec<u8>,
     latest_npad: Option<HidInputSample>,
     latest_keyboard: Option<HidKeyboardSample>,
+    pending_audio: Option<LiveAudioControl>,
     disconnect: Arc<StreamDisconnectState>,
 }
 
@@ -677,6 +719,7 @@ impl FrameStreamInputReader {
     fn clear_on_disconnect(&mut self) {
         self.latest_npad = None;
         self.latest_keyboard = None;
+        self.pending_audio = None;
         self.rx_buf.clear();
     }
 
@@ -685,18 +728,19 @@ impl FrameStreamInputReader {
         self.clear_on_disconnect();
     }
 
-    /// Drains any available `VRIN` / `VRKB` packets without blocking (bounded per poll by
+    /// Drains any available `VRIN` / `VRKB` / `VRAU` packets without blocking (bounded per poll by
     /// [`MAX_INBOUND_BYTES_PER_POLL`]) and returns decoded updates.
     pub(crate) fn poll_inputs(&mut self) -> Vec<InboundInputPacket> {
         if self.disconnect.is_disconnected() {
             self.clear_on_disconnect();
             return Vec::new();
         }
-        match FrameStreamClient::poll_inputs_from_reader(
+        match FrameStreamClient::poll_inputs_from_reader_with_audio(
             &mut self.stream,
             &mut self.rx_buf,
             &mut self.latest_npad,
             &mut self.latest_keyboard,
+            &mut self.pending_audio,
         ) {
             Ok(out) => out,
             Err(reason) => {
@@ -704,6 +748,16 @@ impl FrameStreamInputReader {
                 Vec::new()
             }
         }
+    }
+
+    /// Takes the latest pending `VRAU` live audio volume/mute update, if any arrived since the
+    /// last call.
+    #[must_use]
+    pub(crate) fn take_pending_audio(&mut self) -> Option<LiveAudioControl> {
+        if self.disconnect.is_disconnected() {
+            return None;
+        }
+        self.pending_audio.take()
     }
 
     /// Returns the most recent `VRIN` sample received, or `None` once disconnected.
@@ -914,6 +968,7 @@ impl FrameStreamClient {
                 rx_buf: Vec::with_capacity(256),
                 latest_npad: None,
                 latest_keyboard: None,
+                pending_audio: None,
                 disconnect: Arc::clone(&disconnect),
             },
             writer: FrameStreamWriter {
@@ -968,6 +1023,7 @@ impl FrameStreamClient {
         rx_buf: &mut Vec<u8>,
         latest_npad: &mut Option<HidInputSample>,
         latest_keyboard: &mut Option<HidKeyboardSample>,
+        pending_audio: &mut Option<LiveAudioControl>,
         out: &mut Vec<InboundInputPacket>,
     ) {
         while rx_buf.len() >= 4 {
@@ -990,6 +1046,15 @@ impl FrameStreamClient {
                     out.push(InboundInputPacket::Keyboard(kb));
                 }
                 rx_buf.drain(..VRKB_PACKET_SIZE);
+            } else if magic == Some(b"VRAU".as_slice()) {
+                if rx_buf.len() < VRAU_PACKET_SIZE {
+                    break;
+                }
+                if let Some(audio) = decode_vrau_packet(rx_buf) {
+                    *pending_audio = Some(audio);
+                    out.push(InboundInputPacket::Audio(audio));
+                }
+                rx_buf.drain(..VRAU_PACKET_SIZE);
             } else {
                 // Re-sync one byte forward on unknown framing bytes.
                 rx_buf.drain(..1);
@@ -997,11 +1062,29 @@ impl FrameStreamClient {
         }
     }
 
+    #[cfg(test)]
     fn poll_inputs_from_reader<R: Read>(
         reader: &mut R,
         rx_buf: &mut Vec<u8>,
         latest_npad: &mut Option<HidInputSample>,
         latest_keyboard: &mut Option<HidKeyboardSample>,
+    ) -> Result<Vec<InboundInputPacket>, String> {
+        let mut ignored_audio = None;
+        Self::poll_inputs_from_reader_with_audio(
+            reader,
+            rx_buf,
+            latest_npad,
+            latest_keyboard,
+            &mut ignored_audio,
+        )
+    }
+
+    fn poll_inputs_from_reader_with_audio<R: Read>(
+        reader: &mut R,
+        rx_buf: &mut Vec<u8>,
+        latest_npad: &mut Option<HidInputSample>,
+        latest_keyboard: &mut Option<HidKeyboardSample>,
+        pending_audio: &mut Option<LiveAudioControl>,
     ) -> Result<Vec<InboundInputPacket>, String> {
         let mut out = Vec::new();
         if let Some(reason) = drain_rx_nonblocking(reader, MAX_INBOUND_BYTES_PER_POLL, |chunk| {
@@ -1009,7 +1092,7 @@ impl FrameStreamClient {
             // polls (at most VRKB_PACKET_SIZE - 1 = 43 B) can never be evicted by the
             // 4096 B ring cap when the next poll fills the per-poll byte budget.
             Self::append_rx_bytes_to(rx_buf, chunk);
-            Self::parse_rx_packets(rx_buf, latest_npad, latest_keyboard, &mut out);
+            Self::parse_rx_packets(rx_buf, latest_npad, latest_keyboard, pending_audio, &mut out);
         }) {
             return Err(reason);
         }
@@ -2231,5 +2314,52 @@ mod tests {
         // Strictly 36 bytes on the wire: zero pixel bytes follow `VRTM`.
         assert_eq!(received.len(), VRFR_HEADER_SIZE);
         assert_eq!(received.as_slice(), &encoded);
+    }
+
+    #[test]
+    fn vrau_audio_control_packet_decodes_and_coexists_with_vrin() {
+        let mut pkt = [0_u8; VRAU_PACKET_SIZE];
+        pkt[0..4].copy_from_slice(b"VRAU");
+        pkt[4..6].copy_from_slice(&145_u16.to_le_bytes());
+        pkt[6] = 0;
+        let ctrl = decode_vrau_packet(&pkt).unwrap();
+        assert_eq!(ctrl.volume_percent, 145);
+        assert!(!ctrl.muted);
+        assert!((ctrl.effective_gain() - 1.45).abs() < 0.001);
+
+        let mut muted_pkt = [0_u8; VRAU_PACKET_SIZE];
+        muted_pkt[0..4].copy_from_slice(b"VRAU");
+        muted_pkt[4..6].copy_from_slice(&250_u16.to_le_bytes()); // clamped to 200
+        muted_pkt[6] = 1;
+        let muted_ctrl = decode_vrau_packet(&muted_pkt).unwrap();
+        assert_eq!(muted_ctrl.volume_percent, 200);
+        assert!(muted_ctrl.muted);
+        assert_eq!(muted_ctrl.effective_gain(), 0.0);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut stream = Vec::new();
+            stream.extend_from_slice(&pkt);
+            stream.extend_from_slice(&muted_pkt);
+            sock.write_all(&stream).unwrap();
+            thread::sleep(Duration::from_millis(80));
+        });
+
+        let client = FrameStreamClient::connect(addr).unwrap();
+        let (mut reader, _writer) = client.split();
+        let mut got = None;
+        for _ in 0..50 {
+            let _ = reader.poll_inputs();
+            if let Some(a) = reader.take_pending_audio() {
+                got = Some(a);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(got.is_some());
+        assert_eq!(reader.take_pending_audio(), None);
+        srv.join().unwrap();
     }
 }

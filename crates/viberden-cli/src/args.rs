@@ -174,6 +174,9 @@ pub(crate) struct RunLogArgs {
     pub(crate) gamepad: Option<GamepadSelection>,
     pub(crate) gamepad_layout: GamepadLayout,
     pub(crate) audio: Option<AudioSelection>,
+    pub(crate) audio_device: Option<String>,
+    pub(crate) audio_volume: Option<u16>,
+    pub(crate) audio_muted: Option<bool>,
     pub(crate) frame_tcp: Option<SocketAddr>,
     pub(crate) present_hwnd: Option<u64>,
     pub(crate) input_tcp: Option<SocketAddr>,
@@ -229,6 +232,19 @@ impl RunLogArgs {
                 }
             }
             Some(sel) => sel,
+        }
+    }
+
+    /// Builds the startup [`viberden_audio_host::HostAudioConfig`] from CLI/config audio options.
+    #[must_use]
+    pub(crate) fn host_audio_config(&self) -> viberden_audio_host::HostAudioConfig {
+        viberden_audio_host::HostAudioConfig {
+            device_id: self.audio_device.clone(),
+            volume_percent: self
+                .audio_volume
+                .unwrap_or(viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT)
+                .min(viberden_session::MAX_AUDIO_VOLUME_PERCENT),
+            muted: self.audio_muted.unwrap_or(false),
         }
     }
 }
@@ -294,7 +310,8 @@ pub(crate) const fn usage() -> &'static str {
      [--stats <spec>] [--stats-window <1..30>] [--log-file <path>] \\\n    \
      [--frametimes-csv <path>] [--service-gaps <path>] [--dump-failed-shaders <dir>] [--dump-shaders <dir>] \\\n    \
      [--control-pipe <path>] [--allow-read-mem] \\\n    \
-     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] [--audio auto|wasapi|null|off] \\\n    \
+     [--gamepad off|auto|0..3] [--gamepad-layout nintendo|xbox] \\\n    \
+     [--audio auto|wasapi|null|off] [--audio-device <id|auto>] [--audio-volume <0..=200>] [--audio-mute] \\\n    \
      [--controller pro|dual-joycon|left-joycon|right-joycon|handheld|gamecube] [--frame-tcp <ip:port>] \\\n    \
      [--present-hwnd <hwnd>] [--input-tcp <ip:port>] \\\n    \
      [--gpu <substring>] [--resolution-scale 0.5x|0.75x|1x|1.5x|2x|3x|4x] \\\n    \
@@ -582,7 +599,8 @@ fn parse_run_args(rest: &[String]) -> Result<CliCommand, String> {
             }
             "--allow-read-mem" => set_bool(&mut log.allow_read_mem, arg)?,
             "--disable-mod" => log.disabled_mods.push(parse_mod_folder_name(&mut it)?),
-            "--gamepad" | "--gamepad-layout" | "--audio" | "--frame-tcp" | "--present-hwnd"
+            "--gamepad" | "--gamepad-layout" | "--audio" | "--audio-device"
+            | "--audio-volume" | "--audio-mute" | "--frame-tcp" | "--present-hwnd"
             | "--input-tcp" => {
                 parse_run_io_transport_flag(arg, &mut it, &mut log, &mut gamepad_layout)?;
             }
@@ -658,6 +676,32 @@ fn parse_run_io_transport_flag(
             parse_audio_selection(next_arg(it, flag)?)?,
             flag,
         ),
+        "--audio-device" => {
+            let raw = next_arg(it, flag)?;
+            if raw.chars().any(char::is_control)
+                || raw.len() > viberden_session::MAX_AUDIO_DEVICE_ID_BYTES
+            {
+                return Err(format!("invalid `--audio-device`: `{raw}`"));
+            }
+            set_once(&mut log.audio_device, raw.trim().to_owned(), flag)
+        }
+        "--audio-volume" => {
+            let raw = next_arg(it, flag)?;
+            let parsed = raw.parse::<u16>().map_err(|_| {
+                format!(
+                    "invalid `--audio-volume`: `{raw}` (expected 0..={})",
+                    viberden_session::MAX_AUDIO_VOLUME_PERCENT
+                )
+            })?;
+            if parsed > viberden_session::MAX_AUDIO_VOLUME_PERCENT {
+                return Err(format!(
+                    "invalid `--audio-volume`: `{raw}` (expected 0..={})",
+                    viberden_session::MAX_AUDIO_VOLUME_PERCENT
+                ));
+            }
+            set_once(&mut log.audio_volume, parsed, flag)
+        }
+        "--audio-mute" => set_once(&mut log.audio_muted, true, flag),
         "--frame-tcp" => set_once(
             &mut log.frame_tcp,
             parse_loopback_frame_addr(next_arg(it, flag)?)?,

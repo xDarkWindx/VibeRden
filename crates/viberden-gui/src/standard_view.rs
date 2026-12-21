@@ -30,6 +30,12 @@ pub(crate) enum StandardCommand {
     StopGame,
     RestartGame,
     SaveSettings,
+    /// Adjusts master volume / mute live from the status bar (persists when `persist` is true).
+    SetAudioLive {
+        volume_percent: u16,
+        muted: bool,
+        persist: bool,
+    },
 }
 
 /// Output of one standard-view frame: discrete commands plus optional native swapchain rect.
@@ -1217,6 +1223,69 @@ fn render_bottom_status_bar(
                         (String::from("IDLE"), pal.muted)
                     };
                     ui.label(RichText::new(fps_text).small().monospace().color(fps_color));
+                    ui.separator();
+                    let muted = runtime.audio.muted;
+                    let mut vol = runtime.audio.volume_percent;
+                    let vol_text = if muted {
+                        String::from("Mudo")
+                    } else {
+                        format!("{vol}%")
+                    };
+                    let vol_lbl = ui.add(
+                        egui::Label::new(
+                            RichText::new(vol_text)
+                                .small()
+                                .monospace()
+                                .color(if muted {
+                                    Color32::from_rgb(240, 140, 80)
+                                } else {
+                                    pal.text
+                                }),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if vol_lbl.double_clicked() {
+                        actions.push(StandardCommand::SetAudioLive {
+                            volume_percent: viberden_session::DEFAULT_AUDIO_VOLUME_PERCENT,
+                            muted: false,
+                            persist: true,
+                        });
+                    }
+                    vol_lbl.on_hover_text("Duplo clique para restaurar 100%");
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = 72.0;
+                        let slider = ui.add(
+                            egui::Slider::new(
+                                &mut vol,
+                                0..=viberden_session::MAX_AUDIO_VOLUME_PERCENT,
+                            )
+                            .show_value(false),
+                        );
+                        if slider.changed() || slider.drag_stopped() {
+                            actions.push(StandardCommand::SetAudioLive {
+                                volume_percent: vol,
+                                muted,
+                                persist: slider.drag_stopped() || slider.lost_focus(),
+                            });
+                        }
+                        slider.on_hover_text("Volume mestre ao vivo (0%–200%)");
+                    });
+                    if ui
+                        .small_button(
+                            RichText::new(if muted { "Mudo" } else { "Som" }).color(if muted {
+                                Color32::from_rgb(240, 140, 80)
+                            } else {
+                                pal.text
+                            }),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StandardCommand::SetAudioLive {
+                            volume_percent: runtime.audio.volume_percent,
+                            muted: !muted,
+                            persist: true,
+                        });
+                    }
                 });
             });
         });

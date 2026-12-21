@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+viberden-audio-host = { path = "../viberden-audio-host" }
 viberden-hos = { path = "../viberden-hos" }
 viberden-build-info = { path = "../viberden-build-info" }
 viberden-policy = { path = "../viberden-policy" }

@@ -5,11 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2, pos2};
+use viberden_audio_host::{AudioOutputDevice, enumerate_output_devices};
 use viberden_policy::{GpuResidencyMode, MemoryLayoutMode, ModeKind, PolicyId, PresentFilterMode};
 use viberden_session::{
-    AspectRatioMode, ControllerStyle, DockedMode, FullscreenMode, MAX_FSR_SHARPNESS_PERCENT,
-    MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode, ResolutionScale, SystemLanguage,
-    SystemRegion, UserDataDirs, VSyncMode, resolve_effective_save_dir,
+    AspectRatioMode, AudioBackendMode, ControllerStyle, DEFAULT_AUDIO_DEVICE_ID,
+    DEFAULT_AUDIO_VOLUME_PERCENT, DockedMode, FullscreenMode, MAX_AUDIO_VOLUME_PERCENT,
+    MAX_FSR_SHARPNESS_PERCENT, MAX_SPEED_PERCENT, MIN_SPEED_PERCENT, PresentAaMode,
+    ResolutionScale, SystemLanguage, SystemRegion, UserDataDirs, VSyncMode,
+    resolve_effective_save_dir,
 };
 use viberden_theme::{
     DEFAULT_DEBUG_SERVER_PIPE, DIAG_DUMP_SHADERS, DIAG_FLUSH_PER_LINE, DIAG_GPU_TIMESTAMPS,
@@ -30,6 +33,7 @@ pub(crate) enum SettingsTab {
     #[default]
     Appearance,
     Graphics,
+    Audio,
     System,
     Filesystem,
     Library,
@@ -38,6 +42,26 @@ pub(crate) enum SettingsTab {
     LogsAndDiagnostics,
     /// Hidden Performance Lab tab unlocked via `Ctrl+Shift+P` or 5 clicks on Emulation heading.
     PerfLab,
+}
+
+/// Cached list of host audio output devices for the Settings `Áudio` tab (avoids COM queries per frame).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct AudioUiState {
+    pub(crate) devices: Vec<AudioOutputDevice>,
+    pub(crate) loaded: bool,
+}
+
+impl AudioUiState {
+    pub(crate) fn ensure_loaded(&mut self) {
+        if !self.loaded {
+            self.refresh();
+        }
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        self.devices = enumerate_output_devices();
+        self.loaded = true;
+    }
 }
 
 /// UI state for the hidden Performance Lab tab.
@@ -63,6 +87,8 @@ pub(crate) struct SettingsActions {
     pub(crate) reload_themes: bool,
     /// Rescan game library directories.
     pub(crate) rescan_library: bool,
+    /// Master volume or mute changed and should be pushed live to any running game via `VRAU`.
+    pub(crate) audio_live_changed: bool,
 }
 
 /// Renders the modal/floating Settings window when `open` is true.
@@ -82,6 +108,7 @@ pub(crate) fn show_settings_window(
     controls_preview: ControlsPreviewState,
     remapping_action: &mut Option<KeyAction>,
     perf_lab: &mut PerfLabUiState,
+    audio_ui: &mut AudioUiState,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     if !*open {
@@ -103,6 +130,7 @@ pub(crate) fn show_settings_window(
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(tab, SettingsTab::Appearance, "Aparência");
                 ui.selectable_value(tab, SettingsTab::Graphics, "Gráficos");
+                ui.selectable_value(tab, SettingsTab::Audio, "Áudio");
                 ui.selectable_value(tab, SettingsTab::System, "Sistema");
                 ui.selectable_value(tab, SettingsTab::Filesystem, "Arquivos");
                 ui.selectable_value(tab, SettingsTab::Library, "Biblioteca");
@@ -131,6 +159,12 @@ pub(crate) fn show_settings_window(
                     ui.heading("Gráficos e Apresentação (Vulkan 1.3)");
                     ui.add_space(4.0);
                     render_graphics_section(ui, settings, runtime, &mut actions);
+                }
+                SettingsTab::Audio => {
+                    ui.heading("Áudio (Windows WASAPI / HOS DSP)");
+                    ui.add_space(4.0);
+                    audio_ui.ensure_loaded();
+                    render_audio_section(ui, runtime, audio_ui, &mut actions);
                 }
                 SettingsTab::System => {
                     ui.heading("Sistema e Região (HOS)");
@@ -198,6 +232,126 @@ pub(crate) fn show_settings_window(
         });
 
     actions
+}
+
+pub(crate) fn render_audio_section(
+    ui: &mut egui::Ui,
+    runtime: &mut RuntimeSettings,
+    audio_ui: &mut AudioUiState,
+    actions: &mut SettingsActions,
+) {
+    egui::Grid::new("settings_audio_grid")
+        .num_columns(2)
+        .spacing([12.0, 8.0])
+        .show(ui, |ui| {
+            ui.label("Backend de Áudio:");
+            egui::ComboBox::from_id_salt("audio_backend_combo")
+                .selected_text(runtime.audio.backend.label())
+                .show_ui(ui, |ui| {
+                    for mode in AudioBackendMode::ALL {
+                        if ui
+                            .selectable_value(&mut runtime.audio.backend, mode, mode.label())
+                            .changed()
+                        {
+                            actions.save_settings = true;
+                        }
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Dispositivo de Saída:");
+            ui.horizontal(|ui| {
+                let selected_label = match runtime.audio.explicit_device_id() {
+                    None => String::from("Padrão do Windows (Automático)"),
+                    Some(saved_id) => audio_ui
+                        .devices
+                        .iter()
+                        .find(|d| d.id == saved_id)
+                        .map_or_else(
+                            || String::from("(Dispositivo desconectado — usando padrão)"),
+                            |d| {
+                                if d.is_default {
+                                    format!("{} (Padrão)", d.name)
+                                } else {
+                                    d.name.clone()
+                                }
+                            },
+                        ),
+                };
+                egui::ComboBox::from_id_salt("audio_device_combo")
+                    .width(280.0)
+                    .selected_text(selected_label)
+                    .show_ui(ui, |ui| {
+                        let is_auto = runtime.audio.explicit_device_id().is_none();
+                        if ui
+                            .selectable_label(is_auto, "Padrão do Windows (Automático)")
+                            .clicked()
+                        {
+                            runtime.audio.device_id = String::from(DEFAULT_AUDIO_DEVICE_ID);
+                            actions.save_settings = true;
+                        }
+                        for dev in &audio_ui.devices {
+                            let label = if dev.is_default {
+                                format!("{} (Padrão)", dev.name)
+                            } else {
+                                dev.name.clone()
+                            };
+                            let selected = runtime.audio.explicit_device_id() == Some(dev.id.as_str());
+                            if ui.selectable_label(selected, label).clicked() {
+                                runtime.audio.device_id.clone_from(&dev.id);
+                                actions.save_settings = true;
+                            }
+                        }
+                    });
+                if ui.button("Atualizar lista").clicked() {
+                    audio_ui.refresh();
+                }
+            });
+            ui.end_row();
+
+            ui.label("Volume Mestre:");
+            ui.horizontal(|ui| {
+                let slider = ui.add(
+                    egui::Slider::new(
+                        &mut runtime.audio.volume_percent,
+                        0..=MAX_AUDIO_VOLUME_PERCENT,
+                    )
+                    .suffix("%"),
+                );
+                if slider.changed() {
+                    actions.audio_live_changed = true;
+                    actions.save_settings = true;
+                }
+                if runtime.audio.volume_percent != DEFAULT_AUDIO_VOLUME_PERCENT
+                    && ui.button("100%").clicked()
+                {
+                    runtime.audio.volume_percent = DEFAULT_AUDIO_VOLUME_PERCENT;
+                    actions.audio_live_changed = true;
+                    actions.save_settings = true;
+                }
+            });
+            ui.end_row();
+
+            ui.label("Silenciar (Mudo):");
+            if ui
+                .checkbox(&mut runtime.audio.muted, "Silenciar saída de áudio")
+                .changed()
+            {
+                actions.audio_live_changed = true;
+                actions.save_settings = true;
+            }
+            ui.end_row();
+        });
+
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(
+            "Volume e Mudo são aplicados ao vivo (também acessíveis na barra de status). \
+             Alterações de backend ou dispositivo entram em vigor no próximo lançamento do jogo.",
+        )
+        .small()
+        .weak(),
+    );
 }
 
 pub(crate) fn render_graphics_section(
@@ -2138,10 +2292,12 @@ mod tests {
         let catalog = viberden_theme::ThemeCatalog::builtin();
         let mut remap = None;
         let mut perf_lab = super::PerfLabUiState::default();
+        let mut audio_ui = super::AudioUiState::default();
 
         for (tab, expected_needle) in [
             (SettingsTab::Appearance, "Tema da Interface:"),
             (SettingsTab::Graphics, "Residência GPU:"),
+            (SettingsTab::Audio, "Dispositivo de Saída:"),
             (SettingsTab::Filesystem, "Cartão SD (--sd-dir):"),
             (SettingsTab::Library, "+ Adicionar pasta de jogos"),
             (SettingsTab::Controls, "Tipo de Controle (Player 1):"),
@@ -2172,6 +2328,7 @@ mod tests {
                         ControlsPreviewState::default(),
                         &mut remap,
                         &mut perf_lab,
+                        &mut audio_ui,
                     );
                 });
                 last_text = collect_shape_texts(&out.shapes);

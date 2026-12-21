@@ -46,8 +46,8 @@ impl<'a> EmitState<'a> {
         let Some(cfg_blk) = self.cfg_blocks.get(pc) else {
             return Ok(());
         };
-        let (r_orig, u_orig) = self.entry_origins.get(pc).cloned().unwrap_or_default();
-        ctx.begin_cfg_block(r_orig, u_orig);
+        let orig = self.entry_origins.get(pc).cloned().unwrap_or_default();
+        ctx.begin_cfg_block(orig);
         self.decoded_count = self.decoded_count.saturating_add(cfg_blk.control_insns);
         for insn in &cfg_blk.body {
             self.decoded_count = self.decoded_count.saturating_add(1);
@@ -301,16 +301,32 @@ impl<'a> EmitState<'a> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "structured lowering threads origin snapshots, proven SSBO bases, and two-phase probe flags"
+)]
 pub(super) fn emit_structured_program(
     header: &MaxwellHeader,
     cfg_blocks: &[CfgBlock],
     ast: &[StructuredNode],
     config: &TranslateConfig,
     entry_origins: &[BlockOriginSnapshot],
+    known_ssbos: &std::collections::BTreeSet<(u32, u32)>,
     probing: bool,
-) -> Result<(AmpereLowerOutput, Vec<BlockOriginSummary>, bool), ShaderError> {
+    suppress_live_in_cbuf: bool,
+) -> Result<
+    (
+        AmpereLowerOutput,
+        Vec<BlockOriginSummary>,
+        bool,
+        std::collections::BTreeSet<(u32, u32)>,
+    ),
+    ShaderError,
+> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
     ctx.probing_origins = probing;
+    ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
+    ctx.known_ssbos = known_ssbos.clone();
 
     let entry_block = ctx.cur_block;
     let body_start = ctx.program.reserve_block_id();
@@ -330,6 +346,7 @@ pub(super) fn emit_structured_program(
     ctx.init_cfg_entry_locals(None, body_start);
 
     let origin_missing = ctx.origin_missing;
+    let found_ssbos = std::mem::take(&mut ctx.known_ssbos);
     let unknown_opcodes_mitigated = ctx.unknown_mitigated;
     let summaries = state
         .summaries
@@ -341,5 +358,5 @@ pub(super) fn emit_structured_program(
         instructions_decoded: state.decoded_count,
         unknown_opcodes_mitigated,
     };
-    Ok((out, summaries, origin_missing))
+    Ok((out, summaries, origin_missing, found_ssbos))
 }

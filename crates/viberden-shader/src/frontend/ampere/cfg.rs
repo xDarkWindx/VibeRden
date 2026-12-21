@@ -621,53 +621,149 @@ fn build_cfg(
     Ok(out)
 }
 
-pub(super) type BlockOriginSnapshot = (BTreeMap<u8, CbufOrigin>, BTreeMap<u8, CbufOrigin>);
+#[derive(Default, Clone, PartialEq, Eq)]
+pub(super) struct BlockOriginSnapshot {
+    pub(super) regs: BTreeMap<u8, CbufOrigin>,
+    pub(super) uregs: BTreeMap<u8, CbufOrigin>,
+    pub(super) guarded_regs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    pub(super) guarded_uregs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    pub(super) sole_guarded_regs: BTreeMap<u8, CbufOrigin>,
+}
 
 fn apply_summary(entry: &BlockOriginSnapshot, summary: &BlockOriginSummary) -> BlockOriginSnapshot {
-    let mut out_r = entry.0.clone();
+    let mut out_r = entry.regs.clone();
     for k in &summary.killed_regs {
         out_r.remove(k);
     }
     for (&k, &v) in &summary.gen_regs {
         out_r.insert(k, v);
     }
-    let mut out_u = entry.1.clone();
+    let mut out_u = entry.uregs.clone();
     for k in &summary.killed_uregs {
         out_u.remove(k);
     }
     for (&k, &v) in &summary.gen_uregs {
         out_u.insert(k, v);
     }
-    (out_r, out_u)
+    let mut out_gr = entry.guarded_regs.clone();
+    out_gr.retain(|r, (g, _)| {
+        !summary.killed_regs.contains(r) && !summary.killed_preds.contains(&g.index)
+    });
+    for (&k, &v) in &summary.gen_guarded_regs {
+        out_gr.insert(k, v);
+    }
+    let mut out_gu = entry.guarded_uregs.clone();
+    out_gu.retain(|u, (g, _)| {
+        !summary.killed_uregs.contains(u) && !summary.killed_upreds.contains(&g.index)
+    });
+    for (&k, &v) in &summary.gen_guarded_uregs {
+        out_gu.insert(k, v);
+    }
+    let mut out_sgr = entry.sole_guarded_regs.clone();
+    for k in &summary.killed_regs {
+        out_sgr.remove(k);
+    }
+    for (&k, &v) in &summary.gen_sole_guarded_regs {
+        out_sgr.insert(k, v);
+    }
+    BlockOriginSnapshot {
+        regs: out_r,
+        uregs: out_u,
+        guarded_regs: out_gr,
+        guarded_uregs: out_gu,
+        sole_guarded_regs: out_sgr,
+    }
+}
+
+fn merge_origin(a: CbufOrigin, b: CbufOrigin) -> Option<CbufOrigin> {
+    if a == b {
+        Some(a)
+    } else if a.base() == b.base() {
+        let (bank, byte_offset) = a.base();
+        Some(CbufOrigin::Based { bank, byte_offset })
+    } else {
+        None
+    }
 }
 
 fn propagate_block_origins(
     cfg_blocks: &[CfgBlock],
     summaries: &[BlockOriginSummary],
+    forward_only: bool,
 ) -> Vec<BlockOriginSnapshot> {
     let n = cfg_blocks.len();
     let mut entry: Vec<Option<BlockOriginSnapshot>> = vec![None; n];
     if let Some(first) = entry.first_mut() {
-        *first = Some((BTreeMap::new(), BTreeMap::new()));
+        *first = Some(BlockOriginSnapshot::default());
     }
     let mut work: VecDeque<usize> = VecDeque::new();
     work.push_back(0);
 
-    let merge_map = |dst: &mut BTreeMap<u8, CbufOrigin>, src: &BTreeMap<u8, CbufOrigin>| -> bool {
+    fn merge_origin_map(
+        dst: &mut BTreeMap<u8, CbufOrigin>,
+        src: &BTreeMap<u8, CbufOrigin>,
+    ) -> bool {
         let mut changed = false;
-        let to_remove: Vec<u8> = dst
+        let updates: Vec<(u8, Option<CbufOrigin>)> = dst
             .iter()
             .filter_map(|(&k, &v)| match src.get(&k) {
-                Some(&sv) if sv == v => None,
-                _ => Some(k),
+                Some(&sv) => {
+                    let merged = merge_origin(v, sv);
+                    if merged == Some(v) {
+                        None
+                    } else {
+                        Some((k, merged))
+                    }
+                }
+                None => Some((k, None)),
             })
             .collect();
-        for k in to_remove {
-            dst.remove(&k);
+        for (k, next) in updates {
+            match next {
+                Some(v) => {
+                    dst.insert(k, v);
+                }
+                None => {
+                    dst.remove(&k);
+                }
+            }
             changed = true;
         }
         changed
-    };
+    }
+
+    fn merge_guarded_origin_map(
+        dst: &mut BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+        src: &BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    ) -> bool {
+        let mut changed = false;
+        let updates: Vec<(u8, Option<(AmpereGuard, CbufOrigin)>)> = dst
+            .iter()
+            .filter_map(|(&k, &(g, v))| match src.get(&k) {
+                Some(&(sg, sv)) if sg == g => {
+                    let merged = merge_origin(v, sv).map(|m| (g, m));
+                    if merged == Some((g, v)) {
+                        None
+                    } else {
+                        Some((k, merged))
+                    }
+                }
+                _ => Some((k, None)),
+            })
+            .collect();
+        for (k, next) in updates {
+            match next {
+                Some(v) => {
+                    dst.insert(k, v);
+                }
+                None => {
+                    dst.remove(&k);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
 
     let mut iterations = 0usize;
     let max_iters = n.saturating_mul(16).max(64);
@@ -700,6 +796,9 @@ fn propagate_block_origins(
             let Ok(s_idx) = usize::try_from(succ) else {
                 continue;
             };
+            if forward_only && s_idx <= b_idx {
+                continue;
+            }
             let Some(slot) = entry.get_mut(s_idx) else {
                 continue;
             };
@@ -708,10 +807,20 @@ fn propagate_block_origins(
                     *slot = Some(out_snap.clone());
                     work.push_back(s_idx);
                 }
-                Some((r_map, u_map)) => {
-                    let c1 = merge_map(r_map, &out_snap.0);
-                    let c2 = merge_map(u_map, &out_snap.1);
-                    if c1 || c2 {
+                Some(existing) => {
+                    let c1 = merge_origin_map(&mut existing.regs, &out_snap.regs);
+                    let c2 = merge_origin_map(&mut existing.uregs, &out_snap.uregs);
+                    let c3 =
+                        merge_guarded_origin_map(&mut existing.guarded_regs, &out_snap.guarded_regs);
+                    let c4 = merge_guarded_origin_map(
+                        &mut existing.guarded_uregs,
+                        &out_snap.guarded_uregs,
+                    );
+                    let c5 = merge_origin_map(
+                        &mut existing.sole_guarded_regs,
+                        &out_snap.sole_guarded_regs,
+                    );
+                    if c1 || c2 || c3 || c4 || c5 {
                         work.push_back(s_idx);
                     }
                 }
@@ -743,34 +852,118 @@ pub(super) fn lower_general_cfg(
 
     let structured = try_structurize_cfg(&cfg_blocks);
     let empty_origins: Vec<BlockOriginSnapshot> = vec![Default::default(); cfg_blocks.len()];
-    let (probe_out, summaries, origin_missing) = if let Some(ref ast) = structured {
-        emit_structured_program(header, &cfg_blocks, ast, config, &empty_origins, true)?
-    } else {
-        emit_cfg_program(header, &cfg_blocks, config, &empty_origins, true)?
+    let mut known_ssbos: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let run_pass = |origins: &[BlockOriginSnapshot],
+                    ssbos: &BTreeSet<(u32, u32)>,
+                    probing: bool,
+                    suppress_live_in_cbuf: bool|
+     -> Result<
+        (
+            AmpereLowerOutput,
+            Vec<BlockOriginSummary>,
+            bool,
+            BTreeSet<(u32, u32)>,
+        ),
+        ShaderError,
+    > {
+        if let Some(ref ast) = structured {
+            emit_structured_program(
+                header,
+                &cfg_blocks,
+                ast,
+                config,
+                origins,
+                ssbos,
+                probing,
+                suppress_live_in_cbuf,
+            )
+        } else {
+            emit_cfg_program(
+                header,
+                &cfg_blocks,
+                config,
+                origins,
+                ssbos,
+                probing,
+                suppress_live_in_cbuf,
+            )
+        }
     };
 
+    let (probe_out, mut summaries, origin_missing, found_ssbos) =
+        run_pass(&empty_origins, &known_ssbos, true, true)?;
     if !origin_missing {
         return Ok(probe_out);
     }
+    known_ssbos.extend(found_ssbos);
 
-    let propagated = propagate_block_origins(&cfg_blocks, &summaries);
-    let (final_out, _, _) = if let Some(ref ast) = structured {
-        emit_structured_program(header, &cfg_blocks, ast, config, &propagated, false)?
-    } else {
-        emit_cfg_program(header, &cfg_blocks, config, &propagated, false)?
-    };
+    // Phase 1: converge forward-edge origins across multi-hop preheader chains (`B0 -> B1 -> loop`)
+    // while suppressing in-place live-in cbuf attribution so unpropagated loop induction pointers
+    // (`R_ptr += stride_cbuf`) never poison `known_ssbos` with stride offsets.
+    let mut cur_origins = propagate_block_origins(&cfg_blocks, &summaries, true);
+    for _ in 0..3 {
+        let (_, next_summaries, _, more_ssbos) =
+            run_pass(&cur_origins, &known_ssbos, true, true)?;
+        let prev_ssbo_len = known_ssbos.len();
+        known_ssbos.extend(more_ssbos);
+        summaries = next_summaries;
+        let next_fwd = propagate_block_origins(&cfg_blocks, &summaries, true);
+        if next_fwd == cur_origins && known_ssbos.len() == prev_ssbo_len {
+            break;
+        }
+        cur_origins = next_fwd;
+    }
+
+    // Phase 2: sound fixed point over ALL CFG edges (including back-edges). All incoming loop
+    // pointer origins are now populated, so epilogue `IADD3 Rd, Roff, c[0][ptr], Rd` where `Rd`
+    // is a scalar live-in resolves cleanly.
+    cur_origins = propagate_block_origins(&cfg_blocks, &summaries, false);
+    for _ in 0..4 {
+        let (out, next_summaries, still_missing, more_ssbos) =
+            run_pass(&cur_origins, &known_ssbos, true, false)?;
+        let prev_ssbo_len = known_ssbos.len();
+        known_ssbos.extend(more_ssbos);
+        summaries = next_summaries;
+        let sound_origins = propagate_block_origins(&cfg_blocks, &summaries, false);
+        if !still_missing && sound_origins == cur_origins {
+            return Ok(out);
+        }
+        if sound_origins == cur_origins && known_ssbos.len() == prev_ssbo_len {
+            break;
+        }
+        cur_origins = sound_origins;
+    }
+
+    let propagated = propagate_block_origins(&cfg_blocks, &summaries, false);
+    let (final_out, _, _, _) = run_pass(&propagated, &known_ssbos, false, false)?;
     Ok(final_out)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CFG lowering threads origin snapshots, proven SSBO bases, and two-phase probe flags"
+)]
 fn emit_cfg_program(
     header: &MaxwellHeader,
     cfg_blocks: &[CfgBlock],
     config: &TranslateConfig,
     entry_origins: &[BlockOriginSnapshot],
+    known_ssbos: &BTreeSet<(u32, u32)>,
     probing: bool,
-) -> Result<(AmpereLowerOutput, Vec<BlockOriginSummary>, bool), ShaderError> {
+    suppress_live_in_cbuf: bool,
+) -> Result<
+    (
+        AmpereLowerOutput,
+        Vec<BlockOriginSummary>,
+        bool,
+        BTreeSet<(u32, u32)>,
+    ),
+    ShaderError,
+> {
     let mut ctx = AmpereLowerCtx::new_for_cfg(header, config);
     ctx.probing_origins = probing;
+    ctx.suppress_live_in_cbuf = suppress_live_in_cbuf;
+    ctx.known_ssbos = known_ssbos.clone();
 
     let entry_block = ctx.cur_block;
     let pc_local = ctx.program.new_local(IrType::U32);
@@ -843,8 +1036,8 @@ fn emit_cfg_program(
         };
         ctx.program.push_block(blk_id);
         ctx.cur_block = blk_id;
-        let (r_orig, u_orig) = entry_origins.get(idx).cloned().unwrap_or_default();
-        ctx.begin_cfg_block(r_orig, u_orig);
+        let orig = entry_origins.get(idx).cloned().unwrap_or_default();
+        ctx.begin_cfg_block(orig);
         decoded_count = decoded_count.saturating_add(cfg_blk.control_insns);
 
         for insn in &cfg_blk.body {
@@ -875,13 +1068,14 @@ fn emit_cfg_program(
     ctx.init_cfg_entry_locals(Some(pc_local), loop_header);
 
     let origin_missing = ctx.origin_missing;
+    let found_ssbos = std::mem::take(&mut ctx.known_ssbos);
     let unknown_opcodes_mitigated = ctx.unknown_mitigated;
     let out = AmpereLowerOutput {
         program: ctx.into_program(),
         instructions_decoded: decoded_count,
         unknown_opcodes_mitigated,
     };
-    Ok((out, summaries, origin_missing))
+    Ok((out, summaries, origin_missing, found_ssbos))
 }
 
 #[expect(

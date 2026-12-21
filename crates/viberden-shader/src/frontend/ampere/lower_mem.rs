@@ -265,12 +265,21 @@ impl AmpereLowerCtx<'_> {
         };
 
         // 1. General-purpose register base (e.g. `LDG.E Rd, [R2 + imm]` or `[R2 + UR0 + imm]`).
-        // The per-thread register is tried before the uniform operand: SM80+ code loads the
-        // global memory descriptor `c[0][0x118]` into that UR for every LDG/STG, so a UR that
-        // came from the constant buffer is not by itself the buffer's base. The UR value is still
-        // added to the offset, which keeps the address exact whichever operand holds the base.
+        // SM80+ `desc[URn][Ra.64]` cache-policy descriptors are stripped by `lower_ldg`/`lower_stg`
+        // (`use_uniform == false`), so when `use_uniform` is still true here `uniform_reg` is a real
+        // uniform address operand to add to the effective byte offset.
         if reg < REG_RZ {
-            let r_orig = self.reg_origins.get(&reg).copied();
+            let r_orig = self.reg_origin(reg).or_else(|| {
+                // Predicated global memory ops may use a pointer computed under a predicate that
+                // was subsequently spilled/restored into another predicate register (`P2R`->`LOP3`).
+                // If `reg` has no unconditional origin and only a single guarded pointer base,
+                // that base is the only valid SSBO on any path where the predicated access fires.
+                if !self.cur_guard.is_always_true() {
+                    self.sole_guarded_reg_origins.get(&reg).copied()
+                } else {
+                    None
+                }
+            });
             let r_lo = self.read_u32(reg);
             if let Some(orig) = r_orig {
                 let (bank, byte_offset) = orig.base();
@@ -285,14 +294,40 @@ impl AmpereLowerCtx<'_> {
                     let u_val = self.read_ur(uniform_reg);
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
                 }
-                let _ = reg_pair;
+                self.known_ssbos.insert((bank, byte_offset));
                 return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+            }
+            // If the low word lost provenance (e.g. mixed scalar+pointer `IADD3`), check the
+            // paired high register (`reg + 1`): an exact high-word origin `c[bank][off + 4]`
+            // (from `LEA.HI`/`LDC.64`/`IMAD.WIDE`, with 8-byte aligned `off`) uniquely proves the
+            // 64-bit SSBO base `(bank, off)`. Guarded by `!self.probing_origins` so initial CFG
+            // probes never pollute `known_ssbos` with unpropagated stride high words.
+            if !self.probing_origins
+                && reg_pair
+                && reg.is_multiple_of(2)
+                && reg < 254
+                && let Some(CbufOrigin::Exact {
+                    bank,
+                    byte_offset: hi_off,
+                }) = self.reg_origin(reg.saturating_add(1))
+            {
+                let lo_off = hi_off.saturating_sub(4);
+                if hi_off >= 4 && lo_off.is_multiple_of(8) {
+                    let base_lo = self.read_cbuf_u32(bank, lo_off, insn_offset)?;
+                    let mut dyn_off = self.emit(Some(IrType::U32), Inst::ISub(r_lo, base_lo));
+                    if use_uniform && uniform_reg < UREG_URZ {
+                        let u_val = self.read_ur(uniform_reg);
+                        dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
+                    }
+                    self.known_ssbos.insert((bank, lo_off));
+                    return Ok((bank, lo_off, add_delta(self, dyn_off, signed_off)));
+                }
             }
         }
 
         // 2. Uniform register base (e.g. `LDG.E Rd, [UR4 + R2 + imm]` where UR4:UR5 came from ULDC.64)
         if use_uniform && uniform_reg < UREG_URZ {
-            let u_orig = self.ureg_origins.get(&uniform_reg).copied();
+            let u_orig = self.ureg_origin(uniform_reg);
             if let Some(orig) = u_orig {
                 let (bank, byte_offset) = orig.base();
                 let u_lo = self.read_ur(uniform_reg);
@@ -307,8 +342,30 @@ impl AmpereLowerCtx<'_> {
                     let r_val = self.read_u32(reg);
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, r_val));
                 }
-                let _ = uniform_pair;
+                self.known_ssbos.insert((bank, byte_offset));
                 return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
+            }
+            if !self.probing_origins
+                && uniform_pair
+                && uniform_reg.is_multiple_of(2)
+                && uniform_reg < 62
+                && let Some(CbufOrigin::Exact {
+                    bank,
+                    byte_offset: hi_off,
+                }) = self.ureg_origin(uniform_reg.saturating_add(1))
+            {
+                let lo_off = hi_off.saturating_sub(4);
+                if hi_off >= 4 && lo_off.is_multiple_of(8) {
+                    let base_lo = self.read_cbuf_u32(bank, lo_off, insn_offset)?;
+                    let u_lo = self.read_ur(uniform_reg);
+                    let mut dyn_off = self.emit(Some(IrType::U32), Inst::ISub(u_lo, base_lo));
+                    if reg != REG_RZ {
+                        let r_val = self.read_u32(reg);
+                        dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, r_val));
+                    }
+                    self.known_ssbos.insert((bank, lo_off));
+                    return Ok((bank, lo_off, add_delta(self, dyn_off, signed_off)));
+                }
             }
         }
 
@@ -321,6 +378,7 @@ impl AmpereLowerCtx<'_> {
                     let u_val = self.read_ur(uniform_reg);
                     dyn_off = self.emit(Some(IrType::U32), Inst::IAdd(dyn_off, u_val));
                 }
+                self.known_ssbos.insert((bank, byte_offset));
                 return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
             }
         }
@@ -334,6 +392,7 @@ impl AmpereLowerCtx<'_> {
                 } else {
                     self.read_u32(reg)
                 };
+                self.known_ssbos.insert((bank, byte_offset));
                 return Ok((bank, byte_offset, add_delta(self, dyn_off, signed_off)));
             }
         }
@@ -358,14 +417,23 @@ impl AmpereLowerCtx<'_> {
         let reg = u8::try_from(insn.bits(24, 8)).unwrap_or(REG_RZ);
         let (use_uniform, uniform_reg, uniform_pair, reg_pair, pred_field, pred_neg) =
             if uniform_form {
-                (
-                    insn.bits(91, 1) != 0,
-                    u8::try_from(insn.bits(32, 6)).unwrap_or(UREG_URZ),
-                    insn.bits(72, 1) != 0,
-                    insn.bits(90, 1) != 0,
-                    u8::try_from(insn.bits(64, 3)).unwrap_or(0),
-                    insn.bits(67, 1) != 0,
-                )
+                let raw_use_uniform = insn.bits(91, 1) != 0;
+                let reg_pair = insn.bits(90, 1) != 0;
+                // SM80+ `desc[URn][Ra.64]` sets bit 76 alongside bits 90..91: `URn` is an L2 cache
+                // policy descriptor, not a base/offset operand (`Vibeden` `lowering/memory.h:162`).
+                let descriptor_address = raw_use_uniform && reg_pair && insn.bits(76, 1) != 0;
+                if descriptor_address {
+                    (false, UREG_URZ, false, true, 0u8, false)
+                } else {
+                    (
+                        raw_use_uniform,
+                        u8::try_from(insn.bits(32, 6)).unwrap_or(UREG_URZ),
+                        insn.bits(72, 1) != 0,
+                        reg_pair,
+                        u8::try_from(insn.bits(64, 3)).unwrap_or(0),
+                        insn.bits(67, 1) != 0,
+                    )
+                }
             } else {
                 (false, UREG_URZ, false, insn.bits(72, 1) != 0, 0u8, false)
             };
@@ -512,12 +580,21 @@ impl AmpereLowerCtx<'_> {
         let data = u8::try_from(insn.bits(32, 8)).unwrap_or(REG_RZ);
         let offset24 = insn.bits(40, 24);
         let (use_uniform, uniform_reg, uniform_pair, reg_pair) = if uniform_form {
-            (
-                insn.bits(91, 1) != 0,
-                u8::try_from(insn.bits(64, 6)).unwrap_or(UREG_URZ),
-                insn.bits(72, 1) != 0,
-                insn.bits(90, 1) != 0,
-            )
+            let raw_use_uniform = insn.bits(91, 1) != 0;
+            let reg_pair = insn.bits(90, 1) != 0;
+            // SM80+ `desc[URn][Ra.64]` sets bit 76 alongside bits 90..91: `URn` is an L2 cache
+            // policy descriptor, not a base/offset operand (`Vibeden` `lowering/memory.h:209`).
+            let descriptor_address = raw_use_uniform && reg_pair && insn.bits(76, 1) != 0;
+            if descriptor_address {
+                (false, UREG_URZ, false, true)
+            } else {
+                (
+                    raw_use_uniform,
+                    u8::try_from(insn.bits(64, 6)).unwrap_or(UREG_URZ),
+                    insn.bits(72, 1) != 0,
+                    reg_pair,
+                )
+            }
         } else {
             (false, UREG_URZ, false, insn.bits(72, 1) != 0)
         };
@@ -540,45 +617,44 @@ impl AmpereLowerCtx<'_> {
 
         match mem_type {
             0..=3 => {
-                let (width_bits, mask) = if mem_type < 2 {
-                    (8u32, 24u32)
+                // Atomic sub-word bitfield clear + set avoids data races when adjacent threads write
+                // disjoint 8-bit or 16-bit lanes of the same 32-bit SSBO word (e.g. FP16 tensors).
+                let (width_mask, shift_mask) = if mem_type < 2 {
+                    (0xFFu32, 24u32)
                 } else {
-                    (16u32, 16u32)
+                    (0xFFFFu32, 16u32)
                 };
                 let src_val = self.read_u32(data);
                 let base_lo = self.read_cbuf_u32(cbuf_binding, cbuf_byte_offset, insn.offset)?;
                 self.emit_predicated_side_effect(guard, |c| {
-                    let old_word = c.emit(
-                        Some(IrType::U32),
-                        Inst::LoadGlobalU32 {
-                            cbuf_binding,
-                            cbuf_byte_offset,
-                            byte_offset,
-                            access_bytes: 4,
-                        },
-                    );
                     let eff_byte = c.emit(Some(IrType::U32), Inst::IAdd(byte_offset, base_lo));
                     let c3 = c.const_u32(3);
                     let sh = c.emit(Some(IrType::U32), Inst::Shl(eff_byte, c3));
-                    let cmask = c.const_u32(mask);
+                    let cmask = c.const_u32(shift_mask);
                     let bit_off = c.emit(Some(IrType::U32), Inst::BitAnd(sh, cmask));
-                    let cnt = c.const_u32(width_bits);
-                    let merged = c.emit(
+                    let wmask = c.const_u32(width_mask);
+                    let lane_mask = c.emit(Some(IrType::U32), Inst::Shl(wmask, bit_off));
+                    let clear_mask = c.emit(Some(IrType::U32), Inst::BitNot(lane_mask));
+                    let val_masked = c.emit(Some(IrType::U32), Inst::BitAnd(src_val, wmask));
+                    let ins_bits = c.emit(Some(IrType::U32), Inst::Shl(val_masked, bit_off));
+                    let _ = c.emit(
                         Some(IrType::U32),
-                        Inst::BitFieldInsert {
-                            base: old_word,
-                            insert: src_val,
-                            offset: bit_off,
-                            count: cnt,
-                        },
-                    );
-                    c.emit(
-                        None,
-                        Inst::StoreGlobalU32 {
+                        Inst::AtomicGlobalU32 {
                             cbuf_binding,
                             cbuf_byte_offset,
                             byte_offset,
-                            value: merged,
+                            op: AtomicOp::And,
+                            value: clear_mask,
+                        },
+                    );
+                    let _ = c.emit(
+                        Some(IrType::U32),
+                        Inst::AtomicGlobalU32 {
+                            cbuf_binding,
+                            cbuf_byte_offset,
+                            byte_offset,
+                            op: AtomicOp::Or,
+                            value: ins_bits,
                         },
                     );
                 });
@@ -977,38 +1053,37 @@ impl AmpereLowerCtx<'_> {
         let c2 = self.const_u32(2);
         let word_idx = self.emit(Some(IrType::U32), Inst::ShrU(byte_off, c2));
         if mem_type < 4 {
-            let (bits, mask) = if mem_type < 2 {
-                (8u32, 24u32)
+            // Atomic sub-word bitfield clear + set prevents workgroup races on shared 32-bit words.
+            let (width_mask, shift_mask) = if mem_type < 2 {
+                (0xFFu32, 24u32)
             } else {
-                (16u32, 16u32)
+                (0xFFFFu32, 16u32)
             };
             let val = self.read_u32(data);
             self.emit_predicated_side_effect(guard, |c| {
-                let old = c.emit(
-                    Some(IrType::U32),
-                    Inst::LoadSharedU32 {
-                        word_index: word_idx,
-                    },
-                );
                 let c3 = c.const_u32(3);
                 let sh = c.emit(Some(IrType::U32), Inst::Shl(byte_off, c3));
-                let cmask = c.const_u32(mask);
+                let cmask = c.const_u32(shift_mask);
                 let bit_off = c.emit(Some(IrType::U32), Inst::BitAnd(sh, cmask));
-                let cnt = c.const_u32(bits);
-                let merged = c.emit(
+                let wmask = c.const_u32(width_mask);
+                let lane_mask = c.emit(Some(IrType::U32), Inst::Shl(wmask, bit_off));
+                let clear_mask = c.emit(Some(IrType::U32), Inst::BitNot(lane_mask));
+                let val_masked = c.emit(Some(IrType::U32), Inst::BitAnd(val, wmask));
+                let ins_bits = c.emit(Some(IrType::U32), Inst::Shl(val_masked, bit_off));
+                let _ = c.emit(
                     Some(IrType::U32),
-                    Inst::BitFieldInsert {
-                        base: old,
-                        insert: val,
-                        offset: bit_off,
-                        count: cnt,
+                    Inst::AtomicSharedU32 {
+                        word_index: word_idx,
+                        op: AtomicOp::And,
+                        value: clear_mask,
                     },
                 );
-                c.emit(
-                    None,
-                    Inst::StoreSharedU32 {
+                let _ = c.emit(
+                    Some(IrType::U32),
+                    Inst::AtomicSharedU32 {
                         word_index: word_idx,
-                        value: merged,
+                        op: AtomicOp::Or,
+                        value: ins_bits,
                     },
                 );
             });

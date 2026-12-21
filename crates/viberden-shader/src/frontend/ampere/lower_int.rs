@@ -61,15 +61,73 @@ impl AmpereLowerCtx<'_> {
         let carry0_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
         let carry0_neg = insn.bits(90, 1) != 0;
 
+        let zero_reg = if uniform { UREG_URZ } else { REG_RZ };
         let orig_a = if a.negate { None } else { self.operand_origin(a) };
         let orig_b = if b.negate { None } else { self.operand_origin(b) };
         let orig_c = if c.negate { None } else { self.operand_origin(c) };
-        let propagated_origin = match (orig_a, orig_b, orig_c) {
-            (Some(o), None, None) | (None, Some(o), None) | (None, None, Some(o)) => {
-                let (bank, byte_offset) = o.base();
-                Some(CbufOrigin::Based { bank, byte_offset })
+        // In-place update of a block live-in register whose incoming origin is still unknown
+        // (e.g. `R_ptr += stride_cbuf` inside a loop on the initial probe pass) must not treat
+        // the stride operand as the pointer base, which would poison `known_ssbos` with strides.
+        let is_live_in_self = |kind: OperandKind, orig: Option<CbufOrigin>| -> bool {
+            if !self.use_locals || dst == zero_reg || orig.is_some() {
+                return false;
             }
-            _ => None,
+            match kind {
+                OperandKind::Reg(r) if !uniform => {
+                    r == dst && !self.block_written_regs.contains(&dst)
+                }
+                OperandKind::Ureg(u) if uniform => {
+                    u == dst && !self.block_written_uregs.contains(&dst)
+                }
+                _ => false,
+            }
+        };
+        let live_in_accum = self.suppress_live_in_cbuf
+            && (is_live_in_self(a.kind, orig_a)
+                || is_live_in_self(b.kind, orig_b)
+                || is_live_in_self(c.kind, orig_c));
+        let propagated_origin = if live_in_accum {
+            None
+        } else {
+            let mut unique: [Option<CbufOrigin>; 3] = [None, None, None];
+            let mut count = 0usize;
+            for cand in [orig_a, orig_b, orig_c].into_iter().flatten() {
+                if !unique
+                    .iter()
+                    .take(count)
+                    .any(|o| o.is_some_and(|x| x.base() == cand.base()))
+                    && let Some(slot) = unique.get_mut(count)
+                {
+                    *slot = Some(cand);
+                    count = count.saturating_add(1);
+                }
+            }
+            match count {
+                1 => unique.first().copied().flatten().map(|o| {
+                    let (bank, byte_offset) = o.base();
+                    CbufOrigin::Based { bank, byte_offset }
+                }),
+                2 | 3 => {
+                    let mut ssbo_match: Option<(u32, u32)> = None;
+                    let mut ssbo_hits = 0usize;
+                    for cand in unique.into_iter().take(count).flatten() {
+                        let base = cand.base();
+                        if self.known_ssbos.contains(&base) {
+                            ssbo_match = Some(base);
+                            ssbo_hits = ssbo_hits.saturating_add(1);
+                        }
+                    }
+                    if ssbo_hits == 1 {
+                        ssbo_match.map(|(bank, byte_offset)| CbufOrigin::Based {
+                            bank,
+                            byte_offset,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         };
 
         let mut op_a = self.eval_operand_u32(a, insn.offset)?;
@@ -375,12 +433,8 @@ impl AmpereLowerCtx<'_> {
                             byte_offset: byte_offset.saturating_add(4),
                         })
                     }
-                    OperandKind::Reg(r) if r < 254 => {
-                        self.reg_origins.get(&r.saturating_add(1)).copied()
-                    }
-                    OperandKind::Ureg(ur) if ur < 62 => {
-                        self.ureg_origins.get(&ur.saturating_add(1)).copied()
-                    }
+                    OperandKind::Reg(r) if r < 254 => self.reg_origin(r.saturating_add(1)),
+                    OperandKind::Ureg(ur) if ur < 62 => self.ureg_origin(ur.saturating_add(1)),
                     _ => None,
                 };
                 self.write_dst_with_origin(dst, sum_lo, uniform, guard, lo_orig);

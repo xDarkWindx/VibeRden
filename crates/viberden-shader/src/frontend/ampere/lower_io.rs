@@ -167,7 +167,7 @@ impl AmpereLowerCtx<'_> {
             self.write_ur(dst, imm, guard);
         } else {
             let src = u8::try_from(insn.bits(32, 6)).unwrap_or(UREG_URZ);
-            let orig = self.ureg_origins.get(&src).copied();
+            let orig = self.ureg_origin(src);
             let val = self.read_ur(src);
             self.write_ur_with_origin(dst, val, guard, orig);
         }
@@ -380,7 +380,7 @@ impl AmpereLowerCtx<'_> {
         let src_val = self.read_u32(src);
         let part_base = self.warp_partition_base();
         let val = self.shuffle_idx_in_warp(src_val, lane, part_base);
-        let orig = self.reg_origins.get(&src).copied();
+        let orig = self.reg_origin(src);
         self.write_ur_with_origin(dst, val, None, orig);
     }
 

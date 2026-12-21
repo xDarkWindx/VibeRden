@@ -1684,3 +1684,274 @@ fn ampere_ldg_stg_take_register_pointer_over_memory_descriptor_ur() {
     assert!(!slots.contains(&(0, 0x118)), "{slots:?}");
     assert_spirv_val_passes("ampere_ldg_stg_register_pointer_over_descriptor", &res.spirv);
 }
+
+const fn enc_ldg_desc_pred(
+    pred: u8,
+    neg: bool,
+    dst: u8,
+    addr_reg: u8,
+    desc_ur: u8,
+    offset24: i32,
+    mem_type: u8,
+) -> [u32; 4] {
+    // 0x981 SM80+ LDG desc[URn][Ra.64]: desc_ur at 32..37, offset at 40..63, type at 73..75,
+    // desc flag at 76 (w2[12]), reg_pair at 90 (w2[26]), use_uniform at 91 (w2[27]).
+    let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
+    let w1 = (desc_ur as u32 & 0x3F) | (off << 8);
+    let w2 = ((mem_type as u32 & 7) << 9) | (1 << 12) | (7 << 17) | (1 << 26) | (1 << 27);
+    [w0(0x981, pred, neg, dst, addr_reg), w1, w2, 0]
+}
+
+const fn enc_stg_desc_pred(
+    pred: u8,
+    neg: bool,
+    addr_reg: u8,
+    data_reg: u8,
+    desc_ur: u8,
+    offset24: i32,
+    mem_type: u8,
+) -> [u32; 4] {
+    // 0x986 SM80+ STG desc[URn][Ra.64]: data at 32..39, offset at 40..63, desc_ur at 64..69,
+    // type at 73..75, desc flag at 76 (w2[12]), reg_pair at 90 (w2[26]), use_uniform at 91 (w2[27]).
+    let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
+    let w1 = (data_reg as u32) | (off << 8);
+    let w2 = (desc_ur as u32 & 0x3F)
+        | ((mem_type as u32 & 7) << 9)
+        | (1 << 12)
+        | (1 << 26)
+        | (1 << 27);
+    [w0(0x986, pred, neg, 0, addr_reg), w1, w2, 0]
+}
+
+const fn enc_imad_wide_cbuf_pred(
+    pred: u8,
+    neg: bool,
+    dst: u8,
+    a: u8,
+    b_reg: u8,
+    bank: u8,
+    byte_off: u16,
+) -> [u32; 4] {
+    // 0x625 IMAD.WIDE form 3 (src2=cbuf): dst pair, a=reg, b=reg (w2[7:0]), c=cbuf (w1)
+    let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+    let w2 = (b_reg as u32) | (7 << 17) | (0xF << 23);
+    [w0(0x625, pred, neg, dst, a), w1, w2, 0]
+}
+
+const fn enc_iadd3_cbuf_pred(
+    pred: u8,
+    neg: bool,
+    dst: u8,
+    a: u8,
+    bank: u8,
+    byte_off: u16,
+    c: u8,
+    ovf0: u8,
+) -> [u32; 4] {
+    // 0xA10 IADD3 form 5 (src1=cbuf)
+    let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+    let w2 = (c as u32)
+        | (7 << 13)
+        | (1 << 16)
+        | ((ovf0 as u32 & 7) << 17)
+        | (7 << 20)
+        | (7 << 23)
+        | (1 << 26);
+    [w0(0xA10, pred, neg, dst, a), w1, w2, 0]
+}
+
+const fn enc_lea_hi_cbuf(dst: u8, a: u8, bank: u8, byte_off: u16, shift: u8) -> [u32; 4] {
+    // 0xA11 LEA.HI form 5 (src1=cbuf), sign_ext=1 (bit 73), dst_high=1 (bit 80)
+    let w1 = ((byte_off as u32) << 6) | ((bank as u32 & 0x1F) << 22);
+    let w2 = 255u32 | (1 << 9) | (((shift as u32) & 0x1F) << 11) | (1 << 16) | (7 << 17);
+    [pt_w0(0xA11, dst, a), w1, w2, 0]
+}
+
+const fn enc_sts_typed(addr_reg: u8, data_reg: u8, offset24: i32, mem_type: u8) -> [u32; 4] {
+    // 0x388 STS: addr at 24..31, data at 32..39, offset at 40..63, mem_type at 73..75 (w2[11:9])
+    let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
+    let w1 = (data_reg as u32) | (off << 8);
+    let w2 = (mem_type as u32 & 7) << 9;
+    [pt_w0(0x388, 0, addr_reg), w1, w2, 0]
+}
+
+#[test]
+fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
+    use viberden_shader::MaxwellSphType;
+    use viberden_shader::frontend::ampere::lower_ampere;
+    use viberden_shader::ir::{AtomicOp, Inst};
+
+    let insns: &[[u32; 4]] = &[
+        // UR8:UR9 = L2 cache descriptor c[0][0x118]
+        enc_uldc(8, 0, 0x118, 5),
+        enc_s2r(4, 0x21), // tid.x
+        enc_mov32i(5, 16),
+        enc_isetp_imm(0, 4, 64, 4, false), // P0 = tid.x > 64
+        // Predicated pointer derivation + desc[UR8] LDG.128 + atomic subword STG.U16 + STS.U16
+        enc_imad_wide_cbuf_pred(0, true, 2, 4, 5, 0, 0x178),
+        enc_ldg_desc_pred(0, true, 12, 2, 8, 0, 6), // LDG.E.128 R12, desc[UR8][R2.64]
+        enc_stg_desc_pred(0, true, 2, 12, 8, 2, 2), // STG.E.U16 desc[UR8][R2.64+2], R12
+        enc_sts_typed(4, 12, 0, 2),                 // STS.U16 [R4], R12
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [64, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 1024, &cfg).expect("Ampere CS translation");
+    let slots: Vec<(u32, u32)> = res
+        .resources
+        .ssbos
+        .iter()
+        .map(|s| (s.cbuf_binding, s.cbuf_byte_offset))
+        .collect();
+    assert_eq!(slots, vec![(0, 0x178)], "desc[UR8] must not bind c[0][0x118]");
+    assert_spirv_val_passes("ampere_desc_ur_guarded_atomic_subword", &res.spirv);
+
+    // Inspect lowered IR: STG.U16 and STS.U16 must emit atomic And+Or updates instead of racy
+    // non-atomic read-modify-write, and c[0][0x118] must not be folded into SSBO byte offsets.
+    let header = MaxwellHeader {
+        sph_type: MaxwellSphType::Vtg,
+        version: 3,
+        stage: ShaderStage::Compute,
+        mrt_enable: false,
+        kills_pixels: false,
+        does_global_store: true,
+        sass_version: 2,
+        does_load_or_store: true,
+        does_fp64: false,
+        local_memory_size: 1024,
+        local_memory_crs_size: 0,
+        gs_threads_per_input_primitive: 0,
+        gs_output_topology_raw: 0,
+        gs_max_output_vertices: 0,
+        imap_position_mask: 0,
+        omap_position_mask: 0,
+        vtg_imap_generic: [0u8; 32],
+        vtg_omap_generic: [0u8; 32],
+        ps_imap_generic: [0u8; 32],
+        ps_omap_target: 0,
+        ps_omap_sample_mask: false,
+        ps_omap_depth: false,
+        raw: [0u8; MAXWELL_HEADER_BYTES],
+    };
+    let prog = lower_ampere(&header, &code, &cfg).expect("lower").program;
+    let insts: Vec<&Inst> = prog
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter().map(|n| &n.inst))
+        .collect();
+    assert!(
+        !insts.iter().any(|i| matches!(i, Inst::StoreGlobalU32 { .. })),
+        "STG.U16 must use atomic And+Or, not non-atomic StoreGlobalU32"
+    );
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            Inst::AtomicGlobalU32 {
+                op: AtomicOp::And,
+                ..
+            }
+        )) && insts.iter().any(|i| matches!(
+            i,
+            Inst::AtomicGlobalU32 {
+                op: AtomicOp::Or,
+                ..
+            }
+        )),
+        "STG.U16 must emit AtomicGlobalU32 And+Or"
+    );
+    assert!(
+        insts.iter().any(|i| matches!(
+            i,
+            Inst::AtomicSharedU32 {
+                op: AtomicOp::And,
+                ..
+            }
+        )) && insts.iter().any(|i| matches!(
+            i,
+            Inst::AtomicSharedU32 {
+                op: AtomicOp::Or,
+                ..
+            }
+        )),
+        "STS.U16 must emit AtomicSharedU32 And+Or"
+    );
+
+    // Fail-closed: desc[UR8][R2.64] when R2 has no cbuf origin must fail instead of falling
+    // back to UR8 (c[0][0x118]).
+    let bad_insns: &[[u32; 4]] = &[
+        enc_uldc(8, 0, 0x118, 5),
+        enc_s2r(2, 0x21),
+        enc_ldg_desc_pred(7, false, 12, 2, 8, 0, 4),
+        enc_exit(),
+    ];
+    let bad_code = pack_instructions(bad_insns);
+    assert!(matches!(
+        translate_ampere_compute_to_spirv(&bad_code, 256, &cfg),
+        Err(ShaderError::UnsupportedFeature { .. })
+    ));
+}
+
+#[test]
+fn ampere_loop_induction_pointer_high_word_and_predicate_spill_origins_validate() {
+    // Exercises:
+    // 1. Multi-hop preheader -> loop induction pointer (`R6 += c[0][0x208]` under `@P3`) where
+    //    `c[0][0x160]` is proven by an earlier LDG (`known_ssbos` disambiguation + same-base
+    //    guarded update + multi-hop forward-then-sound CFG origin propagation).
+    // 2. Predicated pointer computed under `@!P2`, then `P2` overwritten before `@!P0 STG`
+    //    (predicate spill/restore via `P2R`/`LOP3` -> `sole_guarded_reg_origins`).
+    // 3. Mixed scalar+pointer `IADD3` (`c[0][0x168]` + `c[0][0x180]`) resolved via paired high
+    //    word `LEA.HI` from `c[0][0x184]`.
+    let insns: &[[u32; 4]] = &[
+        // 0x00: UR8 = desc, R4 = tid.x
+        enc_uldc(8, 0, 0x118, 5),
+        enc_s2r(4, 0x21),
+        // 0x20: Unambiguous LDG from c[0][0x160] so (0, 0x160) enters known_ssbos
+        enc_iadd3_cbuf_pred(7, false, 14, 4, 0, 0x160, 255, 7),
+        enc_ldg_desc_pred(7, false, 16, 14, 8, 0, 4),
+        // 0x40: R8 = R14 + c[0][0x208] (2-origin add disambiguated by known_ssbos -> 0x160)
+        enc_iadd3_cbuf_pred(7, false, 8, 14, 0, 0x208, 255, 7),
+        enc_isetp_imm(3, 4, 4, 1, false), // P3 = tid.x < 4
+        // 0x60: branch over loop (creates preheader block at 0x70 -> loop block at 0x80)
+        enc_bra(0x50, 3, true), // @!P3 BRA -> 0xC0
+        // 0x70 (preheader block): R6 = R8 (2-hop copy into loop header)
+        enc_imad_reg(6, 255, 255, 8),
+        // 0x80 (loop header/body): LDG desc[UR8][R6], @P3 R6 += c[0][0x208], loop back to 0x80
+        enc_ldg_desc_pred(7, false, 18, 6, 8, 0, 4),
+        enc_iadd3_cbuf_pred(3, false, 6, 6, 0, 0x208, 255, 7),
+        enc_isetp_imm(3, 18, 0, 5, false),
+        enc_bra(-0x40, 3, false), // @P3 BRA -> 0x80
+        // 0xC0 (post-loop): @!P2 computes R10 from c[0][0x178]; P2 overwritten; @!P0 STG [R10]
+        enc_isetp_imm(2, 4, 8, 4, false),
+        enc_iadd3_cbuf_pred(2, true, 10, 4, 0, 0x178, 255, 7),
+        enc_isetp_imm(2, 4, 16, 1, false), // overwrite P2
+        enc_isetp_imm(0, 4, 8, 4, false),  // equivalent predicate restored into P0
+        enc_stg_desc_pred(0, true, 10, 18, 8, 0, 4),
+        // 0x110: Mixed scalar (0x168) + pointer (0x180) in R2, high word R3 = LEA.HI c[0][0x184]
+        enc_iadd3_cbuf_pred(7, false, 0, 4, 0, 0x168, 255, 7),
+        enc_iadd3_cbuf_pred(7, false, 2, 0, 0, 0x180, 255, 0),
+        enc_lea_hi_cbuf(3, 0, 0, 0x184, 0),
+        enc_stg_desc_pred(7, false, 2, 16, 8, 0, 4),
+        // 0x150: Epilogue 3-operand live-in scalar `R4 = R16 + c[0][0x188] + R4`
+        enc_iadd3_cbuf_pred(7, false, 4, 16, 0, 0x188, 4, 7),
+        enc_stg_desc_pred(7, false, 4, 18, 8, 0, 4),
+        enc_exit(),
+    ];
+    let code = pack_instructions(insns);
+    let cfg = TranslateConfig {
+        compute_local_size: [32, 1, 1],
+        ..TranslateConfig::default()
+    };
+    let res = translate_ampere_compute_to_spirv(&code, 256, &cfg).expect("Ampere CS translation");
+    let mut slots: Vec<(u32, u32)> = res
+        .resources
+        .ssbos
+        .iter()
+        .map(|s| (s.cbuf_binding, s.cbuf_byte_offset))
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, vec![(0, 0x160), (0, 0x178), (0, 0x180), (0, 0x188)]);
+    assert_spirv_val_passes("ampere_loop_induction_high_word_pred_spill", &res.spirv);
+}

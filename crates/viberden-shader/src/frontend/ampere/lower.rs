@@ -58,8 +58,13 @@ impl CbufOrigin {
 pub(super) struct BlockOriginSummary {
     pub(super) gen_regs: BTreeMap<u8, CbufOrigin>,
     pub(super) gen_uregs: BTreeMap<u8, CbufOrigin>,
+    pub(super) gen_guarded_regs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    pub(super) gen_guarded_uregs: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    pub(super) gen_sole_guarded_regs: BTreeMap<u8, CbufOrigin>,
     pub(super) killed_regs: BTreeSet<u8>,
     pub(super) killed_uregs: BTreeSet<u8>,
+    pub(super) killed_preds: BTreeSet<u8>,
+    pub(super) killed_upreds: BTreeSet<u8>,
 }
 
 /// Lowers Ampere `SM_86`/`SM_87` 128-bit instruction bytes into an [`IrProgram`].
@@ -146,7 +151,7 @@ pub(super) struct AmpereLowerCtx<'a> {
     pub(super) program: IrProgram,
     pub(super) cur_block: BlockId,
     pub(super) unknown_mitigated: u32,
-    use_locals: bool,
+    pub(super) use_locals: bool,
     regs: [Option<ValueId>; 255],
     preds: [Option<ValueId>; 7],
     uregs: [Option<ValueId>; 63],
@@ -161,10 +166,21 @@ pub(super) struct AmpereLowerCtx<'a> {
     dirty_upreds: [bool; 7],
     pub(super) reg_origins: BTreeMap<u8, CbufOrigin>,
     pub(super) ureg_origins: BTreeMap<u8, CbufOrigin>,
-    block_written_regs: BTreeSet<u8>,
-    block_written_uregs: BTreeSet<u8>,
+    guarded_reg_origins: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    guarded_ureg_origins: BTreeMap<u8, (AmpereGuard, CbufOrigin)>,
+    /// Registers that have no unconditional origin and were only written under a guard with a
+    /// single pointer base (not invalidated by predicate spills/restores like `P2R` -> `LOP3`).
+    pub(super) sole_guarded_reg_origins: BTreeMap<u8, CbufOrigin>,
+    pub(super) cur_guard: AmpereGuard,
+    cur_guard_uniform: bool,
+    pub(super) block_written_regs: BTreeSet<u8>,
+    pub(super) block_written_uregs: BTreeSet<u8>,
+    block_written_preds: BTreeSet<u8>,
+    block_written_upreds: BTreeSet<u8>,
     pub(super) probing_origins: bool,
+    pub(super) suppress_live_in_cbuf: bool,
     pub(super) origin_missing: bool,
+    pub(super) known_ssbos: BTreeSet<(u32, u32)>,
     bindless_budget: IrPassBudget,
     bindless_memo: MemoCache<CbufBinding>,
 }
@@ -233,10 +249,19 @@ impl<'a> AmpereLowerCtx<'a> {
             dirty_upreds: [false; 7],
             reg_origins: BTreeMap::new(),
             ureg_origins: BTreeMap::new(),
+            guarded_reg_origins: BTreeMap::new(),
+            guarded_ureg_origins: BTreeMap::new(),
+            sole_guarded_reg_origins: BTreeMap::new(),
+            cur_guard: AmpereGuard::ALWAYS,
+            cur_guard_uniform: false,
             block_written_regs: BTreeSet::new(),
             block_written_uregs: BTreeSet::new(),
+            block_written_preds: BTreeSet::new(),
+            block_written_upreds: BTreeSet::new(),
             probing_origins: false,
+            suppress_live_in_cbuf: false,
             origin_missing: false,
+            known_ssbos: BTreeSet::new(),
             bindless_budget: IrPassBudget::new(config.ir_visit_budget),
             bindless_memo: MemoCache::default(),
         }
@@ -268,11 +293,7 @@ impl<'a> AmpereLowerCtx<'a> {
         self.emit(Some(IrType::U1), Inst::ConstBool(v))
     }
 
-    pub(super) fn begin_cfg_block(
-        &mut self,
-        r_origins: BTreeMap<u8, CbufOrigin>,
-        u_origins: BTreeMap<u8, CbufOrigin>,
-    ) {
+    pub(super) fn begin_cfg_block(&mut self, entry: cfg::BlockOriginSnapshot) {
         self.regs = [None; 255];
         self.preds = [None; 7];
         self.uregs = [None; 63];
@@ -281,30 +302,54 @@ impl<'a> AmpereLowerCtx<'a> {
         self.dirty_preds = [false; 7];
         self.dirty_uregs = [false; 63];
         self.dirty_upreds = [false; 7];
-        self.reg_origins = r_origins;
-        self.ureg_origins = u_origins;
+        self.reg_origins = entry.regs;
+        self.ureg_origins = entry.uregs;
+        self.guarded_reg_origins = entry.guarded_regs;
+        self.guarded_ureg_origins = entry.guarded_uregs;
+        self.sole_guarded_reg_origins = entry.sole_guarded_regs;
+        self.cur_guard = AmpereGuard::ALWAYS;
+        self.cur_guard_uniform = false;
         self.block_written_regs.clear();
         self.block_written_uregs.clear();
+        self.block_written_preds.clear();
+        self.block_written_upreds.clear();
     }
 
     pub(super) fn take_block_origin_summary(&self) -> BlockOriginSummary {
         let mut gpr_origins = BTreeMap::new();
+        let mut gpr_guarded = BTreeMap::new();
+        let mut gpr_sole_guarded = BTreeMap::new();
         for &r in &self.block_written_regs {
             if let Some(&o) = self.reg_origins.get(&r) {
                 gpr_origins.insert(r, o);
+            } else {
+                if let Some(&go) = self.guarded_reg_origins.get(&r) {
+                    gpr_guarded.insert(r, go);
+                }
+                if let Some(&so) = self.sole_guarded_reg_origins.get(&r) {
+                    gpr_sole_guarded.insert(r, so);
+                }
             }
         }
         let mut uniform_origins = BTreeMap::new();
+        let mut uniform_guarded = BTreeMap::new();
         for &u in &self.block_written_uregs {
             if let Some(&o) = self.ureg_origins.get(&u) {
                 uniform_origins.insert(u, o);
+            } else if let Some(&go) = self.guarded_ureg_origins.get(&u) {
+                uniform_guarded.insert(u, go);
             }
         }
         BlockOriginSummary {
             gen_regs: gpr_origins,
             gen_uregs: uniform_origins,
+            gen_guarded_regs: gpr_guarded,
+            gen_guarded_uregs: uniform_guarded,
+            gen_sole_guarded_regs: gpr_sole_guarded,
             killed_regs: self.block_written_regs.clone(),
             killed_uregs: self.block_written_uregs.clone(),
+            killed_preds: self.block_written_preds.clone(),
+            killed_upreds: self.block_written_upreds.clone(),
         }
     }
 
@@ -515,16 +560,51 @@ impl<'a> AmpereLowerCtx<'a> {
         }
         self.block_written_regs.insert(reg);
         if guard.is_none() {
+            self.guarded_reg_origins.remove(&reg);
+            self.sole_guarded_reg_origins.remove(&reg);
             if let Some(orig) = origin {
                 self.reg_origins.insert(reg, orig);
             } else {
                 self.reg_origins.remove(&reg);
             }
         } else {
-            match (self.reg_origins.get(&reg).copied(), origin) {
-                (Some(prev), Some(new_o)) if prev == new_o => {}
+            let prev_uncond = self.reg_origins.get(&reg).copied();
+            match (prev_uncond, origin) {
+                (Some(prev), Some(new_o)) if prev.base() == new_o.base() => {
+                    self.guarded_reg_origins.remove(&reg);
+                    self.sole_guarded_reg_origins.remove(&reg);
+                    if prev != new_o {
+                        let (bank, byte_offset) = prev.base();
+                        self.reg_origins
+                            .insert(reg, CbufOrigin::Based { bank, byte_offset });
+                    }
+                }
                 _ => {
                     self.reg_origins.remove(&reg);
+                    if !self.cur_guard_uniform
+                        && !self.cur_guard.is_always_true()
+                        && let Some(orig) = origin
+                    {
+                        self.guarded_reg_origins.insert(reg, (self.cur_guard, orig));
+                        if prev_uncond.is_none() {
+                            let (bank, byte_offset) = orig.base();
+                            match self.sole_guarded_reg_origins.get(&reg).copied() {
+                                None => {
+                                    self.sole_guarded_reg_origins
+                                        .insert(reg, CbufOrigin::Based { bank, byte_offset });
+                                }
+                                Some(prev_sole) if prev_sole.base() == (bank, byte_offset) => {}
+                                Some(_) => {
+                                    self.sole_guarded_reg_origins.remove(&reg);
+                                }
+                            }
+                        } else {
+                            self.sole_guarded_reg_origins.remove(&reg);
+                        }
+                    } else {
+                        self.guarded_reg_origins.remove(&reg);
+                        self.sole_guarded_reg_origins.remove(&reg);
+                    }
                 }
             }
         }
@@ -599,6 +679,7 @@ impl<'a> AmpereLowerCtx<'a> {
         }
         self.block_written_uregs.insert(ureg);
         if guard.is_none() {
+            self.guarded_ureg_origins.remove(&ureg);
             if let Some(orig) = origin {
                 self.ureg_origins.insert(ureg, orig);
             } else {
@@ -606,9 +687,25 @@ impl<'a> AmpereLowerCtx<'a> {
             }
         } else {
             match (self.ureg_origins.get(&ureg).copied(), origin) {
-                (Some(prev), Some(new_o)) if prev == new_o => {}
+                (Some(prev), Some(new_o)) if prev.base() == new_o.base() => {
+                    self.guarded_ureg_origins.remove(&ureg);
+                    if prev != new_o {
+                        let (bank, byte_offset) = prev.base();
+                        self.ureg_origins
+                            .insert(ureg, CbufOrigin::Based { bank, byte_offset });
+                    }
+                }
                 _ => {
                     self.ureg_origins.remove(&ureg);
+                    if self.cur_guard_uniform
+                        && !self.cur_guard.is_always_true()
+                        && let Some(orig) = origin
+                    {
+                        self.guarded_ureg_origins
+                            .insert(ureg, (self.cur_guard, orig));
+                    } else {
+                        self.guarded_ureg_origins.remove(&ureg);
+                    }
                 }
             }
         }
@@ -669,6 +766,8 @@ impl<'a> AmpereLowerCtx<'a> {
         {
             *entry = true;
         }
+        self.block_written_preds.insert(idx);
+        self.guarded_reg_origins.retain(|_, (g, _)| g.index != idx);
     }
 
     pub(super) fn read_upred(&mut self, idx: u8, negated: bool) -> ValueId {
@@ -724,6 +823,8 @@ impl<'a> AmpereLowerCtx<'a> {
         {
             *entry = true;
         }
+        self.block_written_upreds.insert(idx);
+        self.guarded_ureg_origins.retain(|_, (g, _)| g.index != idx);
     }
 
     // ---- Datapath-polymorphic helpers ----
@@ -908,10 +1009,40 @@ impl<'a> AmpereLowerCtx<'a> {
         }
     }
 
+    /// Returns the cbuf provenance of vector register `reg` under the active instruction guard.
+    pub(super) fn reg_origin(&self, reg: u8) -> Option<CbufOrigin> {
+        if let Some(&orig) = self.reg_origins.get(&reg) {
+            return Some(orig);
+        }
+        if !self.cur_guard_uniform
+            && !self.cur_guard.is_always_true()
+            && let Some(&(g, orig)) = self.guarded_reg_origins.get(&reg)
+            && g == self.cur_guard
+        {
+            return Some(orig);
+        }
+        None
+    }
+
+    /// Returns the cbuf provenance of uniform register `ureg` under the active instruction guard.
+    pub(super) fn ureg_origin(&self, ureg: u8) -> Option<CbufOrigin> {
+        if let Some(&orig) = self.ureg_origins.get(&ureg) {
+            return Some(orig);
+        }
+        if self.cur_guard_uniform
+            && !self.cur_guard.is_always_true()
+            && let Some(&(g, orig)) = self.guarded_ureg_origins.get(&ureg)
+            && g == self.cur_guard
+        {
+            return Some(orig);
+        }
+        None
+    }
+
     pub(super) fn operand_origin(&self, op: Operand) -> Option<CbufOrigin> {
         match op.kind {
-            OperandKind::Reg(r) => self.reg_origins.get(&r).copied(),
-            OperandKind::Ureg(ur) => self.ureg_origins.get(&ur).copied(),
+            OperandKind::Reg(r) => self.reg_origin(r),
+            OperandKind::Ureg(ur) => self.ureg_origin(ur),
             OperandKind::Cbuf { bank, byte_offset } if byte_offset.is_multiple_of(4) => {
                 Some(CbufOrigin::Exact { bank, byte_offset })
             }
@@ -1228,6 +1359,8 @@ impl<'a> AmpereLowerCtx<'a> {
         }
         let op = insn.op12();
         let info = classify(op);
+        self.cur_guard = raw_guard;
+        self.cur_guard_uniform = info.uniform;
         let guard = self.eval_guard(raw_guard, info.uniform);
 
         // Exact opcodes checked before ALU base-op dispatch.

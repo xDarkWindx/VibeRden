@@ -284,13 +284,13 @@ impl AmpereLowerCtx<'_> {
         let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless_ur {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
-            let orig = self.ureg_origins.get(&ur).copied();
+            let orig = self.ureg_origin(ur);
             let val = self.read_ur(ur);
             let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
             heap_handle = heap;
             (Some(bank), off)
         } else if bindless_gpr {
-            let orig = self.reg_origins.get(&gpr_handle).copied();
+            let orig = self.reg_origin(gpr_handle);
             let val = self.read_u32(gpr_handle);
             let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
             heap_handle = heap;
@@ -448,7 +448,7 @@ impl AmpereLowerCtx<'_> {
         let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
-            let orig = self.ureg_origins.get(&ur).copied();
+            let orig = self.ureg_origin(ur);
             let val = self.read_ur(ur);
             let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
             heap_handle = heap;
@@ -565,7 +565,7 @@ impl AmpereLowerCtx<'_> {
         let mut heap_handle = None;
         let (cbuf_binding, cbuf_byte_offset) = if bindless {
             let ur = u8::try_from(insn.bits(40, 6)).unwrap_or(UREG_URZ);
-            let orig = self.ureg_origins.get(&ur).copied();
+            let orig = self.ureg_origin(ur);
             let val = self.read_ur(ur);
             let (bank, off, heap) = self.resolve_tex_handle(val, orig, insn.offset)?;
             heap_handle = heap;
@@ -755,7 +755,7 @@ impl AmpereLowerCtx<'_> {
         let mut heap_handle = None;
         let (bank, cbuf_byte_offset, lod_reg) = if bindless {
             let handle = self.read_u32(src_reg);
-            let origin = self.reg_origins.get(&src_reg).copied();
+            let origin = self.reg_origin(src_reg);
             let (b, off, heap) = self.resolve_tex_handle(handle, origin, insn.offset)?;
             heap_handle = heap;
             (b, off, src_reg.saturating_add(1))

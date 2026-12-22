@@ -12,6 +12,7 @@ pub mod context;
 pub(crate) mod context_probe;
 pub mod device_policy;
 pub mod fermi_2d_sink;
+pub(crate) mod gpu_profiler;
 pub mod headless;
 pub mod kepler_compute_sink;
 pub mod maxwell_3d;

@@ -23,7 +23,9 @@ use viberden_gpu_core::PixelFormat;
 use viberden_hw_spec::maxwell::{
     ComponentType, MaxwellRtFormat, MaxwellZetaFormat, RenderTargetNumericClass, TextureFormat,
 };
-use viberden_policy::{DepthD24EarlyZMode, GpuResidencyMode, PolicyId, PolicySet};
+use viberden_policy::{
+    DepthD24EarlyZMode, GpuProfileConfig, GpuResidencyMode, PolicyId, PolicySet,
+};
 use viberden_session::{DisplayConfig, Extent2D, ResolutionScale};
 use viberden_shader::{
     AttrId, BINDING_PLAN_VERSION, BindingClass, BindingPlanEntry, CbufBinding, ColorOutputType,
@@ -41,6 +43,7 @@ use crate::cmd_ops::{
     wait_timeline_semaphore_raw,
 };
 use crate::context_probe::vk_err;
+use crate::gpu_profiler::GpuProfiler;
 use crate::kepler_compute_sink::{
     storage_image_linear_vk_format, validate_storage_image_format_compat_with_caps,
 };
@@ -2097,6 +2100,8 @@ pub struct Maxwell3dSessionConfig {
     /// Keep all resident GPU surfaces in `VK_IMAGE_LAYOUT_GENERAL` and emit post-pass / guest
     /// barriers (`feedback_barrier=general`), eliminating bindless `FeedbackCopy` thrashing.
     pub use_general_resident_layout: bool,
+    /// GPU timestamp profiling request.
+    pub gpu_profile: GpuProfileConfig,
 }
 
 impl Maxwell3dSessionConfig {
@@ -2129,6 +2134,7 @@ impl Maxwell3dSessionConfig {
             initial_pipeline_cache: None,
             residency_mode: GpuResidencyMode::Exact,
             use_general_resident_layout: false,
+            gpu_profile: GpuProfileConfig::default(),
         }
     }
 
@@ -9077,11 +9083,7 @@ pub struct Maxwell3dVkSession {
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,
     pending_coherence_commits: Vec<PendingCoherenceCommit>,
-    gpu_prof_pool: vk::QueryPool,
-    gpu_prof_period_ns: f64,
-    gpu_prof_next: u32,
-    gpu_prof_entries: Vec<(u32, String)>,
-    gpu_prof_cb_start_q: Option<u32>,
+    gpu_profiler: GpuProfiler,
     gpu_prof_pass_begins: u32,
     gpu_prof_pass_reuses: u32,
     cp_dirty_surfaces: FxHashSet<ResidentSurfaceKey>,
@@ -9387,11 +9389,7 @@ impl Maxwell3dVkSession {
             depth_to_r32_pool: Vec::new(),
             resident_batch_flushes: 0,
             pending_coherence_commits: Vec::new(),
-            gpu_prof_pool: vk::QueryPool::null(),
-            gpu_prof_period_ns: 0.0,
-            gpu_prof_next: 0,
-            gpu_prof_entries: Vec::new(),
-            gpu_prof_cb_start_q: None,
+            gpu_profiler: GpuProfiler::new(config.gpu_profile.clone()),
             gpu_prof_pass_begins: 0,
             gpu_prof_pass_reuses: 0,
             cp_dirty_surfaces: FxHashSet::default(),
@@ -11452,42 +11450,13 @@ impl Maxwell3dVkSession {
         self.general_transfer_read_pending = false;
         self.gpu_prof_pass_begins = 0;
         self.gpu_prof_pass_reuses = 0;
-        self.gpu_prof_cb_start_q = None;
-        static CB_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CB_PROF_ON.get_or_init(|| std::env::var_os("VIBERDEN_GPU_PROFILE").is_some())
-            && (1080..1084).contains(&self.perf.vk_submits.load(Ordering::Relaxed))
-            && self.gpu_prof_next + 2 <= 2048
+        self.gpu_profiler.command_buffer_span = None;
+        if self
+            .gpu_profiler
+            .profiles_command_buffers(self.perf.vk_submits.load(Ordering::Relaxed))
         {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            let (h, dev) = dev_handles(ctx)?;
-            if self.gpu_prof_pool == vk::QueryPool::null() {
-                let qp_info = vk::QueryPoolCreateInfo::default()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count(2048);
-                // SAFETY: `dev` is live.
-                if let Ok(qp) = unsafe { dev.create_query_pool(&qp_info, None) } {
-                    self.gpu_prof_pool = qp;
-                    // SAFETY: `h.instance` and `h.physical_device` are live.
-                    let props =
-                        unsafe { h.instance.get_physical_device_properties(h.physical_device) };
-                    self.gpu_prof_period_ns = f64::from(props.limits.timestamp_period);
-                }
-            }
-            if self.gpu_prof_pool != vk::QueryPool::null() {
-                let q = self.gpu_prof_next;
-                self.gpu_prof_next += 2;
-                // SAFETY: `cb` is recording outside any render pass and `q + 2 <= 2048`.
-                unsafe {
-                    dev.cmd_reset_query_pool(cb, self.gpu_prof_pool, q, 2);
-                    dev.cmd_write_timestamp(
-                        cb,
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        self.gpu_prof_pool,
-                        q,
-                    );
-                }
-                self.gpu_prof_cb_start_q = Some(q);
-            }
+            self.gpu_profiler.command_buffer_span = self.gpu_profiler.begin(ctx, cb)?;
         }
         Ok(cb)
     }
@@ -11804,55 +11773,24 @@ impl Maxwell3dVkSession {
     }
 
     fn flush_gpu_prof_timestamps(&mut self) {
-        if self.gpu_prof_entries.is_empty() || self.gpu_prof_pool == vk::QueryPool::null() {
-            return;
-        }
-        let Some(ctx) = self.context.as_ref() else {
-            self.gpu_prof_entries.clear();
-            self.gpu_prof_next = 0;
-            return;
-        };
-        let Ok((_, dev)) = dev_handles(ctx) else {
-            self.gpu_prof_entries.clear();
-            self.gpu_prof_next = 0;
-            return;
-        };
-        let count = self.gpu_prof_next as usize;
-        let mut results = vec![0u64; count];
-        // SAFETY: Caller waited for GPU completion; `count <= 2048`.
-        let ok = unsafe {
-            dev.get_query_pool_results(
-                self.gpu_prof_pool,
-                0,
-                &mut results,
-                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-            )
-        };
-        let log_path = std::env::var_os("VIBERDEN_GPU_PROFILE_LOG").map_or_else(
-            || std::env::temp_dir().join("viberden_gpu_profile.log"),
-            std::path::PathBuf::from,
-        );
-        if ok.is_ok()
-            && let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
+        if let Some(ctx) = self.context.as_ref()
+            && let Ok((_, dev)) = dev_handles(ctx)
         {
-            use std::io::Write as _;
-            let period = self.gpu_prof_period_ns;
-            let sub_n = self.perf.vk_submits.load(Ordering::Relaxed);
-            for (q, label) in self.gpu_prof_entries.drain(..) {
-                let qi = q as usize;
-                if qi + 1 < results.len() {
-                    let dt_ms =
-                        (results[qi + 1].saturating_sub(results[qi]) as f64 * period) / 1_000_000.0;
-                    let _ = writeln!(f, "sub={sub_n} gpu={dt_ms:.3}ms {label}");
-                }
-            }
-        } else {
-            self.gpu_prof_entries.clear();
+            let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+            self.gpu_profiler.flush(dev, submit);
         }
-        self.gpu_prof_next = 0;
+    }
+
+    /// Closes the profiled span of a command buffer about to be submitted.
+    fn end_command_buffer_profile(&mut self, dev: &ash::Device, cb: vk::CommandBuffer) {
+        if let Some(span) = self.gpu_profiler.command_buffer_span.take() {
+            self.gpu_profiler.end(dev, cb, span);
+            let label = format!(
+                "CB_TOTAL ops={} pass_begins={} pass_reuses={}",
+                self.pending_ops, self.gpu_prof_pass_begins, self.gpu_prof_pass_reuses
+            );
+            self.gpu_profiler.label(span, label);
+        }
     }
 
     /// Returns `true` when `pending_cb` contains at least one dirty history-predicted SSBO whose
@@ -12254,26 +12192,7 @@ impl Maxwell3dVkSession {
         let timeline_semaphore = h.timeline_semaphore;
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
-        if let Some(q) = self.gpu_prof_cb_start_q.take()
-            && self.gpu_prof_pool != vk::QueryPool::null()
-        {
-            // SAFETY: `cb` is recording outside any render pass and `q + 1 < 2048`.
-            unsafe {
-                dev.cmd_write_timestamp(
-                    cb,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.gpu_prof_pool,
-                    q + 1,
-                );
-            }
-            self.gpu_prof_entries.push((
-                q,
-                format!(
-                    "CB_TOTAL ops={} pass_begins={} pass_reuses={}",
-                    self.pending_ops, self.gpu_prof_pass_begins, self.gpu_prof_pass_reuses
-                ),
-            ));
-        }
+        self.end_command_buffer_profile(&dev, cb);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let next_val = self
@@ -12307,26 +12226,7 @@ impl Maxwell3dVkSession {
         let timeline_semaphore = h.timeline_semaphore;
         self.end_active_render_pass(&dev, cb);
         self.flush_pending_cp_barriers_all(&dev, cb);
-        if let Some(q) = self.gpu_prof_cb_start_q.take()
-            && self.gpu_prof_pool != vk::QueryPool::null()
-        {
-            // SAFETY: `cb` is recording outside any render pass and `q + 1 < 2048`.
-            unsafe {
-                dev.cmd_write_timestamp(
-                    cb,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.gpu_prof_pool,
-                    q + 1,
-                );
-            }
-            self.gpu_prof_entries.push((
-                q,
-                format!(
-                    "CB_TOTAL ops={} pass_begins={} pass_reuses={}",
-                    self.pending_ops, self.gpu_prof_pass_begins, self.gpu_prof_pass_reuses
-                ),
-            ));
-        }
+        self.end_command_buffer_profile(&dev, cb);
         // SAFETY: `cb` is recording outside any render pass.
         unsafe { dev.end_command_buffer(cb) }.map_err(|e| vk_err("vkEndCommandBuffer", e))?;
         let next_val = self
@@ -22023,61 +21923,27 @@ impl Maxwell3dVkSession {
                     heap.mark_pending_used();
                 }
             }
-            // Optional hardware GPU timestamp profiling (`VIBERDEN_GPU_PROFILE=1`, 2-frame window).
-            static GPU_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let sub_now = self.perf.vk_submits.load(Ordering::Relaxed);
-            let prof_q: Option<u32> = if *GPU_PROF_ON
-                .get_or_init(|| std::env::var("VIBERDEN_GPU_PROFILE").is_ok_and(|v| v != "cb"))
-                && (1080..1084).contains(&sub_now)
-                && self.gpu_prof_next + 2 <= 2048
-            {
-                if self.gpu_prof_pool == vk::QueryPool::null() {
-                    let qp_info = vk::QueryPoolCreateInfo::default()
-                        .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(2048);
-                    // SAFETY: `dev` is live.
-                    if let Ok(qp) = unsafe { dev.create_query_pool(&qp_info, None) } {
-                        self.gpu_prof_pool = qp;
-                        let (h, _) = dev_handles(ctx)?;
-                        // SAFETY: `h.instance` and `h.physical_device` are live.
-                        let props =
-                            unsafe { h.instance.get_physical_device_properties(h.physical_device) };
-                        self.gpu_prof_period_ns = f64::from(props.limits.timestamp_period);
-                    }
-                }
-                if self.gpu_prof_pool == vk::QueryPool::null() {
-                    None
+            // Optional hardware GPU timestamp profiling (`VIBERDEN_GPU_PROFILE=1`).
+            let submit = self.perf.vk_submits.load(Ordering::Relaxed);
+            let prof_span = if self.gpu_profiler.profiles_dispatches(submit) {
+                self.gpu_profiler.begin(ctx, cb)?
+            } else {
+                None
+            };
+            if let Some(span) = prof_span {
+                let simg_info = if let Some(im) = inline_storage_imgs.first() {
+                    format!(
+                        "inline_simg={}x{}x{}x{} bytes={} wr={}",
+                        im.width, im.height, im.depth, im.array_layers, im.byte_len, im.writable
+                    )
                 } else {
-                    let q = self.gpu_prof_next;
-                    self.gpu_prof_next += 2;
-                    // SAFETY: `cb` is recording outside any render pass and `q + 2 <= 2048`.
-                    unsafe {
-                        dev.cmd_reset_query_pool(cb, self.gpu_prof_pool, q, 2);
-                        dev.cmd_write_timestamp(
-                            cb,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            self.gpu_prof_pool,
-                            q,
-                        );
-                    }
-                    let simg_info = if let Some(im) = inline_storage_imgs.first() {
-                        format!(
-                            "inline_simg={}x{}x{}x{} bytes={} wr={}",
-                            im.width,
-                            im.height,
-                            im.depth,
-                            im.array_layers,
-                            im.byte_len,
-                            im.writable
-                        )
-                    } else {
-                        String::new()
-                    };
-                    let rsimg_key0 = resident_storage_views.first().map_or(0u64, |(_, k, _, _)| {
-                        k.phys_ranges.first().map_or(0, |&(p, _)| p)
-                    });
-                    self.gpu_prof_entries.push((
-                        q,
+                    String::new()
+                };
+                let rsimg_key0 = resident_storage_views.first().map_or(0u64, |(_, k, _, _)| {
+                    k.phys_ranges.first().map_or(0, |&(p, _)| p)
+                });
+                self.gpu_profiler.label(
+                        span,
                         format!(
                             "CP hash={pipe_hash_u64:#018x} grid={:?} spv_w={} ssbo={} rsimg={} haz={:#x} mip={} isamp={} rsamp={} heap={} key0={:#x} {simg_info}",
                             req.grid,
@@ -22091,26 +21957,14 @@ impl Maxwell3dVkSession {
                             u8::from(heap_set.is_some()),
                             rsimg_key0,
                         ),
-                    ));
-                    Some(q)
-                }
-            } else {
-                None
-            };
+                    );
+            }
 
             // SAFETY: Grid dimensions were validated against compute limits.
             unsafe { dev.cmd_dispatch(cb, req.grid[0], req.grid[1], req.grid[2]) };
 
-            if let Some(q) = prof_q {
-                // SAFETY: `cb` is recording outside any render pass and `q + 1 < 2048`.
-                unsafe {
-                    dev.cmd_write_timestamp(
-                        cb,
-                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                        self.gpu_prof_pool,
-                        q + 1,
-                    );
-                }
+            if let Some(span) = prof_span {
+                self.gpu_profiler.end(dev, cb, span);
             }
 
             // Record compute writes for hazard-tracked barriers instead of unconditionally
@@ -22980,11 +22834,7 @@ impl Maxwell3dVkSession {
         for (_, entry) in std::mem::take(&mut self.resident_textures) {
             entry.image.destroy(ctx);
         }
-        if self.gpu_prof_pool != vk::QueryPool::null() {
-            // SAFETY: All GPU work completed above before session teardown.
-            unsafe { dev.destroy_query_pool(self.gpu_prof_pool, None) };
-            self.gpu_prof_pool = vk::QueryPool::null();
-        }
+        self.gpu_profiler.destroy(dev);
         self.resident_ssbos.destroy(ctx);
         self.compute_state.destroy(ctx, dev);
         for (_, cached) in std::mem::take(&mut self.feedback_copy_cache) {

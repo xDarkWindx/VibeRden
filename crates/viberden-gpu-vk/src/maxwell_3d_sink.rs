@@ -37,7 +37,8 @@ use viberden_hw_spec::maxwell::{
     TicHeaderVersion, TscDescriptor, WrapMode,
 };
 use viberden_policy::{
-    AstcDecodeMode, FeedbackBarrierMode, GpuResidencyMode, PageRewatchMode, PolicySet,
+    AstcDecodeMode, FeedbackBarrierMode, GpuProfileConfig, GpuResidencyMode, PageRewatchMode,
+    PolicySet,
 };
 use viberden_session::{DisplayConfig, ResolutionScale, VSyncMode};
 use viberden_shader::frontend::ampere::{
@@ -157,6 +158,8 @@ pub struct VkMaxwell3dSinkConfig {
     pub shader_builds: Arc<ShaderBuildCounters>,
     /// Enable Turing/Ampere block-linear GOB bit-5/6 swap for Switch 2 (`T239`) surfaces.
     pub turing_gob_swap: bool,
+    /// GPU timestamp profiling request.
+    pub gpu_profile: GpuProfileConfig,
 }
 
 impl Default for VkMaxwell3dSinkConfig {
@@ -171,6 +174,7 @@ impl Default for VkMaxwell3dSinkConfig {
             window_present: None,
             shader_builds: Arc::default(),
             turing_gob_swap: false,
+            gpu_profile: GpuProfileConfig::default(),
         }
     }
 }
@@ -9914,6 +9918,7 @@ impl WorkerState {
                 == GpuResidencyMode::Resident
                 && self.config.policies.feedback_barrier_mode() == FeedbackBarrierMode::General;
             session_cfg.shader_builds = Arc::clone(&self.config.shader_builds);
+            session_cfg.gpu_profile = self.config.gpu_profile.clone();
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             session.set_perf_atomics(Arc::clone(&self.perf));
             if let Some(wp) = self.config.window_present.as_ref() {

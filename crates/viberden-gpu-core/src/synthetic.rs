@@ -417,7 +417,7 @@ pub fn build_synthetic_clear_quad_trace(
     }
     for (field, dim) in [("surface_width", width), ("surface_height", height)] {
         if dim == 0 || dim > MAX_TARGET_DIMENSION {
-            return Err(TE::InvalidMetadata(field, "must be in 1..=4096"));
+            return Err(TE::InvalidMetadata(field, "must be in 1..=16384"));
         }
     }
     let space = AddressSpaceHandle::from_raw_parts(0, 1).ok_or(TE::UnknownReference("space"))?;
@@ -538,7 +538,7 @@ mod tests {
             MAX_TARGET_DIMENSION,
         )
         .unwrap();
-        assert_eq!(max_bt.byte_len(), Ok(ByteLen::new(67_108_864)));
+        assert_eq!(max_bt.byte_len(), Ok(ByteLen::new(1_073_741_824)));
 
         let edge_ok = BoundTarget::new(GpuVAddr::new(u64::MAX - 16), 2, 2).unwrap();
         assert_eq!(
@@ -977,7 +977,7 @@ mod tests {
         ] {
             assert_eq!(
                 build_synthetic_clear_quad_trace(1, w, h),
-                Err(VrTraceError::InvalidMetadata(field, "must be in 1..=4096"))
+                Err(VrTraceError::InvalidMetadata(field, "must be in 1..=16384"))
             );
         }
 
@@ -985,7 +985,7 @@ mod tests {
             (16_u32, 8_u32, 4096_u64),
             (32, 32, 4096),
             (33, 32, 8192),
-            (MAX_TARGET_DIMENSION, MAX_TARGET_DIMENSION, 67_108_864),
+            (MAX_TARGET_DIMENSION, MAX_TARGET_DIMENSION, 1_073_741_824),
         ] {
             let doc = build_synthetic_clear_quad_trace(1, w, h).unwrap();
             let target_map = doc.snapshot_records().iter().find_map(|rec| match rec {

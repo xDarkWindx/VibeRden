@@ -978,7 +978,7 @@ mod tests {
         assert_send_sync::<PipelineError>();
 
         assert_eq!(QUAD_VERTEX_STRIDE_BYTES, 24);
-        assert_eq!(MAX_TARGET_DIMENSION, 4096);
+        assert_eq!(MAX_TARGET_DIMENSION, 16_384);
         assert_eq!(size_of::<QuadVertex>(), 24);
         assert!(size_of::<RenderPacket>() <= 64);
     }

@@ -6188,7 +6188,7 @@ mod tests {
 
     #[test]
     fn mutant_killers_bounds_caps_reset_formats_and_remap_nowrite() {
-        assert_eq!(super::DEFAULT_MAX_SURFACE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(super::DEFAULT_MAX_SURFACE_BYTES, 256 * 1024 * 1024);
 
         // 1. block_linear_byte_offset exact log2=5 valid, log2=6 invalid, height/depth == 0 invalid.
         let max_bl = BlockLinearSurfaceDesc {

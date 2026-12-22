@@ -181,6 +181,18 @@ fn resident_srgb_unorm_alias_views_share_single_vk_image() {
     assert_eq!(sink.finish().unwrap().error_count, 0);
 }
 
+/// Ends the GPFIFO submit as `GPUBack` does and waits until the worker has run what it queued:
+/// clears only become visible outside the sink from that point on.
+fn end_submit_and_sync_worker(sink: &mut VkMaxwell3dSink) {
+    sink.flush_pending_async_msgs().unwrap();
+    let (reply, done) = std::sync::mpsc::sync_channel(1);
+    sink.ensure_worker()
+        .unwrap()
+        .send(WorkerMsg::QueryResidentSurfaces { reply })
+        .unwrap();
+    done.recv().unwrap().unwrap();
+}
+
 #[test]
 fn resident_color_and_zeta_stay_resident_together_across_clears() {
     let (w, h) = (8u32, 8u32);
@@ -242,6 +254,7 @@ fn resident_color_and_zeta_stay_resident_together_across_clears() {
     };
     sink.clear(&cmd, &mut bus).unwrap();
     sink.clear(&cmd, &mut bus).unwrap();
+    end_submit_and_sync_worker(&mut sink);
     assert_eq!(sink.land_handle().dirty_surface_count(), 2);
     assert_eq!(sink.resident_rt_misses(), 2);
     assert_eq!(sink.resident_rt_hits(), 2);
@@ -2283,6 +2296,7 @@ fn resident_vram_direct_swapchain_present_and_flip_zero_vl_errors() {
         &mut bus,
     )
     .unwrap();
+    sink.flush_pending_async_msgs().unwrap();
     assert_eq!(sink.resident_rt_landings(), 0);
 
     // 1. Direct zero-copy VRAM present (flip_v = false).
@@ -2329,6 +2343,7 @@ fn resident_vram_direct_swapchain_present_and_flip_zero_vl_errors() {
         &mut bus,
     )
     .unwrap();
+    sink.flush_pending_async_msgs().unwrap();
     assert!(
         present_handle
             .try_present_resident(phys_ranges, rt_w, rt_h, false)
@@ -2869,10 +2884,14 @@ fn resident_steady_state_draws_and_clears_keep_mirror_epoch_warm() {
     let epoch_after_land = sink.mirror_epoch.load(Ordering::Acquire);
     assert!(epoch_after_land > steady_epoch);
 
-    // Re-clearing a now-clean RT transitions dirty_on_gpu false -> true -> mirror_epoch MUST advance.
+    // Re-clearing a now-clean RT makes it dirty again. The sink updates its own snapshots, so the
+    // epoch their users compare (shared + local) MUST advance without waiting for the worker.
+    let effective_after_land = sink.effective_mirror_epoch();
     sink.clear(&make_clear(rt0, [0.5, 0.5, 0.5, 1.0]), &mut bus)
         .unwrap();
-    assert!(sink.mirror_epoch.load(Ordering::Acquire) > epoch_after_land);
+    assert!(sink.effective_mirror_epoch() > effective_after_land);
+    end_submit_and_sync_worker(&mut sink);
+    assert_eq!(sink.land_handle().dirty_surface_count(), 1);
 
     // Pure snapshot-publish predicate covers error, session recreation, and revision change.
     assert!(!should_publish_resident_snapshot(

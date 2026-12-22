@@ -1199,10 +1199,7 @@ impl KernelState {
         imm: u16,
         caller: KernelObjectHandle,
     ) -> bool {
-        const REQUESTS: [SvcId; 2] = [
-            SvcId::SendSyncRequest,
-            SvcId::SendSyncRequestWithUserBuffer,
-        ];
+        const REQUESTS: [SvcId; 2] = [SvcId::SendSyncRequest, SvcId::SendSyncRequestWithUserBuffer];
         REQUESTS.iter().any(|id| u16::from(id.as_u8()) == imm)
             && self
                 .scheduler
@@ -1683,7 +1680,10 @@ impl KernelState {
                 arb_type,
                 value,
                 ..
-            } => (addr.get(), (u64::from(*arb_type) << 32) | (value.cast_unsigned() & 0xFFFF_FFFF)),
+            } => (
+                addr.get(),
+                (u64::from(*arb_type) << 32) | (value.cast_unsigned() & 0xFFFF_FFFF),
+            ),
             SvcRequest::SignalToAddress {
                 addr,
                 signal_type,
@@ -6823,7 +6823,9 @@ mod tests {
             len: resv.inner.len,
             kind: viberden_memory_model::KernelZeroKind::HeapGrowthZero,
         };
-        k2.page_table_mut().commit_heap_growth(resv, receipt).unwrap();
+        k2.page_table_mut()
+            .commit_heap_growth(resv, receipt)
+            .unwrap();
 
         // Invalid mask (does not include GPU_ACCESSIBLE) -> KERNEL_INVALID_COMBINATION.
         assert_eq!(
@@ -6891,7 +6893,11 @@ mod tests {
         let (tail_info, _) = k2
             .page_table()
             .query_memory(GuestVAddr::new(heap_base.get() + 0x4000));
-        assert!(!tail_info.attribute.contains(MemoryAttribute::GPU_ACCESSIBLE));
+        assert!(
+            !tail_info
+                .attribute
+                .contains(MemoryAttribute::GPU_ACCESSIBLE)
+        );
 
         // Clear GPU_ACCESSIBLE back off.
         assert_eq!(
@@ -6909,7 +6915,11 @@ mod tests {
             ResultCode::SUCCESS
         );
         let (cleared_info, _) = k2.page_table().query_memory(heap_base);
-        assert!(!cleared_info.attribute.contains(MemoryAttribute::GPU_ACCESSIBLE));
+        assert!(
+            !cleared_info
+                .attribute
+                .contains(MemoryAttribute::GPU_ACCESSIBLE)
+        );
     }
 
     #[test]

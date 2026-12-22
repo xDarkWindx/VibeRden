@@ -561,7 +561,10 @@ mod tests {
                 MaxwellEngineClass::AmpereChannelGpfifo,
             ),
             (engine_class::AMPERE_3D_B, MaxwellEngineClass::Ampere3d),
-            (engine_class::AMPERE_DMA_COPY_B, MaxwellEngineClass::AmpereDma),
+            (
+                engine_class::AMPERE_DMA_COPY_B,
+                MaxwellEngineClass::AmpereDma,
+            ),
             (
                 engine_class::AMPERE_COMPUTE_B,
                 MaxwellEngineClass::AmpereCompute,

@@ -482,7 +482,11 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) {
+            2
+        } else {
+            1
+        };
         let b = extract_half_source(insn, b_which)?;
         let saturate = insn.bits(77, 1) != 0;
         let to_float = insn.bits(78, 1) != 0;
@@ -512,7 +516,11 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) {
+            2
+        } else {
+            1
+        };
         let b = extract_half_source(insn, b_which)?;
         let saturate = insn.bits(77, 1) != 0;
         let (lo_a, hi_a) = self.eval_half_lanes(a, insn.offset)?;
@@ -545,10 +553,7 @@ impl AmpereLowerCtx<'_> {
         let (lo_b, hi_b) = if h0_nh1 {
             // Ampere H0_NH1 (bit 86) swaps the two FP16 halves of B and negates the new low half:
             // `(lo, hi) -> (-hi, lo)` (commutes with uniform abs/negate applied to both lanes).
-            (
-                self.emit(Some(IrType::F32), Inst::FNeg(raw_hi_b)),
-                raw_lo_b,
-            )
+            (self.emit(Some(IrType::F32), Inst::FNeg(raw_hi_b)), raw_lo_b)
         } else {
             (raw_lo_b, raw_hi_b)
         };
@@ -630,7 +635,11 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) {
+            2
+        } else {
+            1
+        };
         let b = extract_half_source(insn, b_which)?;
         let pred_idx = u8::try_from(insn.bits(87, 3)).unwrap_or(PRED_PT);
         let pred_neg = insn.bits(90, 1) != 0;
@@ -663,7 +672,11 @@ impl AmpereLowerCtx<'_> {
         guard: Option<ValueId>,
     ) -> Result<(), ShaderError> {
         let a = extract_half_source(insn, 0)?;
-        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) {
+            2
+        } else {
+            1
+        };
         let b = extract_half_source(insn, b_which)?;
         let set_op = insn.bits(69, 2);
         let horizontal = insn.bits(71, 1) != 0;
@@ -701,7 +714,11 @@ impl AmpereLowerCtx<'_> {
     ) -> Result<(), ShaderError> {
         let dst = u8::try_from(insn.bits(16, 8)).unwrap_or(255);
         let a = extract_half_source(insn, 0)?;
-        let b_which = if matches!(insn.form(), 2 | 3 | 7) { 2 } else { 1 };
+        let b_which = if matches!(insn.form(), 2 | 3 | 7) {
+            2
+        } else {
+            1
+        };
         let b = extract_half_source(insn, b_which)?;
         let set_op = insn.bits(69, 2);
         let bf = insn.bits(71, 1) != 0;
@@ -833,7 +850,15 @@ mod tests {
         let prog_pt = lower_compute(&[[base_w0, base_w1, base_w2 | (7u32 << (87 - 64)), 0]]);
         let pt_selects = all_insts(&prog_pt)
             .iter()
-            .filter(|(_, i)| matches!(i, Inst::Select { ty: IrType::F32, .. }))
+            .filter(|(_, i)| {
+                matches!(
+                    i,
+                    Inst::Select {
+                        ty: IrType::F32,
+                        ..
+                    }
+                )
+            })
             .count();
         assert_eq!(pt_selects, 2, "PT must emit only the 2 lane ReLU selects");
 
@@ -841,7 +866,15 @@ mod tests {
         let prog_p0 = lower_compute(&[[base_w0, base_w1, base_w2, 0]]);
         let p0_selects = all_insts(&prog_p0)
             .iter()
-            .filter(|(_, i)| matches!(i, Inst::Select { ty: IrType::F32, .. }))
+            .filter(|(_, i)| {
+                matches!(
+                    i,
+                    Inst::Select {
+                        ty: IrType::F32,
+                        ..
+                    }
+                )
+            })
             .count();
         assert_eq!(
             p0_selects, 4,
@@ -856,10 +889,8 @@ mod tests {
         let imm_bits = 0x3C00_3C00u32;
         // set_op = 0 (AND) at bits 69..70, horizontal = 1 at bit 71, compare = 4 (GT) at bits 76..79,
         // dest_a = P0 (81..83), dest_b = P1 (84..86), accum = P2 (87..89).
-        let w2 = (1u32 << (71 - 64))
-            | (4u32 << (76 - 64))
-            | (1u32 << (84 - 64))
-            | (2u32 << (87 - 64));
+        let w2 =
+            (1u32 << (71 - 64)) | (4u32 << (76 - 64)) | (1u32 << (84 - 64)) | (2u32 << (87 - 64));
         let prog = lower_compute(&[[w0, imm_bits, w2, 0]]);
         let insts = all_insts(&prog);
 

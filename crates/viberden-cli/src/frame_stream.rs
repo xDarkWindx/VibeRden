@@ -165,8 +165,10 @@ impl LiveAudioControl {
         if self.muted {
             0.0
         } else {
-            f32::from(self.volume_percent.min(viberden_audio_host::MAX_MASTER_VOLUME_PERCENT))
-                / 100.0
+            f32::from(
+                self.volume_percent
+                    .min(viberden_audio_host::MAX_MASTER_VOLUME_PERCENT),
+            ) / 100.0
         }
     }
 }
@@ -1303,20 +1305,28 @@ mod tests {
 
     #[test]
     fn live_control_packets_survive_a_split_read_and_keep_the_stream_in_step() {
-        let live = [
-            b'V', b'R', b'L', b'C', 5, 2, 40, 1, 3, 1, 0, 0,
-        ];
+        let live = [b'V', b'R', b'L', b'C', 5, 2, 40, 1, 3, 1, 0, 0];
         let mut rx = live[..7].to_vec();
         let (mut pad, mut keys, mut audio, mut pending) = (None, None, None, None);
         let mut out = Vec::new();
         FrameStreamClient::parse_rx_packets(
-            &mut rx, &mut pad, &mut keys, &mut audio, &mut pending, &mut out,
+            &mut rx,
+            &mut pad,
+            &mut keys,
+            &mut audio,
+            &mut pending,
+            &mut out,
         );
         assert_eq!((rx.len(), pending), (7, None));
         rx.extend_from_slice(&live[7..]);
         rx.extend_from_slice(b"VRAU\x32\x00\x01\x00");
         FrameStreamClient::parse_rx_packets(
-            &mut rx, &mut pad, &mut keys, &mut audio, &mut pending, &mut out,
+            &mut rx,
+            &mut pad,
+            &mut keys,
+            &mut audio,
+            &mut pending,
+            &mut out,
         );
         assert_eq!((rx.len(), pending), (0, Some(live)));
         assert_eq!(audio.map(|a| a.volume_percent), Some(50));

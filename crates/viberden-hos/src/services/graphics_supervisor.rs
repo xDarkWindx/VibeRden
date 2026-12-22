@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex, Weak};
 
 use viberden_types::{GuestVAddr, KernelObjectHandle};
 
+use crate::KernelState;
 use crate::handle_table::ResolvedHandle;
 use crate::ipc::{
     IpcContext, IpcRequest, IpcResponse, OutObject, ServiceCmdMeta, ServiceCmdStatus,
     ServiceHandler,
 };
-use crate::KernelState;
 use crate::result::{ErrorModule, ResultCode};
 use crate::services::applet::{AppletState, OperationMode};
 use crate::services::nvdrv::{
@@ -1894,10 +1894,7 @@ impl GraphicsSupervisor {
         };
         if let Ok(mut reg) = self.images.lock()
             && let Some(pos) = reg.gpu_mappings.iter().position(|m| {
-                m.as_id == as_id
-                    && m.image_id == image_id
-                    && m.address == addr
-                    && m.size == size
+                m.as_id == as_id && m.image_id == image_id && m.address == addr && m.size == size
             })
         {
             if let Some(m) = reg.gpu_mappings.get_mut(pos)
@@ -2505,7 +2502,8 @@ impl ServiceHandler for GraphicsSupervisor {
                         if let Some(pool_id) = img.video_pool_id
                             && let Some(index) = img.id.checked_sub(pool_id)
                             && let Some(count) = index.checked_add(1)
-                            && let Some(layout) = ImageLayout::from_preference(&img.preference, count)
+                            && let Some(layout) =
+                                ImageLayout::from_preference(&img.preference, count)
                         {
                             let offset = layout.image_offset(index);
                             if offset.saturating_add(u64::from(layout.image_bytes))
@@ -3012,10 +3010,7 @@ struct Vi2SharedState {
 }
 
 impl Vi2SharedState {
-    fn new(
-        async_present_active: Arc<AtomicBool>,
-        present_completed_frame: Arc<AtomicU64>,
-    ) -> Self {
+    fn new(async_present_active: Arc<AtomicBool>, present_completed_frame: Arc<AtomicU64>) -> Self {
         Self {
             client_states: vec![Vi2ClientState::default(); MAX_VI2_CLIENT_STATES],
             notifications: [0; 32],
@@ -3171,11 +3166,7 @@ impl ViPeriodicHook for Vi2PeriodicReleaseHook {
         guard.next_release_tick(now_tick)
     }
 
-    fn next_ready_waited_release_tick(
-        &self,
-        now_tick: u64,
-        kernel: &KernelState,
-    ) -> Option<u64> {
+    fn next_ready_waited_release_tick(&self, now_tick: u64, kernel: &KernelState) -> Option<u64> {
         let shared = self.shared.upgrade()?;
         let guard = shared.lock().ok()?;
         guard.next_ready_waited_release_tick(now_tick, kernel, &self.nvdrv_state)
@@ -3233,12 +3224,15 @@ impl Vi2Session {
         nvdrv_state: Arc<Mutex<NvDrvState>>,
         images: Arc<Mutex<NativeImageRegistry>>,
     ) -> Self {
-        let (async_present_active, present_completed_frame) = vi_state
-            .lock()
-            .map_or_else(
-                |_| (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0))),
-                |vi| vi.present_completion_handles(),
-            );
+        let (async_present_active, present_completed_frame) = vi_state.lock().map_or_else(
+            |_| {
+                (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicU64::new(0)),
+                )
+            },
+            |vi| vi.present_completion_handles(),
+        );
         let shared = Arc::new(Mutex::new(Vi2SharedState::new(
             async_present_active,
             present_completed_frame,
@@ -3471,7 +3465,11 @@ impl Vi2Session {
             let word12 = read_u32_le(req.raw_in, 40).unwrap_or(0);
             let swap_interval = u64::from((word12 >> 16).clamp(1, 4));
             let raw_hz = word12 & 0xFFFF;
-            let refresh_hz = u64::from(if raw_hz == 0 { 60 } else { raw_hz.clamp(30, 120) });
+            let refresh_hz = u64::from(if raw_hz == 0 {
+                60
+            } else {
+                raw_hz.clamp(30, 120)
+            });
             let recorder = read_u32_le(req.raw_in, 64).unwrap_or(0) & 0xF;
             let inv_fence_id = read_u32_le(req.raw_in, 80).unwrap_or(0);
             let fence_hi_zero = read_u32_le(req.raw_in, 84).unwrap_or(0);
@@ -3508,7 +3506,11 @@ impl Vi2Session {
                     .shared
                     .lock()
                     .ok()
-                    .and_then(|s| s.client_states.get(idx).map(Vi2ClientState::reported_availability))
+                    .and_then(|s| {
+                        s.client_states
+                            .get(idx)
+                            .map(Vi2ClientState::reported_availability)
+                    })
                     .unwrap_or(0);
             } else {
                 rc = ResultCode::KERNEL_NOT_FOUND;
@@ -4076,16 +4078,18 @@ impl ServiceHandler for Vi2Session {
                             if let Some((idx, create_layer)) = needs_layer {
                                 let new_layer = if create_layer {
                                     match self.vi_state.lock() {
-                                        Ok(mut vi) => match vi.create_managed_layer(disp_id, self.aruid) {
-                                            Ok(lid) => {
-                                                rc = ResultCode::SUCCESS;
-                                                Some(lid)
+                                        Ok(mut vi) => {
+                                            match vi.create_managed_layer(disp_id, self.aruid) {
+                                                Ok(lid) => {
+                                                    rc = ResultCode::SUCCESS;
+                                                    Some(lid)
+                                                }
+                                                Err(err) => {
+                                                    rc = err;
+                                                    None
+                                                }
                                             }
-                                            Err(err) => {
-                                                rc = err;
-                                                None
-                                            }
-                                        },
+                                        }
                                         Err(_) => {
                                             rc = ResultCode::KERNEL_INVALID_STATE;
                                             None
@@ -4119,10 +4123,8 @@ impl ServiceHandler for Vi2Session {
                     if slot < MAX_VI2_BUFFER_SLOTS {
                         if token != 0
                             && let Ok(mut shared) = self.shared.lock()
-                            && let Some(st) = shared
-                                .client_states
-                                .iter_mut()
-                                .find(|s| s.token == token)
+                            && let Some(st) =
+                                shared.client_states.iter_mut().find(|s| s.token == token)
                         {
                             if let Some(q) = st.queued.get_mut(slot) {
                                 *q = None;
@@ -4948,7 +4950,11 @@ impl GpuWorker {
                 if let Some(i) = pos
                     && let Some(mapping) = self.mappings.get(i).copied()
                     && let Ok(as_fd) = i32::try_from(mapping.as_id)
-                    && let Some(nv_arc) = self.registry.lock().ok().map(|reg| Arc::clone(&reg.nvdrv_state))
+                    && let Some(nv_arc) = self
+                        .registry
+                        .lock()
+                        .ok()
+                        .map(|reg| Arc::clone(&reg.nvdrv_state))
                 {
                     crate::services::nvdrv::drain_gpu_backend(&nv_arc);
                     if let Ok(mut nv) = nv_arc.lock() {
@@ -5161,7 +5167,12 @@ impl ServiceHandler for GpuWorker {
     }
 
     fn on_close(&mut self, _ctx: &mut IpcContext<'_>) {
-        if let Some(nv_arc) = self.registry.lock().ok().map(|reg| Arc::clone(&reg.nvdrv_state)) {
+        if let Some(nv_arc) = self
+            .registry
+            .lock()
+            .ok()
+            .map(|reg| Arc::clone(&reg.nvdrv_state))
+        {
             crate::services::nvdrv::drain_gpu_backend(&nv_arc);
             if let Ok(mut nv) = nv_arc.lock() {
                 for m in self.mappings.drain(..) {

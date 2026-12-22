@@ -363,10 +363,10 @@ impl BindlessHeap {
         samplers: &[(u32, vk::Sampler)],
     ) -> HeapDiff {
         let mut out = HeapDiff::default();
-        let (cur_images, cur_samplers) = self
-            .slots
-            .get(self.active)
-            .map_or((&[][..], &[][..]), |s| (s.images.as_slice(), s.samplers.as_slice()));
+        let (cur_images, cur_samplers) =
+            self.slots.get(self.active).map_or((&[][..], &[][..]), |s| {
+                (s.images.as_slice(), s.samplers.as_slice())
+            });
         let (mut cur, mut new) = (cur_images.iter().peekable(), images.iter().peekable());
         loop {
             match (cur.peek().copied(), new.peek().copied()) {
@@ -497,10 +497,10 @@ impl BindlessHeap {
         sampler_updates: &[(u32, vk::Sampler)],
     ) -> HeapDiff {
         let mut out = HeapDiff::default();
-        let (cur_images, cur_samplers) = self
-            .slots
-            .get(self.active)
-            .map_or((&[][..], &[][..]), |s| (s.images.as_slice(), s.samplers.as_slice()));
+        let (cur_images, cur_samplers) =
+            self.slots.get(self.active).map_or((&[][..], &[][..]), |s| {
+                (s.images.as_slice(), s.samplers.as_slice())
+            });
         for &u in updates {
             match cur_images.binary_search_by_key(&u.tic, |s| s.tic) {
                 Ok(idx) => {

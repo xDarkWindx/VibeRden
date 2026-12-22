@@ -1253,11 +1253,7 @@ pub trait ViPeriodicHook: Send + Sync {
 
     /// Returns the earliest release tick strictly after `now_tick` whose GPU fence is already
     /// satisfied and whose notification event currently has a blocked guest waiter.
-    fn next_ready_waited_release_tick(
-        &self,
-        _now_tick: u64,
-        _kernel: &KernelState,
-    ) -> Option<u64> {
+    fn next_ready_waited_release_tick(&self, _now_tick: u64, _kernel: &KernelState) -> Option<u64> {
         None
     }
 
@@ -1355,7 +1351,10 @@ impl ViState {
     }
 
     /// Drops periodic hooks whose owning session has been closed.
-    pub fn retain_periodic_hooks(&mut self, mut keep: impl FnMut(&Arc<dyn ViPeriodicHook>) -> bool) {
+    pub fn retain_periodic_hooks(
+        &mut self,
+        mut keep: impl FnMut(&Arc<dyn ViPeriodicHook>) -> bool,
+    ) {
         self.periodic_hooks.0.retain(|h| keep(h));
     }
 
@@ -1783,7 +1782,11 @@ impl ViState {
     /// `WaitSynchronization` on one of the registered `VSync` events.
     #[must_use]
     pub fn next_waited_vsync_tick(&self, now_tick: u64, kernel: &KernelState) -> Option<u64> {
-        if !self.vsync_events.iter().any(|&h| kernel.event_has_waiter(h)) {
+        if !self
+            .vsync_events
+            .iter()
+            .any(|&h| kernel.event_has_waiter(h))
+        {
             return None;
         }
         self.next_vsync_tick(now_tick)

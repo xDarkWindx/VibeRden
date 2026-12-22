@@ -367,11 +367,8 @@ where
                     return Ok(self.build_report(StopReason::AllThreadsExited, total_steps));
                 }
                 let now_tick = self.kernel.system_tick();
-                self.ipc.poll_async_gpu_progress(
-                    now_tick,
-                    &mut self.kernel,
-                    self.env.hle_memory(),
-                );
+                self.ipc
+                    .poll_async_gpu_progress(now_tick, &mut self.kernel, self.env.hle_memory());
                 if self.select_next_running_thread().is_some() {
                     continue;
                 }
@@ -411,10 +408,9 @@ where
                         .kernel
                         .next_wake_tick()
                         .filter(|&kw| kw.saturating_sub(now_tick) <= short_sleep_budget);
-                    let periodic_wake = self
-                        .ipc
-                        .next_periodic_event_tick(now_tick)
-                        .filter(|&t| t > now_tick && t.saturating_sub(now_tick) <= one_vsync_budget);
+                    let periodic_wake = self.ipc.next_periodic_event_tick(now_tick).filter(|&t| {
+                        t > now_tick && t.saturating_sub(now_tick) <= one_vsync_budget
+                    });
                     let near_deadline = match (kernel_wake, periodic_wake) {
                         (Some(kw), Some(pw)) => Some(kw.min(pw)),
                         (Some(kw), None) => Some(kw),

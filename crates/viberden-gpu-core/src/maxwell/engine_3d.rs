@@ -23,8 +23,7 @@ use super::{
     MAXWELL_3D_SHADOW_RAM_CONTROL, MME_MACRO_COUNT, MaxwellFrontError, MaxwellI2mState,
     MaxwellMmeState, MmeEmittedMethod, MmeLimits, RegisterBank, ShadowRamControl,
     TuringMmeInterpreter, TuringMmeProgramSnapshot, TuringMmeSharedContext,
-    block_linear_footprint_bytes, combine_gpu_va_40,
-    depth_format_bpp, make_gpu_range,
+    block_linear_footprint_bytes, combine_gpu_va_40, depth_format_bpp, make_gpu_range,
     mme_turing::TURING_MME_DRAM_WORDS,
     mme_turing_hle::NativeMacroHleId,
     reg_file::{FastMaxwell3dProvisionalView, ProvisionalRegScratch},
@@ -404,8 +403,7 @@ impl NativeRootTables {
             return true;
         }
         let byte_len = words.len().saturating_mul(4);
-        if !self.offset.is_multiple_of(4)
-            || self.offset.saturating_add(byte_len) > Self::SIZE_BYTES
+        if !self.offset.is_multiple_of(4) || self.offset.saturating_add(byte_len) > Self::SIZE_BYTES
         {
             return false;
         }
@@ -1312,7 +1310,10 @@ impl Maxwell3dTransformFeedbackBuffer {
         if !self.enable || self.size == 0 || self.address.get() == 0 {
             return None;
         }
-        let start = self.address.get().checked_add(u64::from(self.start_offset))?;
+        let start = self
+            .address
+            .get()
+            .checked_add(u64::from(self.start_offset))?;
         let end = start.checked_add(u64::from(self.size))?;
         if end > super::MAX_GPU_VA_40_EXCLUSIVE {
             return None;
@@ -2198,9 +2199,7 @@ impl Maxwell3dEngine {
         // - `NonIncreasing` / `IncreasingOnce` already on odd method (`active + 1`): continuation.
         // - Single word on even method (`words.len() == 1`).
         let macro_method = match (self.pending_macro, mode) {
-            (None, SubmissionMode::IncreasingOnce)
-                if !incremented_once && (method & 1) == 0 =>
-            {
+            (None, SubmissionMode::IncreasingOnce) if !incremented_once && (method & 1) == 0 => {
                 self.pending_macro = Some(method);
                 method
             }
@@ -2275,7 +2274,15 @@ impl Maxwell3dEngine {
             ));
         }
 
-        self.apply_non_macro_method(pos, channel, dispatch.method, dispatch.argument, out, None, None)
+        self.apply_non_macro_method(
+            pos,
+            channel,
+            dispatch.method,
+            dispatch.argument,
+            out,
+            None,
+            None,
+        )
     }
 
     #[expect(
@@ -2742,7 +2749,8 @@ impl Maxwell3dEngine {
                 let (Some(&p0), Some(&p1)) = (params.first(), params.get(1)) else {
                     return false;
                 };
-                let Some(base_u32) = p0.checked_mul(4).and_then(|o| 0x500_u32.checked_add(o)) else {
+                let Some(base_u32) = p0.checked_mul(4).and_then(|o| 0x500_u32.checked_add(o))
+                else {
                     return false;
                 };
                 let base = base_u32 as usize;
@@ -2951,7 +2959,9 @@ impl Maxwell3dEngine {
                 };
                 let _ = self.regs.write(0x08E0, size);
                 let _ = self.regs.write(0x08E1, address.wrapping_shr(24));
-                let _ = self.regs.write(0x08E2, (address & 0x00FF_FFFF).wrapping_shl(8));
+                let _ = self
+                    .regs
+                    .write(0x08E2, (address & 0x00FF_FFFF).wrapping_shl(8));
                 self.turing_mme.record_hle_execution(3, 0);
                 true
             }
@@ -2968,7 +2978,9 @@ impl Maxwell3dEngine {
                 };
                 let _ = self.regs.write(0x08E0, 0x0900);
                 let _ = self.regs.write(0x08E1, address.wrapping_shr(24));
-                let _ = self.regs.write(0x08E2, (address & 0x00FF_FFFF).wrapping_shl(8));
+                let _ = self
+                    .regs
+                    .write(0x08E2, (address & 0x00FF_FFFF).wrapping_shl(8));
                 let _ = self.regs.write(0x08E3, p0.wrapping_shl(2));
                 self.turing_mme.record_hle_execution(4, 0);
                 true
@@ -3154,7 +3166,9 @@ impl Maxwell3dEngine {
                 let w4 = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
                 let w5 = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
                 let differ = (w0 ^ w4) | (w1 ^ w5);
-                let _ = self.regs.write(0x0556, if differ != 0 { p0 ^ 1 } else { p0 });
+                let _ = self
+                    .regs
+                    .write(0x0556, if differ != 0 { p0 ^ 1 } else { p0 });
                 self.turing_mme.record_hle_execution(1, 1);
                 true
             }
@@ -3692,7 +3706,9 @@ impl Maxwell3dEngine {
                     let prev_50e = self.regs.read(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX);
                     let prev_inst_off = self.draw_instance_offset;
                     let _ = self.regs.write(maxwell3d_reg::GLOBAL_BASE_VERTEX_INDEX, p4);
-                    let _ = self.regs.write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, p5);
+                    let _ = self
+                        .regs
+                        .write(maxwell3d_reg::GLOBAL_BASE_INSTANCE_INDEX, p5);
                     self.draw_instance_offset = first_inst_off;
                     let mut state = match self.capture_draw_state_boxed(topology) {
                         Ok(s) => s,
@@ -5002,8 +5018,9 @@ impl Maxwell3dEngine {
         let mut tfb = prev.unwrap_or_else(|| Box::new(Maxwell3dTransformFeedback::default()));
         for i in 0..NUM_TRANSFORM_FEEDBACK_BUFFERS {
             let idx_u16 = u16::try_from(i).unwrap_or(0);
-            let buf_base = maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_BASE
-                .wrapping_add(idx_u16.wrapping_mul(maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_STRIDE));
+            let buf_base = maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_BASE.wrapping_add(
+                idx_u16.wrapping_mul(maxwell3d_reg::TRANSFORM_FEEDBACK_BUFFER_STRIDE),
+            );
             let enable = self.regs.read(buf_base) != 0;
             let raw_size = self.regs.read(buf_base.wrapping_add(3));
             let buffer = if enable && raw_size > 0 {
@@ -5454,9 +5471,7 @@ impl Maxwell3dEngine {
                 }
                 let max_len = super::MAX_GPU_VA_40_EXCLUSIVE.wrapping_sub(start.get());
                 let clamped_len = native_size.min(max_len);
-                let end_raw = start
-                    .get()
-                    .wrapping_add(clamped_len.wrapping_sub(1));
+                let end_raw = start.get().wrapping_add(clamped_len.wrapping_sub(1));
                 (GpuVAddr::new(end_raw), clamped_len)
             } else {
                 let lim =
@@ -5806,8 +5821,7 @@ const fn build_special_3d_method_mask() -> [u64; SPECIAL_3D_METHOD_MASK_WORDS] {
     mask
 }
 
-static SPECIAL_3D_METHOD_MASK: [u64; SPECIAL_3D_METHOD_MASK_WORDS] =
-    build_special_3d_method_mask();
+static SPECIAL_3D_METHOD_MASK: [u64; SPECIAL_3D_METHOD_MASK_WORDS] = build_special_3d_method_mask();
 
 #[inline]
 pub(crate) fn is_special_3d_method(method: u16) -> bool {
@@ -8827,7 +8841,12 @@ mod tests {
         write_amp(&mut amp, s0, (1 << 12) | 32, &mut ops)?;
         write_amp(&mut amp, s0 + 1, 0x01, &mut ops)?;
         write_amp(&mut amp, s0 + 2, 0x0020_0000, &mut ops)?;
-        write_amp(&mut amp, maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE, 0, &mut ops)?;
+        write_amp(
+            &mut amp,
+            maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE,
+            0,
+            &mut ops,
+        )?;
         write_amp(
             &mut amp,
             maxwell3d_reg::AMPERE_VERTEX_STREAM_SIZES_BASE + 1,
@@ -8916,7 +8935,8 @@ mod tests {
     }
 
     #[test]
-    fn ampere_index_buffer_size_and_maxwell_stale_limit() -> Result<(), Box<dyn std::error::Error>> {
+    fn ampere_index_buffer_size_and_maxwell_stale_limit() -> Result<(), Box<dyn std::error::Error>>
+    {
         let ch = ChannelHandle::from_raw_parts(0, 1).ok_or("channel handle")?;
         let pos = WritePos::new(WorkSeq::new(1), 0);
         let write_amp = |eng: &mut Maxwell3dEngine,
@@ -9048,8 +9068,11 @@ mod tests {
         assert_eq!(state.depth_state.compare_func, 0x0207);
         for vp in 0u16..16 {
             assert_eq!(
-                eng.regs
-                    .read(maxwell3d_reg::VIEWPORT_BASE.wrapping_add(vp * 4).wrapping_add(3)),
+                eng.regs.read(
+                    maxwell3d_reg::VIEWPORT_BASE
+                        .wrapping_add(vp * 4)
+                        .wrapping_add(3)
+                ),
                 1.0_f32.to_bits()
             );
             assert_eq!(
@@ -9092,9 +9115,19 @@ mod tests {
         write_reg(&mut eng, ctrl0 + 2, 20, &mut ops)?;
         let lay0 = maxwell3d_reg::STREAM_OUT_LAYOUT_BASE;
         // bytes: [32, 33, 34, 36], [40, 0, 0, 0]
-        write_reg(&mut eng, lay0, 32 | (33 << 8) | (34 << 16) | (36 << 24), &mut ops)?;
+        write_reg(
+            &mut eng,
+            lay0,
+            32 | (33 << 8) | (34 << 16) | (36 << 24),
+            &mut ops,
+        )?;
         write_reg(&mut eng, lay0 + 1, 40, &mut ops)?;
-        write_reg(&mut eng, maxwell3d_reg::TRANSFORM_FEEDBACK_ENABLE, 1, &mut ops)?;
+        write_reg(
+            &mut eng,
+            maxwell3d_reg::TRANSFORM_FEEDBACK_ENABLE,
+            1,
+            &mut ops,
+        )?;
 
         write_reg(&mut eng, maxwell3d_reg::DRAW_BEGIN, 0, &mut ops)?;
         write_reg(&mut eng, maxwell3d_reg::VERTEX_BUFFER_COUNT, 10, &mut ops)?;

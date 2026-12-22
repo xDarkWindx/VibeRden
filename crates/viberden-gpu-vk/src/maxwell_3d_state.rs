@@ -1770,7 +1770,9 @@ impl ResidentTextureImage {
 mod tests {
     use ash::vk;
     use viberden_gpu_core::PixelFormat;
-    use viberden_shader::{ShaderIsa, ShaderStage, Texture2dBinding, texture_2d_descriptor_binding};
+    use viberden_shader::{
+        ShaderIsa, ShaderStage, Texture2dBinding, texture_2d_descriptor_binding,
+    };
 
     use super::{
         BlendFactor, BlendOp, BlendState, CompareOp, DepthState, MAX_TEXTURE_2D_SLOTS,
@@ -1796,7 +1798,9 @@ mod tests {
         assert_eq!(int_view.mipmap_mode, super::Maxwell3dMipmapMode::Nearest);
         assert_eq!(f32::from_bits(int_view.max_anisotropy_bits), 1.0);
         assert_eq!(
-            linear.for_view_format(vk::Format::R16G16B16A16_SINT).mag_filter,
+            linear
+                .for_view_format(vk::Format::R16G16B16A16_SINT)
+                .mag_filter,
             Maxwell3dFilter::Nearest
         );
         assert_eq!(linear.for_view_format(vk::Format::R8G8B8A8_UNORM), linear);

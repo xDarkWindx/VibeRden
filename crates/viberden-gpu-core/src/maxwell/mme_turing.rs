@@ -11,9 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use viberden_types::GpuVAddr;
 
-use super::mme_turing_hle::{
-    NativeMacroHleId, match_turing_macro, try_run_native_macro_hle,
-};
+use super::mme_turing_hle::{NativeMacroHleId, match_turing_macro, try_run_native_macro_hle};
 use super::{
     GpuMemoryBus, LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
     LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER, MmeEmittedMethod,
@@ -248,7 +246,10 @@ impl fmt::Display for TuringMmeError {
             }
             Self::DataRamOutOfBounds { index, is_write } => {
                 let kind = if *is_write { "write" } else { "read" };
-                write!(f, "Turing MME64 Data RAM {kind} index {index} out of bounds")
+                write!(
+                    f,
+                    "Turing MME64 Data RAM {kind} index {index} out of bounds"
+                )
             }
             Self::UnsupportedEmittedMethod { method, arg } => {
                 write!(
@@ -928,10 +929,7 @@ impl TuringMmeInterpreter {
             .counters
             .methods_emitted
             .saturating_add(u64::try_from(methods_emitted).unwrap_or(u64::MAX));
-        self.counters.fifo_dma_reads = self
-            .counters
-            .fifo_dma_reads
-            .saturating_add(fifo_dma_reads);
+        self.counters.fifo_dma_reads = self.counters.fifo_dma_reads.saturating_add(fifo_dma_reads);
     }
 
     /// Executes the macro bound at `macro_index` in `store` with `params`, transactional register
@@ -1091,10 +1089,8 @@ impl TuringMmeInterpreter {
                     .counters
                     .methods_emitted
                     .saturating_add(u64::try_from(report.methods_emitted).unwrap_or(u64::MAX));
-                self.counters.fifo_dma_reads = self
-                    .counters
-                    .fifo_dma_reads
-                    .saturating_add(dma_reads_delta);
+                self.counters.fifo_dma_reads =
+                    self.counters.fifo_dma_reads.saturating_add(dma_reads_delta);
                 Ok(report)
             }
             Err(err) => {
@@ -1884,7 +1880,12 @@ mod tests {
         }
     }
 
-    fn upload_program(store: &mut TuringMmeProgramStore, macro_slot: u32, start_pc: u32, insts: &[[u32; 3]]) {
+    fn upload_program(
+        store: &mut TuringMmeProgramStore,
+        macro_slot: u32,
+        start_pc: u32,
+        insts: &[[u32; 3]],
+    ) {
         store
             .write_upload_method(LOAD_MME_INSTRUCTION_RAM_POINTER, start_pc)
             .unwrap();
@@ -2136,7 +2137,12 @@ mod tests {
         oob.op[0] = 30; // DREAD
         oob.src_a[0] = 25;
         oob.imm[0] = u16::try_from(TURING_MME_DRAM_WORDS).unwrap();
-        upload_program(&mut store, 2, 10, &[oob.encode(), InstBuilder::nop().encode()]);
+        upload_program(
+            &mut store,
+            2,
+            10,
+            &[oob.encode(), InstBuilder::nop().encode()],
+        );
         let err = interp
             .execute_macro(&store, 2, &[], &mut regs, None, &mut out)
             .unwrap_err();

@@ -484,10 +484,7 @@ pub(crate) fn alloc_pooled_mem(
     )?;
     if req.size <= MEMORY_SUBALLOC_MAX_BYTES {
         let align = req.alignment.max(1);
-        let mut pool = h
-            .memory_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(a) = pool.try_suballoc_existing(idx, is_image, req.size, align) {
             return Ok(a);
         }
@@ -526,7 +523,8 @@ pub(crate) fn alloc_pooled_mem(
     let (memory, flags) = alloc_mem_preferred(h, dev, req, preferred, required, allow_fallback)?;
     let mapped_ptr = if want_host_map && is_host_coherent_mapping(required, flags) {
         // SAFETY: `memory` is a freshly allocated dedicated `HOST_VISIBLE | HOST_COHERENT` block.
-        let raw = match unsafe { dev.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) } {
+        let raw = match unsafe { dev.map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty()) }
+        {
             Ok(p) => p,
             Err(e) => {
                 // SAFETY: Mapping failed; `memory` has no bound objects.
@@ -552,10 +550,7 @@ pub(crate) fn alloc_pooled_mem(
 
 pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkMemAlloc) {
     if let Some(slab_id) = alloc.slab_id {
-        let mut pool = h
-            .memory_pool
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
         pool.free_slab_alloc(dev, &alloc, slab_id);
     } else {
         if alloc.mapped_ptr.is_some() {
@@ -624,7 +619,11 @@ impl VkBufferEntry {
             return Err(vk_err("vkBindBufferMemory", e));
         }
         let host_coherent = is_host_coherent_mapping(required_flags, alloc.flags);
-        let mapped_ptr = if host_coherent { alloc.mapped_ptr } else { None };
+        let mapped_ptr = if host_coherent {
+            alloc.mapped_ptr
+        } else {
+            None
+        };
         Ok(Self {
             buffer,
             alloc,

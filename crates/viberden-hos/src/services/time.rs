@@ -538,7 +538,11 @@ fn encode_shared_memory_transition(
 
     // 0x0D0: continuous_adjustment_time_points (LockFreeAtomicType<ContinuousAdjustmentTimePoint>,
     // 0x38 B per slot; must carry the active steady `clock_source_id` or `clock_gettime` returns EAGAIN).
-    write_u32_le(&mut buf, TIME_SHM_CONTINUOUS_ADJUST_OFFSET, next.update_counter);
+    write_u32_le(
+        &mut buf,
+        TIME_SHM_CONTINUOUS_ADJUST_OFFSET,
+        next.update_counter,
+    );
     write_continuous_adjustment_slot(&mut buf, prev_slot_is_one, &prev.clock_source_id);
     write_continuous_adjustment_slot(&mut buf, next_slot_is_one, &next.clock_source_id);
 

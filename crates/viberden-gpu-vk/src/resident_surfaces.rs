@@ -348,9 +348,9 @@ impl DirtySurfaceIndex {
         }
         let min_s = self.min_start.load(Ordering::Acquire);
         let max_e = self.max_end.load(Ordering::Acquire);
-        let any_in_bbox = ranges.iter().any(|&(start, len)| {
-            len > 0 && start < max_e && start.saturating_add(len) > min_s
-        });
+        let any_in_bbox = ranges
+            .iter()
+            .any(|&(start, len)| len > 0 && start < max_e && start.saturating_add(len) > min_s);
         if !any_in_bbox {
             return false;
         }
@@ -501,7 +501,8 @@ impl Default for ResidentSurfaceTable {
 impl ResidentSurfaceTable {
     #[must_use]
     pub(crate) fn from_device_local(device_local_bytes: u64) -> Self {
-        let budget = crate::cache_budget::CacheBudget::surfaces_from_device_local(device_local_bytes);
+        let budget =
+            crate::cache_budget::CacheBudget::surfaces_from_device_local(device_local_bytes);
         let max_bytes = usize::try_from(budget.expected).unwrap_or(RESIDENT_SURFACE_MAX_BYTES);
         Self::with_limits(max_bytes, RESIDENT_SURFACE_MAX_ENTRIES)
     }

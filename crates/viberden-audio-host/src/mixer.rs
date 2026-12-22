@@ -470,7 +470,9 @@ mod tests {
     #[test]
     fn stereo_48k_passthrough_and_mix_preserves_signal() {
         let mixer = HostAudioMixer::with_preroll_frames(0);
-        let src: [i16; 8] = [10_000, -10_000, 12_000, -12_000, 8_000, -8_000, 4_000, -4_000];
+        let src: [i16; 8] = [
+            10_000, -10_000, 12_000, -12_000, 8_000, -8_000, 4_000, -4_000,
+        ];
         mixer.push_pcm_i16(1, HOST_SAMPLE_RATE, 2, 1.0, &src);
 
         let mut out = [0_i16; 8];
@@ -527,7 +529,10 @@ mod tests {
         for _ in 0..3 {
             mixer.push_pcm_i16(7, HOST_SAMPLE_RATE, 2, 1.0, &chunk_5ms);
         }
-        assert_eq!(mixer.diagnostics().submitted_frames, DEFAULT_PREROLL_FRAMES as u64);
+        assert_eq!(
+            mixer.diagnostics().submitted_frames,
+            DEFAULT_PREROLL_FRAMES as u64
+        );
         mixer.render_mixed_i16(&mut out_10ms);
         assert!(out_10ms[0] >= 7_900);
         assert_eq!(mixer.diagnostics().underruns, 0);

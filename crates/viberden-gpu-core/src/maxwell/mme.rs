@@ -679,17 +679,15 @@ impl MaxwellMmeState {
     }
 
     fn ensure_compiled(&mut self, macro_index: usize, start_word: u32) {
-        if self
-            .compiled
-            .get(macro_index)
-            .is_some_and(Option::is_some)
-        {
+        if self.compiled.get(macro_index).is_some_and(Option::is_some) {
             return;
         }
         let compiled = usize::try_from(start_word)
             .ok()
             .filter(|&pc| pc < MME_CODE_WORDS)
-            .map_or(CompiledMmeMacro::Fallback, |pc| compile_mme32_macro(&self.code_ram, pc));
+            .map_or(CompiledMmeMacro::Fallback, |pc| {
+                compile_mme32_macro(&self.code_ram, pc)
+            });
         if let Some(slot) = self.compiled.get_mut(macro_index) {
             *slot = Some(compiled);
         }
@@ -920,8 +918,8 @@ fn compile_mme32_macro(code_ram: &[u32], start_pc: usize) -> CompiledMmeMacro {
             5 => (OP_KIND_READ, sign_extend_imm18_u32(word)),
             7 => {
                 let flags = u8_low(word.wrapping_shr(4) & 0x3);
-                let target_abs = compute_branch_target(abs_pc, sign_extend_imm18(word))
-                    .unwrap_or(abs_pc);
+                let target_abs =
+                    compute_branch_target(abs_pc, sign_extend_imm18(word)).unwrap_or(abs_pc);
                 let target_rel = target_abs.saturating_sub(min_pc);
                 let target_u32 = u32::try_from(target_rel).unwrap_or(0);
                 // Store branch flags (`bit 0 = cond_not_zero`, `bit 1 = annul`) in `res_op`.
@@ -994,8 +992,14 @@ fn try_compile_straight_template(
     loop {
         let insn = *insns.get(pc)?;
         step_count = step_count.checked_add(1)?;
-        let src_a = regs.get(usize::from(insn.src_a)).copied().unwrap_or(SymVal::Const(0));
-        let src_b = regs.get(usize::from(insn.src_b)).copied().unwrap_or(SymVal::Const(0));
+        let src_a = regs
+            .get(usize::from(insn.src_a))
+            .copied()
+            .unwrap_or(SymVal::Const(0));
+        let src_b = regs
+            .get(usize::from(insn.src_b))
+            .copied()
+            .unwrap_or(SymVal::Const(0));
 
         let result = match insn.kind {
             OP_KIND_NOP => SymVal::Const(0),
@@ -1052,7 +1056,9 @@ fn try_compile_straight_template(
                 (SymVal::Const(a), SymVal::Const(b)) => {
                     let extracted = b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word;
                     let cleared = a & !(insn.arg_word.wrapping_shl(u32::from(insn.bf_dst)));
-                    SymVal::Const(cleared.wrapping_add(extracted.wrapping_shl(u32::from(insn.bf_dst))))
+                    SymVal::Const(
+                        cleared.wrapping_add(extracted.wrapping_shl(u32::from(insn.bf_dst))),
+                    )
                 }
                 _ => SymVal::Dynamic,
             },
@@ -1267,11 +1273,19 @@ fn run_fast_vm<R: MmeRegisterFile>(
 
         if insn.kind == OP_KIND_BRANCH {
             if in_delay_slot {
-                return (steps_executed, methods_emitted, Err(MmeError::BranchInDelaySlot));
+                return (
+                    steps_executed,
+                    methods_emitted,
+                    Err(MmeError::BranchInDelaySlot),
+                );
             }
             let src_a = fast_get_reg(&registers, insn.src_a);
             let cond_not_zero = (insn.res_op & 1) != 0;
-            let taken = if cond_not_zero { src_a != 0 } else { src_a == 0 };
+            let taken = if cond_not_zero {
+                src_a != 0
+            } else {
+                src_a == 0
+            };
             if taken {
                 let target = usize::try_from(insn.arg_word).unwrap_or(0);
                 let annul = (insn.res_op & 2) != 0;
@@ -1299,7 +1313,11 @@ fn run_fast_vm<R: MmeRegisterFile>(
             OP_KIND_NOP => {}
             OP_KIND_FETCH_PARAM => {
                 let Some(&p) = params.get(next_param) else {
-                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::ParameterUnderflow),
+                    );
                 };
                 next_param = next_param.saturating_add(1);
                 fast_set_reg(&mut registers, insn.dst, p);
@@ -1310,7 +1328,11 @@ fn run_fast_vm<R: MmeRegisterFile>(
             OP_KIND_SET_METHOD_SEND_PARAM => {
                 method_address = MmeMethodAddress::decode(insn.arg_word);
                 let Some(&p) = params.get(next_param) else {
-                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::ParameterUnderflow),
+                    );
                 };
                 next_param = next_param.saturating_add(1);
                 if methods_emitted >= max_emitted {
@@ -1383,7 +1405,11 @@ fn run_fast_vm<R: MmeRegisterFile>(
             OP_KIND_FETCH_AND_SEND_REG => {
                 let arg = fast_get_reg(&registers, insn.src_a);
                 let Some(&p) = params.get(next_param) else {
-                    return (steps_executed, methods_emitted, Err(MmeError::ParameterUnderflow));
+                    return (
+                        steps_executed,
+                        methods_emitted,
+                        Err(MmeError::ParameterUnderflow),
+                    );
                 };
                 next_param = next_param.saturating_add(1);
                 fast_set_reg(&mut registers, insn.dst, p);
@@ -1436,18 +1462,14 @@ fn run_fast_vm<R: MmeRegisterFile>(
                     OP_KIND_ADD_IMM => src_a.wrapping_add(insn.arg_word),
                     OP_KIND_EXTRACT_INSERT => {
                         let extracted = src_b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word;
-                        let cleared =
-                            src_a & !(insn.arg_word.wrapping_shl(u32::from(insn.bf_dst)));
+                        let cleared = src_a & !(insn.arg_word.wrapping_shl(u32::from(insn.bf_dst)));
                         cleared.wrapping_add(extracted.wrapping_shl(u32::from(insn.bf_dst)))
                     }
-                    OP_KIND_EXTRACT_SHL_IMM => {
-                        (src_b.wrapping_shr(src_a) & insn.arg_word)
-                            .wrapping_shl(u32::from(insn.bf_dst))
-                    }
-                    OP_KIND_EXTRACT_SHL_REG => {
-                        (src_b.wrapping_shr(u32::from(insn.bf_src)) & insn.arg_word)
-                            .wrapping_shl(src_a)
-                    }
+                    OP_KIND_EXTRACT_SHL_IMM => (src_b.wrapping_shr(src_a) & insn.arg_word)
+                        .wrapping_shl(u32::from(insn.bf_dst)),
+                    OP_KIND_EXTRACT_SHL_REG => (src_b.wrapping_shr(u32::from(insn.bf_src))
+                        & insn.arg_word)
+                        .wrapping_shl(src_a),
                     OP_KIND_READ => {
                         let addr = src_a.wrapping_add(insn.arg_word);
                         let [b0, b1, _, _] = (addr & 0x0FFF).to_le_bytes();

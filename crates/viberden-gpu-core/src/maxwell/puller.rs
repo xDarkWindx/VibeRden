@@ -2726,7 +2726,10 @@ mod tests {
             .push_words(ch, WorkSeq::new(1), &words, &mut out)
             .unwrap();
         assert!(!puller.is_native_ampere_mode());
-        assert_eq!(puller.subchannel_class(0), Ok(Some(MaxwellEngineClass::Nv01Timer)));
+        assert_eq!(
+            puller.subchannel_class(0),
+            Ok(Some(MaxwellEngineClass::Nv01Timer))
+        );
 
         // Bind Ampere 3D (0xC797), Compute (0xC7C0), DMA (0xC7B5), and Channel GPFIFO (0xC56F).
         words.clear();
@@ -2745,10 +2748,20 @@ mod tests {
         push_inc(&mut words, 3, dma_reg::OFFSET_OUT_HIGH, &[0]);
         push_inc(&mut words, 3, dma_reg::OFFSET_OUT_LOW, &[0x2000]);
         push_inc(&mut words, 3, dma_reg::LINE_LENGTH_IN, &[64]);
-        push_inc(&mut words, 3, dma_reg::LAUNCH_DMA, &[0x1 | (1 << 7) | (1 << 8)]);
+        push_inc(
+            &mut words,
+            3,
+            dma_reg::LAUNCH_DMA,
+            &[0x1 | (1 << 7) | (1 << 8)],
+        );
         // Native semaphore trigger bit 24 = 1 => 4-byte release; bit 24 = 0 => 16-byte release.
         push_inc(&mut words, 1, puller_method::SEMAPHORE_ADDRESS_HIGH, &[0]);
-        push_inc(&mut words, 1, puller_method::SEMAPHORE_ADDRESS_LOW, &[0x3000]);
+        push_inc(
+            &mut words,
+            1,
+            puller_method::SEMAPHORE_ADDRESS_LOW,
+            &[0x3000],
+        );
         push_inc(&mut words, 1, puller_method::SEMAPHORE_SEQUENCE, &[0x42]);
         push_inc(
             &mut words,
@@ -2763,9 +2776,18 @@ mod tests {
             .unwrap();
         puller.finish_submit().unwrap();
         assert!(puller.is_native_ampere_mode());
-        assert_eq!(puller.subchannel_class(1), Ok(Some(MaxwellEngineClass::Ampere3d)));
-        assert_eq!(puller.subchannel_class(2), Ok(Some(MaxwellEngineClass::AmpereCompute)));
-        assert_eq!(puller.subchannel_class(3), Ok(Some(MaxwellEngineClass::AmpereDma)));
+        assert_eq!(
+            puller.subchannel_class(1),
+            Ok(Some(MaxwellEngineClass::Ampere3d))
+        );
+        assert_eq!(
+            puller.subchannel_class(2),
+            Ok(Some(MaxwellEngineClass::AmpereCompute))
+        );
+        assert_eq!(
+            puller.subchannel_class(3),
+            Ok(Some(MaxwellEngineClass::AmpereDma))
+        );
         assert_eq!(
             puller.subchannel_class(4),
             Ok(Some(MaxwellEngineClass::AmpereChannelGpfifo))

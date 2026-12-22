@@ -25,6 +25,7 @@ use viberden_types::{
     InterruptMask, KernelObjectHandle, WriterId,
 };
 
+use crate::SvcId;
 use crate::guest_report::{GuestDiagnostics, GuestSnapshot, ServiceCallStats, ThreadRegisters};
 use crate::ipc::{IpcBridge, SessionStopRequest};
 use crate::kernel_objects::{KObject, ThreadState};
@@ -38,7 +39,6 @@ use crate::runner::{
 use crate::scheduler::CORE_LOAN_TICKS;
 use crate::svc::KernelState;
 use crate::svc_abi::{SvcHostOps, SvcOutcome, TlsSlotAllocator, handle_svc};
-use crate::SvcId;
 
 /// Monotonic wall-clock `CNTPCT_EL0` source shared across all guest CPU cores and the host timer.
 #[derive(Debug)]
@@ -61,11 +61,7 @@ impl SharedGuestClock {
     /// Creates a shared guest clock with optional real-time speed limiting (`Some(100)` = 100%
     /// real Switch clock speed, `Some(200)` = 2x speed, `None` = unthrottled with all-idle jumps).
     #[must_use]
-    pub fn new_paced(
-        cntfrq_hz: u32,
-        initial_tick: u64,
-        speed_limit_percent: Option<u16>,
-    ) -> Self {
+    pub fn new_paced(cntfrq_hz: u32, initial_tick: u64, speed_limit_percent: Option<u16>) -> Self {
         let normalized_speed = speed_limit_percent.filter(|&pct| pct > 0);
         Self {
             start: Instant::now(),
@@ -615,7 +611,8 @@ where
         let sched_cv = Condvar::new();
         let timer_cv = Arc::new(Condvar::new());
         if let Ok(mut st) = shared.lock() {
-            st.ipc.set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
+            st.ipc
+                .set_async_gpu_wake_condvar(Some(Arc::clone(&timer_cv)));
         }
         let clock = Arc::clone(&self.clock);
         let cores = self.cores;
@@ -924,9 +921,7 @@ fn run_core_worker<C, E, P, I, H>(
                             });
                         if let Some(ts) = st.threads.get_mut(&next_handle) {
                             let _ = ts.ctx.set_gpr(0, u64::from(wait_result.raw()));
-                            let _ = ts
-                                .ctx
-                                .set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
+                            let _ = ts.ctx.set_gpr(1, u64::from(wait_index.unwrap_or(u32::MAX)));
                             ts.pending_writeback = PendingSvcWriteback::None;
                         }
                         need_load_ctx = true;

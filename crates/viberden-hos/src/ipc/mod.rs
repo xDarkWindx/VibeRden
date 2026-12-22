@@ -28,13 +28,13 @@ use crate::memory_types::MemoryPermission;
 use crate::result::ResultCode;
 use crate::runner::HeadlessGpuCounters;
 use crate::services::audio_renderer::AudioRendererCore;
-use crate::services::{AppletState, AudioPcmSink, AudioState};
 use crate::services::fsp_srv::SaveDataFsHandle;
 use crate::services::nvdrv::{PendingGpuSubmit, PendingMultimediaSubmit};
 use crate::services::ro::PendingRoOp;
 use crate::services::romfs::VirtualStorage;
 use crate::services::sd_fs::{MemorySdFs, SdFileId, VirtualSdFs};
 use crate::services::time::{SessionClock, SystemClockState, TIME_SHARED_MEMORY_SIZE};
+use crate::services::{AppletState, AudioPcmSink, AudioState};
 use crate::services::{
     NvDrvState, ServiceSet, ViState,
     graphics_supervisor::{PendingVideo, VideoWait, ready_native_waits},
@@ -3280,8 +3280,8 @@ impl IpcRouter {
                 pending_gpu_submit: None,
                 pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                pending_audio_out_pcm: Vec::new(),
+                pending_audren_update: None,
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3425,8 +3425,8 @@ impl IpcRouter {
                         pending_gpu_submit: None,
                         pending_multimedia_submit: None,
                         pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                        pending_audio_out_pcm: Vec::new(),
+                        pending_audren_update: None,
                         pending_guest_writes: Vec::new(),
                         pending_storage_read: None,
                         pending_storage_write: None,
@@ -3472,8 +3472,8 @@ impl IpcRouter {
                 pending_gpu_submit: None,
                 pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                pending_audio_out_pcm: Vec::new(),
+                pending_audren_update: None,
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3552,8 +3552,8 @@ impl IpcRouter {
                 pending_gpu_submit: None,
                 pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                pending_audio_out_pcm: Vec::new(),
+                pending_audren_update: None,
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3652,8 +3652,8 @@ impl IpcRouter {
                 pending_gpu_submit: None,
                 pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                pending_audio_out_pcm: Vec::new(),
+                pending_audren_update: None,
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,
@@ -3848,9 +3848,7 @@ impl IpcBridge for IpcRouter {
 
     fn next_periodic_event_tick(&self, now_tick: u64) -> Option<u64> {
         let (mut vsync, hooks) = self.vi_state.as_ref().map_or((None, Vec::new()), |st| {
-            let guard = st
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 guard.next_vsync_tick(now_tick),
                 guard.periodic_hooks_snapshot(),
@@ -3872,15 +3870,9 @@ impl IpcBridge for IpcRouter {
         }
     }
 
-    fn next_waited_periodic_event_tick(
-        &self,
-        now_tick: u64,
-        kernel: &KernelState,
-    ) -> Option<u64> {
+    fn next_waited_periodic_event_tick(&self, now_tick: u64, kernel: &KernelState) -> Option<u64> {
         let (mut vsync, hooks) = self.vi_state.as_ref().map_or((None, Vec::new()), |st| {
-            let guard = st
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (
                 guard.next_waited_vsync_tick(now_tick, kernel),
                 guard.periodic_hooks_snapshot(),
@@ -3905,9 +3897,7 @@ impl IpcBridge for IpcRouter {
     fn advance_periodic_events(&mut self, now_tick: u64, kernel: &mut KernelState) {
         if let Some(st) = &self.vi_state {
             let hooks = {
-                let mut guard = st
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let _ = guard.signal_due_vsync_events(now_tick, kernel);
                 guard.periodic_hooks_snapshot()
             };
@@ -3918,9 +3908,7 @@ impl IpcBridge for IpcRouter {
                 }
             }
             if !dead_hooks.is_empty() {
-                let mut guard = st
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut guard = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 guard.retain_periodic_hooks(|h| !dead_hooks.iter().any(|d| Arc::ptr_eq(h, d)));
             }
         }
@@ -6389,8 +6377,8 @@ mod tests {
                 pending_gpu_submit: None,
                 pending_multimedia_submit: None,
                 pending_tmem_reads: Vec::new(),
-            pending_audio_out_pcm: Vec::new(),
-            pending_audren_update: None,
+                pending_audio_out_pcm: Vec::new(),
+                pending_audren_update: None,
                 pending_guest_writes: Vec::new(),
                 pending_storage_read: None,
                 pending_storage_write: None,

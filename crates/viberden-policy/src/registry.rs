@@ -745,8 +745,7 @@ impl fmt::Display for ReadbackEagerMode {
     }
 }
 
-const READBACK_EAGER_EXACT: PolicyModeSpec =
-    PolicyModeSpec::exact(ReadbackEagerMode::Off.as_str());
+const READBACK_EAGER_EXACT: PolicyModeSpec = PolicyModeSpec::exact(ReadbackEagerMode::Off.as_str());
 const READBACK_EAGER_SPEC: PolicySpec = PolicySpec {
     name: "readback_eager",
     modes: &[

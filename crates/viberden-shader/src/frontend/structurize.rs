@@ -321,10 +321,9 @@ fn analyze_cfg(terms: &[CfgShapeTerm]) -> Option<CfgAnalysis> {
             let (Some(&h1), Some(&h2)) = (headers.get(i), headers.get(j)) else {
                 continue;
             };
-            let (Some(b1), Some(b2)) = (
-                analysis.loop_bodies.get(&h1),
-                analysis.loop_bodies.get(&h2),
-            ) else {
+            let (Some(b1), Some(b2)) =
+                (analysis.loop_bodies.get(&h1), analysis.loop_bodies.get(&h2))
+            else {
                 continue;
             };
             let overlaps = b1.iter().any(|x| b2.contains(x));

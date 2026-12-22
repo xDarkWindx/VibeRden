@@ -54,23 +54,35 @@ const MACRO_TABLE: &[(u64, NativeMacroHleId)] = &[
     (0x46c0_5410_2001_e459, NativeMacroHleId::IndexedDraw),
     (0x999c_63d6_24da_37a4, NativeMacroHleId::StageProgram),
     (0xe25b_dd1f_82c8_6e49, NativeMacroHleId::StateCache3),
-    (0xbe42_b5cb_8669_4207, NativeMacroHleId::SelectCachedConstBuffer),
+    (
+        0xbe42_b5cb_8669_4207,
+        NativeMacroHleId::SelectCachedConstBuffer,
+    ),
     (0xd3f6_3d16_fa69_462d, NativeMacroHleId::BlendMaskBits),
     (0x4bdb_e220_3796_23d9, NativeMacroHleId::ScissorPairs),
     (0xa5fc_8a3a_55ec_5a41, NativeMacroHleId::ViewportGuard),
     (0xd44b_d740_3b22_0b38, NativeMacroHleId::RenderEnableMode),
     (0x3b26_ab7e_b3fc_9863, NativeMacroHleId::ConditionalRender),
-    (0xcecd_a2c3_86f4_41e1, NativeMacroHleId::SelectConstBufferOffset),
+    (
+        0xcecd_a2c3_86f4_41e1,
+        NativeMacroHleId::SelectConstBufferOffset,
+    ),
     (0x7653_928e_ec33_15a8, NativeMacroHleId::StageDisable),
     (0x053e_08f9_52ce_26ee, NativeMacroHleId::RasterStateBits),
-    (0xd701_1b3e_d690_7773, NativeMacroHleId::InstancedIndexedDraw),
+    (
+        0xd701_1b3e_d690_7773,
+        NativeMacroHleId::InstancedIndexedDraw,
+    ),
     (0x4f3c_a32a_4d22_aaf0, NativeMacroHleId::DepthBoundsPack),
     (0xdaba_5f70_4439_0cd4, NativeMacroHleId::DataRamWrite),
     (0x0fc2_0101_c0d7_9a0a, NativeMacroHleId::NoOp1),
     (0x57f1_ff45_827c_7b87, NativeMacroHleId::TriggerFlag),
     (0x9d3c_85c8_f0be_a13a, NativeMacroHleId::VertexAttribFormats),
     (0x0d3e_f03c_b86f_f29b, NativeMacroHleId::VertexStreams),
-    (0x38b7_4147_2529_8d00, NativeMacroHleId::InstancedIndexedDrawCb),
+    (
+        0x38b7_4147_2529_8d00,
+        NativeMacroHleId::InstancedIndexedDrawCb,
+    ),
     (0xa53f_e0ab_08ba_d81f, NativeMacroHleId::FlagLatch),
     (0x2e38_ecca_e827_f4f1, NativeMacroHleId::BitMaskSelect),
 ];
@@ -217,9 +229,8 @@ pub(crate) fn try_run_native_macro_hle(
             if p0.cast_signed() >= 8 {
                 let index = 0x520_u32.checked_add(p0)? as usize;
                 stage = dram_get(dram, index)?;
-                let cache = (0x480_u32
-                    | ((p0 & 3).wrapping_shl(5))
-                    | ((p1 & 15).wrapping_shl(1))) as usize;
+                let cache =
+                    (0x480_u32 | ((p0 & 3).wrapping_shl(5)) | ((p1 & 15).wrapping_shl(1))) as usize;
                 if cache.saturating_add(1) >= TURING_MME_DRAM_WORDS {
                     return None;
                 }
@@ -350,7 +361,11 @@ pub(crate) fn try_run_native_macro_hle(
             emit_one(out, 0x0671, 0);
             for i in 0..8_u16 {
                 let shift = u32::from(i).saturating_add(8);
-                emit_one(out, 0x04D8_u16.saturating_add(i), p0.wrapping_shr(shift) & 1);
+                emit_one(
+                    out,
+                    0x04D8_u16.saturating_add(i),
+                    p0.wrapping_shr(shift) & 1,
+                );
             }
             consumed = 1;
         }
@@ -484,7 +499,8 @@ pub(crate) fn try_run_native_macro_hle(
             } else {
                 dram_get(dram, 0x51F)?
             };
-            let bit = |from: u32, to: u32| -> u32 { (word.wrapping_shr(from) & 1).wrapping_shl(to) };
+            let bit =
+                |from: u32, to: u32| -> u32 { (word.wrapping_shr(from) & 1).wrapping_shl(to) };
             let mut value = bit(16, 0) | bit(17, 4);
             if (word.wrapping_shr(20) & 15) != 0 {
                 value |= bit(20, 16) | bit(21, 20) | bit(22, 24) | bit(23, 28);

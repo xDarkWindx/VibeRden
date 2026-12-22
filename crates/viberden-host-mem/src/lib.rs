@@ -31,8 +31,7 @@ pub use exclusive::{
 };
 pub use fastmem::{
     FastmemArena, FastmemBackingMode, HostPageProtectionTable, HostPageRangeTransition,
-    HostPageTransition,
-    arena_release_failures, live_arena_count,
+    HostPageTransition, arena_release_failures, live_arena_count,
 };
 pub use host_info::{HighResTimerGuard, HostSystemInfo, probe_host_system_info};
 pub use host_memory::{HostMemory, HostMemoryAccessGuard};

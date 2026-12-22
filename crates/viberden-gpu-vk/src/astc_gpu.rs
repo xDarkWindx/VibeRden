@@ -10,9 +10,9 @@
 
 use std::ops::BitOr;
 
+use crate::resident_surfaces::FxHashMap;
 use ash::vk;
 use ash::vk::Handle as _;
-use crate::resident_surfaces::FxHashMap;
 
 use crate::VkBackendError as E;
 use crate::context::VkHeadlessContext;
@@ -79,7 +79,8 @@ fn create_compute_pipeline(
         .stage(stage)
         .layout(pipe_layout);
     // SAFETY: `module` has entry point `main` matching `pipe_layout` bindings and push constants.
-    let pipe_res = unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
+    let pipe_res =
+        unsafe { dev.create_compute_pipelines(vk::PipelineCache::null(), &[cp_info], None) };
     // SAFETY: Shader module may be destroyed immediately after pipeline creation.
     unsafe { dev.destroy_shader_module(module, None) };
 
@@ -142,25 +143,20 @@ impl AstcGpuTranscoder {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::COMPUTE),
         ];
-        let astc_dsl_info =
-            vk::DescriptorSetLayoutCreateInfo::default().bindings(&astc_bindings);
+        let astc_dsl_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&astc_bindings);
         // SAFETY: Valid descriptor set layout info on live `dev`.
         let ds_layout_astc = unsafe { dev.create_descriptor_set_layout(&astc_dsl_info, None) }
             .map_err(|r| vk_err("vkCreateDescriptorSetLayout(astc_gpu_decode)", r))?;
 
-        let (pipe_layout_astc, pipe_astc) = match create_compute_pipeline(
-            dev,
-            ASTC_DECODER_SPV,
-            ds_layout_astc,
-            ASTC_PUSH_BYTES,
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                // SAFETY: `ds_layout_astc` was just created and is unused.
-                unsafe { dev.destroy_descriptor_set_layout(ds_layout_astc, None) };
-                return Err(err);
-            }
-        };
+        let (pipe_layout_astc, pipe_astc) =
+            match create_compute_pipeline(dev, ASTC_DECODER_SPV, ds_layout_astc, ASTC_PUSH_BYTES) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // SAFETY: `ds_layout_astc` was just created and is unused.
+                    unsafe { dev.destroy_descriptor_set_layout(ds_layout_astc, None) };
+                    return Err(err);
+                }
+            };
 
         let bc_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -406,15 +402,8 @@ impl AstcGpuTranscoder {
             }
         }
 
-        let scratch_view = self.ensure_scratch_image(
-            ctx,
-            dev,
-            cb,
-            max_w,
-            max_h,
-            max_layers,
-            retired_images,
-        )?;
+        let scratch_view =
+            self.ensure_scratch_image(ctx, dev, cb, max_w, max_h, max_layers, retired_images)?;
         let scratch_bc3 = self.ensure_scratch_bc3(ctx, max_bc3_bytes, retired_bufs)?;
 
         // Allocate one tiny descriptor pool for this batch: 1 ASTC set per distinct staging buffer + 1 BC set.
@@ -451,7 +440,9 @@ impl AstcGpuTranscoder {
             .map_err(|r| vk_err("vkAllocateDescriptorSets(astc_gpu)", r))?;
 
         let Some(&ds_bc) = alloc_sets.last() else {
-            return Err(E::RecorderStateViolation("missing_astc_gpu_bc_descriptor_set"));
+            return Err(E::RecorderStateViolation(
+                "missing_astc_gpu_bc_descriptor_set",
+            ));
         };
         let mut astc_sets: FxHashMap<u64, vk::DescriptorSet> = FxHashMap::default();
         let img_info = [vk::DescriptorImageInfo::default()
@@ -504,7 +495,9 @@ impl AstcGpuTranscoder {
 
         for item in items {
             let Some(&ds_astc) = astc_sets.get(&item.staging_buf.as_raw()) else {
-                return Err(E::RecorderStateViolation("missing_astc_gpu_input_descriptor_set"));
+                return Err(E::RecorderStateViolation(
+                    "missing_astc_gpu_input_descriptor_set",
+                ));
             };
             let full_range = vk::ImageSubresourceRange {
                 aspect_mask: item.aspect,
@@ -540,7 +533,9 @@ impl AstcGpuTranscoder {
                 let layers = item.array_layers.saturating_mul(r.depth).max(1);
                 let byte_off = item.staging_off.saturating_add(r.buffer_offset);
                 if !byte_off.is_multiple_of(16) {
-                    return Err(E::RecorderStateViolation("unaligned_astc_gpu_staging_offset"));
+                    return Err(E::RecorderStateViolation(
+                        "unaligned_astc_gpu_staging_offset",
+                    ));
                 }
                 let src_offset_blocks = u32::try_from(byte_off / 16)
                     .map_err(|_| E::RecorderStateViolation("astc_gpu_staging_offset_overflow"))?;

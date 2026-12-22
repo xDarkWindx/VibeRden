@@ -1413,8 +1413,7 @@ impl AudioOut {
                 .checked_div(frame_bytes)
                 .unwrap_or(0)
                 .saturating_mul(frame_bytes);
-            let byte_len =
-                usize::try_from(aligned_bytes.min(MAX_AUDIO_OUT_PCM_BYTES)).unwrap_or(0);
+            let byte_len = usize::try_from(aligned_bytes.min(MAX_AUDIO_OUT_PCM_BYTES)).unwrap_or(0);
             if byte_len >= 2 {
                 ctx.defer_audio_out_pcm(
                     GuestVAddr::new(buf.data_addr),
@@ -3393,7 +3392,11 @@ pub const fn nx2_sysmix_open_valid(
     data_offset: u64,
     buffer_size: u64,
 ) -> bool {
-    if frames == 0 || frames > NX2_SYSMIX_MAX_FRAMES || channels == 0 || channels > NX2_SYSMIX_MAX_CHANNELS {
+    if frames == 0
+        || frames > NX2_SYSMIX_MAX_FRAMES
+        || channels == 0
+        || channels > NX2_SYSMIX_MAX_CHANNELS
+    {
         return false;
     }
     let bytes = nx2_sysmix_sample_bytes(sample_type);
@@ -3904,8 +3907,13 @@ impl ServiceHandler for Nx2SysmixStreamSession {
                     let Some(stream) = guard.nx2_sysmix_streams.get_mut(&self.stream_id) else {
                         return IpcResponse::err(AUDIO_RESULT_NOT_FOUND);
                     };
-                    if !nx2_sysmix_open_valid(sample_type, channels, frames, data_offset, stream.size)
-                    {
+                    if !nx2_sysmix_open_valid(
+                        sample_type,
+                        channels,
+                        frames,
+                        data_offset,
+                        stream.size,
+                    ) {
                         return IpcResponse::err(AUDIO_RESULT_INVALID_ARGUMENT);
                     }
                     stream.sample_type = sample_type;
@@ -6299,17 +6307,32 @@ mod tests {
             caller,
             dmg_mgr,
             &mut mem,
-            &build_cmif_req(false, &[], &[], &a_name, &b_props, &[], 401, &0u32.to_le_bytes()),
+            &build_cmif_req(
+                false,
+                &[],
+                &[],
+                &a_name,
+                &b_props,
+                &[],
+                401,
+                &0u32.to_le_bytes(),
+            ),
         );
         assert_eq!(props_resp.result, ResultCode::SUCCESS);
         let props = mem.read_raw(BUF_B0_VA, NX2_AUDIO_PROPERTY_BLOCK_SIZE);
-        assert_eq!(u32::from_le_bytes(props[0x108..0x10C].try_into().unwrap()), 2);
+        assert_eq!(
+            u32::from_le_bytes(props[0x108..0x10C].try_into().unwrap()),
+            2
+        );
         assert_eq!(
             u32::from_le_bytes(props[0x10C..0x110].try_into().unwrap()),
             48_000
         );
         assert!(props[0x110..].starts_with(b"AudioTvOutput\0"));
-        assert_eq!(u32::from_le_bytes(props[0x220..0x224].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(props[0x220..0x224].try_into().unwrap()),
+            1
+        );
 
         // Open audsmx:u user session and create + open + attach + engage a stream.
         let (_, smx_root) = open_direct_session(&mut kernel, &mut router, "audsmx:u");
@@ -6463,7 +6486,16 @@ mod tests {
                 caller,
                 dmg_mgr,
                 &mut mem,
-                &build_cmif_req(false, &[], &[], &[], &[], &[], 800, &stream_id.to_le_bytes()),
+                &build_cmif_req(
+                    false,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    800,
+                    &stream_id.to_le_bytes()
+                ),
             )
             .result,
             ResultCode::SUCCESS

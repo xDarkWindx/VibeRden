@@ -251,10 +251,7 @@ mod tests {
         assert_eq!(cfg.explicit_device_id(), None);
         assert!((cfg.effective_gain() - 1.5).abs() < 0.001);
 
-        let muted = HostAudioConfig {
-            muted: true,
-            ..cfg
-        };
+        let muted = HostAudioConfig { muted: true, ..cfg };
         assert_eq!(muted.effective_gain(), 0.0);
 
         let devices = enumerate_output_devices();

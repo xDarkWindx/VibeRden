@@ -1297,7 +1297,10 @@ impl HostPageProtectionTable {
         }
         let per = self.subpages_per_host_page();
         if per == 1 {
-            if self.subpages.is_uniform(start.get(), count, protect.as_ref()) {
+            if self
+                .subpages
+                .is_uniform(start.get(), count, protect.as_ref())
+            {
                 return (Vec::new(), vec![(start, count, protect)]);
             }
             let old_raw = self.subpages.assign(start.get(), count, protect);
@@ -1353,7 +1356,10 @@ impl HostPageProtectionTable {
         }
         let per = self.subpages_per_host_page();
         if per == 1 {
-            if self.subpages.is_uniform(start.get(), count, protect.as_ref()) {
+            if self
+                .subpages
+                .is_uniform(start.get(), count, protect.as_ref())
+            {
                 return;
             }
             let new_prot = protect.unwrap_or(VmProtect::NoAccess);

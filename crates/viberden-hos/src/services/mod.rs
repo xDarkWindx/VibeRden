@@ -89,17 +89,9 @@ pub use audio::{
     NX2_AUDDMG_SERVICE_COMMANDS, NX2_AUDIO_PROPERTY_BLOCK_SIZE, NX2_AUDSMX_SERVICE_COMMANDS,
     NX2_AUDSMX_SESSION_COMMANDS, NX2_AUDSMX_STREAM_COMMANDS, NX2_SYSMIX_DATA_OFFSET,
     NX2_SYSMIX_DATA_OFFSET_EXTENDED, NX2_SYSMIX_MIN_BUFFER_SIZE, NativeAudioManager,
-    Nx2AudioDeviceManagerService, Nx2AudioSoundMixerService,
-    Nx2AudioVirtualDeviceManager, Nx2SysmixStreamSession, Nx2SysmixUserSession,
-    calc_work_buffer_size, decode_audio_revision, nx2_sysmix_buffer_usable, nx2_sysmix_open_valid,
-    nx2_sysmix_sample_bytes,
-};
-pub use graphics_supervisor::{
-    EVENT_SUPERVISOR_COMMANDS, EventSupervisor, GPU_SESSION_COMMANDS, GPU_WORKER_COMMANDS,
-    GRAPHICS_SUPERVISOR_COMMANDS, GpuSession, GpuWorker, GraphicsSupervisor,
-    NativeImageRequirements, SYNCPOINT_SUPERVISOR_COMMANDS, SyncpointSupervisor,
-    VI2_SESSION_COMMANDS, Vi2Session, calculate_native_image_requirements,
-    is_syncpoint_wait_satisfied, native_gpu_profile_for_bootstrap,
+    Nx2AudioDeviceManagerService, Nx2AudioSoundMixerService, Nx2AudioVirtualDeviceManager,
+    Nx2SysmixStreamSession, Nx2SysmixUserSession, calc_work_buffer_size, decode_audio_revision,
+    nx2_sysmix_buffer_usable, nx2_sysmix_open_valid, nx2_sysmix_sample_bytes,
 };
 pub use bcat::{
     BCAT_CREATOR_COMMANDS, BCAT_DIRECTORY_SERVICE_COMMANDS, BCAT_FAILED_OPEN_ENTITY,
@@ -139,6 +131,13 @@ pub use fsp_srv::{
     FSP_PROXY_COMMANDS, FSP_STORAGE_COMMANDS, FileHandle, FileSystem, FileSystemProxy,
     MAX_EPHEMERAL_SAVE_DATA_NAMESPACES, OpenDirTracker, SaveDataBackend, SaveDataFsHandle,
     SaveDataKey, SaveDataMap, StorageHandle, format_save_data_subpath, normalize_save_data_key,
+};
+pub use graphics_supervisor::{
+    EVENT_SUPERVISOR_COMMANDS, EventSupervisor, GPU_SESSION_COMMANDS, GPU_WORKER_COMMANDS,
+    GRAPHICS_SUPERVISOR_COMMANDS, GpuSession, GpuWorker, GraphicsSupervisor,
+    NativeImageRequirements, SYNCPOINT_SUPERVISOR_COMMANDS, SyncpointSupervisor,
+    VI2_SESSION_COMMANDS, Vi2Session, calculate_native_image_requirements,
+    is_syncpoint_wait_satisfied, native_gpu_profile_for_bootstrap,
 };
 pub use hid::{
     ActiveVibrationDeviceList, AppletResource, HID_ACTIVE_VIBRATION_DEVICE_LIST_COMMANDS,
@@ -202,11 +201,10 @@ pub use ngc::{
     ChatUserService, ChatUserShimScopedObject, ChatVirtualCameraShimScopedObject,
     NGC_CHECK_INPUT_SIZE, NGC_CHECK_V1_INPUT_SIZE, NGC_COMMANDS, NGC_CONTENT_VERSION,
     NGCT_COMMANDS, NgcService, NgcState, NgctService, STPL_BYTES_PER_GUEST,
-    STPL_RESULT_INVALID_GUEST_COUNT, STPL_RESULT_INVALID_MODE, STPL_RESULT_INVALID_TYPE,
-    STPL_RESULT_INVALID_VERSION, STPL_SYSTEM_SERVICE_COMMANDS, STPL_SYSTEM_SHIM_COMMANDS,
-    STPL_GUEST_HID_MEMORY_SIZE, STPL_USER_SERVICE_COMMANDS, STPL_USER_SHIM_COMMANDS, StplState,
-    StplSystemService,
-    StplSystemShimScopedObject, StplUserService, StplUserShimScopedObject,
+    STPL_GUEST_HID_MEMORY_SIZE, STPL_RESULT_INVALID_GUEST_COUNT, STPL_RESULT_INVALID_MODE,
+    STPL_RESULT_INVALID_TYPE, STPL_RESULT_INVALID_VERSION, STPL_SYSTEM_SERVICE_COMMANDS,
+    STPL_SYSTEM_SHIM_COMMANDS, STPL_USER_SERVICE_COMMANDS, STPL_USER_SHIM_COMMANDS, StplState,
+    StplSystemService, StplSystemShimScopedObject, StplUserService, StplUserShimScopedObject,
     stpl_version_supported,
 };
 pub use nifm::{
@@ -1572,10 +1570,9 @@ mod tests {
         ];
         let extra_commercial_services = [
             "acc:u0", "acc:u1", "aud:u", "audctl", "auddmg:u", "audout:u", "audren:u", "audsmx:u",
-            "bsd:s",
-            "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u",
-            "nim:eca", "nsd:u", "ntc", "pctl", "pctl:a",
-            "pctl:s", "pctl:r", "sfdnsres", "ssl", "ssl:s", "nsd:a",
+            "bsd:s", "bsd:u", "chat:u", "stpl:u", "stpl:sys", "friend:u", "lm", "nifm:s", "nifm:u",
+            "nim:eca", "nsd:u", "ntc", "pctl", "pctl:a", "pctl:s", "pctl:r", "sfdnsres", "ssl",
+            "ssl:s", "nsd:a",
         ];
         assert_eq!(
             reg.len(),

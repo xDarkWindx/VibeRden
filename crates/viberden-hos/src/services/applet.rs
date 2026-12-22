@@ -404,10 +404,7 @@ impl AppletState {
 
     /// Creates a deterministic default [`AppletState`] sharing `vi_state` and `apm_state`.
     #[must_use]
-    pub fn with_shared(
-        vi_state: Arc<Mutex<ViState>>,
-        apm_state: Arc<Mutex<ApmState>>,
-    ) -> Self {
+    pub fn with_shared(vi_state: Arc<Mutex<ViState>>, apm_state: Arc<Mutex<ApmState>>) -> Self {
         Self {
             aruid: DEFAULT_SESSION_ARUID,
             operation_mode: OperationMode::Handheld,
@@ -576,10 +573,7 @@ impl AppletState {
 
     /// Signals the guest events of a pending [`Self::change_operation_mode`].
     pub(crate) fn signal_operation_mode_change(&self, kernel: &mut KernelState) {
-        if !self
-            .operation_mode_unsignaled
-            .swap(false, Ordering::AcqRel)
-        {
+        if !self.operation_mode_unsignaled.swap(false, Ordering::AcqRel) {
             return;
         }
         let message = self
@@ -2819,12 +2813,8 @@ impl ServiceHandler for SelfController {
                     };
                     (guard.aruid, guard.vi_state(), guard.nvdrv_state())
                 };
-                let supervisor = GraphicsSupervisor::new(
-                    aruid,
-                    Arc::clone(&self.state),
-                    vi_state,
-                    nvdrv_state,
-                );
+                let supervisor =
+                    GraphicsSupervisor::new(aruid, Arc::clone(&self.state), vi_state, nvdrv_state);
                 IpcResponse {
                     result: ResultCode::SUCCESS,
                     raw_out: Vec::new(),
@@ -2949,10 +2939,7 @@ impl ServiceHandler for PerformanceFunctions {
     fn handle_request(&mut self, ctx: &mut IpcContext<'_>, req: &IpcRequest<'_>) -> IpcResponse {
         match req.cmd_id {
             0 => {
-                let enabled = self
-                    .state
-                    .lock()
-                    .is_ok_and(|s| s.cpu_overclock_enabled);
+                let enabled = self.state.lock().is_ok_and(|s| s.cpu_overclock_enabled);
                 IpcResponse::ok_raw(vec![u8::from(enabled)])
             }
             1 => {
@@ -9295,7 +9282,11 @@ mod tests {
         let _ = messages!();
         let signaled = |kernel: &KernelState| {
             let guard = state.lock().unwrap();
-            [guard.system_event.handle, guard.resolution_change_event.handle].map(|h| {
+            [
+                guard.system_event.handle,
+                guard.resolution_change_event.handle,
+            ]
+            .map(|h| {
                 kernel
                     .objects()
                     .get(h.unwrap())

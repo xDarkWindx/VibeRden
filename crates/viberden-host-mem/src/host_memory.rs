@@ -13,7 +13,8 @@ use viberden_memory_model::{
     DrainStats, EmulatorWriteKind, GuestAccessError, GuestMemoryAccess, GuestPod, GuestPtr,
     KernelZeroKind, PageLedger, PageLedgerError, PageProtectionState, ProducerDiscardReason,
     ProducerOwner, ReadTrapMode, ReadbackError, ReadbackLandingResult, ReadbackTicket,
-    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read, decide_cpu_write,
+    WriteLogEntry, WriteLogError, WritePos, complete_readback_landing_with, decide_cpu_read,
+    decide_cpu_write,
 };
 use viberden_types::{
     ByteLen, ContentEpoch, FrameId, GUEST_PAGE_MASK, GUEST_PAGE_SIZE, GpuFenceSeq, GuestPAddr,
@@ -122,10 +123,8 @@ fn scan_write_producers(
     start_page: u64,
     end_page: u64,
 ) -> Result<Option<LandRequest>, HostMemoryError> {
-    let Some((page, snap)) = ledger.first_producer_or_landing_in_range(
-        PageIndex::new(start_page),
-        PageIndex::new(end_page),
-    )?
+    let Some((page, snap)) = ledger
+        .first_producer_or_landing_in_range(PageIndex::new(start_page), PageIndex::new(end_page))?
     else {
         return Ok(None);
     };
@@ -755,7 +754,8 @@ fn sync_shared_fastmem_for_physical_pages(
                 return Ok(());
             };
             let mapped_pa = GuestPAddr::new(target.pa_page.saturating_mul(GUEST_PAGE_SIZE));
-            let eff = effective_shared_page_protect(ledger, reserved_pages, mapped_pa, target.perms);
+            let eff =
+                effective_shared_page_protect(ledger, reserved_pages, mapped_pa, target.perms);
             if let Some(tr) = mirror.prot_table.set_subpage_protection(vpage, eff)
                 && let Some(off) = tr.host_page_index.get().checked_mul(hp_bytes)
             {
@@ -849,7 +849,11 @@ fn sync_shared_fastmem_for_physical_pages(
     let mut runs: Vec<(u64, u64, VmProtect)> = Vec::new();
     let mut dirty_pa_runs: Vec<(u64, u64)> = Vec::new();
     let mut transitions: Vec<HostPageRangeTransition> = Vec::new();
-    let per = mirror.prot_table.host_page_size().guest_pages_per_host_page().max(1);
+    let per = mirror
+        .prot_table
+        .host_page_size()
+        .guest_pages_per_host_page()
+        .max(1);
     for (va_start, va_len, eff, pa_start) in va_runs {
         transitions.clear();
         mirror.prot_table.set_range_transitions_into(
@@ -2629,10 +2633,12 @@ impl<T, L> HostMemory<T, L> {
             let limit_pos = WritePos::submit_end(limit_ws);
             let mut any_extent = false;
             for &(paddr, byte_len) in &validated_full {
-                let extents =
-                    state
-                        .ledger
-                        .owner_extents_in_range_at(owner, paddr, byte_len, max_write_pos)?;
+                let extents = state.ledger.owner_extents_in_range_at(
+                    owner,
+                    paddr,
+                    byte_len,
+                    max_write_pos,
+                )?;
                 for ext in extents {
                     any_extent = true;
                     if ext.write_pos > limit_pos {
@@ -2758,12 +2764,11 @@ impl<T, L> HostMemory<T, L> {
         if skip_if_equal && self.device_memory.bytes_equal_physical(paddr, src)? {
             return Ok(verify_mapping());
         }
-        let len_u64 = u64::try_from(src.len()).map_err(|_| {
-            HostMemoryError::PhysicalRangeOverflow {
+        let len_u64 =
+            u64::try_from(src.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
                 paddr,
                 len: ByteLen::new(u64::MAX),
-            }
-        })?;
+            })?;
         let len = ByteLen::new(len_u64);
         let Some((start_page, end_page)) = page_span_for_range(paddr, len) else {
             return Err(HostMemoryError::PhysicalRangeOverflow { paddr, len });
@@ -2880,12 +2885,11 @@ impl<T, L> HostMemory<T, L> {
             if src.is_empty() {
                 continue;
             }
-            let len_u64 = u64::try_from(src.len()).map_err(|_| {
-                HostMemoryError::PhysicalRangeOverflow {
+            let len_u64 =
+                u64::try_from(src.len()).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
                     paddr,
                     len: ByteLen::new(u64::MAX),
-                }
-            })?;
+                })?;
             let len = ByteLen::new(len_u64);
             let start_pa = paddr.get();
             let Some(end_pa) = start_pa.checked_add(len_u64) else {
@@ -2955,10 +2959,9 @@ impl<T, L> HostMemory<T, L> {
             let cleared_pages = self
                 .exclusive_monitor
                 .invalidate_physical_range_returning_cleared(paddr, len);
-            let outcome =
-                state
-                    .ledger
-                    .record_guest_ram_write(paddr, len, write_kind, frame_id)?;
+            let outcome = state
+                .ledger
+                .record_guest_ram_write(paddr, len, write_kind, frame_id)?;
             let CpuWriteOutcome::Applied {
                 latest_content_epoch,
                 protection_batch,
@@ -3616,8 +3619,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
         segments: &mut Vec<GuestMappedSegment>,
     ) -> Result<(std::sync::MutexGuard<'a, CoherenceState>, bool), GuestAccessError> {
         let mut retries: u32 = 0;
-        let overlay_enabled = overlay_bytes.is_some()
-            && self.producer_cpu_write_overlay.load(Ordering::Acquire);
+        let overlay_enabled =
+            overlay_bytes.is_some() && self.producer_cpu_write_overlay.load(Ordering::Acquire);
         for _attempt in 0..=self.max_land_revalidation_retries {
             let state = self
                 .lock_gate()
@@ -3671,7 +3674,8 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
                 }
                 _ => fault(addr, len, CoherenceFaultKind::Other),
             })?;
-            if !discard_log && state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count
+            if !discard_log
+                && state.write_log_capacity_per_writer.saturating_sub(queued) < seg_count
             {
                 self.write_log_full_rejections
                     .fetch_add(1, Ordering::Relaxed);
@@ -4009,14 +4013,7 @@ impl<T: GuestAddressTranslator, L: ProducerLander> HostMemory<T, L> {
             segments,
         )?;
         self.commit_write_segments(
-            &mut state,
-            addr,
-            len,
-            writer,
-            payload,
-            write_kind,
-            overlaid,
-            segments,
+            &mut state, addr, len, writer, payload, write_kind, overlaid, segments,
         )
     }
 
@@ -4581,7 +4578,11 @@ impl<T: GuestAddressTranslator, L: ProducerLander> GuestMemoryAccess
         desired: u32,
     ) -> Result<Result<u32, u32>, GuestAccessError> {
         if writer != self.writer {
-            return Err(fault(addr, ByteLen::new(4), CoherenceFaultKind::UnknownWriter));
+            return Err(fault(
+                addr,
+                ByteLen::new(4),
+                CoherenceFaultKind::UnknownWriter,
+            ));
         }
         let mut slot = self.slot.take().unwrap_or_default();
         let res = self.host.atomic_compare_exchange_u32_with_scratch(

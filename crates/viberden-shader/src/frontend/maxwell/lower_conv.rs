@@ -638,7 +638,8 @@ impl LowerCtx<'_> {
                         rhs: zero,
                     },
                 );
-                let tie_or_sticky = self.emit(Some(IrType::U1), Inst::LogicalOr(sticky_bit, is_odd));
+                let tie_or_sticky =
+                    self.emit(Some(IrType::U1), Inst::LogicalOr(sticky_bit, is_odd));
                 Some(self.emit(Some(IrType::U1), Inst::LogicalAnd(guard_bit, tie_or_sticky)))
             }
             (1, Some(neg)) => Some(self.emit(Some(IrType::U1), Inst::LogicalAnd(inexact, neg))),
@@ -2197,7 +2198,8 @@ mod tests {
         const EXIT: u64 = 0xE300_0000_0007_000Fu64;
         // I2F.F32.U64 reg (int_fmt=3, float_fmt=2), I2F.F32.S64 reg with abs+neg, I2F.F64.S32 reg,
         // and I2F.F32.U32.CC all lower cleanly.
-        let i2f_u64 = lower_fs(&[(0x5CB8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8), EXIT]).unwrap();
+        let i2f_u64 =
+            lower_fs(&[(0x5CB8u64 << 48) | PT | (3u64 << 10) | (2u64 << 8), EXIT]).unwrap();
         assert!(i2f_u64.iter().any(|i| matches!(i, Inst::FindUMsb(_))));
         let i2f_s64 = lower_fs(&[
             (0x5CB8u64 << 48) | (1u64 << 45) | PT | (1u64 << 13) | (3u64 << 10) | (2u64 << 8),

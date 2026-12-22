@@ -570,7 +570,11 @@ fn record_tex_inst(inst: &Inst, tex_keys: &mut TexKeyMap) -> Result<(), ShaderEr
             cbuf_binding,
             cbuf_byte_offset,
             ..
-        } => ((cbuf_binding, cbuf_byte_offset), Some(TexTarget::Color2D), false),
+        } => (
+            (cbuf_binding, cbuf_byte_offset),
+            Some(TexTarget::Color2D),
+            false,
+        ),
         Inst::QueryTex2dSize {
             cbuf_binding,
             cbuf_byte_offset,
@@ -762,14 +766,20 @@ impl WriteExtentTerm {
         let max_coeff = u64::from(u32::MAX);
         let mut local = [0u64; 3];
         let mut group = [0u64; 3];
-        for (dst, (&a, &b)) in local.iter_mut().zip(self.local.iter().zip(rhs.local.iter())) {
+        for (dst, (&a, &b)) in local
+            .iter_mut()
+            .zip(self.local.iter().zip(rhs.local.iter()))
+        {
             let l = a.checked_add(b)?;
             if l > max_coeff {
                 return None;
             }
             *dst = l;
         }
-        for (dst, (&a, &b)) in group.iter_mut().zip(self.group.iter().zip(rhs.group.iter())) {
+        for (dst, (&a, &b)) in group
+            .iter_mut()
+            .zip(self.group.iter().zip(rhs.group.iter()))
+        {
             let g = a.checked_add(b)?;
             if g > max_coeff {
                 return None;
@@ -822,10 +832,7 @@ impl WriteExtentTerm {
             });
         }
         if rhs.exact_const == 0 {
-            return Some(Self {
-                pointer,
-                ..self
-            });
+            return Some(Self { pointer, ..self });
         }
         if self.exact_const >= rhs.exact_const {
             return Some(Self {

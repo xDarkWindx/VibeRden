@@ -1183,10 +1183,7 @@ impl ShaderCacheKey {
     /// Computes the exact same [`ShaderCacheKey`] as [`Self::compute_for_config`] from a
     /// precomputed [`ShaderBytecodeDigest`] in O(1) time.
     #[must_use]
-    pub fn compute_from_digest(
-        digest: ShaderBytecodeDigest,
-        config: &TranslateConfig,
-    ) -> Self {
+    pub fn compute_from_digest(digest: ShaderBytecodeDigest, config: &TranslateConfig) -> Self {
         let stage = digest.stage;
         let mut hasher = Self::hash_base_from_digest(
             digest,

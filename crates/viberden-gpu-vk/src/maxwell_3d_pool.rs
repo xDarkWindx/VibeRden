@@ -5,8 +5,8 @@
 //! ALWAYS executes outside the cache `Mutex`. Per-key `InFlight` slots deduplicate concurrent
 //! prefetch/draw requests and wake draw callers via a per-key `Condvar` (never dropping a draw).
 
-use std::collections::VecDeque;
 use crate::resident_surfaces::FxHashMap;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};

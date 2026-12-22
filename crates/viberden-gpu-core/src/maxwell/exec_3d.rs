@@ -321,7 +321,10 @@ impl Maxwell3dDrawSnapshot {
     /// Returns the 64-word (`256`-byte) inline root table for constant buffer `bank` (`24..=31`),
     /// if this draw originated from Ampere 3D (`0xC797`) and `bank` is in `24..=31`.
     #[must_use]
-    pub fn native_root_table(&self, bank: u32) -> Option<&[u32; NativeRootTables::WORDS_PER_TABLE]> {
+    pub fn native_root_table(
+        &self,
+        bank: u32,
+    ) -> Option<&[u32; NativeRootTables::WORDS_PER_TABLE]> {
         self.native_root_tables
             .as_deref()
             .and_then(|tables| tables.data(bank))
@@ -2431,15 +2434,40 @@ mod tests {
         push_one(&mut words, 0, LOAD_MME_START_ADDRESS_RAM_POINTER, 0);
         push_one(&mut words, 0, LOAD_MME_START_ADDRESS_RAM, 0);
         // Upload NativeRootTables bank 24 + 3 = 27 at byte offset 8 (2 words) and bank 24 at offset 0.
-        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 3 | (8 << 8));
-        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0xDEAD_BEEF);
-        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0xCAFE_BABE);
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::SET_ROOT_TABLE_SELECTOR,
+            3 | (8 << 8),
+        );
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::SET_ROOT_TABLE_DATA,
+            0xDEAD_BEEF,
+        );
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::SET_ROOT_TABLE_DATA,
+            0xCAFE_BABE,
+        );
         push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 0);
-        push_one(&mut words, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0x1122_3344);
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::SET_ROOT_TABLE_DATA,
+            0x1122_3344,
+        );
         // Program RT0 + Ampere 64-bit VS (stage 1: 0x0815/0x0816) and FS (stage 5: 0x0855/0x0856).
         push_one(&mut words, 0, maxwell3d_reg::RT_CONTROL, 1);
         push_one(&mut words, 0, maxwell3d_reg::RT_BASE, 0);
-        push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 1, u32::try_from(rt_va).unwrap());
+        push_one(
+            &mut words,
+            0,
+            maxwell3d_reg::RT_BASE + 1,
+            u32::try_from(rt_va).unwrap(),
+        );
         push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 2, 16);
         push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 3, 4);
         push_one(&mut words, 0, maxwell3d_reg::RT_BASE + 4, 0xD5);
@@ -2499,7 +2527,9 @@ mod tests {
         assert_eq!(draw.vertex_program.gpu_va, GpuVAddr::new(vs_va));
         assert!(draw.fragment_program.enabled);
         assert_eq!(draw.fragment_program.gpu_va, GpuVAddr::new(fs_va));
-        let rt_bank27 = draw.native_root_table(27).expect("bank 27 root table present");
+        let rt_bank27 = draw
+            .native_root_table(27)
+            .expect("bank 27 root table present");
         assert_eq!(rt_bank27[2], 0xDEAD_BEEF);
         assert_eq!(rt_bank27[3], 0xCAFE_BABE);
         assert_eq!(draw.native_root_table(24).unwrap()[0], 0x1122_3344);
@@ -2516,13 +2546,14 @@ mod tests {
         push_one(&mut bad, 0, maxwell3d_reg::SET_ROOT_TABLE_SELECTOR, 1 << 8);
         push_one(&mut bad, 0, maxwell3d_reg::SET_ROOT_TABLE_DATA, 0x1234);
         bus.write_words(pb_va, &bad);
-        assert!(exec
-            .submit_gpfifo_with_3d_sink(
+        assert!(
+            exec.submit_gpfifo_with_3d_sink(
                 WorkSeq::new(2),
                 &[make_gpfifo_entry(pb_va, bad.len())],
                 &mut bus,
                 &mut sink,
             )
-            .is_err());
+            .is_err()
+        );
     }
 }

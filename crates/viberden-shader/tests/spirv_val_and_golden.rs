@@ -5375,19 +5375,20 @@ fn maxwell_iset_cc_x_and_isetp_x_validate_with_spirv_val() {
         (0x0100u64 << 48) | (u64::from(val) << 20) | PRED_PT | (0xFu64 << 12) | dst
     };
     let iadd_cc = (0x5C10u64 << 48) | (1u64 << 47) | PRED_PT | (1u64 << 20) | 2;
-    let iset_reg = |dst: u64, src_a: u64, src_b: u64, cmp: u64, signed: bool, x: bool, cc: bool, bf: bool| {
-        (0x5B50u64 << 48)
-            | (cmp << 49)
-            | (u64::from(signed) << 48)
-            | (u64::from(cc) << 47)
-            | (u64::from(bf) << 44)
-            | (u64::from(x) << 43)
-            | (7u64 << 39)
-            | (src_b << 20)
-            | PRED_PT
-            | (src_a << 8)
-            | dst
-    };
+    let iset_reg =
+        |dst: u64, src_a: u64, src_b: u64, cmp: u64, signed: bool, x: bool, cc: bool, bf: bool| {
+            (0x5B50u64 << 48)
+                | (cmp << 49)
+                | (u64::from(signed) << 48)
+                | (u64::from(cc) << 47)
+                | (u64::from(bf) << 44)
+                | (u64::from(x) << 43)
+                | (7u64 << 39)
+                | (src_b << 20)
+                | PRED_PT
+                | (src_a << 8)
+                | dst
+        };
     let isetp_reg_x = |pa: u64, pb: u64, src_a: u64, src_b: u64, cmp: u64, signed: bool| {
         (0x5B60u64 << 48)
             | (cmp << 49)

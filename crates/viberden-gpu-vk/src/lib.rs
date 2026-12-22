@@ -6,6 +6,7 @@
 pub mod astc;
 pub(crate) mod astc_gpu;
 pub(crate) mod bindless_heap;
+pub(crate) mod cache_budget;
 pub(crate) mod cmd_ops;
 pub mod context;
 pub(crate) mod context_probe;
@@ -26,7 +27,6 @@ pub(crate) mod resources;
 pub mod seams;
 pub mod shaders;
 pub(crate) mod swapchain;
-pub(crate) mod cache_budget;
 #[cfg(windows)]
 pub(crate) mod win32_headless;
 pub mod window_presenter;
@@ -58,18 +58,17 @@ pub use maxwell_3d::{
     Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
     Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkPipeline,
     Maxwell3dVkSession, PipelineCacheIdentity, PipelineCompileRequest, Vk3dPerfSnapshot,
-    color_output_type_for_rt,
-    decode_pipeline_cache_blob, encode_pipeline_cache_blob, load_pipeline_cache_from_disk,
-    map_rt_format_to_vk, pixel_format_to_maxwell_rt, save_pipeline_cache_to_disk,
+    color_output_type_for_rt, decode_pipeline_cache_blob, encode_pipeline_cache_blob,
+    load_pipeline_cache_from_disk, map_rt_format_to_vk, pixel_format_to_maxwell_rt,
+    save_pipeline_cache_to_disk,
 };
 pub use maxwell_3d_pool::{
     DEFAULT_MAX_COMPILED_PIPELINES, MAX_PREFETCH_QUEUE_DEPTH, ShaderBuildCounters,
     ShaderBuildSnapshot,
 };
 pub use maxwell_3d_sink::{
-    EarlySsboLandCallback, MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES,
-    ShaderDumpTarget, VkMaxwell3dLandHandle,
-    VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
+    EarlySsboLandCallback, MAX_ASTC_DECODED_SURFACE_BYTES, MAX_SHADER_CODE_BYTES, ShaderDumpTarget,
+    VkMaxwell3dLandHandle, VkMaxwell3dPresentHandle, VkMaxwell3dSink, VkMaxwell3dSinkConfig,
     VkMaxwell3dWindowPresentConfig, fetch_maxwell_shader_bytecode, fetch_maxwell_textures_2d,
     map_maxwell_blend_factor, map_maxwell_blend_op, map_maxwell_compare_op, map_maxwell_cull_face,
     map_maxwell_front_face, map_maxwell_rt_format, map_maxwell_stencil_op, map_maxwell_topology,
@@ -81,8 +80,8 @@ pub use maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthBiasMode, DepthBiasParams,
     DepthState, FrontFace, LogicOp, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode, Maxwell3dFilter,
     Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dSamplerReduction,
-    Maxwell3dTexture2dUpload, MaxwellDepthFormat,
-    PolygonMode, PrimitiveRestartMode, RasterizerState, StencilFaceState, StencilOp, StencilState,
+    Maxwell3dTexture2dUpload, MaxwellDepthFormat, PolygonMode, PrimitiveRestartMode,
+    RasterizerState, StencilFaceState, StencilOp, StencilState,
 };
 pub use present_passes::{
     PresentPassExecutor, PresentPassRecipe, background_clear_rgba_f32, build_push_constants,

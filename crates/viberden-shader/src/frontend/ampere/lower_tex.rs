@@ -1003,7 +1003,11 @@ impl AmpereLowerCtx<'_> {
         let (dim, _) = decode_surface_dim(insn.bits(61, 3), insn.offset)?;
         let mask = insn.bits(72, 4);
         let coords = self.read_surface_coords(dim, coord_reg);
-        let format = if self.config.device_caps.supports_storage_image_read_without_format {
+        let format = if self
+            .config
+            .device_caps
+            .supports_storage_image_read_without_format
+        {
             StorageImageFormat::Unknown
         } else {
             StorageImageFormat::Rgba32f
@@ -1068,7 +1072,11 @@ impl AmpereLowerCtx<'_> {
                 *slot = self.read_u32(r);
             }
         }
-        let format = if self.config.device_caps.supports_storage_image_write_without_format {
+        let format = if self
+            .config
+            .device_caps
+            .supports_storage_image_write_without_format
+        {
             StorageImageFormat::Unknown
         } else {
             StorageImageFormat::Rgba32f

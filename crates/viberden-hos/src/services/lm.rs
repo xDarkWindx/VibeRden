@@ -134,7 +134,9 @@ impl LmState {
         let payload_len_hdr = bytes
             .get(20..24)
             .and_then(|s| s.try_into().ok())
-            .map_or(0_usize, |arr| usize::try_from(u32::from_le_bytes(arr)).unwrap_or(usize::MAX));
+            .map_or(0_usize, |arr| {
+                usize::try_from(u32::from_le_bytes(arr)).unwrap_or(usize::MAX)
+            });
         let raw_payload = bytes.get(LM_PACKET_HEADER_SIZE..).unwrap_or(&[]);
         let payload = if payload_len_hdr > 0 && payload_len_hdr <= raw_payload.len() {
             raw_payload.get(..payload_len_hdr).unwrap_or(raw_payload)
@@ -183,7 +185,8 @@ impl LmState {
             return;
         }
 
-        if is_tail && let Some(assembled) = self.pending_streams.remove(&key)
+        if is_tail
+            && let Some(assembled) = self.pending_streams.remove(&key)
             && let Some(msg) = format_log_payload(severity, &assembled)
         {
             self.push_message(msg);

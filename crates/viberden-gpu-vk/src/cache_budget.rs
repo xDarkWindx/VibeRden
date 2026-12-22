@@ -43,7 +43,12 @@ impl CacheBudget {
     /// while still scaling proportionally on smaller GPUs.
     #[must_use]
     pub(crate) const fn textures_from_device_local(device_local_bytes: u64) -> Self {
-        Self::partition_capped(device_local_bytes, 45, DEFAULT_EXPECTED, 5 * GIB + 512 * MIB)
+        Self::partition_capped(
+            device_local_bytes,
+            45,
+            DEFAULT_EXPECTED,
+            5 * GIB + 512 * MIB,
+        )
     }
 
     /// Worker-side safety ceiling for resident textures (`+1 GiB` above the main-thread
@@ -157,7 +162,7 @@ pub(crate) fn collect_lru<K>(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_EXPECTED, DEFAULT_EXPECTED_BUFFERS, GIB, MIB, CacheBudget, collect_lru};
+    use super::{CacheBudget, DEFAULT_EXPECTED, DEFAULT_EXPECTED_BUFFERS, GIB, MIB, collect_lru};
 
     #[test]
     fn budget_follows_device_local_memory() {

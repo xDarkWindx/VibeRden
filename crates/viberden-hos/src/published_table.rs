@@ -293,8 +293,10 @@ impl PublishedPageTable {
             }
         }
 
-        self.runs
-            .splice(first..last, [left_remnant, right_remnant].into_iter().flatten());
+        self.runs.splice(
+            first..last,
+            [left_remnant, right_remnant].into_iter().flatten(),
+        );
     }
 
     fn apply_map(

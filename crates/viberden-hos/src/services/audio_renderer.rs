@@ -526,7 +526,9 @@ impl AudrenDiagStats {
         self.aux_ret_peak = self.aux_ret_peak.max(other.aux_ret_peak);
         self.direct_routes = self.direct_routes.saturating_add(other.direct_routes);
         self.splitter_routes = self.splitter_routes.saturating_add(other.splitter_routes);
-        self.device_sink_calls = self.device_sink_calls.saturating_add(other.device_sink_calls);
+        self.device_sink_calls = self
+            .device_sink_calls
+            .saturating_add(other.device_sink_calls);
     }
 }
 
@@ -571,9 +573,7 @@ impl AudioRendererCore {
         let mix_buffer_count = usize::try_from(params.mixes)
             .unwrap_or(24)
             .clamp(1, MAX_MIX_TOTAL_BUFFERS);
-        let voice_count = usize::try_from(params.voices)
-            .unwrap_or(0)
-            .min(MAX_VOICES);
+        let voice_count = usize::try_from(params.voices).unwrap_or(0).min(MAX_VOICES);
         let effect_count = usize::try_from(params.effects)
             .unwrap_or(0)
             .min(MAX_EFFECTS);
@@ -1051,8 +1051,8 @@ impl AudioRendererCore {
 
             let mut ch_res_ids = [0_usize; MAX_CHANNELS];
             for ch in 0..channel_count {
-                let raw =
-                    read_u32_le(entry, ch_res_base.saturating_add(ch.saturating_mul(4))).unwrap_or(0);
+                let raw = read_u32_le(entry, ch_res_base.saturating_add(ch.saturating_mul(4)))
+                    .unwrap_or(0);
                 let idx = usize::try_from(raw).unwrap_or(0);
                 if let Some(slot) = ch_res_ids.get_mut(ch) {
                     *slot = idx;
@@ -1152,8 +1152,7 @@ impl AudioRendererCore {
                         } else {
                             0
                         };
-                        wb.context_size =
-                            read_u64_le(entry, off.saturating_add(0x28)).unwrap_or(0);
+                        wb.context_size = read_u64_le(entry, off.saturating_add(0x28)).unwrap_or(0);
                         if rev < 8 {
                             // WaveBufferVersion1 ignores loop_count/loop_start/loop_end from guest
                             // input and loops the full [start_offset, end_offset) span infinitely
@@ -1251,8 +1250,10 @@ impl AudioRendererCore {
         if magic != SPLITTER_HEADER_MAGIC {
             return;
         }
-        let info_count = usize::try_from(read_i32_le(section, 0x04).unwrap_or(0).max(0)).unwrap_or(0);
-        let dest_count = usize::try_from(read_i32_le(section, 0x08).unwrap_or(0).max(0)).unwrap_or(0);
+        let info_count =
+            usize::try_from(read_i32_le(section, 0x04).unwrap_or(0).max(0)).unwrap_or(0);
+        let dest_count =
+            usize::try_from(read_i32_le(section, 0x08).unwrap_or(0).max(0)).unwrap_or(0);
 
         let mut offset = SPLITTER_HEADER_SIZE;
         let compat_max = if rev < 5 {
@@ -1282,7 +1283,9 @@ impl AudioRendererCore {
             let raw_dest_count =
                 usize::try_from(read_u32_le(section, offset.saturating_add(0x0C)).unwrap_or(0))
                     .unwrap_or(0);
-            let capped_count = raw_dest_count.min(compat_max).min(self.splitter_dests.len());
+            let capped_count = raw_dest_count
+                .min(compat_max)
+                .min(self.splitter_dests.len());
             sp.destinations.clear();
             let ids_base = offset.saturating_add(0x10);
             for d in 0..capped_count {
@@ -1425,7 +1428,8 @@ impl AudioRendererCore {
                 .map(|(idx, e)| (e.process_order, idx))
                 .collect();
             pairs.sort_unstable_by_key(|&(ord, idx)| (ord, idx));
-            mix.effect_order.extend(pairs.into_iter().map(|(_, idx)| idx));
+            mix.effect_order
+                .extend(pairs.into_iter().map(|(_, idx)| idx));
         }
 
         self.sort_mixes_and_assign_offsets();
@@ -1541,12 +1545,14 @@ impl AudioRendererCore {
                     if sink.in_use != in_use {
                         sink.in_use = in_use;
                         sink.device_name = decode_cstr_256(entry.get(0x020..0x120).unwrap_or(&[]));
-                        sink.input_count =
-                            usize::try_from(read_u32_le(entry, 0x120).unwrap_or(0))
-                                .unwrap_or(0)
-                                .min(MAX_CHANNELS);
+                        sink.input_count = usize::try_from(read_u32_le(entry, 0x120).unwrap_or(0))
+                            .unwrap_or(0)
+                            .min(MAX_CHANNELS);
                         for ch in 0..MAX_CHANNELS {
-                            let b = entry.get(0x124_usize.saturating_add(ch)).copied().unwrap_or(0);
+                            let b = entry
+                                .get(0x124_usize.saturating_add(ch))
+                                .copied()
+                                .unwrap_or(0);
                             if let Some(dst) = sink.inputs.get_mut(ch) {
                                 *dst = i8::from_le_bytes([b]);
                             }
@@ -1562,13 +1568,15 @@ impl AudioRendererCore {
                         sink.in_use = in_use && circ_in_use;
                         sink.circ_address = read_u64_le(entry, 0x020).unwrap_or(0);
                         sink.circ_size = read_u32_le(entry, 0x028).unwrap_or(0);
-                        sink.input_count =
-                            usize::try_from(read_u32_le(entry, 0x02C).unwrap_or(0))
-                                .unwrap_or(0)
-                                .min(MAX_CHANNELS);
+                        sink.input_count = usize::try_from(read_u32_le(entry, 0x02C).unwrap_or(0))
+                            .unwrap_or(0)
+                            .min(MAX_CHANNELS);
                         sink.circ_sample_count = read_u32_le(entry, 0x030).unwrap_or(0);
                         for ch in 0..MAX_CHANNELS {
-                            let b = entry.get(0x03C_usize.saturating_add(ch)).copied().unwrap_or(0);
+                            let b = entry
+                                .get(0x03C_usize.saturating_add(ch))
+                                .copied()
+                                .unwrap_or(0);
                             if let Some(dst) = sink.inputs.get_mut(ch) {
                                 *dst = i8::from_le_bytes([b]);
                             }
@@ -1632,7 +1640,8 @@ impl AudioRendererCore {
             self.process_mix_effects(&final_mix, hle_mem);
             self.scale_mix_volume(&final_mix);
             let fm_start = final_mix.buffer_offset.saturating_mul(self.sample_count);
-            let fm_end = fm_start.saturating_add(final_mix.buffer_count.saturating_mul(self.sample_count));
+            let fm_end =
+                fm_start.saturating_add(final_mix.buffer_count.saturating_mul(self.sample_count));
             if let Some(fm_slice) = self.mix_buffers.get(fm_start..fm_end) {
                 self.diag.peak_final_mix = self.diag.peak_final_mix.max(slice_peak_i32(fm_slice));
             }
@@ -1684,7 +1693,10 @@ impl AudioRendererCore {
                 // Handle pending wavebuffer flush requests.
                 if voice.flush_buffer_count > 0 {
                     let mut wi = voice.wave_buffer_index;
-                    for _ in 0..voice.flush_buffer_count.min(u32::try_from(MAX_WAVE_BUFFERS).unwrap_or(4)) {
+                    for _ in 0..voice
+                        .flush_buffer_count
+                        .min(u32::try_from(MAX_WAVE_BUFFERS).unwrap_or(4))
+                    {
                         if let Some(wb) = voice.wavebuffers.get_mut(wi) {
                             wb.sent_to_dsp = true;
                         }
@@ -1808,7 +1820,11 @@ impl AudioRendererCore {
             }
 
             for ch in 0..voice_snap.channel_count {
-                let rid = voice_snap.channel_resource_ids.get(ch).copied().unwrap_or(0);
+                let rid = voice_snap
+                    .channel_resource_ids
+                    .get(ch)
+                    .copied()
+                    .unwrap_or(0);
                 let scratch_slot = scratch_base_slot.saturating_add(ch);
                 let scratch_start = scratch_slot.saturating_mul(self.sample_count);
                 let scratch_end = scratch_start.saturating_add(self.sample_count);
@@ -1984,9 +2000,7 @@ impl AudioRendererCore {
             return;
         }
 
-        if !skip_src
-            && let Some(hist_dst) = self.temp_pcm.get_mut(..RESAMPLE_HISTORY_TAPS)
-        {
+        if !skip_src && let Some(hist_dst) = self.temp_pcm.get_mut(..RESAMPLE_HISTORY_TAPS) {
             hist_dst.copy_from_slice(&st.sample_history);
         }
 
@@ -2219,7 +2233,8 @@ impl AudioRendererCore {
                     // V1 has channel_count at 0x16 (1..=6), V2 has padding=0 at 0x0C..0x10 and channel_count at 0x24.
                     let v2_ch = eff.specific.get(0x24).copied().unwrap_or(0);
                     let v1_ch = eff.specific.get(0x16).copied().unwrap_or(0);
-                    let is_v2 = v2_ch > 0 && v2_ch <= 6 && read_u32_le(&eff.specific, 0x0C) == Some(0);
+                    let is_v2 =
+                        v2_ch > 0 && v2_ch <= 6 && read_u32_le(&eff.specific, 0x0C) == Some(0);
                     let (ch_count, param_state, bq) = if is_v2 {
                         let param_st = eff.specific.get(0x25).copied().unwrap_or(2);
                         let b = [
@@ -2609,7 +2624,8 @@ impl AudioRendererCore {
                             if let Some(dst) = self.interleaved_out.get_mut(base) {
                                 *dst = l;
                             }
-                            if let Some(dst) = self.interleaved_out.get_mut(base.saturating_add(1)) {
+                            if let Some(dst) = self.interleaved_out.get_mut(base.saturating_add(1))
+                            {
                                 *dst = r;
                             }
                         }
@@ -2621,8 +2637,8 @@ impl AudioRendererCore {
                             .resize(self.sample_count.saturating_mul(ch_n), 0);
                         for ch in 0..ch_n {
                             let raw = sink.inputs.get(ch).copied().unwrap_or(0);
-                            let slot =
-                                final_offset.saturating_add(usize::try_from(raw.max(0)).unwrap_or(0));
+                            let slot = final_offset
+                                .saturating_add(usize::try_from(raw.max(0)).unwrap_or(0));
                             let src_base = slot.saturating_mul(self.sample_count);
                             for i in 0..self.sample_count {
                                 let sample = self
@@ -2659,8 +2675,8 @@ impl AudioRendererCore {
                         self.scratch_bytes.resize(byte_len, 0);
                         for ch in 0..sink.input_count.min(MAX_CHANNELS) {
                             let raw = sink.inputs.get(ch).copied().unwrap_or(0);
-                            let slot =
-                                final_offset.saturating_add(usize::try_from(raw.max(0)).unwrap_or(0));
+                            let slot = final_offset
+                                .saturating_add(usize::try_from(raw.max(0)).unwrap_or(0));
                             let src_base = slot.saturating_mul(self.sample_count);
                             for i in 0..self.sample_count {
                                 let sample = self
@@ -2803,8 +2819,12 @@ fn decode_pcm_i16(
     if buffer == 0 || buffer_size == 0 || start_offset >= end_offset || channel_count == 0 {
         return 0;
     }
-    let avail = usize::try_from(end_offset.saturating_sub(start_offset).saturating_sub(offset))
-        .unwrap_or(0);
+    let avail = usize::try_from(
+        end_offset
+            .saturating_sub(start_offset)
+            .saturating_sub(offset),
+    )
+    .unwrap_or(0);
     let count = samples_to_read.min(avail).min(out.len());
     if count == 0 {
         return 0;
@@ -2866,8 +2886,12 @@ fn decode_pcm_f32(
     if buffer == 0 || buffer_size == 0 || start_offset >= end_offset || channel_count == 0 {
         return 0;
     }
-    let avail = usize::try_from(end_offset.saturating_sub(start_offset).saturating_sub(offset))
-        .unwrap_or(0);
+    let avail = usize::try_from(
+        end_offset
+            .saturating_sub(start_offset)
+            .saturating_sub(offset),
+    )
+    .unwrap_or(0);
     let count = samples_to_read.min(avail).min(out.len());
     if count == 0 {
         return 0;
@@ -2908,10 +2932,7 @@ fn decode_pcm_f32(
     clamped_count
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "wavebuffer PCM8 decoder"
-)]
+#[expect(clippy::too_many_arguments, reason = "wavebuffer PCM8 decoder")]
 fn decode_pcm_i8(
     hle_mem: &mut dyn GuestMemoryAccess,
     scratch: &mut Vec<u8>,
@@ -2928,8 +2949,12 @@ fn decode_pcm_i8(
     if buffer == 0 || buffer_size == 0 || start_offset >= end_offset || channel_count == 0 {
         return 0;
     }
-    let avail = usize::try_from(end_offset.saturating_sub(start_offset).saturating_sub(offset))
-        .unwrap_or(0);
+    let avail = usize::try_from(
+        end_offset
+            .saturating_sub(start_offset)
+            .saturating_sub(offset),
+    )
+    .unwrap_or(0);
     let count = samples_to_read.min(avail).min(out.len());
     if count == 0 {
         return 0;
@@ -2954,7 +2979,9 @@ fn decode_pcm_i8(
         return 0;
     }
     for i in 0..clamped_count {
-        let off = i.saturating_mul(channel_count).saturating_add(target_channel);
+        let off = i
+            .saturating_mul(channel_count)
+            .saturating_add(target_channel);
         let b = scratch.get(off).copied().unwrap_or(0);
         let s8 = i8::from_le_bytes([b]);
         if let Some(dst) = out.get_mut(i) {
@@ -3004,7 +3031,8 @@ fn decode_adpcm(
     if rem_in_frame != 0 {
         pos_nibble = pos_nibble.saturating_add(2);
     }
-    let last_sample = start_pos.saturating_add(u64::try_from(to_process).unwrap_or(1).saturating_sub(1));
+    let last_sample =
+        start_pos.saturating_add(u64::try_from(to_process).unwrap_or(1).saturating_sub(1));
     let last_nibble = (last_sample / SAMPLES_PER_FRAME)
         .saturating_mul(NIBBLES_PER_FRAME)
         .saturating_add(2)
@@ -3030,7 +3058,12 @@ fn decode_adpcm(
     let mut header = ctx.header;
     let mut scale = u32::from(header & 0xF);
     let mut coeff_idx = usize::from((header >> 4) & 0x7);
-    let mut coeff0 = i64::from(coefficients.get(coeff_idx.saturating_mul(2)).copied().unwrap_or(0));
+    let mut coeff0 = i64::from(
+        coefficients
+            .get(coeff_idx.saturating_mul(2))
+            .copied()
+            .unwrap_or(0),
+    );
     let mut coeff1 = i64::from(
         coefficients
             .get(coeff_idx.saturating_mul(2).saturating_add(1))
@@ -3053,7 +3086,12 @@ fn decode_adpcm(
             header = u16::from(hdr_byte);
             scale = u32::from(header & 0xF);
             coeff_idx = usize::from((header >> 4) & 0x7);
-            coeff0 = i64::from(coefficients.get(coeff_idx.saturating_mul(2)).copied().unwrap_or(0));
+            coeff0 = i64::from(
+                coefficients
+                    .get(coeff_idx.saturating_mul(2))
+                    .copied()
+                    .unwrap_or(0),
+            );
             coeff1 = i64::from(
                 coefficients
                     .get(coeff_idx.saturating_mul(2).saturating_add(1))
@@ -3626,7 +3664,8 @@ mod tests {
             let voice_sz = VOICE_IN_V1_SIZE;
             let mix_sz = MIX_DIRTY_HEADER_SIZE + 2 * MIX_IN_SIZE;
             let sink_sz = SINK_IN_SIZE;
-            let total = AUDIO_UPDATE_DATA_HEADER_SIZE + beh_sz + vres_sz + voice_sz + mix_sz + sink_sz;
+            let total =
+                AUDIO_UPDATE_DATA_HEADER_SIZE + beh_sz + vres_sz + voice_sz + mix_sz + sink_sz;
             let mut buf = vec![0u8; total];
             write_u32_le(&mut buf, 0x00, rev);
             write_u32_le(&mut buf, 0x04, beh_sz as u32);
@@ -3688,7 +3727,11 @@ mod tests {
             write_u32_le(&mut buf, m1 + 0x010, 1); // mix_id = SubMix 1
             // mix_volumes[0][0] = 1.0, mix_volumes[1][1] = 1.0
             write_u32_le(&mut buf, m1 + 0x024, 1.0_f32.to_bits());
-            write_u32_le(&mut buf, m1 + 0x024 + (MAX_MIX_BUFFERS + 1) * 4, 1.0_f32.to_bits());
+            write_u32_le(
+                &mut buf,
+                m1 + 0x024 + (MAX_MIX_BUFFERS + 1) * 4,
+                1.0_f32.to_bits(),
+            );
             write_u32_le(&mut buf, m1 + 0x924, 0); // dest_mix_id = FinalMix 0
             write_u32_le(&mut buf, m1 + 0x928, UNUSED_SPLITTER_ID as u32);
             cur += mix_sz;
@@ -3714,7 +3757,10 @@ mod tests {
             &mut mem,
             &sink_dyn,
         );
-        assert_eq!(read_u64_le(&out0, AUDIO_UPDATE_DATA_HEADER_SIZE).unwrap(), 0);
+        assert_eq!(
+            read_u64_le(&out0, AUDIO_UPDATE_DATA_HEADER_SIZE).unwrap(),
+            0
+        );
 
         // Frame 1: VoiceOutStatus reports 16 played samples, 0 consumed wavebuffers.
         let out1 = core.update_and_render(
@@ -3907,8 +3953,7 @@ mod tests {
         let voice_sz = VOICE_IN_V1_SIZE;
         let mix_sz = MIX_IN_SIZE;
         let sink_sz = SINK_IN_SIZE;
-        let total =
-            AUDIO_UPDATE_DATA_HEADER_SIZE + beh_sz + vres_sz + voice_sz + mix_sz + sink_sz;
+        let total = AUDIO_UPDATE_DATA_HEADER_SIZE + beh_sz + vres_sz + voice_sz + mix_sz + sink_sz;
         let mut buf = vec![0u8; total];
         write_u32_le(&mut buf, 0x00, rev);
         write_u32_le(&mut buf, 0x04, beh_sz as u32);
@@ -3984,8 +4029,17 @@ mod tests {
         assert!((frames[2].3 - 0.5).abs() < 1e-6);
         // Frame 3 must still carry non-zero looped samples (not terminated after loop 1).
         assert!(frames[2].4.iter().all(|&s| s == 4000));
-        assert_eq!(device_volume_for_name("AudioStereoJackOutput", [0.25, 0.5, 0.75]), 0.25);
-        assert_eq!(device_volume_for_name("AudioBuiltInSpeakerOutput", [0.25, 0.5, 0.75]), 0.5);
-        assert_eq!(device_volume_for_name("AudioTvOutput", [0.25, 0.5, 0.75]), 0.75);
+        assert_eq!(
+            device_volume_for_name("AudioStereoJackOutput", [0.25, 0.5, 0.75]),
+            0.25
+        );
+        assert_eq!(
+            device_volume_for_name("AudioBuiltInSpeakerOutput", [0.25, 0.5, 0.75]),
+            0.5
+        );
+        assert_eq!(
+            device_volume_for_name("AudioTvOutput", [0.25, 0.5, 0.75]),
+            0.75
+        );
     }
 }

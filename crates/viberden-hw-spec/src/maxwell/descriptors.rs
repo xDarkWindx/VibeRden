@@ -553,9 +553,7 @@ impl TicDescriptor {
     /// TIC entry without validating enum bitfields.
     #[must_use]
     pub const fn raw_address(words: &[u32; 8]) -> GpuVAddr {
-        GpuVAddr::new(
-            ((bits_u32::<0, 16>(words[2]) as u64) << 32).wrapping_add(words[1] as u64),
-        )
+        GpuVAddr::new(((bits_u32::<0, 16>(words[2]) as u64) << 32).wrapping_add(words[1] as u64))
     }
 
     /// Decodes an 8-word (32-byte) Maxwell TIC entry, failing closed on any reserved enum or
@@ -899,9 +897,27 @@ mod tests {
     #[test]
     fn null_header_is_format_zero() {
         // NVN null slot: format 0, address 0, only swizzle and BlockLinear layout bits set.
-        assert!(TicDescriptor::is_null_header(&[0x0002_4900, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
+        assert!(TicDescriptor::is_null_header(&[
+            0x0002_4900,
+            0,
+            0x0060_0000,
+            0,
+            0,
+            0,
+            0,
+            0
+        ]));
         assert!(TicDescriptor::is_null_header(&[0; 8]));
-        assert!(!TicDescriptor::is_null_header(&[0x0002_4908, 0, 0x0060_0000, 0, 0, 0, 0, 0]));
+        assert!(!TicDescriptor::is_null_header(&[
+            0x0002_4908,
+            0,
+            0x0060_0000,
+            0,
+            0,
+            0,
+            0,
+            0
+        ]));
         // Poison-filled descriptor slot (e.g. 0x7fbfffff) fails decode but raw_address extracts 48-bit VA.
         let poison = [0x7FBF_FFFFu32; 8];
         assert!(TicDescriptor::decode(poison).is_err());

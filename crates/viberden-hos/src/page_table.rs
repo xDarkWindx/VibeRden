@@ -1296,13 +1296,14 @@ impl KPageTable {
                 len: nro_size,
             });
         }
-        let total_bytes = nro_size
-            .get()
-            .checked_add(bss_size.get())
-            .ok_or(PageTableError::AddressOverflow {
-                addr: dst,
-                len: nro_size,
-            })?;
+        let total_bytes =
+            nro_size
+                .get()
+                .checked_add(bss_size.get())
+                .ok_or(PageTableError::AddressOverflow {
+                    addr: dst,
+                    len: nro_size,
+                })?;
         let total_size = ByteLen::new(total_bytes);
         let (dst_start, dst_end) = self.validate_page_aligned_range(dst, total_size)?;
 
@@ -1312,12 +1313,13 @@ impl KPageTable {
                 len: total_size,
             });
         }
-        let guard_start = dst_start
-            .checked_sub(GUEST_PAGE_SIZE)
-            .ok_or(PageTableError::InvalidMemoryRegion {
-                addr: dst,
-                len: total_size,
-            })?;
+        let guard_start =
+            dst_start
+                .checked_sub(GUEST_PAGE_SIZE)
+                .ok_or(PageTableError::InvalidMemoryRegion {
+                    addr: dst,
+                    len: total_size,
+                })?;
         let guard_end = dst_end
             .checked_add(GUEST_PAGE_SIZE)
             .filter(|&e| e <= self.address_limit)
@@ -1363,8 +1365,13 @@ impl KPageTable {
             self.split_boundaries(bs, be);
         }
 
-        let mut va_updates =
-            Vec::with_capacity(nro_runs.len().saturating_add(bss_runs.len()).saturating_mul(2).saturating_add(2));
+        let mut va_updates = Vec::with_capacity(
+            nro_runs
+                .len()
+                .saturating_add(bss_runs.len())
+                .saturating_mul(2)
+                .saturating_add(2),
+        );
         let mut physical_stamps = Vec::with_capacity(dst_max_runs);
 
         for run in nro_runs.iter().chain(bss_runs.iter()) {
@@ -1466,13 +1473,14 @@ impl KPageTable {
         } else {
             Some(self.validate_page_aligned_range(bss_src, bss_size)?)
         };
-        let total_bytes = nro_size
-            .get()
-            .checked_add(bss_size.get())
-            .ok_or(PageTableError::AddressOverflow {
-                addr: dst,
-                len: nro_size,
-            })?;
+        let total_bytes =
+            nro_size
+                .get()
+                .checked_add(bss_size.get())
+                .ok_or(PageTableError::AddressOverflow {
+                    addr: dst,
+                    len: nro_size,
+                })?;
         let total_size = ByteLen::new(total_bytes);
         let (dst_start, dst_end) = self.validate_page_aligned_range(dst, total_size)?;
 

@@ -185,7 +185,11 @@ pub(super) struct AmpereLowerCtx<'a> {
     bindless_memo: MemoCache<CbufBinding>,
 }
 
-fn init_program_metadata(program: &mut IrProgram, header: &MaxwellHeader, config: &TranslateConfig) {
+fn init_program_metadata(
+    program: &mut IrProgram,
+    header: &MaxwellHeader,
+    config: &TranslateConfig,
+) {
     program.compute_local_size = config.compute_local_size;
     program.y_negate = config.y_negate;
     program.resources.local_mem_words = u32::try_from(header.local_memory_size.div_ceil(4))
@@ -1110,11 +1114,12 @@ impl<'a> AmpereLowerCtx<'a> {
                     first,
                     second,
                 } => {
-                    let packed =
-                        crate::ir::pack_handle_pair(first, second).ok_or(ShaderError::UnsupportedFeature {
+                    let packed = crate::ir::pack_handle_pair(first, second).ok_or(
+                        ShaderError::UnsupportedFeature {
                             offset: insn_offset,
                             detail: "Ampere paired bindless handle offset out of range",
-                        })?;
+                        },
+                    )?;
                     Ok((bank, packed))
                 }
             };

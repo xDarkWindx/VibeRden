@@ -131,14 +131,17 @@ pub fn parse_nrr_header(bytes: &[u8], nrr_size: u64) -> Result<ParsedNrrHeader, 
         return Err(RO_RESULT_INVALID_NRR);
     }
     let program_id = read_u64_le(bytes, body_offset).ok_or(RO_RESULT_INVALID_NRR)?;
-    let declared_size = read_u32_le(bytes, body_offset.saturating_add(8))
-        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let declared_size =
+        read_u32_le(bytes, body_offset.saturating_add(8)).ok_or(RO_RESULT_INVALID_NRR)?;
     let nrr_kind = bytes
         .get(body_offset.saturating_add(12))
         .copied()
         .ok_or(RO_RESULT_INVALID_NRR)?;
-    let hashes_offset = read_u32_le(bytes, body_offset.saturating_add(NRR_BODY_HASHES_OFFSET_REL))
-        .ok_or(RO_RESULT_INVALID_NRR)?;
+    let hashes_offset = read_u32_le(
+        bytes,
+        body_offset.saturating_add(NRR_BODY_HASHES_OFFSET_REL),
+    )
+    .ok_or(RO_RESULT_INVALID_NRR)?;
     let num_hashes = read_u32_le(bytes, body_offset.saturating_add(NRR_BODY_NUM_HASHES_REL))
         .ok_or(RO_RESULT_INVALID_NRR)?;
 
@@ -166,7 +169,9 @@ pub fn parse_nrr_header(bytes: &[u8], nrr_size: u64) -> Result<ParsedNrrHeader, 
 
 /// Extracts all validated 32-byte SHA-256 NRO hashes from a complete NRR image buffer (supporting
 /// both Switch 1 standard and Switch 2 extended `header[6] == 1` layouts).
-pub fn parse_nrr_hashes(bytes: &[u8]) -> Result<(ParsedNrrHeader, Vec<[u8; NRR_SHA256_HASH_SIZE]>), ResultCode> {
+pub fn parse_nrr_hashes(
+    bytes: &[u8],
+) -> Result<(ParsedNrrHeader, Vec<[u8; NRR_SHA256_HASH_SIZE]>), ResultCode> {
     let nrr_size = u64::try_from(bytes.len()).map_err(|_| RO_RESULT_INVALID_NRR)?;
     let header = parse_nrr_header(bytes, nrr_size)?;
     let start = usize::try_from(header.hashes_offset).map_err(|_| RO_RESULT_INVALID_NRR)?;
@@ -174,7 +179,9 @@ pub fn parse_nrr_hashes(bytes: &[u8]) -> Result<(ParsedNrrHeader, Vec<[u8; NRR_S
     let total_bytes = count
         .checked_mul(NRR_SHA256_HASH_SIZE)
         .ok_or(RO_RESULT_INVALID_NRR)?;
-    let end = start.checked_add(total_bytes).ok_or(RO_RESULT_INVALID_NRR)?;
+    let end = start
+        .checked_add(total_bytes)
+        .ok_or(RO_RESULT_INVALID_NRR)?;
     let hash_slice = bytes.get(start..end).ok_or(RO_RESULT_INVALID_NRR)?;
     let mut hashes = Vec::with_capacity(count);
     for &chunk in hash_slice.as_chunks::<NRR_SHA256_HASH_SIZE>().0 {
@@ -360,7 +367,14 @@ impl RoState {
         bss_address: u64,
         bss_size: u64,
     ) -> Result<u64, ResultCode> {
-        self.register_mapped_module(nro_address, nro_address, nro_size, bss_address, bss_size, [0; 32])?;
+        self.register_mapped_module(
+            nro_address,
+            nro_address,
+            nro_size,
+            bss_address,
+            bss_size,
+            [0; 32],
+        )?;
         Ok(nro_address)
     }
 
@@ -528,14 +542,8 @@ impl PendingRoOp {
                 session_nrrs,
                 ..
             } => {
-                let rc = execute_load_nrr(
-                    *nrr_address,
-                    *nrr_size,
-                    *kind,
-                    state,
-                    session_nrrs,
-                    hle_mem,
-                );
+                let rc =
+                    execute_load_nrr(*nrr_address, *nrr_size, *kind, state, session_nrrs, hle_mem);
                 (rc, Vec::new())
             }
             Self::LoadModule {

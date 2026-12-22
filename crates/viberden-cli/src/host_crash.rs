@@ -88,7 +88,8 @@ mod imp {
         // leaves no reference to release, and `base` is a valid out pointer.
         let ok = unsafe {
             GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                 addr as *const u16,
                 &raw mut base,
             )
@@ -172,6 +173,9 @@ mod tests {
             "[HostCrash] code=0xc0000005 pc=0x7ff61234 module=viberden-cli.exe+0x1234 access=write fault_addr=0xdead0000 thread=\"viberden-vk-compute\""
         );
         let bare = format_crash_header(0xC000_001D, 0x10, None, None, "<unnamed>");
-        assert_eq!(bare, "[HostCrash] code=0xc000001d pc=0x10 thread=\"<unnamed>\"");
+        assert_eq!(
+            bare,
+            "[HostCrash] code=0xc000001d pc=0x10 thread=\"<unnamed>\""
+        );
     }
 }

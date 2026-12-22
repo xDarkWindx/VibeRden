@@ -418,7 +418,10 @@ impl AmpereLowerCtx<'_> {
                 detail: "Ampere F2I unsupported source width",
             });
         }
-        if dst_size == 3 && dst != zero_reg && (!dst.is_multiple_of(2) || dst.saturating_add(1) >= zero_reg) {
+        if dst_size == 3
+            && dst != zero_reg
+            && (!dst.is_multiple_of(2) || dst.saturating_add(1) >= zero_reg)
+        {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn.offset,
                 detail: "Ampere F2I 64-bit destination must be an aligned register pair",

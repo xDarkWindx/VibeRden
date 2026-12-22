@@ -82,7 +82,8 @@ impl<V: RunValue> RunMap<V> {
         }
         match value {
             Some(expected) => {
-                let Some((&run_start, (run_len, run_value))) = self.runs.range(..=start).next_back()
+                let Some((&run_start, (run_len, run_value))) =
+                    self.runs.range(..=start).next_back()
                 else {
                     return false;
                 };
@@ -250,14 +251,12 @@ impl<V: RunValue> RunMap<V> {
         let Some((next_len, next_value)) = self.runs.get(&key).cloned() else {
             return;
         };
-        let can_merge = self
-            .runs
-            .range(..key)
-            .next_back()
-            .is_some_and(|(&prev_start, (prev_len, prev_value))| {
+        let can_merge = self.runs.range(..key).next_back().is_some_and(
+            |(&prev_start, (prev_len, prev_value))| {
                 prev_start.saturating_add(*prev_len) == key
                     && prev_value.advance(*prev_len) == next_value
-            });
+            },
+        );
         if !can_merge {
             return;
         }

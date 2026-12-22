@@ -2409,7 +2409,8 @@ mod tests {
         sock_pfd.extend_from_slice(&1_u32.to_le_bytes());
         let bufs_sock = [sock_pfd];
         assert_eq!(
-            svc.handle_poll_inner(&make_poll_req(&raw_inf, &bufs_sock)).1,
+            svc.handle_poll_inner(&make_poll_req(&raw_inf, &bufs_sock))
+                .1,
             super::BSD_POLL_OFFLINE_SLICE_MS
         );
         let raw_10ms = [1_i32.to_le_bytes(), 10_i32.to_le_bytes()].concat();

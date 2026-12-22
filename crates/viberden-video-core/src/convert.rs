@@ -268,7 +268,9 @@ pub fn write_picture(
             }
             let table = match &scratch.yuv_table {
                 Some(t) if t.full_range == picture.full_range => t,
-                _ => scratch.yuv_table.insert(FastYuv709Table::new(picture.full_range)),
+                _ => scratch
+                    .yuv_table
+                    .insert(FastYuv709Table::new(picture.full_range)),
             };
 
             let (luma, chroma_rows): (&[u8], Vec<RowPair<'_>>) = match &picture.planes {

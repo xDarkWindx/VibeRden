@@ -802,13 +802,21 @@ fn infill_weights(
     let mut s_coords = [(0usize, 0u32); 12];
     for (s_idx, slot) in s_coords.iter_mut().enumerate().take(bw_u) {
         let s = u32::try_from(s_idx).unwrap_or(0);
-        let gs = ds.saturating_mul(s).saturating_mul(gw_m1).saturating_add(32) >> 6;
+        let gs = ds
+            .saturating_mul(s)
+            .saturating_mul(gw_m1)
+            .saturating_add(32)
+            >> 6;
         *slot = (usize::try_from(gs >> 4).unwrap_or(0), gs & 0xF);
     }
     for (out_plane, src_plane) in out.iter_mut().zip(unq.iter()).take(planes) {
         let src = src_plane.get(..grid_n).unwrap_or(&[]);
         for t in 0..block_h {
-            let gt = dt.saturating_mul(t).saturating_mul(gh_m1).saturating_add(32) >> 6;
+            let gt = dt
+                .saturating_mul(t)
+                .saturating_mul(gh_m1)
+                .saturating_add(32)
+                >> 6;
             let jt = usize::try_from(gt >> 4).unwrap_or(0);
             let ft = gt & 0xF;
             let row_base = usize::try_from(t).unwrap_or(0).saturating_mul(bw_u);
@@ -1125,25 +1133,41 @@ pub fn decode_astc_2d_block(
                 interpolate_channel(
                     ep0[0],
                     ep1[0],
-                    if wp.dual_plane && plane_idx == 0 { w1 } else { w0 },
+                    if wp.dual_plane && plane_idx == 0 {
+                        w1
+                    } else {
+                        w0
+                    },
                     is_srgb,
                 ),
                 interpolate_channel(
                     ep0[1],
                     ep1[1],
-                    if wp.dual_plane && plane_idx == 1 { w1 } else { w0 },
+                    if wp.dual_plane && plane_idx == 1 {
+                        w1
+                    } else {
+                        w0
+                    },
                     is_srgb,
                 ),
                 interpolate_channel(
                     ep0[2],
                     ep1[2],
-                    if wp.dual_plane && plane_idx == 2 { w1 } else { w0 },
+                    if wp.dual_plane && plane_idx == 2 {
+                        w1
+                    } else {
+                        w0
+                    },
                     is_srgb,
                 ),
                 interpolate_channel(
                     ep0[3],
                     ep1[3],
-                    if wp.dual_plane && plane_idx == 3 { w1 } else { w0 },
+                    if wp.dual_plane && plane_idx == 3 {
+                        w1
+                    } else {
+                        w0
+                    },
                     false,
                 ),
             ];
@@ -1199,13 +1223,20 @@ struct AstcPoolState {
     next_chunk: usize,
     total_chunks: usize,
     finished_chunks: usize,
-    job: Option<(std::sync::Arc<AstcJob>, std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>>)>,
+    job: Option<(
+        std::sync::Arc<AstcJob>,
+        std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>>,
+    )>,
 }
 
 struct AstcParallelPool {
     num_threads: usize,
     dispatch_lock: std::sync::Mutex<()>,
-    shared: std::sync::Arc<(std::sync::Mutex<AstcPoolState>, std::sync::Condvar, std::sync::Condvar)>,
+    shared: std::sync::Arc<(
+        std::sync::Mutex<AstcPoolState>,
+        std::sync::Condvar,
+        std::sync::Condvar,
+    )>,
 }
 
 #[expect(
@@ -1247,7 +1278,10 @@ fn decode_astc_rgba_strip(
                     break;
                 }
                 let rel_y = py_u.saturating_sub(y_base);
-                let row_off = rel_y.saturating_mul(w_u).saturating_add(px0).saturating_mul(4);
+                let row_off = rel_y
+                    .saturating_mul(w_u)
+                    .saturating_add(px0)
+                    .saturating_mul(4);
                 let cols = block_w_u.min(w_u.saturating_sub(px0));
                 let src_row = ty_u.saturating_mul(block_w_u);
                 for tx_u in 0..cols {
@@ -1343,7 +1377,10 @@ fn encode_rgba_bc3_strip(
         for bx in 0..bc_bx_u {
             let px0 = bx.saturating_mul(4);
             for ty in 0..4usize {
-                let py = py0.saturating_add(ty).min(max_y).saturating_sub(rgba_y_base);
+                let py = py0
+                    .saturating_add(ty)
+                    .min(max_y)
+                    .saturating_sub(rgba_y_base);
                 let row_off = py.saturating_mul(w_u);
                 for tx in 0..4usize {
                     let px = px0.saturating_add(tx).min(max_x);
@@ -1574,7 +1611,8 @@ impl AstcParallelPool {
                                 let Ok(mut st) = lock.lock() else {
                                     return;
                                 };
-                                while st.generation == seen_gen || st.next_chunk >= st.total_chunks {
+                                while st.generation == seen_gen || st.next_chunk >= st.total_chunks
+                                {
                                     if st.generation != seen_gen && st.next_chunk >= st.total_chunks
                                     {
                                         seen_gen = st.generation;
@@ -1584,11 +1622,9 @@ impl AstcParallelPool {
                                     };
                                     st = next_st;
                                 }
-                                let Some((job, results)) = st
-                                    .job
-                                    .as_ref()
-                                    .map(|(j, r)| (std::sync::Arc::clone(j), std::sync::Arc::clone(r)))
-                                else {
+                                let Some((job, results)) = st.job.as_ref().map(|(j, r)| {
+                                    (std::sync::Arc::clone(j), std::sync::Arc::clone(r))
+                                }) else {
                                     seen_gen = st.generation;
                                     continue;
                                 };
@@ -1640,7 +1676,10 @@ impl AstcParallelPool {
             st.next_chunk = 0;
             st.total_chunks = total_chunks;
             st.finished_chunks = 0;
-            st.job = Some((std::sync::Arc::clone(&job_arc), std::sync::Arc::clone(&results)));
+            st.job = Some((
+                std::sync::Arc::clone(&job_arc),
+                std::sync::Arc::clone(&results),
+            ));
             st.generation = st.generation.wrapping_add(1).max(1);
             work_cv.notify_all();
         }
@@ -1799,7 +1838,11 @@ fn unpack_rgb565(v: u16) -> [i32; 3] {
     let r5 = i32::from((v >> 11) & 31);
     let g6 = i32::from((v >> 5) & 63);
     let b5 = i32::from(v & 31);
-    [(r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)]
+    [
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    ]
 }
 
 /// Encodes one 4x4 RGBA8 block into a 16-byte BC3 block (8-value alpha + 4-color covariance-oriented
@@ -1848,12 +1891,24 @@ fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
         let r = i32::from(px[0]);
         let g = i32::from(px[1]);
         let b = i32::from(px[2]);
-        if r < lo[0] { lo[0] = r; }
-        if g < lo[1] { lo[1] = g; }
-        if b < lo[2] { lo[2] = b; }
-        if r > hi[0] { hi[0] = r; }
-        if g > hi[1] { hi[1] = g; }
-        if b > hi[2] { hi[2] = b; }
+        if r < lo[0] {
+            lo[0] = r;
+        }
+        if g < lo[1] {
+            lo[1] = g;
+        }
+        if b < lo[2] {
+            lo[2] = b;
+        }
+        if r > hi[0] {
+            hi[0] = r;
+        }
+        if g > hi[1] {
+            hi[1] = g;
+        }
+        if b > hi[2] {
+            hi[2] = b;
+        }
     }
     let color_u64: u64 = if lo == hi {
         let q = pack_rgb565(lo[0], lo[1], lo[2]);
@@ -1914,7 +1969,8 @@ fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
             let t3 = base6 + len2 * 5;
             let mut indices = 0u32;
             for (i, px) in texels.iter().enumerate() {
-                let d6 = (i32::from(px[0]) * dr + i32::from(px[1]) * dg + i32::from(px[2]) * db) * 6;
+                let d6 =
+                    (i32::from(px[0]) * dr + i32::from(px[1]) * dg + i32::from(px[2]) * db) * 6;
                 let best: u32 = if d6 >= t3 {
                     0
                 } else if d6 >= t2 {
@@ -2090,20 +2146,8 @@ fn decode_astc_2d_surface_to_bc3_inner(
     }
     let mut out = vec![0u8; out_len];
     transcode_general_bc3_strip(
-        src,
-        w_u,
-        h_u,
-        block_w,
-        block_h,
-        block_w_u,
-        block_h_u,
-        blocks_x_u,
-        blocks_y_u,
-        bc_bx_u,
-        is_srgb,
-        0,
-        bc_by_u,
-        &mut out,
+        src, w_u, h_u, block_w, block_h, block_w_u, block_h_u, blocks_x_u, blocks_y_u, bc_bx_u,
+        is_srgb, 0, bc_by_u, &mut out,
     );
     Ok(out)
 }

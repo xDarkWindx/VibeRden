@@ -2445,15 +2445,22 @@ mod tests {
 
         let has_loop = |prog: &crate::ir::IrProgram| {
             prog.blocks.iter().any(|b| {
-                b.insts
-                    .iter()
-                    .any(|n| matches!(n.inst, Inst::LoopBranch { .. } | Inst::LoopCondBranch { .. }))
+                b.insts.iter().any(|n| {
+                    matches!(
+                        n.inst,
+                        Inst::LoopBranch { .. } | Inst::LoopCondBranch { .. }
+                    )
+                })
             })
         };
 
         // 3a. Reachable backward BRA . before EXIT -> lowers via general CFG path (loop emitted).
         let reachable_loop = pack_bundles(&[nop, bra_self, exit_pt()]);
-        assert!(has_loop(&lower_maxwell(&vs_hdr, &reachable_loop, &cfg).unwrap().program));
+        assert!(has_loop(
+            &lower_maxwell(&vs_hdr, &reachable_loop, &cfg)
+                .unwrap()
+                .program
+        ));
 
         // 3b. Reachable backward BRA . at a forward BRA target after unconditional EXIT -> general CFG.
         let reachable_at_target = pack_bundles(&[
@@ -2463,7 +2470,9 @@ mod tests {
             bra_self,              // 0x28 (reachable target!)
         ]);
         assert!(has_loop(
-            &lower_maxwell(&vs_hdr, &reachable_at_target, &cfg).unwrap().program
+            &lower_maxwell(&vs_hdr, &reachable_at_target, &cfg)
+                .unwrap()
+                .program
         ));
 
         // 3c. Conditional @P0 BRA does NOT terminate fallthrough: backward BRA . -> general CFG.

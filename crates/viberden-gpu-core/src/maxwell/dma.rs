@@ -556,7 +556,10 @@ impl MaxwellDmaState {
     /// Processes a single Maxwell DMA (`0xB0B5`) register write.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "used by unit tests and kept as Maxwell 0xB0B5 wrapper")
+        expect(
+            dead_code,
+            reason = "used by unit tests and kept as Maxwell 0xB0B5 wrapper"
+        )
     )]
     pub(crate) fn call_method(
         &mut self,

@@ -1682,7 +1682,10 @@ fn ampere_ldg_stg_take_register_pointer_over_memory_descriptor_ur() {
         .collect();
     assert!(slots.contains(&(0, 0x160)), "{slots:?}");
     assert!(!slots.contains(&(0, 0x118)), "{slots:?}");
-    assert_spirv_val_passes("ampere_ldg_stg_register_pointer_over_descriptor", &res.spirv);
+    assert_spirv_val_passes(
+        "ampere_ldg_stg_register_pointer_over_descriptor",
+        &res.spirv,
+    );
 }
 
 const fn enc_ldg_desc_pred(
@@ -1715,11 +1718,8 @@ const fn enc_stg_desc_pred(
     // type at 73..75, desc flag at 76 (w2[12]), reg_pair at 90 (w2[26]), use_uniform at 91 (w2[27]).
     let off = (offset24.cast_unsigned()) & 0xFF_FFFF;
     let w1 = (data_reg as u32) | (off << 8);
-    let w2 = (desc_ur as u32 & 0x3F)
-        | ((mem_type as u32 & 7) << 9)
-        | (1 << 12)
-        | (1 << 26)
-        | (1 << 27);
+    let w2 =
+        (desc_ur as u32 & 0x3F) | ((mem_type as u32 & 7) << 9) | (1 << 12) | (1 << 26) | (1 << 27);
     [w0(0x986, pred, neg, 0, addr_reg), w1, w2, 0]
 }
 
@@ -1806,7 +1806,11 @@ fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
         .iter()
         .map(|s| (s.cbuf_binding, s.cbuf_byte_offset))
         .collect();
-    assert_eq!(slots, vec![(0, 0x178)], "desc[UR8] must not bind c[0][0x118]");
+    assert_eq!(
+        slots,
+        vec![(0, 0x178)],
+        "desc[UR8] must not bind c[0][0x118]"
+    );
     assert_spirv_val_passes("ampere_desc_ur_guarded_atomic_subword", &res.spirv);
 
     // Inspect lowered IR: STG.U16 and STS.U16 must emit atomic And+Or updates instead of racy
@@ -1843,7 +1847,9 @@ fn ampere_desc_ur_ldg_stg_guarded_origin_and_atomic_subword_stores_validate() {
         .flat_map(|b| b.insts.iter().map(|n| &n.inst))
         .collect();
     assert!(
-        !insts.iter().any(|i| matches!(i, Inst::StoreGlobalU32 { .. })),
+        !insts
+            .iter()
+            .any(|i| matches!(i, Inst::StoreGlobalU32 { .. })),
         "STG.U16 must use atomic And+Or, not non-atomic StoreGlobalU32"
     );
     assert!(

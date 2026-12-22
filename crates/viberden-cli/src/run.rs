@@ -54,6 +54,7 @@ use viberden_hos::loader::{
     load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load, plan_nro_load,
 };
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
+use viberden_hos::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
 use viberden_hos::page_table::{
     DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
     HOS_REGION_ALIGNMENT, PageTableConfig, PageTableError, ZeroedPhysicalReceipt,
@@ -64,7 +65,6 @@ use viberden_hos::result::ResultCode;
 use viberden_hos::runner::{
     DEFAULT_QUANTUM_TICKS, PendingSvcWriteback, ThreadExecState, build_live_a64_thread_context,
 };
-use viberden_hos::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
 use viberden_hos::runner::{
     GuestMachine, GuestRunnerEnv, IcacheDrain, MappingPublisher, RunReport, RunnerConfig,
     RunnerError, StopReason,
@@ -116,10 +116,9 @@ use viberden_types::{HaltReason, InterruptMask};
 #[cfg(feature = "dynarmic")]
 use viberden_cpu_dynarmic::{
     CoreExecutionMode, DYNARMIC_FAST_MAX_BLOCK_INSTRUCTIONS, DYNARMIC_MAX_BLOCK_INSTRUCTIONS,
-    DynarmicA32, DynarmicA64,
-    DynarmicImageKind, ExclusiveMonitor, FastmemFaultSiteMode, VIBERDEN_DYNARMIC_ABI_VERSION,
-    ViberdenCpuConfig, base_library_path, fast_library_path, fastmem_arena_owner,
-    process_image_registry,
+    DynarmicA32, DynarmicA64, DynarmicImageKind, ExclusiveMonitor, FastmemFaultSiteMode,
+    VIBERDEN_DYNARMIC_ABI_VERSION, ViberdenCpuConfig, base_library_path, fast_library_path,
+    fastmem_arena_owner, process_image_registry,
 };
 
 use crate::args::{CpuBackend, RunArgs, RunTarget};
@@ -341,13 +340,7 @@ fn commit_ssbo_landing_to_host(
     phys_segments: &[(u64, u64, u64)],
     spans: &[(usize, Vec<u8>)],
 ) -> Result<(), GpuExecError> {
-    let _ = commit_ssbo_landing_to_host_if_work_seq(
-        host,
-        producer_id,
-        phys_segments,
-        spans,
-        None,
-    )?;
+    let _ = commit_ssbo_landing_to_host_if_work_seq(host, producer_id, phys_segments, spans, None)?;
     Ok(())
 }
 
@@ -406,7 +399,11 @@ impl DynamicGpuProducerLander {
     }
 
     fn run_puller_drain(&self) {
-        let drain = self.puller_drain.lock().ok().and_then(|guard| guard.clone());
+        let drain = self
+            .puller_drain
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
         if let Some(f) = drain {
             f();
         }
@@ -522,7 +519,10 @@ impl ProducerLander for DynamicGpuProducerLander {
             }
             return Ok(handle.try_overlay_cpu_writes(&raw[..writes.len()]));
         }
-        let raw: Vec<(u64, &[u8])> = writes.iter().map(|&(pa, bytes)| (pa.get(), bytes)).collect();
+        let raw: Vec<(u64, &[u8])> = writes
+            .iter()
+            .map(|&(pa, bytes)| (pa.get(), bytes))
+            .collect();
         Ok(handle.try_overlay_cpu_writes(&raw))
     }
 }
@@ -665,7 +665,10 @@ impl PublishedTranslator {
                 let ov_start = u_start.max(r_start);
                 let ov_end = u_end.min(r_end);
                 if ov_end > ov_start {
-                    let old_pa_start = r.paddr.get().saturating_add(ov_start.saturating_sub(r_start));
+                    let old_pa_start = r
+                        .paddr
+                        .get()
+                        .saturating_add(ov_start.saturating_sub(r_start));
                     let old_pa_end = old_pa_start.saturating_add(ov_end.saturating_sub(ov_start));
                     let still_valid_readable = match new_map {
                         None => false,
@@ -1632,13 +1635,21 @@ const fn map_guest_access_error(
     match err {
         GuestAccessError::CoherenceFault { kind, .. } => {
             let tag = match (is_write, kind) {
-                (false, CoherenceFaultKind::WriteLogFull) => "gpu_coherence_fault_read_write_log_full",
-                (false, CoherenceFaultKind::UnknownWriter) => "gpu_coherence_fault_read_unknown_writer",
+                (false, CoherenceFaultKind::WriteLogFull) => {
+                    "gpu_coherence_fault_read_write_log_full"
+                }
+                (false, CoherenceFaultKind::UnknownWriter) => {
+                    "gpu_coherence_fault_read_unknown_writer"
+                }
                 (false, CoherenceFaultKind::LedgerError) => "gpu_coherence_fault_read_ledger",
                 (false, CoherenceFaultKind::ReadbackFailed) => "gpu_coherence_fault_read_readback",
                 (false, CoherenceFaultKind::Other) => "gpu_coherence_fault_read_other",
-                (true, CoherenceFaultKind::WriteLogFull) => "gpu_coherence_fault_write_write_log_full",
-                (true, CoherenceFaultKind::UnknownWriter) => "gpu_coherence_fault_write_unknown_writer",
+                (true, CoherenceFaultKind::WriteLogFull) => {
+                    "gpu_coherence_fault_write_write_log_full"
+                }
+                (true, CoherenceFaultKind::UnknownWriter) => {
+                    "gpu_coherence_fault_write_unknown_writer"
+                }
                 (true, CoherenceFaultKind::LedgerError) => "gpu_coherence_fault_write_ledger",
                 (true, CoherenceFaultKind::ReadbackFailed) => "gpu_coherence_fault_write_readback",
                 (true, CoherenceFaultKind::Other) => "gpu_coherence_fault_write_other",
@@ -1763,8 +1774,7 @@ impl Default for CliBusScratch {
 
 #[inline]
 fn cli_bus_tlb_slot(gpu_va: u64, len: u64) -> usize {
-    let h = (gpu_va >> GUEST_PAGE_SHIFT)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let h = (gpu_va >> GUEST_PAGE_SHIFT).wrapping_mul(0x9E37_79B9_7F4A_7C15)
         ^ len.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((h ^ (h >> 32)) as usize) & (CLI_BUS_TLB_ENTRIES - 1)
 }
@@ -1822,7 +1832,8 @@ fn lookup_or_fill_span_tlb(
         && gpu_end <= fe.gpu_end
     {
         return Some((
-            fe.phys_start.wrapping_add(gpu_va.wrapping_sub(fe.gpu_start)),
+            fe.phys_start
+                .wrapping_add(gpu_va.wrapping_sub(fe.gpu_start)),
             (fe.epoch_flags & FAST_TLB_READABLE_BIT) != 0,
             (fe.epoch_flags & FAST_TLB_WRITABLE_BIT) != 0,
             host_inval,
@@ -2070,9 +2081,10 @@ impl CliGpuMemoryBus<'_, '_, '_> {
         gpu_va: GpuVAddr,
         len: usize,
     ) -> Result<(), GpuExecError> {
-        let has_dirty = self.land_handle.as_ref().is_some_and(|h| {
-            len > 0 && (h.dirty_surface_count() > 0 || h.dirty_ssbo_count() > 0)
-        });
+        let has_dirty = self
+            .land_handle
+            .as_ref()
+            .is_some_and(|h| len > 0 && (h.dirty_surface_count() > 0 || h.dirty_ssbo_count() > 0));
         if !has_dirty {
             return Ok(());
         }
@@ -2461,14 +2473,16 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                     len: ByteLen::new(rem_u64),
                 });
             }
-            primary.read_bytes_gpu_coherent(guest_va, head).map_err(|err| {
-                map_guest_access_error(
-                    err,
-                    GpuVAddr::new(cur_gpu_va),
-                    ByteLen::new(chunk_u64),
-                    false,
-                )
-            })?;
+            primary
+                .read_bytes_gpu_coherent(guest_va, head)
+                .map_err(|err| {
+                    map_guest_access_error(
+                        err,
+                        GpuVAddr::new(cur_gpu_va),
+                        ByteLen::new(chunk_u64),
+                        false,
+                    )
+                })?;
             cur_gpu_va = cur_gpu_va
                 .checked_add(chunk_u64)
                 .ok_or(GpuExecError::UnmappedGpuVa {
@@ -2628,9 +2642,7 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                             break;
                         }
                     }
-                    if let (Some(pw), Some(pr)) =
-                        (phys_writes.get_mut(n), phys_ranges.get_mut(n))
-                    {
+                    if let (Some(pw), Some(pr)) = (phys_writes.get_mut(n), phys_ranges.get_mut(n)) {
                         *pw = (GuestPAddr::new(phys_start), src);
                         *pr = (phys_start, len_u64);
                         n = n.saturating_add(1);
@@ -2656,11 +2668,10 @@ impl GpuMemoryBus for CliGpuMemoryBus<'_, '_, '_> {
                     });
                     if !needs_land
                         && let Some(primary) = self.guards.first()
-                        && let Ok(true) = primary.try_write_physical_gpu_inline_batch(
-                            pw_slice,
-                            true,
-                            || primary.host().translator().invalidation_epoch() == host_inval,
-                        )
+                        && let Ok(true) =
+                            primary.try_write_physical_gpu_inline_batch(pw_slice, true, || {
+                                primary.host().translator().invalidation_epoch() == host_inval
+                            })
                     {
                         return Ok(());
                     }
@@ -3382,12 +3393,8 @@ impl GpuMemoryBus for RecordingGpuBus<'_, '_, '_> {
         out_gpu_vas: &mut Vec<(u64, u64)>,
         out_phys: &mut Vec<(u64, u64)>,
     ) -> bool {
-        self.inner.invalidated_ranges_since(
-            prev_gmmu_inval,
-            prev_host_inval,
-            out_gpu_vas,
-            out_phys,
-        )
+        self.inner
+            .invalidated_ranges_since(prev_gmmu_inval, prev_host_inval, out_gpu_vas, out_phys)
     }
 
     fn region_write_epoch_for_gpu_range(&self, gpu_va: GpuVAddr, len: ByteLen) -> Option<u64> {
@@ -3866,10 +3873,8 @@ impl CliGpuExecDiagnostics {
             .core_3d_op_ns
             .saturating_add(stats.m3d_op_ns);
         self.perf_timing.core_2d_ns = self.perf_timing.core_2d_ns.saturating_add(stats.m2d_ns);
-        self.perf_timing.core_comp_ns = self
-            .perf_timing
-            .core_comp_ns
-            .saturating_add(stats.mcomp_ns);
+        self.perf_timing.core_comp_ns =
+            self.perf_timing.core_comp_ns.saturating_add(stats.mcomp_ns);
         self.compute_dispatches = self
             .compute_dispatches
             .saturating_add(stats.compute_dispatches);
@@ -4504,8 +4509,7 @@ impl CliMaxwellGpuBackend {
         );
         let land_handle = (policies.gpu_residency_mode() != GpuResidencyMode::Exact)
             .then(|| sink_3d.land_handle());
-        let overlay_enabled =
-            policies.producer_cpu_write_mode() == ProducerCpuWriteMode::Overlay;
+        let overlay_enabled = policies.producer_cpu_write_mode() == ProducerCpuWriteMode::Overlay;
         if let Some(ref handle) = land_handle {
             for host in &hosts {
                 host.set_producer_cpu_write_overlay(overlay_enabled);
@@ -4755,7 +4759,12 @@ impl CliMaxwellGpuBackend {
                     &mut sink_2d,
                 ),
             };
-            (res, sink_3d.sink3d_ns, sink_compute.compute_ns, sink_2d.blit2d_ns)
+            (
+                res,
+                sink_3d.sink3d_ns,
+                sink_compute.compute_ns,
+                sink_2d.blit2d_ns,
+            )
         };
         self.bus_scratch = bus.inner.scratch.into_inner();
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -4771,7 +4780,8 @@ impl CliMaxwellGpuBackend {
                     );
                     if let Ok(mut d) = self.diag.lock() {
                         d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
-                        d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(compute_ns);
+                        d.perf_timing.compute_ns =
+                            d.perf_timing.compute_ns.saturating_add(compute_ns);
                         d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
                         d.record_err(label);
                         d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
@@ -5119,7 +5129,10 @@ impl AsyncGpuPullerBackend {
                                 progress.push((*fd, local, outcome));
                             }
                             let mut notify = None;
-                            if let Some(nv_arc) = inner.nvdrv_state_weak.as_ref().and_then(std::sync::Weak::upgrade)
+                            if let Some(nv_arc) = inner
+                                .nvdrv_state_weak
+                                .as_ref()
+                                .and_then(std::sync::Weak::upgrade)
                                 && let Ok(mut st) = nv_arc.lock()
                             {
                                 for (fd, local, outcome) in progress {
@@ -5812,7 +5825,8 @@ impl viberden_hos::services::HwOpusBackend for FfmpegHwOpusBackend {
         &self,
         sample_rate: u32,
         channel_count: u32,
-    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode> {
+    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode>
+    {
         let inner = viberden_video_dec::OpusDecoder::open_single(sample_rate, channel_count)
             .map_err(|_| viberden_hos::services::HWOPUS_INVALID_DATA)?;
         Ok(Box::new(FfmpegHwOpusDecoder { inner }))
@@ -5825,7 +5839,8 @@ impl viberden_hos::services::HwOpusBackend for FfmpegHwOpusBackend {
         total_streams: u32,
         stereo_streams: u32,
         mapping: &[u8],
-    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode> {
+    ) -> Result<Box<dyn viberden_hos::services::HwOpusDecoderInstance>, viberden_hos::ResultCode>
+    {
         let inner = viberden_video_dec::OpusDecoder::open_multi(
             sample_rate,
             channel_count,
@@ -6972,7 +6987,11 @@ fn create_dynarmic_core_opt_fastmem<E: CpuEnv>(
             0
         },
         config_flags: DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
-            | if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+            | if hook_dc_ops {
+                DYNARMIC_FLAG_HOOK_DC_OPS
+            } else {
+                0
+            }
             | if regalloc_guard {
                 DYNARMIC_FLAG_REGALLOC_GUARD
             } else {
@@ -7053,7 +7072,11 @@ fn create_dynarmic_multicore_set<E: CpuEnv>(
         0
     };
     let flags = DYNARMIC_FLAG_DEFINE_UNPREDICTABLE
-        | if hook_dc_ops { DYNARMIC_FLAG_HOOK_DC_OPS } else { 0 }
+        | if hook_dc_ops {
+            DYNARMIC_FLAG_HOOK_DC_OPS
+        } else {
+            0
+        }
         | if regalloc_guard {
             DYNARMIC_FLAG_REGALLOC_GUARD
         } else {
@@ -8717,8 +8740,7 @@ impl LiveInputHub {
         } else {
             None
         };
-        let live_audio_active =
-            log_args.effective_audio() == crate::args::AudioSelection::Wasapi;
+        let live_audio_active = log_args.effective_audio() == crate::args::AudioSelection::Wasapi;
         if gamepad == crate::gamepad::GamepadSelection::Off
             && tcp_split.is_none()
             && !has_present_hwnd
@@ -9400,8 +9422,8 @@ impl GuestClockPacer {
         live_input: Option<&Arc<Mutex<LiveInputHub>>>,
         cntfrq_hz: u32,
     ) -> Option<Self> {
-        let limit_percent = live_input
-            .and_then(|arc| arc.lock().ok().and_then(|hub| hub.speed_limit_percent()))?;
+        let limit_percent =
+            live_input.and_then(|arc| arc.lock().ok().and_then(|hub| hub.speed_limit_percent()))?;
         let ticks_per_sec = u128::from(cntfrq_hz)
             .saturating_mul(u128::from(limit_percent))
             .checked_div(100)
@@ -9664,7 +9686,11 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
+    attach_session_to_live_input(
+        opts.live_input.as_ref(),
+        present_handle.as_ref(),
+        &booted.service_set,
+    );
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -9715,10 +9741,8 @@ where
             .as_ref()
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
-        let mut clock_pacer = GuestClockPacer::from_live_input(
-            opts.live_input.as_ref(),
-            platform_facts.cntfrq_hz,
-        );
+        let mut clock_pacer =
+            GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
         let report = run_single_cpu_with_hid_sync(
@@ -9889,7 +9913,11 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
+    attach_session_to_live_input(
+        opts.live_input.as_ref(),
+        present_handle.as_ref(),
+        &booted.service_set,
+    );
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -9940,10 +9968,8 @@ where
             .as_ref()
             .filter(|_| opts.selection.is_enabled())
             .map(|_| PeriodicStatsState::new(opts.run_started, opts.selection));
-        let mut clock_pacer = GuestClockPacer::from_live_input(
-            opts.live_input.as_ref(),
-            platform_facts.cntfrq_hz,
-        );
+        let mut clock_pacer =
+            GuestClockPacer::from_live_input(opts.live_input.as_ref(), platform_facts.cntfrq_hz);
         let hid_shmem_paddr = booted.hid_shmem_paddr;
         let hid_state = booted.service_set.hid_state();
         let report = run_single_cpu_with_hid_sync(
@@ -10125,7 +10151,11 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
+    attach_session_to_live_input(
+        opts.live_input.as_ref(),
+        present_handle.as_ref(),
+        &booted.service_set,
+    );
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -10233,11 +10263,7 @@ fn execute_multicore_cpu_on_host_with_resources<'a>(
                         hid_state.as_ref(),
                         &mut hid_sync_error,
                         |buf| {
-                            host.write_physical_bytes(
-                                hid_shmem_paddr,
-                                buf,
-                                WriterId::HleService(0),
-                            )
+                            host.write_physical_bytes(hid_shmem_paddr, buf, WriterId::HleService(0))
                         },
                         |err| format!("failed to publish HID shared memory: {err}"),
                     )
@@ -11519,7 +11545,11 @@ where
     if let Ok(mut diag) = gpu_diag.lock() {
         diag.attach_live_session_log(opts.session_log.as_ref());
     }
-    attach_session_to_live_input(opts.live_input.as_ref(), present_handle.as_ref(), &booted.service_set);
+    attach_session_to_live_input(
+        opts.live_input.as_ref(),
+        present_handle.as_ref(),
+        &booted.service_set,
+    );
     let present_guard = install_vi_present_hook(
         &booted.vi_state,
         &booted.nvdrv_state,
@@ -13995,7 +14025,9 @@ fn resolve_presented_phys_ranges(
     Some((guest_va, tiled_size, phys_ranges))
 }
 
-fn resolve_direct_crop(info: viberden_hos::PresentedFrameInfo) -> Option<(Option<[u32; 4]>, u32, u32)> {
+fn resolve_direct_crop(
+    info: viberden_hos::PresentedFrameInfo,
+) -> Option<(Option<[u32; 4]>, u32, u32)> {
     if is_full_frame_crop(info) {
         return Some((None, info.width, info.height));
     }
@@ -14117,14 +14149,18 @@ fn present_frame_direct_swapchain(
     let tot_ns = u64::try_from(t_total.elapsed().as_nanos()).unwrap_or(u64::MAX);
     if let Ok(mut d) = diag_cb.lock() {
         d.perf_timing.present_total_ns = d.perf_timing.present_total_ns.saturating_add(tot_ns);
-        d.perf_timing.present_fallback_read_ns =
-            d.perf_timing.present_fallback_read_ns.saturating_add(read_ns);
+        d.perf_timing.present_fallback_read_ns = d
+            .perf_timing
+            .present_fallback_read_ns
+            .saturating_add(read_ns);
         d.perf_timing.present_fallback_decode_ns = d
             .perf_timing
             .present_fallback_decode_ns
             .saturating_add(decode_ns);
-        d.perf_timing.present_fallback_upload_ns =
-            d.perf_timing.present_fallback_upload_ns.saturating_add(upl_ns);
+        d.perf_timing.present_fallback_upload_ns = d
+            .perf_timing
+            .present_fallback_upload_ns
+            .saturating_add(upl_ns);
         d.perf_timing.present_fallback_crop =
             d.perf_timing.present_fallback_crop.saturating_add(fb_crop);
         d.perf_timing.present_fallback_transform = d
@@ -14311,7 +14347,9 @@ fn execute_vi_present_job(
                 "[Display] target_fps={} swap_interval={} refresh_hz={}",
                 rate.target_fps, rate.swap_interval, rate.refresh_hz
             );
-            let res = writer.write_config_line(&line).and_then(|()| writer.flush());
+            let res = writer
+                .write_config_line(&line)
+                .and_then(|()| writer.flush());
             if let Err(err) = res {
                 writer.record_deferred_error(err);
             }
@@ -14548,9 +14586,7 @@ fn install_vi_present_hook(
                     let sent = tx_lock
                         .lock()
                         .is_ok_and(|sender| sender.send(PresentQueueJob { info, steps }).is_ok());
-                    if !sent
-                        && let Some(ref notify) = syncpoint_notify
-                    {
+                    if !sent && let Some(ref notify) = syncpoint_notify {
                         notify.end_in_flight();
                         notify.bump_and_notify();
                     }
@@ -15087,22 +15123,13 @@ fn open_run_session_log(
             .unwrap_or("unavailable")
     ))?;
     let (audio_kind, audio_dev, audio_note, audio_vol, audio_muted) = ctx.audio_backend;
-    let mut audio_line = format!(
-        "[Audio] backend={audio_kind} volume={audio_vol}% muted={audio_muted}"
-    );
+    let mut audio_line =
+        format!("[Audio] backend={audio_kind} volume={audio_vol}% muted={audio_muted}");
     if let Some(dev) = audio_dev {
-        let _ = write!(
-            audio_line,
-            " device=\"{}\"",
-            sanitize_host_log_field(dev)
-        );
+        let _ = write!(audio_line, " device=\"{}\"", sanitize_host_log_field(dev));
     }
     if let Some(note) = audio_note {
-        let _ = write!(
-            audio_line,
-            " note=\"{}\"",
-            sanitize_host_log_field(note)
-        );
+        let _ = write!(audio_line, " note=\"{}\"", sanitize_host_log_field(note));
     }
     writer.write_config_line(&audio_line)?;
     let gpu_res = ctx.host_gpu.unwrap_or(Err("not probed"));
@@ -15337,16 +15364,16 @@ fn execute_run_guest_backend_a32(
                             },
                         )
                     })
-                    .map(|((r, g, s), fastmem_diag, producer_access_diag)| {
-                        GuestBackendRunOutput {
+                    .map(
+                        |((r, g, s), fastmem_diag, producer_access_diag)| GuestBackendRunOutput {
                             report: r,
                             gpu_exec_diag: g,
                             service_diag: s,
                             verify_ok: false,
                             fastmem_diag: Some(fastmem_diag),
                             producer_access_diag: Some(producer_access_diag),
-                        }
-                    })
+                        },
+                    )
                     .map_err(|e| (e, 0))
                 } else {
                     run_with_single_host(dram_bytes, |host| {
@@ -15785,12 +15812,12 @@ fn run_guest_image_with_meta(
         .map(|res| res.as_ref().map_err(String::as_str));
     let host_audio_cfg = args.log.host_audio_config();
     let host_audio = match args.log.effective_audio() {
-        crate::args::AudioSelection::Wasapi => {
-            Some(viberden_audio_host::HostAudioOutput::open_with_config(host_audio_cfg.clone()))
-        }
-        crate::args::AudioSelection::Null => {
-            Some(viberden_audio_host::HostAudioOutput::open_null_with_config(&host_audio_cfg))
-        }
+        crate::args::AudioSelection::Wasapi => Some(
+            viberden_audio_host::HostAudioOutput::open_with_config(host_audio_cfg.clone()),
+        ),
+        crate::args::AudioSelection::Null => Some(
+            viberden_audio_host::HostAudioOutput::open_null_with_config(&host_audio_cfg),
+        ),
         crate::args::AudioSelection::Auto | crate::args::AudioSelection::Off => None,
     };
     let host_pcm_sink = host_audio
@@ -15807,7 +15834,13 @@ fn run_guest_image_with_meta(
             host_audio_cfg.volume_percent,
             host_audio_cfg.muted,
         ),
-        None => ("off", None, None, host_audio_cfg.volume_percent, host_audio_cfg.muted),
+        None => (
+            "off",
+            None,
+            None,
+            host_audio_cfg.volume_percent,
+            host_audio_cfg.muted,
+        ),
     };
     let session_log = open_run_session_log(
         args,
@@ -23836,8 +23869,14 @@ mod tests {
             window_present: None,
             max_frames: None,
         };
-        let _present_guard_log =
-            super::install_vi_present_hook(&vi, &nvdrv_arc, &host_arc, &gpu_diag_arc, &opts_log, false);
+        let _present_guard_log = super::install_vi_present_hook(
+            &vi,
+            &nvdrv_arc,
+            &host_arc,
+            &gpu_diag_arc,
+            &opts_log,
+            false,
+        );
         let binder_id = {
             let mut g = vi.lock().unwrap();
             let d = g.open_display("Default").unwrap();

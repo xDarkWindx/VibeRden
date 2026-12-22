@@ -512,7 +512,8 @@ fn image_registration_rules() {
     };
     let mut alloc = || Some((SYNCPOINT, 0));
     assert_eq!(
-        rig.session.register_image(max_images + 1, small, &mut alloc),
+        rig.session
+            .register_image(max_images + 1, small, &mut alloc),
         Err(VideoError::InvalidSize)
     );
     rig.session.start().unwrap();

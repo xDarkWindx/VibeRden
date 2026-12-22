@@ -1435,12 +1435,14 @@ impl PageLedger {
             }
             let (cur_epoch, producer_blocked) = if let Some(chunk) = cached_chunk {
                 let in_chunk = usize::try_from(p % CHUNK_PAGES_U64).unwrap_or(usize::MAX);
-                chunk.get(in_chunk).map_or((ContentEpoch::ZERO, false), |rec| {
-                    (
-                        rec.content_epoch,
-                        rec.has_any_producer() || rec.protection_state.is_producer_or_landing(),
-                    )
-                })
+                chunk
+                    .get(in_chunk)
+                    .map_or((ContentEpoch::ZERO, false), |rec| {
+                        (
+                            rec.content_epoch,
+                            rec.has_any_producer() || rec.protection_state.is_producer_or_landing(),
+                        )
+                    })
             } else {
                 (ContentEpoch::ZERO, false)
             };
@@ -1967,7 +1969,8 @@ impl PageLedger {
             latest_work_seq: write_pos.work_seq,
             latest_fence_seq: fence_seq,
         };
-        let page_count = usize::try_from(end_page.get().saturating_sub(start_page.get())).unwrap_or(0);
+        let page_count =
+            usize::try_from(end_page.get().saturating_sub(start_page.get())).unwrap_or(0);
         let mut tokens = Vec::with_capacity(page_count);
         for idx in start_page.get()..end_page.get() {
             let page = PageIndex::new(idx);
@@ -3370,8 +3373,10 @@ impl PageLedger {
                 } else {
                     batch.skipped_noop_host_pages =
                         batch.skipped_noop_host_pages.saturating_add(span_pages);
-                    self.counters.noop_protection_skips =
-                        self.counters.noop_protection_skips.saturating_add(span_pages);
+                    self.counters.noop_protection_skips = self
+                        .counters
+                        .noop_protection_skips
+                        .saturating_add(span_pages);
                 }
                 page = chunk_end;
             }
@@ -3430,7 +3435,10 @@ impl PageLedger {
             let page = PageIndex::new(host_page.get());
             if page.get() < self.total_guest_pages
                 && let Some((_, chunk_idx, in_chunk)) = Self::chunk_coords(page)
-                && let Some(chunk) = self.chunks.get_mut(chunk_idx).and_then(Option::as_deref_mut)
+                && let Some(chunk) = self
+                    .chunks
+                    .get_mut(chunk_idx)
+                    .and_then(Option::as_deref_mut)
                 && let Some(rec) = chunk.get_mut(in_chunk)
             {
                 let required = rec.required_host_access_4k(self.read_trap_mode);

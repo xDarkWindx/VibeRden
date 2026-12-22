@@ -184,7 +184,24 @@ pub fn decode_instructions(code: &[u8]) -> Result<Vec<AmpereInsn>, ShaderError> 
     let count = code.len() / AMPERE_INSN_BYTES;
     let mut out = Vec::with_capacity(count);
     for (idx, chunk) in code.as_chunks::<AMPERE_INSN_BYTES>().0.iter().enumerate() {
-        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = *chunk;
+        let [
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+            b15,
+        ] = *chunk;
         let w0 = u32::from_le_bytes([b0, b1, b2, b3]);
         let w1 = u32::from_le_bytes([b4, b5, b6, b7]);
         let w2 = u32::from_le_bytes([b8, b9, b10, b11]);

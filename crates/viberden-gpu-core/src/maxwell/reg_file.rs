@@ -628,7 +628,8 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
     /// performing one slot lookup and hoisting shadow-RAM mode dispatch outside the loop.
     #[inline]
     pub(crate) fn write_non_increasing_plain_slice(&mut self, idx: usize, words: &[u32]) {
-        let (Some(reg_slot), Some(shadow_slot)) = (self.regs.get_mut(idx), self.shadow.get_mut(idx))
+        let (Some(reg_slot), Some(shadow_slot)) =
+            (self.regs.get_mut(idx), self.shadow.get_mut(idx))
         else {
             return;
         };
@@ -675,8 +676,7 @@ impl<const N: usize, const DIRTY_WORDS: usize> RegisterBank<N, DIRTY_WORDS> {
                     if !volatile {
                         self.draw_state_gen = self.draw_state_gen.wrapping_add(1);
                     } else if vs_range {
-                        self.vertex_stream_range_gen =
-                            self.vertex_stream_range_gen.wrapping_add(1);
+                        self.vertex_stream_range_gen = self.vertex_stream_range_gen.wrapping_add(1);
                     }
                 }
             }
@@ -866,10 +866,9 @@ impl ProvisionalRegScratch {
     #[inline]
     fn set_shadow(&mut self, method: u16, value: u32) {
         let idx = usize::from(method);
-        if let (Some(ep), Some(slot)) = (
-            self.shadow_epoch.get_mut(idx),
-            self.shadow_val.get_mut(idx),
-        ) {
+        if let (Some(ep), Some(slot)) =
+            (self.shadow_epoch.get_mut(idx), self.shadow_val.get_mut(idx))
+        {
             *ep = self.epoch;
             *slot = value;
         }

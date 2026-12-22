@@ -810,8 +810,10 @@ fn propagate_block_origins(
                 Some(existing) => {
                     let c1 = merge_origin_map(&mut existing.regs, &out_snap.regs);
                     let c2 = merge_origin_map(&mut existing.uregs, &out_snap.uregs);
-                    let c3 =
-                        merge_guarded_origin_map(&mut existing.guarded_regs, &out_snap.guarded_regs);
+                    let c3 = merge_guarded_origin_map(
+                        &mut existing.guarded_regs,
+                        &out_snap.guarded_regs,
+                    );
                     let c4 = merge_guarded_origin_map(
                         &mut existing.guarded_uregs,
                         &out_snap.guarded_uregs,
@@ -828,10 +830,7 @@ fn propagate_block_origins(
         }
     }
 
-    entry
-        .into_iter()
-        .map(Option::unwrap_or_default)
-        .collect()
+    entry.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// Lowers an Ampere instruction stream with general control flow into a structured SPIR-V 1.3 IR loop.
@@ -902,8 +901,7 @@ pub(super) fn lower_general_cfg(
     // (`R_ptr += stride_cbuf`) never poison `known_ssbos` with stride offsets.
     let mut cur_origins = propagate_block_origins(&cfg_blocks, &summaries, true);
     for _ in 0..3 {
-        let (_, next_summaries, _, more_ssbos) =
-            run_pass(&cur_origins, &known_ssbos, true, true)?;
+        let (_, next_summaries, _, more_ssbos) = run_pass(&cur_origins, &known_ssbos, true, true)?;
         let prev_ssbo_len = known_ssbos.len();
         known_ssbos.extend(more_ssbos);
         summaries = next_summaries;

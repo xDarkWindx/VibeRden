@@ -2269,8 +2269,14 @@ mod tests {
         op.src_x0 = 0x8000_0000;
         op.src_y0 = 0x8000_0000;
         let (src_off, dst_off) = compute_fermi2d_blit_regions(&op).unwrap().unwrap();
-        assert_eq!((src_off[0].x, src_off[0].y, src_off[1].x, src_off[1].y), (0, 0, 8, 8));
-        assert_eq!((dst_off[0].x, dst_off[0].y, dst_off[1].x, dst_off[1].y), (0, 0, 8, 8));
+        assert_eq!(
+            (src_off[0].x, src_off[0].y, src_off[1].x, src_off[1].y),
+            (0, 0, 8, 8)
+        );
+        assert_eq!(
+            (dst_off[0].x, dst_off[0].y, dst_off[1].x, dst_off[1].y),
+            (0, 0, 8, 8)
+        );
 
         // Both standalone VkFermi2dSink and resident VkMaxwell3dSink accept this blit.
         let s2d = VkFermi2dSink::new(VkFermi2dSinkConfig::default());
@@ -2294,8 +2300,14 @@ mod tests {
             y1: 6,
         });
         let (c_src, c_dst) = compute_fermi2d_blit_regions(&clipped).unwrap().unwrap();
-        assert_eq!((c_src[0].x, c_src[0].y, c_src[1].x, c_src[1].y), (3, 3, 7, 7));
-        assert_eq!((c_dst[0].x, c_dst[0].y, c_dst[1].x, c_dst[1].y), (1, 2, 5, 6));
+        assert_eq!(
+            (c_src[0].x, c_src[0].y, c_src[1].x, c_src[1].y),
+            (3, 3, 7, 7)
+        );
+        assert_eq!(
+            (c_dst[0].x, c_dst[0].y, c_dst[1].x, c_dst[1].y),
+            (1, 2, 5, 6)
+        );
 
         // 3) Center + 0.5 MUST still fail closed with `fermi2d_fractional_src_coord`.
         let mut center_frac = op.clone();
@@ -2346,7 +2358,10 @@ mod tests {
         use viberden_types::WorkSeq;
 
         let hdr_inc = |subch: u32, method: u16, count: u32| -> u32 {
-            (1u32 << 29) | ((count & 0x1FFF) << 16) | ((subch & 7) << 13) | (u32::from(method) & 0x1FFF)
+            (1u32 << 29)
+                | ((count & 0x1FFF) << 16)
+                | ((subch & 7) << 13)
+                | (u32::from(method) & 0x1FFF)
         };
         let gpfifo_entry = |va: u64, words: usize| -> u64 {
             let len = u64::try_from(words).unwrap();
@@ -2371,17 +2386,49 @@ mod tests {
             pb.extend_from_slice(&[hdr_inc(3, 0x0000, 1), MaxwellEngineClass::Fermi2d as u32]);
             pb.push(hdr_inc(3, fermi2d_reg::DST_BASE, 10));
             pb.extend_from_slice(&[
-                0xE5, 1, 0, 1, 0, row_bytes, width, height, 0, u32::try_from(dst_va).unwrap(),
+                0xE5,
+                1,
+                0,
+                1,
+                0,
+                row_bytes,
+                width,
+                height,
+                0,
+                u32::try_from(dst_va).unwrap(),
             ]);
             pb.push(hdr_inc(3, fermi2d_reg::SRC_BASE, 10));
             pb.extend_from_slice(&[
-                0xE5, 1, 0, 1, 0, row_bytes, width, height, 0, u32::try_from(src_va).unwrap(),
+                0xE5,
+                1,
+                0,
+                1,
+                0,
+                row_bytes,
+                width,
+                height,
+                0,
+                u32::try_from(src_va).unwrap(),
             ]);
             pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::OPERATION, 1), 3]);
-            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1), 0x01]);
+            pb.extend_from_slice(&[
+                hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1),
+                0x01,
+            ]);
             pb.push(hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
             pb.extend_from_slice(&[
-                0, 0, width, height, 0, 1, 0, 1, 0x8000_0000, 0, 0x8000_0000, 0,
+                0,
+                0,
+                width,
+                height,
+                0,
+                1,
+                0,
+                1,
+                0x8000_0000,
+                0,
+                0x8000_0000,
+                0,
             ]);
             let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
 
@@ -2393,7 +2440,11 @@ mod tests {
                 MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(1, 1).unwrap())
                     .unwrap();
             exec_cpu
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo_entry(pb_va, pb.len())], &mut bus_cpu)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_cpu,
+                )
                 .unwrap();
 
             let mut bus_vk = TestGpuBus::default();
@@ -2423,7 +2474,10 @@ mod tests {
             assert_eq!(stats.blits_2d_cpu_fallback, 0);
             assert_eq!(s2d.blits_executed(), 1);
             assert_eq!(s2d.finish().unwrap().error_count, 0);
-            assert_eq!(bus_vk.read_bytes(dst_va, lin_len), bus_cpu.read_bytes(dst_va, lin_len));
+            assert_eq!(
+                bus_vk.read_bytes(dst_va, lin_len),
+                bus_cpu.read_bytes(dst_va, lin_len)
+            );
             assert_eq!(bus_vk.read_bytes(dst_va, lin_len), src_linear);
         }
 
@@ -2460,17 +2514,49 @@ mod tests {
             pb.extend_from_slice(&[hdr_inc(3, 0x0000, 1), MaxwellEngineClass::Fermi2d as u32]);
             pb.push(hdr_inc(3, fermi2d_reg::DST_BASE, 10));
             pb.extend_from_slice(&[
-                0xE5, 0, 0, 1, 0, 0, width, height, 0, u32::try_from(dst_va).unwrap(),
+                0xE5,
+                0,
+                0,
+                1,
+                0,
+                0,
+                width,
+                height,
+                0,
+                u32::try_from(dst_va).unwrap(),
             ]);
             pb.push(hdr_inc(3, fermi2d_reg::SRC_BASE, 10));
             pb.extend_from_slice(&[
-                0xE5, 0, 0, 1, 0, 0, width, height, 0, u32::try_from(src_va).unwrap(),
+                0xE5,
+                0,
+                0,
+                1,
+                0,
+                0,
+                width,
+                height,
+                0,
+                u32::try_from(src_va).unwrap(),
             ]);
             pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::OPERATION, 1), 3]);
-            pb.extend_from_slice(&[hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1), 0x01]);
+            pb.extend_from_slice(&[
+                hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_SAMPLE_MODE, 1),
+                0x01,
+            ]);
             pb.push(hdr_inc(3, fermi2d_reg::PIXELS_FROM_MEMORY_DST_X0, 12));
             pb.extend_from_slice(&[
-                0, 0, width, height, 0, 1, 0, 1, 0x8000_0000, 0, 0x8000_0000, 0,
+                0,
+                0,
+                width,
+                height,
+                0,
+                1,
+                0,
+                1,
+                0x8000_0000,
+                0,
+                0x8000_0000,
+                0,
             ]);
             let pb_bytes: Vec<u8> = pb.iter().flat_map(|w| w.to_le_bytes()).collect();
 
@@ -2482,7 +2568,11 @@ mod tests {
                 MaxwellChannelExecutor::with_defaults(ChannelHandle::from_raw_parts(3, 1).unwrap())
                     .unwrap();
             exec_cpu
-                .submit_gpfifo(WorkSeq::new(1), &[gpfifo_entry(pb_va, pb.len())], &mut bus_cpu)
+                .submit_gpfifo(
+                    WorkSeq::new(1),
+                    &[gpfifo_entry(pb_va, pb.len())],
+                    &mut bus_cpu,
+                )
                 .unwrap();
 
             let mut bus_vk = TestGpuBus::default();
@@ -2513,7 +2603,10 @@ mod tests {
             assert_eq!(stats.blits_2d_cpu_fallback, 0);
             assert_eq!(s2d.blits_executed(), 1);
             assert_eq!(s2d.finish().unwrap().error_count, 0);
-            assert_eq!(bus_vk.read_bytes(dst_va, bl_size), bus_cpu.read_bytes(dst_va, bl_size));
+            assert_eq!(
+                bus_vk.read_bytes(dst_va, bl_size),
+                bus_cpu.read_bytes(dst_va, bl_size)
+            );
             assert_eq!(bus_vk.read_bytes(dst_va, bl_size), src_turing);
         }
     }

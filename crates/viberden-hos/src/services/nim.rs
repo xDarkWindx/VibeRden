@@ -171,7 +171,9 @@ impl ServiceHandler for NimEcaService {
                 raw_out: Vec::new(),
                 out_buffers_b: Vec::new(),
                 out_buffers_c: Vec::new(),
-                out_objects: vec![OutObject::Interface(Box::new(ShopServiceAccessServer::new()))],
+                out_objects: vec![OutObject::Interface(Box::new(
+                    ShopServiceAccessServer::new(),
+                ))],
                 always_move_handles: false,
             },
             4 => {
@@ -632,16 +634,7 @@ mod tests {
             caller,
             async_sess,
             &mut mem,
-            &build_cmif_req(
-                false,
-                &[],
-                &[],
-                &[],
-                &b_desc,
-                &[],
-                2,
-                &0_u64.to_le_bytes(),
-            ),
+            &build_cmif_req(false, &[], &[], &[], &b_desc, &[], 2, &0_u64.to_le_bytes()),
         );
         assert_eq!(r_rd.result, ResultCode::SUCCESS);
         assert_eq!(

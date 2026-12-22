@@ -275,8 +275,8 @@ mod tests {
                 );
 
                 // 24 kHz resampled path via libswresample.
-                let mut dec24 = OpusDecoder::open_single(24_000, 2)
-                    .expect("24 kHz Opus decoder should open");
+                let mut dec24 =
+                    OpusDecoder::open_single(24_000, 2).expect("24 kHz Opus decoder should open");
                 let mut pcm24 = vec![0_i16; 480 * 2];
                 let frames24 = dec24
                     .decode_i16(celt_20ms_stereo, false, &mut pcm24)

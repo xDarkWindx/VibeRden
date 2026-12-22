@@ -49,8 +49,7 @@ use crate::maxwell_3d_pool::{
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, BoundTexFastHit, BoundTextureSlot, DEPTH_LAYERS,
-    DepthBiasMode,
-    DepthBiasParams, DepthState, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
+    DepthBiasMode, DepthBiasParams, DepthState, MAX_TEXTURE_2D_SLOTS, Maxwell3dAddressMode,
     Maxwell3dMipCopyRegion, Maxwell3dSampleCount, Maxwell3dSamplerConfig, Maxwell3dTexture2dUpload,
     Maxwell3dTextureUpload, MaxwellDepthFormat, MaxwellDepthTarget, PolygonMode,
     PrimitiveRestartMode, RasterizerState, ResidentImageViewKey, ResidentTextureImage,
@@ -3913,7 +3912,9 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     );
     vs_cfg.vertex_input_types = build_vertex_input_types_from_layout(vertex_layout);
     let vs_cache_key = match vs_digest {
-        Some(d) if d.stage == ShaderStage::Vertex => ShaderCacheKey::compute_from_digest(d, &vs_cfg),
+        Some(d) if d.stage == ShaderStage::Vertex => {
+            ShaderCacheKey::compute_from_digest(d, &vs_cfg)
+        }
         _ => compute_shader_cache_key(vs_bytecode, ShaderStage::Vertex, &vs_cfg)?,
     };
     let ctrl_cache_key = match ctrl_bytecode {
@@ -5376,7 +5377,10 @@ fn validate_cbufs_into_stack<'a>(
         let slot_idx = usize::try_from(slot)
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
         if slot_idx < 18 {
-            if table[stage_idx][slot_idx].replace((bytes, cbuf_id)).is_some() {
+            if table[stage_idx][slot_idx]
+                .replace((bytes, cbuf_id))
+                .is_some()
+            {
                 return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
             }
         } else {
@@ -6171,7 +6175,14 @@ impl DescSetCacheKey {
         }
         let mut bi = 0usize;
         for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
-            if self.bufs[bi] != (binding, vk::Handle::as_raw(info.buffer), info.offset, info.range) {
+            if self.bufs[bi]
+                != (
+                    binding,
+                    vk::Handle::as_raw(info.buffer),
+                    info.offset,
+                    info.range,
+                )
+            {
                 return false;
             }
             bi += 1;
@@ -6208,7 +6219,12 @@ impl DescSetCacheKey {
         let mut bufs = [(0u32, 0u64, 0u64, 0u64); 16];
         let mut bi = 0usize;
         for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
-            bufs[bi] = (binding, vk::Handle::as_raw(info.buffer), info.offset, info.range);
+            bufs[bi] = (
+                binding,
+                vk::Handle::as_raw(info.buffer),
+                info.offset,
+                info.range,
+            );
             bi += 1;
         }
         let mut imgs = [(0u32, 0u64, 0u64, 0i32); 16];
@@ -6280,35 +6296,38 @@ fn prepare_descriptors(
     let mut dyn_offsets = [0u32; MAX_DYNAMIC_UBOS];
     let mut dyn_offset_count = 0u8;
 
-    let mut alloc_or_keep_cbuf =
-        |data: &[u8], cbuf_id: u64, upload_u64: u64, upload_usize: usize, transient: &mut DrawTransient|
-         -> Res<(vk::Buffer, u64)> {
-            if cbuf_id != 0
-                && let Some(cache) = uniform_keep_cache.as_deref()
-                && let Some(&cached) = cache.get(&(cbuf_id, upload_u64))
-            {
-                return Ok(cached);
-            }
-            let upload_slice = data
-                .get(..upload_usize)
-                .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
-            let pair = alloc_transient_buffer(
-                ctx,
-                ring,
-                upload_slice,
-                ubo_offset_align,
-                BufUse::UNIFORM_BUFFER,
-                host_flags,
-                transient,
-            )?;
-            if cbuf_id != 0
-                && let Some(cache) = uniform_keep_cache.as_deref_mut()
-                && cache.len() < 2048
-            {
-                cache.insert((cbuf_id, upload_u64), pair);
-            }
-            Ok(pair)
-        };
+    let mut alloc_or_keep_cbuf = |data: &[u8],
+                                  cbuf_id: u64,
+                                  upload_u64: u64,
+                                  upload_usize: usize,
+                                  transient: &mut DrawTransient|
+     -> Res<(vk::Buffer, u64)> {
+        if cbuf_id != 0
+            && let Some(cache) = uniform_keep_cache.as_deref()
+            && let Some(&cached) = cache.get(&(cbuf_id, upload_u64))
+        {
+            return Ok(cached);
+        }
+        let upload_slice = data
+            .get(..upload_usize)
+            .ok_or(E::RecorderStateViolation("cbuf_buffer_too_small"))?;
+        let pair = alloc_transient_buffer(
+            ctx,
+            ring,
+            upload_slice,
+            ubo_offset_align,
+            BufUse::UNIFORM_BUFFER,
+            host_flags,
+            transient,
+        )?;
+        if cbuf_id != 0
+            && let Some(cache) = uniform_keep_cache.as_deref_mut()
+            && cache.len() < 2048
+        {
+            cache.insert((cbuf_id, upload_u64), pair);
+        }
+        Ok(pair)
+    };
     let mut resolve_cbuf_desc = |spec: &CbufBindingSpec,
                                  transient: &mut DrawTransient,
                                  resident_ssbos: &mut ResidentSsboBuffers,
@@ -7863,7 +7882,11 @@ impl ResidentSsboBuffer {
         self.dirty_min = self.dirty_min.min(start);
         self.dirty_max = self.dirty_max.max(end);
         // Fast path: already contained in an existing interval.
-        if self.dirty_spans.iter().any(|&(s, e)| start >= s && end <= e) {
+        if self
+            .dirty_spans
+            .iter()
+            .any(|&(s, e)| start >= s && end <= e)
+        {
             return;
         }
         let pos = self.dirty_spans.partition_point(|&(s, _)| s < start);
@@ -7891,11 +7914,17 @@ impl ResidentSsboBuffer {
 }
 
 impl ResidentSsboBuffers {
-    pub(crate) fn note_draw_contents(&mut self, contents: impl IntoIterator<Item = (usize, usize, u64)>) {
+    pub(crate) fn note_draw_contents(
+        &mut self,
+        contents: impl IntoIterator<Item = (usize, usize, u64)>,
+    ) {
         self.seq = self.seq.saturating_add(1);
         self.draw_contents.clear();
-        self.draw_contents
-            .extend(contents.into_iter().map(|(addr, len, id)| ((addr, len), id)));
+        self.draw_contents.extend(
+            contents
+                .into_iter()
+                .map(|(addr, len, id)| ((addr, len), id)),
+        );
     }
 
     pub(crate) fn note_resident_bindings(
@@ -7941,9 +7970,7 @@ impl ResidentSsboBuffers {
         if self.draw_resident_ubos.is_empty() {
             return None;
         }
-        self.draw_resident_ubos
-            .get(&(stage.as_u8(), slot))
-            .copied()
+        self.draw_resident_ubos.get(&(stage.as_u8(), slot)).copied()
     }
 
     fn apply_updates(
@@ -8105,9 +8132,9 @@ impl ResidentSsboBuffers {
         if content_id == NULL_SSBO_CONTENT_ID && offset_u64 == 0 {
             let alloc_len = len_u64.max(4096);
             let ssbo_usage = BufUse::STORAGE_BUFFER
-            .bitor(BufUse::TRANSFER_DST)
-            .bitor(BufUse::VERTEX_BUFFER)
-            .bitor(BufUse::INDEX_BUFFER);
+                .bitor(BufUse::TRANSFER_DST)
+                .bitor(BufUse::VERTEX_BUFFER)
+                .bitor(BufUse::INDEX_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -8169,9 +8196,9 @@ impl ResidentSsboBuffers {
         if content_id == NULL_SSBO_CONTENT_ID {
             let alloc_len = len_u64.max(4096);
             let ssbo_usage = BufUse::STORAGE_BUFFER
-            .bitor(BufUse::TRANSFER_DST)
-            .bitor(BufUse::VERTEX_BUFFER)
-            .bitor(BufUse::INDEX_BUFFER);
+                .bitor(BufUse::TRANSFER_DST)
+                .bitor(BufUse::VERTEX_BUFFER)
+                .bitor(BufUse::INDEX_BUFFER);
             let entry = VkBufferEntry::create(ctx, alloc_len, ssbo_usage, host_flags, false)?;
             let zeros = vec![0u8; usize::try_from(alloc_len).unwrap_or(4096)];
             if let Err(e) = entry.write_host(ctx, &zeros) {
@@ -8199,12 +8226,7 @@ impl ResidentSsboBuffers {
         Ok(None)
     }
 
-    fn mark_dirty_range(
-        &mut self,
-        content_id: u64,
-        dirty_start: u64,
-        dirty_len: usize,
-    ) -> Res<()> {
+    fn mark_dirty_range(&mut self, content_id: u64, dirty_start: u64, dirty_len: usize) -> Res<()> {
         let Some(buf) = self.buffers.get_mut(&content_id) else {
             return Err(E::RecorderStateViolation("missing_resident_writable_ssbo"));
         };
@@ -8308,7 +8330,10 @@ impl ResidentSsboBuffers {
         host_flags: Mpf,
         transient: &mut DrawTransient,
     ) -> Res<Option<vk::Buffer>> {
-        let Some(&content_id) = self.draw_contents.get(&(data.as_ptr() as usize, data.len())) else {
+        let Some(&content_id) = self
+            .draw_contents
+            .get(&(data.as_ptr() as usize, data.len()))
+        else {
             return Ok(None);
         };
         let len = u64::try_from(data.len())
@@ -8331,10 +8356,9 @@ impl ResidentSsboBuffers {
         } else {
             len
         };
-        let budget = CacheBudget::ssbos_from_device_local(
-            ctx.handles()
-                .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties)),
-        );
+        let budget = CacheBudget::ssbos_from_device_local(ctx.handles().map_or(0, |h| {
+            crate::context::sum_device_local_vram_bytes(&h.memory_properties)
+        }));
         for victim in collect_lru(
             budget,
             self.total_bytes,
@@ -9246,9 +9270,9 @@ impl Maxwell3dVkSession {
         );
         let mut format_blend_cache = FxHashMap::default();
         format_blend_cache.insert(target.vk_format, target.supports_blend);
-        let device_local_bytes = context
-            .handles()
-            .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties));
+        let device_local_bytes = context.handles().map_or(0, |h| {
+            crate::context::sum_device_local_vram_bytes(&h.memory_properties)
+        });
         Ok(Self {
             context: Some(context),
             swapchain: None,
@@ -9467,11 +9491,9 @@ impl Maxwell3dVkSession {
             .eager_readbacks
             .iter()
             .filter_map(|(&cid, eager)| {
-                let stale = self
-                    .resident_ssbos
-                    .buffers
-                    .get(&cid)
-                    .is_none_or(|buf| buf.write_gen != eager.write_gen || buf.dirty_min >= buf.dirty_max);
+                let stale = self.resident_ssbos.buffers.get(&cid).is_none_or(|buf| {
+                    buf.write_gen != eager.write_gen || buf.dirty_min >= buf.dirty_max
+                });
                 (eager.fence <= completed_fence && stale).then_some(cid)
             })
             .collect();
@@ -9579,9 +9601,10 @@ impl Maxwell3dVkSession {
         self.context
             .as_ref()
             .and_then(|ctx| ctx.handles().ok())
-            .map_or(0, |h| crate::context::sum_device_local_vram_bytes(&h.memory_properties))
+            .map_or(0, |h| {
+                crate::context::sum_device_local_vram_bytes(&h.memory_properties)
+            })
     }
-
 
     /// Returns the physical-device limits snapshot captured at session creation.
     #[must_use]
@@ -10384,8 +10407,7 @@ impl Maxwell3dVkSession {
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);
-                self.resident_texture_evict_gen =
-                    self.resident_texture_evict_gen.wrapping_add(1);
+                self.resident_texture_evict_gen = self.resident_texture_evict_gen.wrapping_add(1);
                 retired.push(removed.image);
             }
         }
@@ -10420,8 +10442,7 @@ impl Maxwell3dVkSession {
                 self.resident_texture_bytes = self
                     .resident_texture_bytes
                     .saturating_sub(removed.image.byte_size);
-                self.resident_texture_evict_gen =
-                    self.resident_texture_evict_gen.wrapping_add(1);
+                self.resident_texture_evict_gen = self.resident_texture_evict_gen.wrapping_add(1);
                 retired_images.insert(removed.image.image);
                 retired.push(removed.image);
             }
@@ -10451,7 +10472,8 @@ impl Maxwell3dVkSession {
         let t_tex = Instant::now();
         let mut transient = DrawTransient::empty();
         if clear_heap_bindings {
-            self.bound_textures.retain(|&(stage, _), _| stage != HEAP_BIND_STAGE);
+            self.bound_textures
+                .retain(|&(stage, _), _| stage != HEAP_BIND_STAGE);
         }
         if !evict_content_ids.is_empty() {
             self.evict_resident_textures_by_content_ids(
@@ -10471,7 +10493,10 @@ impl Maxwell3dVkSession {
                 }
                 let res_key = ResidentTextureKey::from_upload(0, 1, content_id, upload);
                 if self.resident_textures.contains_key(&res_key)
-                    || transient.pending_textures.iter().any(|(k, _)| *k == res_key)
+                    || transient
+                        .pending_textures
+                        .iter()
+                        .any(|(k, _)| *k == res_key)
                 {
                     continue;
                 }
@@ -10647,8 +10672,7 @@ impl Maxwell3dVkSession {
             self.resident_texture_bytes = self
                 .resident_texture_bytes
                 .saturating_sub(prev.image.byte_size);
-            self.resident_texture_evict_gen =
-                self.resident_texture_evict_gen.wrapping_add(1);
+            self.resident_texture_evict_gen = self.resident_texture_evict_gen.wrapping_add(1);
             retired.push(prev.image);
         }
         self.evict_resident_textures_for(image.byte_size, retired);
@@ -10999,9 +11023,9 @@ impl Maxwell3dVkSession {
                             let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
                             heap.switch_to_slot(next_idx);
                             let ring_diff = heap.diff(&target_images, &target_samplers);
-                            self.bindless_heap_writes = self.bindless_heap_writes.saturating_add(
-                                u64::try_from(ring_diff.len()).unwrap_or(u64::MAX),
-                            );
+                            self.bindless_heap_writes = self
+                                .bindless_heap_writes
+                                .saturating_add(u64::try_from(ring_diff.len()).unwrap_or(u64::MAX));
                             heap.apply(dev, &ring_diff, &target_images, &target_samplers);
                         } else {
                             self.flush_pending_batch()?;
@@ -11010,9 +11034,9 @@ impl Maxwell3dVkSession {
                             self.perf
                                 .vk_bindless_flushes
                                 .fetch_add(1, Ordering::Relaxed);
-                            self.bindless_heap_writes = self.bindless_heap_writes.saturating_add(
-                                u64::try_from(diff.len()).unwrap_or(u64::MAX),
-                            );
+                            self.bindless_heap_writes = self
+                                .bindless_heap_writes
+                                .saturating_add(u64::try_from(diff.len()).unwrap_or(u64::MAX));
                             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                             let (_, dev) = dev_handles(ctx)?;
                             let heap = self.bindless_heap.as_mut().ok_or_else(finished_err)?;
@@ -11715,7 +11739,10 @@ impl Maxwell3dVkSession {
             if batch.desc_pool != vk::DescriptorPool::null() {
                 // SAFETY: `target_fence >= batch.fence` completed above.
                 let _ = unsafe {
-                    dev.reset_descriptor_pool(batch.desc_pool, vk::DescriptorPoolResetFlags::empty())
+                    dev.reset_descriptor_pool(
+                        batch.desc_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
                 };
             }
             Vk3dPerfAtomics::add_ns(&self.perf.wk_retire_ns, t_ret);
@@ -11848,7 +11875,8 @@ impl Maxwell3dVkSession {
                     .buffers
                     .iter()
                     .filter_map(|(&cid, buf)| {
-                        if !buf.eager_history || buf.dirty_spans.is_empty() || buf.shadow.is_none() {
+                        if !buf.eager_history || buf.dirty_spans.is_empty() || buf.shadow.is_none()
+                        {
                             return None;
                         }
                         if let EagerSkip::Ids(ids) = skip_eager
@@ -12045,8 +12073,8 @@ impl Maxwell3dVkSession {
             transient: old_transient,
             fence: next_fence,
         });
-        let must_wait =
-            self.free_batch_slots.is_empty() && self.in_flight_batches.len() > MAX_IN_FLIGHT_BATCHES;
+        let must_wait = self.free_batch_slots.is_empty()
+            && self.in_flight_batches.len() > MAX_IN_FLIGHT_BATCHES;
         self.recycle_completed_in_flight_batches(must_wait)?;
         if let Some(slot) = self.free_batch_slots.pop() {
             self.active_batch_cb = Some(slot.cb);
@@ -13862,46 +13890,45 @@ impl Maxwell3dVkSession {
             find_vertex_buffer_bytes(req.desc.vertex_buffers, binding)
                 .and_then(|b| u64::try_from(b.len()).ok())
         };
-        let check_streams = |max_vertex_idx: Option<u64>,
-                             first_instance: u32,
-                             instance_count: u32|
-         -> Res<bool> {
-            let layout = req.desc.vertex_layout;
-            if layout.attributes.is_empty() {
-                return Ok(true);
-            }
-            let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
-            let last_i = u64::from(first_instance)
-                .checked_add(u64::from(instance_count))
-                .ok_or_else(oob)?
-                .checked_sub(1);
-            for stream in &layout.streams {
-                let Some(vb_len) = vb_len_for(stream.binding) else {
-                    return Ok(false);
-                };
-                let max_attr_end = stream_max_attr_end(layout, stream.binding).ok_or_else(oob)?;
-                if max_attr_end == 0 {
-                    continue;
+        let check_streams =
+            |max_vertex_idx: Option<u64>, first_instance: u32, instance_count: u32| -> Res<bool> {
+                let layout = req.desc.vertex_layout;
+                if layout.attributes.is_empty() {
+                    return Ok(true);
                 }
-                let stride = u64::from(stream.stride);
-                let max_idx_opt = match stream.input_rate {
-                    Maxwell3dVertexInputRate::Vertex => max_vertex_idx,
-                    Maxwell3dVertexInputRate::Instance => last_i,
-                };
-                if let Some(max_idx) = max_idx_opt {
-                    let Some(end) = max_idx
-                        .checked_mul(stride)
-                        .and_then(|o| o.checked_add(max_attr_end))
-                    else {
+                let oob = || E::RecorderStateViolation("draw_vertex_buffer_oob");
+                let last_i = u64::from(first_instance)
+                    .checked_add(u64::from(instance_count))
+                    .ok_or_else(oob)?
+                    .checked_sub(1);
+                for stream in &layout.streams {
+                    let Some(vb_len) = vb_len_for(stream.binding) else {
                         return Ok(false);
                     };
-                    if end > vb_len {
-                        return Ok(false);
+                    let max_attr_end =
+                        stream_max_attr_end(layout, stream.binding).ok_or_else(oob)?;
+                    if max_attr_end == 0 {
+                        continue;
+                    }
+                    let stride = u64::from(stream.stride);
+                    let max_idx_opt = match stream.input_rate {
+                        Maxwell3dVertexInputRate::Vertex => max_vertex_idx,
+                        Maxwell3dVertexInputRate::Instance => last_i,
+                    };
+                    if let Some(max_idx) = max_idx_opt {
+                        let Some(end) = max_idx
+                            .checked_mul(stride)
+                            .and_then(|o| o.checked_add(max_attr_end))
+                        else {
+                            return Ok(false);
+                        };
+                        if end > vb_len {
+                            return Ok(false);
+                        }
                     }
                 }
-            }
-            Ok(true)
-        };
+                Ok(true)
+            };
         match req.kind {
             DrawKind::Arrays {
                 vertex_count,
@@ -15321,10 +15348,7 @@ impl Maxwell3dVkSession {
         })
     }
 
-    fn readback_transient_xfb(
-        &self,
-        xfb: Option<&TransientXfbCapture>,
-    ) -> Res<Vec<(u8, Vec<u8>)>> {
+    fn readback_transient_xfb(&self, xfb: Option<&TransientXfbCapture>) -> Res<Vec<(u8, Vec<u8>)>> {
         let Some(xfb) = xfb else {
             return Ok(Vec::new());
         };
@@ -16503,13 +16527,7 @@ impl Maxwell3dVkSession {
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
             if key.is_3d {
                 crate::resources::create_3d_image_mutable_with_formats(
-                    ctx,
-                    key.width,
-                    key.height,
-                    depth,
-                    vk_format,
-                    compat,
-                    usage,
+                    ctx, key.width, key.height, depth, vk_format, compat, usage,
                 )?
             } else {
                 create_2d_array_image_mutable_with_formats(
@@ -17456,8 +17474,8 @@ impl Maxwell3dVkSession {
                     surface_key,
                     ..
                 } => {
-                    if let Some(h) = (*handle)
-                        .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                    if let Some(h) =
+                        (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                     {
                         protected_handles.push(h);
                     }
@@ -17495,8 +17513,8 @@ impl Maxwell3dVkSession {
                         surface_key,
                         ..
                     } => {
-                        if let Some(h) = (*handle)
-                            .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
+                        if let Some(h) =
+                            (*handle).or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         {
                             self.heap_resident_handles.push(h);
                         }
@@ -17559,7 +17577,13 @@ impl Maxwell3dVkSession {
         }
 
         let mut zeta_handle: Option<ImageHandle> = None;
-        let mut zeta_upload_bufs: Option<(ImageHandle, Option<vk::Buffer>, Option<vk::Buffer>, u32, u32)> = None;
+        let mut zeta_upload_bufs: Option<(
+            ImageHandle,
+            Option<vk::Buffer>,
+            Option<vk::Buffer>,
+            u32,
+            u32,
+        )> = None;
         if let Some(z) = req.zeta {
             let h = if z.initial_depth.is_none()
                 && z.initial_stencil.is_none()
@@ -17713,7 +17737,15 @@ impl Maxwell3dVkSession {
                         .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
                         .or_else(|| self.resident_surfaces.handle_for_key(surface_key))
                         .ok_or_else(finished_err)?;
-                    let (src_w, src_h, base_format, sample_count, aspect_all, src_image_id, src_producer_gen) = {
+                    let (
+                        src_w,
+                        src_h,
+                        base_format,
+                        sample_count,
+                        aspect_all,
+                        src_image_id,
+                        src_producer_gen,
+                    ) = {
                         let entry = self
                             .resident_surfaces
                             .get_by_handle(resolved_h)
@@ -17727,9 +17759,13 @@ impl Maxwell3dVkSession {
                         } else {
                             vk::ImageAspectFlags::COLOR
                         };
-                        let (cw, ch) = copy_extent.map_or((entry.key.width, entry.key.height), |(w, h)| {
-                            (w.min(entry.key.width).max(1), h.min(entry.key.height).max(1))
-                        });
+                        let (cw, ch) =
+                            copy_extent.map_or((entry.key.width, entry.key.height), |(w, h)| {
+                                (
+                                    w.min(entry.key.width).max(1),
+                                    h.min(entry.key.height).max(1),
+                                )
+                            });
                         (
                             cw,
                             ch,
@@ -17743,10 +17779,8 @@ impl Maxwell3dVkSession {
                     self.feedback_copy_seq = self.feedback_copy_seq.saturating_add(1);
                     let fb_seq = self.feedback_copy_seq;
                     let cache_key = (resolved_h, src_w, src_h);
-                    let format_mismatch = self
-                        .feedback_copy_cache
-                        .get(&cache_key)
-                        .is_some_and(|c| {
+                    let format_mismatch =
+                        self.feedback_copy_cache.get(&cache_key).is_some_and(|c| {
                             c.fb.base_format != base_format || c.fb.sample_count != sample_count
                         });
                     if format_mismatch
@@ -17767,16 +17801,15 @@ impl Maxwell3dVkSession {
                         {
                             transient.pooled_feedback_images.push(evicted.fb);
                         }
-                        let fb = if let Some(pos) =
-                            self.feedback_image_pool.iter().position(|p| {
-                                p.width == src_w
-                                    && p.height == src_h
-                                    && p.mip_levels == 1
-                                    && p.array_layers == 1
-                                    && !p.cube_compatible
-                                    && p.base_format == base_format
-                                    && p.sample_count == sample_count
-                            }) {
+                        let fb = if let Some(pos) = self.feedback_image_pool.iter().position(|p| {
+                            p.width == src_w
+                                && p.height == src_h
+                                && p.mip_levels == 1
+                                && p.array_layers == 1
+                                && !p.cube_compatible
+                                && p.base_format == base_format
+                                && p.sample_count == sample_count
+                        }) {
                             self.feedback_image_pool.swap_remove(pos)
                         } else {
                             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -17823,10 +17856,9 @@ impl Maxwell3dVkSession {
                         .get_mut(&cache_key)
                         .ok_or_else(finished_err)?;
                     cached.last_used = fb_seq;
-                    let fb_view = cached.fb.get_or_create_view(
-                        dev,
-                        (*vk_format, *aspect, *swizzle, rtex.view_type),
-                    )?;
+                    let fb_view = cached
+                        .fb
+                        .get_or_create_view(dev, (*vk_format, *aspect, *swizzle, rtex.view_type))?;
                     let fb_img = cached.fb.image;
                     let tex_layout = Lay::SHADER_READ_ONLY_OPTIMAL;
                     if cached.source_image_id != src_image_id
@@ -17998,8 +18030,8 @@ impl Maxwell3dVkSession {
                 emulated_d24,
                 req.desc.rasterizer_state.depth_clamp_enable,
             );
-            let force_unorm = emulated_d24
-                && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
+            let force_unorm =
+                emulated_d24 && req.desc.rasterizer_state.depth_bias_mode == DepthBiasMode::Enabled;
             (Some(p), eff_vp, force_unorm)
         };
         Vk3dPerfAtomics::add_ns_opt(&self.perf.wk_pipe_ns, t_pipe);
@@ -18027,7 +18059,13 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let len = u64::try_from(pixels.len())
                     .map_err(|_| E::RecorderStateViolation("storage_image_size_overflow"))?;
-                let buf = VkBufferEntry::create(ctx, len.max(4), BufUse::TRANSFER_SRC, host_flags, false)?;
+                let buf = VkBufferEntry::create(
+                    ctx,
+                    len.max(4),
+                    BufUse::TRANSFER_SRC,
+                    host_flags,
+                    false,
+                )?;
                 if !pixels.is_empty() {
                     buf.write_host(ctx, pixels)?;
                 }
@@ -18103,11 +18141,10 @@ impl Maxwell3dVkSession {
                         host_flags,
                         transient,
                     )?;
-                    let size_bytes = u64::try_from(bytes.len())
-                        .map_err(|_| E::RecorderStateViolation("invalid_maxwell_vertex_buffer_size"))?;
-                    scratch
-                        .vbs
-                        .push((stream.binding, buf, offset, size_bytes));
+                    let size_bytes = u64::try_from(bytes.len()).map_err(|_| {
+                        E::RecorderStateViolation("invalid_maxwell_vertex_buffer_size")
+                    })?;
+                    scratch.vbs.push((stream.binding, buf, offset, size_bytes));
                 }
             }
             if let Some((cid, off, sz)) = req.resident_ib
@@ -18189,16 +18226,18 @@ impl Maxwell3dVkSession {
         self.flush_pending_cp_barriers_all(&dev, cb);
         {
             let any_direct_tex_barrier = direct_tex_transitions.iter().any(|&(h, _)| {
-                self.resident_surfaces.get_by_handle(h).is_some_and(|entry| {
-                    let target_layout = if self.use_general_resident_layout {
-                        Lay::GENERAL
-                    } else if entry.key.is_depth_stencil {
-                        Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    } else {
-                        Lay::SHADER_READ_ONLY_OPTIMAL
-                    };
-                    entry.current_layout != target_layout
-                })
+                self.resident_surfaces
+                    .get_by_handle(h)
+                    .is_some_and(|entry| {
+                        let target_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else if entry.key.is_depth_stencil {
+                            Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                        } else {
+                            Lay::SHADER_READ_ONLY_OPTIMAL
+                        };
+                        entry.current_layout != target_layout
+                    })
             });
             let needs_outside_pass = !ssbo_patch_copies.is_empty()
                 || !ubo_gpu_copies.is_empty()
@@ -18423,7 +18462,9 @@ impl Maxwell3dVkSession {
             }
 
             // 3. Feedback copies (GPU-to-GPU vkCmdCopyImage) and direct RT-as-texture transitions.
-            for &(h, fb_img, aspect_all, w, h_px, old_fb_layout, target_layout) in feedback_copies.iter() {
+            for &(h, fb_img, aspect_all, w, h_px, old_fb_layout, target_layout) in
+                feedback_copies.iter()
+            {
                 let (src_img, src_layout) = {
                     let entry = self
                         .resident_surfaces
@@ -18654,15 +18695,16 @@ impl Maxwell3dVkSession {
                     } else {
                         Lay::COLOR_ATTACHMENT_OPTIMAL
                     };
-                    let rts_ready = fk.rts[..usize::from(fk.rt_count)].iter().all(|slot| {
-                        match slot {
-                            None => true,
-                            Some((h, _)) => self
-                                .resident_surfaces
-                                .get_by_handle(*h)
-                                .is_some_and(|e| e.current_layout == rt_layout),
-                        }
-                    });
+                    let rts_ready =
+                        fk.rts[..usize::from(fk.rt_count)]
+                            .iter()
+                            .all(|slot| match slot {
+                                None => true,
+                                Some((h, _)) => self
+                                    .resident_surfaces
+                                    .get_by_handle(*h)
+                                    .is_some_and(|e| e.current_layout == rt_layout),
+                            });
                     let zeta_ready = match fk.zeta {
                         Some((zh, zw)) => {
                             let z_layout = if self.use_general_resident_layout {
@@ -18688,295 +18730,300 @@ impl Maxwell3dVkSession {
                 if fast_reuse_hit {
                     self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
                 } else {
-                let mut color_atts =
-                    [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
-                let mut color_view_keys = [(
-                    vk::ImageView::null(),
-                    vk::ImageLayout::UNDEFINED,
-                    false,
-                ); MAX_COLOR_ATTACHMENTS];
-                let mut color_att_count = 0usize;
-                let mut render_w = u32::MAX;
-                let mut render_h = u32::MAX;
-                let mut all_layouts_ready = true;
-                for (i, opt_rt) in req.rts.iter().enumerate() {
-                    let Some(rt) = opt_rt else {
-                        if color_att_count < MAX_COLOR_ATTACHMENTS {
-                            color_view_keys[color_att_count] =
-                                (vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
-                            color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
-                                .image_view(vk::ImageView::null());
-                            color_att_count += 1;
-                        }
-                        continue;
-                    };
-                    render_w = render_w.min(rt.key.width);
-                    render_h = render_h.min(rt.key.height);
-                    let h = rt_handles[i].ok_or_else(finished_err)?;
-                    let entry = self
-                        .resident_surfaces
-                        .get_mut_by_handle(h)
-                        .ok_or_else(finished_err)?;
-                    let view = entry.get_or_create_view(
-                        &dev,
-                        (
-                            rt.vk_format,
-                            vk::ImageAspectFlags::COLOR,
-                            IDENTITY_SWIZZLE,
-                            vk::ImageViewType::TYPE_2D,
-                        ),
-                    )?;
-                    let rt_layout = if self.use_general_resident_layout {
-                        Lay::GENERAL
-                    } else {
-                        Lay::COLOR_ATTACHMENT_OPTIMAL
-                    };
-                    if entry.current_layout != rt_layout {
-                        all_layouts_ready = false;
-                    }
-                    if color_att_count < MAX_COLOR_ATTACHMENTS {
-                        color_view_keys[color_att_count] = (view, rt_layout, true);
-                        color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
-                            .image_view(view)
-                            .image_layout(rt_layout)
-                            .load_op(vk::AttachmentLoadOp::LOAD)
-                            .store_op(vk::AttachmentStoreOp::STORE);
-                        color_att_count += 1;
-                    }
-                }
-
-                if req.rts.is_empty() {
-                    // A depth-only draw: the pipeline still declares one color target, so bind the
-                    // session's own, which the draw masks out.
-                    let t = self.targets.first().ok_or_else(finished_err)?;
-                    if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
-                        all_layouts_ready = false;
-                    }
-                    color_view_keys[0] = (t.view, Lay::COLOR_ATTACHMENT_OPTIMAL, false);
-                    color_atts[0] = vk::RenderingAttachmentInfo::default()
-                        .image_view(t.view)
-                        .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
-                        .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                        .store_op(vk::AttachmentStoreOp::DONT_CARE);
-                    color_att_count = 1;
-                }
-
-                let mut zeta_barrier_info: Option<(vk::ImageAspectFlags, bool, Lay)> = None;
-                let (depth_att_storage, stencil_att_storage, depth_view_key, stencil_view_key) =
-                    if let Some(z) = req.zeta {
-                        render_w = render_w.min(z.key.width);
-                        render_h = render_h.min(z.key.height);
-                        let h = zeta_handle.ok_or_else(finished_err)?;
+                    let mut color_atts =
+                        [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+                    let mut color_view_keys =
+                        [(vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
+                            MAX_COLOR_ATTACHMENTS];
+                    let mut color_att_count = 0usize;
+                    let mut render_w = u32::MAX;
+                    let mut render_h = u32::MAX;
+                    let mut all_layouts_ready = true;
+                    for (i, opt_rt) in req.rts.iter().enumerate() {
+                        let Some(rt) = opt_rt else {
+                            if color_att_count < MAX_COLOR_ATTACHMENTS {
+                                color_view_keys[color_att_count] =
+                                    (vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
+                                color_atts[color_att_count] =
+                                    vk::RenderingAttachmentInfo::default()
+                                        .image_view(vk::ImageView::null());
+                                color_att_count += 1;
+                            }
+                            continue;
+                        };
+                        render_w = render_w.min(rt.key.width);
+                        render_h = render_h.min(rt.key.height);
+                        let h = rt_handles[i].ok_or_else(finished_err)?;
                         let entry = self
                             .resident_surfaces
                             .get_mut_by_handle(h)
                             .ok_or_else(finished_err)?;
-                        let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
-                            vk::ImageAspectFlags::DEPTH
-                        } else {
-                            vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
-                        };
                         let view = entry.get_or_create_view(
                             &dev,
                             (
-                                entry.base_format,
-                                aspect,
+                                rt.vk_format,
+                                vk::ImageAspectFlags::COLOR,
                                 IDENTITY_SWIZZLE,
                                 vk::ImageViewType::TYPE_2D,
                             ),
                         )?;
-                        let zeta_writes = req.desc.depth_state.write_enable
-                            || (req.desc.stencil_state.enable
-                                && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
-                                    || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
-                        let zeta_read_only = !zeta_writes;
-                        let zeta_layout = if self.use_general_resident_layout {
+                        let rt_layout = if self.use_general_resident_layout {
                             Lay::GENERAL
-                        } else if zeta_read_only {
-                            Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                         } else {
-                            Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                            Lay::COLOR_ATTACHMENT_OPTIMAL
                         };
-                        let zeta_store_op = if zeta_read_only {
-                            vk::AttachmentStoreOp::NONE
-                        } else {
-                            vk::AttachmentStoreOp::STORE
-                        };
-                        if entry.current_layout != zeta_layout {
+                        if entry.current_layout != rt_layout {
                             all_layouts_ready = false;
                         }
-                        zeta_barrier_info = Some((aspect, zeta_read_only, zeta_layout));
-                        let d_att = Some(
-                            vk::RenderingAttachmentInfo::default()
+                        if color_att_count < MAX_COLOR_ATTACHMENTS {
+                            color_view_keys[color_att_count] = (view, rt_layout, true);
+                            color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
-                                .image_layout(zeta_layout)
+                                .image_layout(rt_layout)
                                 .load_op(vk::AttachmentLoadOp::LOAD)
-                                .store_op(zeta_store_op),
-                        );
-                        let s_att = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
-                            Some(
+                                .store_op(vk::AttachmentStoreOp::STORE);
+                            color_att_count += 1;
+                        }
+                    }
+
+                    if req.rts.is_empty() {
+                        // A depth-only draw: the pipeline still declares one color target, so bind the
+                        // session's own, which the draw masks out.
+                        let t = self.targets.first().ok_or_else(finished_err)?;
+                        if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
+                            all_layouts_ready = false;
+                        }
+                        color_view_keys[0] = (t.view, Lay::COLOR_ATTACHMENT_OPTIMAL, false);
+                        color_atts[0] = vk::RenderingAttachmentInfo::default()
+                            .image_view(t.view)
+                            .image_layout(Lay::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                            .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                        color_att_count = 1;
+                    }
+
+                    let mut zeta_barrier_info: Option<(vk::ImageAspectFlags, bool, Lay)> = None;
+                    let (depth_att_storage, stencil_att_storage, depth_view_key, stencil_view_key) =
+                        if let Some(z) = req.zeta {
+                            render_w = render_w.min(z.key.width);
+                            render_h = render_h.min(z.key.height);
+                            let h = zeta_handle.ok_or_else(finished_err)?;
+                            let entry = self
+                                .resident_surfaces
+                                .get_mut_by_handle(h)
+                                .ok_or_else(finished_err)?;
+                            let aspect = if entry.base_format == vk::Format::D32_SFLOAT {
+                                vk::ImageAspectFlags::DEPTH
+                            } else {
+                                vk::ImageAspectFlags::DEPTH.bitor(vk::ImageAspectFlags::STENCIL)
+                            };
+                            let view = entry.get_or_create_view(
+                                &dev,
+                                (
+                                    entry.base_format,
+                                    aspect,
+                                    IDENTITY_SWIZZLE,
+                                    vk::ImageViewType::TYPE_2D,
+                                ),
+                            )?;
+                            let zeta_writes = req.desc.depth_state.write_enable
+                                || (req.desc.stencil_state.enable
+                                    && ((req.desc.stencil_state.front.write_mask & 0xFF) != 0
+                                        || (req.desc.stencil_state.back.write_mask & 0xFF) != 0));
+                            let zeta_read_only = !zeta_writes;
+                            let zeta_layout = if self.use_general_resident_layout {
+                                Lay::GENERAL
+                            } else if zeta_read_only {
+                                Lay::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                            } else {
+                                Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                            };
+                            let zeta_store_op = if zeta_read_only {
+                                vk::AttachmentStoreOp::NONE
+                            } else {
+                                vk::AttachmentStoreOp::STORE
+                            };
+                            if entry.current_layout != zeta_layout {
+                                all_layouts_ready = false;
+                            }
+                            zeta_barrier_info = Some((aspect, zeta_read_only, zeta_layout));
+                            let d_att = Some(
                                 vk::RenderingAttachmentInfo::default()
                                     .image_view(view)
                                     .image_layout(zeta_layout)
                                     .load_op(vk::AttachmentLoadOp::LOAD)
                                     .store_op(zeta_store_op),
-                            )
-                        } else {
-                            None
-                        };
-                        let d_key = Some((view, zeta_layout, !zeta_read_only));
-                        let s_key = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
-                            Some((view, zeta_layout, !zeta_read_only))
-                        } else {
-                            None
-                        };
-                        (d_att, s_att, d_key, s_key)
-                    } else {
-                        let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
-                        if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
-                            all_layouts_ready = false;
-                        }
-                        let d_att = Some(
-                            vk::RenderingAttachmentInfo::default()
-                                .image_view(d.view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                                .store_op(vk::AttachmentStoreOp::DONT_CARE),
-                        );
-                        let s_att = Some(
-                            vk::RenderingAttachmentInfo::default()
-                                .image_view(d.view)
-                                .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                                .store_op(vk::AttachmentStoreOp::DONT_CARE),
-                        );
-                        let key = Some((d.view, Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false));
-                        (d_att, s_att, key, key)
-                    };
-
-                if render_w == u32::MAX || render_h == u32::MAX {
-                    let (fw, fh) = req.fallback_render_extent;
-                    render_w = fw.max(1);
-                    render_h = fh.max(1);
-                }
-                let area = vk::Rect2D::default().extent(vk::Extent2D {
-                    width: render_w,
-                    height: render_h,
-                });
-                let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
-                let desired_pass_key = ActiveRenderPassKey {
-                    render_area: area,
-                    rasterizer_discard,
-                    color_views: if rasterizer_discard {
-                        [(vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
-                            MAX_COLOR_ATTACHMENTS]
-                    } else {
-                        color_view_keys
-                    },
-                    color_view_count: if rasterizer_discard { 0 } else { color_att_count },
-                    depth_view: if rasterizer_discard {
-                        None
-                    } else {
-                        depth_view_key
-                    },
-                    stencil_view: if rasterizer_discard {
-                        None
-                    } else {
-                        stencil_view_key
-                    },
-                };
-                let reuse_pass = self.active_render_pass.as_ref() == Some(&desired_pass_key)
-                    && all_layouts_ready;
-                if !reuse_pass {
-                    self.end_active_render_pass(&dev, cb);
-                    let rt_layout = if self.use_general_resident_layout {
-                        Lay::GENERAL
-                    } else {
-                        Lay::COLOR_ATTACHMENT_OPTIMAL
-                    };
-                    for &h in rt_handles.iter().flatten() {
-                        let entry = self
-                            .resident_surfaces
-                            .get_mut_by_handle(h)
-                            .ok_or_else(finished_err)?;
-                        if !self.use_general_resident_layout || entry.current_layout != rt_layout {
-                            cmd_resident_surface_barrier(
-                                &dev,
-                                cb,
-                                entry.image,
-                                vk::ImageAspectFlags::COLOR,
-                                entry.current_layout,
-                                rt_layout,
                             );
-                            entry.current_layout = rt_layout;
-                        }
+                            let s_att = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                                Some(
+                                    vk::RenderingAttachmentInfo::default()
+                                        .image_view(view)
+                                        .image_layout(zeta_layout)
+                                        .load_op(vk::AttachmentLoadOp::LOAD)
+                                        .store_op(zeta_store_op),
+                                )
+                            } else {
+                                None
+                            };
+                            let d_key = Some((view, zeta_layout, !zeta_read_only));
+                            let s_key = if aspect.contains(vk::ImageAspectFlags::STENCIL) {
+                                Some((view, zeta_layout, !zeta_read_only))
+                            } else {
+                                None
+                            };
+                            (d_att, s_att, d_key, s_key)
+                        } else {
+                            let d = self.depth_target.as_ref().ok_or_else(finished_err)?;
+                            if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                                all_layouts_ready = false;
+                            }
+                            let d_att = Some(
+                                vk::RenderingAttachmentInfo::default()
+                                    .image_view(d.view)
+                                    .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                                    .store_op(vk::AttachmentStoreOp::DONT_CARE),
+                            );
+                            let s_att = Some(
+                                vk::RenderingAttachmentInfo::default()
+                                    .image_view(d.view)
+                                    .image_layout(Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                                    .store_op(vk::AttachmentStoreOp::DONT_CARE),
+                            );
+                            let key = Some((d.view, Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, false));
+                            (d_att, s_att, key, key)
+                        };
+
+                    if render_w == u32::MAX || render_h == u32::MAX {
+                        let (fw, fh) = req.fallback_render_extent;
+                        render_w = fw.max(1);
+                        render_h = fh.max(1);
                     }
-                    if req.rts.is_empty() {
-                        let t = self.targets.first_mut().ok_or_else(finished_err)?;
-                        if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
-                            cmd_image_barrier(
-                                &dev,
-                                cb,
-                                t.image,
-                                t.layout,
-                                Lay::COLOR_ATTACHMENT_OPTIMAL,
-                            )?;
-                            t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
-                        }
-                    }
-                    if let Some(h) = zeta_handle {
-                        if let Some((aspect, zeta_read_only, zeta_layout)) = zeta_barrier_info {
+                    let area = vk::Rect2D::default().extent(vk::Extent2D {
+                        width: render_w,
+                        height: render_h,
+                    });
+                    let rasterizer_discard = req.desc.rasterizer_state.rasterizer_discard_enable;
+                    let desired_pass_key = ActiveRenderPassKey {
+                        render_area: area,
+                        rasterizer_discard,
+                        color_views: if rasterizer_discard {
+                            [(vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
+                                MAX_COLOR_ATTACHMENTS]
+                        } else {
+                            color_view_keys
+                        },
+                        color_view_count: if rasterizer_discard {
+                            0
+                        } else {
+                            color_att_count
+                        },
+                        depth_view: if rasterizer_discard {
+                            None
+                        } else {
+                            depth_view_key
+                        },
+                        stencil_view: if rasterizer_discard {
+                            None
+                        } else {
+                            stencil_view_key
+                        },
+                    };
+                    let reuse_pass = self.active_render_pass.as_ref() == Some(&desired_pass_key)
+                        && all_layouts_ready;
+                    if !reuse_pass {
+                        self.end_active_render_pass(&dev, cb);
+                        let rt_layout = if self.use_general_resident_layout {
+                            Lay::GENERAL
+                        } else {
+                            Lay::COLOR_ATTACHMENT_OPTIMAL
+                        };
+                        for &h in rt_handles.iter().flatten() {
                             let entry = self
                                 .resident_surfaces
                                 .get_mut_by_handle(h)
                                 .ok_or_else(finished_err)?;
-                            if (!self.use_general_resident_layout && !zeta_read_only)
-                                || entry.current_layout != zeta_layout
+                            if !self.use_general_resident_layout
+                                || entry.current_layout != rt_layout
                             {
                                 cmd_resident_surface_barrier(
                                     &dev,
                                     cb,
                                     entry.image,
-                                    aspect,
+                                    vk::ImageAspectFlags::COLOR,
                                     entry.current_layout,
-                                    zeta_layout,
+                                    rt_layout,
                                 );
-                                entry.current_layout = zeta_layout;
+                                entry.current_layout = rt_layout;
                             }
                         }
-                    } else {
-                        let d = self.depth_target.as_mut().ok_or_else(finished_err)?;
-                        if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
-                            cmd_depth_barrier_to_attachment(&dev, cb, d.image, d.layout);
-                            d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                        if req.rts.is_empty() {
+                            let t = self.targets.first_mut().ok_or_else(finished_err)?;
+                            if t.layout != Lay::COLOR_ATTACHMENT_OPTIMAL {
+                                cmd_image_barrier(
+                                    &dev,
+                                    cb,
+                                    t.image,
+                                    t.layout,
+                                    Lay::COLOR_ATTACHMENT_OPTIMAL,
+                                )?;
+                                t.layout = Lay::COLOR_ATTACHMENT_OPTIMAL;
+                            }
                         }
+                        if let Some(h) = zeta_handle {
+                            if let Some((aspect, zeta_read_only, zeta_layout)) = zeta_barrier_info {
+                                let entry = self
+                                    .resident_surfaces
+                                    .get_mut_by_handle(h)
+                                    .ok_or_else(finished_err)?;
+                                if (!self.use_general_resident_layout && !zeta_read_only)
+                                    || entry.current_layout != zeta_layout
+                                {
+                                    cmd_resident_surface_barrier(
+                                        &dev,
+                                        cb,
+                                        entry.image,
+                                        aspect,
+                                        entry.current_layout,
+                                        zeta_layout,
+                                    );
+                                    entry.current_layout = zeta_layout;
+                                }
+                            }
+                        } else {
+                            let d = self.depth_target.as_mut().ok_or_else(finished_err)?;
+                            if d.layout != Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL {
+                                cmd_depth_barrier_to_attachment(&dev, cb, d.image, d.layout);
+                                d.layout = Lay::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                            }
+                        }
+                        let info = if rasterizer_discard {
+                            vk::RenderingInfo::default()
+                                .render_area(area)
+                                .layer_count(1)
+                        } else {
+                            let mut ri = vk::RenderingInfo::default()
+                                .render_area(area)
+                                .layer_count(1)
+                                .color_attachments(&color_atts[..color_att_count]);
+                            if let Some(ref d_att) = depth_att_storage {
+                                ri = ri.depth_attachment(d_att);
+                            }
+                            if let Some(ref s_att) = stencil_att_storage {
+                                ri = ri.stencil_attachment(s_att);
+                            }
+                            ri
+                        };
+                        // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
+                        unsafe { dev.cmd_begin_rendering(cb, &info) };
+                        self.active_render_pass = Some(desired_pass_key);
+                        self.active_pass_fast = fast_pass_key;
+                        self.gpu_prof_pass_begins = self.gpu_prof_pass_begins.saturating_add(1);
+                    } else {
+                        self.active_pass_fast = fast_pass_key;
+                        self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
                     }
-                    let info = if rasterizer_discard {
-                        vk::RenderingInfo::default()
-                            .render_area(area)
-                            .layer_count(1)
-                    } else {
-                        let mut ri = vk::RenderingInfo::default()
-                            .render_area(area)
-                            .layer_count(1)
-                            .color_attachments(&color_atts[..color_att_count]);
-                        if let Some(ref d_att) = depth_att_storage {
-                            ri = ri.depth_attachment(d_att);
-                        }
-                        if let Some(ref s_att) = stencil_att_storage {
-                            ri = ri.stencil_attachment(s_att);
-                        }
-                        ri
-                    };
-                    // SAFETY: `dev` has `dynamicRendering` enabled and all attachment views are in attachment-optimal layout.
-                    unsafe { dev.cmd_begin_rendering(cb, &info) };
-                    self.active_render_pass = Some(desired_pass_key);
-                    self.active_pass_fast = fast_pass_key;
-                    self.gpu_prof_pass_begins = self.gpu_prof_pass_begins.saturating_add(1);
-                } else {
-                    self.active_pass_fast = fast_pass_key;
-                    self.gpu_prof_pass_reuses = self.gpu_prof_pass_reuses.saturating_add(1);
-                }
                 }
 
                 if self.bound_graphics_pipeline != p.pipeline {
@@ -19061,7 +19108,10 @@ impl Maxwell3dVkSession {
                 {
                     let want = (p.pipeline_layout, heap.set);
                     if self.bound_heap_set != want {
-                        if self.bound_set0.is_some_and(|(pl, _)| pl != p.pipeline_layout) {
+                        if self
+                            .bound_set0
+                            .is_some_and(|(pl, _)| pl != p.pipeline_layout)
+                        {
                             self.bound_set0 = None;
                         }
                         bind_bindless_heap(&dev, cb, p, Some(heap));
@@ -19668,9 +19718,7 @@ impl Maxwell3dVkSession {
                 return Ok(());
             }
 
-            if is_depth_to_r32_direct_copy
-                && let Some(scratch_buf) = depth_to_r32_buf
-            {
+            if is_depth_to_r32_direct_copy && let Some(scratch_buf) = depth_to_r32_buf {
                 let src_aspect_all = if src_format == vk::Format::D32_SFLOAT {
                     vk::ImageAspectFlags::DEPTH
                 } else {
@@ -20152,13 +20200,9 @@ impl Maxwell3dVkSession {
             base_format,
         );
         let extent_mismatch = self.mip_chain_cache.get(&cache_key).is_some_and(|c| {
-            c.fb.width != *mip0_w
-                || c.fb.height != *mip0_h
-                || c.mip_sources.len() != slices.len()
+            c.fb.width != *mip0_w || c.fb.height != *mip0_h || c.mip_sources.len() != slices.len()
         });
-        if extent_mismatch
-            && let Some(old) = self.mip_chain_cache.remove(&cache_key)
-        {
+        if extent_mismatch && let Some(old) = self.mip_chain_cache.remove(&cache_key) {
             transient.pooled_feedback_images.push(old.fb);
         }
         if !self.mip_chain_cache.contains_key(&cache_key) {
@@ -20171,7 +20215,9 @@ impl Maxwell3dVkSession {
                     .filter(|(_, v)| {
                         v.last_used != fb_seq
                             && !heap_ref.is_some_and(|h| {
-                                v.fb.views.values().any(|&view| h.any_slot_contains_view(view))
+                                v.fb.views
+                                    .values()
+                                    .any(|&view| h.any_slot_contains_view(view))
                             })
                     })
                     .min_by_key(|(_, v)| v.last_used)
@@ -20388,7 +20434,11 @@ impl Maxwell3dVkSession {
                     req.uses_bindless_heap,
                     self.vk_pipeline_cache,
                 )?;
-                let out = (created.set_layout, created.pipeline_layout, created.pipeline);
+                let out = (
+                    created.set_layout,
+                    created.pipeline_layout,
+                    created.pipeline,
+                );
                 self.compute_state.pipelines.insert(pipe_key, created);
                 out
             };
@@ -20551,9 +20601,7 @@ impl Maxwell3dVkSession {
                     &mut cp_mip_chain_copies,
                 )?;
                 resident_static_sampled_views.push((tex.binding, view, sampler));
-            } else if tex.resident_surface.is_none()
-                && (tex.content_id != 0 || tex.metadata_only)
-            {
+            } else if tex.resident_surface.is_none() && (tex.content_id != 0 || tex.metadata_only) {
                 let sampler = resident_sampled_samplers
                     .get(tex_idx)
                     .and_then(|s| *s)
@@ -20772,8 +20820,7 @@ impl Maxwell3dVkSession {
                         ssbo_descs.push((*binding, vk_buf, *buf_offset, size));
                         if *writable {
                             let dirty_start = buf_offset.saturating_add(*sub_offset as u64);
-                            let clamped_dirty =
-                                (*dirty_len).min(len.saturating_sub(*sub_offset));
+                            let clamped_dirty = (*dirty_len).min(len.saturating_sub(*sub_offset));
                             if clamped_dirty > 0 {
                                 resident_writable_ssbos.push((
                                     *binding,
@@ -20787,8 +20834,10 @@ impl Maxwell3dVkSession {
                     ResidentComputeSsboSlice::Inline(data) => {
                         let size = u64::try_from(data.len().max(4)).unwrap_or(4);
                         let buf = if *writable {
-                            match take_pooled_buffer(&mut self.compute_state.ssbo_readback_pool, size)
-                            {
+                            match take_pooled_buffer(
+                                &mut self.compute_state.ssbo_readback_pool,
+                                size,
+                            ) {
                                 Some(b) => b,
                                 None => VkBufferEntry::create_readback(
                                     ctx,
@@ -20797,7 +20846,8 @@ impl Maxwell3dVkSession {
                                 )?,
                             }
                         } else {
-                            match take_pooled_buffer(&mut self.compute_state.ssbo_upload_pool, size) {
+                            match take_pooled_buffer(&mut self.compute_state.ssbo_upload_pool, size)
+                            {
                                 Some(b) => b,
                                 None => VkBufferEntry::create(
                                     ctx,
@@ -20921,7 +20971,9 @@ impl Maxwell3dVkSession {
                 if let Some(ref surface_key) = img.resident_surface {
                     let view_type = match img.target {
                         viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
-                        viberden_shader::TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
+                        viberden_shader::TexTarget::ColorArray2D => {
+                            vk::ImageViewType::TYPE_2D_ARRAY
+                        }
                         _ => vk::ImageViewType::TYPE_2D,
                     };
                     let entry = self
@@ -20997,7 +21049,9 @@ impl Maxwell3dVkSession {
                         .ok_or_else(finished_err)?;
                     let view_type = match tex.target {
                         viberden_shader::TexTarget::Color3D => vk::ImageViewType::TYPE_3D,
-                        viberden_shader::TexTarget::ColorArray2D => vk::ImageViewType::TYPE_2D_ARRAY,
+                        viberden_shader::TexTarget::ColorArray2D => {
+                            vk::ImageViewType::TYPE_2D_ARRAY
+                        }
                         _ => vk::ImageViewType::TYPE_2D,
                     };
                     let entry = self
@@ -21417,12 +21471,14 @@ impl Maxwell3dVkSession {
                         .bitor(Acc::TRANSFER_WRITE),
                 );
             }
-            let has_writable_res_ssbo = req.ssbos.iter().any(|(_, s, w)| {
-                *w && matches!(s, ResidentComputeSsboSlice::Resident { .. })
-            }) || req
-                .shared_ssbos
+            let has_writable_res_ssbo = req
+                .ssbos
                 .iter()
-                .any(|g| g.writable && g.resident.is_some());
+                .any(|(_, s, w)| *w && matches!(s, ResidentComputeSsboSlice::Resident { .. }))
+                || req
+                    .shared_ssbos
+                    .iter()
+                    .any(|g| g.writable && g.resident.is_some());
             if self.gfx_read_ssbo_as_geom && has_writable_res_ssbo {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (_, dev) = dev_handles(ctx)?;
@@ -21773,9 +21829,11 @@ impl Maxwell3dVkSession {
             for (img, final_layout, final_access) in inline_storage_imgs
                 .iter()
                 .map(|i| (i, Lay::GENERAL, SHADER_READ_WRITE_ACCESS))
-                .chain(inline_sampled_imgs.iter().map(|i| {
-                    (i, Lay::SHADER_READ_ONLY_OPTIMAL, Acc::SHADER_READ)
-                }))
+                .chain(
+                    inline_sampled_imgs
+                        .iter()
+                        .map(|i| (i, Lay::SHADER_READ_ONLY_OPTIMAL, Acc::SHADER_READ)),
+                )
             {
                 if img.metadata_only {
                     cmd_image_layout_barrier(
@@ -21916,9 +21974,7 @@ impl Maxwell3dVkSession {
             static GPU_PROF_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let sub_now = self.perf.vk_submits.load(Ordering::Relaxed);
             let prof_q: Option<u32> = if *GPU_PROF_ON
-                .get_or_init(|| {
-                    std::env::var("VIBERDEN_GPU_PROFILE").is_ok_and(|v| v != "cb")
-                })
+                .get_or_init(|| std::env::var("VIBERDEN_GPU_PROFILE").is_ok_and(|v| v != "cb"))
                 && (1080..1084).contains(&sub_now)
                 && self.gpu_prof_next + 2 <= 2048
             {
@@ -21931,9 +21987,8 @@ impl Maxwell3dVkSession {
                         self.gpu_prof_pool = qp;
                         let (h, _) = dev_handles(ctx)?;
                         // SAFETY: `h.instance` and `h.physical_device` are live.
-                        let props = unsafe {
-                            h.instance.get_physical_device_properties(h.physical_device)
-                        };
+                        let props =
+                            unsafe { h.instance.get_physical_device_properties(h.physical_device) };
                         self.gpu_prof_period_ns = f64::from(props.limits.timestamp_period);
                     }
                 }
@@ -21953,14 +22008,19 @@ impl Maxwell3dVkSession {
                     let simg_info = if let Some(im) = inline_storage_imgs.first() {
                         format!(
                             "inline_simg={}x{}x{}x{} bytes={} wr={}",
-                            im.width, im.height, im.depth, im.array_layers, im.byte_len, im.writable
+                            im.width,
+                            im.height,
+                            im.depth,
+                            im.array_layers,
+                            im.byte_len,
+                            im.writable
                         )
                     } else {
                         String::new()
                     };
-                    let rsimg_key0 = resident_storage_views
-                        .first()
-                        .map_or(0u64, |(_, k, _, _)| k.phys_ranges.first().map_or(0, |&(p, _)| p));
+                    let rsimg_key0 = resident_storage_views.first().map_or(0u64, |(_, k, _, _)| {
+                        k.phys_ranges.first().map_or(0, |&(p, _)| p)
+                    });
                     self.gpu_prof_entries.push((
                         q,
                         format!(
@@ -22119,9 +22179,7 @@ impl Maxwell3dVkSession {
             let mut any_newly_dirty = false;
             let mut newly_dirty_surfaces = Vec::new();
             for (_, surface_key, _, writable) in &resident_storage_views {
-                if *writable
-                    && let Some(entry) = self.resident_surfaces.get_mut(surface_key)
-                {
+                if *writable && let Some(entry) = self.resident_surfaces.get_mut(surface_key) {
                     let newly = !entry.dirty_on_gpu;
                     entry.dirty_on_gpu = true;
                     entry.producer_gen = entry.producer_gen.saturating_add(1);
@@ -22247,9 +22305,7 @@ impl Maxwell3dVkSession {
         if output_res.is_ok() {
             let mut any_newly_dirty = false;
             for (_, surface_key, _, writable) in &resident_storage_views {
-                if *writable
-                    && let Some(entry) = self.resident_surfaces.get_mut(surface_key)
-                {
+                if *writable && let Some(entry) = self.resident_surfaces.get_mut(surface_key) {
                     let newly = !entry.dirty_on_gpu;
                     entry.dirty_on_gpu = true;
                     entry.producer_gen = entry.producer_gen.saturating_add(1);
@@ -22391,14 +22447,7 @@ impl Maxwell3dVkSession {
                 } else {
                     Lay::TRANSFER_SRC_OPTIMAL
                 };
-                cmd_resident_surface_barrier(
-                    dev,
-                    cb,
-                    image,
-                    aspect,
-                    old_layout,
-                    read_src_layout,
-                );
+                cmd_resident_surface_barrier(dev, cb, image, aspect, old_layout, read_src_layout);
                 let d_copy = [vk::BufferImageCopy::default()
                     .image_subresource(DEPTH_LAYERS)
                     .image_extent(vk::Extent3D {
@@ -22544,13 +22593,7 @@ impl Maxwell3dVkSession {
                     })];
                 // SAFETY: `image` is in `read_src_layout` (`GENERAL` or `TRANSFER_SRC_OPTIMAL`) and `staging` fits `rb_u64`.
                 unsafe {
-                    dev.cmd_copy_image_to_buffer(
-                        cb,
-                        image,
-                        read_src_layout,
-                        staging.buffer,
-                        &copy,
-                    );
+                    dev.cmd_copy_image_to_buffer(cb, image, read_src_layout, staging.buffer, &copy);
                 }
                 let post_bar = [make_readback_host_barrier(staging.buffer, rb_u64)];
                 // SAFETY: Makes transfer write visible to host read.
@@ -22601,12 +22644,15 @@ impl Maxwell3dVkSession {
         // for the exact current `write_gen`, wait only for that copy's fence (no batch flush or
         // `wait_all_in_flight_batches`).
         let all_covered_by_eager = jobs.iter().all(|&(cid, ..)| {
-            self.resident_ssbos.eager_readbacks.get(&cid).is_some_and(|e| {
-                self.resident_ssbos
-                    .buffers
-                    .get(&cid)
-                    .is_some_and(|b| b.shadow.is_some() && e.write_gen == b.write_gen)
-            })
+            self.resident_ssbos
+                .eager_readbacks
+                .get(&cid)
+                .is_some_and(|e| {
+                    self.resident_ssbos
+                        .buffers
+                        .get(&cid)
+                        .is_some_and(|b| b.shadow.is_some() && e.write_gen == b.write_gen)
+                })
         });
         if all_covered_by_eager {
             let mut taken: Vec<(u64, PendingEagerSsboReadback)> = Vec::with_capacity(jobs.len());
@@ -22621,8 +22667,8 @@ impl Maxwell3dVkSession {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
                 let (h, dev) = dev_handles(ctx)?;
                 // SAFETY: `h.timeline_semaphore` is live for the lifetime of `ctx`.
-                let completed = unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }
-                    .unwrap_or(0);
+                let completed =
+                    unsafe { dev.get_semaphore_counter_value(h.timeline_semaphore) }.unwrap_or(0);
                 if completed < max_fence {
                     let t0 = Instant::now();
                     wait_timeline_semaphore_raw(

@@ -14,10 +14,9 @@ use viberden_types::GpuVAddr;
 
 use super::{
     EngineMethodDispatch, GpuExecError, GpuExecLimits, GpuMemoryBus, I2mUploadOp,
-    MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod,
-    MmeRegisterFile, RegisterBank, TURING_MME_MACRO_COUNT, TuringMmeInterpreter,
-    TuringMmeProgramSnapshot, TuringMmeSharedContext,
-    engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
+    MAX_GPU_VA_40_EXCLUSIVE, MaxwellFrontError, MaxwellI2mState, MmeEmittedMethod, MmeRegisterFile,
+    RegisterBank, TURING_MME_MACRO_COUNT, TuringMmeInterpreter, TuringMmeProgramSnapshot,
+    TuringMmeSharedContext, engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec::execute_i2m_upload_on_bus,
 };
 
@@ -79,8 +78,7 @@ pub mod maxwell_compute_reg {
     pub const LOAD_INLINE_QMD_DATA_FIRST: u16 =
         super::ampere_compute_reg::LOAD_INLINE_QMD_DATA_FIRST;
     /// Ampere Compute final inline QMD word (`0x041C / 4`).
-    pub const LOAD_INLINE_QMD_DATA_LAST: u16 =
-        super::ampere_compute_reg::LOAD_INLINE_QMD_DATA_LAST;
+    pub const LOAD_INLINE_QMD_DATA_LAST: u16 = super::ampere_compute_reg::LOAD_INLINE_QMD_DATA_LAST;
     /// First Ampere Compute MME64 macro trigger/argument method (`0x0E00`).
     pub const MACRO_REGISTERS_START: u16 = super::ampere_compute_reg::MACRO_REGISTERS_START;
     /// `SET_SHADER_LOCAL_MEMORY_NON_THROTTLED_A` (`0x02E4 / 4`).
@@ -1421,8 +1419,7 @@ impl MaxwellComputeEngine {
             let [b0, b1, b2, b3, _, _, _, _] = address.wrapping_shr(8).to_le_bytes();
             let temp_ad = u32::from_le_bytes([b0, b1, b2, b3]);
             self.write_ampere_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS, temp_ad)?;
-            let res =
-                self.execute_ampere_pcas_signal(3, Some((address, &inline_words)), bus, sink);
+            let res = self.execute_ampere_pcas_signal(3, Some((address, &inline_words)), bus, sink);
             let _ = self.write_ampere_reg(maxwell_compute_reg::LAUNCH_DESC_ADDRESS, prev_ad);
             return res;
         }
@@ -1437,9 +1434,10 @@ impl MaxwellComputeEngine {
         sink: &mut dyn KeplerComputeSink,
     ) -> Result<bool, GpuExecError> {
         let qmd_va = self.launch_desc_address()?;
-        let mut sched = self.qmd_scheduler.lock().map_err(|_| {
-            GpuExecError::InvalidSurface("QMD v3.0 scheduler lock poisoned")
-        })?;
+        let mut sched = self
+            .qmd_scheduler
+            .lock()
+            .map_err(|_| GpuExecError::InvalidSurface("QMD v3.0 scheduler lock poisoned"))?;
 
         let mut ctx = (bus, sink, None::<GpuExecError>);
         let mut bad_qmd: Option<(u64, u32, u32, u32)> = None;
@@ -2267,10 +2265,8 @@ mod tests {
                 let base = QMD3_RELEASE_WORDS[slot_idx];
                 w[base] = u32::try_from(va & 0xFFFF_FFFF).unwrap();
                 let hi = u32::try_from((va >> 32) & 0xFF).unwrap();
-                w[base + 1] = hi
-                    | (1_u32 << 23)
-                    | (1_u32 << 30)
-                    | if is_add { 1_u32 << 26 } else { 0 };
+                w[base + 1] =
+                    hi | (1_u32 << 23) | (1_u32 << 30) | if is_add { 1_u32 << 26 } else { 0 };
                 w[base + 2] = payload;
             };
 
@@ -2322,7 +2318,10 @@ mod tests {
         let mut chained_qmd = make_test_qmd3(prog_va, [0, 0, 0], 0);
         set_release_slot(&mut chained_qmd, 0, sem_chain_va, 0xCC03, false);
 
-        for (va, words) in [(primary_qmd_va, &primary_qmd), (chained_qmd_va, &chained_qmd)] {
+        for (va, words) in [
+            (primary_qmd_va, &primary_qmd),
+            (chained_qmd_va, &chained_qmd),
+        ] {
             let mut raw = [0_u8; QMD_BYTE_SIZE];
             for (i, &w) in words.iter().enumerate() {
                 raw[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
@@ -2392,9 +2391,8 @@ mod tests {
     #[test]
     fn ampere_compute_inline_qmd_and_shared_tsg_mme64() {
         use crate::maxwell::{
-            LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER,
-            LOAD_MME_START_ADDRESS_RAM, LOAD_MME_START_ADDRESS_RAM_POINTER,
-            TuringMmeSharedContext,
+            LOAD_MME_INSTRUCTION_RAM, LOAD_MME_INSTRUCTION_RAM_POINTER, LOAD_MME_START_ADDRESS_RAM,
+            LOAD_MME_START_ADDRESS_RAM_POINTER, TuringMmeSharedContext,
         };
 
         let base_va = 0x0001_0000_u64;
@@ -2439,7 +2437,10 @@ mod tests {
         assert!(inline_launched);
         assert_eq!(sink.snaps.len(), 1);
         assert!(sink.snaps[0].is_ampere_shader);
-        assert_eq!(sink.snaps[0].launch_desc_address, GpuVAddr::new(inline_qmd_va));
+        assert_eq!(
+            sink.snaps[0].launch_desc_address,
+            GpuVAddr::new(inline_qmd_va)
+        );
         assert_eq!(sink.snaps[0].qmd.cta_raster_dim, [5, 1, 1]);
 
         // 2. Turing MME64 macro dispatch on 0xC7C0 sharing program RAM uploaded to shared TSG context!

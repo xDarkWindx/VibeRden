@@ -10,11 +10,10 @@ use crate::backend::spirv::ops::{
     IMAGE_OPERAND_OFFSET, IMAGE_OPERAND_SAMPLE, OP_ACCESS_CHAIN, OP_BITCAST, OP_BITWISE_AND,
     OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_COMPOSITE_CONSTRUCT, OP_COMPOSITE_EXTRACT,
     OP_CONVERT_S_TO_F, OP_CONVERT_U_TO_F, OP_DECORATE, OP_DEMOTE_TO_HELPER_INVOCATION, OP_EXT_INST,
-    OP_FADD, OP_FDIV,
-    OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN, OP_FORD_GREATER_THAN_EQUAL,
-    OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL, OP_IADD, OP_IEQUAL, OP_IMAGE,
-    OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER, OP_IMAGE_QUERY_LEVELS,
-    OP_IMAGE_QUERY_LOD, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
+    OP_FADD, OP_FDIV, OP_FMUL, OP_FNEGATE, OP_FORD_EQUAL, OP_FORD_GREATER_THAN,
+    OP_FORD_GREATER_THAN_EQUAL, OP_FORD_LESS_THAN, OP_FORD_LESS_THAN_EQUAL, OP_FORD_NOT_EQUAL,
+    OP_IADD, OP_IEQUAL, OP_IMAGE, OP_IMAGE_DREF_GATHER, OP_IMAGE_FETCH, OP_IMAGE_GATHER,
+    OP_IMAGE_QUERY_LEVELS, OP_IMAGE_QUERY_LOD, OP_IMAGE_QUERY_SIZE, OP_IMAGE_QUERY_SIZE_LOD,
     OP_IMAGE_SAMPLE_DREF_EXPLICIT_LOD, OP_IMAGE_SAMPLE_DREF_IMPLICIT_LOD,
     OP_IMAGE_SAMPLE_EXPLICIT_LOD, OP_IMAGE_SAMPLE_IMPLICIT_LOD, OP_IS_HELPER_INVOCATION_EXT,
     OP_ISUB, OP_KILL, OP_LABEL, OP_LOAD, OP_LOGICAL_AND, OP_LOGICAL_NOT, OP_LOOP_MERGE, OP_RETURN,
@@ -448,13 +447,14 @@ pub(super) fn emit_terminator_inst(
                     word_offset: 0,
                     reason: "missing loop merge label",
                 })?;
-            let cl = block_labels
-                .get(&continue_block)
-                .copied()
-                .ok_or(ShaderError::InvalidSpirv {
-                    word_offset: 0,
-                    reason: "missing loop continue label",
-                })?;
+            let cl =
+                block_labels
+                    .get(&continue_block)
+                    .copied()
+                    .ok_or(ShaderError::InvalidSpirv {
+                        word_offset: 0,
+                        reason: "missing loop continue label",
+                    })?;
             push_op(&mut b.body, OP_LOOP_MERGE, &[ml, cl, 0]);
             push_op(&mut b.body, OP_BRANCH, &[bl]);
         }
@@ -963,7 +963,11 @@ fn emit_float_coord_vec(
                     let delta = b.alloc_id();
                     push_op(&mut b.body, OP_FDIV, &[b.ty_f32, delta, off_f, dim_f]);
                     let shifted = b.alloc_id();
-                    push_op(&mut b.body, OP_FADD, &[b.ty_f32, shifted, *coord_slot, delta]);
+                    push_op(
+                        &mut b.body,
+                        OP_FADD,
+                        &[b.ty_f32, shifted, *coord_slot, delta],
+                    );
                     *coord_slot = shifted;
                 }
             } else if is_unnorm {

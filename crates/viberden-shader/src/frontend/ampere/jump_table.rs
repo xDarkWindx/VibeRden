@@ -438,11 +438,15 @@ pub fn attach_jump_tables<E>(
     if !existing.is_empty() {
         return Ok(());
     }
-    let has_brx = raw_code.as_chunks::<AMPERE_INSN_BYTES>().0.iter().any(|chunk| {
-        let [b0, b1, ..] = *chunk;
-        let op12 = u32::from(u16::from_le_bytes([b0, b1]) & 0x0FFF);
-        matches!(op12, 0x949 | 0x958)
-    });
+    let has_brx = raw_code
+        .as_chunks::<AMPERE_INSN_BYTES>()
+        .0
+        .iter()
+        .any(|chunk| {
+            let [b0, b1, ..] = *chunk;
+            let op12 = u32::from(u16::from_le_bytes([b0, b1]) & 0x0FFF);
+            matches!(op12, 0x949 | 0x958)
+        });
     if !has_brx {
         return Ok(());
     }
@@ -520,9 +524,9 @@ pub(super) fn indirect_branches(
         rest = others;
         let mut targets = BTreeMap::new();
         for &entry in mine {
-            let target_off = table
-                .target(entry)
-                .ok_or_else(|| unsupported("Ampere BRX jump table entry is misaligned or out of range"))?;
+            let target_off = table.target(entry).ok_or_else(|| {
+                unsupported("Ampere BRX jump table entry is misaligned or out of range")
+            })?;
             let target_idx = usize::try_from(target_off / 16).unwrap_or(usize::MAX);
             if target_idx >= insns.len() {
                 return Err(unsupported(

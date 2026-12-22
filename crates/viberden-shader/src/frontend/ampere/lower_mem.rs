@@ -93,7 +93,16 @@ impl AmpereLowerCtx<'_> {
         } else {
             Some(self.read_u32(offset_reg))
         };
-        self.lower_cbuf_load_common(dst, dyn_idx, imm_off, bank, width, false, guard, insn.offset)
+        self.lower_cbuf_load_common(
+            dst,
+            dyn_idx,
+            imm_off,
+            bank,
+            width,
+            false,
+            guard,
+            insn.offset,
+        )
     }
 
     /// `ULDC` (`0xAB9` static / `0xABB` `UR`-indexed): constant buffer load into `UR` registers
@@ -156,8 +165,7 @@ impl AmpereLowerCtx<'_> {
         };
         if dst != zero_reg
             && word_count > 1
-            && (!dst.is_multiple_of(word_count)
-                || dst.saturating_add(word_count) > zero_reg)
+            && (!dst.is_multiple_of(word_count) || dst.saturating_add(word_count) > zero_reg)
         {
             return Err(ShaderError::UnsupportedFeature {
                 offset: insn_offset,
@@ -510,9 +518,7 @@ impl AmpereLowerCtx<'_> {
             }
             5 | 6 => {
                 let count: u8 = if mem_type == 5 { 2 } else { 4 };
-                if dst != REG_RZ
-                    && (!dst.is_multiple_of(count)
-                        || dst.checked_add(count).is_none())
+                if dst != REG_RZ && (!dst.is_multiple_of(count) || dst.checked_add(count).is_none())
                 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: insn.offset,
@@ -667,8 +673,7 @@ impl AmpereLowerCtx<'_> {
                 };
                 if data != REG_RZ
                     && count > 1
-                    && (!data.is_multiple_of(count)
-                        || data.checked_add(count).is_none())
+                    && (!data.is_multiple_of(count) || data.checked_add(count).is_none())
                 {
                     return Err(ShaderError::UnsupportedFeature {
                         offset: insn.offset,
@@ -1443,9 +1448,8 @@ impl AmpereLowerCtx<'_> {
 
         let global_imm12 = insn.bits(32, 12);
         let global_offset = ((global_imm12 << 20).cast_signed()) >> 20;
-        let shared_offset =
-            i32::from(u16::try_from(insn.bits(48, 16)).unwrap_or(0).cast_signed())
-                .saturating_mul(16);
+        let shared_offset = i32::from(u16::try_from(insn.bits(48, 16)).unwrap_or(0).cast_signed())
+            .saturating_mul(16);
 
         // Promoted form sets bit 72 + bit 66 and stores enable negate at bit 90;
         // descriptor form clears bit 72 and stores enable negate at bit 70.
@@ -1521,7 +1525,9 @@ impl AmpereLowerCtx<'_> {
                     zero
                 };
 
-                let s_delta = shared_offset.wrapping_add(delta.cast_signed()).cast_unsigned();
+                let s_delta = shared_offset
+                    .wrapping_add(delta.cast_signed())
+                    .cast_unsigned();
                 let s_byte = if s_delta == 0 {
                     shared_base
                 } else {

@@ -1404,9 +1404,7 @@ impl OwnedNvGpuAsView {
             return Some((usize::try_from(n).ok()?, true));
         }
         let idx = maps.partition_point(|&(base, _)| base < va);
-        let next = maps
-            .get(idx)
-            .map_or(end, |&(base, _)| base.min(end));
+        let next = maps.get(idx).map_or(end, |&(base, _)| base.min(end));
         Some((usize::try_from(next.checked_sub(va)?).ok()?, false))
     }
 
@@ -1598,7 +1596,10 @@ impl SyncpointNotify {
     pub fn bump_and_notify(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if self.waiters.load(Ordering::SeqCst) > 0 {
-            let _guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.cvar.notify_all();
         }
         if self.has_extra_wake.load(Ordering::Acquire) {
@@ -1625,7 +1626,10 @@ impl SyncpointNotify {
         if self.generation.load(Ordering::SeqCst) != seen_gen {
             return true;
         }
-        let lock_guard = self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock_guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.generation.load(Ordering::SeqCst) != seen_gen {
             return true;
         }
@@ -1796,7 +1800,12 @@ impl Host1xIovaSpace {
         (aligned > 0).then_some(aligned)
     }
 
-    fn free_range(free: &mut BTreeMap<u32, u32>, next_iova: &mut u32, mut start: u32, mut len: u32) {
+    fn free_range(
+        free: &mut BTreeMap<u32, u32>,
+        next_iova: &mut u32,
+        mut start: u32,
+        mut len: u32,
+    ) {
         if len == 0 {
             return;
         }
@@ -1820,7 +1829,11 @@ impl Host1xIovaSpace {
         }
     }
 
-    fn alloc_range(free: &mut BTreeMap<u32, u32>, next_iova: &mut u32, aligned: u32) -> Option<u32> {
+    fn alloc_range(
+        free: &mut BTreeMap<u32, u32>,
+        next_iova: &mut u32,
+        aligned: u32,
+    ) -> Option<u32> {
         if aligned == 0 {
             return None;
         }
@@ -1960,7 +1973,10 @@ struct Host1xRefCellMemory<'a> {
 }
 
 impl<'a> Host1xRefCellMemory<'a> {
-    fn new(hle_mem: &'a mut dyn GuestMemoryAccess, iova_map: &'a BTreeMap<u32, (u32, u64)>) -> Self {
+    fn new(
+        hle_mem: &'a mut dyn GuestMemoryAccess,
+        iova_map: &'a BTreeMap<u32, (u32, u64)>,
+    ) -> Self {
         Self {
             inner: std::cell::RefCell::new(Host1xGuestMemory { hle_mem, iova_map }),
         }
@@ -2072,14 +2088,7 @@ impl PendingMultimediaSubmit {
             } else {
                 None
             };
-            (
-                kind,
-                initial_method0,
-                sim_class,
-                all_ops,
-                iova_map,
-                engine,
-            )
+            (kind, initial_method0, sim_class, all_ops, iova_map, engine)
         };
 
         // When running with an async GPU puller (`gpu_threading=split`), drain any in-flight GPU
@@ -2180,7 +2189,8 @@ impl PendingMultimediaSubmit {
                     }
                     THI_METHOD_SET_METHOD0 => {
                         final_method0 = arg;
-                        if let Some(OpenDevice::HostMultimedia(mm)) = st.open_fds.get_mut(&self.fd) {
+                        if let Some(OpenDevice::HostMultimedia(mm)) = st.open_fds.get_mut(&self.fd)
+                        {
                             mm.thi_method_0 = arg;
                         }
                     }
@@ -2364,15 +2374,21 @@ impl PendingGpuSubmit {
 
     fn execute_async(&self) -> (NvResult, [u8; 24]) {
         if let Some((wid, wthresh)) = self.wait_fence {
-            let (wait_res, _) =
-                wait_syncpoint_blocking(&self.nvdrv_state, wid, wthresh, Some(Duration::from_secs(10)));
+            let (wait_res, _) = wait_syncpoint_blocking(
+                &self.nvdrv_state,
+                wid,
+                wthresh,
+                Some(Duration::from_secs(10)),
+            );
             if wait_res != NvResult::Success {
                 return self.record_failure(wait_res);
             }
         }
         let resolved_entries = match &self.entries {
             PendingGpfifoEntries::Inline(entries) => Ok(entries.clone()),
-            PendingGpfifoEntries::KickoffGuest { va, num_entries } => match num_entries.checked_mul(8) {
+            PendingGpfifoEntries::KickoffGuest { va, num_entries } => match num_entries
+                .checked_mul(8)
+            {
                 None => Err(NvResult::InvalidSize),
                 Some(byte_len) => {
                     let mut raw = vec![0u8; byte_len];
@@ -2664,8 +2680,7 @@ pub struct NvDrvState {
     pub(crate) native_waits: Vec<(KernelObjectHandle, u32, u64, bool)>,
     pub(crate) video_backend: Arc<dyn viberden_video_core::backend::VideoBackend>,
     /// Guest syncpoint cache bound by `IGraphicsSupervisor::BindSyncpointMemory`.
-    pub(crate) syncpoint_cache:
-        Option<crate::services::graphics_supervisor::SyncpointCacheBinding>,
+    pub(crate) syncpoint_cache: Option<crate::services::graphics_supervisor::SyncpointCacheBinding>,
     next_fd: i32,
     next_tsg_id: u32,
     next_as_group: u64,
@@ -2891,9 +2906,7 @@ impl NvDrvState {
         parked: bool,
     ) {
         self.syncpoints.advance_from(local_syncpoints);
-        if parked
-            && let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd)
-        {
+        if parked && let Some(OpenDevice::HostGpu(gpu)) = self.open_fds.get_mut(&channel_fd) {
             gpu.owed_fences.push_back(fence_delta);
         } else {
             let _ = self.syncpoints.complete(channel_syncpoint, fence_delta);
@@ -3176,9 +3189,7 @@ impl NvDrvState {
                     self.sync_native_waits_count();
                 }
             }
-            OpenDevice::Map
-            | OpenDevice::HostCtrlGpu
-            | OpenDevice::HostNvjpg { .. } => {}
+            OpenDevice::Map | OpenDevice::HostCtrlGpu | OpenDevice::HostNvjpg { .. } => {}
         }
         (NvResult::Success, closed_gpu_backend)
     }
@@ -3623,8 +3634,7 @@ impl NvDrvState {
                 if let Ok(s) = usize::try_from(slot)
                     && s < MAX_NV_EVENTS
                 {
-                    let cancel_ev = if let Some(OpenDevice::HostCtrl(ctrl)) =
-                        self.open_fds.get(&fd)
+                    let cancel_ev = if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get(&fd)
                     {
                         ctrl.slots.get(s).and_then(|e| e.kevent)
                     } else {
@@ -3666,18 +3676,17 @@ impl NvDrvState {
                 if let Ok(id) = usize::try_from(event_id)
                     && id < MAX_NV_EVENTS
                 {
-                    let cancel_ev = if let Some(OpenDevice::HostCtrl(ctrl)) =
-                        self.open_fds.get_mut(&fd)
-                    {
-                        ctrl.events_mask &= !(1u64 << id);
-                        ctrl.slots.get_mut(id).and_then(|entry| {
-                            entry.registered = false;
-                            entry.assigned_syncpt = 0;
-                            entry.kevent
-                        })
-                    } else {
-                        None
-                    };
+                    let cancel_ev =
+                        if let Some(OpenDevice::HostCtrl(ctrl)) = self.open_fds.get_mut(&fd) {
+                            ctrl.events_mask &= !(1u64 << id);
+                            ctrl.slots.get_mut(id).and_then(|entry| {
+                                entry.registered = false;
+                                entry.assigned_syncpt = 0;
+                                entry.kevent
+                            })
+                        } else {
+                            None
+                        };
                     if let Some(ev) = cancel_ev {
                         self.native_waits.retain(|w| w.0 != ev);
                         self.sync_native_waits_count();
@@ -6067,7 +6076,9 @@ impl NvDrvState {
             }
         }
         let arc: Arc<[(u64, ResolvedGpuMapping)]> = Arc::from(
-            mappings.into_iter().collect::<Vec<(u64, ResolvedGpuMapping)>>(),
+            mappings
+                .into_iter()
+                .collect::<Vec<(u64, ResolvedGpuMapping)>>(),
         );
         if let Ok(mut guard) = as_gpu.cached_view.lock() {
             *guard = Some((global_gen, as_gen, syncpoint_shim_va, Arc::clone(&arc)));
@@ -6169,9 +6180,14 @@ impl NvDrvState {
         output: &mut [u8],
     ) -> (NvResult, Option<PendingMultimediaSubmit>) {
         match (ioctl.group, ioctl.cmd) {
-            (0x00, 0x01) => {
-                self.mm_submit(state_arc, fd, ioctl.is_out, input, Some(inline_input), output)
-            }
+            (0x00, 0x01) => self.mm_submit(
+                state_arc,
+                fd,
+                ioctl.is_out,
+                input,
+                Some(inline_input),
+                output,
+            ),
             (b'H', 0x08 | 0x1B) => (
                 self.mm_submit_gpfifo(fd, input, Some(inline_input), output),
                 None,
@@ -6302,7 +6318,8 @@ impl NvDrvState {
                     if !self.nvmap.can_pin(handle, 1) {
                         return NvResult::InsufficientMemory;
                     }
-                    let mut addr = Host1xIovaSpace::alloc_range(&mut sim_free, &mut sim_next, aligned);
+                    let mut addr =
+                        Host1xIovaSpace::alloc_range(&mut sim_free, &mut sim_next, aligned);
                     while addr.is_none() {
                         let Some(victim) = sim_unmap_queue.pop_front() else {
                             break;
@@ -6322,11 +6339,8 @@ impl NvDrvState {
                                 entry.size,
                             );
                             evicted_host1x_handles.push(victim);
-                            addr = Host1xIovaSpace::alloc_range(
-                                &mut sim_free,
-                                &mut sim_next,
-                                aligned,
-                            );
+                            addr =
+                                Host1xIovaSpace::alloc_range(&mut sim_free, &mut sim_next, aligned);
                         }
                     }
                     let Some(addr) = addr else {
@@ -7654,7 +7668,8 @@ impl NvDrvService {
             (picked, ev)
         };
         let key = (fd, u32::try_from(ev_slot).unwrap_or(0));
-        let kevent = if let Some(ev) = existing_ev.or_else(|| self.owned_events.get(&key).copied()) {
+        let kevent = if let Some(ev) = existing_ev.or_else(|| self.owned_events.get(&key).copied())
+        {
             ev
         } else {
             match ctx.create_owned_event(false) {
@@ -14350,7 +14365,15 @@ mod tests {
                 put_u32_le(&mut c_in, 0, size);
                 let mut c_out = [0u8; 8];
                 assert_eq!(
-                    s.dispatch_ioctl1(&state, nvmap_fd, Ioctl::decode(make_ioctl(0x01, 0x01, 8, true, true)), &c_in, &mut c_out, 0).0,
+                    s.dispatch_ioctl1(
+                        &state,
+                        nvmap_fd,
+                        Ioctl::decode(make_ioctl(0x01, 0x01, 8, true, true)),
+                        &c_in,
+                        &mut c_out,
+                        0
+                    )
+                    .0,
                     NvResult::Success
                 );
                 let h = get_u32_le(&c_out, 4);
@@ -14361,7 +14384,15 @@ mod tests {
                 put_u64_le(&mut a_in, 24, va);
                 let mut a_out = [0u8; 32];
                 assert_eq!(
-                    s.dispatch_ioctl1(&state, nvmap_fd, Ioctl::decode(make_ioctl(0x01, 0x04, 32, true, true)), &a_in, &mut a_out, 0).0,
+                    s.dispatch_ioctl1(
+                        &state,
+                        nvmap_fd,
+                        Ioctl::decode(make_ioctl(0x01, 0x04, 32, true, true)),
+                        &a_in,
+                        &mut a_out,
+                        0
+                    )
+                    .0,
                     NvResult::Success
                 );
                 h
@@ -14371,10 +14402,25 @@ mod tests {
             let dpb_h = create_alloc(&mut s, 0x8000_2000, 0x4000);
             let mut sp_out = [0u8; 8];
             assert_eq!(
-                s.dispatch_ioctl1(&state, nvdec_fd, Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x02), &[0u8; 8], &mut sp_out, 0).0,
+                s.dispatch_ioctl1(
+                    &state,
+                    nvdec_fd,
+                    Ioctl::decode((3u32 << 30) | (8u32 << 16) | 0x02),
+                    &[0u8; 8],
+                    &mut sp_out,
+                    0
+                )
+                .0,
                 NvResult::Success
             );
-            (nvmap_fd, nvdec_fd, vic_fd, cmd_h, dpb_h, get_u32_le(&sp_out, 4))
+            (
+                nvmap_fd,
+                nvdec_fd,
+                vic_fd,
+                cmd_h,
+                dpb_h,
+                get_u32_le(&sp_out, 4),
+            )
         };
 
         // 1. Sticky Host1x IOVA across NVDEC Map -> Unmap -> VIC Map for the same nvmap handle.
@@ -14388,19 +14434,38 @@ mod tests {
         let mut unmap_out = [0u8; 20];
         let dpb_iova = {
             let mut s = state.lock().expect("lock");
-            assert_eq!(s.dispatch_ioctl1(&state, nvdec_fd, io_map, &map_in, &mut map_out_nvdec, 0).0, NvResult::Success);
+            assert_eq!(
+                s.dispatch_ioctl1(&state, nvdec_fd, io_map, &map_in, &mut map_out_nvdec, 0)
+                    .0,
+                NvResult::Success
+            );
             let nvdec_iova = get_u32_le(&map_out_nvdec, 16);
             assert!(nvdec_iova >= MULTIMEDIA_IOVA_BASE);
-            assert_eq!(s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &map_in, &mut unmap_out, 0).0, NvResult::Success);
+            assert_eq!(
+                s.dispatch_ioctl1(&state, nvdec_fd, io_unmap, &map_in, &mut unmap_out, 0)
+                    .0,
+                NvResult::Success
+            );
             // Map a different handle first on VIC so a non-sticky allocator would shift dpb_h's IOVA!
             let mut map_cmd = [0u8; 20];
             put_u32_le(&mut map_cmd, 0, 1);
             put_u32_le(&mut map_cmd, 12, cmd_h);
             let mut tmp_out = [0u8; 20];
-            assert_eq!(s.dispatch_ioctl1(&state, vic_fd, io_map, &map_cmd, &mut tmp_out, 0).0, NvResult::Success);
-            assert_eq!(s.dispatch_ioctl1(&state, vic_fd, io_map, &map_in, &mut map_out_vic, 0).0, NvResult::Success);
+            assert_eq!(
+                s.dispatch_ioctl1(&state, vic_fd, io_map, &map_cmd, &mut tmp_out, 0)
+                    .0,
+                NvResult::Success
+            );
+            assert_eq!(
+                s.dispatch_ioctl1(&state, vic_fd, io_map, &map_in, &mut map_out_vic, 0)
+                    .0,
+                NvResult::Success
+            );
             let vic_iova = get_u32_le(&map_out_vic, 16);
-            assert_eq!(vic_iova, nvdec_iova, "VIC must receive identical sticky 32-bit Host1x IOVA after NVDEC unmap");
+            assert_eq!(
+                vic_iova, nvdec_iova,
+                "VIC must receive identical sticky 32-bit Host1x IOVA after NVDEC unmap"
+            );
             nvdec_iova
         };
 
@@ -14442,7 +14507,15 @@ mod tests {
         let io_submit = Ioctl::decode((3u32 << 30) | ((sub_in.len() as u32) << 16) | 0x01);
         let pending = {
             let mut s = state.lock().expect("lock");
-            let (res, _tag, pending, _zf, _tn) = s.dispatch_ioctl1_with_abi(&state, nvdec_fd, io_submit, &sub_in, &mut sub_out, 0, false);
+            let (res, _tag, pending, _zf, _tn) = s.dispatch_ioctl1_with_abi(
+                &state,
+                nvdec_fd,
+                io_submit,
+                &sub_in,
+                &mut sub_out,
+                0,
+                false,
+            );
             assert_eq!(res, NvResult::Success);
             match pending {
                 Some(PendingNvSubmit::Multimedia(p)) => p,
@@ -14460,12 +14533,24 @@ mod tests {
             assert_eq!(s.nvdec_errors(), 0);
             assert_eq!(s.syncpoints().slot(sp_nvdec).expect("sp").min_val, 2);
             // Unmap + NVMAP_IOC_FREE evicts sticky IOVA cleanly.
-            assert_eq!(s.dispatch_ioctl1(&state, vic_fd, io_unmap, &map_in, &mut unmap_out, 0).0, NvResult::Success);
+            assert_eq!(
+                s.dispatch_ioctl1(&state, vic_fd, io_unmap, &map_in, &mut unmap_out, 0)
+                    .0,
+                NvResult::Success
+            );
             let mut free_in = [0u8; 24];
             put_u32_le(&mut free_in, 0, dpb_h);
             let mut free_out = [0u8; 24];
             assert_eq!(
-                s.dispatch_ioctl1(&state, nvmap_fd, Ioctl::decode(make_ioctl(0x01, 0x05, 24, true, true)), &free_in, &mut free_out, 0).0,
+                s.dispatch_ioctl1(
+                    &state,
+                    nvmap_fd,
+                    Ioctl::decode(make_ioctl(0x01, 0x05, 24, true, true)),
+                    &free_in,
+                    &mut free_out,
+                    0
+                )
+                .0,
                 NvResult::Success
             );
             assert!(!s.host1x_iova.by_handle.contains_key(&dpb_h));

@@ -814,14 +814,7 @@ fn lower_cfg_with_mode(
             pass,
         )
     } else {
-        lower_cfg_blocks(
-            header,
-            cfg_blocks,
-            config,
-            geometry_info,
-            hw_fp32_ftz,
-            pass,
-        )
+        lower_cfg_blocks(header, cfg_blocks, config, geometry_info, hw_fp32_ftz, pass)
     }
 }
 
@@ -1117,7 +1110,9 @@ fn emit_structured_maxwell_cfg(
         pass,
         empty_targets: BTreeMap::new(),
         flows: if matches!(pass, Pass::Probe) {
-            (0..cfg_blocks.len()).map(|_| BlockFlow::default()).collect()
+            (0..cfg_blocks.len())
+                .map(|_| BlockFlow::default())
+                .collect()
         } else {
             Vec::new()
         },

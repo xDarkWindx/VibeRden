@@ -253,16 +253,17 @@ impl DeviceMemory {
         let mut off = 0usize;
         while off < expected.len() {
             let chunk = expected.len().saturating_sub(off).min(scratch.len());
-            let off_u64 = u64::try_from(off).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
-                paddr,
-                len: ByteLen::new(u64::MAX),
-            })?;
-            let pa = paddr
-                .checked_add(ByteLen::new(off_u64))
-                .ok_or(HostMemoryError::PhysicalRangeOverflow {
+            let off_u64 =
+                u64::try_from(off).map_err(|_| HostMemoryError::PhysicalRangeOverflow {
+                    paddr,
+                    len: ByteLen::new(u64::MAX),
+                })?;
+            let pa = paddr.checked_add(ByteLen::new(off_u64)).ok_or(
+                HostMemoryError::PhysicalRangeOverflow {
                     paddr,
                     len: ByteLen::new(u64::try_from(expected.len()).unwrap_or(u64::MAX)),
-                })?;
+                },
+            )?;
             let Some(dst) = scratch.get_mut(..chunk) else {
                 return Ok(false);
             };
@@ -523,8 +524,10 @@ impl DeviceMemory {
                 len: ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)),
             });
         }
-        let (start, end) =
-            self.validate_physical_range(paddr, ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)))?;
+        let (start, end) = self.validate_physical_range(
+            paddr,
+            ByteLen::new(u64::try_from(len_usize).unwrap_or(u64::MAX)),
+        )?;
         let base = self.atomic_slice().as_ptr();
         // SAFETY: `self` owns a page-aligned (`>= 4096` B) live backing allocation covering
         // `[start, end)`, and `start` is naturally aligned for `len_usize`.
@@ -541,7 +544,8 @@ impl DeviceMemory {
                     .is_ok()
             }
             2 => {
-                let (Ok(exp_b), Ok(des_b)) = (<[u8; 2]>::try_from(expected), <[u8; 2]>::try_from(desired))
+                let (Ok(exp_b), Ok(des_b)) =
+                    (<[u8; 2]>::try_from(expected), <[u8; 2]>::try_from(desired))
                 else {
                     return Ok(false);
                 };
@@ -558,7 +562,8 @@ impl DeviceMemory {
                     .is_ok()
             }
             4 => {
-                let (Ok(exp_b), Ok(des_b)) = (<[u8; 4]>::try_from(expected), <[u8; 4]>::try_from(desired))
+                let (Ok(exp_b), Ok(des_b)) =
+                    (<[u8; 4]>::try_from(expected), <[u8; 4]>::try_from(desired))
                 else {
                     return Ok(false);
                 };
@@ -575,7 +580,8 @@ impl DeviceMemory {
                     .is_ok()
             }
             8 => {
-                let (Ok(exp_b), Ok(des_b)) = (<[u8; 8]>::try_from(expected), <[u8; 8]>::try_from(desired))
+                let (Ok(exp_b), Ok(des_b)) =
+                    (<[u8; 8]>::try_from(expected), <[u8; 8]>::try_from(desired))
                 else {
                     return Ok(false);
                 };
@@ -592,9 +598,10 @@ impl DeviceMemory {
                     .is_ok()
             }
             16 => {
-                let (Ok(exp_b), Ok(des_b)) =
-                    (<[u8; 16]>::try_from(expected), <[u8; 16]>::try_from(desired))
-                else {
+                let (Ok(exp_b), Ok(des_b)) = (
+                    <[u8; 16]>::try_from(expected),
+                    <[u8; 16]>::try_from(desired),
+                ) else {
                     return Ok(false);
                 };
                 #[cfg(all(target_arch = "x86_64", target_feature = "cmpxchg16b"))]

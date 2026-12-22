@@ -4,7 +4,9 @@
 
 use crate::contract::ShaderError;
 use crate::frontend::maxwell::decode::MaxwellOpcode;
-use crate::frontend::maxwell::lower::{FLAG_O, FLAG_S, FLAG_Z, FpMods, LowerCtx, PRED_PT, reg_field};
+use crate::frontend::maxwell::lower::{
+    FLAG_O, FLAG_S, FLAG_Z, FpMods, LowerCtx, PRED_PT, reg_field,
+};
 use crate::frontend::maxwell::lower_int::{IaddCarry, IaddMods};
 use crate::ir::{CmpOp, Inst, IrType, ValueId};
 

@@ -62,9 +62,21 @@ impl AmpereLowerCtx<'_> {
         let carry0_neg = insn.bits(90, 1) != 0;
 
         let zero_reg = if uniform { UREG_URZ } else { REG_RZ };
-        let orig_a = if a.negate { None } else { self.operand_origin(a) };
-        let orig_b = if b.negate { None } else { self.operand_origin(b) };
-        let orig_c = if c.negate { None } else { self.operand_origin(c) };
+        let orig_a = if a.negate {
+            None
+        } else {
+            self.operand_origin(a)
+        };
+        let orig_b = if b.negate {
+            None
+        } else {
+            self.operand_origin(b)
+        };
+        let orig_c = if c.negate {
+            None
+        } else {
+            self.operand_origin(c)
+        };
         // In-place update of a block live-in register whose incoming origin is still unknown
         // (e.g. `R_ptr += stride_cbuf` inside a loop on the initial probe pass) must not treat
         // the stride operand as the pointer base, which would poison `known_ssbos` with strides.
@@ -118,10 +130,8 @@ impl AmpereLowerCtx<'_> {
                         }
                     }
                     if ssbo_hits == 1 {
-                        ssbo_match.map(|(bank, byte_offset)| CbufOrigin::Based {
-                            bank,
-                            byte_offset,
-                        })
+                        ssbo_match
+                            .map(|(bank, byte_offset)| CbufOrigin::Based { bank, byte_offset })
                     } else {
                         None
                     }
@@ -314,7 +324,9 @@ impl AmpereLowerCtx<'_> {
 
         // Preserve cbuf origin when `IMAD dst, a, b, c` adds an offset to a cbuf base in `c`
         // (or copies a cbuf base via `IMAD dst, src, 1, RZ`).
-        let origin = if !c.negate && let Some(o) = self.operand_origin(c) {
+        let origin = if !c.negate
+            && let Some(o) = self.operand_origin(c)
+        {
             let (bank, byte_offset) = o.base();
             Some(CbufOrigin::Based { bank, byte_offset })
         } else if c.is_zero_reg() && !neg_a && !b.negate && matches!(b.kind, OperandKind::Imm(1)) {
@@ -396,9 +408,11 @@ impl AmpereLowerCtx<'_> {
             OperandKind::Cbuf { bank, byte_offset } => {
                 self.read_cbuf_u32(bank, byte_offset.saturating_add(4), insn.offset)?
             }
-            OperandKind::Imm(v) => {
-                self.const_u32(if signed && v.cast_signed() < 0 { u32::MAX } else { 0 })
-            }
+            OperandKind::Imm(v) => self.const_u32(if signed && v.cast_signed() < 0 {
+                u32::MAX
+            } else {
+                0
+            }),
             _ => {
                 return Err(ShaderError::UnsupportedFeature {
                     offset: insn.offset,
@@ -750,7 +764,11 @@ impl AmpereLowerCtx<'_> {
             );
             res = self.emit(Some(IrType::U32), Inst::IAdd(res, cin));
         }
-        let hi_orig = if b.negate { None } else { self.operand_origin(b) };
+        let hi_orig = if b.negate {
+            None
+        } else {
+            self.operand_origin(b)
+        };
         self.write_dst_with_origin(dst, res, uniform, guard, hi_orig);
         Ok(())
     }
@@ -1326,12 +1344,7 @@ impl AmpereLowerCtx<'_> {
         Ok(())
     }
 
-    pub(super) fn lower_plop3(
-        &mut self,
-        insn: &AmpereInsn,
-        uniform: bool,
-        guard: Option<ValueId>,
-    ) {
+    pub(super) fn lower_plop3(&mut self, insn: &AmpereInsn, uniform: bool, guard: Option<ValueId>) {
         let lut1 = insn.bits(16, 8);
         let lut0 = insn.bits(64, 3) | (insn.bits(72, 5) << 3);
         let uniform_c = !uniform && insn.bits(67, 1) != 0;

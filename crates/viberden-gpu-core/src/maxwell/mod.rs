@@ -84,10 +84,10 @@ pub use mme::{
 };
 pub use mme_turing::{
     TURING_MME_CODE_WORDS, TURING_MME_DEFAULT_MAX_EMITTED_METHODS, TURING_MME_DEFAULT_MAX_STEPS,
-    TURING_MME_DMA_FIFO_WORDS, TURING_MME_DRAM_WORDS, TURING_MME_GPR_COUNT,
-    TURING_MME_MACRO_COUNT, TURING_MME_MAX_INSTRUCTIONS, TuringMmeCounters, TuringMmeError,
-    TuringMmeExecReport, TuringMmeInstruction, TuringMmeInterpreter, TuringMmeLimits,
-    TuringMmeProgramSnapshot, TuringMmeProgramStore, TuringMmeSharedContext,
+    TURING_MME_DMA_FIFO_WORDS, TURING_MME_DRAM_WORDS, TURING_MME_GPR_COUNT, TURING_MME_MACRO_COUNT,
+    TURING_MME_MAX_INSTRUCTIONS, TuringMmeCounters, TuringMmeError, TuringMmeExecReport,
+    TuringMmeInstruction, TuringMmeInterpreter, TuringMmeLimits, TuringMmeProgramSnapshot,
+    TuringMmeProgramStore, TuringMmeSharedContext,
 };
 pub use puller::{
     EngineMethodDispatch, Puller, SemaphoreAcquireOp, SemaphoreAction, SyncpointAction,

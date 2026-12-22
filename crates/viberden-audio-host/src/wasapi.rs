@@ -17,8 +17,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Media::Audio::{
     AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    DEVICE_STATE_ACTIVE, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole, eRender,
 };
 use windows_sys::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows_sys::Win32::System::Com::{
@@ -108,7 +108,8 @@ struct IPropertyStoreVtbl {
     base: IUnknownVtbl,
     get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
     get_at: unsafe extern "system" fn(*mut c_void, u32, *mut PropertyKey) -> HRESULT,
-    get_value: unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PROPVARIANT) -> HRESULT,
+    get_value:
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PROPVARIANT) -> HRESULT,
 }
 
 #[repr(C)]
@@ -289,7 +290,13 @@ fn read_device_friendly_name(device: &ComPtr) -> Option<String> {
     let get_val_fn = unsafe { (*store_vtbl).get_value };
     let mut pv = OwnedPropVariant::zeroed();
     // SAFETY: queries `PKEY_Device_FriendlyName` into our RAII `PROPVARIANT`.
-    let hr = unsafe { get_val_fn(store.as_raw(), &raw const PKEY_DEVICE_FRIENDLY_NAME, &raw mut pv.0) };
+    let hr = unsafe {
+        get_val_fn(
+            store.as_raw(),
+            &raw const PKEY_DEVICE_FRIENDLY_NAME,
+            &raw mut pv.0,
+        )
+    };
     if !succeeded(hr) {
         return None;
     }
@@ -308,7 +315,8 @@ fn read_device_friendly_name(device: &ComPtr) -> Option<String> {
 pub(crate) fn enumerate_output_devices() -> Vec<AudioOutputDevice> {
     // SAFETY: initializes COM on the caller thread; `RPC_E_CHANGED_MODE` means COM is already
     // initialized (e.g. Win32 STA GUI thread) and calls can proceed without pairing `CoUninitialize`.
-    let com_hr = unsafe { CoInitializeEx(null(), u32::try_from(COINIT_MULTITHREADED).unwrap_or(0)) };
+    let com_hr =
+        unsafe { CoInitializeEx(null(), u32::try_from(COINIT_MULTITHREADED).unwrap_or(0)) };
     let need_uninit = com_hr == S_OK || com_hr == S_FALSE;
     if !succeeded(com_hr) && com_hr != RPC_E_CHANGED_MODE {
         return Vec::new();
@@ -352,7 +360,14 @@ fn enumerate_output_devices_in_com() -> Vec<AudioOutputDevice> {
     let enum_fn = unsafe { (*enum_vtbl).enum_audio_endpoints };
     let mut coll_raw: *mut c_void = null_mut();
     // SAFETY: enumerates active render endpoints into an owning `IMMDeviceCollection`.
-    let hr = unsafe { enum_fn(enumerator.as_raw(), eRender, DEVICE_STATE_ACTIVE, &raw mut coll_raw) };
+    let hr = unsafe {
+        enum_fn(
+            enumerator.as_raw(),
+            eRender,
+            DEVICE_STATE_ACTIVE,
+            &raw mut coll_raw,
+        )
+    };
     if !succeeded(hr) || coll_raw.is_null() {
         return Vec::new();
     }
@@ -393,7 +408,11 @@ fn enumerate_output_devices_in_com() -> Vec<AudioOutputDevice> {
             is_default,
         });
     }
-    devices.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.name.cmp(&b.name)));
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     devices
 }
 
@@ -594,8 +613,12 @@ impl WasapiSession {
         session.fill_silence()?;
 
         // SAFETY: `session.audio_client.as_raw()` is a valid initialized `IAudioClient`.
-        let client_vtbl =
-            unsafe { *(session.audio_client.as_raw().cast::<*const IAudioClientVtbl>()) };
+        let client_vtbl = unsafe {
+            *(session
+                .audio_client
+                .as_raw()
+                .cast::<*const IAudioClientVtbl>())
+        };
         // SAFETY: `client_vtbl` points to the valid static `IAudioClientVtbl`.
         let start_fn = unsafe { (*client_vtbl).start };
         // SAFETY: starts WASAPI playback after pre-filling the endpoint buffer.
@@ -614,8 +637,12 @@ impl WasapiSession {
 
     fn fill_silence(&mut self) -> Result<(), String> {
         // SAFETY: `self.render_client.as_raw()` is a valid `IAudioRenderClient`.
-        let render_vtbl =
-            unsafe { *(self.render_client.as_raw().cast::<*const IAudioRenderClientVtbl>()) };
+        let render_vtbl = unsafe {
+            *(self
+                .render_client
+                .as_raw()
+                .cast::<*const IAudioRenderClientVtbl>())
+        };
         // SAFETY: `render_vtbl` points to the valid static `IAudioRenderClientVtbl`.
         let get_buf_fn = unsafe { (*render_vtbl).get_buffer };
         let mut data_ptr: *mut u8 = null_mut();
@@ -653,7 +680,8 @@ impl WasapiSession {
     /// Pumps available endpoint frames from `mixer`. Returns `Err(hr)` on stream error/invalidation.
     fn pump(&mut self, mixer: &HostAudioMixer) -> Result<(), HRESULT> {
         // SAFETY: `self.audio_client.as_raw()` is a valid `IAudioClient`.
-        let client_vtbl = unsafe { *(self.audio_client.as_raw().cast::<*const IAudioClientVtbl>()) };
+        let client_vtbl =
+            unsafe { *(self.audio_client.as_raw().cast::<*const IAudioClientVtbl>()) };
         // SAFETY: `client_vtbl` points to the valid static `IAudioClientVtbl`.
         let get_pad_fn = unsafe { (*client_vtbl).get_current_padding };
         let mut padding = 0_u32;
@@ -668,8 +696,12 @@ impl WasapiSession {
         }
 
         // SAFETY: `self.render_client.as_raw()` is a valid `IAudioRenderClient`.
-        let render_vtbl =
-            unsafe { *(self.render_client.as_raw().cast::<*const IAudioRenderClientVtbl>()) };
+        let render_vtbl = unsafe {
+            *(self
+                .render_client
+                .as_raw()
+                .cast::<*const IAudioRenderClientVtbl>())
+        };
         // SAFETY: `render_vtbl` points to the valid static `IAudioRenderClientVtbl`.
         let get_buf_fn = unsafe { (*render_vtbl).get_buffer };
         let mut data_ptr: *mut u8 = null_mut();
@@ -751,7 +783,13 @@ impl WasapiThread {
         let join = thread::Builder::new()
             .name(String::from("viberden-wasapi"))
             .spawn(move || {
-                run_wasapi_loop(&mixer, requested_device_id.as_deref(), &stop_bg, &event_bg, &tx);
+                run_wasapi_loop(
+                    &mixer,
+                    requested_device_id.as_deref(),
+                    &stop_bg,
+                    &event_bg,
+                    &tx,
+                );
             })
             .map_err(|err| format!("failed to spawn WASAPI thread: {err}"))?;
 
@@ -798,7 +836,8 @@ fn run_wasapi_loop(
     init_tx: &std::sync::mpsc::SyncSender<Result<WasapiOpenInfo, String>>,
 ) {
     // SAFETY: initializes COM apartment on this dedicated background thread.
-    let com_hr = unsafe { CoInitializeEx(null(), u32::try_from(COINIT_MULTITHREADED).unwrap_or(0)) };
+    let com_hr =
+        unsafe { CoInitializeEx(null(), u32::try_from(COINIT_MULTITHREADED).unwrap_or(0)) };
     let need_uninit = com_hr == S_OK || com_hr == S_FALSE;
     if !succeeded(com_hr) && !need_uninit {
         let _ = init_tx.send(Err(format!("CoInitializeEx failed: 0x{com_hr:08x}")));

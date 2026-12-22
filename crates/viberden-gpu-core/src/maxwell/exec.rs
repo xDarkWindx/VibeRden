@@ -34,8 +34,7 @@ use super::{
     engine_3d::DEFAULT_MAX_INLINE_UPLOAD_BYTES,
     exec_3d::{
         build_clear_snapshot, build_draw_arrays_snapshot_into, build_draw_indexed_snapshot_into,
-        restore_draw_state_scratch,
-        execute_const_buffer_update,
+        execute_const_buffer_update, restore_draw_state_scratch,
     },
     puller::{PullerStreamEvent, StreamControl, StreamWordsError},
     render_target_format_bpp,
@@ -732,13 +731,14 @@ impl PendingCbufWrite {
                 "const buffer update exceeds configured size",
             ));
         }
-        let write_va = base_addr
-            .get()
-            .checked_add(u64::from(offset))
-            .ok_or(GpuExecError::UnmappedGpuVa {
-                gpu_va: base_addr,
-                len: ByteLen::new(4),
-            })?;
+        let write_va =
+            base_addr
+                .get()
+                .checked_add(u64::from(offset))
+                .ok_or(GpuExecError::UnmappedGpuVa {
+                    gpu_va: base_addr,
+                    len: ByteLen::new(4),
+                })?;
         self.push_words(GpuVAddr::new(write_va), &[word], bus)
     }
 
@@ -1929,9 +1929,9 @@ impl MaxwellChannelExecutor {
                             .saturating_add(stats.m2d_ns)
                             .saturating_add(stats.mcomp_ns);
                         let batch_ns = u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                        stats.m3d_front_ns = stats
-                            .m3d_front_ns
-                            .saturating_add(batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)));
+                        stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
+                            batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                        );
                     }
                 }
                 match work.queue.pop_front() {
@@ -2029,17 +2029,15 @@ impl MaxwellChannelExecutor {
                                             words,
                                         } => {
                                             // Fast path 1: contiguous CONST_BUFFER_DATA burst.
-                                            if let Some(write_va) = self
-                                                .maxwell_3d
-                                                .try_apply_const_buffer_burst(
+                                            if let Some(write_va) =
+                                                self.maxwell_3d.try_apply_const_buffer_burst(
                                                     class, mode, method, words,
                                                 )
                                             {
                                                 self.last_op_tag = "3d_cbuf_update";
                                                 pending_cbuf.push_words(write_va, words, bus)?;
-                                                stats.cbuf_updates = stats
-                                                    .cbuf_updates
-                                                    .saturating_add(
+                                                stats.cbuf_updates =
+                                                    stats.cbuf_updates.saturating_add(
                                                         u64::try_from(words.len()).unwrap_or(0),
                                                     );
                                                 return Ok(StreamControl::Continue);
@@ -2063,18 +2061,12 @@ impl MaxwellChannelExecutor {
                                             {
                                                 self.last_op_tag = "engine_3d_method";
                                                 ops_3d.clear();
-                                                let last_ord = first_pos
-                                                    .op_ordinal
-                                                    .saturating_add(
-                                                        u32::try_from(
-                                                            words.len().saturating_sub(1),
-                                                        )
+                                                let last_ord = first_pos.op_ordinal.saturating_add(
+                                                    u32::try_from(words.len().saturating_sub(1))
                                                         .unwrap_or(u32::MAX),
-                                                    );
-                                                let last_pos = WritePos::new(
-                                                    first_pos.work_seq,
-                                                    last_ord,
                                                 );
+                                                let last_pos =
+                                                    WritePos::new(first_pos.work_seq, last_ord);
                                                 let handled = {
                                                     let mut lazy_bus = LazyFlushMacroBus::new(
                                                         bus,
@@ -2193,8 +2185,7 @@ impl MaxwellChannelExecutor {
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
                                             }
-                                            self.puller
-                                                .set_native_ampere_mode(native_ampere_mode);
+                                            self.puller.set_native_ampere_mode(native_ampere_mode);
                                             self.execute_op(
                                                 op,
                                                 &mut ops_3d,
@@ -2218,7 +2209,8 @@ impl MaxwellChannelExecutor {
                                         let batch_ns = u64::try_from(tb.elapsed().as_nanos())
                                             .unwrap_or(u64::MAX);
                                         stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
-                                            batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
+                                            batch_ns
+                                                .saturating_sub(post_sub.saturating_sub(pre_sub)),
                                         );
                                     }
                                     work.ops.push_back(unmet_op);
@@ -2454,7 +2446,8 @@ impl MaxwellChannelExecutor {
                                 if let Err(err) = sink_2d.blit_2d(&blit, bus) {
                                     if let Some(t) = t_2d {
                                         stats.m2d_ns = stats.m2d_ns.saturating_add(
-                                            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                                            u64::try_from(t.elapsed().as_nanos())
+                                                .unwrap_or(u64::MAX),
                                         );
                                     }
                                     return if sink_2d.skip_failed(&err) {
@@ -2474,9 +2467,9 @@ impl MaxwellChannelExecutor {
                         }
                         stats.blits_2d = stats.blits_2d.saturating_add(1);
                         if let Some(t) = t_2d {
-                            stats.m2d_ns = stats
-                                .m2d_ns
-                                .saturating_add(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                            stats.m2d_ns = stats.m2d_ns.saturating_add(
+                                u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                            );
                         }
                     }
                     Ok(())
@@ -4155,7 +4148,9 @@ fn decode_ufloat_to_f64(raw: u32, mant_bits: u32) -> f64 {
         if frac == 0 {
             0
         } else {
-            let lead = frac.leading_zeros().wrapping_sub(31_u32.wrapping_sub(mant_bits));
+            let lead = frac
+                .leading_zeros()
+                .wrapping_sub(31_u32.wrapping_sub(mant_bits));
             let new_frac = frac.wrapping_shl(lead) & mant_mask;
             let new_exp = 113_u32.wrapping_sub(lead);
             new_exp.wrapping_shl(23) | new_frac.wrapping_shl(shift_to_23)

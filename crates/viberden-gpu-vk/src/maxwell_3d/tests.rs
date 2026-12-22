@@ -11,27 +11,29 @@ use viberden_shader::{
     AttrId, CbufBinding, MAX_SSBO_BIND_RANGE, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
 };
 
+use super::vertex::{
+    Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
+    Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
+    slice_indexed_draw_buffer, validate_indexed_vertex_bounds,
+    validate_indexed_vertex_bounds_with_restart, validate_vertex_bounds,
+};
 use super::{
     AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
     DEPTH_FALLBACK_D24_VIA_D32_LOG, DepthFormatSupport, DrawKind, FusedDrawRequest,
     MAX_PIPELINE_CACHE_BYTES, MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDeviceLimits,
-    Maxwell3dDrawDesc, Maxwell3dIndexType, Maxwell3dScissor, Maxwell3dSessionConfig,
-    Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat, Maxwell3dVertexInputRate,
-    Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout, Maxwell3dViewport, Maxwell3dVkSession,
-    PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha,
-    compute_pipeline_key, effective_vk_viewport_for_depth_clamp, fnv1a_128_fast,
-    host_readback_buffer_barrier, is_astc_2d_tic_format, is_bc_vk_format,
+    Maxwell3dDrawDesc, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dViewport,
+    Maxwell3dVkSession, PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec,
+    blend_reads_dst_alpha, compute_pipeline_key, effective_vk_viewport_for_depth_clamp,
+    fnv1a_128_fast, host_readback_buffer_barrier, is_astc_2d_tic_format, is_bc_vk_format,
     load_pipeline_cache_from_disk_with_limit, make_readback_host_barrier, merge_cbuf_bindings,
     needs_scaled_readback, record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
     resolve_pipeline_depth_contract, save_pipeline_cache_to_disk_with_limit,
-    select_last_geo_output_attrs, slice_indexed_draw_buffer, target_reconfigure_flags,
-    tic_format_aspect, validate_and_index_cbufs, validate_cbuf_upload_range,
-    validate_depth_bias_params, validate_depth_bounds, validate_fixed_point_size,
-    validate_fs_clip_distance_inputs, validate_indexed_vertex_bounds,
-    validate_indexed_vertex_bounds_with_restart, validate_programmable_point_size,
-    validate_rasterizer_extras, validate_rt_blend_support, validate_shared_ssbo_group_bounds,
-    validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
-    validate_storage_image_feature_gates, validate_texture_view_geometry, validate_vertex_bounds,
+    select_last_geo_output_attrs, target_reconfigure_flags, tic_format_aspect,
+    validate_and_index_cbufs, validate_cbuf_upload_range, validate_depth_bias_params,
+    validate_depth_bounds, validate_fixed_point_size, validate_fs_clip_distance_inputs,
+    validate_programmable_point_size, validate_rasterizer_extras, validate_rt_blend_support,
+    validate_shared_ssbo_group_bounds, validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
+    validate_storage_image_feature_gates, validate_texture_view_geometry,
     validate_vs_inputs_against_layout, verify_color_target_format_supported,
 };
 use crate::maxwell_3d_state::{
@@ -3599,7 +3601,7 @@ fn rtx_w14_upload_readback_stencil_u8_and_guards() {
 
 #[test]
 fn unit_w14_vertex_input_rate_and_instance_stream_bounds() {
-    use super::{Maxwell3dVertexInputRate, validate_vertex_bounds};
+    use super::vertex::{Maxwell3dVertexInputRate, validate_vertex_bounds};
     assert_eq!(
         Maxwell3dVertexInputRate::Vertex.to_vk(),
         vk::VertexInputRate::VERTEX

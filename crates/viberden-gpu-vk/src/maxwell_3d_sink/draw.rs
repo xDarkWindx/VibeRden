@@ -48,7 +48,7 @@ use super::texture_cache::{
     ArmedRegionEpochs, RegionEpochs, TextureDecodeCache, read_armed_region_epoch,
 };
 use super::textures::{
-    ResidentTexLookupCtx, StageWatchedEpochs, compute_integer_tex_masks,
+    ResidentTexLookupCtx, StageWatchedEpochs, WatchedDescWord, compute_integer_tex_masks,
     compute_sampled_buffer_tex_masks, compute_unnormalized_tex_masks,
     fetch_maxwell_textures_2d_inner_diag, is_sint_vk_format, is_uint_vk_format,
     read_stage_tex_handles, resolve_tic_texture, tic_dirty_overlap_phys_ranges,
@@ -216,9 +216,10 @@ pub(super) struct StageTexBankMemo {
     /// Lock-free 2 MiB physical region epochs covering ONLY TIC/TSC descriptor pages, so
     /// `desc_pages_volatile` entries skip `validate_desc_words` when unrelated 2 MiB regions write.
     desc_region_epochs: RegionEpochs,
-    /// Exact 32-byte TIC/TSC descriptor bytes validated directly when descriptor pages share a
-    /// 4 KiB page with hot UBO writes.
-    desc_words: Box<[(GpuVAddr, [u8; 32])]>,
+    /// Exact 32-byte TIC/TSC descriptor bytes (with pre-resolved single-span physical address for
+    /// zero-GMMU `bytes_equal_physical` validation) checked when descriptor pages share a 4 KiB
+    /// page with hot UBO writes.
+    desc_words: Box<[WatchedDescWord]>,
     /// True when `tex_page_stamps` + `desc_words` cover all descriptors and textures in this stage.
     desc_words_valid: bool,
     /// Latched true once a TIC/TSC descriptor page proves to share a 4 KiB page with hot writes,
@@ -1150,7 +1151,7 @@ impl VkMaxwell3dSink {
                     } else {
                         Box::from([])
                     };
-                let desc_words: Box<[(GpuVAddr, [u8; 32])]> = if desc_words_valid {
+                let desc_words: Box<[WatchedDescWord]> = if desc_words_valid {
                     watched_epochs
                         .desc_words
                         .iter()
@@ -1161,7 +1162,8 @@ impl VkMaxwell3dSink {
                             {
                                 *dst = w.to_le_bytes();
                             }
-                            (va, bytes)
+                            let phys = bus.resolve_single_span_phys(va, ByteLen::new(32));
+                            (va, phys, bytes)
                         })
                         .collect()
                 } else {

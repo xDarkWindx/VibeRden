@@ -135,6 +135,59 @@ pub(super) struct SsboPatchCopy {
 /// Reserved `content_id` for shared zero-filled dummy buffers backing NULL guest SSBO pointers.
 pub(crate) const NULL_SSBO_CONTENT_ID: u64 = u64::MAX;
 
+/// Tag bit identifying resident geometry (VB/IB) buffers, which are managed exclusively by
+/// `GeomBufferCache` and never LRU-evicted by `ResidentSsboBuffers`.
+const GEOM_CONTENT_ID_BIT: u64 = 1u64 << 62;
+const GEOM_BUF_CACHE_SLOTS: usize = 64;
+const GEOM_BUF_CACHE_MASK: usize = GEOM_BUF_CACHE_SLOTS - 1;
+
+struct GeomBufDirectCache {
+    slots: [(u64, vk::Buffer, u64); GEOM_BUF_CACHE_SLOTS],
+}
+
+impl Default for GeomBufDirectCache {
+    fn default() -> Self {
+        Self {
+            slots: [(0, vk::Buffer::null(), 0); GEOM_BUF_CACHE_SLOTS],
+        }
+    }
+}
+
+impl GeomBufDirectCache {
+    #[inline]
+    fn slot_idx(cid: u64) -> usize {
+        let mixed = cid ^ (cid >> 6);
+        usize::try_from(mixed & (GEOM_BUF_CACHE_MASK as u64)).unwrap_or(0)
+    }
+
+    #[inline]
+    fn get(&self, cid: u64) -> Option<(vk::Buffer, u64)> {
+        let &(cached_cid, buf, size_bytes) = self.slots.get(Self::slot_idx(cid))?;
+        (cached_cid == cid && cached_cid != 0).then_some((buf, size_bytes))
+    }
+
+    #[inline]
+    fn put(&mut self, cid: u64, buf: vk::Buffer, size_bytes: u64) {
+        if let Some(slot) = self.slots.get_mut(Self::slot_idx(cid)) {
+            *slot = (cid, buf, size_bytes);
+        }
+    }
+
+    #[inline]
+    fn invalidate(&mut self, cid: u64) {
+        if let Some(slot) = self.slots.get_mut(Self::slot_idx(cid))
+            && slot.0 == cid
+        {
+            slot.0 = 0;
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots.fill((0, vk::Buffer::null(), 0));
+    }
+}
+
 pub(super) struct PendingEagerSsboReadback {
     /// Sorted disjoint dirty spans `(start, end, stg_off)` copied into `staging`.
     pub(super) spans: Vec<(usize, usize, u64)>,
@@ -158,6 +211,9 @@ pub(crate) struct ResidentSsboBuffers {
     /// by a live GPU-dirty resident SSBO `vk::Buffer` (zero GPU-to-CPU landing).
     draw_resident_ubos: FxHashMap<(u8, u32), (u64, u64, usize)>,
     pub(super) buffers: FxHashMap<u64, ResidentSsboBuffer>,
+    /// L1 direct-mapped cache for hot resident geometry (`GEOM_CONTENT_ID_BIT`) buffers, avoiding
+    /// per-VB/IB `FxHashMap` probes inside `execute_resident_draw_inner`.
+    geom_buf_cache: GeomBufDirectCache,
     /// Reusable `HOST_CACHED` staging buffer for DMA readbacks of `DEVICE_LOCAL` dirty SSBOs.
     readback_staging: Option<VkBufferEntry>,
     /// Non-blocking eager readback copies already submitted on the GPU for history-predicted SSBOs.
@@ -323,6 +379,7 @@ impl ResidentSsboBuffers {
         for upd in updates {
             match upd {
                 ResidentSsboUpdate::Evict { content_id } => {
+                    self.geom_buf_cache.invalidate(*content_id);
                     if let Some(removed) = self.buffers.remove(content_id) {
                         self.total_bytes =
                             self.total_bytes.saturating_sub(removed.entry.size_bytes);
@@ -334,6 +391,7 @@ impl ResidentSsboBuffers {
                     bytes,
                     host_cached,
                 } => {
+                    self.geom_buf_cache.invalidate(*content_id);
                     if let Some(prev) = self.buffers.remove(content_id) {
                         self.total_bytes = self.total_bytes.saturating_sub(prev.entry.size_bytes);
                         transient.owned_buffers.push(prev.entry);
@@ -371,7 +429,11 @@ impl ResidentSsboBuffers {
                             size: bytes.len() as u64,
                         });
                     }
+                    let uploaded_buf = entry.buffer;
                     self.total_bytes = self.total_bytes.saturating_add(len);
+                    if (*content_id & GEOM_CONTENT_ID_BIT) != 0 {
+                        self.geom_buf_cache.put(*content_id, uploaded_buf, len);
+                    }
                     self.buffers.insert(
                         *content_id,
                         ResidentSsboBuffer {
@@ -500,10 +562,19 @@ impl ResidentSsboBuffers {
         size_bytes: u64,
     ) -> Option<(vk::Buffer, u64, u64)> {
         let end = offset.checked_add(size_bytes)?;
+        if (content_id & GEOM_CONTENT_ID_BIT) != 0
+            && let Some((buf, cap)) = self.geom_buf_cache.get(content_id)
+        {
+            return (cap >= end).then_some((buf, offset, size_bytes));
+        }
         let seq = self.seq;
         let buf = self.buffers.get_mut(&content_id)?;
         if buf.entry.size_bytes >= end {
             buf.last_used = seq;
+            if (content_id & GEOM_CONTENT_ID_BIT) != 0 {
+                self.geom_buf_cache
+                    .put(content_id, buf.entry.buffer, buf.entry.size_bytes);
+            }
             Some((buf.entry.buffer, offset, size_bytes))
         } else {
             None
@@ -761,6 +832,7 @@ impl ResidentSsboBuffers {
         for (_, buf) in self.buffers.drain() {
             buf.entry.destroy(ctx);
         }
+        self.geom_buf_cache.clear();
         self.draw_contents.clear();
         self.draw_resident_bindings.clear();
         self.total_bytes = 0;
@@ -1172,7 +1244,39 @@ impl Maxwell3dVkSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{diff_against_shadow, diff_and_update_shadow};
+    use ash::vk::{self, Handle};
+
+    use super::{
+        GEOM_CONTENT_ID_BIT, GeomBufDirectCache, diff_against_shadow, diff_and_update_shadow,
+    };
+
+    #[test]
+    fn geom_buf_direct_cache_hits_and_invalidates_cleanly() {
+        let mut cache = GeomBufDirectCache::default();
+        let cid_a = GEOM_CONTENT_ID_BIT | 0x0001;
+        let cid_b = GEOM_CONTENT_ID_BIT | 0x0040; // collides with cid_a in slot_idx (both map to 1)
+        let buf_a = vk::Buffer::from_raw(0x1001);
+        let buf_b = vk::Buffer::from_raw(0x2002);
+
+        assert_eq!(cache.get(cid_a), None);
+        cache.put(cid_a, buf_a, 4096);
+        assert_eq!(cache.get(cid_a), Some((buf_a, 4096)));
+
+        // Evicting a non-matching colliding ID must not evict `cid_a`.
+        cache.invalidate(cid_b);
+        assert_eq!(cache.get(cid_a), Some((buf_a, 4096)));
+
+        // Overwriting with `cid_b` replaces slot; invalidating `cid_b` clears it.
+        cache.put(cid_b, buf_b, 8192);
+        assert_eq!(cache.get(cid_b), Some((buf_b, 8192)));
+        assert_eq!(cache.get(cid_a), None);
+        cache.invalidate(cid_b);
+        assert_eq!(cache.get(cid_b), None);
+
+        cache.put(cid_a, buf_a, 4096);
+        cache.clear();
+        assert_eq!(cache.get(cid_a), None);
+    }
 
     #[test]
     fn diff_against_shadow_word_scan_matches_unaligned_and_multi_page_changes() {

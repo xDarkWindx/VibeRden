@@ -426,6 +426,7 @@ pub struct Maxwell3dVkSession {
     resident_draw_scratch: ResidentDrawScratch,
     blend_constants: [f32; 4],
     depth_bias: DepthBiasParams,
+    early_ssbo_lander_attached: Option<Arc<std::sync::atomic::AtomicBool>>,
     perf: Arc<Vk3dPerfAtomics>,
     _not_send_or_sync: PhantomData<*const ()>,
 }
@@ -635,6 +636,7 @@ impl Maxwell3dVkSession {
             resident_draw_scratch: ResidentDrawScratch::default(),
             blend_constants: [0.0; 4],
             depth_bias: DepthBiasParams::default(),
+            early_ssbo_lander_attached: None,
             perf: Arc::new(Vk3dPerfAtomics::default()),
             _not_send_or_sync: PhantomData,
         })
@@ -646,6 +648,20 @@ impl Maxwell3dVkSession {
 
     pub(crate) fn set_shared_image_id(&mut self, shared: Arc<AtomicU64>) {
         self.resident_surfaces.set_shared_image_id(shared);
+    }
+
+    pub(crate) fn set_early_ssbo_lander_flag(
+        &mut self,
+        flag: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.early_ssbo_lander_attached = Some(flag);
+    }
+
+    #[inline]
+    pub(super) fn defer_eager_until_submit_end(&self) -> bool {
+        self.early_ssbo_lander_attached
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     #[must_use]

@@ -1148,12 +1148,23 @@ impl StageWatchedEpochs<'_> {
     }
 }
 
+/// Watched 32-byte TIC/TSC descriptor word with optional pre-resolved physical address.
+pub(super) type WatchedDescWord = (GpuVAddr, Option<u64>, [u8; 32]);
+
 pub(super) fn validate_desc_words(
-    desc_words: &[(GpuVAddr, [u8; 32])],
+    desc_words: &[WatchedDescWord],
     bus: &mut dyn GpuMemoryBus,
 ) -> bool {
     let mut raw = [0u8; 32];
-    for &(va, expected_bytes) in desc_words {
+    for &(va, phys_opt, expected_bytes) in desc_words {
+        if let Some(pa) = phys_opt
+            && let Some(eq) = bus.bytes_equal_physical(pa, &expected_bytes)
+        {
+            if !eq {
+                return false;
+            }
+            continue;
+        }
         if bus.read_gpu(va, &mut raw).is_err() {
             return false;
         }

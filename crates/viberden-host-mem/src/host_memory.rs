@@ -4736,7 +4736,7 @@ mod tests {
     fn drain_and_close_unmaps_contiguous_runs_with_gaps_and_updates_counters() {
         let hp = probe_host_page_size().unwrap();
         let alloc_gran = probe_allocation_granularity().unwrap().max(hp.get());
-        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(4));
         let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
         let gran = arena.view_granularity();
         let cfg = HostMemoryConfig {

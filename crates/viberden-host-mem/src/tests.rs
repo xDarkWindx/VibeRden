@@ -4929,7 +4929,10 @@ fn w5b_shared_fastmem_backing_vm_failure_latches_faulted() {
 #[test]
 fn w5b_shared_fastmem_cpu_trap_vm_failure_latches_faulted() {
     let hp = probe_host_page_size().unwrap();
-    let gran = probe_allocation_granularity().unwrap();
+    // The test writes to two guest pages of one granule; Linux allocates in 4 KiB pages.
+    let gran = probe_allocation_granularity()
+        .unwrap()
+        .max(GUEST_PAGE_SIZE * 2);
     let dram_bytes = ByteLen::new(gran.saturating_mul(2));
     let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
     let cfg = HostMemoryConfig {
@@ -6025,7 +6028,7 @@ fn access_guard_translate_guest_range_returns_physical_segments_and_rejects_unma
 fn w30_fastmem_callback_cause_counters_and_split_count() {
     let hp = probe_host_page_size().unwrap();
     let alloc_gran = probe_allocation_granularity().unwrap();
-    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+    let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(4));
     let (dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
     let gran = arena.view_granularity();
     let cfg = HostMemoryConfig {

@@ -1852,7 +1852,8 @@ mod tests {
     fn single_4kib_page_mapping_inside_64kib_region_and_misaligned_rejection() {
         let hp = probe_host_page_size().unwrap();
         let alloc_gran = probe_allocation_granularity().unwrap();
-        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2));
+        // Linux allocates in host pages, so `2 * alloc_gran` alone would not reach page 5.
+        let dram_bytes = ByteLen::new(alloc_gran.saturating_mul(2).max(hp.get().saturating_mul(6)));
         let (_dev_mem, arena) = DeviceMemory::new_shared_with_fastmem(dram_bytes, hp, 24).unwrap();
         assert_eq!(arena.view_granularity(), hp.get());
 

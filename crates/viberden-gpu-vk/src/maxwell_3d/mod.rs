@@ -287,7 +287,6 @@ const fn finished_err() -> E {
     vk_err("maxwell_session_finished", vk::Result::ERROR_DEVICE_LOST)
 }
 
-#[derive(Clone)]
 struct LocalPipelineCacheEntry {
     vs_digest: ShaderBytecodeDigest,
     fs_digest: ShaderBytecodeDigest,
@@ -412,8 +411,8 @@ pub struct Maxwell3dVkSession {
     shader_builds: Arc<ShaderBuildCounters>,
     /// Single-owner zero-alloc pipeline lookup cache mirroring `pool` for standard VS+FS draws
     /// with precomputed digests (cleared before `pool.destroy_cached_pipelines` and on eviction).
-    local_pipeline_cache: FxHashMap<u64, Vec<LocalPipelineCacheEntry>>,
-    last_local_pipeline: Option<LocalPipelineCacheEntry>,
+    local_pipeline_cache: FxHashMap<u64, Vec<Arc<LocalPipelineCacheEntry>>>,
+    last_local_pipeline: Option<Arc<LocalPipelineCacheEntry>>,
     local_pipe_count: usize,
     local_pipe_hits: u64,
     local_pipe_evicted_seen: u64,

@@ -154,7 +154,7 @@ pub(crate) const fn canonical_resident_color_format(vk_format: vk::Format) -> vk
 ///
 /// Normalizes sRGB vs UNORM alias pairs so compatible views share one `VkImage`,
 /// while keeping incompatible formats distinct (`[B3]`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Eq)]
 pub(crate) struct ResidentSurfaceKey {
     pub(crate) phys_ranges: Arc<[(u64, u64)]>,
     pub(crate) width: u32,
@@ -170,6 +170,68 @@ pub(crate) struct ResidentSurfaceKey {
     /// Raw Maxwell guest ZETA format code (`None` for Color RTs), distinguishing e.g.
     /// `Z24UnormS8Uint` (`0x14`) from `S8Z24Unorm` (`0x16`) when mapped to the same host `VkFormat` (`#383 [D2]`, `#392 [D6]`).
     pub(crate) zeta_guest_format: Option<u32>,
+}
+
+impl PartialEq for ResidentSurfaceKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.canonical_format == other.canonical_format
+            && self.is_depth_stencil == other.is_depth_stencil
+            && self.layout == other.layout
+            && self.array_layers == other.array_layers
+            && self.depth == other.depth
+            && self.bpp_bytes == other.bpp_bytes
+            && self.sample_count == other.sample_count
+            && self.is_3d == other.is_3d
+            && self.zeta_guest_format == other.zeta_guest_format
+            && (Arc::ptr_eq(&self.phys_ranges, &other.phys_ranges)
+                || *self.phys_ranges == *other.phys_ranges)
+    }
+}
+
+impl std::hash::Hash for ResidentSurfaceKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let &[(start, len)] = &*self.phys_ranges {
+            state.write_u64(start);
+            state.write_u64(len);
+        } else {
+            state.write_usize(self.phys_ranges.len());
+            for &(start, len) in &*self.phys_ranges {
+                state.write_u64(start);
+                state.write_u64(len);
+            }
+        }
+        let dims = (u64::from(self.width) << 32) | u64::from(self.height);
+        let depth_layers = (u64::from(self.array_layers) << 32) | u64::from(self.depth);
+        let sample_bits = match self.sample_count {
+            Maxwell3dSampleCount::S1 => 0u64,
+            Maxwell3dSampleCount::S2 => 1u64,
+            Maxwell3dSampleCount::S4 => 2u64,
+            Maxwell3dSampleCount::S8 => 3u64,
+        };
+        let fmt_flags = (u64::from(self.canonical_format.as_raw().cast_unsigned()) << 32)
+            | (u64::from(self.bpp_bytes) << 8)
+            | (sample_bits << 2)
+            | (u64::from(self.is_depth_stencil) << 1)
+            | u64::from(self.is_3d);
+        let layout_word = match self.layout {
+            ResidentSurfaceLayout::Linear { pitch_bytes } => u64::from(pitch_bytes),
+            ResidentSurfaceLayout::BlockLinear {
+                block_height_log2,
+                block_depth_log2,
+            } => (1u64 << 32) | (u64::from(block_height_log2) << 8) | u64::from(block_depth_log2),
+        };
+        state.write_u64(dims);
+        state.write_u64(depth_layers);
+        state.write_u64(fmt_flags);
+        state.write_u64(layout_word);
+        if let Some(zeta) = self.zeta_guest_format {
+            state.write_u64((1u64 << 32) | u64::from(zeta));
+        }
+    }
 }
 
 /// Packing metadata required to read back and swizzle a resident surface to guest RAM on landing.
@@ -1578,5 +1640,39 @@ mod tests {
         idx.retire_pre_marks(2);
         assert!(!idx.overlaps(&[(0x40_0000, 0x1000)]));
         assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
+    }
+
+    #[test]
+    fn resident_surface_key_equal_across_distinct_arcs_and_consistent_hash() {
+        use std::hash::{BuildHasher, Hash};
+
+        let k1 = dummy_entry(0x50_0000, 0x4000, 0x4000, false, 1, false).key;
+        let mut k2 = k1.clone();
+        k2.phys_ranges = Arc::from([(0x50_0000_u64, 0x4000_u64)]);
+        assert!(!Arc::ptr_eq(&k1.phys_ranges, &k2.phys_ranges));
+        assert_eq!(k1, k2);
+        let bh = FxBuildHasher::default();
+        assert_eq!(bh.hash_one(&k1), bh.hash_one(&k2));
+
+        let mut k3 = k1.clone();
+        k3.phys_ranges = Arc::from([(0x50_0000_u64, 0x2000_u64), (0x50_4000_u64, 0x2000_u64)]);
+        let mut k4 = k3.clone();
+        k4.phys_ranges = Arc::from([(0x50_0000_u64, 0x2000_u64), (0x50_4000_u64, 0x2000_u64)]);
+        assert_ne!(k1, k3);
+        assert_eq!(k3, k4);
+        assert_eq!(bh.hash_one(&k3), bh.hash_one(&k4));
+
+        // Ensure HashMap lookup hits across distinct Arc instances.
+        let mut map: FxHashMap<ResidentSurfaceKey, u32> = FxHashMap::default();
+        map.insert(k1, 42);
+        map.insert(k3, 99);
+        assert_eq!(map.get(&k2), Some(&42));
+        assert_eq!(map.get(&k4), Some(&99));
+        let mut diff_zeta = k2.clone();
+        diff_zeta.zeta_guest_format = Some(0x14);
+        assert_ne!(k2, diff_zeta);
+        let mut h = FxHasher::default();
+        diff_zeta.hash(&mut h);
+        assert_ne!(h.finish(), bh.hash_one(&k2));
     }
 }

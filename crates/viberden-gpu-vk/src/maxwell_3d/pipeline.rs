@@ -1953,7 +1953,7 @@ impl Maxwell3dVkSession {
                         && e.vertex_layout == *vertex_layout
                 })
             {
-                let hit_entry = entry.clone();
+                let hit_entry = Arc::clone(entry);
                 let pipe_out = Arc::clone(&hit_entry.pipe);
                 self.last_local_pipeline = Some(hit_entry);
                 self.local_pipe_hits = self.local_pipe_hits.saturating_add(1);
@@ -1997,7 +1997,7 @@ impl Maxwell3dVkSession {
                 self.local_pipe_count = 0;
             }
             if let Ok(len_u8) = u8::try_from(fmt_len) {
-                let entry = LocalPipelineCacheEntry {
+                let entry = Arc::new(LocalPipelineCacheEntry {
                     vs_digest: vs_d,
                     fs_digest: fs_d,
                     target_formats: formats_arr,
@@ -2012,8 +2012,8 @@ impl Maxwell3dVkSession {
                     blend_state_len: len_u8,
                     rasterizer_state: norm_rast,
                     pipe: Arc::clone(&pipe),
-                };
-                self.last_local_pipeline = Some(entry.clone());
+                });
+                self.last_local_pipeline = Some(Arc::clone(&entry));
                 self.local_pipeline_cache
                     .entry(hash)
                     .or_default()

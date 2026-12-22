@@ -6,13 +6,12 @@ use ash::vk;
 use ash::vk::ImageLayout as Lay;
 use viberden_hw_spec::maxwell::MaxwellRtFormat;
 
+use super::compute::ResidentComputeState;
 use super::formats::map_rt_format_to_vk;
 use super::fused_draw::DrawTransient;
 use super::target_io::record_depth_fallback_if_emulated;
 use super::viewport::scale_session_extent;
-use super::{
-    COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, ResidentComputeState, finished_err,
-};
+use super::{COLOR_RANGE, MAX_COLOR_ATTACHMENTS, Maxwell3dVkSession, Res, finished_err};
 use crate::context_probe::vk_err;
 use crate::maxwell_3d_state::{
     BlendFactor, BlendState, Maxwell3dSampleCount, MaxwellDepthFormat, MaxwellDepthTarget,

@@ -4,13 +4,13 @@ Painel único de estado (sobrescrever no lugar; concluiu → remove; histórico 
 Princípios obrigatórios em [`PRINCIPLES.md`](../PRINCIPLES.md) e desenho atual em
 [`docs/architecture.md`](architecture.md).
 
-Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5f069c`; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN: `2394` testes em 42 suítes na época; em 2026-12-22 a `dev` em `8a61e5a` **não** está verde, ver D9)
+Atualizado: 2026-12-22 · branch `dev` (pós-Wave 29; Waves 1–29 + Delta-1/2 + A32 + GUI integradas; `cargo xtask check` GREEN em `c2e0627` no Linux com llvmpipe: `2867` testes em 52 suítes; GPU física e ponte `dynarmic` no Windows não conferidas nessa rodada)
 
 ---
 
 ## 1. Marco atual e fila
 
-**Marco atual (Wave 29 integrada, `cargo xtask check` GREEN: `2394` testes em 42 suítes, `57/57` `viberden-shader` `spirv-val` + golden corpus):**
+**Marco atual (Wave 29 integrada, `cargo xtask check` GREEN: `2867` testes em 52 suítes, `61/61` `viberden-shader` `spirv-val` + golden corpus):**
 - **Base Switch 1 madura (Waves 1–27 + Delta-1/2 + A32 + GUI, unanimidade AMD + NVIDIA em `f57597f`, `#325`/`#327`/`#329`/`#330`, `0 [B]`):**
   - CPU A64 + A32 (`Interp` + `dynarmic-base` + `verify-base`), `viberden-shader` (`TRANSLATOR_REVISION 21`, `spirv-val` + corpus golden), `VkMaxwell3dSink` + `VkKeplerComputeSink` + `VkFermi2dSink` + `PresentPassExecutor` (filtros `nearest|bilinear|bicubic|lanczos|gaussian|scaleforce|fsr1` e AA `none|fxaa|smaa`), `VkPipelineCache` privado em disco, `TextureDecodeCache` + ASTC 2D LDR puro em Rust, VIC/NVDEC contratos + compositor VIC, `.vrtrace` round-trip validado, SaveData persistente, `NSP`/`XCI`/`--update`/`--mod-dir` e GUI nativa (`viberden-theme` + `viberden-gui` + `viberden.ps1 gui`).
 - **Bring-up comercial Switch 1 + diagnósticos e caminhos (`03e2ba5..e835a65`):**
@@ -43,7 +43,6 @@ Atualizado: 2026-12-16 · branch `dev` (`origin/dev` pós-Wave 29; `main` em `d5
 | **D4** | Onde rodam os traces reais (§9, §13) | **Aberta (não bloqueia Fase 1)** | Fechar antes do primeiro trace comercial (fim da Fase 1 / Pokopia): armazenamento privado acessível às sessões na nuvem vs runner na máquina Windows do usuário, mais teto para itens aguardando validação no alvo. |
 | **D5** | Lastro de buffer do guest na GPU (§8.5) | **Aberta (não bloqueia Fase 1)** | Manter a cópia no consumo como referência. Medir custo por draw no primeiro trace pesado. Só testar espelho ou importação se houver ganho plausível e prova de estabilidade até a última leitura (§8.5 e §9). |
 | **D6** | Ritmo de iteração no bring-up de jogos | **Aberta** | Alinhar com o usuário: continuar direto na `dev` (otimizado com worktree quente + `cargo-mutants` filtrado) ou iterar bring-up rápido numa branch `exp/bringup` (`AGENTS.md` §4) promovendo em lotes revisados para a `dev`. |
-| **D9** | Clippy `-D warnings` e `viberden-gui` no Linux | **Aberta: reprovam os estágios 3 e 4 do `xtask check`** | Restam ~870 avisos, a maioria `indexing_slicing` e `arithmetic_side_effects` em caminho quente: corrigir por lote ou rever o lint. A GUI não compila no Linux (`winit` sem `x11`/`wayland`): habilitar a feature ou tirá-la do estágio. |
 
 ---
 

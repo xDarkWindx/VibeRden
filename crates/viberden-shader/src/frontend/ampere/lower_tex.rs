@@ -174,6 +174,39 @@ impl AmpereLowerCtx<'_> {
         }
     }
 
+    /// Unpacks the signed 4-bit texel offsets of `TEX`/`TLD`, one per spatial axis: x in `[3:0]`,
+    /// y in `[7:4]`, z in `[11:8]`.
+    fn packed_texel_offset(
+        &mut self,
+        reg: u8,
+        target: TexTarget,
+        insn_offset: u32,
+    ) -> Result<[Option<ValueId>; 3], ShaderError> {
+        if matches!(target, TexTarget::ColorCube | TexTarget::ColorArrayCube) {
+            return Err(ShaderError::UnsupportedFeature {
+                offset: insn_offset,
+                detail: "Ampere texel offset is illegal on cube textures",
+            });
+        }
+        let packed = self.read_u32(reg);
+        let count = self.const_u32(4);
+        let mut out = [None; 3];
+        let axes = usize::from(target.spatial_dims());
+        for (slot, first_bit) in out.iter_mut().zip([0, 4, 8]).take(axes) {
+            let first_bit = self.const_u32(first_bit);
+            *slot = Some(self.emit(
+                Some(IrType::U32),
+                Inst::BitFieldExtract {
+                    base: packed,
+                    offset: first_bit,
+                    count,
+                    signed: true,
+                },
+            ));
+        }
+        Ok(out)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "TEX decodes bound/bindless-UR/bindless-GPR handles, all 7 targets, LOD modes, dref, and aoffi"
@@ -208,86 +241,53 @@ impl AmpereLowerCtx<'_> {
             .saturating_add(usize::from(has_lod_reg))
             .saturating_add(usize::from(depth_compare));
         let mut regs = [REG_RZ; 8];
-        let mut gpr_handle = REG_RZ;
-        let mut offset_reg = src_b;
 
-        if bindless_gpr {
-            // The operand list is the coordinates (array index first), the handle, the LOD or
-            // bias, the texel offset and the depth reference. Scalar packs up to four of them as
-            // halves of A and B (1+1, 2+1, 2+2); otherwise the coordinates are consecutive from A
-            // and the rest from B (Vibeden `LowerBindlessSampleGeneral`). FE fs_846d8b433d35323d
-            // @0xc7d0 (scalar cube): x,y = R34,R35, z = R32, handle R33; @0xc7e0 (vector, LOD):
-            // coordinates R28..R30, handle R36 = B, LOD R37; @0x9b20 (scalar 2D, offset):
-            // x,y = R28,R29, handle R30 = B, offset R31.
-            let total = count
-                .saturating_add(1)
-                .saturating_add(usize::from(texel_offset));
-            let mut list = [REG_RZ; 10];
-            for (k, slot) in list.iter_mut().take(total).enumerate() {
-                let k_u8 = u8::try_from(k).unwrap_or(u8::MAX);
-                *slot = if scalar && total <= 4 {
-                    match (total, k) {
-                        (_, 0) => src_a,
-                        (3 | 4, 1) => src_a.saturating_add(1),
-                        (2, _) => src_b,
-                        _ => src_b.saturating_add(k_u8.saturating_sub(2)),
-                    }
-                } else if k < coord_count {
-                    src_a.saturating_add(k_u8)
-                } else {
-                    let coord_u8 = u8::try_from(coord_count).unwrap_or(u8::MAX);
-                    src_b.saturating_add(k_u8.saturating_sub(coord_u8))
-                };
-            }
-            let at = |i: usize| list.get(i).copied().unwrap_or(REG_RZ);
-            gpr_handle = at(coord_count);
-            let mut pos = coord_count.saturating_add(1);
-            for (k, slot) in regs.iter_mut().take(coord_count).enumerate() {
-                *slot = at(k);
-            }
-            let mut next_reg = coord_count;
-            if has_lod_reg {
-                if let Some(slot) = regs.get_mut(next_reg) {
-                    *slot = at(pos);
+        // One operand list for every form: the coordinates (array index first), the GPR handle, the
+        // LOD or bias, the texel offset and the depth reference. Scalar packs up to four of them as
+        // halves of A and B (1+1, 2+1, 2+2); otherwise the coordinates are consecutive from A and
+        // the rest from B (Vibeden `LowerBindlessSampleGeneral`, general 0xb60 path). FE
+        // fs_846d8b433d35323d @0xc7d0 (scalar cube): x,y = R34,R35, z = R32, handle R33; @0xc7e0
+        // (vector, LOD): coordinates R28..R30, handle R36 = B, LOD R37; @0x9b20 (scalar 2D,
+        // offset): x,y = R28,R29, handle R30 = B, offset R31.
+        let total = count
+            .saturating_add(usize::from(bindless_gpr))
+            .saturating_add(usize::from(texel_offset));
+        let mut list = [REG_RZ; 10];
+        for (k, slot) in list.iter_mut().take(total).enumerate() {
+            let k_u8 = u8::try_from(k).unwrap_or(u8::MAX);
+            *slot = if scalar && total <= 4 {
+                match (total, k) {
+                    (_, 0) => src_a,
+                    (3 | 4, 1) => src_a.saturating_add(1),
+                    (2, _) => src_b,
+                    _ => src_b.saturating_add(k_u8.saturating_sub(2)),
                 }
-                next_reg = next_reg.saturating_add(1);
-                pos = pos.saturating_add(1);
-            }
-            if texel_offset {
-                offset_reg = at(pos);
-                pos = pos.saturating_add(1);
-            }
-            if depth_compare && let Some(slot) = regs.get_mut(next_reg) {
+            } else if k < coord_count {
+                src_a.saturating_add(k_u8)
+            } else {
+                let coord_u8 = u8::try_from(coord_count).unwrap_or(u8::MAX);
+                src_b.saturating_add(k_u8.saturating_sub(coord_u8))
+            };
+        }
+        let at = |i: usize| list.get(i).copied().unwrap_or(REG_RZ);
+        for (k, slot) in regs.iter_mut().take(coord_count).enumerate() {
+            *slot = at(k);
+        }
+        let mut pos = coord_count;
+        let gpr_handle = if bindless_gpr { at(pos) } else { REG_RZ };
+        pos = pos.saturating_add(usize::from(bindless_gpr));
+        let mut next_reg = coord_count;
+        if has_lod_reg {
+            if let Some(slot) = regs.get_mut(next_reg) {
                 *slot = at(pos);
             }
-        } else if texel_offset {
-            regs[0] = src_a;
-            regs[1] = src_a.saturating_add(1);
-            if lod_mode_code == 3 {
-                regs[2] = src_b;
-                offset_reg = src_b.saturating_add(1);
-            }
-        } else if scalar {
-            for (k, slot) in regs.iter_mut().take(count).enumerate() {
-                let k_u8 = u8::try_from(k).unwrap_or(0);
-                *slot = if count <= 2 {
-                    if k == 0 { src_a } else { src_b }
-                } else if k < 2 {
-                    src_a.saturating_add(k_u8)
-                } else {
-                    src_b.saturating_add(k_u8.saturating_sub(2))
-                };
-            }
-        } else {
-            let coord_u8 = u8::try_from(coord_count).unwrap_or(u8::MAX);
-            for (k, slot) in regs.iter_mut().take(count).enumerate() {
-                let k_u8 = u8::try_from(k).unwrap_or(0);
-                *slot = if k < coord_count {
-                    src_a.saturating_add(k_u8)
-                } else {
-                    src_b.saturating_add(k_u8.saturating_sub(coord_u8))
-                };
-            }
+            next_reg = next_reg.saturating_add(1);
+            pos = pos.saturating_add(1);
+        }
+        let offset_reg = at(pos);
+        pos = pos.saturating_add(usize::from(texel_offset));
+        if depth_compare && let Some(slot) = regs.get_mut(next_reg) {
+            *slot = at(pos);
         }
 
         let mut heap_handle = None;
@@ -386,28 +386,7 @@ impl AmpereLowerCtx<'_> {
             None
         };
         let offset = if texel_offset {
-            let packed = self.read_u32(offset_reg);
-            let c0 = self.const_u32(0);
-            let c4 = self.const_u32(4);
-            let ox = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c0,
-                    count: c4,
-                    signed: true,
-                },
-            );
-            let oy = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c4,
-                    count: c4,
-                    signed: true,
-                },
-            );
-            [Some(ox), Some(oy), None]
+            self.packed_texel_offset(offset_reg, target, insn.offset)?
         } else {
             [None, None, None]
         };
@@ -557,28 +536,7 @@ impl AmpereLowerCtx<'_> {
             self.const_u32(0)
         };
         let offset = if texel_offset {
-            let packed = self.read_u32(offset_reg);
-            let c0 = self.const_u32(0);
-            let c4 = self.const_u32(4);
-            let ox = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c0,
-                    count: c4,
-                    signed: true,
-                },
-            );
-            let oy = self.emit(
-                Some(IrType::U32),
-                Inst::BitFieldExtract {
-                    base: packed,
-                    offset: c4,
-                    count: c4,
-                    signed: true,
-                },
-            );
-            [Some(ox), Some(oy), None]
+            self.packed_texel_offset(offset_reg, target, insn.offset)?
         } else {
             [None, None, None]
         };

@@ -2075,3 +2075,165 @@ fn ampere_tex_vector_extra_regs_and_tld_aoffi_validate_with_spirv_val() {
         "TEX with dest_b == RZ must discard channels 2..3 and preserve live R2"
     );
 }
+
+#[test]
+fn ampere_tex_offset_has_one_component_per_axis_and_follows_the_lod() {
+    use viberden_shader::frontend::ampere::lower_ampere;
+    use viberden_shader::ir::{Inst, TexLodMode, ValueId};
+
+    // Ocarina (0400486024DEC000) samples a 3D texture with a texel offset. Every operand register
+    // holds a different value, so a wrong register shows up as a wrong value.
+    struct Case {
+        label: &'static str,
+        dim: u32,
+        scalar: bool,
+        lod_mode: u32,
+        depth: bool,
+        /// Values from R10 (A) and from R20 (B).
+        a: &'static [u32],
+        b: &'static [u32],
+        coords: &'static [u32],
+        lod: Option<u32>,
+        dref: Option<u32>,
+        offset: [Option<i32>; 3],
+    }
+    let cases = [
+        Case {
+            label: "3D vector LL",
+            dim: 2,
+            scalar: false,
+            lod_mode: 3,
+            depth: false,
+            a: &[101, 102, 103],
+            b: &[104, 0x7F1],
+            coords: &[101, 102, 103],
+            lod: Some(104),
+            dref: None,
+            offset: [Some(1), Some(-1), Some(7)],
+        },
+        Case {
+            label: "3D scalar implicit",
+            dim: 2,
+            scalar: true,
+            lod_mode: 0,
+            depth: false,
+            a: &[101, 102],
+            b: &[103, 0x8E2],
+            coords: &[101, 102, 103],
+            lod: None,
+            dref: None,
+            offset: [Some(2), Some(-2), Some(-8)],
+        },
+        Case {
+            label: "2D scalar bias",
+            dim: 1,
+            scalar: true,
+            lod_mode: 2,
+            depth: false,
+            a: &[101, 102],
+            b: &[104, 0x021],
+            coords: &[101, 102],
+            lod: Some(104),
+            dref: None,
+            offset: [Some(1), Some(2), None],
+        },
+        Case {
+            label: "2D scalar depth",
+            dim: 1,
+            scalar: true,
+            lod_mode: 0,
+            depth: true,
+            a: &[101, 102],
+            b: &[0x021, 105],
+            coords: &[101, 102],
+            lod: None,
+            dref: Some(105),
+            offset: [Some(1), Some(2), None],
+        },
+    ];
+    for case in cases {
+        let mask = if case.depth { 1 } else { 0xF };
+        // 0xB60 bound TEX: bank 0, word 8; second destination R2.
+        let w1 = 20u32 | (8 << 8) | (u32::from(case.scalar) << 28) | (case.dim << 29);
+        let w2 = 2u32
+            | (mask << 8)
+            | (1 << 12)
+            | (u32::from(case.depth) << 14)
+            | (7 << 17)
+            | (case.lod_mode << 23);
+        let mut insns: Vec<[u32; 4]> = Vec::new();
+        for (base, values) in [(10u8, case.a), (20u8, case.b)] {
+            for (reg, &value) in (base..).zip(values) {
+                insns.push(enc_mov32i(reg, value));
+            }
+        }
+        insns.push([pt_w0(0xB60, 0, 10), w1, w2, 0]);
+        insns.push(enc_exit());
+        let fs_hdr = MaxwellHeader::synthetic_fragment(&[], 0x0000_000F, false);
+        let stream = build_ampere_stream(fs_hdr, &insns);
+        let res = translate_ampere_to_spirv(&stream, &TranslateConfig::default())
+            .unwrap_or_else(|err| panic!("{}: {err}", case.label));
+        assert_spirv_val_passes(case.label, &res.spirv);
+
+        let header = MaxwellHeader::parse(&fs_hdr).expect("fragment header");
+        let prog = lower_ampere(
+            &header,
+            &pack_instructions(&insns),
+            &TranslateConfig::default(),
+        )
+        .expect("lower")
+        .program;
+        let nodes: Vec<_> = prog.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+        let inst_of = |id: ValueId| nodes.iter().find(|n| n.id == id).map(|n| &n.inst);
+        let value_of = |id: ValueId| match inst_of(id) {
+            Some(Inst::ConstU32(value)) => Some(*value),
+            Some(Inst::BitcastU32ToF32(src)) => match inst_of(*src) {
+                Some(Inst::ConstU32(value)) => Some(*value),
+                _ => None,
+            },
+            _ => None,
+        };
+        let signed_field = |id: ValueId| match inst_of(id) {
+            Some(Inst::BitFieldExtract {
+                base,
+                offset,
+                count,
+                signed: true,
+            }) => {
+                let (base, first, count) =
+                    (value_of(*base)?, value_of(*offset)?, value_of(*count)?);
+                let top = 32 - first - count;
+                Some((base << top).cast_signed() >> (32 - count))
+            }
+            _ => None,
+        };
+        let Some(Inst::SampleTex {
+            coords,
+            lod,
+            dref,
+            offset,
+            ..
+        }) = nodes
+            .iter()
+            .map(|n| &n.inst)
+            .find(|i| matches!(i, Inst::SampleTex { .. }))
+        else {
+            panic!("{}: no SampleTex", case.label);
+        };
+        let got: Vec<_> = coords.iter().flatten().map(|&c| value_of(c)).collect();
+        let want: Vec<_> = case.coords.iter().copied().map(Some).collect();
+        assert_eq!(got, want, "{}: coordinates", case.label);
+        let lod = match lod {
+            TexLodMode::Bias(v) | TexLodMode::ExplicitLod(v) => value_of(*v),
+            _ => None,
+        };
+        assert_eq!(lod, case.lod, "{}: LOD", case.label);
+        assert_eq!(dref.and_then(value_of), case.dref, "{}: dref", case.label);
+        assert_eq!(
+            offset.map(|v| v.and_then(signed_field)),
+            case.offset,
+            "{}: texel offset",
+            case.label
+        );
+    }
+}

@@ -2341,8 +2341,8 @@ mod tests {
             (0x50_0000, 0x1000),
             (0x30_0000, 0),
         ]);
-        assert!(heap.dirty_crop_slots.is_empty());
-        assert!(heap.dirty_mip_chain_slots.is_empty());
+        assert_eq!(heap.dirty_crop_slots.len(), 0);
+        assert_eq!(heap.dirty_mip_chain_slots.len(), 0);
 
         // Write hitting only the tail of `mc_wide` past `mc_narrow` must still mark `mc_wide`
         // via `prefix_max_end` and leave `mc_narrow` clean.

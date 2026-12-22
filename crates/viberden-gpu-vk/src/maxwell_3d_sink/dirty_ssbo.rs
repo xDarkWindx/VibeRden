@@ -11,6 +11,14 @@ use crate::resident_surfaces::{FxHashSet, normalize_phys_ranges, ranges_overlap}
 /// Cache entry and physical segments an SSBO is landed into.
 type EarlyLandTarget = (u64, Arc<[(u64, u64, u64)]>);
 
+/// Result of advancing a dirty SSBO record's `write_seq`.
+pub(super) enum EarlyLandWriteSeqStatus {
+    /// No early landing is in flight; `HostMemory` pages are already armed.
+    Updated,
+    /// An async early landing is currently committing; caller must synchronize `HostMemory`.
+    EarlyLandingActive(Arc<[(u64, u64)]>),
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct DirtySsboRecord {
     pub(super) entry_base: u64,
@@ -378,15 +386,24 @@ impl DirtySsboIndex {
             .map_or_else(Vec::new, |r| r.dirty_spans.clone())
     }
 
-    pub(super) fn set_write_seq_and_clone_phys(
+    /// Advances `rec.write_seq` to at least `write_seq` and returns `EarlyLandingActive(phys)`
+    /// only when an asynchronous early landing is actively in flight (`block_overlays == true`),
+    /// avoiding redundant `HostMemory` `PageLedger` page walks on repeated compute dispatches.
+    pub(super) fn set_write_seq_if_early_landing(
         &self,
         content_id: u64,
         write_seq: u64,
-    ) -> Option<Arc<[(u64, u64)]>> {
+    ) -> Option<EarlyLandWriteSeqStatus> {
         let mut guard = self.records.lock().unwrap_or_else(PoisonError::into_inner);
         let rec = guard.iter_mut().find(|r| r.content_id == content_id)?;
         rec.write_seq = rec.write_seq.max(write_seq);
-        Some(Arc::clone(&rec.phys_ranges))
+        if rec.block_overlays {
+            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(Arc::clone(
+                &rec.phys_ranges,
+            )))
+        } else {
+            Some(EarlyLandWriteSeqStatus::Updated)
+        }
     }
 
     pub(super) fn begin_early_land(
@@ -744,5 +761,40 @@ impl DirtySsboIndex {
             .unwrap_or_else(PoisonError::into_inner);
         self.has_pending_syncs.store(false, Ordering::Release);
         std::mem::take(&mut *guard)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirtySsboIndex, EarlyLandWriteSeqStatus};
+
+    #[test]
+    fn set_write_seq_if_early_landing_skips_host_sync_unless_early_land_active() {
+        let idx = DirtySsboIndex::default();
+        let _ = idx.insert_dirty_spans(0x10_0000, 42, 1, &[(0, 0x1000)], &[(0, 0x50_0000, 0x1000)]);
+
+        // Idle case: bumps write_seq without returning phys ranges.
+        assert!(matches!(
+            idx.set_write_seq_if_early_landing(42, 2),
+            Some(EarlyLandWriteSeqStatus::Updated)
+        ));
+        // Stale early land (expected=1 vs current=2) is rejected in O(1).
+        assert!(idx.begin_early_land(42, 1).is_none());
+
+        // Matching early land sets `block_overlays = true`.
+        assert!(idx.begin_early_land(42, 2).is_some());
+        // Concurrent dispatch arriving mid-early-land MUST receive phys ranges to synchronize HostMemory.
+        match idx.set_write_seq_if_early_landing(42, 3) {
+            Some(EarlyLandWriteSeqStatus::EarlyLandingActive(ranges)) => {
+                assert_eq!(&*ranges, &[(0x50_0000, 0x1000)]);
+            }
+            _ => panic!("expected EarlyLandingActive while begin_early_land is in flight"),
+        }
+        // Finishing the stale early land (expected=2 != 3) retains the record and clears block_overlays.
+        idx.finish_early_land(42, 2, true);
+        assert!(matches!(
+            idx.set_write_seq_if_early_landing(42, 4),
+            Some(EarlyLandWriteSeqStatus::Updated)
+        ));
     }
 }

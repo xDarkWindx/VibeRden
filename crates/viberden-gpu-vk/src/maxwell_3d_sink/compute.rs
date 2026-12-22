@@ -1172,15 +1172,20 @@ impl VkMaxwell3dSink {
                     if already_covered {
                         if is_eager {
                             let ws = self.next_work_seq();
-                            if let Some(existing_phys) = self
+                            if let Some(status) = self
                                 .dirty_ssbos
-                                .set_write_seq_and_clone_phys(content_id, ws.get())
+                                .set_write_seq_if_early_landing(content_id, ws.get())
                             {
-                                bus.advance_gpu_image_producer_work_seq(
-                                    producer_id,
-                                    &existing_phys,
-                                    ws,
-                                )?;
+                                if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
+                                    existing_phys,
+                                ) = status
+                                {
+                                    bus.advance_gpu_image_producer_work_seq(
+                                        producer_id,
+                                        &existing_phys,
+                                        ws,
+                                    )?;
+                                }
                                 if let Some(slot) = req
                                     .eager_readback_ids
                                     .iter_mut()
@@ -1202,15 +1207,20 @@ impl VkMaxwell3dSink {
                         self.local_dirty_ssbo_spans.insert(content_id, live_spans);
                         if is_eager {
                             let ws = self.next_work_seq();
-                            if let Some(existing_phys) = self
+                            if let Some(status) = self
                                 .dirty_ssbos
-                                .set_write_seq_and_clone_phys(content_id, ws.get())
+                                .set_write_seq_if_early_landing(content_id, ws.get())
                             {
-                                bus.advance_gpu_image_producer_work_seq(
-                                    producer_id,
-                                    &existing_phys,
-                                    ws,
-                                )?;
+                                if let super::dirty_ssbo::EarlyLandWriteSeqStatus::EarlyLandingActive(
+                                    existing_phys,
+                                ) = status
+                                {
+                                    bus.advance_gpu_image_producer_work_seq(
+                                        producer_id,
+                                        &existing_phys,
+                                        ws,
+                                    )?;
+                                }
                                 if let Some(slot) = req
                                     .eager_readback_ids
                                     .iter_mut()

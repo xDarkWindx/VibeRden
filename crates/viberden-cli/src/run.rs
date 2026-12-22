@@ -56,6 +56,7 @@ use viberden_hos::loader::{
     load_exefs_into_page_table, load_nro_into_page_table, plan_exefs_load, plan_nro_load,
 };
 use viberden_hos::memory_types::{AddressSpaceKind, MemoryPermission, MemoryState, RegionBounds};
+#[cfg(feature = "dynarmic")]
 use viberden_hos::multicore::{MultiCoreCpuEnv, MultiCoreGuestMachine, SharedGuestClock};
 use viberden_hos::page_table::{
     DEFAULT_MAX_VM_REGIONS, HOS_ASLR_START_32, HOS_ASLR_START_39, HOS_MAP_SMALL_END_32,
@@ -105,9 +106,11 @@ use viberden_memory_model::{
     PageRewatchConfig, ReadTrapMode,
 };
 use viberden_policy::{
-    CpuAccuracyMode, CpuThreadingMode, GpuResidencyMode, MemoryLayoutMode, PageRewatchMode,
-    PolicyId, PolicyOrigin, PolicyProblem, PolicySet, ProducerCpuWriteMode,
+    CpuAccuracyMode, GpuResidencyMode, MemoryLayoutMode, PolicyId, PolicyOrigin, PolicyProblem,
+    PolicySet, ProducerCpuWriteMode,
 };
+#[cfg(feature = "dynarmic")]
+use viberden_policy::{CpuThreadingMode, PageRewatchMode};
 use viberden_types::{
     ByteLen, ChannelHandle, ContentEpoch, CpuContext, CpuContextA32, CpuCore, CpuCoreA32, CpuEnv,
     CpuMemoryFault, DataCacheOp, GUEST_PAGE_MASK, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GpuFenceSeq,
@@ -561,6 +564,7 @@ impl ProducerLander for DynamicGpuProducerLander {
 type LandingRequest = (Vec<(u64, u64)>, bool, bool);
 
 /// What a session returned, with its fastmem and producer access counters.
+#[cfg(feature = "dynarmic")]
 type HostSessionOutcome<T> = (T, FastmemSessionDiag, (u64, u64, u64, u64));
 
 type CliHostMemory = HostMemory<PublishedTranslator, DynamicGpuProducerLander>;

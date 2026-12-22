@@ -3534,14 +3534,23 @@ impl Eq for LiveSessionLogWeak {}
 struct CliPerfTiming {
     gpfifo_ns: u64,
     gpfifo_calls: u64,
+    gpfifo_entries: u64,
+    gpfifo_sync_entries: u64,
     gpfifo_pb_words: u64,
     gpfifo_cbuf_updates: u64,
     gpfifo_i2m_uploads: u64,
+    semaphore_acquires: u64,
+    macro_reads: u64,
+    draw_bases: u64,
+    draw_deltas: u64,
     core_fetch_ns: u64,
     core_3d_front_ns: u64,
     core_3d_op_ns: u64,
+    core_cbuf_flush_ns: u64,
+    core_dma_i2m_ns: u64,
     core_2d_ns: u64,
     core_comp_ns: u64,
+    async_flush_ns: u64,
     sink3d_ns: u64,
     compute_ns: u64,
     compute_land_ns: u64,
@@ -3576,9 +3585,15 @@ impl CliPerfTiming {
 
     fn format_cli_line(&self) -> String {
         format!(
-            "timing_ms: gpfifo={:.1} (calls={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/2d:{:.1}/cp:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
+            "timing_ms: gpfifo={:.1} (calls={} ent={} sync={} acq={} mrd={} db={} dd={} pb_w={} cb_u={} i2m={} s3d={:.1} core=fe:{:.1}/3f:{:.1}/3o:{:.1}/cb:{:.1}/di:{:.1}/2d:{:.1}/cp:{:.1}/af:{:.1}) compute={:.1} (land={:.1}) blit2d={:.1} present={:.1} (vram={:.1} read={:.1} dec={:.1} upl={:.1}) fallback_why=(crop={} xform={} phys={} vram={})",
             Self::ns_to_ms(self.gpfifo_ns),
             self.gpfifo_calls,
+            self.gpfifo_entries,
+            self.gpfifo_sync_entries,
+            self.semaphore_acquires,
+            self.macro_reads,
+            self.draw_bases,
+            self.draw_deltas,
             self.gpfifo_pb_words,
             self.gpfifo_cbuf_updates,
             self.gpfifo_i2m_uploads,
@@ -3586,8 +3601,11 @@ impl CliPerfTiming {
             Self::ns_to_ms(self.core_fetch_ns),
             Self::ns_to_ms(self.core_3d_front_ns),
             Self::ns_to_ms(self.core_3d_op_ns),
+            Self::ns_to_ms(self.core_cbuf_flush_ns),
+            Self::ns_to_ms(self.core_dma_i2m_ns),
             Self::ns_to_ms(self.core_2d_ns),
             Self::ns_to_ms(self.core_comp_ns),
+            Self::ns_to_ms(self.async_flush_ns),
             Self::ns_to_ms(self.compute_ns),
             Self::ns_to_ms(self.compute_land_ns),
             Self::ns_to_ms(self.blit2d_ns),
@@ -3871,6 +3889,30 @@ impl CliGpuExecDiagnostics {
             .dma_ops
             .saturating_add(stats.dma_copies.saturating_add(stats.dma_clears));
         self.i2m_uploads = self.i2m_uploads.saturating_add(stats.i2m_uploads);
+        self.perf_timing.gpfifo_entries = self
+            .perf_timing
+            .gpfifo_entries
+            .saturating_add(stats.gpfifo_entries);
+        self.perf_timing.gpfifo_sync_entries = self
+            .perf_timing
+            .gpfifo_sync_entries
+            .saturating_add(stats.gpfifo_sync_entries);
+        self.perf_timing.semaphore_acquires = self
+            .perf_timing
+            .semaphore_acquires
+            .saturating_add(stats.semaphore_acquires);
+        self.perf_timing.macro_reads = self
+            .perf_timing
+            .macro_reads
+            .saturating_add(stats.macro_reads);
+        self.perf_timing.draw_bases = self
+            .perf_timing
+            .draw_bases
+            .saturating_add(stats.draw_bases);
+        self.perf_timing.draw_deltas = self
+            .perf_timing
+            .draw_deltas
+            .saturating_add(stats.draw_deltas);
         self.perf_timing.gpfifo_pb_words = self
             .perf_timing
             .gpfifo_pb_words
@@ -3895,6 +3937,14 @@ impl CliGpuExecDiagnostics {
             .perf_timing
             .core_3d_op_ns
             .saturating_add(stats.m3d_op_ns);
+        self.perf_timing.core_cbuf_flush_ns = self
+            .perf_timing
+            .core_cbuf_flush_ns
+            .saturating_add(stats.cbuf_flush_ns);
+        self.perf_timing.core_dma_i2m_ns = self
+            .perf_timing
+            .core_dma_i2m_ns
+            .saturating_add(stats.dma_i2m_ns);
         self.perf_timing.core_2d_ns = self.perf_timing.core_2d_ns.saturating_add(stats.m2d_ns);
         self.perf_timing.core_comp_ns =
             self.perf_timing.core_comp_ns.saturating_add(stats.mcomp_ns);
@@ -4792,7 +4842,11 @@ impl CliMaxwellGpuBackend {
         };
         self.bus_scratch = bus.inner.scratch.into_inner();
         let gpfifo_ns = u64::try_from(t_gpfifo.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let t_af = timing_enabled.then(Instant::now);
         let flush_res = self.sink_3d.flush_pending_async_msgs();
+        let async_flush_ns = t_af.map_or(0, |t0| {
+            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
         match outcome {
             Ok((stats, completed)) => {
                 if let Err(err) = flush_res {
@@ -4807,6 +4861,8 @@ impl CliMaxwellGpuBackend {
                         d.perf_timing.compute_ns =
                             d.perf_timing.compute_ns.saturating_add(compute_ns);
                         d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                        d.perf_timing.async_flush_ns =
+                            d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
                         d.record_err(label);
                         d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                     }
@@ -4821,6 +4877,8 @@ impl CliMaxwellGpuBackend {
                     d.perf_timing.sink3d_ns = d.perf_timing.sink3d_ns.saturating_add(sink3d_ns);
                     d.perf_timing.compute_ns = d.perf_timing.compute_ns.saturating_add(compute_ns);
                     d.perf_timing.blit2d_ns = d.perf_timing.blit2d_ns.saturating_add(blit2d_ns);
+                    d.perf_timing.async_flush_ns =
+                        d.perf_timing.async_flush_ns.saturating_add(async_flush_ns);
                     d.record_ok(stats);
                     d.sync_sink_diag(&self.sink_3d, &self.sink_compute);
                 }

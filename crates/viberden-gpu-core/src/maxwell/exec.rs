@@ -602,12 +602,18 @@ struct ChannelSinks<'a> {
 pub struct SubmitStats {
     /// GPFIFO entries validated and processed.
     pub gpfifo_entries: u64,
+    /// GPFIFO entries carrying the hardware `sync` barrier bit (bit 63).
+    pub gpfifo_sync_entries: u64,
     /// Pushbuffer 32-bit words fetched and decoded.
     pub pushbuffer_words: u64,
     /// Host1x syncpoint increments executed.
     pub syncpoint_increments: u64,
     /// 4-byte or 16-byte semaphore/query releases written.
     pub semaphore_releases: u64,
+    /// Puller and 3D semaphore acquires evaluated.
+    pub semaphore_acquires: u64,
+    /// Memory reads performed by Maxwell 3D macros (`ConditionalRender` / MME64 DMA).
+    pub macro_reads: u64,
     /// Inline-to-memory uploads executed.
     pub i2m_uploads: u64,
     /// Maxwell DMA copy operations executed.
@@ -627,6 +633,10 @@ pub struct SubmitStats {
     pub clears_3d: u64,
     /// Maxwell 3D draw operations dispatched to the 3D sink.
     pub draws_3d: u64,
+    /// Draws that required a full base snapshot (`draw_state_gen` or `ampere_mode` changed).
+    pub draw_bases: u64,
+    /// Draws that reused the cached base snapshot via delta update.
+    pub draw_deltas: u64,
     /// Kepler/Maxwell Compute (`0xB1C0`) dispatches executed via a [`KeplerComputeSink`].
     pub compute_dispatches: u64,
     /// Times the channel stopped at a semaphore acquire whose value was not there yet.
@@ -635,8 +645,12 @@ pub struct SubmitStats {
     pub fetch_ns: u64,
     /// Wall time spent in `Maxwell3dEngine::call_method_with_bus` (including MME macros) (ns).
     pub m3d_front_ns: u64,
-    /// Wall time spent in `execute_3d_op` + CBUF flush (ns).
+    /// Wall time spent in `execute_3d_op` (ns).
     pub m3d_op_ns: u64,
+    /// Wall time spent flushing batched inline `CONST_BUFFER_DATA` writes to guest memory (ns).
+    pub cbuf_flush_ns: u64,
+    /// Wall time spent in DMA copies/clears, puller I2M uploads, and semaphore releases (ns).
+    pub dma_i2m_ns: u64,
     /// Wall time spent in Fermi 2D ops (ns).
     pub m2d_ns: u64,
     /// Wall time spent in Compute engine ops (ns).
@@ -808,19 +822,36 @@ struct LazyFlushMacroBus<'a> {
     bus: &'a mut dyn GpuMemoryBus,
     pending: &'a mut PendingCbufWrite,
     flush_err: Option<GpuExecError>,
+    macro_reads: u64,
+    cbuf_flush_ns: u64,
+    timing_enabled: bool,
 }
 
 impl<'a> LazyFlushMacroBus<'a> {
-    fn new(bus: &'a mut dyn GpuMemoryBus, pending: &'a mut PendingCbufWrite) -> Self {
+    fn new(
+        bus: &'a mut dyn GpuMemoryBus,
+        pending: &'a mut PendingCbufWrite,
+        timing_enabled: bool,
+    ) -> Self {
         Self {
             bus,
             pending,
             flush_err: None,
+            macro_reads: 0,
+            cbuf_flush_ns: 0,
+            timing_enabled,
         }
     }
 
     fn ensure_flushed(&mut self) -> Result<(), GpuExecError> {
-        if let Err(err) = self.pending.flush(self.bus) {
+        let t = (self.timing_enabled && !self.pending.runs.is_empty()).then(std::time::Instant::now);
+        let res = self.pending.flush(self.bus);
+        if let Some(t0) = t {
+            self.cbuf_flush_ns = self
+                .cbuf_flush_ns
+                .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        if let Err(err) = res {
             self.flush_err = Some(err);
             return Err(GpuExecError::InvalidSurface("pending cbuf flush failed"));
         }
@@ -831,6 +862,7 @@ impl<'a> LazyFlushMacroBus<'a> {
 impl GpuMemoryBus for LazyFlushMacroBus<'_> {
     fn read_gpu(&mut self, gpu_va: GpuVAddr, dst: &mut [u8]) -> Result<(), GpuExecError> {
         self.ensure_flushed()?;
+        self.macro_reads = self.macro_reads.saturating_add(1);
         self.bus.read_gpu(gpu_va, dst)
     }
 
@@ -845,6 +877,7 @@ impl GpuMemoryBus for LazyFlushMacroBus<'_> {
         dst: &mut [u8],
     ) -> Result<u64, GpuExecError> {
         self.ensure_flushed()?;
+        self.macro_reads = self.macro_reads.saturating_add(1);
         self.bus.read_gpu_zero_unmapped(gpu_va, dst)
     }
 
@@ -1893,7 +1926,9 @@ impl MaxwellChannelExecutor {
                     let pre_sub = stats
                         .m3d_op_ns
                         .saturating_add(stats.m2d_ns)
-                        .saturating_add(stats.mcomp_ns);
+                        .saturating_add(stats.mcomp_ns)
+                        .saturating_add(stats.cbuf_flush_ns)
+                        .saturating_add(stats.dma_i2m_ns);
                     while let Some(op) = work.ops.pop_front() {
                         if let MaxwellOpKind::Semaphore(SemaphoreAction::Acquire {
                             addr,
@@ -1901,14 +1936,17 @@ impl MaxwellChannelExecutor {
                             op: compare,
                         }) = &op.kind
                         {
-                            pending_cbuf.flush(bus)?;
+                            self.flush_pending_cbuf(&mut pending_cbuf, bus, stats)?;
+                            stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                             self.last_op_tag = "puller_semaphore_acquire";
                             if !evaluate_semaphore_acquire(bus, *addr, *payload, *compare)? {
                                 if let Some(tb) = t_batch {
                                     let post_sub = stats
                                         .m3d_op_ns
                                         .saturating_add(stats.m2d_ns)
-                                        .saturating_add(stats.mcomp_ns);
+                                        .saturating_add(stats.mcomp_ns)
+                                        .saturating_add(stats.cbuf_flush_ns)
+                                        .saturating_add(stats.dma_i2m_ns);
                                     let batch_ns =
                                         u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
                                     stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
@@ -1926,12 +1964,14 @@ impl MaxwellChannelExecutor {
                             .set_native_ampere_mode(puller.is_native_ampere_mode());
                         self.execute_op(op, &mut ops_3d, &mut pending_cbuf, bus, sinks, stats)?;
                     }
-                    pending_cbuf.flush(bus)?;
+                    self.flush_pending_cbuf(&mut pending_cbuf, bus, stats)?;
                     if let Some(tb) = t_batch {
                         let post_sub = stats
                             .m3d_op_ns
                             .saturating_add(stats.m2d_ns)
-                            .saturating_add(stats.mcomp_ns);
+                            .saturating_add(stats.mcomp_ns)
+                            .saturating_add(stats.cbuf_flush_ns)
+                            .saturating_add(stats.dma_i2m_ns);
                         let batch_ns = u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
                         stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
                             batch_ns.saturating_sub(post_sub.saturating_sub(pre_sub)),
@@ -1970,7 +2010,9 @@ impl MaxwellChannelExecutor {
                             let pre_sub = stats
                                 .m3d_op_ns
                                 .saturating_add(stats.m2d_ns)
-                                .saturating_add(stats.mcomp_ns);
+                                .saturating_add(stats.mcomp_ns)
+                                .saturating_add(stats.cbuf_flush_ns)
+                                .saturating_add(stats.dma_i2m_ns);
                             decoded.clear();
                             let channel = self.channel;
                             let stream_res = puller.stream_words(
@@ -1992,8 +2034,11 @@ impl MaxwellChannelExecutor {
                                             self.last_op_tag = "engine_3d_method";
                                             ops_3d.clear();
                                             let call_res = {
-                                                let mut lazy_bus =
-                                                    LazyFlushMacroBus::new(bus, &mut pending_cbuf);
+                                                let mut lazy_bus = LazyFlushMacroBus::new(
+                                                    bus,
+                                                    &mut pending_cbuf,
+                                                    self.timing_enabled,
+                                                );
                                                 let r = self.maxwell_3d.call_single_3d_fast(
                                                     pos,
                                                     channel,
@@ -2004,6 +2049,12 @@ impl MaxwellChannelExecutor {
                                                     Some(&mut lazy_bus),
                                                     &mut ops_3d,
                                                 );
+                                                stats.macro_reads = stats
+                                                    .macro_reads
+                                                    .saturating_add(lazy_bus.macro_reads);
+                                                stats.cbuf_flush_ns = stats
+                                                    .cbuf_flush_ns
+                                                    .saturating_add(lazy_bus.cbuf_flush_ns);
                                                 if let Some(err) = lazy_bus.flush_err {
                                                     Err(err)
                                                 } else {
@@ -2039,7 +2090,18 @@ impl MaxwellChannelExecutor {
                                                 )
                                             {
                                                 self.last_op_tag = "3d_cbuf_update";
+                                                let t_cb = self
+                                                    .timing_enabled
+                                                    .then(std::time::Instant::now);
                                                 pending_cbuf.push_words(write_va, words, bus)?;
+                                                if let Some(t0) = t_cb {
+                                                    stats.cbuf_flush_ns = stats
+                                                        .cbuf_flush_ns
+                                                        .saturating_add(
+                                                            u64::try_from(t0.elapsed().as_nanos())
+                                                                .unwrap_or(u64::MAX),
+                                                        );
+                                                }
                                                 stats.cbuf_updates =
                                                     stats.cbuf_updates.saturating_add(
                                                         u64::try_from(words.len()).unwrap_or(0),
@@ -2075,6 +2137,7 @@ impl MaxwellChannelExecutor {
                                                     let mut lazy_bus = LazyFlushMacroBus::new(
                                                         bus,
                                                         &mut pending_cbuf,
+                                                        self.timing_enabled,
                                                     );
                                                     let r = self.maxwell_3d.call_macro_burst_fast(
                                                         last_pos,
@@ -2088,6 +2151,12 @@ impl MaxwellChannelExecutor {
                                                         Some(&mut lazy_bus),
                                                         &mut ops_3d,
                                                     );
+                                                    stats.macro_reads = stats
+                                                        .macro_reads
+                                                        .saturating_add(lazy_bus.macro_reads);
+                                                    stats.cbuf_flush_ns = stats
+                                                        .cbuf_flush_ns
+                                                        .saturating_add(lazy_bus.cbuf_flush_ns);
                                                     if let Some(err) = lazy_bus.flush_err {
                                                         Err(err)
                                                     } else {
@@ -2126,6 +2195,7 @@ impl MaxwellChannelExecutor {
                                                     let mut lazy_bus = LazyFlushMacroBus::new(
                                                         bus,
                                                         &mut pending_cbuf,
+                                                        self.timing_enabled,
                                                     );
                                                     let r = self.maxwell_3d.call_single_3d_fast(
                                                         pos,
@@ -2137,6 +2207,12 @@ impl MaxwellChannelExecutor {
                                                         Some(&mut lazy_bus),
                                                         &mut ops_3d,
                                                     );
+                                                    stats.macro_reads = stats
+                                                        .macro_reads
+                                                        .saturating_add(lazy_bus.macro_reads);
+                                                    stats.cbuf_flush_ns = stats
+                                                        .cbuf_flush_ns
+                                                        .saturating_add(lazy_bus.cbuf_flush_ns);
                                                     if let Some(err) = lazy_bus.flush_err {
                                                         return Err(err);
                                                     }
@@ -2181,7 +2257,13 @@ impl MaxwellChannelExecutor {
                                                 },
                                             ) = &op.kind
                                             {
-                                                pending_cbuf.flush(bus)?;
+                                                self.flush_pending_cbuf(
+                                                    &mut pending_cbuf,
+                                                    bus,
+                                                    stats,
+                                                )?;
+                                                stats.semaphore_acquires =
+                                                    stats.semaphore_acquires.saturating_add(1);
                                                 self.last_op_tag = "puller_semaphore_acquire";
                                                 if !evaluate_semaphore_acquire(
                                                     bus, *addr, *payload, *compare,
@@ -2209,7 +2291,9 @@ impl MaxwellChannelExecutor {
                                         let post_sub = stats
                                             .m3d_op_ns
                                             .saturating_add(stats.m2d_ns)
-                                            .saturating_add(stats.mcomp_ns);
+                                            .saturating_add(stats.mcomp_ns)
+                                            .saturating_add(stats.cbuf_flush_ns)
+                                            .saturating_add(stats.dma_i2m_ns);
                                         let batch_ns = u64::try_from(tb.elapsed().as_nanos())
                                             .unwrap_or(u64::MAX);
                                         stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
@@ -2232,12 +2316,14 @@ impl MaxwellChannelExecutor {
                                     return Err(err);
                                 }
                             }
-                            pending_cbuf.flush(bus)?;
+                            self.flush_pending_cbuf(&mut pending_cbuf, bus, stats)?;
                             if let Some(tb) = t_batch {
                                 let post_sub = stats
                                     .m3d_op_ns
                                     .saturating_add(stats.m2d_ns)
-                                    .saturating_add(stats.mcomp_ns);
+                                    .saturating_add(stats.mcomp_ns)
+                                    .saturating_add(stats.cbuf_flush_ns)
+                                    .saturating_add(stats.dma_i2m_ns);
                                 let batch_ns =
                                     u64::try_from(tb.elapsed().as_nanos()).unwrap_or(u64::MAX);
                                 stats.m3d_front_ns = stats.m3d_front_ns.saturating_add(
@@ -2263,6 +2349,26 @@ impl MaxwellChannelExecutor {
         res
     }
 
+    #[inline]
+    fn flush_pending_cbuf(
+        &self,
+        pending_cbuf: &mut PendingCbufWrite,
+        bus: &mut dyn GpuMemoryBus,
+        stats: &mut SubmitStats,
+    ) -> Result<(), GpuExecError> {
+        if pending_cbuf.runs.is_empty() {
+            return Ok(());
+        }
+        let t = self.timing_enabled.then(std::time::Instant::now);
+        let res = pending_cbuf.flush(bus);
+        if let Some(t0) = t {
+            stats.cbuf_flush_ns = stats
+                .cbuf_flush_ns
+                .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        res
+    }
+
     fn drain_3d_ops(
         &mut self,
         ops_3d: &mut Vec<Maxwell3dOp>,
@@ -2280,11 +2386,17 @@ impl MaxwellChannelExecutor {
             } = op_3d.kind
             {
                 self.last_op_tag = "3d_cbuf_update";
+                let t = self.timing_enabled.then(std::time::Instant::now);
                 pending_cbuf.push(base_addr, size, offset, word, bus)?;
+                if let Some(t0) = t {
+                    stats.cbuf_flush_ns = stats
+                        .cbuf_flush_ns
+                        .saturating_add(u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                }
                 stats.cbuf_updates = stats.cbuf_updates.saturating_add(1);
                 continue;
             }
-            pending_cbuf.flush(bus)?;
+            self.flush_pending_cbuf(pending_cbuf, bus, stats)?;
             self.last_op_tag = match &op_3d.kind {
                 Maxwell3dOpKind::InlineUpload(_) => "3d_inline_upload",
                 Maxwell3dOpKind::ConstBufferUpdate { .. } => "3d_cbuf_update",
@@ -2318,6 +2430,9 @@ impl MaxwellChannelExecutor {
     ) -> Result<(), GpuExecError> {
         let entry = puller.validate_gpfifo_entry(raw_entry)?;
         stats.gpfifo_entries = stats.gpfifo_entries.saturating_add(1);
+        if entry.sync {
+            stats.gpfifo_sync_entries = stats.gpfifo_sync_entries.saturating_add(1);
+        }
 
         let word_count_u64 = entry.word_count.get();
         let word_count =
@@ -2371,7 +2486,7 @@ impl MaxwellChannelExecutor {
                 )
         );
         if !is_3d_method {
-            pending_cbuf.flush(bus)?;
+            self.flush_pending_cbuf(pending_cbuf, bus, stats)?;
         }
         match op.kind {
             MaxwellOpKind::BindSubchannel { .. }
@@ -2398,12 +2513,20 @@ impl MaxwellChannelExecutor {
                     byte_len,
                 } => {
                     self.last_op_tag = "puller_semaphore_release";
-                    write_semaphore_release(bus, addr, payload, byte_len)?;
+                    let t = self.timing_enabled.then(std::time::Instant::now);
+                    let res = write_semaphore_release(bus, addr, payload, byte_len);
+                    if let Some(t0) = t {
+                        stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                        );
+                    }
+                    res?;
                     stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                     Ok(())
                 }
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
+                    stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                     if evaluate_semaphore_acquire(bus, addr, payload, op)? {
                         Ok(())
                     } else {
@@ -2416,28 +2539,56 @@ impl MaxwellChannelExecutor {
 
             MaxwellOpKind::I2mUpload(upload) => {
                 self.last_op_tag = "puller_i2m_upload";
-                self.execute_i2m_upload(&upload, bus)?;
+                let t = self.timing_enabled.then(std::time::Instant::now);
+                let res = self.execute_i2m_upload(&upload, bus);
+                if let Some(t0) = t {
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                res?;
                 stats.i2m_uploads = stats.i2m_uploads.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaCopy(copy) => {
                 self.last_op_tag = "dma_copy";
-                self.execute_dma_copy(&copy, bus, stats)?;
+                let t = self.timing_enabled.then(std::time::Instant::now);
+                let res = self.execute_dma_copy(&copy, bus, stats);
+                if let Some(t0) = t {
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                res?;
                 stats.dma_copies = stats.dma_copies.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaClear(clear) => {
                 self.last_op_tag = "dma_clear";
-                self.execute_dma_clear(&clear, bus, stats)?;
+                let t = self.timing_enabled.then(std::time::Instant::now);
+                let res = self.execute_dma_clear(&clear, bus, stats);
+                if let Some(t0) = t {
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                res?;
                 stats.dma_clears = stats.dma_clears.saturating_add(1);
                 Ok(())
             }
 
             MaxwellOpKind::DmaQueryReport(report) => {
                 self.last_op_tag = "dma_query_report";
-                write_semaphore_release(bus, report.addr, report.payload, report.byte_len)?;
+                let t = self.timing_enabled.then(std::time::Instant::now);
+                let res = write_semaphore_release(bus, report.addr, report.payload, report.byte_len);
+                if let Some(t0) = t {
+                    stats.dma_i2m_ns = stats.dma_i2m_ns.saturating_add(
+                        u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    );
+                }
+                res?;
                 stats.semaphore_releases = stats.semaphore_releases.saturating_add(1);
                 Ok(())
             }
@@ -2483,7 +2634,8 @@ impl MaxwellChannelExecutor {
                     self.last_op_tag = "engine_3d_method";
                     ops_3d.clear();
                     {
-                        let mut lazy_bus = LazyFlushMacroBus::new(bus, pending_cbuf);
+                        let mut lazy_bus =
+                            LazyFlushMacroBus::new(bus, pending_cbuf, self.timing_enabled);
                         let r = self.maxwell_3d.call_method_with_bus_fast(
                             op.pos,
                             op.channel,
@@ -2491,6 +2643,10 @@ impl MaxwellChannelExecutor {
                             Some(&mut lazy_bus),
                             ops_3d,
                         );
+                        stats.macro_reads =
+                            stats.macro_reads.saturating_add(lazy_bus.macro_reads);
+                        stats.cbuf_flush_ns =
+                            stats.cbuf_flush_ns.saturating_add(lazy_bus.cbuf_flush_ns);
                         if let Some(err) = lazy_bus.flush_err {
                             return Err(err);
                         }
@@ -2592,6 +2748,7 @@ impl MaxwellChannelExecutor {
                     Ok(())
                 }
                 1 => {
+                    stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                     if evaluate_semaphore_acquire(bus, addr, payload, SemaphoreAcquireOp::Equal)? {
                         Ok(())
                     } else {
@@ -2685,8 +2842,10 @@ impl MaxwellChannelExecutor {
                     }
                     let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
                     self.maxwell_3d.recycle_draw_state(state, true);
+                    stats.draw_deltas = stats.draw_deltas.saturating_add(1);
                     return count_or_skip(done, sink, &mut stats.draws_3d);
                 }
+                stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let mut restored = false;
                 let done = build_draw_arrays_snapshot_into(first_vertex, vertex_count, &mut state)
                     .and_then(|snap| {
@@ -2768,8 +2927,10 @@ impl MaxwellChannelExecutor {
                     }
                     let done = sink.draw_with_state_epoch(snap, state_epoch, bus);
                     self.maxwell_3d.recycle_draw_state(state, true);
+                    stats.draw_deltas = stats.draw_deltas.saturating_add(1);
                     return count_or_skip(done, sink, &mut stats.draws_3d);
                 }
+                stats.draw_bases = stats.draw_bases.saturating_add(1);
                 let mut restored = false;
                 let done = build_draw_indexed_snapshot_into(
                     first_index,

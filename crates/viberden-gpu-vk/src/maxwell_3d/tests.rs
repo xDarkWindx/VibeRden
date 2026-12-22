@@ -33,6 +33,7 @@ use super::pipeline_disk_cache::{
     MAX_PIPELINE_CACHE_BYTES, fnv1a_128_fast, load_pipeline_cache_from_disk_with_limit,
     reject_reparse_or_symlink_entry, save_pipeline_cache_to_disk_with_limit,
 };
+use super::requests::{DrawKind, FusedDrawRequest};
 use super::targets::{
     blend_reads_dst_alpha, target_reconfigure_flags, validate_rt_blend_support,
     verify_color_target_format_supported,
@@ -48,9 +49,9 @@ use super::viewport::{
     needs_scaled_readback,
 };
 use super::{
-    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind,
-    FusedDrawRequest, MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
-    Maxwell3dVkSession, record_depth_fallback_if_emulated, validate_texture_view_geometry,
+    DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG,
+    MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig, Maxwell3dVkSession,
+    record_depth_fallback_if_emulated, validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,

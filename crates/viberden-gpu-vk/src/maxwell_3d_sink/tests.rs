@@ -37,26 +37,29 @@ use super::state::{
     resolve_fixed_point_size_bits, resolve_lower_left_frag_coord_height_bits,
     validate_zeta_matches,
 };
+use super::tic::{
+    DecodedTexture2d, MAX_CACHEABLE_TEXTURE_BYTES, adjust_tile_size, build_sampler_from_tsc,
+    ceil_div_u32, check_surface_limit, compute_block_linear_mip_layout,
+    compute_tic_cache_footprint, decode_astc_2d_mip_chain, map_tsc_compare_op,
+    map_tsc_max_anisotropy, read_from_snapshot, read_tic_texture_data,
+    read_tic_texture_data_with_gob_swap_diag,
+};
 use super::{
-    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, DecodedTexture2d, DrawScratchBuffers,
-    MAX_CACHEABLE_TEXTURE_BYTES, OwnedSharedSsboGroup, PhysRangeCache, ResidentTexLookupCtx,
-    SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc, TEXTURE_VOLATILE_COOLDOWN_HITS,
-    TEXTURE_VOLATILE_PROMOTION_THRESHOLD, VkMaxwell3dSink, VkMaxwell3dSinkConfig, WorkerDrawKind,
-    WorkerHandle, WorkerMsg, adjust_tile_size, apply_zeta_clear_rect_ds, build_sampler_from_tsc,
-    ceil_div_u32, check_cross_class_storage_image_aliases,
-    check_cross_class_storage_image_aliases_with_extra_tex, check_surface_limit,
-    compute_block_linear_mip_layout, compute_tic_cache_footprint, compute_unnormalized_tex_masks,
-    decode_astc_2d_mip_chain, decode_supported_zeta_format, fetch_all_draw_storage_images,
+    ActiveSessionKey, BIND_GROUP_STAGE_FRAGMENT, DrawScratchBuffers, OwnedSharedSsboGroup,
+    PhysRangeCache, ResidentTexLookupCtx, SsboWritebackEntry, StageSsboAcc, StageStorageImageAcc,
+    TEXTURE_VOLATILE_COOLDOWN_HITS, TEXTURE_VOLATILE_PROMOTION_THRESHOLD, VkMaxwell3dSink,
+    VkMaxwell3dSinkConfig, WorkerDrawKind, WorkerHandle, WorkerMsg, apply_zeta_clear_rect_ds,
+    check_cross_class_storage_image_aliases,
+    check_cross_class_storage_image_aliases_with_extra_tex, compute_unnormalized_tex_masks,
+    decode_supported_zeta_format, fetch_all_draw_storage_images,
     fetch_all_draw_storage_images_with_gob_swap, fetch_initial_zeta_for_draw,
     fetch_maxwell_textures_2d, fetch_maxwell_textures_2d_inner,
     fetch_maxwell_textures_2d_with_cache, fetch_stage_cbufs, fetch_stage_cbufs_with_counter,
     fetch_stage_graphics_storage_images, fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables,
-    is_cacheable_texture_footprint, is_full_target_rect, map_tsc_compare_op,
-    map_tsc_max_anisotropy, map_worker_shared_ssbos, map_worker_storage_images,
-    merge_depth_fallback_logs, merge_masked_color_rect, pack_zeta_depth_stencil,
-    read_from_snapshot, read_rt_pixels_from_bus, read_rt_pixels_with_swizzled,
-    read_tic_texture_data, read_tic_texture_data_with_gob_swap_diag, read_zeta_d32_from_bus,
-    read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
+    is_cacheable_texture_footprint, is_full_target_rect, map_worker_shared_ssbos,
+    map_worker_storage_images, merge_depth_fallback_logs, merge_masked_color_rect,
+    pack_zeta_depth_stencil, read_rt_pixels_from_bus, read_rt_pixels_with_swizzled,
+    read_zeta_d32_from_bus, read_zeta_raw_from_bus, resolve_clear_rect, resolve_worker_draw_kind,
     rt_pixel_width_and_format, session_needs_recreate_for_samples,
     should_publish_resident_snapshot, supports_partial_clear_format,
     trim_greedy_draw_ssbos_against_non_ssbos, try_resolve_resident_tex_binding,
@@ -12410,7 +12413,8 @@ fn w23_ssbo_predraw_alias_reject_counter_and_disjoint_streaming_writeback() {
 
 #[test]
 fn w26a1_astc_4k_budget_and_texture_decode_cache_coherency() {
-    use super::{MAX_ASTC_DECODED_SURFACE_BYTES, TextureDecodeCache, check_astc_decoded_limit};
+    use super::TextureDecodeCache;
+    use super::tic::{MAX_ASTC_DECODED_SURFACE_BYTES, check_astc_decoded_limit};
     use viberden_hw_spec::maxwell::TicDescriptor;
     struct CountingBus<'a> {
         inner: &'a mut SparseBus,

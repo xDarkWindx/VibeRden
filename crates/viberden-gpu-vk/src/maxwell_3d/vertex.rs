@@ -3,7 +3,8 @@
 use ash::vk;
 use viberden_shader::GeometryInputTopology;
 
-use super::{Maxwell3dDeviceLimits, Res};
+use super::Res;
+use super::limits::Maxwell3dDeviceLimits;
 use crate::VkBackendError as E;
 use crate::maxwell_3d_state::PrimitiveRestartMode;
 use crate::resident_surfaces::FxHashSet;

@@ -11,6 +11,7 @@ use viberden_shader::{
     AttrId, CbufBinding, MAX_SSBO_BIND_RANGE, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
 };
 
+use super::limits::{DepthFormatSupport, Maxwell3dDeviceLimits};
 use super::vertex::{
     Maxwell3dIndexType, Maxwell3dTopology, Maxwell3dVertexAttribute, Maxwell3dVertexFormat,
     Maxwell3dVertexInputRate, Maxwell3dVertexLayout, Maxwell3dVertexStreamLayout,
@@ -19,14 +20,14 @@ use super::vertex::{
 };
 use super::{
     AsyncPipelineCompileMode, DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG,
-    DEPTH_FALLBACK_D24_VIA_D32_LOG, DepthFormatSupport, DrawKind, FusedDrawRequest,
-    MAX_PIPELINE_CACHE_BYTES, MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDeviceLimits,
-    Maxwell3dDrawDesc, Maxwell3dScissor, Maxwell3dSessionConfig, Maxwell3dViewport,
-    Maxwell3dVkSession, PipelineCompileRequest, SsboBindingSpec, StorageImageBindingSpec,
-    blend_reads_dst_alpha, compute_pipeline_key, effective_vk_viewport_for_depth_clamp,
-    fnv1a_128_fast, host_readback_buffer_barrier, is_astc_2d_tic_format, is_bc_vk_format,
-    load_pipeline_cache_from_disk_with_limit, make_readback_host_barrier, merge_cbuf_bindings,
-    needs_scaled_readback, record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
+    DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind, FusedDrawRequest, MAX_PIPELINE_CACHE_BYTES,
+    MAX_RESIDENT_SAMPLERS, Maxwell3dClearColor, Maxwell3dDrawDesc, Maxwell3dScissor,
+    Maxwell3dSessionConfig, Maxwell3dViewport, Maxwell3dVkSession, PipelineCompileRequest,
+    SsboBindingSpec, StorageImageBindingSpec, blend_reads_dst_alpha, compute_pipeline_key,
+    effective_vk_viewport_for_depth_clamp, fnv1a_128_fast, host_readback_buffer_barrier,
+    is_astc_2d_tic_format, is_bc_vk_format, load_pipeline_cache_from_disk_with_limit,
+    make_readback_host_barrier, merge_cbuf_bindings, needs_scaled_readback,
+    record_depth_fallback_if_emulated, reject_reparse_or_symlink_entry,
     resolve_pipeline_depth_contract, save_pipeline_cache_to_disk_with_limit,
     select_last_geo_output_attrs, target_reconfigure_flags, tic_format_aspect,
     validate_and_index_cbufs, validate_cbuf_upload_range, validate_depth_bias_params,
@@ -6259,7 +6260,8 @@ fn w22c_delta1_b2_validate_texture_view_geometry_invariants() {
 
 #[test]
 fn w22b_device_limits_ssbo_caps_merge_and_pipeline_key() {
-    use super::{DepthFormatSupport, merge_ssbo_bindings};
+    use super::limits::DepthFormatSupport;
+    use super::merge_ssbo_bindings;
     use viberden_shader::SsboBinding;
 
     let mut vk_lim = vk::PhysicalDeviceLimits::default();
@@ -6744,9 +6746,10 @@ fn rtx_w22b_mandated_early_z_red_depth_pass_vs_fail() {
 
 #[test]
 fn w22b_ssbo_feature_gates_upload_validation_and_barrier_masks() {
+    use super::limits::DepthFormatSupport;
     use super::{
-        DepthFormatSupport, SsboBindingSpec, ssbo_write_memory_barrier,
-        validate_ssbo_feature_gates, validate_ssbo_upload_slice,
+        SsboBindingSpec, ssbo_write_memory_barrier, validate_ssbo_feature_gates,
+        validate_ssbo_upload_slice,
     };
     use crate::VkBackendError as E;
     use viberden_shader::MAX_SSBO_BIND_RANGE;

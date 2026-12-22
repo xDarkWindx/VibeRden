@@ -6011,6 +6011,7 @@ impl Drop for FrontBackTxShutdownGuard {
 struct CliFrontReadBridge<'a, 'h, 'g> {
     channel_fd: i32,
     as_view: &'a Arc<OwnedNvGpuAsView>,
+    published_syncpoints: Option<&'a PublishedSyncpoints>,
     gpu_time_ns: u64,
     guards: &'g mut [HostMemoryAccessGuard<'h, PublishedTranslator, DynamicGpuProducerLander>],
     land_handle: Option<&'a VkMaxwell3dLandHandle>,
@@ -6222,6 +6223,17 @@ impl FrontReadBridge for CliFrontReadBridge<'_, '_, '_> {
         Ok(())
     }
 
+    fn try_read_syncpoint_shim_published(&self, gpu_va: GpuVAddr) -> Option<(u32, u32)> {
+        let shim = self.as_view.syncpoint_shim_va()?;
+        let off = gpu_va.get().checked_sub(shim)?;
+        if off >= 4096 || (off & 3) != 0 {
+            return None;
+        }
+        let id = u32::try_from(off >> 2).ok()?;
+        let published = self.published_syncpoints?.read(id)?;
+        Some((id, published))
+    }
+
     fn try_recv_recycled(&mut self) -> Option<BackReturnItem> {
         self.ret_rx.try_recv().ok()
     }
@@ -6280,6 +6292,7 @@ impl AsyncGpuPipelineBackend {
         let front_hosts = inner.hosts.clone();
         let back_hosts = inner.hosts.clone();
         let front_land_handle = inner.land_handle.clone();
+        let front_published_syncpoints = inner.published_syncpoints.clone();
         let perf_timing_enabled = inner.perf_timing_enabled;
         inner.writer_id = GPU_PULLER_WRITER_ID;
 
@@ -6896,6 +6909,7 @@ impl AsyncGpuPipelineBackend {
                                 let mut bridge = CliFrontReadBridge {
                                     channel_fd: *fd,
                                     as_view: &view_arc,
+                                    published_syncpoints: front_published_syncpoints.as_deref(),
                                     gpu_time_ns: *time,
                                     guards: active_guards,
                                     land_handle: front_land_handle.as_ref(),
@@ -7149,6 +7163,7 @@ impl AsyncGpuPipelineBackend {
                                     let mut bridge = CliFrontReadBridge {
                                         channel_fd: job.channel_fd,
                                         as_view: &view_arc,
+                                        published_syncpoints: front_published_syncpoints.as_deref(),
                                         gpu_time_ns: job.gpu_time_ns,
                                         guards: active_guards,
                                         land_handle: front_land_handle.as_ref(),

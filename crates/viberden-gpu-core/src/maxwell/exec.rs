@@ -1943,8 +1943,7 @@ impl MaxwellFrontExecutor {
                             pending_cbuf.flush(sink)?;
                             stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
                             self.last_op_tag = "puller_semaphore_acquire";
-                            let sem_val = sink.read_acquire_u32(*addr)?;
-                            if !evaluate_acquire_word(sem_val, *payload, *compare) {
+                            if !sink.check_acquire(*addr, *payload, *compare)? {
                                 if let Some(tb) = t_batch {
                                     let post_sub = sink.sync_back_ns();
                                     let batch_ns =
@@ -2253,10 +2252,7 @@ impl MaxwellFrontExecutor {
                                                 stats.semaphore_acquires =
                                                     stats.semaphore_acquires.saturating_add(1);
                                                 self.last_op_tag = "puller_semaphore_acquire";
-                                                let sem_val = sink.read_acquire_u32(*addr)?;
-                                                if !evaluate_acquire_word(
-                                                    sem_val, *payload, *compare,
-                                                ) {
+                                                if !sink.check_acquire(*addr, *payload, *compare)? {
                                                     return Ok(StreamControl::ParkSemaphore(op));
                                                 }
                                                 return Ok(StreamControl::Continue);
@@ -2544,8 +2540,7 @@ impl MaxwellFrontExecutor {
                 SemaphoreAction::Acquire { addr, payload, op } => {
                     self.last_op_tag = "puller_semaphore_acquire";
                     stats.semaphore_acquires = stats.semaphore_acquires.saturating_add(1);
-                    let word = sink.read_acquire_u32(addr)?;
-                    if evaluate_acquire_word(word, payload, op) {
+                    if sink.check_acquire(addr, payload, op)? {
                         Ok(())
                     } else {
                         Err(GpuExecError::UnsupportedOp {
@@ -4692,7 +4687,7 @@ fn check_cap(bytes: u64, max_surface_bytes: usize) -> Result<usize, GpuExecError
 }
 
 #[inline]
-const fn evaluate_acquire_word(word: u32, payload: u32, op: SemaphoreAcquireOp) -> bool {
+pub(super) const fn evaluate_acquire_word(word: u32, payload: u32, op: SemaphoreAcquireOp) -> bool {
     match op {
         SemaphoreAcquireOp::Equal => word == payload,
         // Signed 32-bit wrap-safe `word >= payload` matching Tegra Host1x/Puller hardware.

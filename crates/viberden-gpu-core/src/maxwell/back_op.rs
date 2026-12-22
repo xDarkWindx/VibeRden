@@ -9,10 +9,11 @@ use viberden_types::{ChannelHandle, GpuVAddr};
 
 use crate::pipeline::GpuVAddrRange;
 
+use super::exec::evaluate_acquire_word;
 use super::{
     DmaClearOp, DmaCopyOp, DmaQueryReport, EngineMethodDispatch, GpuExecError, I2mUploadOp,
     Maxwell3dClearSnapshot, Maxwell3dConstBufferBinding, Maxwell3dDrawState, Maxwell3dVertexStream,
-    NativeRootTables, TuringMmeProgramSnapshot,
+    NativeRootTables, SemaphoreAcquireOp, TuringMmeProgramSnapshot,
 };
 
 /// Monotonic draw-state generation tuple captured by `GPUFront` for a 3D draw.
@@ -339,6 +340,23 @@ pub trait BackOpSink {
     /// Queued sinks flush all pending ops and wait for `GPUBack` to reach [`Self::current_seq`]
     /// (plus dirty landing) before reading.
     fn read_acquire_u32(&mut self, gpu_va: GpuVAddr) -> Result<u32, GpuExecError>;
+
+    /// Evaluates a Puller `SemaphoreAction::Acquire` against `(gpu_va, payload, op)` in stream
+    /// order.
+    ///
+    /// Queued sinks may bypass flushing/waiting on `GPUBack` only when stream order proves the
+    /// condition already holds (e.g. monotonic syncpoint shim `Gequal`, same-channel pending
+    /// `Release -> Acquire Gequal` with no intervening unknown write, or a clean unconsumed prefix);
+    /// otherwise they fall back to [`Self::read_acquire_u32`].
+    fn check_acquire(
+        &mut self,
+        gpu_va: GpuVAddr,
+        payload: u32,
+        op: SemaphoreAcquireOp,
+    ) -> Result<bool, GpuExecError> {
+        let word = self.read_acquire_u32(gpu_va)?;
+        Ok(evaluate_acquire_word(word, payload, op))
+    }
 
     /// Cumulative wall-clock nanoseconds spent synchronously inside `GPUBack` on the calling
     /// thread (`0` for asynchronous queued sinks). Used so `exact` mode excludes synchronous Back

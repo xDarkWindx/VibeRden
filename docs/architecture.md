@@ -389,7 +389,7 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
 | `CpuWriteLog` (escritas em páginas observadas) | **`WriterId::CpuCore(n)` e `WriterId::HleService(n)` isolados** (1 fila SPSC por escritor — preserva W1; `Vibeden 7d9a21e3`) | GPU Reference Thread (drena na ordem antes de consumir) | Canal SPSC por escritor (`#[repr(align(64))]`) de faixas `(GuestPAddr, len, ContentEpoch)` |
 | `GpuProducerPages` (faixas com dados GPU não devolvidos) | GPU Reference Thread | Guest CPU Thread (via proteção de página / pré-filtro atômico) | Publicação por página (`Release`/`Acquire`) + wait nomeado em `GpuFenceSeq` |
 | Submissões GPFIFO / ioctls `nvdrv` / maps | Guest CPU Threads (via `nvdrv`, validando índices/contagens/syncpoints na entrada; `xLichx 0288882`, `e22a512`) | GPU Reference Thread | Canal MPSC de comandos por valor (`GpuCommandPacket`) com `WorkSeq` |
-| `AddressSpace` (GMMU/SMMU), Engines, Macros, Caches GPU, `VkCommandBuffer` | **Exclusivamente GPU Reference Thread** | **Nenhuma outra thread acessa diretamente** | Outras threads recebem apenas publicações (`PublishSeq`, `GpuFenceSeq`, `DepTicket`, snapshots) |
+| `AddressSpace` (GMMU/SMMU), Engines, Macros, Caches GPU, `VkCommandBuffer` | No modo `exact`: GPU Reference Thread. No pipeline 3 estágios (`GPUFront ∥ GPUBack ∥ VulkanWorker`): **`GPUFront`** é dono exclusivo de `Puller`, registradores/Data RAM de `Maxwell3dEngine`, `TuringMmeSharedContext`, `PendingCbufWrite`, `parked` e `CachedDrawState` (sem nunca escrever RAM do guest nem aterrissar superfícies, apenas visão de leitura por `WriterId` próprio); **`GPUBack`** é dono exclusivo de `MaxwellComputeEngine`, `NativeQmdScheduler`, `Fermi2dEngine`, caches, índices de sujos, coerência, escritas em RAM do guest e publicação de syncpoints; **`VulkanWorker`** é dono exclusivo do dispositivo e dos `VkCommandBuffer` | Front → Back por `BackOp` em lotes reciclados (`DrawBase` + delta, `InlineCbufBatch`, snapshots `Arc<TuringMmeProgramSnapshot>`, `SyncBarrier`); Back → Front apenas devolução de buffers/estados livres e posição consumida (`back_consumed_seq`); demais threads recebem apenas publicações (`PublishSeq`, `GpuFenceSeq`, `PublishedSyncpoints`) |
 | Tarefas de compilação de shader | GPU Reference Thread envia; Shader Pool produz | GPU Reference Thread consome | Mensagem por valor: `(ShaderKey, Bytes, TranslateConfig) → CompiledSpirv/Pipeline` |
 | Fila de Present (`PresentQueue`) | GPU Reference Thread produz; Compositor/Swapchain consome (fora da trava de syncpoint; `Vibeden f43c9dce`) | Guest (`vi`/`vi2`) recebe liberação | Token de backpressure (`PresentSlotId`, `GpuFenceSeq`): slot só volta ao guest após leitura concluir |
 | Pós-processamento de stream (`FrameStreamPresentPipeline`) | Thread dedicada `"viberden-present-pass"` (dona exclusiva de `VkHeadlessContext` + `PresentPassExecutor`) | `viberden-cli` (`LiveInputHub` / `--frame-tcp`) | `SyncSender<PresentFrameReq>` síncrono por valor + `Drop` determinístico com `exec.destroy(&ctx)` + `ctx.finish()` + `join` |
@@ -410,9 +410,22 @@ núcleo" ao mesmo tempo corrompe estado do jogo sem nenhum erro do emulador.
   em dependências futuras nem amplia as permissões de dreno global.
 - **Como o modelo evolui depois de traces reais (sem quebrar donos):**
   - Se traces reais provarem teto de CPU na GPU Reference Thread, o estágio `Puller/Motores` pode
-    ser destacado para uma thread `GpuFront` enviando pacotes `GpuOp` por valor via anel SPSC para
-    `GpuBack` (que continua dona exclusiva dos caches), mantendo o modo `exact` (1 thread) intacto
-    atrás de política (`gpu_threading=exact|split|verify`).
+    ser destacado para uma thread `GpuFront` enviando pacotes `BackOp` por valor (via `BackOpSink`
+    genérico — execução síncrona direta em `exact`, lote reciclado em fila limitada no modo
+    assíncrono) para `GpuBack` (dona exclusiva dos caches, coerência e escritas em RAM do guest),
+    mantendo o modo `exact` (1 thread) intacto atrás de política (`gpu_threading=exact|split|verify`).
+    A isenção de dreno no caminho `wait_and_land` usa flag `thread_local!` ativa em todos os
+    estágios GPU (`Front` e `Back`), evitando auto-espera quando escritas do `Back` atingem páginas
+    de produtor. `--record-trace` força `gpu_threading=exact` e registra o motivo no log.
+  - **Leituras do `GpuFront` por posição:** antes de qualquer leitura que possa depender do stream
+    anterior, o `Front` despeja `PendingCbufWrite` como `InlineCbufBatch` e publica o lote parcial,
+    espera o `Back` consumir até a posição necessária (última entrada GPFIFO com bit `sync` para
+    pushbuffer; `published_seq` para `ConditionalRender`, MME64 DMA `op 7`, `SemaphoreAction::Acquire`
+    e shim de syncpoint, que lê `global + local` publicado pelo `Back`), consulta
+    `DirtySurfaceIndex`/`DirtySsboIndex` e, havendo interseção, envia `GpuVisibleForRange` para o
+    `Back` aterrissar as faixas; revalida `invalidation_epoch` após a leitura. Uploads de programa
+    MME64 emitidos *de dentro* de uma macro compute retornam erro explícito contado no modo
+    enfileirado (inalterados em `exact`).
   - Se gravação Vulkan virar teto medido, uma `GpuRender` thread consome pacotes imutáveis de
     `Handle<Domain>` + parâmetros copiados emitidos por `GpuBack` — **nunca ponteiros para caches**.
 - **Trabalho de quadro em 1..N executores.** Em `exact`, executar na chamadora, sem fila.
@@ -1067,16 +1080,16 @@ e permitindo inserir anéis SPSC depois sem reescrever os estágios:
 
 ```text
   [1. Front — Decodificação]          viberden-gpu-core
-    GPFIFO + Puller + Macros + Registradores (dirty bitmasks)
-    → valida contagens/offsets/tamanhos no ponto de consumo
-    → emite `GpuOp` por valor (WorkSeq + reads + bound + actually_written + guest_memory_writes)
-               │ (chamada direta em `exact`; anel SPSC só se medido pós-trace)
+    GPFIFO + Puller + Macros + Registradores 3D (dirty bitmasks) + TuringMmeSharedContext
+    → somente leitura de RAM (`GpuMemoryReader`), nunca escreve RAM nem aterrissa superfícies
+    → emite `BackOp` por valor (`DrawBase` + delta, `InlineCbufBatch`, `ComputeMacro` com snapshot)
+               │ (`BackOpSink`: chamada direta em `exact`; lotes reciclados em canal limitado)
                ▼
-  [2. Back — Coerência & Recursos]    viberden-memory-model + caches físicos
-    Drena `CpuWriteLog` por core; resolve BufferCache, TextureCache, QueryCache, PipelineCache
-    → decide uploads, downloads, barreiras e preservação de render pass (funções puras)
-    → emite `RenderPacket` por valor contendo SOMENTE `Handle<Domain>` + offsets/estados copiados
-               │ (chamada direta em `exact`; anel SPSC só se medido pós-trace)
+  [2. Back — Coerência & Recursos]    viberden-memory-model + caches físicos + Compute/2D
+    Drena `CpuWriteLog`; executa `InlineCbufBatch`/DMA/I2M/Compute/2D/3D, caches, coerência e syncpoints
+    → instala `DrawBase` incondicionalmente na chegada por canal; decide uploads, downloads e barreiras
+    → emite pacotes `WorkerMsg` por valor contendo `Handle<Domain>` + parâmetros copiados
+               │ (chamada direta em `exact`; canal limitado em `split`)
                ▼
   [3. Recorder — Gravação Vulkan]     viberden-gpu-vk (`ash` direto)
     Consome `RenderPacket` sem consultar caches nem travar mutex

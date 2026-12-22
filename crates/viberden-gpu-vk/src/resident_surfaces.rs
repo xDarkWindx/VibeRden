@@ -415,6 +415,22 @@ impl PhysBlockBitmap {
     }
 }
 
+type PreMarkEntry = (u64, Arc<[(u64, u64)]>);
+
+#[derive(Debug, Default)]
+struct DirtySurfaceState {
+    /// Merged sorted disjoint intervals (`worker_ranges ∪ pending_pre_marks`).
+    merged: Vec<(u64, u64)>,
+    /// Latest sorted disjoint intervals published by `VulkanWorker`.
+    worker_ranges: Vec<(u64, u64)>,
+    /// Dirty surface count from the latest `VulkanWorker` publication.
+    worker_count: u64,
+    /// Ranges pre-marked by `GPUBack` for in-flight async ops (`(pre_mark_seq, phys_ranges)`).
+    pending_pre_marks: Vec<PreMarkEntry>,
+    /// Highest `pre_mark_seq` retired by `VulkanWorker`.
+    retired_seq: u64,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DirtySurfaceIndex {
     generation: AtomicU64,
@@ -422,14 +438,71 @@ pub(crate) struct DirtySurfaceIndex {
     min_start: AtomicU64,
     max_end: AtomicU64,
     bitmap: PhysBlockBitmap,
-    /// Sorted and disjoint, see [`normalize_phys_ranges`].
-    ranges: Mutex<Vec<(u64, u64)>>,
+    state: Mutex<DirtySurfaceState>,
 }
 
 impl DirtySurfaceIndex {
+    fn rebuild_and_publish_locked(&self, st: &mut DirtySurfaceState) {
+        st.merged.clear();
+        st.merged.extend_from_slice(&st.worker_ranges);
+        for (_, ranges) in &st.pending_pre_marks {
+            st.merged.extend_from_slice(ranges);
+        }
+        normalize_phys_ranges(&mut st.merged);
+        let mut new_words = [0u64; PhysBlockBitmap::WORDS];
+        for &(s, l) in &st.merged {
+            PhysBlockBitmap::mark_range_words(&mut new_words, s, l);
+        }
+        // Two-phase bitmap update: OR newly dirty blocks before publishing `count`/`generation`,
+        // then clear removed blocks afterwards so readers never observe a false negative.
+        self.bitmap.or_words(&new_words);
+        let (min_s, max_e) = match (st.merged.first(), st.merged.last()) {
+            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+            _ => (u64::MAX, 0),
+        };
+        let total_count = st
+            .worker_count
+            .saturating_add(u64::try_from(st.pending_pre_marks.len()).unwrap_or(u64::MAX));
+        self.min_start.store(min_s, Ordering::Release);
+        self.max_end.store(max_e, Ordering::Release);
+        self.count.store(total_count, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
+        self.bitmap.store_words(&new_words);
+    }
+
+    /// Pre-marks `ranges` as dirty for an in-flight async worker op tagged with `seq`.
+    ///
+    /// Survives concurrent `publish()` calls from earlier worker ops and is retired atomically
+    /// when `VulkanWorker` completes the op with `publish_with_retire(_, Some(seq))`.
+    pub(crate) fn pre_mark(&self, seq: u64, ranges: Arc<[(u64, u64)]>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if seq <= st.retired_seq {
+            return;
+        }
+        st.pending_pre_marks.push((seq, ranges));
+        self.rebuild_and_publish_locked(&mut st);
+    }
+
     pub(crate) fn publish(&self, surfaces: Option<&ResidentSurfaceTable>) {
-        let mut guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.clear();
+        self.publish_with_retire(surfaces, None);
+    }
+
+    pub(crate) fn publish_with_retire(
+        &self,
+        surfaces: Option<&ResidentSurfaceTable>,
+        retire_seq: Option<u64>,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(seq) = retire_seq
+            && seq > st.retired_seq
+        {
+            st.retired_seq = seq;
+            st.pending_pre_marks.retain(|(s, _)| *s > seq);
+        }
+        st.worker_ranges.clear();
         let mut count = 0_u64;
         for entry in surfaces
             .into_iter()
@@ -437,25 +510,26 @@ impl DirtySurfaceIndex {
             .filter(|entry| entry.dirty_on_gpu)
         {
             count = count.saturating_add(1);
-            guard.extend_from_slice(&entry.key.phys_ranges);
+            st.worker_ranges.extend_from_slice(&entry.key.phys_ranges);
         }
-        normalize_phys_ranges(&mut guard);
-        let mut new_words = [0u64; PhysBlockBitmap::WORDS];
-        for &(s, l) in guard.iter() {
-            PhysBlockBitmap::mark_range_words(&mut new_words, s, l);
+        normalize_phys_ranges(&mut st.worker_ranges);
+        st.worker_count = count;
+        self.rebuild_and_publish_locked(&mut st);
+    }
+
+    /// Retires pre-marks up to `seq` when an async op completed without needing a table snapshot
+    /// rebuild (e.g. a surface that was already dirty on the worker or failed cleanly).
+    pub(crate) fn retire_pre_marks(&self, seq: u64) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if seq <= st.retired_seq {
+            return;
         }
-        // Two-phase bitmap update: OR newly dirty blocks before publishing `count`/`generation`,
-        // then clear removed blocks afterwards so readers never observe a false negative.
-        self.bitmap.or_words(&new_words);
-        let (min_s, max_e) = match (guard.first(), guard.last()) {
-            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
-            _ => (u64::MAX, 0),
-        };
-        self.min_start.store(min_s, Ordering::Release);
-        self.max_end.store(max_e, Ordering::Release);
-        self.count.store(count, Ordering::Release);
-        self.generation.fetch_add(1, Ordering::Release);
-        self.bitmap.store_words(&new_words);
+        st.retired_seq = seq;
+        let before = st.pending_pre_marks.len();
+        st.pending_pre_marks.retain(|(s, _)| *s > seq);
+        if st.pending_pre_marks.len() != before {
+            self.rebuild_and_publish_locked(&mut st);
+        }
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -484,14 +558,16 @@ impl DirtySurfaceIndex {
         {
             return false;
         }
-        let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         ranges
             .iter()
             .filter(|&&(_, len)| len > 0)
             .any(|&(start, len)| {
                 // First dirty interval that ends after `start`.
-                let idx = guard.partition_point(|&(s, l)| s.saturating_add(l) <= start);
-                guard
+                let idx = st
+                    .merged
+                    .partition_point(|&(s, l)| s.saturating_add(l) <= start);
+                st.merged
                     .get(idx)
                     .is_some_and(|&(s, _)| s < start.saturating_add(len))
             })
@@ -511,15 +587,17 @@ impl DirtySurfaceIndex {
         {
             return;
         }
-        let guard = self.ranges.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         pages.retain(|&pg| {
             let s = pg.get().wrapping_shl(12);
             let e = s.saturating_add(0x1000);
             if s >= max_e || e <= min_s {
                 return true;
             }
-            let idx = guard.partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
-            guard.get(idx).is_none_or(|&(rs, _)| rs >= e)
+            let idx = st
+                .merged
+                .partition_point(|&(rs, rl)| rs.saturating_add(rl) <= s);
+            st.merged.get(idx).is_none_or(|&(rs, _)| rs >= e)
         });
     }
 }
@@ -615,7 +693,7 @@ pub(crate) struct ResidentSurfaceTable {
     key_to_handle: FxHashMap<ResidentSurfaceKey, ImageHandle>,
     total_bytes: usize,
     seq: u64,
-    next_image_id: u64,
+    next_image_id: Arc<AtomicU64>,
     snapshot_revision: u64,
     topology_revision: u64,
     max_bytes: usize,
@@ -648,7 +726,7 @@ impl ResidentSurfaceTable {
             key_to_handle: FxHashMap::default(),
             total_bytes: 0,
             seq: 0,
-            next_image_id: 1,
+            next_image_id: Arc::new(AtomicU64::new(1)),
             snapshot_revision: 0,
             topology_revision: 0,
             max_bytes,
@@ -678,7 +756,6 @@ impl ResidentSurfaceTable {
         self.topology_revision = self.topology_revision.wrapping_add(1);
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.key_to_handle.len()
@@ -696,13 +773,17 @@ impl ResidentSurfaceTable {
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn allocate_image_id(&mut self) -> u64 {
-        let id = self.next_image_id;
-        self.next_image_id = self.next_image_id.saturating_add(1);
-        if self.next_image_id == 0 {
-            self.next_image_id = 1;
+    pub(crate) fn set_shared_image_id(&mut self, shared: Arc<AtomicU64>) {
+        self.next_image_id = shared;
+    }
+
+    pub(crate) fn allocate_image_id(&self) -> u64 {
+        loop {
+            let id = self.next_image_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
         }
-        id
     }
 
     pub(crate) fn next_seq(&mut self) -> u64 {
@@ -1464,5 +1545,38 @@ mod tests {
         let rev_after_ins4 = table.snapshot_revision();
         assert_eq!(table.evict_by_keys(&[k4]).len(), 1);
         assert!(table.snapshot_revision() > rev_after_ins4);
+    }
+
+    #[test]
+    fn dirty_surface_pre_mark_survives_earlier_publish_and_retires_atomically() {
+        let idx = DirtySurfaceIndex::default();
+        assert_eq!(idx.count(), 0);
+        assert!(!idx.overlaps(&[(0x20_0000, 0x1000)]));
+
+        // GPUBack pre-marks a newly dirty range for in-flight async op seq=1.
+        idx.pre_mark(1, Arc::from([(0x20_0000_u64, 0x4000_u64)]));
+        assert!(idx.count() > 0);
+        assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
+        assert!(!idx.overlaps(&[(0x30_0000, 0x1000)]));
+
+        // An earlier worker op publishing an empty table MUST NOT erase seq=1's pre-mark.
+        idx.publish(None);
+        assert!(idx.count() > 0);
+        assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
+
+        // Retiring seq=1 with the now-dirty table keeps the range dirty seamlessly.
+        let mut table = ResidentSurfaceTable::with_limits(4096, 8);
+        let dirty_entry = dummy_entry(0x20_0000, 0x4000, 0x4000, true, 1, false);
+        let _ = table.insert_or_replace(dirty_entry, &[]);
+        idx.publish_with_retire(Some(&table), Some(1));
+        assert_eq!(idx.count(), 1);
+        assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
+
+        // Pre-marking seq=2 and retiring without table entry clears seq=2 cleanly.
+        idx.pre_mark(2, Arc::from([(0x40_0000_u64, 0x2000_u64)]));
+        assert!(idx.overlaps(&[(0x40_0000, 0x1000)]));
+        idx.retire_pre_marks(2);
+        assert!(!idx.overlaps(&[(0x40_0000, 0x1000)]));
+        assert!(idx.overlaps(&[(0x20_1000, 0x1000)]));
     }
 }

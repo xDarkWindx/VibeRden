@@ -42,7 +42,7 @@ impl VkMaxwell3dSink {
         bus: &mut dyn GpuMemoryBus,
     ) -> Result<Vec<u64>, GpuExecError> {
         let is_verify = self.config.residency_mode == GpuResidencyMode::Verify;
-        let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        let cur_mirror_epoch = self.effective_mirror_epoch();
         if !is_verify
             && cur_mirror_epoch != 0
             && cur_mirror_epoch == self.last_pre_land_mirror_epoch
@@ -106,9 +106,6 @@ impl VkMaxwell3dSink {
                 for snap in snapshots.iter() {
                     check_snap(snap);
                 }
-            }
-            if skipped_covered && !needs_land {
-                self.cached_mirror_epoch = 0;
             }
             if has_alias {
                 self.perf.land_pre_calls.fetch_add(1, Ordering::Relaxed);
@@ -186,7 +183,7 @@ impl VkMaxwell3dSink {
             *snapshots = self.query_resident_surfaces(target)?;
         } else if !is_verify
             && cur_mirror_epoch != 0
-            && cur_mirror_epoch == self.mirror_epoch.load(Ordering::Acquire)
+            && cur_mirror_epoch == self.effective_mirror_epoch()
         {
             if self.last_pre_land_mirror_epoch != cur_mirror_epoch {
                 self.last_pre_land_mirror_epoch = cur_mirror_epoch;
@@ -238,42 +235,88 @@ impl VkMaxwell3dSink {
         let snaps = self.finish_worker_reply(reply_rx.recv())?;
         if self.mirror_epoch.load(Ordering::Acquire) == cur_epoch {
             self.cached_snapshots = Arc::clone(&snaps);
-            self.cached_snap_by_key.clear();
-            self.cached_snapshot_first_phys.clear();
-            self.cached_snapshot_phys_ranges.clear();
-            self.cached_dirty_snap_indices.clear();
-            let mut total_bytes = 0u64;
-            for (idx, s) in snaps.iter().enumerate() {
-                total_bytes = total_bytes
-                    .saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
-                if s.dirty_on_gpu {
-                    self.cached_dirty_snap_indices.push(idx);
-                }
-                self.cached_snap_by_key.insert(s.key.clone(), idx);
-                self.cached_snapshot_phys_ranges
-                    .extend_from_slice(&s.key.phys_ranges);
-                if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
-                    self.cached_snapshot_first_phys
-                        .entry(first_phys)
-                        .or_default()
-                        .push(idx);
-                }
-            }
-            normalize_phys_ranges(&mut self.cached_snapshot_phys_ranges);
-            let (smin, smax) = match (
-                self.cached_snapshot_phys_ranges.first(),
-                self.cached_snapshot_phys_ranges.last(),
-            ) {
-                (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
-                _ => (u64::MAX, 0),
-            };
-            self.cached_snapshot_phys_min = smin;
-            self.cached_snapshot_phys_max = smax;
-            self.cached_snapshot_total_bytes = total_bytes;
+            self.rebuild_cached_snapshot_indices();
             self.cached_mirror_epoch = cur_epoch;
+            self.has_optimistic_snapshots = false;
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.res_query_ns, t_q);
         Ok(snaps)
+    }
+
+    pub(super) fn rebuild_cached_snapshot_indices(&mut self) {
+        self.cached_snap_by_key.clear();
+        self.cached_snapshot_first_phys.clear();
+        self.cached_snapshot_phys_ranges.clear();
+        self.cached_dirty_snap_indices.clear();
+        let mut total_bytes = 0u64;
+        for (idx, s) in self.cached_snapshots.iter().enumerate() {
+            total_bytes = total_bytes
+                .saturating_add(u64::try_from(s.footprint_bytes).unwrap_or(u64::MAX));
+            if s.dirty_on_gpu {
+                self.cached_dirty_snap_indices.push(idx);
+            }
+            self.cached_snap_by_key.insert(s.key.clone(), idx);
+            self.cached_snapshot_phys_ranges
+                .extend_from_slice(&s.key.phys_ranges);
+            if let Some(&(first_phys, _)) = s.key.phys_ranges.first() {
+                self.cached_snapshot_first_phys
+                    .entry(first_phys)
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        normalize_phys_ranges(&mut self.cached_snapshot_phys_ranges);
+        let (smin, smax) = match (
+            self.cached_snapshot_phys_ranges.first(),
+            self.cached_snapshot_phys_ranges.last(),
+        ) {
+            (Some(&(s, _)), Some(&(ls, ll))) => (s, ls.saturating_add(ll)),
+            _ => (u64::MAX, 0),
+        };
+        self.cached_snapshot_phys_min = smin;
+        self.cached_snapshot_phys_max = smax;
+        self.cached_snapshot_total_bytes = total_bytes;
+    }
+
+    /// Applies an optimistic sink-side resident surface table update matching an in-flight async
+    /// clear or draw, returning `(expected_surface_count, expected_dirty_count)` for worker
+    /// verification.
+    pub(super) fn apply_optimistic_surface_updates(
+        &mut self,
+        added: Vec<ResidentSurfaceSnapshot>,
+        removed_ids: &[u64],
+        added_new_color_surface: bool,
+    ) -> (usize, u64) {
+        let mut topology_changed = !removed_ids.is_empty();
+        for s in &added {
+            if !self.cached_snap_by_key.contains_key(&s.key) {
+                topology_changed = true;
+            }
+        }
+        let mut next: Vec<ResidentSurfaceSnapshot> =
+            Vec::with_capacity(self.cached_snapshots.len().saturating_add(added.len()));
+        for s in self.cached_snapshots.iter() {
+            if removed_ids.contains(&s.image_id) || added.iter().any(|a| a.key == s.key) {
+                continue;
+            }
+            next.push(s.clone());
+        }
+        next.extend(added);
+        self.cached_snapshots = Arc::from(next);
+        self.rebuild_cached_snapshot_indices();
+        self.local_mirror_bumps = self.local_mirror_bumps.wrapping_add(1);
+        if topology_changed {
+            self.topology_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.last_pre_land_mirror_epoch = 0;
+        self.pre_land_clean_keys.clear();
+        if added_new_color_surface {
+            self.has_optimistic_snapshots = true;
+        }
+        (
+            self.cached_snapshots.len(),
+            self.cached_dirty_snap_indices.len() as u64,
+        )
     }
 
     pub(super) fn readback_resident_surface_for_verify(

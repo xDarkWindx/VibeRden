@@ -295,6 +295,7 @@ pub(super) struct WorkerResidentClearColorReq {
     pub(super) packing_meta: ResidentSurfacePackingMeta,
     pub(super) region_write_epoch: Option<u64>,
     pub(super) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(super) pre_assigned_image_id: Option<u64>,
 }
 
 pub(super) struct WorkerResidentClearZetaReq {
@@ -308,6 +309,17 @@ pub(super) struct WorkerResidentClearZetaReq {
     pub(super) packing_meta: ResidentSurfacePackingMeta,
     pub(super) region_write_epoch: Option<u64>,
     pub(super) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(super) pre_assigned_image_id: Option<u64>,
+}
+
+/// Sink-predicted resident table outcome carried by optimistic async clears/draws so the worker
+/// retires `DirtySurfaceIndex` pre-marks atomically and avoids spurious `mirror_epoch` bumps
+/// when the prediction matches.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OptimisticSurfaceSync {
+    pub(super) pre_mark_seq: u64,
+    pub(super) expected_surface_count: usize,
+    pub(super) expected_dirty_count: u64,
 }
 
 pub(super) struct WorkerResidentBlit2dReq {
@@ -670,9 +682,11 @@ pub(super) enum WorkerMsg {
         target: ActiveSessionKey,
         color: Option<Box<WorkerResidentClearColorReq>>,
         zeta: Option<Box<WorkerResidentClearZetaReq>>,
+        optimistic_sync: Option<OptimisticSurfaceSync>,
     },
     ResidentDrawAsync {
         req: Box<WorkerResidentDrawReq>,
+        optimistic_sync: Option<OptimisticSurfaceSync>,
     },
     ResidentBlit2dAsync {
         req: Box<WorkerResidentBlit2dReq>,
@@ -944,6 +958,7 @@ pub(super) struct WorkerState {
     pub(super) depth_reconfigures: Arc<AtomicU64>,
     pub(super) d24_emulated_via_d32_count: Arc<AtomicU64>,
     pub(super) d24_emulated_via_d32: Arc<AtomicBool>,
+    pub(super) d24_unorm_s8_supported: Arc<AtomicBool>,
     pub(super) dual_src_blend_supported: Arc<AtomicBool>,
     pub(super) demote_supported: Arc<AtomicBool>,
     pub(super) storage_image_extended_formats_supported: Arc<AtomicBool>,
@@ -966,6 +981,7 @@ pub(super) struct WorkerState {
     pub(super) mirror_epoch: Arc<AtomicU64>,
     pub(super) topology_epoch: Arc<AtomicU64>,
     pub(super) land_epoch: Arc<AtomicU64>,
+    pub(super) shared_next_image_id: Arc<AtomicU64>,
     pub(super) dirty_surfaces: Arc<DirtySurfaceIndex>,
     pub(super) dirty_ssbos: Arc<DirtySsboIndex>,
     pub(super) early_ssbo_lander: Arc<Mutex<Option<Arc<EarlySsboLandCallback>>>>,
@@ -1180,6 +1196,7 @@ impl WorkerState {
             session_cfg.gpu_profile = self.config.gpu_profile.clone();
             let mut session = Maxwell3dVkSession::new(ctx, &session_cfg)?;
             session.set_perf_atomics(Arc::clone(&self.perf));
+            session.set_shared_image_id(Arc::clone(&self.shared_next_image_id));
             if let Some(wp) = self.config.window_present.as_ref() {
                 session.attach_window_swapchain(wp.hwnd, wp.display)?;
             }
@@ -1192,6 +1209,10 @@ impl WorkerState {
                 .synced_compute_limits
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(session.compute_device_limits());
+            self.d24_unorm_s8_supported.store(
+                session.device_limits().d24_unorm_s8_supported,
+                Ordering::Release,
+            );
             self.dual_src_blend_supported
                 .store(session.device_limits().dual_src_blend, Ordering::Release);
             self.demote_supported.store(
@@ -1453,6 +1474,7 @@ impl WorkerState {
             packing_meta: c.packing_meta.clone(),
             region_write_epoch: c.region_write_epoch,
             page_stamps: c.page_stamps.clone(),
+            pre_assigned_image_id: c.pre_assigned_image_id,
         });
         let z_arg = zeta.map(|z| ResidentClearZetaReq {
             key: z.key.clone(),
@@ -1465,6 +1487,7 @@ impl WorkerState {
             packing_meta: z.packing_meta.clone(),
             region_write_epoch: z.region_write_epoch,
             page_stamps: z.page_stamps.clone(),
+            pre_assigned_image_id: z.pre_assigned_image_id,
         });
         let (cid, zid, dirty_count) =
             session.resident_clear_surface(c_arg.as_ref(), z_arg.as_ref(), force_flush)?;
@@ -1858,22 +1881,51 @@ impl WorkerState {
         before_topo_rev: Option<u64>,
         before_epoch: u64,
         is_err: bool,
+        optimistic_sync: Option<OptimisticSurfaceSync>,
     ) {
         self.sync_resident_batch_flushes();
         let after_rev = self.current_snapshot_rev();
         let after_topo_rev = self.current_topology_rev();
         let session_recreated = self.mirror_epoch.load(Ordering::Relaxed) != before_epoch;
-        if should_publish_resident_snapshot(
+        let optimistic_matched = optimistic_sync.is_some_and(|sync| {
+            !is_err
+                && !session_recreated
+                && self.session.as_ref().is_some_and(|s| {
+                    let tbl = s.resident_surfaces();
+                    tbl.len() == sync.expected_surface_count
+                        && tbl.dirty_count() == sync.expected_dirty_count
+                })
+        });
+        let topo_changed = should_publish_resident_snapshot(
             is_err,
             session_recreated,
             before_topo_rev,
             after_topo_rev,
-        ) {
+        );
+        let snap_changed =
+            should_publish_resident_snapshot(is_err, session_recreated, before_rev, after_rev);
+        if topo_changed && !optimistic_matched {
             self.topology_epoch.fetch_add(1, Ordering::Release);
         }
-        if should_publish_resident_snapshot(is_err, session_recreated, before_rev, after_rev) {
-            self.mirror_epoch.fetch_add(1, Ordering::Release);
-            self.publish_dirty_surfaces();
+        let retire_seq = optimistic_sync.map(|s| s.pre_mark_seq);
+        if snap_changed {
+            if !optimistic_matched {
+                self.mirror_epoch.fetch_add(1, Ordering::Release);
+            }
+            self.dirty_surfaces.publish_with_retire(
+                self.session
+                    .as_ref()
+                    .map(Maxwell3dVkSession::resident_surfaces),
+                retire_seq,
+            );
+        } else {
+            if optimistic_sync.is_some() && !optimistic_matched {
+                self.topology_epoch.fetch_add(1, Ordering::Release);
+                self.mirror_epoch.fetch_add(1, Ordering::Release);
+            }
+            if let Some(seq) = retire_seq {
+                self.dirty_surfaces.retire_pre_marks(seq);
+            }
         }
     }
 
@@ -2017,7 +2069,13 @@ impl WorkerState {
             Some(s) => s.flush_pending_batch(),
             None => Ok(()),
         };
-        self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+        self.finish_resident_op(
+            before_rev,
+            before_topo_rev,
+            before_epoch,
+            res.is_err(),
+            None,
+        );
         res
     }
 
@@ -2203,7 +2261,13 @@ impl WorkerState {
                     zeta.as_deref(),
                     force_flush,
                 );
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    res.is_err(),
+                    None,
+                );
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentDraw {
@@ -2216,7 +2280,13 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_draw(&mut req, force_flush);
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    res.is_err(),
+                    None,
+                );
                 self.recycle_draw_req_local(req, true);
                 let _ = reply.send(res);
             }
@@ -2226,13 +2296,20 @@ impl WorkerState {
                 let before_topo_rev = self.current_topology_rev();
                 let before_epoch = self.mirror_epoch.load(Ordering::Relaxed);
                 let res = self.handle_resident_blit_2d(*req);
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    res.is_err(),
+                    None,
+                );
                 let _ = reply.send(res);
             }
             WorkerMsg::ResidentClearAsync {
                 target,
                 color,
                 zeta,
+                optimistic_sync,
             } => {
                 self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
@@ -2250,9 +2327,18 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    is_err,
+                    optimistic_sync,
+                );
             }
-            WorkerMsg::ResidentDrawAsync { mut req } => {
+            WorkerMsg::ResidentDrawAsync {
+                mut req,
+                optimistic_sync,
+            } => {
                 self.flush_eager_ssbo_on_phase_boundary();
                 let before_rev = self.current_snapshot_rev();
                 let before_topo_rev = self.current_topology_rev();
@@ -2268,7 +2354,13 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    is_err,
+                    optimistic_sync,
+                );
                 self.recycle_draw_req_local(req, false);
             }
             WorkerMsg::ResidentBlit2dAsync { req } => {
@@ -2287,7 +2379,13 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    is_err,
+                    None,
+                );
             }
             WorkerMsg::ResidentCompute { target, req, reply } => {
                 let mark_eager = !req.eager_readback_ids.is_empty();
@@ -2300,7 +2398,13 @@ impl WorkerState {
                 if res.is_ok() && mark_eager {
                     self.has_eager_ssbo_pending = true;
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, res.is_err());
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    res.is_err(),
+                    None,
+                );
                 self.recycle_compute_req_local(req, true);
                 let _ = reply.send(res);
             }
@@ -2324,7 +2428,13 @@ impl WorkerState {
                         *slot = Some(err.to_string());
                     }
                 }
-                self.finish_resident_op(before_rev, before_topo_rev, before_epoch, is_err);
+                self.finish_resident_op(
+                    before_rev,
+                    before_topo_rev,
+                    before_epoch,
+                    is_err,
+                    None,
+                );
                 self.recycle_compute_req_local(req, false);
             }
             WorkerMsg::PreloadTexturesAsync {

@@ -156,6 +156,33 @@ impl Maxwell3dVkSession {
         discard_covered_dirty: bool,
         protected_handles: &[ImageHandle],
     ) -> Res<Option<ImageHandle>> {
+        self.ensure_resident_color_entry_with_id(
+            handle,
+            key,
+            vk_format,
+            packing_meta,
+            clear_coherence,
+            discard_covered_dirty,
+            protected_handles,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one property of the image it creates"
+    )]
+    pub(super) fn ensure_resident_color_entry_with_id(
+        &mut self,
+        handle: Option<ImageHandle>,
+        key: &ResidentSurfaceKey,
+        vk_format: vk::Format,
+        packing_meta: ResidentSurfacePackingMeta,
+        clear_coherence: bool,
+        discard_covered_dirty: bool,
+        protected_handles: &[ImageHandle],
+        pre_assigned_image_id: Option<u64>,
+    ) -> Res<Option<ImageHandle>> {
         let existing_h = handle
             .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
             .or_else(|| self.resident_surfaces.handle_for_key(key));
@@ -198,34 +225,51 @@ impl Maxwell3dVkSession {
         let storage_alias_fmt =
             crate::kepler_compute_sink::storage_image_linear_vk_format(vk_format);
         let supports_storage = self.cached_format_supports_storage(storage_alias_fmt)?;
-        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
-            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
-            .bitor(vk::ImageUsageFlags::SAMPLED);
-        let mut extra_flags = vk::ImageCreateFlags::empty();
-        if supports_storage {
-            usage = usage.bitor(vk::ImageUsageFlags::STORAGE);
-            if storage_alias_fmt != vk_format {
-                extra_flags = extra_flags.bitor(vk::ImageCreateFlags::EXTENDED_USAGE);
+        let layers = key.array_layers.max(1);
+        let (image, memory, views) = if let Some(pos) = self.resident_surface_pool.iter().position(|p| {
+            !p.is_depth_stencil
+                && p.width == key.width
+                && p.height == key.height
+                && p.array_layers == layers
+                && p.base_format == vk_format
+                && p.sample_count == key.sample_count
+                && p.supports_storage == supports_storage
+        }) {
+            let pooled = self.resident_surface_pool.swap_remove(pos);
+            self.resident_surface_pool_bytes = self
+                .resident_surface_pool_bytes
+                .saturating_sub(pooled.footprint_bytes);
+            (pooled.image, pooled.memory, pooled.views)
+        } else {
+            let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+                .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+                .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+                .bitor(vk::ImageUsageFlags::SAMPLED);
+            let mut extra_flags = vk::ImageCreateFlags::empty();
+            if supports_storage {
+                usage = usage.bitor(vk::ImageUsageFlags::STORAGE);
+                if storage_alias_fmt != vk_format {
+                    extra_flags = extra_flags.bitor(vk::ImageCreateFlags::EXTENDED_USAGE);
+                }
             }
-        }
-        let compat = compatible_formats_for(vk_format);
-        let (image, memory) = {
+            let compat = compatible_formats_for(vk_format);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            crate::resources::create_2d_mip_array_image_mutable_with_flags(
+            let (img, mem) = crate::resources::create_2d_mip_array_image_mutable_with_flags(
                 ctx,
                 key.width,
                 key.height,
                 1,
-                key.array_layers.max(1),
+                layers,
                 vk_format,
                 compat,
                 key.sample_count.to_vk(),
                 usage,
                 extra_flags,
-            )?
+            )?;
+            (img, mem, FxHashMap::default())
         };
-        let image_id = self.resident_surfaces.allocate_image_id();
+        let image_id =
+            pre_assigned_image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),
@@ -234,7 +278,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage,
             current_layout: Lay::UNDEFINED,
-            views: FxHashMap::default(),
+            views,
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
@@ -370,6 +414,33 @@ impl Maxwell3dVkSession {
         discard_covered_dirty: bool,
         protected_handles: &[ImageHandle],
     ) -> Res<Option<ImageHandle>> {
+        self.ensure_resident_zeta_entry_with_id(
+            handle,
+            key,
+            depth_format,
+            packing_meta,
+            clear_coherence,
+            discard_covered_dirty,
+            protected_handles,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one property of the image it creates"
+    )]
+    pub(super) fn ensure_resident_zeta_entry_with_id(
+        &mut self,
+        handle: Option<ImageHandle>,
+        key: &ResidentSurfaceKey,
+        depth_format: MaxwellDepthFormat,
+        packing_meta: ResidentSurfacePackingMeta,
+        clear_coherence: bool,
+        discard_covered_dirty: bool,
+        protected_handles: &[ImageHandle],
+        pre_assigned_image_id: Option<u64>,
+    ) -> Res<Option<ImageHandle>> {
         let existing_h = handle
             .filter(|&h| self.resident_surfaces.get_by_handle(h).is_some())
             .or_else(|| self.resident_surfaces.handle_for_key(key));
@@ -418,13 +489,26 @@ impl Maxwell3dVkSession {
                 .saturating_mul(u64::from(key.bpp_bytes)),
         )
         .unwrap_or(usize::MAX);
-        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-            .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
-            .bitor(vk::ImageUsageFlags::TRANSFER_DST)
-            .bitor(vk::ImageUsageFlags::SAMPLED);
-        let (image, memory) = {
+        let (image, memory, views) = if let Some(pos) = self.resident_surface_pool.iter().position(|p| {
+            p.is_depth_stencil
+                && p.width == key.width
+                && p.height == key.height
+                && p.array_layers == 1
+                && p.base_format == vk_format
+                && p.sample_count == key.sample_count
+        }) {
+            let pooled = self.resident_surface_pool.swap_remove(pos);
+            self.resident_surface_pool_bytes = self
+                .resident_surface_pool_bytes
+                .saturating_sub(pooled.footprint_bytes);
+            (pooled.image, pooled.memory, pooled.views)
+        } else {
+            let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                .bitor(vk::ImageUsageFlags::TRANSFER_SRC)
+                .bitor(vk::ImageUsageFlags::TRANSFER_DST)
+                .bitor(vk::ImageUsageFlags::SAMPLED);
             let ctx = self.context.as_ref().ok_or_else(finished_err)?;
-            create_2d_image_mutable_with_formats(
+            let (img, mem) = create_2d_image_mutable_with_formats(
                 ctx,
                 key.width,
                 key.height,
@@ -432,9 +516,11 @@ impl Maxwell3dVkSession {
                 &[],
                 key.sample_count.to_vk(),
                 usage,
-            )?
+            )?;
+            (img, mem, FxHashMap::default())
         };
-        let image_id = self.resident_surfaces.allocate_image_id();
+        let image_id =
+            pre_assigned_image_id.unwrap_or_else(|| self.resident_surfaces.allocate_image_id());
         let entry = ResidentSurfaceEntry {
             handle: None,
             key: key.clone(),
@@ -443,7 +529,7 @@ impl Maxwell3dVkSession {
             base_format: vk_format,
             supports_storage: false,
             current_layout: Lay::UNDEFINED,
-            views: FxHashMap::default(),
+            views,
             dirty_on_gpu: false,
             producer_gen: 0,
             image_id,
@@ -487,7 +573,7 @@ impl Maxwell3dVkSession {
             protected_handles.push(h);
         }
         let color_info = if let Some(c) = color_req {
-            self.ensure_resident_color_entry(
+            self.ensure_resident_color_entry_with_id(
                 None,
                 &c.key,
                 c.vk_format,
@@ -495,6 +581,7 @@ impl Maxwell3dVkSession {
                 c.initial_pixels.is_some(),
                 c.clear_rect.is_none(),
                 &protected_handles,
+                c.pre_assigned_image_id,
             )?;
             let vk_cc = clear_color_to_vk(c.clear_color, c.rt_format)?;
             let staging_buf = if let Some(pixels) = c.initial_pixels {
@@ -521,7 +608,7 @@ impl Maxwell3dVkSession {
             let full_zeta_clear = z.clear_rect.is_none()
                 && z.clear_depth.is_some()
                 && (z.key.zeta_guest_format == Some(0x0A) || z.clear_stencil.is_some());
-            self.ensure_resident_zeta_entry(
+            self.ensure_resident_zeta_entry_with_id(
                 None,
                 &z.key,
                 z.depth_format,
@@ -529,6 +616,7 @@ impl Maxwell3dVkSession {
                 z.initial_depth.is_some() || z.initial_stencil.is_some(),
                 full_zeta_clear,
                 &protected_handles,
+                z.pre_assigned_image_id,
             )?;
             let d_buf = if let Some(bytes) = z.initial_depth {
                 let emulated_d24 = z.depth_format == MaxwellDepthFormat::D24UnormS8Uint

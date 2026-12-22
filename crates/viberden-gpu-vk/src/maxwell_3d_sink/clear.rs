@@ -23,11 +23,14 @@ use super::surface_io::{
     write_zeta_raw_slice_gob_swap,
 };
 use super::worker::{
-    ActiveSessionKey, WorkerMsg, WorkerResidentClearColorReq, WorkerResidentClearZetaReq,
+    ActiveSessionKey, OptimisticSurfaceSync, WorkerMsg, WorkerResidentClearColorReq,
+    WorkerResidentClearZetaReq,
 };
-use crate::maxwell_3d::{Maxwell3dClearColor, Vk3dPerfAtomics, map_rt_format_to_vk};
-use crate::maxwell_3d_state::Maxwell3dSampleCount;
-use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta};
+use crate::maxwell_3d::{
+    Maxwell3dClearColor, ResidentSurfaceSnapshot, Vk3dPerfAtomics, map_rt_format_to_vk,
+};
+use crate::maxwell_3d_state::{Maxwell3dSampleCount, MaxwellDepthFormat};
+use crate::resident_surfaces::{ResidentSurfaceKey, ResidentSurfacePackingMeta, ranges_overlap};
 
 /// A clear only touches the aspects the bound depth buffer has (`Vibeden`
 /// `vk_rasterizer.cpp` `RasterizerVulkan::Clear`).
@@ -262,6 +265,7 @@ impl VkMaxwell3dSink {
                     },
                     region_write_epoch,
                     page_stamps: Arc::from(page_stamps),
+                    pre_assigned_image_id: None,
                 }));
             }
         }
@@ -332,6 +336,7 @@ impl VkMaxwell3dSink {
                 packing_meta: ResidentSurfacePackingMeta::DepthStencil { zeta },
                 region_write_epoch,
                 page_stamps: Arc::from(page_stamps),
+                pre_assigned_image_id: None,
             }));
         }
 
@@ -351,6 +356,7 @@ impl VkMaxwell3dSink {
                 target,
                 color: color_req,
                 zeta: zeta_req,
+                optimistic_sync: None,
             })?;
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
@@ -363,6 +369,208 @@ impl VkMaxwell3dSink {
             }
             Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
             return Ok(());
+        }
+        let color_zeta_self_overlap = match (color_phys.as_ref(), zeta_phys.as_ref()) {
+            (Some(cp), Some(zp)) => ranges_overlap(cp, zp),
+            _ => false,
+        };
+        if !force_flush
+            && !color_zeta_self_overlap
+            && self.device_caps_synced
+            && self.worker.is_some()
+            && self.cached_mirror_epoch != 0
+            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+            && snapshots.len()
+                < crate::resident_surfaces::RESIDENT_SURFACE_MAX_ENTRIES.saturating_sub(64)
+        {
+            self.check_async_error()?;
+            let mut removed_ids = superseded_image_ids.clone();
+            let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::with_capacity(2);
+            let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut newly_dirty_producers = Vec::with_capacity(2);
+            let mut added_new_color = false;
+            let mut color_id_opt: Option<u64> = None;
+            let mut zeta_id_opt: Option<u64> = None;
+
+            if let Some(ref mut c) = color_req {
+                let existing = self
+                    .cached_snap_by_key
+                    .get(&c.key)
+                    .and_then(|&idx| snapshots.get(idx));
+                let (img_id, mut snap) = if let Some(s) = existing {
+                    let mut next = s.clone();
+                    if c.initial_pixels.is_some() {
+                        next.region_write_epoch = None;
+                        next.page_stamps = Arc::from([]);
+                    }
+                    if c.region_write_epoch.is_some() || !c.page_stamps.is_empty() {
+                        next.region_write_epoch = c.region_write_epoch;
+                        next.page_stamps = Arc::clone(&c.page_stamps);
+                    }
+                    (s.image_id, next)
+                } else {
+                    for s in snapshots.iter() {
+                        if !s.dirty_on_gpu
+                            && s.key != c.key
+                            && ranges_overlap(&s.key.phys_ranges, &c.key.phys_ranges)
+                            && !removed_ids.contains(&s.image_id)
+                        {
+                            removed_ids.push(s.image_id);
+                        }
+                    }
+                    let new_id = self.alloc_image_id();
+                    c.pre_assigned_image_id = Some(new_id);
+                    added_new_color = true;
+                    let footprint_bytes = usize::try_from(
+                        u64::from(c.key.width)
+                            .saturating_mul(u64::from(c.key.height))
+                            .saturating_mul(u64::from(c.key.bpp_bytes)),
+                    )
+                    .unwrap_or(usize::MAX);
+                    (
+                        new_id,
+                        ResidentSurfaceSnapshot {
+                            handle: None,
+                            key: c.key.clone(),
+                            image_id: new_id,
+                            base_format: c.vk_format,
+                            supports_storage: false,
+                            dirty_on_gpu: false,
+                            region_write_epoch: c.region_write_epoch,
+                            page_stamps: Arc::clone(&c.page_stamps),
+                            footprint_bytes,
+                            last_used_seq: 0,
+                        },
+                    )
+                };
+                color_id_opt = Some(img_id);
+                if !snap.dirty_on_gpu {
+                    newly_dirty_producers.push((img_id, Arc::clone(&c.key.phys_ranges)));
+                    pre_mark_ranges.extend_from_slice(&c.key.phys_ranges);
+                }
+                snap.dirty_on_gpu = true;
+                added_snaps.push(snap);
+            }
+
+            if let Some(ref mut z) = zeta_req {
+                let existing = self
+                    .cached_snap_by_key
+                    .get(&z.key)
+                    .and_then(|&idx| snapshots.get(idx));
+                let (img_id, mut snap) = if let Some(s) = existing {
+                    let mut next = s.clone();
+                    if z.initial_depth.is_some() || z.initial_stencil.is_some() {
+                        next.region_write_epoch = None;
+                        next.page_stamps = Arc::from([]);
+                    }
+                    if z.region_write_epoch.is_some() || !z.page_stamps.is_empty() {
+                        next.region_write_epoch = z.region_write_epoch;
+                        next.page_stamps = Arc::clone(&z.page_stamps);
+                    }
+                    (s.image_id, next)
+                } else {
+                    for s in snapshots.iter() {
+                        if !s.dirty_on_gpu
+                            && s.key != z.key
+                            && ranges_overlap(&s.key.phys_ranges, &z.key.phys_ranges)
+                            && !removed_ids.contains(&s.image_id)
+                        {
+                            removed_ids.push(s.image_id);
+                        }
+                    }
+                    let new_id = self.alloc_image_id();
+                    z.pre_assigned_image_id = Some(new_id);
+                    let base_format = match z.depth_format {
+                        MaxwellDepthFormat::D32SfloatS8Uint => ash::vk::Format::D32_SFLOAT_S8_UINT,
+                        MaxwellDepthFormat::D24UnormS8Uint => {
+                            if self.d24_unorm_s8_supported.load(Ordering::Acquire) {
+                                ash::vk::Format::D24_UNORM_S8_UINT
+                            } else {
+                                ash::vk::Format::D32_SFLOAT_S8_UINT
+                            }
+                        }
+                    };
+                    let footprint_bytes = usize::try_from(
+                        u64::from(z.key.width)
+                            .saturating_mul(u64::from(z.key.height))
+                            .saturating_mul(u64::from(z.key.bpp_bytes)),
+                    )
+                    .unwrap_or(usize::MAX);
+                    (
+                        new_id,
+                        ResidentSurfaceSnapshot {
+                            handle: None,
+                            key: z.key.clone(),
+                            image_id: new_id,
+                            base_format,
+                            supports_storage: false,
+                            dirty_on_gpu: false,
+                            region_write_epoch: z.region_write_epoch,
+                            page_stamps: Arc::clone(&z.page_stamps),
+                            footprint_bytes,
+                            last_used_seq: 0,
+                        },
+                    )
+                };
+                zeta_id_opt = Some(img_id);
+                if !snap.dirty_on_gpu {
+                    newly_dirty_producers.push((img_id, Arc::clone(&z.key.phys_ranges)));
+                    pre_mark_ranges.extend_from_slice(&z.key.phys_ranges);
+                }
+                snap.dirty_on_gpu = true;
+                added_snaps.push(snap);
+            }
+
+            let pre_seq = self.next_pre_mark_seq();
+            // Pre-mark dirty ranges BEFORE arming GPU image producer pages so any immediate CPU
+            // fault on those pages observes them as dirty and flushes/lands through the worker.
+            if !pre_mark_ranges.is_empty() {
+                self.dirty_surfaces
+                    .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
+            }
+            let work_seq = self.next_work_seq();
+            for (img_id, phys) in &newly_dirty_producers {
+                if let Err(err) = bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq) {
+                    self.dirty_surfaces.retire_pre_marks(pre_seq);
+                    self.cached_mirror_epoch = 0;
+                    return Err(err);
+                }
+            }
+            for old_id in &superseded_image_ids {
+                if color_id_opt != Some(*old_id) && zeta_id_opt != Some(*old_id) {
+                    let _ = bus.discard_gpu_image_producer(*old_id);
+                }
+            }
+            let (expected_surface_count, expected_dirty_count) =
+                self.apply_optimistic_surface_updates(added_snaps, &removed_ids, added_new_color);
+            if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentClearAsync {
+                target,
+                color: color_req,
+                zeta: zeta_req,
+                optimistic_sync: Some(OptimisticSurfaceSync {
+                    pre_mark_seq: pre_seq,
+                    expected_surface_count,
+                    expected_dirty_count,
+                }),
+            }) {
+                self.dirty_surfaces.retire_pre_marks(pre_seq);
+                self.cached_mirror_epoch = 0;
+                return Err(err);
+            }
+            self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+            if let Some(ref mut heap) = self.cached_bindless_heap {
+                if let Some(ref phys) = color_phys {
+                    heap.mark_crop_dirty_for_ranges(phys);
+                }
+                if let Some(ref phys) = zeta_phys {
+                    heap.mark_crop_dirty_for_ranges(phys);
+                }
+            }
+            Vk3dPerfAtomics::add_ns_opt(&self.perf.clear_ns, t_rclear);
+            return Ok(());
+        }
+        if !superseded_image_ids.is_empty() {
+            self.cached_mirror_epoch = 0;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self

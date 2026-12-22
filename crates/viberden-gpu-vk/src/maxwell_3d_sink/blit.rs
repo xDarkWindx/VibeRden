@@ -195,6 +195,9 @@ impl VkMaxwell3dSink {
         ];
         let superseded_image_ids =
             self.pre_land_for_resident_keys(&target_keys, &mut snapshots, &target, bus)?;
+        if !superseded_image_ids.is_empty() {
+            self.cached_mirror_epoch = 0;
+        }
 
         let src_snap = snapshots.iter().find(|s| s.key == src_key);
         let src_hit = src_snap.is_some_and(|s| {

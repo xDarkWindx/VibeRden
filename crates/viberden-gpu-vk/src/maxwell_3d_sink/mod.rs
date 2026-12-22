@@ -201,12 +201,9 @@ impl Default for VkMaxwell3dSinkConfig {
 
 /// Safe `Send` [`Maxwell3dDrawSink`] delegating Maxwell 3D clears and draws to a lazily spawned
 /// single-owner Vulkan 1.3 [`Maxwell3dVkSession`] thread.
-#[cfg_attr(
-    test,
-    expect(
-        clippy::struct_excessive_bools,
-        reason = "the test-only flag is the fourth; each is an independent option"
-    )
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent sink state flag"
 )]
 pub struct VkMaxwell3dSink {
     rdc_capture: Option<Arc<RdcCapture>>,
@@ -249,6 +246,7 @@ pub struct VkMaxwell3dSink {
     zero_cbuf_bindings: Arc<AtomicU64>,
     d24_emulated_via_d32_count: Arc<AtomicU64>,
     d24_emulated_via_d32: Arc<AtomicBool>,
+    d24_unorm_s8_supported: Arc<AtomicBool>,
     dual_src_blend_supported: Arc<AtomicBool>,
     demote_supported: Arc<AtomicBool>,
     storage_image_extended_formats_supported: Arc<AtomicBool>,
@@ -286,6 +284,10 @@ pub struct VkMaxwell3dSink {
     mirror_epoch: Arc<AtomicU64>,
     topology_epoch: Arc<AtomicU64>,
     land_epoch: Arc<AtomicU64>,
+    shared_next_image_id: Arc<AtomicU64>,
+    next_pre_mark_seq: u64,
+    local_mirror_bumps: u64,
+    has_optimistic_snapshots: bool,
     cached_snapshots: Arc<[ResidentSurfaceSnapshot]>,
     cached_snap_by_key: FxHashMap<ResidentSurfaceKey, usize>,
     cached_snapshot_first_phys: FxHashMap<u64, Vec<usize>>,
@@ -494,6 +496,7 @@ impl VkMaxwell3dSink {
             zero_cbuf_bindings: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32_count: Arc::new(AtomicU64::new(0)),
             d24_emulated_via_d32: Arc::new(AtomicBool::new(false)),
+            d24_unorm_s8_supported: Arc::new(AtomicBool::new(false)),
             dual_src_blend_supported: Arc::new(AtomicBool::new(false)),
             demote_supported: Arc::new(AtomicBool::new(false)),
             storage_image_extended_formats_supported: Arc::new(AtomicBool::new(true)),
@@ -529,6 +532,10 @@ impl VkMaxwell3dSink {
             mirror_epoch: Arc::new(AtomicU64::new(1)),
             topology_epoch: Arc::new(AtomicU64::new(1)),
             land_epoch: Arc::new(AtomicU64::new(1)),
+            shared_next_image_id: Arc::new(AtomicU64::new(1)),
+            next_pre_mark_seq: 0,
+            local_mirror_bumps: 0,
+            has_optimistic_snapshots: false,
             cached_snapshots: Arc::from([]),
             cached_snap_by_key: FxHashMap::default(),
             cached_snapshot_first_phys: FxHashMap::default(),
@@ -638,7 +645,20 @@ impl VkMaxwell3dSink {
         self.resident_batch_flushes.load(Ordering::Relaxed)
     }
 
-    /// Flushes any queued asynchronous GPU messages to the Vulkan worker thread.
+    /// Flushes queued asynchronous GPU messages to the Vulkan worker without triggering
+    /// submit-boundary cache invalidation or eager SSBO landing (used mid-submit before sync RPCs).
+    pub(super) fn flush_pending_async_msgs_only(&mut self) -> Result<(), GpuExecError> {
+        if self.pending_async.count.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        let tx = self.ensure_worker()?.clone();
+        self.pending_async.flush_with_tx(&tx).inspect_err(|_| {
+            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
+        })
+    }
+
+    /// Flushes any queued asynchronous GPU messages to the Vulkan worker thread at a real GPFIFO
+    /// submit boundary.
     pub fn flush_pending_async_msgs(&mut self) -> Result<(), GpuExecError> {
         self.submit_seq = self.submit_seq.wrapping_add(1).max(1);
         self.ssbo_content_cache.on_submit_boundary();
@@ -648,13 +668,23 @@ impl VkMaxwell3dSink {
             self.eager_ssbo_written_in_submit = false;
             self.send_async_worker_msg(WorkerMsg::EndSubmitEagerLand)?;
         }
-        if self.pending_async.count.load(Ordering::Acquire) == 0 {
-            return Ok(());
-        }
-        let tx = self.ensure_worker()?.clone();
-        self.pending_async.flush_with_tx(&tx).inspect_err(|_| {
-            self.last_vk_error = Some(String::from("vk_worker_disconnected"));
-        })
+        self.flush_pending_async_msgs_only()
+    }
+
+    pub(super) fn alloc_image_id(&self) -> u64 {
+        self.shared_next_image_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn next_pre_mark_seq(&mut self) -> u64 {
+        self.next_pre_mark_seq = self.next_pre_mark_seq.wrapping_add(1).max(1);
+        self.next_pre_mark_seq
+    }
+
+    #[inline]
+    pub(super) fn effective_mirror_epoch(&self) -> u64 {
+        self.mirror_epoch
+            .load(Ordering::Acquire)
+            .wrapping_add(self.local_mirror_bumps)
     }
 
     fn send_async_worker_msg(&mut self, msg: WorkerMsg) -> Result<(), GpuExecError> {
@@ -671,7 +701,7 @@ impl VkMaxwell3dSink {
     }
 
     fn ensure_worker_flushed(&mut self) -> Result<&SyncSender<WorkerMsg>, GpuExecError> {
-        self.flush_pending_async_msgs()?;
+        self.flush_pending_async_msgs_only()?;
         self.ensure_worker()
     }
 
@@ -745,7 +775,7 @@ impl VkMaxwell3dSink {
             return Ok((0, 0));
         }
         let t0 = Instant::now();
-        if let Err(err) = self.flush_pending_async_msgs() {
+        if let Err(err) = self.flush_pending_async_msgs_only() {
             self.dirty_ssbos.restore_records(dirty);
             return Err(err);
         }
@@ -932,6 +962,7 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.has_optimistic_snapshots = false;
         self.cached_snapshots = Arc::from([]);
         self.cached_bindless_heap = None;
         self.rt_zeta_memo.clear();
@@ -1255,6 +1286,7 @@ impl VkMaxwell3dSink {
             let worker_depth_reconfigures = Arc::clone(&depth_reconfigures);
             let worker_d24_emulated_count = Arc::clone(&self.d24_emulated_via_d32_count);
             let worker_d24_emulated = Arc::clone(&self.d24_emulated_via_d32);
+            let worker_d24_unorm_s8_supported = Arc::clone(&self.d24_unorm_s8_supported);
             let worker_dual_src_blend = Arc::clone(&self.dual_src_blend_supported);
             let worker_demote = Arc::clone(&self.demote_supported);
             let worker_si_ext_fmts = Arc::clone(&self.storage_image_extended_formats_supported);
@@ -1274,6 +1306,7 @@ impl VkMaxwell3dSink {
             let worker_mirror_epoch = Arc::clone(&self.mirror_epoch);
             let worker_topology_epoch = Arc::clone(&self.topology_epoch);
             let worker_land_epoch = Arc::clone(&self.land_epoch);
+            let worker_shared_next_image_id = Arc::clone(&self.shared_next_image_id);
             let worker_dirty_surfaces = Arc::clone(&self.dirty_surfaces);
             let worker_dirty_ssbos = Arc::clone(&self.dirty_ssbos);
             let worker_early_ssbo_lander = Arc::clone(&self.early_ssbo_lander);
@@ -1302,6 +1335,7 @@ impl VkMaxwell3dSink {
                         depth_reconfigures: worker_depth_reconfigures,
                         d24_emulated_via_d32_count: worker_d24_emulated_count,
                         d24_emulated_via_d32: worker_d24_emulated,
+                        d24_unorm_s8_supported: worker_d24_unorm_s8_supported,
                         dual_src_blend_supported: worker_dual_src_blend,
                         demote_supported: worker_demote,
                         storage_image_extended_formats_supported: worker_si_ext_fmts,
@@ -1321,6 +1355,7 @@ impl VkMaxwell3dSink {
                         mirror_epoch: worker_mirror_epoch,
                         topology_epoch: worker_topology_epoch,
                         land_epoch: worker_land_epoch,
+                        shared_next_image_id: worker_shared_next_image_id,
                         dirty_surfaces: worker_dirty_surfaces,
                         dirty_ssbos: worker_dirty_ssbos,
                         early_ssbo_lander: worker_early_ssbo_lander,
@@ -1391,6 +1426,7 @@ impl VkMaxwell3dSink {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
         self.cached_mirror_epoch = 0;
+        self.has_optimistic_snapshots = false;
         self.cached_snapshots = Arc::from([]);
         self.cached_bindless_heap = None;
         self.rt_zeta_memo.clear();

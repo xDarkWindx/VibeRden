@@ -153,6 +153,7 @@ pub(crate) struct ResidentClearColorReq<'a> {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
     pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(crate) pre_assigned_image_id: Option<u64>,
 }
 
 /// Depth/stencil ZETA clear parameters for [`Maxwell3dVkSession::resident_clear_surface`].
@@ -167,6 +168,7 @@ pub(crate) struct ResidentClearZetaReq<'a> {
     pub(crate) packing_meta: ResidentSurfacePackingMeta,
     pub(crate) region_write_epoch: Option<u64>,
     pub(crate) page_stamps: Arc<[(PageIndex, ContentEpoch)]>,
+    pub(crate) pre_assigned_image_id: Option<u64>,
 }
 
 /// `(color_id_gen_newly_dirty, zeta_id_gen_newly_dirty, dirty_surface_count)` returned by resident clear.

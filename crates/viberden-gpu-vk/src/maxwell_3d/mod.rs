@@ -31,6 +31,7 @@ mod xfb;
 use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use ash::vk;
 use viberden_gpu_core::PixelFormat;
@@ -112,7 +113,7 @@ pub(crate) use target_io::{
 };
 use targets::{
     CachedFeedbackImage, CachedMipChainImage, MaxwellColorTarget, PooledFeedbackImage,
-    validate_rt_blend_support, verify_color_target_format_supported,
+    PooledResidentSurface, validate_rt_blend_support, verify_color_target_format_supported,
 };
 pub(crate) use textures::validate_texture_view_geometry;
 use textures::{ResidentTextureEntry, SamplerCacheEntry};
@@ -384,6 +385,8 @@ pub struct Maxwell3dVkSession {
     in_flight_batches: std::collections::VecDeque<InFlightBatch>,
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
+    resident_surface_pool: Vec<PooledResidentSurface>,
+    resident_surface_pool_bytes: usize,
     feedback_copy_cache: FxHashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
     mip_chain_cache: FxHashMap<MipChainCacheKey, CachedMipChainImage>,
     feedback_copy_seq: u64,
@@ -599,6 +602,8 @@ impl Maxwell3dVkSession {
             in_flight_batches: std::collections::VecDeque::new(),
             free_batch_slots: Vec::new(),
             feedback_image_pool: Vec::new(),
+            resident_surface_pool: Vec::new(),
+            resident_surface_pool_bytes: 0,
             feedback_copy_cache: FxHashMap::default(),
             mip_chain_cache: FxHashMap::default(),
             feedback_copy_seq: 0,
@@ -638,6 +643,10 @@ impl Maxwell3dVkSession {
 
     pub(crate) fn set_perf_atomics(&mut self, perf: Arc<Vk3dPerfAtomics>) {
         self.perf = perf;
+    }
+
+    pub(crate) fn set_shared_image_id(&mut self, shared: Arc<AtomicU64>) {
+        self.resident_surfaces.set_shared_image_id(shared);
     }
 
     #[must_use]
@@ -937,6 +946,10 @@ impl Maxwell3dVkSession {
         for fb in std::mem::take(&mut self.feedback_image_pool) {
             fb.destroy(dev);
         }
+        for pooled in std::mem::take(&mut self.resident_surface_pool) {
+            pooled.destroy(dev);
+        }
+        self.resident_surface_pool_bytes = 0;
         for buf in std::mem::take(&mut self.depth_to_r32_pool) {
             buf.destroy(ctx);
         }

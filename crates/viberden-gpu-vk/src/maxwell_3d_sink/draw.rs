@@ -60,8 +60,8 @@ use super::tic::{
 };
 use super::worker::{
     ActiveSessionKey, CachedRtZetaReqs, CachedStageTranslation, CbufData, DRAW_REQ_BATCH_XFER,
-    OptionalDrawStages, ResidentDrawInputs, WorkerDrawReq, WorkerMsg, WorkerResidentDrawReq,
-    WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
+    OptimisticSurfaceSync, OptionalDrawStages, ResidentDrawInputs, WorkerDrawKind, WorkerDrawReq,
+    WorkerMsg, WorkerResidentDrawReq, WorkerSsboSlice, empty_bytes_arc, empty_page_stamps,
 };
 use super::{BIND_GROUP_STAGE_FRAGMENT, BIND_GROUP_STAGE_VERTEX, VkMaxwell3dSink};
 use crate::maxwell_3d::{
@@ -339,7 +339,11 @@ impl VkMaxwell3dSink {
                     && ((ctx.stencil_state.front.write_mask & 0xFF) != 0
                         || (ctx.stencil_state.back.write_mask & 0xFF) != 0)));
         let (cur_gmmu_for_memo, cur_host_for_memo) = effective_mapping_epochs(bus);
-        let cur_mirror_for_memo = self.cached_mirror_epoch;
+        let cur_mirror_for_memo = if self.cached_mirror_epoch != 0 {
+            self.effective_mirror_epoch()
+        } else {
+            0
+        };
         let cur_topology_for_memo = self.topology_epoch.load(Ordering::Acquire);
         let cur_land_for_memo = self.land_epoch.load(Ordering::Acquire);
 
@@ -1337,7 +1341,10 @@ impl VkMaxwell3dSink {
         self.scratch_raw_watched_tex_pages = raw_watched_tex_pages;
         self.scratch_raw_watched_desc_words = raw_watched_desc_words;
         Vk3dPerfAtomics::add_ns_opt(&self.perf.tex_fetch_ns, t_tex);
-        let cur_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+        let cur_mirror_epoch = self
+            .mirror_epoch
+            .load(Ordering::Acquire)
+            .wrapping_add(self.local_mirror_bumps);
         let cur_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
         let cur_land_epoch = self.land_epoch.load(Ordering::Acquire);
         let general_feedback = self.config.residency_mode == GpuResidencyMode::Resident
@@ -2369,7 +2376,10 @@ impl VkMaxwell3dSink {
                                 ArmedRegionEpochs::capture(bus, &tic_page_stamps);
                             let tsc_region_epochs =
                                 ArmedRegionEpochs::capture(bus, &tsc_page_stamps);
-                            let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
+                            let post_mirror_epoch = self
+                                .mirror_epoch
+                                .load(Ordering::Acquire)
+                                .wrapping_add(self.local_mirror_bumps);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
                             let tic_armed_epoch = (!tic_page_stamps.is_empty())
@@ -2856,7 +2866,8 @@ impl VkMaxwell3dSink {
                 };
                 if let Some(rt_entries) = all_rt_dirty_handles
                     && let Some(gmmu_gen) = cur_gmmu_for_memo
-                    && cur_mirror_for_memo == self.cached_mirror_epoch
+                    && self.cached_mirror_epoch != 0
+                    && cur_mirror_for_memo == self.effective_mirror_epoch()
                     && ctx.rts.len() <= MAX_COLOR_ATTACHMENTS
                     && ctx.formats.len() <= MAX_COLOR_ATTACHMENTS
                     && (!need_ds || memo_zeta_entry.is_some())
@@ -3310,10 +3321,11 @@ impl VkMaxwell3dSink {
             }
         }
         Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_rt_ns, t_rt_prep);
-        if !is_verify
+        let can_try_async_draw = !is_verify
             && fetched_ssbos.writebacks.is_empty()
             && storage_img_writebacks.is_empty()
-            && xfb_targets.is_empty()
+            && xfb_targets.is_empty();
+        if can_try_async_draw
             && all_rts_already_dirty
             && zeta_already_dirty
             && all_simgs_already_dirty
@@ -3323,7 +3335,10 @@ impl VkMaxwell3dSink {
             let t_send = self.perf.start_timer();
             // Send `req` (carrying drained SSBO/geom updates and texture evictions) before
             // surfacing any prior async worker error so Puller/Worker resident caches never desync.
-            self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync { req })?;
+            self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
+                req,
+                optimistic_sync: None,
+            })?;
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
             for (cid, tgt, is_heap) in uploaded_draw_textures {
                 self.texture_cache.mark_uploaded(cid, tgt);
@@ -3337,6 +3352,125 @@ impl VkMaxwell3dSink {
             Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
             self.check_async_error()?;
             return Ok(());
+        }
+        let zero_draw = req.instance_count == 0
+            || match &req.kind {
+                WorkerDrawKind::Arrays { vertex_count, .. } => *vertex_count == 0,
+                WorkerDrawKind::Indexed { index_count, .. } => *index_count == 0,
+            };
+        if can_try_async_draw
+            && !zero_draw
+            && !req.rasterizer_state.rasterizer_discard_enable
+            && self.device_caps_synced
+            && self.worker.is_some()
+            && self.cached_mirror_epoch != 0
+            && Arc::ptr_eq(&snapshots, &self.cached_snapshots)
+        {
+            let all_present = rt_keys
+                .iter()
+                .flatten()
+                .all(|(k, ..)| lookup_snap(&self.cached_snap_by_key, k).is_some())
+                && zeta_key_info
+                    .as_ref()
+                    .is_none_or(|(zk, ..)| lookup_snap(&self.cached_snap_by_key, zk).is_some())
+                && req
+                    .resident_storage_images
+                    .iter()
+                    .filter(|r| r.writable)
+                    .all(|r| lookup_snap(&self.cached_snap_by_key, &r.key).is_some());
+            if all_present {
+                let mut added_snaps: Vec<ResidentSurfaceSnapshot> = Vec::new();
+                let mut pre_mark_ranges: Vec<(u64, u64)> = Vec::new();
+                let mut newly_dirty_producers = Vec::new();
+                for (k, ..) in rt_keys.iter().flatten() {
+                    if let Some(s) = lookup_snap(&self.cached_snap_by_key, k)
+                        && !s.dirty_on_gpu
+                        && !added_snaps.iter().any(|a| a.key == s.key)
+                    {
+                        let mut next = s.clone();
+                        next.dirty_on_gpu = true;
+                        newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
+                        pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                        added_snaps.push(next);
+                    }
+                }
+                if zeta_writes
+                    && let Some((zk, ..)) = zeta_key_info.as_ref()
+                    && let Some(s) = lookup_snap(&self.cached_snap_by_key, zk)
+                    && !s.dirty_on_gpu
+                    && !added_snaps.iter().any(|a| a.key == s.key)
+                {
+                    let mut next = s.clone();
+                    next.dirty_on_gpu = true;
+                    newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
+                    pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                    added_snaps.push(next);
+                }
+                for r in req.resident_storage_images.iter().filter(|r| r.writable) {
+                    if let Some(s) = lookup_snap(&self.cached_snap_by_key, &r.key)
+                        && !s.dirty_on_gpu
+                        && !added_snaps.iter().any(|a| a.key == s.key)
+                    {
+                        let mut next = s.clone();
+                        next.dirty_on_gpu = true;
+                        newly_dirty_producers.push((s.image_id, Arc::clone(&s.key.phys_ranges)));
+                        pre_mark_ranges.extend_from_slice(&s.key.phys_ranges);
+                        added_snaps.push(next);
+                    }
+                }
+                let optimistic_sync = if added_snaps.is_empty() {
+                    None
+                } else {
+                    let pre_seq = self.next_pre_mark_seq();
+                    self.dirty_surfaces
+                        .pre_mark(pre_seq, Arc::from(pre_mark_ranges));
+                    let work_seq = self.next_work_seq();
+                    for (img_id, phys) in &newly_dirty_producers {
+                        if let Err(err) =
+                            bus.mark_gpu_image_producer_ranges(*img_id, phys, work_seq)
+                        {
+                            self.dirty_surfaces.retire_pre_marks(pre_seq);
+                            self.cached_mirror_epoch = 0;
+                            self.scratch_rt_keys = rt_keys;
+                            self.recycle_fetched_ssbos(fetched_ssbos);
+                            return Err(err);
+                        }
+                    }
+                    let (expected_surface_count, expected_dirty_count) =
+                        self.apply_optimistic_surface_updates(added_snaps, &[], false);
+                    Some(OptimisticSurfaceSync {
+                        pre_mark_seq: pre_seq,
+                        expected_surface_count,
+                        expected_dirty_count,
+                    })
+                };
+                self.scratch_rt_keys = rt_keys;
+                self.recycle_fetched_ssbos(fetched_ssbos);
+                let t_send = self.perf.start_timer();
+                if let Err(err) = self.send_async_worker_msg(WorkerMsg::ResidentDrawAsync {
+                    req,
+                    optimistic_sync,
+                }) {
+                    if let Some(sync) = optimistic_sync {
+                        self.dirty_surfaces.retire_pre_marks(sync.pre_mark_seq);
+                        self.cached_mirror_epoch = 0;
+                    }
+                    return Err(err);
+                }
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_send_ns, t_send);
+                for (cid, tgt, is_heap) in uploaded_draw_textures {
+                    self.texture_cache.mark_uploaded(cid, tgt);
+                    if is_heap {
+                        self.texture_cache.pin_content_id(cid);
+                    }
+                }
+                if has_any_resident_write {
+                    self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
+                }
+                Vk3dPerfAtomics::add_ns_opt(&self.perf.draw_ns, t_rdraw);
+                self.check_async_error()?;
+                return Ok(());
+            }
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let send_res = self.ensure_worker_flushed()?.send(WorkerMsg::ResidentDraw {

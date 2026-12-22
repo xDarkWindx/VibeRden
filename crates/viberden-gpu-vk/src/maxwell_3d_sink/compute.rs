@@ -361,6 +361,9 @@ impl VkMaxwell3dSink {
         //    eligible 2D / 2DArray compute storage images into `ResidentSurfaceTable` (zero landing!).
         let need_simg = !tr.resources.storage_images.is_empty();
         let need_tex = !tr.resources.textures_2d.is_empty();
+        if need_simg && self.has_optimistic_snapshots {
+            self.cached_mirror_epoch = 0;
+        }
         let snapshots: Arc<[ResidentSurfaceSnapshot]> = if need_simg || need_tex {
             self.query_resident_surfaces(&target)?
         } else {

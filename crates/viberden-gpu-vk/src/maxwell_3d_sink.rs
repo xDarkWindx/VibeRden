@@ -26120,6 +26120,62 @@ fn validate_draw_preconditions(
     validate_draw_preconditions_into(cmd, bus, Vec::new(), Vec::new(), None)
 }
 
+/// Rejects RTs and ZETA that share physical memory. Returns `false` without a verdict when `bus`
+/// does not resolve physical ranges.
+fn rt_zeta_alias_checked_by_phys(
+    rts: &[Option<Maxwell3dRenderTarget>],
+    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    phys_cache: &mut PhysRangeCache,
+    bus: &dyn GpuMemoryBus,
+) -> Result<bool, GpuExecError> {
+    let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(rts.len());
+    for rt in rts.iter().flatten() {
+        let phys = phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
+        if phys.is_empty() {
+            return Ok(false);
+        }
+        if rt_phys.iter().any(|prev| ranges_overlap(prev, &phys)) {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
+        }
+        rt_phys.push(phys);
+    }
+    if let Some(z) = zeta {
+        let z_phys = phys_cache.resolve(z.range.gpu_va(), z.range.len(), bus)?;
+        if z_phys.is_empty() {
+            return Ok(false);
+        }
+        if rt_phys.iter().any(|rt| ranges_overlap(rt, &z_phys)) {
+            return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+        }
+    }
+    Ok(true)
+}
+
+fn check_rt_zeta_backing_alias(
+    rts: &[Option<Maxwell3dRenderTarget>],
+    zeta: Option<viberden_gpu_core::Maxwell3dZetaTarget>,
+    bus: &dyn GpuMemoryBus,
+) -> Result<(), GpuExecError> {
+    for (i, rt) in rts.iter().enumerate() {
+        let Some(rt) = rt else {
+            continue;
+        };
+        for prev in rts.get(..i).unwrap_or(&[]).iter().flatten() {
+            if gpu_ranges_alias(prev.range, rt.range, bus)? {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
+            }
+        }
+    }
+    if let Some(z) = zeta {
+        for rt in rts.iter().flatten() {
+            if gpu_ranges_alias(rt.range, z.range, bus)? {
+                return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_draw_preconditions_into(
     cmd: &Maxwell3dDrawSnapshot,
     bus: &dyn GpuMemoryBus,
@@ -26271,49 +26327,18 @@ fn validate_draw_preconditions_into(
             None
         };
         if !cache_hit {
-            if let Some((ref mut cache, ref mut phys_cache)) = alias_cache {
-                let mut rt_phys: Vec<Arc<[(u64, u64)]>> = Vec::with_capacity(active_rt_count);
-                for rt in rts.iter().flatten() {
-                    let phys = phys_cache.resolve(rt.range.gpu_va(), rt.range.len(), bus)?;
-                    for prev_phys in &rt_phys {
-                        if ranges_overlap(prev_phys, &phys) {
-                            return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
-                        }
-                    }
-                    rt_phys.push(phys);
-                }
-                if let Some(z) = zeta_checked {
-                    let z_phys = phys_cache.resolve(z.range.gpu_va(), z.range.len(), bus)?;
-                    for rt_p in &rt_phys {
-                        if ranges_overlap(rt_p, &z_phys) {
-                            return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
-                        }
-                    }
-                }
-                if let Some(key) = cache_key {
-                    cache.insert(0, key);
-                    if cache.len() > 8 {
-                        cache.truncate(8);
-                    }
-                }
-            } else {
-                for (i, opt_rt) in rts.iter().enumerate() {
-                    let Some(rt) = opt_rt else {
-                        continue;
-                    };
-                    for prev in rts.get(..i).unwrap_or(&[]).iter().flatten() {
-                        if gpu_ranges_alias(prev.range, rt.range, bus)? {
-                            return Err(GpuExecError::InvalidSurface("maxwell3d_mrt_rt_overlap"));
-                        }
-                    }
-                }
-                if let Some(z) = zeta_checked {
-                    for rt in rts.iter().flatten() {
-                        if gpu_ranges_alias(rt.range, z.range, bus)? {
-                            return Err(GpuExecError::InvalidSurface("maxwell3d_rt_zeta_overlap"));
-                        }
-                    }
-                }
+            let mut checked = false;
+            if let Some((_, ref mut phys_cache)) = alias_cache {
+                checked = rt_zeta_alias_checked_by_phys(&rts, zeta_checked, phys_cache, bus)?;
+            }
+            // A bus without physical ranges (e.g. trace replay) resolves to nothing, and nothing
+            // never overlaps: compare its backing ranges instead of passing by default.
+            if !checked {
+                check_rt_zeta_backing_alias(&rts, zeta_checked, bus)?;
+            }
+            if let (Some((ref mut cache, _)), Some(key)) = (alias_cache, cache_key) {
+                cache.insert(0, key);
+                cache.truncate(8);
             }
         }
     }

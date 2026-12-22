@@ -968,6 +968,18 @@ pub(super) enum HeapCacheOutcome {
 pub(super) const HEAP_SLOT_BITSET_WORDS: usize =
     (viberden_shader::BINDLESS_HEAP_TEXTURE_COUNT as usize).div_ceil(64);
 
+/// Pre-sorted physical range interval indexing `crop_slot_indices` and `mip_chain_slots`
+/// so write notifications reject disjoint surfaces in O(1)/O(log N) instead of scanning every
+/// mip-chain slice on every draw, clear, or blit.
+pub(super) struct CropMipInterval {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) prefix_max_end: u64,
+    /// `false` indexes `resident_slots`, `true` indexes `mip_chain_slots`.
+    pub(super) is_mip_chain: bool,
+    pub(super) vec_idx: u32,
+}
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is a separate validity condition"
@@ -1008,6 +1020,16 @@ pub(super) struct CachedBindlessHeapState {
     /// Indices into `resident_slots` that carry `copy_extent.is_some()` (typically 0–2 slots),
     /// avoiding an `O(resident_slots)` scan on every draw/clear/blit/compute write.
     pub(super) crop_slot_indices: Vec<usize>,
+    /// Indices into `resident_slots` currently marked `crop_dirty == true`.
+    pub(super) dirty_crop_slots: Vec<usize>,
+    /// Indices into `mip_chain_slots` currently marked `dirty == true`.
+    pub(super) dirty_mip_chain_slots: Vec<usize>,
+    /// Sorted augmented interval table across all cropped resident slots and mip-chain slices.
+    pub(super) crop_mip_intervals: Vec<CropMipInterval>,
+    /// Inclusive minimum physical byte address across `crop_mip_intervals` (`u64::MAX` if empty).
+    pub(super) crop_mip_phys_min: u64,
+    /// Exclusive maximum physical byte address across `crop_mip_intervals` (`0` if empty).
+    pub(super) crop_mip_phys_max: u64,
     /// All resident-eligible TIC slots from the last full heap walk, indexed by first physical range start.
     pub(super) resident_candidates: Vec<CachedHeapCandidateSlot>,
     pub(super) candidates_by_first_phys: FxHashMap<u64, Vec<usize>>,
@@ -1138,47 +1160,107 @@ impl CachedBindlessHeapState {
     #[inline]
     pub(super) fn refresh_has_crop_slots(&mut self) {
         self.crop_slot_indices.clear();
+        self.dirty_crop_slots.clear();
+        self.dirty_mip_chain_slots.clear();
+        self.crop_mip_intervals.clear();
         for (idx, r) in self.resident_slots.iter().enumerate() {
             if r.copy_extent.is_some() {
                 self.crop_slot_indices.push(idx);
+                if r.crop_dirty {
+                    self.dirty_crop_slots.push(idx);
+                }
+                if let Ok(vec_idx) = u32::try_from(idx) {
+                    for &(s, l) in r.surface_key.phys_ranges.iter() {
+                        if l > 0 {
+                            self.crop_mip_intervals.push(CropMipInterval {
+                                start: s,
+                                end: s.saturating_add(l),
+                                prefix_max_end: 0,
+                                is_mip_chain: false,
+                                vec_idx,
+                            });
+                        }
+                    }
+                }
             }
         }
+        for (idx, mc) in self.mip_chain_slots.iter().enumerate() {
+            if mc.dirty {
+                self.dirty_mip_chain_slots.push(idx);
+            }
+            if let Ok(vec_idx) = u32::try_from(idx) {
+                for (k, ..) in mc.mips.iter() {
+                    for &(s, l) in k.phys_ranges.iter() {
+                        if l > 0 {
+                            self.crop_mip_intervals.push(CropMipInterval {
+                                start: s,
+                                end: s.saturating_add(l),
+                                prefix_max_end: 0,
+                                is_mip_chain: true,
+                                vec_idx,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.crop_mip_intervals.sort_unstable_by_key(|iv| iv.start);
+        let mut max_end = 0u64;
+        for iv in &mut self.crop_mip_intervals {
+            max_end = max_end.max(iv.end);
+            iv.prefix_max_end = max_end;
+        }
+        self.crop_mip_phys_min = self
+            .crop_mip_intervals
+            .first()
+            .map_or(u64::MAX, |iv| iv.start);
+        self.crop_mip_phys_max = max_end;
     }
 
     #[inline]
     pub(super) fn mark_crop_dirty_for_ranges(&mut self, written: &[(u64, u64)]) {
-        if written.is_empty() {
+        if written.is_empty() || self.crop_mip_intervals.is_empty() {
             return;
         }
-        for &idx in &self.crop_slot_indices {
-            if let Some(r) = self.resident_slots.get_mut(idx)
-                && !r.crop_dirty
-                && ranges_overlap(&r.surface_key.phys_ranges, written)
-            {
-                r.crop_dirty = true;
-            }
+        if self.dirty_crop_slots.len() == self.crop_slot_indices.len()
+            && self.dirty_mip_chain_slots.len() == self.mip_chain_slots.len()
+        {
+            return;
         }
-        for mc in &mut self.mip_chain_slots {
-            if !mc.dirty
-                && mc
-                    .mips
-                    .iter()
-                    .any(|(k, ..)| ranges_overlap(&k.phys_ranges, written))
-            {
-                mc.dirty = true;
+        for &(ws, wl) in written {
+            if wl == 0 {
+                continue;
             }
-        }
-    }
-
-    #[inline]
-    pub(super) fn mark_all_crop_dirty(&mut self) {
-        for &idx in &self.crop_slot_indices {
-            if let Some(r) = self.resident_slots.get_mut(idx) {
-                r.crop_dirty = true;
+            let we = ws.saturating_add(wl);
+            if we <= self.crop_mip_phys_min || ws >= self.crop_mip_phys_max {
+                continue;
             }
-        }
-        for mc in &mut self.mip_chain_slots {
-            mc.dirty = true;
+            let mut i = self.crop_mip_intervals.partition_point(|iv| iv.start < we);
+            while i > 0 {
+                i = i.saturating_sub(1);
+                let Some(iv) = self.crop_mip_intervals.get(i) else {
+                    break;
+                };
+                if iv.prefix_max_end <= ws {
+                    break;
+                }
+                if iv.end > ws {
+                    let idx = iv.vec_idx as usize;
+                    if iv.is_mip_chain {
+                        if let Some(mc) = self.mip_chain_slots.get_mut(idx)
+                            && !mc.dirty
+                        {
+                            mc.dirty = true;
+                            self.dirty_mip_chain_slots.push(idx);
+                        }
+                    } else if let Some(r) = self.resident_slots.get_mut(idx)
+                        && !r.crop_dirty
+                    {
+                        r.crop_dirty = true;
+                        self.dirty_crop_slots.push(idx);
+                    }
+                }
+            }
         }
     }
 
@@ -1981,17 +2063,19 @@ impl CachedBindlessHeapState {
             && changed_tics.is_empty()
             && changed_tscs.is_empty()
         {
-            if self.crop_slot_indices.is_empty() && self.mip_chain_slots.is_empty() {
+            if self.dirty_crop_slots.is_empty() && self.dirty_mip_chain_slots.is_empty() {
                 return HeapCacheOutcome::HitNone;
             }
             // Only re-emit cropped or assembled mip-chain resident slots whose backing surface was
             // written since their last sync and is NOT currently an active render target (deferring
             // the copy until the pass writing that surface finishes).
             let mut crop_bindings: Vec<ResidentTexBinding> = Vec::new();
-            for &idx in &self.crop_slot_indices {
+            let mut kept_dirty_crops = Vec::new();
+            for idx in self.dirty_crop_slots.drain(..) {
                 if let Some(r) = self.resident_slots.get_mut(idx) {
                     if ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges) {
                         r.crop_dirty = true;
+                        kept_dirty_crops.push(idx);
                     } else if r.crop_dirty {
                         r.crop_dirty = false;
                         crop_bindings.push(ResidentTexBinding {
@@ -2011,31 +2095,42 @@ impl CachedBindlessHeapState {
                     }
                 }
             }
-            for mc in &mut self.mip_chain_slots {
-                if mc
-                    .mips
-                    .iter()
-                    .any(|(k, ..)| ranges_overlap(&k.phys_ranges, active_write_ranges))
-                {
-                    mc.dirty = true;
-                } else if mc.dirty {
-                    mc.dirty = false;
-                    crop_bindings.push(mc.to_binding());
+            self.dirty_crop_slots = kept_dirty_crops;
+            let mut kept_dirty_mcs = Vec::new();
+            for idx in self.dirty_mip_chain_slots.drain(..) {
+                if let Some(mc) = self.mip_chain_slots.get_mut(idx) {
+                    if mc
+                        .mips
+                        .iter()
+                        .any(|(k, ..)| ranges_overlap(&k.phys_ranges, active_write_ranges))
+                    {
+                        mc.dirty = true;
+                        kept_dirty_mcs.push(idx);
+                    } else if mc.dirty {
+                        mc.dirty = false;
+                        crop_bindings.push(mc.to_binding());
+                    }
                 }
             }
+            self.dirty_mip_chain_slots = kept_dirty_mcs;
             if crop_bindings.is_empty() {
                 return HeapCacheOutcome::HitNone;
             }
             return HeapCacheOutcome::HitResidentOnly(crop_bindings);
         }
+        self.dirty_crop_slots.clear();
         let mut bindings: Vec<ResidentTexBinding> = self
             .resident_slots
             .iter_mut()
-            .map(|r| {
+            .enumerate()
+            .map(|(idx, r)| {
                 let overlaps_active =
                     ranges_overlap(&r.surface_key.phys_ranges, active_write_ranges);
                 if r.copy_extent.is_some() {
                     r.crop_dirty = overlaps_active;
+                    if overlaps_active {
+                        self.dirty_crop_slots.push(idx);
+                    }
                 }
                 let is_feedback = !general_feedback && overlaps_active;
                 let source = if is_feedback || r.copy_extent.is_some() {
@@ -2065,12 +2160,16 @@ impl CachedBindlessHeapState {
                 }
             })
             .collect();
-        for mc in &mut self.mip_chain_slots {
+        self.dirty_mip_chain_slots.clear();
+        for (idx, mc) in self.mip_chain_slots.iter_mut().enumerate() {
             let overlaps_active = mc
                 .mips
                 .iter()
                 .any(|(k, ..)| ranges_overlap(&k.phys_ranges, active_write_ranges));
             mc.dirty = overlaps_active;
+            if overlaps_active {
+                self.dirty_mip_chain_slots.push(idx);
+            }
             bindings.push(mc.to_binding());
         }
         clear_slot_bits_from_tics(&mut self.scratch_changed_tic_bits, &changed_tics);
@@ -2091,5 +2190,174 @@ impl CachedBindlessHeapState {
             return HeapCacheOutcome::HitNone;
         }
         HeapCacheOutcome::HitResidentOnly(bindings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxwell_3d_state::Maxwell3dSampleCount;
+
+    fn dummy_surface_key(phys_ranges: &[(u64, u64)]) -> ResidentSurfaceKey {
+        ResidentSurfaceKey {
+            phys_ranges: Arc::from(phys_ranges),
+            width: 64,
+            height: 64,
+            depth: 1,
+            is_3d: false,
+            array_layers: 1,
+            bpp_bytes: 4,
+            layout: ResidentSurfaceLayout::BlockLinear {
+                block_height_log2: 4,
+                block_depth_log2: 0,
+            },
+            sample_count: Maxwell3dSampleCount::S1,
+            is_depth_stencil: false,
+            canonical_format: vk::Format::R8G8B8A8_UNORM,
+            zeta_guest_format: None,
+        }
+    }
+
+    fn make_test_heap(
+        resident_slots: Vec<CachedHeapResidentSlot>,
+        mip_chain_slots: Vec<CachedHeapMipChainSlot>,
+    ) -> CachedBindlessHeapState {
+        let mut heap = CachedBindlessHeapState {
+            header_pool: Maxwell3dDescriptorPool {
+                address: GpuVAddr::new(0x1000),
+                limit: 16,
+            },
+            sampler_pool: Maxwell3dDescriptorPool {
+                address: GpuVAddr::new(0x2000),
+                limit: 16,
+            },
+            via_header_index: false,
+            has_unmapped_tic: false,
+            gmmu_gen: 1,
+            host_epoch: Some(1),
+            mirror_epoch: 1,
+            topology_epoch: 1,
+            land_epoch: 1,
+            all_resident_dirty: true,
+            skipped_stale_resident: false,
+            tic_epoch: 1,
+            tic_region_epochs: RegionEpochs::default(),
+            tic_page_stamps: Arc::from([]),
+            tsc_epoch: 1,
+            tsc_region_epochs: RegionEpochs::default(),
+            tsc_page_stamps: Arc::from([]),
+            global_write_epoch: Some(1),
+            armed_invalidation_epoch: Some(1),
+            watched_ranges: Vec::new(),
+            watched_regions: Vec::new(),
+            watched_region_map: FxHashMap::default(),
+            resident_slots,
+            mip_chain_slots,
+            crop_slot_indices: Vec::new(),
+            dirty_crop_slots: Vec::new(),
+            dirty_mip_chain_slots: Vec::new(),
+            crop_mip_intervals: Vec::new(),
+            crop_mip_phys_min: u64::MAX,
+            crop_mip_phys_max: 0,
+            resident_candidates: Vec::new(),
+            candidates_by_first_phys: FxHashMap::default(),
+            mip_chain_candidates: Vec::new(),
+            mip_candidates_by_first_phys: FxHashMap::default(),
+            tic_words: Vec::new(),
+            tsc_words: Vec::new(),
+            texture_count: 0,
+            skipped: 0,
+            scratch_changed_tic_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
+            scratch_resolved_slot_bits: Box::new([0u64; HEAP_SLOT_BITSET_WORDS]),
+        };
+        heap.refresh_has_crop_slots();
+        heap
+    }
+
+    #[test]
+    fn crop_mip_interval_index_marks_exact_overlapping_slots() {
+        let crop_slot = CachedHeapResidentSlot {
+            slot: 1,
+            handle: None,
+            surface_key: dummy_surface_key(&[(0x10_0000, 0x4000)]),
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            copy_extent: Some((32, 32)),
+            crop_dirty: false,
+        };
+        let non_crop_slot = CachedHeapResidentSlot {
+            slot: 2,
+            handle: None,
+            surface_key: dummy_surface_key(&[(0x20_0000, 0x4000)]),
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            copy_extent: None,
+            crop_dirty: false,
+        };
+        // Wide interval [0x30_0000, 0x50_0000) precedes a narrower [0x35_0000, 0x36_0000) slice
+        // to exercise `prefix_max_end` backward traversal when querying [0x45_0000, 0x46_0000).
+        let mc_wide = CachedHeapMipChainSlot {
+            slot: 10,
+            mips: Arc::from([(dummy_surface_key(&[(0x30_0000, 0x20_0000)]), 0, 0, 64, 64)]),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            dirty: false,
+        };
+        let mc_narrow = CachedHeapMipChainSlot {
+            slot: 11,
+            mips: Arc::from([(dummy_surface_key(&[(0x35_0000, 0x1_0000)]), 0, 0, 32, 32)]),
+            mip_levels: 1,
+            array_layers: 1,
+            cube_compatible: false,
+            vk_format: vk::Format::R8G8B8A8_UNORM,
+            aspect: vk::ImageAspectFlags::COLOR,
+            swizzle: [vk::ComponentSwizzle::IDENTITY; 4],
+            view_type: vk::ImageViewType::TYPE_2D,
+            sampler: Maxwell3dSamplerConfig::default(),
+            dirty: false,
+        };
+        let mut heap = make_test_heap(vec![crop_slot, non_crop_slot], vec![mc_wide, mc_narrow]);
+        assert_eq!(heap.crop_slot_indices, vec![0]);
+        assert_eq!(heap.crop_mip_phys_min, 0x10_0000);
+        assert_eq!(heap.crop_mip_phys_max, 0x50_0000);
+
+        // Disjoint writes (before min, in gap, at exact end, after max, empty) mark nothing.
+        heap.mark_crop_dirty_for_ranges(&[
+            (0x01_0000, 0x1000),
+            (0x10_4000, 0x1000),
+            (0x20_0000, 0x4000),
+            (0x50_0000, 0x1000),
+            (0x30_0000, 0),
+        ]);
+        assert!(heap.dirty_crop_slots.is_empty());
+        assert!(heap.dirty_mip_chain_slots.is_empty());
+
+        // Write hitting only the tail of `mc_wide` past `mc_narrow` must still mark `mc_wide`
+        // via `prefix_max_end` and leave `mc_narrow` clean.
+        heap.mark_crop_dirty_for_ranges(&[(0x45_0000, 0x1000)]);
+        assert_eq!(heap.dirty_mip_chain_slots, vec![0]);
+        assert!(heap.mip_chain_slots.first().is_some_and(|mc| mc.dirty));
+        assert!(heap.mip_chain_slots.get(1).is_some_and(|mc| !mc.dirty));
+
+        // Repeated write to the same range must not duplicate dirty indices.
+        heap.mark_crop_dirty_for_ranges(&[(0x45_0000, 0x1000)]);
+        assert_eq!(heap.dirty_mip_chain_slots, vec![0]);
+
+        // Write overlapping the crop slot marks only the crop slot.
+        heap.mark_crop_dirty_for_ranges(&[(0x10_3000, 0x2000)]);
+        assert_eq!(heap.dirty_crop_slots, vec![0]);
+        assert!(heap.resident_slots.first().is_some_and(|r| r.crop_dirty));
     }
 }

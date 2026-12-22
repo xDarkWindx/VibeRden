@@ -381,8 +381,10 @@ pub struct Maxwell3dVkSession {
     free_batch_slots: Vec<FreeBatchSlot>,
     feedback_image_pool: Vec<PooledFeedbackImage>,
     feedback_copy_cache: FxHashMap<(ImageHandle, u32, u32), CachedFeedbackImage>,
-    mip_chain_cache:
-        FxHashMap<(ResidentSurfaceKey, u32, u32, bool, vk::Format), CachedMipChainImage>,
+    mip_chain_cache: FxHashMap<
+        (ResidentSurfaceKey, u32, u32, u32, u32, bool, vk::Format),
+        CachedMipChainImage,
+    >,
     feedback_copy_seq: u64,
     depth_to_r32_pool: Vec<VkBufferEntry>,
     resident_batch_flushes: u64,

@@ -1301,6 +1301,21 @@ impl VkMaxwell3dSink {
         req.uses_bindless_heap = tr.resources.bindless_heap_bindings != 0;
         req.ssbo_updates = ssbo_updates;
         req.shared_ssbos = fetched_ssbos.shared_groups;
+        let writable_simg_phys: Vec<Arc<[(u64, u64)]>> = if any_resident_write
+            && self.cached_bindless_heap.is_some()
+        {
+            storage_images
+                .iter()
+                .filter(|img| img.writable)
+                .filter_map(|img| {
+                    img.resident_surface
+                        .as_ref()
+                        .map(|k| Arc::clone(&k.phys_ranges))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         req.storage_images = storage_images;
         req.sampled_textures = sampled_textures;
         req.evict_texture_content_ids = evict_texture_content_ids;
@@ -1343,7 +1358,9 @@ impl VkMaxwell3dSink {
         if any_resident_write {
             self.resident_write_seq = self.resident_write_seq.wrapping_add(1);
             if let Some(ref mut heap) = self.cached_bindless_heap {
-                heap.mark_all_crop_dirty();
+                for phys in &writable_simg_phys {
+                    heap.mark_crop_dirty_for_ranges(phys);
+                }
             }
         }
         if let Some(ref out) = out_opt

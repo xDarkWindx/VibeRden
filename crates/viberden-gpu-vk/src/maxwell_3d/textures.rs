@@ -1319,6 +1319,8 @@ impl Maxwell3dVkSession {
         let fb_seq = self.feedback_copy_seq;
         let cache_key = (
             mip0_key.clone(),
+            *mip0_w,
+            *mip0_h,
             mip_levels,
             array_layers,
             cube_compatible,
@@ -1331,6 +1333,7 @@ impl Maxwell3dVkSession {
             transient.pooled_feedback_images.push(old.fb);
         }
         if !self.mip_chain_cache.contains_key(&cache_key) {
+            self.perf.wk_mc_misses.fetch_add(1, Ordering::Relaxed);
             const MAX_CACHED_MIP_CHAINS: usize = 256;
             if self.mip_chain_cache.len() >= MAX_CACHED_MIP_CHAINS {
                 let heap_ref = self.bindless_heap.as_ref();
@@ -1349,6 +1352,7 @@ impl Maxwell3dVkSession {
                     .map(|(k, _)| k.clone())
                     && let Some(evicted) = self.mip_chain_cache.remove(&victim_key)
                 {
+                    self.perf.wk_mc_evicts.fetch_add(1, Ordering::Relaxed);
                     transient.pooled_feedback_images.push(evicted.fb);
                 }
             }
@@ -1443,6 +1447,7 @@ impl Maxwell3dVkSession {
                     *slot = tex_layout;
                 }
                 self.perf.wk_fb_copies.fetch_add(1, Ordering::Relaxed);
+                self.perf.wk_mc_copies.fetch_add(1, Ordering::Relaxed);
                 mip_chain_copies.push((
                     slice_key.clone(),
                     mc_img,

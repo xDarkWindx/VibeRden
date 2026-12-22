@@ -1812,6 +1812,14 @@ impl VkMaxwell3dSink {
                             });
                         }
                         cached.refresh_has_crop_slots();
+                        self.perf.heap_mc_slots.store(
+                            u64::try_from(cached.mip_chain_slots.len()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                        self.perf.heap_mc_slices.store(
+                            u64::try_from(cached.crop_mip_intervals.len()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
                         patch_resident.extend(newly_bound_res);
                         if tic_pool_changed {
                             for &cleared_slot in &cleared_tics {
@@ -2336,13 +2344,6 @@ impl VkMaxwell3dSink {
                             let post_mirror_epoch = self.mirror_epoch.load(Ordering::Acquire);
                             let post_topology_epoch = self.topology_epoch.load(Ordering::Acquire);
                             let post_land_epoch = self.land_epoch.load(Ordering::Acquire);
-                            let crop_slot_indices: Vec<usize> = resident_slots
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(idx, r): (usize, &CachedHeapResidentSlot)| {
-                                    r.copy_extent.is_some().then_some(idx)
-                                })
-                                .collect();
                             let all_armed = (cmd.tic_pool.address.get() == 0
                                 || !tic_page_stamps.is_empty())
                                 && (cmd.tsc_pool.address.get() == 0 || !tsc_page_stamps.is_empty())
@@ -2350,7 +2351,7 @@ impl VkMaxwell3dSink {
                                     .iter()
                                     .all(|(_, _, _, _, stamps)| !stamps.is_empty());
                             let armed_invalidation_epoch = all_armed.then_some(pre_armed).flatten();
-                            self.cached_bindless_heap = Some(CachedBindlessHeapState {
+                            let mut cached_state = CachedBindlessHeapState {
                                 header_pool: cmd.tic_pool,
                                 sampler_pool: cmd.tsc_pool,
                                 via_header_index: ctx.via_header_index,
@@ -2375,7 +2376,12 @@ impl VkMaxwell3dSink {
                                 watched_region_map,
                                 resident_slots,
                                 mip_chain_slots,
-                                crop_slot_indices,
+                                crop_slot_indices: Vec::new(),
+                                dirty_crop_slots: Vec::new(),
+                                dirty_mip_chain_slots: Vec::new(),
+                                crop_mip_intervals: Vec::new(),
+                                crop_mip_phys_min: u64::MAX,
+                                crop_mip_phys_max: 0,
                                 resident_candidates,
                                 candidates_by_first_phys,
                                 mip_chain_candidates,
@@ -2388,7 +2394,19 @@ impl VkMaxwell3dSink {
                                 scratch_resolved_slot_bits: Box::new(
                                     [0u64; HEAP_SLOT_BITSET_WORDS],
                                 ),
-                            });
+                            };
+                            cached_state.refresh_has_crop_slots();
+                            self.perf.heap_mc_slots.store(
+                                u64::try_from(cached_state.mip_chain_slots.len())
+                                    .unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
+                            self.perf.heap_mc_slices.store(
+                                u64::try_from(cached_state.crop_mip_intervals.len())
+                                    .unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
+                            self.cached_bindless_heap = Some(cached_state);
                         } else {
                             self.cached_bindless_heap = None;
                         }

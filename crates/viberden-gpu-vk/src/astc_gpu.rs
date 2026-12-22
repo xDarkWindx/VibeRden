@@ -28,6 +28,34 @@ const BC_ENCODER_SPV: &[u8] = include_bytes!("../shaders/bc_encoder.spv");
 const ASTC_PUSH_BYTES: u32 = 36; // 9 x u32
 const BC_PUSH_BYTES: u32 = 24; // 6 x u32
 
+/// Most bytes the RGBA8 scratch image takes, unless a single layer already needs more. Arrays that
+/// do not fit are transcoded a slice of layers at a time: sizing the image for the widest mip times
+/// the most layers ever seen asked for several GiB once a game mixed a 6144x6144 texture with an
+/// array of dozens of small layers.
+const SCRATCH_IMAGE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Extent and layer count of the scratch image that serves `need` (width, height, layers), grown
+/// from `cur`. A result equal to `cur` means the current image already serves.
+fn plan_scratch_image(cur: (u32, u32, u32), need: (u32, u32, u32)) -> (u32, u32, u32) {
+    let w = cur.0.max(need.0).max(256);
+    let h = cur.1.max(need.1).max(256);
+    let layer_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+    let fit = SCRATCH_IMAGE_MAX_BYTES
+        .checked_div(layer_bytes)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(1);
+    (w, h, cur.2.max(need.2).min(fit).max(1))
+}
+
+/// Splits `layers` into `(first, count)` passes of at most `per_pass` layers.
+fn layer_passes(layers: u32, per_pass: u32) -> impl Iterator<Item = (u32, u32)> {
+    let step = per_pass.max(1);
+    (0..layers.div_ceil(step)).map(move |i| {
+        let first = i.saturating_mul(step);
+        (first, layers.saturating_sub(first).min(step))
+    })
+}
+
 fn bytes_to_spv_words(bytes: &[u8]) -> Res<Vec<u32>> {
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return Err(E::RecorderStateViolation("invalid_astc_gpu_spirv_bytes"));
@@ -257,17 +285,13 @@ impl AstcGpuTranscoder {
         req_layers: u32,
         retired_images: &mut Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     ) -> Res<vk::ImageView> {
-        let (cur_w, cur_h, cur_l) = self.scratch_img_dims;
+        let planned = plan_scratch_image(self.scratch_img_dims, (req_w, req_h, req_layers));
         if let Some((_, _, view)) = self.scratch_img
-            && cur_w >= req_w
-            && cur_h >= req_h
-            && cur_l >= req_layers
+            && planned == self.scratch_img_dims
         {
             return Ok(view);
         }
-        let new_w = cur_w.max(req_w).max(256);
-        let new_h = cur_h.max(req_h).max(256);
-        let new_l = cur_l.max(req_layers).max(1);
+        let (new_w, new_h, new_l) = planned;
         let (img, mem) = create_2d_array_image_mutable_with_formats(
             ctx,
             new_w,
@@ -390,7 +414,6 @@ impl AstcGpuTranscoder {
         let mut max_w = 1_u32;
         let mut max_h = 1_u32;
         let mut max_layers = 1_u32;
-        let mut max_bc3_bytes = 0_u64;
         let mut unique_staging: Vec<vk::Buffer> = Vec::new();
         for item in items {
             if !unique_staging.contains(&item.staging_buf) {
@@ -401,6 +424,19 @@ impl AstcGpuTranscoder {
                 max_w = max_w.max(r.width.max(1));
                 max_h = max_h.max(r.height.max(1));
                 max_layers = max_layers.max(layers);
+            }
+        }
+
+        let scratch_view =
+            self.ensure_scratch_image(ctx, dev, cb, max_w, max_h, max_layers, retired_images)?;
+        let layers_per_pass = self.scratch_img_dims.2;
+        let mut max_bc3_bytes = 0_u64;
+        for item in items {
+            for r in item.mip_regions {
+                let layers = item
+                    .array_layers
+                    .saturating_mul(r.depth)
+                    .clamp(1, layers_per_pass.max(1));
                 let bc_bx = u64::from(r.width.div_ceil(4).max(1));
                 let bc_by = u64::from(r.height.div_ceil(4).max(1));
                 let mip_bc3 = bc_bx
@@ -411,8 +447,6 @@ impl AstcGpuTranscoder {
             }
         }
 
-        let scratch_view =
-            self.ensure_scratch_image(ctx, dev, cb, max_w, max_h, max_layers, retired_images)?;
         let scratch_bc3 = self.ensure_scratch_bc3(ctx, max_bc3_bytes, retired_bufs)?;
 
         // Allocate one tiny descriptor pool for this batch: 1 ASTC set per distinct staging buffer + 1 BC set.
@@ -539,191 +573,206 @@ impl AstcGpuTranscoder {
 
             let (block_w, block_h) = item.block_dims;
             for r in item.mip_regions {
-                let layers = item.array_layers.saturating_mul(r.depth).max(1);
+                let all_layers = item.array_layers.saturating_mul(r.depth).max(1);
                 let byte_off = item.staging_off.saturating_add(r.buffer_offset);
                 if !byte_off.is_multiple_of(16) {
                     return Err(E::RecorderStateViolation(
                         "unaligned_astc_gpu_staging_offset",
                     ));
                 }
-                let src_offset_blocks = u32::try_from(byte_off / 16)
+                let first_block = u32::try_from(byte_off / 16)
                     .map_err(|_| E::RecorderStateViolation("astc_gpu_staging_offset_overflow"))?;
                 let astc_bx = r.width.div_ceil(block_w).max(1);
                 let astc_by = r.height.div_ceil(block_h).max(1);
                 let layer_stride_blocks = astc_bx.saturating_mul(astc_by);
 
-                // Ensure any prior BC3 compute read of `scratch_img` and transfer read of
-                // `scratch_bc3` (including from an earlier `record_batch` in the same command
-                // buffer) complete before overwriting them for this mip.
-                let reuse_barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            .bitor(vk::AccessFlags::SHADER_WRITE)
-                            .bitor(vk::AccessFlags::TRANSFER_READ),
-                    )
-                    .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
-                // SAFETY: Synchronizes scratch image/buffer reuse across mips and batches.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        vk::PipelineStageFlags::COMPUTE_SHADER
-                            .bitor(vk::PipelineStageFlags::TRANSFER),
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[reuse_barrier],
-                        &[],
-                        &[],
-                    );
-                }
-
-                // Pass 1: ASTC linear decode -> scratch RGBA8 image2DArray.
-                // SAFETY: `self.pipe_astc` is a valid compute pipeline on `dev`.
-                unsafe {
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_astc);
-                }
-                // SAFETY: `ds_astc` matches `self.pipe_layout_astc` set 0.
-                unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipe_layout_astc,
-                        0,
-                        &[ds_astc],
-                        &[],
-                    );
-                }
-                let astc_pc_words: [u32; 9] = [
-                    block_w,
-                    block_h,
-                    astc_bx,
-                    astc_by,
-                    r.width,
-                    r.height,
-                    layers,
-                    layer_stride_blocks,
-                    src_offset_blocks,
-                ];
-                let mut astc_pc_bytes = [0_u8; 36];
-                for (i, w) in astc_pc_words.iter().enumerate() {
-                    let base = i.saturating_mul(4);
-                    if let Some(dst) = astc_pc_bytes.get_mut(base..base.saturating_add(4)) {
-                        dst.copy_from_slice(&w.to_ne_bytes());
+                for (first_layer, layers) in layer_passes(all_layers, layers_per_pass) {
+                    let src_offset_blocks =
+                        first_block.saturating_add(first_layer.saturating_mul(layer_stride_blocks));
+                    // Ensure any prior BC3 compute read of `scratch_img` and transfer read of
+                    // `scratch_bc3` (including from an earlier `record_batch` in the same command
+                    // buffer) complete before overwriting them for this mip.
+                    let reuse_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(
+                            vk::AccessFlags::SHADER_READ
+                                .bitor(vk::AccessFlags::SHADER_WRITE)
+                                .bitor(vk::AccessFlags::TRANSFER_READ),
+                        )
+                        .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+                    // SAFETY: Synchronizes scratch image/buffer reuse across mips and batches.
+                    unsafe {
+                        dev.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::COMPUTE_SHADER
+                                .bitor(vk::PipelineStageFlags::TRANSFER),
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[reuse_barrier],
+                            &[],
+                            &[],
+                        );
                     }
-                }
-                // SAFETY: Push constant range `[0..36)` matches `self.pipe_layout_astc`.
-                unsafe {
-                    dev.cmd_push_constants(
-                        cb,
-                        self.pipe_layout_astc,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        &astc_pc_bytes,
-                    );
-                }
-                // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
-                unsafe {
-                    dev.cmd_dispatch(cb, astc_bx.div_ceil(8), astc_by.div_ceil(8), layers);
-                }
 
-                // Barrier: Pass 1 imageStore -> Pass 2 imageLoad.
-                let mid_barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
-                // SAFETY: Synchronizes ASTC decode writes to `scratch_img` before BC3 encode reads.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::DependencyFlags::empty(),
-                        &[mid_barrier],
-                        &[],
-                        &[],
-                    );
-                }
-
-                // Pass 2: BC3 encode -> scratch BC3 buffer.
-                // SAFETY: `self.pipe_bc` is a valid compute pipeline on `dev`.
-                unsafe {
-                    dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_bc);
-                }
-                // SAFETY: `ds_bc` matches `self.pipe_layout_bc` set 0.
-                unsafe {
-                    dev.cmd_bind_descriptor_sets(
-                        cb,
-                        vk::PipelineBindPoint::COMPUTE,
-                        self.pipe_layout_bc,
-                        0,
-                        &[ds_bc],
-                        &[],
-                    );
-                }
-                let bc_bx = r.width.div_ceil(4).max(1);
-                let bc_by = r.height.div_ceil(4).max(1);
-                let bc_pc_words: [u32; 6] = [bc_bx, bc_by, r.width, r.height, 1, 0];
-                let mut bc_pc_bytes = [0_u8; 24];
-                for (i, w) in bc_pc_words.iter().enumerate() {
-                    let base = i.saturating_mul(4);
-                    if let Some(dst) = bc_pc_bytes.get_mut(base..base.saturating_add(4)) {
-                        dst.copy_from_slice(&w.to_ne_bytes());
+                    // Pass 1: ASTC linear decode -> scratch RGBA8 image2DArray.
+                    // SAFETY: `self.pipe_astc` is a valid compute pipeline on `dev`.
+                    unsafe {
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_astc);
                     }
-                }
-                // SAFETY: Push constant range `[0..24)` matches `self.pipe_layout_bc`.
-                unsafe {
-                    dev.cmd_push_constants(
-                        cb,
-                        self.pipe_layout_bc,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        &bc_pc_bytes,
-                    );
-                }
-                // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
-                unsafe {
-                    dev.cmd_dispatch(cb, bc_bx.div_ceil(8), bc_by.div_ceil(8), layers);
-                }
+                    // SAFETY: `ds_astc` matches `self.pipe_layout_astc` set 0.
+                    unsafe {
+                        dev.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipe_layout_astc,
+                            0,
+                            &[ds_astc],
+                            &[],
+                        );
+                    }
+                    let astc_pc_words: [u32; 9] = [
+                        block_w,
+                        block_h,
+                        astc_bx,
+                        astc_by,
+                        r.width,
+                        r.height,
+                        layers,
+                        layer_stride_blocks,
+                        src_offset_blocks,
+                    ];
+                    let mut astc_pc_bytes = [0_u8; 36];
+                    for (i, w) in astc_pc_words.iter().enumerate() {
+                        let base = i.saturating_mul(4);
+                        if let Some(dst) = astc_pc_bytes.get_mut(base..base.saturating_add(4)) {
+                            dst.copy_from_slice(&w.to_ne_bytes());
+                        }
+                    }
+                    // SAFETY: Push constant range `[0..36)` matches `self.pipe_layout_astc`.
+                    unsafe {
+                        dev.cmd_push_constants(
+                            cb,
+                            self.pipe_layout_astc,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &astc_pc_bytes,
+                        );
+                    }
+                    // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
+                    unsafe {
+                        dev.cmd_dispatch(cb, astc_bx.div_ceil(8), astc_by.div_ceil(8), layers);
+                    }
 
-                // Barrier: Pass 2 BC3 SSBO write -> transfer read.
-                let copy_barrier = vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
-                // SAFETY: Synchronizes BC3 compute output before `cmd_copy_buffer_to_image`.
-                unsafe {
-                    dev.cmd_pipeline_barrier(
-                        cb,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[copy_barrier],
-                        &[],
-                        &[],
-                    );
-                }
+                    // Barrier: Pass 1 imageStore -> Pass 2 imageLoad.
+                    let mid_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ);
+                    // SAFETY: Synchronizes ASTC decode writes to `scratch_img` before BC3 encode reads.
+                    unsafe {
+                        dev.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[mid_barrier],
+                            &[],
+                            &[],
+                        );
+                    }
 
-                let copy = vk::BufferImageCopy::default()
-                    .buffer_offset(0)
-                    .buffer_row_length(0)
-                    .buffer_image_height(0)
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: item.aspect,
-                        mip_level: r.mip_level,
-                        base_array_layer: 0,
-                        layer_count: item.array_layers,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: r.width,
-                        height: r.height,
-                        depth: r.depth,
-                    });
-                // SAFETY: `scratch_bc3` holds `bc_bx * bc_by * 16 * layers` bytes and `dst_image` is `TRANSFER_DST_OPTIMAL`.
-                unsafe {
-                    dev.cmd_copy_buffer_to_image(
-                        cb,
-                        scratch_bc3,
-                        item.dst_image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[copy],
-                    );
+                    // Pass 2: BC3 encode -> scratch BC3 buffer.
+                    // SAFETY: `self.pipe_bc` is a valid compute pipeline on `dev`.
+                    unsafe {
+                        dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipe_bc);
+                    }
+                    // SAFETY: `ds_bc` matches `self.pipe_layout_bc` set 0.
+                    unsafe {
+                        dev.cmd_bind_descriptor_sets(
+                            cb,
+                            vk::PipelineBindPoint::COMPUTE,
+                            self.pipe_layout_bc,
+                            0,
+                            &[ds_bc],
+                            &[],
+                        );
+                    }
+                    let bc_bx = r.width.div_ceil(4).max(1);
+                    let bc_by = r.height.div_ceil(4).max(1);
+                    let bc_pc_words: [u32; 6] = [bc_bx, bc_by, r.width, r.height, 1, 0];
+                    let mut bc_pc_bytes = [0_u8; 24];
+                    for (i, w) in bc_pc_words.iter().enumerate() {
+                        let base = i.saturating_mul(4);
+                        if let Some(dst) = bc_pc_bytes.get_mut(base..base.saturating_add(4)) {
+                            dst.copy_from_slice(&w.to_ne_bytes());
+                        }
+                    }
+                    // SAFETY: Push constant range `[0..24)` matches `self.pipe_layout_bc`.
+                    unsafe {
+                        dev.cmd_push_constants(
+                            cb,
+                            self.pipe_layout_bc,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &bc_pc_bytes,
+                        );
+                    }
+                    // SAFETY: Compute pipeline, set 0, and push constants are bound; workgroups >= 1.
+                    unsafe {
+                        dev.cmd_dispatch(cb, bc_bx.div_ceil(8), bc_by.div_ceil(8), layers);
+                    }
+
+                    // Barrier: Pass 2 BC3 SSBO write -> transfer read.
+                    let copy_barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+                    // SAFETY: Synchronizes BC3 compute output before `cmd_copy_buffer_to_image`.
+                    unsafe {
+                        dev.cmd_pipeline_barrier(
+                            cb,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[copy_barrier],
+                            &[],
+                            &[],
+                        );
+                    }
+
+                    // A volume holds its slices along z, an array along its layers.
+                    let volume = r.depth > 1;
+                    let copy = vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(0)
+                        .buffer_image_height(0)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: item.aspect,
+                            mip_level: r.mip_level,
+                            base_array_layer: if volume { 0 } else { first_layer },
+                            layer_count: if volume { 1 } else { layers },
+                        })
+                        .image_offset(vk::Offset3D {
+                            x: 0,
+                            y: 0,
+                            z: if volume {
+                                i32::try_from(first_layer).unwrap_or(i32::MAX)
+                            } else {
+                                0
+                            },
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: r.width,
+                            height: r.height,
+                            depth: if volume { layers } else { 1 },
+                        });
+                    // SAFETY: `scratch_bc3` holds `bc_bx * bc_by * 16 * layers` bytes and `dst_image` is `TRANSFER_DST_OPTIMAL`.
+                    unsafe {
+                        dev.cmd_copy_buffer_to_image(
+                            cb,
+                            scratch_bc3,
+                            item.dst_image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[copy],
+                        );
+                    }
                 }
             }
 
@@ -752,5 +801,43 @@ impl AstcGpuTranscoder {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SCRATCH_IMAGE_MAX_BYTES, layer_passes, plan_scratch_image};
+
+    fn bytes((w, h, layers): (u32, u32, u32)) -> u64 {
+        [h, layers, 4]
+            .iter()
+            .fold(u64::from(w), |n, &x| n.saturating_mul(u64::from(x)))
+    }
+
+    #[test]
+    fn scratch_image_stays_small_when_wide_textures_meet_deep_arrays() {
+        // Ocarina of Time: a 6144x6144 texture after an array of 96 layers asked for 13.5 GiB.
+        let array = plan_scratch_image((0, 0, 0), (512, 512, 96));
+        assert_eq!(array, (512, 512, 96));
+        let wide = plan_scratch_image(array, (6144, 6144, 1));
+        assert_eq!(wide, (6144, 6144, 1), "one layer is the least it can hold");
+        assert_eq!(
+            plan_scratch_image(wide, (512, 512, 96)),
+            wide,
+            "no regrowth"
+        );
+
+        let mid = plan_scratch_image((0, 0, 0), (2048, 1024, 64));
+        assert_eq!(mid, (2048, 1024, 16));
+        assert_eq!(bytes(mid), SCRATCH_IMAGE_MAX_BYTES);
+        assert_eq!(plan_scratch_image((0, 0, 0), (1, 1, 0)), (256, 256, 1));
+    }
+
+    #[test]
+    fn layer_passes_cover_each_layer_once() {
+        let passes: Vec<_> = layer_passes(10, 4).collect();
+        assert_eq!(passes, [(0, 4), (4, 4), (8, 2)]);
+        assert_eq!(layer_passes(3, 16).collect::<Vec<_>>(), [(0, 3)]);
+        assert_eq!(layer_passes(2, 0).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
     }
 }

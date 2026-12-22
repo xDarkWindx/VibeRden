@@ -3,6 +3,7 @@
 //! Unified policy registry, dated experimental key guard, and session-owned [`LogBudget`] (Layer 1).
 
 pub mod experiments;
+pub mod gpu_profile;
 pub mod log_budget;
 pub mod log_selection;
 pub mod registry;
@@ -11,6 +12,10 @@ pub mod spec;
 pub use experiments::{
     ACTIVE_EXPERIMENTS, CalendarDate, ExperimentalKeySpec, RETIRED_KEY_NAMES, is_valid_key_token,
     validate_experiments,
+};
+pub use gpu_profile::{
+    ENV_GPU_PROFILE_LOG_VAR, ENV_GPU_PROFILE_VAR, GpuProfileConfig, GpuProfileMode,
+    read_env_gpu_profile,
 };
 pub use log_budget::{LogBudget, LogDecision};
 pub use log_selection::{

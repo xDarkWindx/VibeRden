@@ -26,6 +26,7 @@ use viberden_shader::{
 use viberden_types::{ByteLen, ChannelHandle, GpuVAddr, WorkSeq};
 
 use super::cbufs::{fetch_stage_cbufs, fetch_stage_cbufs_with_counter};
+use super::geometry::resolve_worker_draw_kind;
 use super::ranges::PhysRangeCache;
 use super::shader_code::{
     MAX_SHADER_CODE_BYTES, fetch_maxwell_shader_bytecode, forward_branch_target,
@@ -74,9 +75,8 @@ use super::{
     check_cross_class_storage_image_aliases_with_extra_tex, fetch_all_draw_storage_images,
     fetch_all_draw_storage_images_with_gob_swap, fetch_stage_graphics_storage_images,
     fetch_stage_ssbos, fetch_stage_ssbos_with_root_tables, merge_depth_fallback_logs,
-    resolve_worker_draw_kind, trim_greedy_draw_ssbos_against_non_ssbos,
-    validate_coalesced_ssbo_span, validate_draw_preconditions, vk_err_to_exec_err,
-    write_storage_image_readbacks_to_bus,
+    trim_greedy_draw_ssbos_against_non_ssbos, validate_coalesced_ssbo_span,
+    validate_draw_preconditions, vk_err_to_exec_err, write_storage_image_readbacks_to_bus,
 };
 use crate::VkBackendError;
 use crate::maxwell_3d::{

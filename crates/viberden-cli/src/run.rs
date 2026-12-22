@@ -17204,7 +17204,10 @@ fn log_run_stop_with_swapchain(
         let _ = write!(
             line,
             " steps={} svc_breaks={} frames_queued={} frames_displayed={}",
-            report.total_steps,
+            GuestSteps {
+                steps: report.total_steps,
+                ticks: report.total_ticks
+            },
             report.break_events.len(),
             report.gpu_counters.vi_queued_frames,
             report.gpu_counters.vi_displayed_frames
@@ -17345,7 +17348,11 @@ fn write_unclean_crash_diagnostics(
     };
     writer.write_config_line(&format!(
         "[Crash] steps={} ticks={} elapsed_ms={elapsed_ms:.3} svc_histogram={svc_hist}",
-        report.total_steps, report.total_ticks
+        GuestSteps {
+            steps: report.total_steps,
+            ticks: report.total_ticks
+        },
+        report.total_ticks
     ))?;
 
     if !report.debug_strings.is_empty() {
@@ -34294,6 +34301,7 @@ mod tests {
         let (mut report, _) = build_unclean_crash_fixture();
         super::log_run_stop(Some(&log), "quit_requested", Some(&report));
         report.gpu_counters.vi_queued_frames = 0;
+        report.total_steps = 0;
         super::log_run_stop(Some(&log), "quit_requested", Some(&report));
         super::log_run_stop(Some(&log), "verify_diverged", None);
         // `log` is still alive and unfinished: all 5 lines (3 `[Stop] reason=...` + 2 `[Stop] ipc_diag: ...`)
@@ -34304,6 +34312,8 @@ mod tests {
         assert!(lines[0].starts_with("[Stop] reason=quit_requested steps=4200 "));
         assert!(lines[0].ends_with("frames_queued=3 frames_displayed=2"));
         assert!(lines[1].starts_with("[Stop] ipc_diag: "));
+        // The clock ran, so zero steps means that this backend does not count them.
+        assert!(lines[2].starts_with("[Stop] reason=quit_requested steps=- "));
         assert!(lines[2].ends_with("note=\"guest never presented a frame\""));
         assert!(lines[3].starts_with("[Stop] ipc_diag: "));
         assert_eq!(lines[4], "[Stop] reason=verify_diverged");

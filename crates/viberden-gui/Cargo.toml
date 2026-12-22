@@ -18,6 +18,10 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "defa
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rfd = "0.15"
 
+# winit does not compile on Linux without a windowing backend; Windows and macOS have only one.
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wayland", "x11"] }
+
 [target.'cfg(windows)'.dependencies]
 libloading = "0.8"
 raw-window-handle = "0.6"

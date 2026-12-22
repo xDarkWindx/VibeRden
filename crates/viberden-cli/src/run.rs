@@ -5138,11 +5138,51 @@ struct PendingResumeQueue {
     in_flight_tokens: usize,
 }
 
+thread_local! {
+    /// Marks any dedicated GPU pipeline stage thread (`viberden-gpu-puller`, `viberden-gpu-front`,
+    /// `viberden-gpu-back`) so host-memory landing triggered from inside a GPU stage never attempts
+    /// to drain the GPU pipeline and deadlock waiting on itself (`P16`).
+    static IN_GPU_STAGE_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct GpuStageThreadGuard {
+    prev: bool,
+}
+
+impl GpuStageThreadGuard {
+    fn enter() -> Self {
+        let prev = IN_GPU_STAGE_THREAD.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for GpuStageThreadGuard {
+    fn drop(&mut self) {
+        let prev = self.prev;
+        IN_GPU_STAGE_THREAD.with(|flag| flag.set(prev));
+    }
+}
+
+fn is_in_gpu_stage_thread() -> bool {
+    IN_GPU_STAGE_THREAD.with(std::cell::Cell::get)
+}
+
+fn build_gpu_stage_drain_callback(nvdrv_state: &Arc<Mutex<NvDrvState>>) -> Arc<PullerDrainCallback> {
+    let nv_weak = Arc::downgrade(nvdrv_state);
+    Arc::new(move || {
+        if is_in_gpu_stage_thread() {
+            return;
+        }
+        if let Some(nv_arc) = nv_weak.upgrade() {
+            viberden_hos::services::nvdrv::drain_gpu_backend(&nv_arc);
+        }
+    })
+}
+
 struct AsyncGpuPullerBackend {
     hosts: Vec<Arc<CliHostMemory>>,
     tx: Option<std::sync::mpsc::SyncSender<PullerMsg>>,
     thread: Option<std::thread::JoinHandle<()>>,
-    puller_thread_id: std::thread::ThreadId,
     pending_resume: Arc<Mutex<PendingResumeQueue>>,
     resume_queue_full_retries: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -5170,6 +5210,7 @@ impl AsyncGpuPullerBackend {
         let thread = std::thread::Builder::new()
             .name(String::from("viberden-gpu-puller"))
             .spawn(move || {
+                let _gpu_stage_guard = GpuStageThreadGuard::enter();
                 let mut persistent_guards = Vec::with_capacity(puller_hosts.len());
                 for host in &puller_hosts {
                     if let Ok(guard) = host.open_producer_view(GPU_PULLER_WRITER_ID) {
@@ -5325,19 +5366,13 @@ impl AsyncGpuPullerBackend {
                 drop(inner);
             })
             .map_err(|err| format!("failed to spawn viberden-gpu-puller thread: {err}"))?;
-        let puller_thread_id = thread.thread().id();
         Ok(Self {
             hosts,
             tx: Some(tx),
             thread: Some(thread),
-            puller_thread_id,
             pending_resume,
             resume_queue_full_retries,
         })
-    }
-
-    fn puller_thread_id(&self) -> std::thread::ThreadId {
-        self.puller_thread_id
     }
 
     #[cfg(test)]
@@ -5535,16 +5570,7 @@ fn attach_maxwell_gpu_backend_with_options(
     let boxed: Box<dyn NvGpuChannelBackend> = if split_puller {
         backend.nvdrv_state_weak = Some(Arc::downgrade(nvdrv_state));
         let async_backend = AsyncGpuPullerBackend::spawn(backend, syncpoint_notify)?;
-        let puller_tid = async_backend.puller_thread_id();
-        let nv_weak = Arc::downgrade(nvdrv_state);
-        let drain_cb: Arc<PullerDrainCallback> = Arc::new(move || {
-            if std::thread::current().id() == puller_tid {
-                return;
-            }
-            if let Some(nv_arc) = nv_weak.upgrade() {
-                viberden_hos::services::nvdrv::drain_gpu_backend(&nv_arc);
-            }
-        });
+        let drain_cb = build_gpu_stage_drain_callback(nvdrv_state);
         for host in &hosts_for_drain {
             host.lander().attach_puller_drain(Arc::clone(&drain_cb));
         }
@@ -33554,5 +33580,92 @@ mod tests {
             "drain_pending must drain pending_resume and release its in_flight token"
         );
         let _ = async_backend.resume_queue_full_retries();
+    }
+
+    #[test]
+    fn gpu_stage_thread_drain_exemption_avoids_self_deadlock() {
+        use std::sync::{Arc, Mutex};
+        use viberden_hos::services::nvdrv::{
+            NvDrvState, NvGpuChannelBackend, NvResult, OwnedNvGpuAsView, SyncpointTable,
+        };
+        use viberden_types::GuestVAddr;
+
+        struct AsyncStubBackend {
+            drain_calls: Arc<std::sync::atomic::AtomicUsize>,
+            release_rx: std::sync::mpsc::Receiver<()>,
+        }
+        impl NvGpuChannelBackend for AsyncStubBackend {
+            fn is_async(&self) -> bool {
+                true
+            }
+            fn drain_pending(&mut self) {
+                self.drain_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = self.release_rx.recv();
+            }
+            fn submit_gpfifo(
+                &mut self,
+                _channel_fd: i32,
+                _entries: &[u64],
+                _as_space: &OwnedNvGpuAsView,
+                _syncpoints: &mut SyncpointTable,
+                _gpu_time_ns: u64,
+            ) -> NvResult {
+                NvResult::Success
+            }
+            fn read_guest_bytes(
+                &mut self,
+                _va: GuestVAddr,
+                _dst: &mut [u8],
+            ) -> Result<(), NvResult> {
+                Ok(())
+            }
+        }
+
+        let drain_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let nvdrv = Arc::new(Mutex::new(NvDrvState::new()));
+        nvdrv.lock().unwrap().attach_gpu_backend(Box::new(AsyncStubBackend {
+            drain_calls: Arc::clone(&drain_calls),
+            release_rx,
+        }));
+        let notify = nvdrv.lock().unwrap().syncpoint_notify();
+        let drain_cb = super::build_gpu_stage_drain_callback(&nvdrv);
+
+        // Hold an in-flight submit token so an unexempt caller to `drain_cb` calls `drain_pending`
+        // and blocks on `release_rx`.
+        notify.begin_in_flight();
+
+        // Any GPU stage thread (`viberden-gpu-front`, `viberden-gpu-back`, `viberden-gpu-puller`)
+        // entering `GpuStageThreadGuard` must bypass `drain_gpu_backend` and return immediately.
+        {
+            let _guard = super::GpuStageThreadGuard::enter();
+            assert!(super::is_in_gpu_stage_thread());
+            drain_cb();
+        }
+        assert!(!super::is_in_gpu_stage_thread());
+        assert_eq!(drain_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Outside a GPU stage thread, `drain_cb` must invoke `drain_pending` and block until done.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let drain_other = Arc::clone(&drain_cb);
+        let waiter = std::thread::spawn(move || {
+            drain_other();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(25))
+                .is_err(),
+            "non-GPU thread must block on drain_cb while drain_pending is active"
+        );
+        assert_eq!(drain_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+        notify.end_in_flight();
+        notify.bump_and_notify();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("non-GPU thread must wake once drain_pending finishes");
+        waiter.join().unwrap();
     }
 }

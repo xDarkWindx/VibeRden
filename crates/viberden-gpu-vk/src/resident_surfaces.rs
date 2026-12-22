@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,7 +16,7 @@ pub(crate) struct FxHasher {
     hash: u64,
 }
 
-const FX_SEED_K: u64 = 0x517cc1b727220a95;
+const FX_SEED_K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl FxHasher {
     #[inline]
@@ -512,8 +513,7 @@ impl ResidentSurfaceTable {
         // Give the SlotMap headroom above the soft LRU entry cap so dirty-pinned surfaces can
         // transiently exceed `max_entries` before a safe landing point without insert failure.
         let slot_cap = u32::try_from(max_entries.saturating_mul(4).max(64)).unwrap_or(u32::MAX);
-        let slots = SlotMap::with_max_slots(slot_cap)
-            .unwrap_or_else(|| SlotMap::with_max_slots(64).expect("64 > 0"));
+        let slots = SlotMap::new(NonZeroU32::new(slot_cap).unwrap_or(NonZeroU32::MIN));
         Self {
             slots,
             key_to_handle: FxHashMap::default(),

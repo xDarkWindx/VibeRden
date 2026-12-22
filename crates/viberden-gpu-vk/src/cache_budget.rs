@@ -60,7 +60,7 @@ impl CacheBudget {
         let expected = base.expected.saturating_add(GIB);
         Self {
             expected,
-            minimum: expected / 4 * 3,
+            minimum: (expected / 4).saturating_mul(3),
         }
     }
 
@@ -96,12 +96,12 @@ impl CacheBudget {
         ceiling: u64,
     ) -> Self {
         let total = Self::from_device_local(device_local_bytes).expected;
-        let share = total / 100 * percent;
+        let share = (total / 100).saturating_mul(percent);
         let capped = if share > ceiling { ceiling } else { share };
         let expected = if capped > floor { capped } else { floor };
         Self {
             expected,
-            minimum: expected / 4 * 3,
+            minimum: (expected / 4).saturating_mul(3),
         }
     }
 
@@ -111,7 +111,7 @@ impl CacheBudget {
         } else {
             TARGET_THRESHOLD
         };
-        let by_vacancy = device_local_bytes.saturating_sub(threshold / 10 * 6);
+        let by_vacancy = device_local_bytes.saturating_sub((threshold / 10).saturating_mul(6));
         let by_spacing = device_local_bytes.saturating_sub(GIB);
         let fit = if by_vacancy < by_spacing {
             by_vacancy
@@ -121,7 +121,7 @@ impl CacheBudget {
         let expected = if fit > floor { fit } else { floor };
         Self {
             expected,
-            minimum: expected / 4 * 3,
+            minimum: (expected / 4).saturating_mul(3),
         }
     }
 
@@ -186,7 +186,7 @@ mod tests {
             CacheBudget::buffers_from_device_local(0).expected,
             DEFAULT_EXPECTED_BUFFERS
         );
-        assert!(DEFAULT_EXPECTED > GIB + 124 * MIB);
+        const { assert!(DEFAULT_EXPECTED > GIB + 124 * MIB) };
     }
 
     #[test]

@@ -79,6 +79,52 @@ use crate::swapchain::WindowSwapchainParams;
 use crate::window_presenter::{PresentedScreenshot, SwapchainPresentStats, WindowSwapchainCore};
 use crate::{ValidationReport, VkBackendError as E, VkHeadlessContext};
 
+/// Resident depth surface, its depth and stencil upload buffers, and its extent.
+type ZetaUpload = (
+    ImageHandle,
+    Option<vk::Buffer>,
+    Option<vk::Buffer>,
+    u32,
+    u32,
+);
+
+/// An eager SSBO readback once its staging buffer exists.
+type StagedEagerReadback = (u64, Vec<(usize, usize, u64)>, u64, u64, u64, VkBufferEntry);
+
+/// Content id, source buffer, `(start, end, staging offset)` copies and sizes of an eager SSBO readback.
+type EagerReadbackJob = (u64, vk::Buffer, Vec<(usize, usize, u64)>, u64, u64, u64);
+
+/// Source surface, destination image, aspect, level, layer, extent, and the layouts of one mip chain copy.
+type MipChainCopy = (
+    ResidentSurfaceKey,
+    vk::Image,
+    vk::ImageAspectFlags,
+    u32,
+    u32,
+    u32,
+    u32,
+    vk::ImageLayout,
+    vk::ImageLayout,
+);
+
+/// Content id of an SSBO and the `(offset, bytes)` spans the GPU changed.
+pub(crate) type SsboReadback = (u64, Vec<(usize, Vec<u8>)>);
+
+/// Content id, source buffer, dirty `start..end` and staging offset of one SSBO copy.
+type DirtyCopyJob = (u64, vk::Buffer, usize, usize, u64);
+
+/// A surface that just became dirty on the GPU and the physical `(start, len)` ranges behind it.
+pub(crate) type DirtySurfaceRanges = (u64, Arc<[(u64, u64)]>);
+
+/// A resident surface that backs one mip level, then its level, layer, width and height.
+pub(crate) type MipChainSlice = (ResidentSurfaceKey, u32, u32, u32, u32);
+
+/// Highest non-restart index of a draw: outer `None` is not scanned, inner `None` is no such index.
+pub(crate) type MaxIndexScan = Option<Option<u32>>;
+
+/// Uploaded constant buffers by content id and size.
+type UniformKeepCache = FxHashMap<(u64, u64), (vk::Buffer, u64)>;
+
 type Res<T> = Result<T, E>;
 
 /// `(ssbo_readbacks, storage_image_readbacks)` returned by graphics draws with writable resources.
@@ -1905,18 +1951,15 @@ pub fn decode_pipeline_cache_blob<'a>(
 
 fn is_symlink_or_reparse_point(path: &std::path::Path) -> Result<bool, std::io::Error> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
     #[cfg(windows)]
-    {
+    let reparse_point = {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    };
+    #[cfg(not(windows))]
+    let reparse_point = false;
+    Ok(meta.file_type().is_symlink() || reparse_point)
 }
 
 fn reject_reparse_or_symlink_entry(path: &std::path::Path) -> Result<(), String> {
@@ -3481,7 +3524,7 @@ pub(crate) fn resolve_pipeline_depth_contract(
     depth_format: MaxwellDepthFormat,
     limits: &Maxwell3dDeviceLimits,
     depth_state: DepthState,
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     depth_d24_early_z: DepthD24EarlyZMode,
 ) -> Res<(vk::Format, bool, bool)> {
     let (depth_vk_format, depth_emulated_via_d32) = resolve_host_depth_vk_format(
@@ -3531,7 +3574,7 @@ const fn effective_polygon_mode(topology: Maxwell3dTopology, mode: PolygonMode) 
 
 fn validate_rasterizer_extras(
     topology: Maxwell3dTopology,
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<()> {
     if effective_polygon_mode(topology, rasterizer_state.polygon_mode) != PolygonMode::Fill
@@ -3631,7 +3674,7 @@ pub(crate) fn compute_pipeline_key(
     depth_state: DepthState,
     stencil_state: StencilState,
     blend_states: &[BlendState],
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
 ) -> Res<Maxwell3dPipelineKey> {
@@ -3727,7 +3770,7 @@ pub(crate) fn stage_translate_config(
     base: &TranslateConfig,
     stage: ShaderStage,
     last_geo_stage: ShaderStage,
-    rast: RasterizerState,
+    rast: &RasterizerState,
     topology: Maxwell3dTopology,
 ) -> TranslateConfig {
     stage_translate_config_with_xfb(base, stage, last_geo_stage, rast, topology, None)
@@ -3737,7 +3780,7 @@ pub(crate) fn stage_translate_config_with_xfb(
     base: &TranslateConfig,
     stage: ShaderStage,
     last_geo_stage: ShaderStage,
-    rast: RasterizerState,
+    rast: &RasterizerState,
     topology: Maxwell3dTopology,
     xfb: Option<&Arc<XfbConfig>>,
 ) -> TranslateConfig {
@@ -3832,7 +3875,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy(
     depth_state: DepthState,
     stencil_state: StencilState,
     blend_states: &[BlendState],
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
     depth_d24_early_z: DepthD24EarlyZMode,
@@ -3881,7 +3924,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
     depth_state: DepthState,
     stencil_state: StencilState,
     blend_states: &[BlendState],
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     device_limits: &Maxwell3dDeviceLimits,
     translate_config: &TranslateConfig,
     depth_d24_early_z: DepthD24EarlyZMode,
@@ -4031,7 +4074,7 @@ pub(crate) fn compute_pipeline_key_with_depth_policy_and_digests(
         rasterizer_state: RasterizerState {
             polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
             alpha_test: canonical_at,
-            ..rasterizer_state
+            ..*rasterizer_state
         },
         sample_count,
     })
@@ -4353,7 +4396,7 @@ fn create_modules_and_build_pipeline(
         inputs.depth_state,
         inputs.stencil_state,
         inputs.blend_states,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.sample_count,
     );
     destroy_shader_modules(dev, &created);
@@ -4396,7 +4439,7 @@ fn merge_all_graphics_stage_bindings(
     eval_r: Option<&viberden_shader::ResourceInfo>,
     gs_r: Option<&viberden_shader::ResourceInfo>,
     fs_r: &viberden_shader::ResourceInfo,
-    rast: RasterizerState,
+    rast: &RasterizerState,
     limits: &Maxwell3dDeviceLimits,
 ) -> Res<MergedStageBindings> {
     let cbuf = merge_cbuf_bindings_stages(&[
@@ -4573,7 +4616,7 @@ fn translate_pre_frag_stages(
         inputs.translate_config,
         ShaderStage::Vertex,
         last_geo,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.topology,
         inputs.xfb,
     );
@@ -4591,7 +4634,7 @@ fn translate_pre_frag_stages(
         inputs.translate_config,
         ShaderStage::TessControl,
         last_geo,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.topology,
         inputs.xfb,
     );
@@ -4601,7 +4644,7 @@ fn translate_pre_frag_stages(
         inputs.translate_config,
         ShaderStage::TessEval,
         last_geo,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.topology,
         inputs.xfb,
     );
@@ -4611,7 +4654,7 @@ fn translate_pre_frag_stages(
         inputs.translate_config,
         ShaderStage::Geometry,
         last_geo,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.topology,
         inputs.xfb,
     );
@@ -4652,6 +4695,10 @@ fn validate_fs_clip_distance_inputs(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "fills the chain of Vulkan pipeline state structs in one place"
+)]
 pub(crate) fn compile_maxwell_pipeline_unlocked(
     dev: &ash::Device,
     vk_pipeline_cache: vk::PipelineCache,
@@ -4684,12 +4731,12 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
             inputs.depth_format,
             inputs.device_limits,
             inputs.depth_state,
-            inputs.rasterizer_state,
+            &inputs.rasterizer_state,
             inputs.depth_d24_early_z,
         )?;
     validate_rasterizer_extras(
         inputs.topology,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.device_limits,
     )?;
     let vk_formats: Vec<vk::Format> = inputs
@@ -4755,7 +4802,7 @@ pub(crate) fn compile_maxwell_pipeline_unlocked(
         pre.eval.as_ref().map(|r| &r.resources),
         pre.gs.as_ref().map(|r| &r.resources),
         &fs_res.resources,
-        inputs.rasterizer_state,
+        &inputs.rasterizer_state,
         inputs.device_limits,
     )?;
     let uses_heap = [
@@ -4868,7 +4915,7 @@ fn build_graphics_pipeline(
     depth_state: DepthState,
     stencil_state: StencilState,
     blend_states: &[BlendState],
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     sample_count: Maxwell3dSampleCount,
 ) -> Res<vk::Pipeline> {
     let (vert_mod, ctrl_mod, eval_mod, geom_mod, frag_mod) = mods;
@@ -5376,10 +5423,13 @@ fn lookup_cbuf_small<'a>(
     None
 }
 
+/// Constant buffer bytes and content ids by stage and slot, for the slots a game normally uses.
+type CbufTable<'a> = [[Option<(&'a [u8], u64)>; 18]; 7];
+
 fn validate_cbufs_into_stack<'a>(
     cbufs: &[(ShaderStage, u32, &'a [u8])],
     cbuf_ids: &[u64],
-) -> Res<[[Option<(&'a [u8], u64)>; 18]; 7]> {
+) -> Res<CbufTable<'a>> {
     let mut table = [[None; 18]; 7];
     for (idx, &(stage, slot, bytes)) in cbufs.iter().enumerate() {
         let cbuf_id = cbuf_ids.get(idx).copied().unwrap_or(0);
@@ -5397,22 +5447,19 @@ fn validate_cbufs_into_stack<'a>(
         };
         let slot_idx = usize::try_from(slot)
             .map_err(|_| E::RecorderStateViolation("unsupported_cbuf_slot"))?;
-        if slot_idx < 18 {
-            if table[stage_idx][slot_idx]
-                .replace((bytes, cbuf_id))
-                .is_some()
-            {
+        if let Some(entry) = table
+            .get_mut(stage_idx)
+            .and_then(|slots| slots.get_mut(slot_idx))
+        {
+            if entry.replace((bytes, cbuf_id)).is_some() {
                 return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
             }
         } else {
             // Rare slot >= 18 fallback: verify uniqueness linearly over `cbufs`.
-            let mut seen = 0usize;
-            for &(s2, sl2, _) in cbufs {
-                if s2 == stage && sl2 == slot {
-                    seen += 1;
-                }
-            }
-            if seen > 1 {
+            let same_binding = cbufs
+                .iter()
+                .filter(|&&(s2, sl2, _)| s2 == stage && sl2 == slot);
+            if same_binding.count() > 1 {
                 return Err(E::RecorderStateViolation("duplicate_cbuf_binding"));
             }
         }
@@ -5422,7 +5469,7 @@ fn validate_cbufs_into_stack<'a>(
 
 #[inline]
 fn lookup_validated_cbuf<'a>(
-    table: &[[Option<(&'a [u8], u64)>; 18]; 7],
+    table: &CbufTable<'a>,
     cbufs: &[(ShaderStage, u32, &'a [u8])],
     cbuf_ids: &[u64],
     stage: ShaderStage,
@@ -5438,10 +5485,11 @@ fn lookup_validated_cbuf<'a>(
         ShaderStage::Mesh => 6,
         ShaderStage::Compute => return None,
     };
-    if let Ok(slot_idx) = usize::try_from(slot)
-        && slot_idx < 18
+    if let Some(entry) = usize::try_from(slot)
+        .ok()
+        .and_then(|slot_idx| table.get(stage_idx)?.get(slot_idx))
     {
-        return table[stage_idx][slot_idx];
+        return *entry;
     }
     cbufs
         .iter()
@@ -5940,6 +5988,10 @@ pub(crate) fn validate_shared_ssbo_group_bounds(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a separate pool or cache of the session"
+)]
 fn prepare_ssbo_descriptors(
     ctx: &VkHeadlessContext,
     specs: &[SsboBindingSpec],
@@ -6136,6 +6188,10 @@ fn create_reusable_descriptor_pool(dev: &ash::Device) -> Res<vk::DescriptorPool>
 }
 
 const MAX_DYNAMIC_UBOS: usize = 16;
+/// Marks content ids handed out to textures without a guest key.
+const UNKEYED_ID_BIT: u64 = 1_u64 << 63;
+const MAX_POOLED_BUFFERS: usize = 8;
+const MAX_POOLED_IMAGES: usize = 16;
 
 #[derive(Clone, Copy, Eq)]
 struct PreparedSet0 {
@@ -6157,9 +6213,44 @@ impl PartialEq for PreparedSet0 {
 impl PreparedSet0 {
     #[inline]
     fn dynamic_offsets(&self) -> &[u32] {
-        let n = usize::from(self.dyn_offset_count).min(MAX_DYNAMIC_UBOS);
-        &self.dyn_offsets[..n]
+        let n = usize::from(self.dyn_offset_count);
+        self.dyn_offsets.get(..n).unwrap_or(&self.dyn_offsets)
     }
+}
+
+fn push_dynamic_offset(
+    offsets: &mut [u32; MAX_DYNAMIC_UBOS],
+    count: &mut u8,
+    offset: u64,
+) -> Res<()> {
+    let slot = offsets
+        .get_mut(usize::from(*count))
+        .ok_or(E::RecorderStateViolation("dynamic_ubo_count_overflow"))?;
+    *slot = u32::try_from(offset)
+        .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
+    *count = count.saturating_add(1);
+    Ok(())
+}
+
+type BufferKey = (u32, u64, u64, u64);
+type ImageKey = (u32, u64, u64, i32);
+
+fn buffer_key(&(binding, info): &(u32, vk::DescriptorBufferInfo)) -> BufferKey {
+    (
+        binding,
+        vk::Handle::as_raw(info.buffer),
+        info.offset,
+        info.range,
+    )
+}
+
+fn image_key(&(binding, info): &(u32, vk::DescriptorImageInfo)) -> ImageKey {
+    (
+        binding,
+        vk::Handle::as_raw(info.image_view),
+        vk::Handle::as_raw(info.sampler),
+        info.image_layout.as_raw(),
+    )
 }
 
 #[derive(Clone, Copy, Eq)]
@@ -6167,37 +6258,41 @@ struct DescSetCacheKey {
     pipe_layout_raw: u64,
     buf_len: u8,
     img_len: u8,
-    bufs: [(u32, u64, u64, u64); 16],
-    imgs: [(u32, u64, u64, i32); 16],
+    buf_slots: [BufferKey; 16],
+    img_slots: [ImageKey; 16],
 }
 
 impl PartialEq for DescSetCacheKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        let bi = usize::from(self.buf_len);
-        let ii = usize::from(self.img_len);
         self.pipe_layout_raw == other.pipe_layout_raw
-            && self.buf_len == other.buf_len
-            && self.img_len == other.img_len
-            && self.bufs[..bi] == other.bufs[..bi]
-            && self.imgs[..ii] == other.imgs[..ii]
+            && self.bufs() == other.bufs()
+            && self.imgs() == other.imgs()
     }
 }
 
 impl std::hash::Hash for DescSetCacheKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        let bi = usize::from(self.buf_len);
-        let ii = usize::from(self.img_len);
         self.pipe_layout_raw.hash(state);
-        self.buf_len.hash(state);
-        self.img_len.hash(state);
-        self.bufs[..bi].hash(state);
-        self.imgs[..ii].hash(state);
+        self.bufs().hash(state);
+        self.imgs().hash(state);
     }
 }
 
 impl DescSetCacheKey {
+    #[inline]
+    fn bufs(&self) -> &[BufferKey] {
+        let len = usize::from(self.buf_len);
+        self.buf_slots.get(..len).unwrap_or(&self.buf_slots)
+    }
+
+    #[inline]
+    fn imgs(&self) -> &[ImageKey] {
+        let len = usize::from(self.img_len);
+        self.img_slots.get(..len).unwrap_or(&self.img_slots)
+    }
+
     #[inline]
     fn matches_infos(
         &self,
@@ -6207,43 +6302,17 @@ impl DescSetCacheKey {
         image_infos: &[(u32, vk::DescriptorImageInfo)],
         storage_img_infos: &[(u32, vk::DescriptorImageInfo)],
     ) -> bool {
-        let total_bufs = buffer_infos.len().saturating_add(ssbo_infos.len());
-        let total_imgs = image_infos.len().saturating_add(storage_img_infos.len());
-        if self.pipe_layout_raw != vk::Handle::as_raw(pipe_layout)
-            || usize::from(self.buf_len) != total_bufs
-            || usize::from(self.img_len) != total_imgs
-        {
-            return false;
-        }
-        let mut bi = 0usize;
-        for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
-            if self.bufs[bi]
-                != (
-                    binding,
-                    vk::Handle::as_raw(info.buffer),
-                    info.offset,
-                    info.range,
-                )
-            {
-                return false;
-            }
-            bi += 1;
-        }
-        let mut ii = 0usize;
-        for &(binding, info) in image_infos.iter().chain(storage_img_infos.iter()) {
-            if self.imgs[ii]
-                != (
-                    binding,
-                    vk::Handle::as_raw(info.image_view),
-                    vk::Handle::as_raw(info.sampler),
-                    info.image_layout.as_raw(),
-                )
-            {
-                return false;
-            }
-            ii += 1;
-        }
-        true
+        self.pipe_layout_raw == vk::Handle::as_raw(pipe_layout)
+            && self
+                .bufs()
+                .iter()
+                .copied()
+                .eq(buffer_infos.iter().chain(ssbo_infos).map(buffer_key))
+            && self
+                .imgs()
+                .iter()
+                .copied()
+                .eq(image_infos.iter().chain(storage_img_infos).map(image_key))
     }
 
     fn from_infos(
@@ -6258,34 +6327,26 @@ impl DescSetCacheKey {
         if total_bufs > 16 || total_imgs > 16 {
             return None;
         }
-        let mut bufs = [(0u32, 0u64, 0u64, 0u64); 16];
-        let mut bi = 0usize;
-        for &(binding, info) in buffer_infos.iter().chain(ssbo_infos.iter()) {
-            bufs[bi] = (
-                binding,
-                vk::Handle::as_raw(info.buffer),
-                info.offset,
-                info.range,
-            );
-            bi += 1;
+        let mut buf_slots = [(0u32, 0u64, 0u64, 0u64); 16];
+        for (slot, info) in buf_slots
+            .iter_mut()
+            .zip(buffer_infos.iter().chain(ssbo_infos))
+        {
+            *slot = buffer_key(info);
         }
-        let mut imgs = [(0u32, 0u64, 0u64, 0i32); 16];
-        let mut ii = 0usize;
-        for &(binding, info) in image_infos.iter().chain(storage_img_infos.iter()) {
-            imgs[ii] = (
-                binding,
-                vk::Handle::as_raw(info.image_view),
-                vk::Handle::as_raw(info.sampler),
-                info.image_layout.as_raw(),
-            );
-            ii += 1;
+        let mut img_slots = [(0u32, 0u64, 0u64, 0i32); 16];
+        for (slot, info) in img_slots
+            .iter_mut()
+            .zip(image_infos.iter().chain(storage_img_infos))
+        {
+            *slot = image_key(info);
         }
         Some(Self {
             pipe_layout_raw: vk::Handle::as_raw(pipe_layout),
             buf_len: u8::try_from(total_bufs).ok()?,
             img_len: u8::try_from(total_imgs).ok()?,
-            bufs,
-            imgs,
+            buf_slots,
+            img_slots,
         })
     }
 }
@@ -6293,6 +6354,10 @@ impl DescSetCacheKey {
 #[expect(
     clippy::too_many_arguments,
     reason = "internal descriptor-set preparation helper receives UBO, SSBO, shared-SSBO, texture, and storage image inputs"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "prepares each binding kind of descriptor set 0 in binding order"
 )]
 fn prepare_descriptors(
     ctx: &VkHeadlessContext,
@@ -6312,7 +6377,7 @@ fn prepare_descriptors(
     reusable_pool: vk::DescriptorPool,
     transient: &mut DrawTransient,
     resident_ssbos: &mut ResidentSsboBuffers,
-    mut uniform_keep_cache: Option<&mut FxHashMap<(u64, u64), (vk::Buffer, u64)>>,
+    mut uniform_keep_cache: Option<&mut UniformKeepCache>,
     desc_set_cache: Option<&mut FxHashMap<DescSetCacheKey, vk::DescriptorSet>>,
     mut last_desc_set: Option<&mut Option<(DescSetCacheKey, vk::DescriptorSet)>>,
     perf: Option<&Vk3dPerfAtomics>,
@@ -6420,15 +6485,11 @@ fn prepare_descriptors(
     let mut buf_stack = [(0u32, vk::DescriptorBufferInfo::default()); 8];
     let mut buf_heap: Vec<(u32, vk::DescriptorBufferInfo)>;
     let buffer_infos: &[(u32, vk::DescriptorBufferInfo)] = if pipe.cbuf_bindings.len() <= 8 {
-        let mut n = 0usize;
-        for spec in &pipe.cbuf_bindings {
+        for (slot, spec) in buf_stack.iter_mut().zip(&pipe.cbuf_bindings) {
             let (buf, offset, upload_u64) =
                 resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
             let desc_offset = if use_dynamic_ubos {
-                let off_u32 = u32::try_from(offset)
-                    .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
-                dyn_offsets[usize::from(dyn_offset_count)] = off_u32;
-                dyn_offset_count += 1;
+                push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
                 0
             } else {
                 offset
@@ -6437,20 +6498,18 @@ fn prepare_descriptors(
                 .buffer(buf)
                 .offset(desc_offset)
                 .range(upload_u64);
-            buf_stack[n] = (spec.descriptor_binding, info);
-            n += 1;
+            *slot = (spec.descriptor_binding, info);
         }
-        &buf_stack[..n]
+        buf_stack
+            .get(..pipe.cbuf_bindings.len())
+            .unwrap_or(&buf_stack)
     } else {
         buf_heap = Vec::with_capacity(pipe.cbuf_bindings.len());
         for spec in &pipe.cbuf_bindings {
             let (buf, offset, upload_u64) =
                 resolve_cbuf_desc(spec, transient, resident_ssbos, &mut ubo_gpu_copies)?;
             let desc_offset = if use_dynamic_ubos {
-                let off_u32 = u32::try_from(offset)
-                    .map_err(|_| E::RecorderStateViolation("dynamic_ubo_offset_overflow"))?;
-                dyn_offsets[usize::from(dyn_offset_count)] = off_u32;
-                dyn_offset_count += 1;
+                push_dynamic_offset(&mut dyn_offsets, &mut dyn_offset_count, offset)?;
                 0
             } else {
                 offset
@@ -6513,11 +6572,13 @@ fn prepare_descriptors(
                     .sampler(tex.sampler)
                     .image_view(tex.view)
                     .image_layout(tex.layout);
-                img_stack[n] = (spec.descriptor_binding, info);
-                n += 1;
+                if let Some(slot) = img_stack.get_mut(n) {
+                    *slot = (spec.descriptor_binding, info);
+                    n = n.saturating_add(1);
+                }
             }
         }
-        &img_stack[..n]
+        img_stack.get(..n).unwrap_or(&img_stack)
     } else {
         img_heap = Vec::with_capacity(pipe.tex2d_bindings.len());
         for spec in &pipe.tex2d_bindings {
@@ -6639,6 +6700,10 @@ fn prepare_descriptors(
 #[expect(
     clippy::too_many_arguments,
     reason = "internal descriptor-set helper accepts reusable pool alongside per-draw fallback pool"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "writes one descriptor per binding kind of the set"
 )]
 fn allocate_and_write_set0_descriptor_set(
     dev: &ash::Device,
@@ -6799,11 +6864,14 @@ fn allocate_and_write_set0_descriptor_set(
         let mut writes_arr = [vk::WriteDescriptorSet::default(); 64];
         let mut write_len = 0usize;
         fill_writes!(|w| {
-            writes_arr[write_len] = w;
-            write_len += 1;
+            if let Some(slot) = writes_arr.get_mut(write_len) {
+                *slot = w;
+                write_len = write_len.saturating_add(1);
+            }
         });
+        let writes = writes_arr.get(..write_len).unwrap_or(&writes_arr);
         // SAFETY: `desc_set`, buffers, and image views/samplers are valid and idle.
-        unsafe { dev.update_descriptor_sets(&writes_arr[..write_len], &[]) };
+        unsafe { dev.update_descriptor_sets(writes, &[]) };
     } else {
         let mut writes: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(total_writes);
         fill_writes!(|w| writes.push(w));
@@ -7240,6 +7308,10 @@ fn cmd_resident_surface_barrier(
     cmd_resident_surface_barrier_layers(dev, cb, image, aspect_mask, 1, old_layout, new_layout);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one field of the image barrier"
+)]
 fn cmd_resident_surface_barrier_mip(
     dev: &ash::Device,
     cb: vk::CommandBuffer,
@@ -7390,7 +7462,7 @@ pub(crate) enum ResidentTexSource {
     /// assemble GPU-to-GPU via per-slice `vkCmdCopyImage` into a cached `VkImage`.
     MipChainAssemble {
         /// Ordered `(surface_key, dst_layer, dst_mip, width, height)` for each face/mip slice.
-        mips: Arc<[(ResidentSurfaceKey, u32, u32, u32, u32)]>,
+        mips: Arc<[MipChainSlice]>,
         mip_levels: u32,
         array_layers: u32,
         cube_compatible: bool,
@@ -7619,7 +7691,7 @@ pub(crate) struct ResidentDrawRequest<'a> {
     /// in `self.resident_ssbos`.
     pub(crate) resident_ib: Option<(u64, u64, u64)>,
     /// Precomputed maximum non-restart index for indexed draws so the worker skips rescanning.
-    pub(crate) cached_max_index: Option<Option<u32>>,
+    pub(crate) cached_max_index: MaxIndexScan,
     pub(crate) xfb_config: Option<Arc<XfbConfig>>,
     pub(crate) xfb_buffers: &'a [XfbBufferTarget],
     pub(crate) kind: DrawKind<'a>,
@@ -7639,8 +7711,9 @@ pub(crate) struct ResidentDrawOutput {
 impl ResidentDrawOutput {
     #[inline]
     pub(crate) fn rt_ids(&self) -> &[(u64, u64, bool)] {
-        let n = usize::from(self.rt_ids_len).min(MAX_COLOR_ATTACHMENTS);
-        &self.rt_ids[..n]
+        self.rt_ids
+            .get(..usize::from(self.rt_ids_len))
+            .unwrap_or(&self.rt_ids)
     }
 }
 
@@ -7677,9 +7750,9 @@ pub(crate) enum ResidentSsboUpdate {
 /// Read-only 4 KiB page-granular diff between `shadow` and a mapped `HOST_CACHED` GPU staging
 /// slice, returning only changed `(offset, bytes)` spans without mutating `shadow`.
 pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    const PAGE: usize = 4096;
     let len = shadow.len().min(live.len());
     let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-    const PAGE: usize = 4096;
     let mut page_start = 0usize;
     while page_start < len {
         let page_end = page_start.saturating_add(PAGE).min(len);
@@ -7688,6 +7761,8 @@ pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec
             live.get(page_start..page_end),
         ) && sh_pg != lv_pg
         {
+            // One span covers everything between the first and last change of a page, so strided GPU
+            // writes give one writeback per page instead of hundreds.
             let mut first = 0usize;
             let pg_len = sh_pg.len();
             while first < pg_len && sh_pg.get(first) == lv_pg.get(first) {
@@ -7720,37 +7795,13 @@ pub(crate) fn diff_against_shadow(shadow: &[u8], live: &[u8]) -> Vec<(usize, Vec
 /// Fast 4 KiB page-granular diff between a shadow buffer and a persistently mapped `HOST_CACHED`
 /// GPU buffer, updating `shadow` in place and returning only the changed `(offset, bytes)` spans.
 pub(crate) fn diff_and_update_shadow(shadow: &mut [u8], live: &[u8]) -> Vec<(usize, Vec<u8>)> {
-    let len = shadow.len().min(live.len());
-    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
-    const PAGE: usize = 4096;
-    let mut page_start = 0usize;
-    while page_start < len {
-        let page_end = page_start.saturating_add(PAGE).min(len);
-        if shadow[page_start..page_end] != live[page_start..page_end] {
-            // Find the tight `[first_diff..last_diff)` envelope within this modified 4 KiB page
-            // so strided GPU writes coalesce into 1 writeback span per page instead of hundreds.
-            let mut first = page_start;
-            while first < page_end && shadow[first] == live[first] {
-                first += 1;
-            }
-            let mut last = page_end;
-            while last > first && shadow[last - 1] == live[last - 1] {
-                last -= 1;
-            }
-            if first < last {
-                shadow[first..last].copy_from_slice(&live[first..last]);
-                if let Some((prev_start, prev_bytes)) = out.last_mut()
-                    && prev_start.saturating_add(prev_bytes.len()) == first
-                {
-                    prev_bytes.extend_from_slice(&live[first..last]);
-                } else {
-                    out.push((first, live[first..last].to_vec()));
-                }
-            }
+    let spans = diff_against_shadow(shadow, live);
+    for (start, bytes) in &spans {
+        if let Some(stale) = shadow.get_mut(*start..start.saturating_add(bytes.len())) {
+            stale.copy_from_slice(bytes);
         }
-        page_start = page_end;
     }
-    out
+    spans
 }
 
 /// Compute SSBO binding payload for [`Maxwell3dVkSession::execute_resident_compute_dispatch`].
@@ -7818,7 +7869,7 @@ pub(crate) struct ResidentComputeOutput {
     pub(crate) resident_ssbo_diffs: Vec<ResidentComputeSsboDiff>,
     pub(crate) inline_ssbo_readbacks: Vec<(u32, Vec<u8>)>,
     pub(crate) image_readbacks: Vec<(u32, Vec<u8>)>,
-    pub(crate) newly_dirty_surfaces: Vec<(u64, Arc<[(u64, u64)]>)>,
+    pub(crate) newly_dirty_surfaces: Vec<DirtySurfaceRanges>,
     /// 0 = deferred, 1 = `sync_wr_inline_ssbo`, 2 = `sync_wr_inline_simg`, 3 = `sync_other`.
     pub(crate) defer_status: u8,
 }
@@ -8294,10 +8345,7 @@ impl ResidentSsboBuffers {
         Ok(())
     }
 
-    fn collect_dirty_copy_jobs(
-        &self,
-        filter_ids: Option<&[u64]>,
-    ) -> (Vec<(u64, vk::Buffer, usize, usize, u64)>, u64) {
+    fn collect_dirty_copy_jobs(&self, filter_ids: Option<&[u64]>) -> (Vec<DirtyCopyJob>, u64) {
         let mut jobs = Vec::new();
         let mut cur_off = 0u64;
         for (&content_id, buf) in &self.buffers {
@@ -8313,7 +8361,7 @@ impl ResidentSsboBuffers {
                 if start >= end {
                     continue;
                 }
-                let len_u64 = (end - start) as u64;
+                let len_u64 = end.saturating_sub(start) as u64;
                 let stg_off = (cur_off.saturating_add(15)) & !15;
                 cur_off = stg_off.saturating_add(len_u64);
                 jobs.push((content_id, buf.entry.buffer, start, end, stg_off));
@@ -8324,16 +8372,16 @@ impl ResidentSsboBuffers {
 
     fn diff_dirty_from_staging(
         &mut self,
-        jobs: &[(u64, vk::Buffer, usize, usize, u64)],
+        jobs: &[DirtyCopyJob],
         total_staging_bytes: u64,
-    ) -> Res<Vec<(u64, Vec<(usize, Vec<u8>)>)>> {
+    ) -> Res<Vec<SsboReadback>> {
         let total_usize = usize::try_from(total_staging_bytes)
             .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
         let Some(ref staging) = self.readback_staging else {
             return Err(E::RecorderStateViolation("missing_ssbo_readback_staging"));
         };
         let live_all = staging.mapped_slice(total_usize)?;
-        let mut out: Vec<(u64, Vec<(usize, Vec<u8>)>)> = Vec::with_capacity(jobs.len());
+        let mut out: Vec<SsboReadback> = Vec::with_capacity(jobs.len());
         for &(content_id, _, start, end, stg_off) in jobs {
             let Some(buf) = self.buffers.get_mut(&content_id) else {
                 continue;
@@ -8348,12 +8396,15 @@ impl ResidentSsboBuffers {
             let stg_start = usize::try_from(stg_off)
                 .map_err(|_| E::RecorderStateViolation("ssbo_range_overflow"))?;
             let stg_end = stg_start
-                .checked_add(end - start)
+                .checked_add(end.saturating_sub(start))
                 .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
             let live = live_all
                 .get(stg_start..stg_end)
                 .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
-            let spans = diff_and_update_shadow(&mut shadow[start..end], live);
+            let stale = shadow
+                .get_mut(start..end)
+                .ok_or(E::RecorderStateViolation("ssbo_range_overflow"))?;
+            let spans = diff_and_update_shadow(stale, live);
             if let Some((_, existing)) = out.iter_mut().find(|(cid, _)| *cid == content_id) {
                 existing.reserve(spans.len());
                 for (rel, bytes) in spans {
@@ -8565,7 +8616,7 @@ fn record_depth_fallback_if_emulated(
 fn record_d24_early_z_unquantized_fallback(
     emulated_d24_via_d32: bool,
     depth_state: DepthState,
-    rasterizer_state: RasterizerState,
+    rasterizer_state: &RasterizerState,
     count: &mut u64,
     logs: &mut Vec<String>,
 ) {
@@ -8944,17 +8995,7 @@ struct ResidentDrawScratch {
         vk::ImageLayout,
         vk::ImageLayout,
     )>,
-    mip_chain_copies: Vec<(
-        ResidentSurfaceKey,
-        vk::Image,
-        vk::ImageAspectFlags,
-        u32,
-        u32,
-        u32,
-        u32,
-        vk::ImageLayout,
-        vk::ImageLayout,
-    )>,
+    mip_chain_copies: Vec<MipChainCopy>,
     direct_tex_transitions: Vec<(ImageHandle, vk::ImageAspectFlags)>,
     rsi_handles: Vec<ImageHandle>,
     rsi_upload_bufs: Vec<(ImageHandle, vk::Buffer, u32, u32, u32, u32)>,
@@ -9004,6 +9045,10 @@ struct LocalPipelineCacheEntry {
     pipe: Arc<Maxwell3dVkPipeline>,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent device capability or session option"
+)]
 pub struct Maxwell3dVkSession {
     context: Option<VkHeadlessContext>,
     swapchain: Option<WindowSwapchainCore>,
@@ -9055,7 +9100,7 @@ pub struct Maxwell3dVkSession {
     stencil_readback_staging: Option<VkBufferEntry>,
     upload_ring: Option<VkUploadStreamRing>,
     reusable_desc_pool: vk::DescriptorPool,
-    uniform_keep_cache: FxHashMap<(u64, u64), (vk::Buffer, u64)>,
+    uniform_keep_cache: UniformKeepCache,
     desc_set_cache: FxHashMap<DescSetCacheKey, vk::DescriptorSet>,
     last_desc_set: Option<(DescSetCacheKey, vk::DescriptorSet)>,
     active_batch_cb: Option<vk::CommandBuffer>,
@@ -9220,6 +9265,10 @@ pub(crate) fn validate_texture_view_geometry(
 
 impl Maxwell3dVkSession {
     /// Creates a new Maxwell 3D Vulkan session owning `context` and offscreen color + D32 depth targets.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "initializes every pool and cache of the session"
+    )]
     pub fn new(context: VkHeadlessContext, config: &Maxwell3dSessionConfig) -> Res<Self> {
         if config.max_compiled_pipelines == 0 {
             return Err(E::RecorderStateViolation("zero_max_compiled_pipelines"));
@@ -9982,6 +10031,10 @@ impl Maxwell3dVkSession {
         clippy::too_many_arguments,
         reason = "internal pipeline lookup takes explicit attachment formats, shader stages, and rasterizer state"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "builds the pipeline key and handles the hit, pending and compile cases"
+    )]
     fn get_or_compile_pipeline_for_formats(
         &mut self,
         target_formats: &[(MaxwellRtFormat, bool)],
@@ -9998,7 +10051,7 @@ impl Maxwell3dVkSession {
         depth_state: DepthState,
         stencil_state: StencilState,
         blend_states: &[BlendState],
-        rasterizer_state: RasterizerState,
+        rasterizer_state: &RasterizerState,
         xfb: Option<&Arc<XfbConfig>>,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         let _ = self.context.as_ref().ok_or_else(finished_err)?;
@@ -10030,8 +10083,8 @@ impl Maxwell3dVkSession {
                 *slot = blend.normalized_for_key();
             }
         }
-        let formats_only = &formats_arr[..fmt_len];
-        let norm_blends = &norm_blends_arr[..fmt_len];
+        let formats_only = formats_arr.get(..fmt_len).unwrap_or(&formats_arr);
+        let norm_blends = norm_blends_arr.get(..fmt_len).unwrap_or(&norm_blends_arr);
 
         // Zero-alloc session-local pipeline lookup fast path for standard VS+FS draws with
         // precomputed digests: avoids 7 per-draw Vec allocations, TranslateConfig builds,
@@ -10055,20 +10108,20 @@ impl Maxwell3dVkSession {
             let norm_rast = RasterizerState {
                 polygon_mode: effective_polygon_mode(topology, rasterizer_state.polygon_mode),
                 alpha_test: canonical_alpha_test(rasterizer_state.alpha_test),
-                ..rasterizer_state
+                ..*rasterizer_state
             };
             if let Some(ref e) = self.last_local_pipeline
                 && e.vs_digest == vs_d
                 && e.fs_digest == fs_d
                 && usize::from(e.target_format_len) == fmt_len
-                && e.target_formats[..fmt_len] == *formats_only
+                && e.target_formats.get(..fmt_len) == Some(formats_only)
                 && e.depth_format == depth_format
                 && e.emulated_d24 == emulated_d24
                 && e.topology == topology
                 && e.depth_state == norm_depth
                 && e.stencil_state == norm_stencil
                 && usize::from(e.blend_state_len) == fmt_len
-                && e.blend_states[..fmt_len] == *norm_blends
+                && e.blend_states.get(..fmt_len) == Some(norm_blends)
                 && e.rasterizer_state == norm_rast
                 && e.vertex_layout == *vertex_layout
             {
@@ -10103,14 +10156,14 @@ impl Maxwell3dVkSession {
                     e.vs_digest == vs_d
                         && e.fs_digest == fs_d
                         && usize::from(e.target_format_len) == fmt_len
-                        && e.target_formats[..fmt_len] == *formats_only
+                        && e.target_formats.get(..fmt_len) == Some(formats_only)
                         && e.depth_format == depth_format
                         && e.emulated_d24 == emulated_d24
                         && e.topology == topology
                         && e.depth_state == norm_depth
                         && e.stencil_state == norm_stencil
                         && usize::from(e.blend_state_len) == fmt_len
-                        && e.blend_states[..fmt_len] == *norm_blends
+                        && e.blend_states.get(..fmt_len) == Some(norm_blends)
                         && e.rasterizer_state == norm_rast
                         && e.vertex_layout == *vertex_layout
                 })
@@ -10208,7 +10261,7 @@ impl Maxwell3dVkSession {
         depth_state: DepthState,
         stencil_state: StencilState,
         blend_states: &[BlendState],
-        rasterizer_state: RasterizerState,
+        rasterizer_state: &RasterizerState,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         self.get_or_compile_pipeline_with_xfb(
             vs_bytecode,
@@ -10240,7 +10293,7 @@ impl Maxwell3dVkSession {
         depth_state: DepthState,
         stencil_state: StencilState,
         blend_states: &[BlendState],
-        rasterizer_state: RasterizerState,
+        rasterizer_state: &RasterizerState,
         xfb: Option<&Arc<XfbConfig>>,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         if self.targets.is_empty() {
@@ -10424,7 +10477,6 @@ impl Maxwell3dVkSession {
         // (`0 < content_id < (1 << 63)`, whose lifecycle is governed in exact FIFO order by
         // `TextureDecodeCache` via `evict_resident_textures_by_content_ids`) are never evicted
         // behind the main thread's back, so elided host-RAM pixels can never miss `resident_textures`.
-        const UNKEYED_ID_BIT: u64 = 1_u64 << 63;
         let bound: HashSet<vk::Image> = self.bound_textures.values().map(|b| b.image).collect();
         let victims = collect_lru(
             budget,
@@ -10503,6 +10555,10 @@ impl Maxwell3dVkSession {
     /// Streams newly-decoded resident textures directly into `self.resident_textures` via the
     /// upload ring and async batching without modifying `self.bound_textures`. Used to overlap
     /// bindless heap ASTC decoding on the main thread with GPU uploads while keeping host RAM flat.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "stages and records the upload of each surface kind"
+    )]
     pub(crate) fn preload_resident_textures(
         &mut self,
         items: &[(Maxwell3dTextureUpload<'_>, u64)],
@@ -10982,6 +11038,10 @@ impl Maxwell3dVkSession {
     /// Brings the heap to `input` (or keeps its content when `None`) and returns the set to bind
     /// at set 1. A changed slot first flushes the pending batch if recorded work bound the heap,
     /// because descriptor contents are read at submission.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles the unchanged, patched and rebuilt heap cases"
+    )]
     fn sync_bindless_heap(&mut self, input: Option<&HeapDrawInput<'_>>) -> Res<vk::DescriptorSet> {
         let t0 = Instant::now();
         self.ensure_bindless_heap()?;
@@ -11839,6 +11899,10 @@ impl Maxwell3dVkSession {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the submit order of eager copies, fences and recycling is the contract"
+    )]
     fn submit_pending_batch_async_inner(
         &mut self,
         skip_eager: EagerSkip<'_>,
@@ -11849,59 +11913,56 @@ impl Maxwell3dVkSession {
         // `early-no-flush`: coalesce eager readback copies for history-predicted dirty SSBOs into
         // this batch right before submission so zero extra `vkQueueSubmit`s are forced. Only the
         // exact disjoint `dirty_spans` are packed into staging (never the unmapped/clean gaps).
-        let eager_jobs: Vec<(u64, vk::Buffer, Vec<(usize, usize, u64)>, u64, u64, u64)> =
-            if matches!(skip_eager, EagerSkip::All) {
-                Vec::new()
-            } else {
-                self.resident_ssbos
-                    .buffers
-                    .iter()
-                    .filter_map(|(&cid, buf)| {
-                        if !buf.eager_history || buf.dirty_spans.is_empty() || buf.shadow.is_none()
-                        {
-                            return None;
+        let eager_jobs: Vec<EagerReadbackJob> = if matches!(skip_eager, EagerSkip::All) {
+            Vec::new()
+        } else {
+            self.resident_ssbos
+                .buffers
+                .iter()
+                .filter_map(|(&cid, buf)| {
+                    if !buf.eager_history || buf.dirty_spans.is_empty() || buf.shadow.is_none() {
+                        return None;
+                    }
+                    if let EagerSkip::Ids(ids) = skip_eager
+                        && ids.contains(&cid)
+                    {
+                        return None;
+                    }
+                    let already_fresh = self
+                        .resident_ssbos
+                        .eager_readbacks
+                        .get(&cid)
+                        .is_some_and(|e| e.write_gen == buf.write_gen);
+                    if already_fresh {
+                        return None;
+                    }
+                    let mut spans: Vec<(usize, usize, u64)> =
+                        Vec::with_capacity(buf.dirty_spans.len());
+                    let mut cur_off = 0u64;
+                    for &(start, end) in &buf.dirty_spans {
+                        if start >= end {
+                            continue;
                         }
-                        if let EagerSkip::Ids(ids) = skip_eager
-                            && ids.contains(&cid)
-                        {
-                            return None;
-                        }
-                        let already_fresh = self
-                            .resident_ssbos
-                            .eager_readbacks
-                            .get(&cid)
-                            .is_some_and(|e| e.write_gen == buf.write_gen);
-                        if already_fresh {
-                            return None;
-                        }
-                        let mut spans: Vec<(usize, usize, u64)> =
-                            Vec::with_capacity(buf.dirty_spans.len());
-                        let mut cur_off = 0u64;
-                        for &(start, end) in &buf.dirty_spans {
-                            if start >= end {
-                                continue;
-                            }
-                            let stg_off = (cur_off.saturating_add(15)) & !15;
-                            let len_u64 = (end.saturating_sub(start)) as u64;
-                            cur_off = stg_off.saturating_add(len_u64);
-                            spans.push((start, end, stg_off));
-                        }
-                        if spans.is_empty() || cur_off == 0 {
-                            return None;
-                        }
-                        Some((
-                            cid,
-                            buf.entry.buffer,
-                            spans,
-                            cur_off,
-                            buf.write_gen,
-                            buf.puller_write_seq,
-                        ))
-                    })
-                    .collect()
-            };
-        let mut staged_eager: Vec<(u64, Vec<(usize, usize, u64)>, u64, u64, u64, VkBufferEntry)> =
-            Vec::new();
+                        let stg_off = (cur_off.saturating_add(15)) & !15;
+                        let len_u64 = (end.saturating_sub(start)) as u64;
+                        cur_off = stg_off.saturating_add(len_u64);
+                        spans.push((start, end, stg_off));
+                    }
+                    if spans.is_empty() || cur_off == 0 {
+                        return None;
+                    }
+                    Some((
+                        cid,
+                        buf.entry.buffer,
+                        spans,
+                        cur_off,
+                        buf.write_gen,
+                        buf.puller_write_seq,
+                    ))
+                })
+                .collect()
+        };
+        let mut staged_eager: Vec<StagedEagerReadback> = Vec::new();
         if !eager_jobs.is_empty() {
             let dev = {
                 let ctx = self.context.as_ref().ok_or_else(finished_err)?;
@@ -13435,7 +13496,7 @@ impl Maxwell3dVkSession {
             desc.depth_state,
             desc.stencil_state,
             &blend_states,
-            desc.rasterizer_state,
+            &desc.rasterizer_state,
         )?;
         let emulated_d24 = self
             .depth_target
@@ -13928,8 +13989,7 @@ impl Maxwell3dVkSession {
                         }
                         u64::try_from(shifted).ok()
                     }
-                    Some(None) => None,
-                    None => None,
+                    Some(None) | None => None,
                 };
                 let vb_ok = check_streams(max_vertex_idx, first_instance, instance_count)?;
                 if !ib_ok || !vb_ok {
@@ -14005,7 +14065,7 @@ impl Maxwell3dVkSession {
                 req.desc.depth_state,
                 req.desc.stencil_state,
                 &blend_states,
-                req.desc.rasterizer_state,
+                &req.desc.rasterizer_state,
                 req.xfb_config.as_ref(),
             )?)
         };
@@ -14245,6 +14305,10 @@ impl Maxwell3dVkSession {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "plans all uploads of a draw before recording any of them"
+    )]
     fn prepare_fused_texture_uploads(
         &mut self,
         textures: &[(ShaderStage, u32, Maxwell3dTextureUpload<'_>, u64)],
@@ -15987,6 +16051,7 @@ impl Maxwell3dVkSession {
     /// fall back to CPU upload.
     /// Non-destructively reads back a live resident Color RT covering `phys_ranges` into tightly
     /// packed linear `RGBA8888` pixels (without clearing `dirty_on_gpu` or landing to guest RAM).
+    #[expect(clippy::similar_names, reason = "w and h pairs of source and output")]
     pub(crate) fn try_readback_resident_rgba8(
         &mut self,
         phys_ranges: &[(u64, u64)],
@@ -16313,6 +16378,10 @@ impl Maxwell3dVkSession {
         self.resident_surfaces.dirty_count()
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one property of the image it creates"
+    )]
     fn ensure_resident_color_entry(
         &mut self,
         handle: Option<ImageHandle>,
@@ -16523,6 +16592,10 @@ impl Maxwell3dVkSession {
         Ok(new_handle)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one property of the image it creates"
+    )]
     fn ensure_resident_zeta_entry(
         &mut self,
         handle: Option<ImageHandle>,
@@ -17369,6 +17442,10 @@ impl Maxwell3dVkSession {
         clippy::too_many_lines,
         reason = "orchestrates resident RT/ZETA draw with RT-as-texture and feedback copy"
     )]
+    #[expect(
+        clippy::similar_names,
+        reason = "t_ prefixes name the timer of each phase"
+    )]
     fn execute_resident_draw_inner(
         &mut self,
         req: &ResidentDrawRequest<'_>,
@@ -17529,13 +17606,7 @@ impl Maxwell3dVkSession {
         }
 
         let mut zeta_handle: Option<ImageHandle> = None;
-        let mut zeta_upload_bufs: Option<(
-            ImageHandle,
-            Option<vk::Buffer>,
-            Option<vk::Buffer>,
-            u32,
-            u32,
-        )> = None;
+        let mut zeta_upload_bufs: Option<ZetaUpload> = None;
         if let Some(z) = req.zeta {
             let h = if z.initial_depth.is_none()
                 && z.initial_stencil.is_none()
@@ -17915,15 +17986,17 @@ impl Maxwell3dVkSession {
                 target_formats_stack[0] = (t0.rt_format, t0.supports_blend);
                 &target_formats_stack[..1]
             } else if req.rts.len() <= MAX_COLOR_ATTACHMENTS {
-                for (i, opt_rt) in req.rts.iter().enumerate() {
-                    if let Some(rt) = opt_rt {
+                for (slot, opt_rt) in target_formats_stack.iter_mut().zip(req.rts) {
+                    *slot = if let Some(rt) = opt_rt {
                         let supports_blend = self.cached_rt_format_supports_blend(rt.rt_format)?;
-                        target_formats_stack[i] = (rt.rt_format, supports_blend);
+                        (rt.rt_format, supports_blend)
                     } else {
-                        target_formats_stack[i] = (MaxwellRtFormat::A8B8G8R8Unorm, true);
-                    }
+                        (MaxwellRtFormat::A8B8G8R8Unorm, true)
+                    };
                 }
-                &target_formats_stack[..req.rts.len()]
+                target_formats_stack
+                    .get(..req.rts.len())
+                    .unwrap_or(&target_formats_stack)
             } else {
                 target_formats_heap = Vec::with_capacity(req.rts.len());
                 for opt_rt in req.rts {
@@ -17951,8 +18024,10 @@ impl Maxwell3dVkSession {
             let mut blend_stack = [req.desc.blend_state; MAX_COLOR_ATTACHMENTS];
             let mut blend_heap: Vec<BlendState>;
             let blend_states: &[BlendState] = if blend_len <= MAX_COLOR_ATTACHMENTS {
-                blend_stack[1..blend_len].copy_from_slice(req.extra_blend_states);
-                &blend_stack[..blend_len]
+                for (slot, state) in blend_stack.iter_mut().skip(1).zip(req.extra_blend_states) {
+                    *slot = *state;
+                }
+                blend_stack.get(..blend_len).unwrap_or(&blend_stack)
             } else {
                 blend_heap = Vec::with_capacity(blend_len);
                 blend_heap.push(req.desc.blend_state);
@@ -17974,7 +18049,7 @@ impl Maxwell3dVkSession {
                 req.desc.depth_state,
                 req.desc.stencil_state,
                 blend_states,
-                req.desc.rasterizer_state,
+                &req.desc.rasterizer_state,
                 req.xfb_config.as_ref(),
             )?;
             let eff_vp = effective_vk_viewport_for_depth_clamp(
@@ -18617,16 +18692,14 @@ impl Maxwell3dVkSession {
                 {
                     let mut rts_arr = [None; MAX_COLOR_ATTACHMENTS];
                     let mut ok = true;
-                    for (i, opt_rt) in req.rts.iter().enumerate() {
+                    for (slot, (i, opt_rt)) in rts_arr.iter_mut().zip(req.rts.iter().enumerate()) {
                         if let Some(rt) = opt_rt {
                             if let Some(h) = rt_handles.get(i).copied().flatten() {
-                                rts_arr[i] = Some((h, rt.vk_format));
+                                *slot = Some((h, rt.vk_format));
                             } else {
                                 ok = false;
                                 break;
                             }
-                        } else {
-                            rts_arr[i] = None;
                         }
                     }
                     ok.then(|| ActivePassFastKey {
@@ -18648,8 +18721,9 @@ impl Maxwell3dVkSession {
                         Lay::COLOR_ATTACHMENT_OPTIMAL
                     };
                     let rts_ready =
-                        fk.rts[..usize::from(fk.rt_count)]
+                        fk.rts
                             .iter()
+                            .take(usize::from(fk.rt_count))
                             .all(|slot| match slot {
                                 None => true,
                                 Some((h, _)) => self
@@ -18693,19 +18767,25 @@ impl Maxwell3dVkSession {
                     let mut all_layouts_ready = true;
                     for (i, opt_rt) in req.rts.iter().enumerate() {
                         let Some(rt) = opt_rt else {
-                            if color_att_count < MAX_COLOR_ATTACHMENTS {
-                                color_view_keys[color_att_count] =
+                            if let (Some(view_key), Some(att)) = (
+                                color_view_keys.get_mut(color_att_count),
+                                color_atts.get_mut(color_att_count),
+                            ) {
+                                *view_key =
                                     (vk::ImageView::null(), vk::ImageLayout::UNDEFINED, false);
-                                color_atts[color_att_count] =
-                                    vk::RenderingAttachmentInfo::default()
-                                        .image_view(vk::ImageView::null());
-                                color_att_count += 1;
+                                *att = vk::RenderingAttachmentInfo::default()
+                                    .image_view(vk::ImageView::null());
+                                color_att_count = color_att_count.saturating_add(1);
                             }
                             continue;
                         };
                         render_w = render_w.min(rt.key.width);
                         render_h = render_h.min(rt.key.height);
-                        let h = rt_handles[i].ok_or_else(finished_err)?;
+                        let h = rt_handles
+                            .get(i)
+                            .copied()
+                            .flatten()
+                            .ok_or_else(finished_err)?;
                         let entry = self
                             .resident_surfaces
                             .get_mut_by_handle(h)
@@ -18727,14 +18807,17 @@ impl Maxwell3dVkSession {
                         if entry.current_layout != rt_layout {
                             all_layouts_ready = false;
                         }
-                        if color_att_count < MAX_COLOR_ATTACHMENTS {
-                            color_view_keys[color_att_count] = (view, rt_layout, true);
-                            color_atts[color_att_count] = vk::RenderingAttachmentInfo::default()
+                        if let (Some(view_key), Some(att)) = (
+                            color_view_keys.get_mut(color_att_count),
+                            color_atts.get_mut(color_att_count),
+                        ) {
+                            *view_key = (view, rt_layout, true);
+                            *att = vk::RenderingAttachmentInfo::default()
                                 .image_view(view)
                                 .image_layout(rt_layout)
                                 .load_op(vk::AttachmentLoadOp::LOAD)
                                 .store_op(vk::AttachmentStoreOp::STORE);
-                            color_att_count += 1;
+                            color_att_count = color_att_count.saturating_add(1);
                         }
                     }
 
@@ -18961,7 +19044,9 @@ impl Maxwell3dVkSession {
                             let mut ri = vk::RenderingInfo::default()
                                 .render_area(area)
                                 .layer_count(1)
-                                .color_attachments(&color_atts[..color_att_count]);
+                                .color_attachments(
+                                    color_atts.get(..color_att_count).unwrap_or(&color_atts),
+                                );
                             if let Some(ref d_att) = depth_att_storage {
                                 ri = ri.depth_attachment(d_att);
                             }
@@ -19072,12 +19157,12 @@ impl Maxwell3dVkSession {
                 }
                 for &(binding, buf, offset, size_bytes) in &scratch.vbs {
                     let b_idx = usize::try_from(binding).unwrap_or(usize::MAX);
-                    if b_idx < self.bound_vbs.len() {
-                        let want_vb = (buf, offset, size_bytes);
-                        if self.bound_vbs[b_idx] == Some(want_vb) {
+                    if let Some(bound) = self.bound_vbs.get_mut(b_idx) {
+                        let want_vb = Some((buf, offset, size_bytes));
+                        if *bound == want_vb {
                             continue;
                         }
-                        self.bound_vbs[b_idx] = Some(want_vb);
+                        *bound = want_vb;
                     }
                     // SAFETY: `buf` belongs to `dev` and covers `size_bytes` at `offset` for `binding`.
                     unsafe {
@@ -19238,10 +19323,9 @@ impl Maxwell3dVkSession {
                 entry.dirty_on_gpu = true;
                 entry.producer_gen = entry.producer_gen.saturating_add(1);
                 any_newly_dirty |= newly_dirty;
-                let idx = usize::from(rt_ids_len);
-                if idx < MAX_COLOR_ATTACHMENTS {
-                    rt_ids[idx] = (entry.image_id, entry.producer_gen, newly_dirty);
-                    rt_ids_len += 1;
+                if let Some(slot) = rt_ids.get_mut(usize::from(rt_ids_len)) {
+                    *slot = (entry.image_id, entry.producer_gen, newly_dirty);
+                    rt_ids_len = rt_ids_len.saturating_add(1);
                 }
             }
         }
@@ -19299,10 +19383,6 @@ impl Maxwell3dVkSession {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "records GPU-to-GPU vkCmdBlitImage over resident Color RT surfaces with self-overlap guard"
-    )]
     pub(crate) fn resident_blit_2d(
         &mut self,
         req: &ResidentBlit2dReq<'_>,
@@ -19739,6 +19819,9 @@ impl Maxwell3dVkSession {
                         scratch_buf,
                         &to_buf,
                     );
+                }
+                // SAFETY: `cb` is recording outside any render pass.
+                unsafe {
                     dev.cmd_pipeline_barrier(
                         cb,
                         vk::PipelineStageFlags::TRANSFER,
@@ -19748,6 +19831,9 @@ impl Maxwell3dVkSession {
                         &[],
                         &[],
                     );
+                }
+                // SAFETY: as for the copy above, and the barrier made its writes visible.
+                unsafe {
                     dev.cmd_copy_buffer_to_image(
                         cb,
                         scratch_buf,
@@ -19886,6 +19972,9 @@ impl Maxwell3dVkSession {
                         scratch_buf,
                         &to_buf,
                     );
+                }
+                // SAFETY: `cb` is recording outside any render pass.
+                unsafe {
                     dev.cmd_pipeline_barrier(
                         cb,
                         vk::PipelineStageFlags::TRANSFER,
@@ -19895,6 +19984,9 @@ impl Maxwell3dVkSession {
                         &[],
                         &[],
                     );
+                }
+                // SAFETY: as for the copy above, and the barrier made its writes visible.
+                unsafe {
                     dev.cmd_copy_buffer_to_image(
                         cb,
                         scratch_buf,
@@ -20099,9 +20191,13 @@ impl Maxwell3dVkSession {
         clippy::too_many_arguments,
         reason = "prepares GPU-to-GPU multi-mip 2D or 6-face cubemap assembly from resident surfaces"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "plans the copies of every level and layer of the chain"
+    )]
     fn prepare_mip_chain_assemble(
         &mut self,
-        slices: &[(ResidentSurfaceKey, u32, u32, u32, u32)],
+        slices: &[MipChainSlice],
         mip_levels: u32,
         array_layers: u32,
         cube_compatible: bool,
@@ -20110,17 +20206,7 @@ impl Maxwell3dVkSession {
         swizzle: [vk::ComponentSwizzle; 4],
         view_type: vk::ImageViewType,
         transient: &mut DrawTransient,
-        mip_chain_copies: &mut Vec<(
-            ResidentSurfaceKey,
-            vk::Image,
-            vk::ImageAspectFlags,
-            u32,
-            u32,
-            u32,
-            u32,
-            vk::ImageLayout,
-            vk::ImageLayout,
-        )>,
+        mip_chain_copies: &mut Vec<MipChainCopy>,
     ) -> Res<(vk::Image, vk::ImageView)> {
         let Some((mip0_key, _, _, mip0_w, mip0_h)) = slices.first() else {
             return Err(finished_err());
@@ -20512,17 +20598,7 @@ impl Maxwell3dVkSession {
 
         // Prepare GPU-to-GPU assembled cubemaps/mip-chains and cached static read-only textures
         // before building the descriptor pool so both stay 100% VRAM-resident & deferrable.
-        let mut cp_mip_chain_copies: Vec<(
-            ResidentSurfaceKey,
-            vk::Image,
-            vk::ImageAspectFlags,
-            u32,
-            u32,
-            u32,
-            u32,
-            vk::ImageLayout,
-            vk::ImageLayout,
-        )> = Vec::new();
+        let mut cp_mip_chain_copies: Vec<MipChainCopy> = Vec::new();
         let mut cp_static_tex_uploads: Vec<FusedTexUpload> = Vec::new();
         let mut resident_static_sampled_views: Vec<(u32, vk::ImageView, vk::Sampler)> = Vec::new();
         for (tex_idx, tex) in req.sampled_textures.iter().enumerate() {
@@ -20696,8 +20772,8 @@ impl Maxwell3dVkSession {
                             let src: &[u8] = if data.len() >= 16 {
                                 data.as_ref()
                             } else {
-                                let mut p = vec![0u8; 16];
-                                p[..data.len()].copy_from_slice(data);
+                                let mut p = data.to_vec();
+                                p.resize(16, 0);
                                 padded = p;
                                 padded.as_slice()
                             };
@@ -21241,9 +21317,9 @@ impl Maxwell3dVkSession {
                 );
             }
             let mut writes = Vec::new();
-            let mut bi = 0usize;
+            let mut next_buf_info = buf_infos.iter();
             for &(binding, _, _, _) in &ubo_descs {
-                if let Some(info) = buf_infos.get(bi) {
+                if let Some(info) = next_buf_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21252,10 +21328,9 @@ impl Maxwell3dVkSession {
                             .buffer_info(std::slice::from_ref(info)),
                     );
                 }
-                bi += 1;
             }
             for &(binding, _, _, _) in &ssbo_descs {
-                if let Some(info) = buf_infos.get(bi) {
+                if let Some(info) = next_buf_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21264,11 +21339,10 @@ impl Maxwell3dVkSession {
                             .buffer_info(std::slice::from_ref(info)),
                     );
                 }
-                bi += 1;
             }
-            let mut ii = 0usize;
+            let mut next_img_info = img_infos.iter();
             for &(binding, _, _, _) in &resident_storage_views {
-                if let Some(info) = img_infos.get(ii) {
+                if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21277,10 +21351,9 @@ impl Maxwell3dVkSession {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                ii += 1;
             }
             for img in &inline_storage_imgs {
-                if let Some(info) = img_infos.get(ii) {
+                if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21289,7 +21362,6 @@ impl Maxwell3dVkSession {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                ii += 1;
             }
             for tb in &inline_texel_bufs {
                 writes.push(
@@ -21301,7 +21373,7 @@ impl Maxwell3dVkSession {
                 );
             }
             for &(binding, _, _, _, _, _) in &resident_sampled_views {
-                if let Some(info) = img_infos.get(ii) {
+                if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21310,10 +21382,9 @@ impl Maxwell3dVkSession {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                ii += 1;
             }
             for &(binding, _, _) in &resident_static_sampled_views {
-                if let Some(info) = img_infos.get(ii) {
+                if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21322,10 +21393,9 @@ impl Maxwell3dVkSession {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                ii += 1;
             }
             for img in &inline_sampled_imgs {
-                if let Some(info) = img_infos.get(ii) {
+                if let Some(info) = next_img_info.next() {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(set)
@@ -21334,7 +21404,6 @@ impl Maxwell3dVkSession {
                             .image_info(std::slice::from_ref(info)),
                     );
                 }
-                ii += 1;
             }
             for tb in &inline_uniform_texel_bufs {
                 writes.push(
@@ -22239,15 +22308,13 @@ impl Maxwell3dVkSession {
                 // SAFETY: GPU work completed above; `desc_pool` is unreferenced.
                 unsafe { dev.destroy_descriptor_pool(desc_pool, None) };
             }
-            const MAX_POOL: usize = 8;
-            const MAX_IMG_POOL: usize = 16;
             for (_, b, _, writable) in inline_ssbo_bufs {
                 let pool = if writable {
                     &mut self.compute_state.ssbo_readback_pool
                 } else {
                     &mut self.compute_state.ssbo_upload_pool
                 };
-                if pool.len() < MAX_POOL {
+                if pool.len() < MAX_POOLED_BUFFERS {
                     pool.push(b);
                 } else {
                     b.destroy(ctx);
@@ -22266,14 +22333,14 @@ impl Maxwell3dVkSession {
                     } else {
                         &mut self.compute_state.img_upload_staging_pool
                     };
-                    if sp.len() < MAX_POOL {
+                    if sp.len() < MAX_POOLED_BUFFERS {
                         sp.push(staging);
                     } else {
                         staging.destroy(ctx);
                     }
                 }
                 if let Some(key) = img.pool_key.take()
-                    && self.compute_state.image_pool.len() < MAX_IMG_POOL
+                    && self.compute_state.image_pool.len() < MAX_POOLED_IMAGES
                 {
                     self.compute_state.image_pool.push((
                         key,
@@ -22539,10 +22606,14 @@ impl Maxwell3dVkSession {
         Ok(Some((primary, stencil)))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers the eager and the flushing readback paths"
+    )]
     pub(crate) fn readback_dirty_resident_ssbos(
         &mut self,
         filter_ids: Option<&[u64]>,
-    ) -> Res<Vec<(u64, Vec<(usize, Vec<u8>)>)>> {
+    ) -> Res<Vec<SsboReadback>> {
         let (jobs, total_bytes) = self.resident_ssbos.collect_dirty_copy_jobs(filter_ids);
         if jobs.is_empty() || total_bytes == 0 {
             return Ok(Vec::new());
@@ -22683,7 +22754,7 @@ impl Maxwell3dVkSession {
                 let region = [vk::BufferCopy {
                     src_offset: start as u64,
                     dst_offset: stg_off,
-                    size: (end - start) as u64,
+                    size: end.saturating_sub(start) as u64,
                 }];
                 // SAFETY: `vk_buf` and `stg_vk_buf` are live and copy ranges are bounds-checked.
                 unsafe { dev.cmd_copy_buffer(cb, vk_buf, stg_vk_buf, &region) };
@@ -25099,7 +25170,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default()],
-                RasterizerState::default(),
+                &RasterizerState::default(),
             )
             .unwrap();
         let dbg = format!("{pipe:?}");
@@ -25401,7 +25472,7 @@ mod tests {
                 color_write_mask: 0x0F,
                 ..BlendState::default()
             }],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25419,7 +25490,7 @@ mod tests {
                 color_write_mask: 0xFF,
                 ..BlendState::default()
             }],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25437,7 +25508,7 @@ mod tests {
                 color_write_mask: 0x07,
                 ..BlendState::default()
             }],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25800,7 +25871,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25815,7 +25886,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25830,7 +25901,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -25848,7 +25919,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::alpha_blend()],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             ),
@@ -25896,7 +25967,7 @@ mod tests {
                     DepthState::default(),
                     StencilState::default(),
                     &[bad_blend],
-                    RasterizerState::default(),
+                    &RasterizerState::default(),
                     &limits,
                     &cfg,
                 ),
@@ -25922,7 +25993,7 @@ mod tests {
                     dst_color: BlendFactor::OneMinusDstColor,
                     ..BlendState::default()
                 }],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             )
@@ -26809,7 +26880,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -26824,7 +26895,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -26909,7 +26980,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             ),
@@ -26928,7 +26999,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default(); 9],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             ),
@@ -26947,7 +27018,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default(); 1],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             ),
@@ -26966,7 +27037,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default(); 8],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits,
                 &cfg,
             )
@@ -27051,7 +27122,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[disabled_a, disabled_b],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits_no_indep,
                 &cfg,
             )
@@ -27073,7 +27144,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[alpha_a, alpha_a_upper_bits],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &limits_no_indep,
                 &cfg,
             )
@@ -27101,7 +27172,7 @@ mod tests {
                     DepthState::default(),
                     StencilState::default(),
                     &pair,
-                    RasterizerState::default(),
+                    &RasterizerState::default(),
                     &limits_no_indep,
                     &cfg,
                 ),
@@ -27121,7 +27192,7 @@ mod tests {
                     DepthState::default(),
                     StencilState::default(),
                     &pair,
-                    RasterizerState::default(),
+                    &RasterizerState::default(),
                     &limits_indep,
                     &cfg,
                 )
@@ -27250,7 +27321,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &cfg,
         )
@@ -27265,7 +27336,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 fixed_point_size_bits: Some(3.0_f32.to_bits()),
                 ..RasterizerState::default()
             },
@@ -27284,7 +27355,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 alpha_test: Some(viberden_shader::AlphaTestConfig {
                     func: viberden_shader::AlphaTestFunc::Greater,
                     ref_bits: 0.5_f32.to_bits(),
@@ -27552,7 +27623,7 @@ mod tests {
                 MaxwellDepthFormat::D32SfloatS8Uint,
                 &limits_native,
                 ds_test,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, false, false))
@@ -27562,7 +27633,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_native,
                 ds_test,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Ok((vk::Format::D24_UNORM_S8_UINT, false, false))
@@ -27572,7 +27643,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_off,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27582,7 +27653,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
@@ -27592,7 +27663,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_write,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
@@ -27602,7 +27673,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_discard,
+                &rs_discard,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27612,7 +27683,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_early_z,
+                &rs_early_z,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27622,7 +27693,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_write,
-                rs_early_z,
+                &rs_early_z,
                 preserved,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27632,7 +27703,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_none,
                 ds_test,
-                rs_default,
+                &rs_default,
                 preserved,
             ),
             Err(VkBackendError::UnsupportedDeviceFeature(
@@ -27678,7 +27749,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_native,
                 ds_test,
-                rs_early_z,
+                &rs_early_z,
                 fail_conflict,
             ),
             Ok((vk::Format::D24_UNORM_S8_UINT, false, false))
@@ -27688,7 +27759,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_off,
-                rs_early_z,
+                &rs_early_z,
                 fail_conflict,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27698,7 +27769,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_default,
+                &rs_default,
                 fail_conflict,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, true))
@@ -27708,7 +27779,7 @@ mod tests {
                 MaxwellDepthFormat::D24UnormS8Uint,
                 &limits_emulated,
                 ds_test,
-                rs_discard,
+                &rs_discard,
                 fail_conflict,
             ),
             Ok((vk::Format::D32_SFLOAT_S8_UINT, true, false))
@@ -27720,7 +27791,7 @@ mod tests {
                     MaxwellDepthFormat::D24UnormS8Uint,
                     &limits_emulated,
                     ds,
-                    rs_early_z,
+                    &rs_early_z,
                     fail_conflict,
                 ),
                 Err(VkBackendError::UnsupportedDeviceFeature(
@@ -27796,7 +27867,7 @@ mod tests {
                 ds,
                 StencilState::default(),
                 &[BlendState::default()],
-                rs,
+                &rs,
                 lim,
                 &tcfg,
             )
@@ -28101,17 +28172,22 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks every gated rasterizer feature on and off"
+    )]
     fn w19_rasterizer_extras_and_depth_bias_validators_gate_features() {
         use crate::maxwell_3d_state::{
             DepthBiasMode, DepthBiasParams, LogicOp, PolygonMode, PrimitiveRestartMode,
         };
+        use viberden_policy::DepthD24EarlyZMode::{EarlyZPreserved, FailOnConflict};
         let mut limits = test_device_limits();
         let line_rs = RasterizerState {
             polygon_mode: PolygonMode::Line,
             ..RasterizerState::default()
         };
         assert!(
-            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, line_rs, &limits)
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &line_rs, &limits)
                 .is_ok()
         );
         let logic_rs = RasterizerState {
@@ -28119,7 +28195,7 @@ mod tests {
             ..RasterizerState::default()
         };
         assert!(
-            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, logic_rs, &limits)
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &logic_rs, &limits)
                 .is_ok()
         );
         let restart_rs = RasterizerState {
@@ -28129,20 +28205,24 @@ mod tests {
         assert!(
             super::validate_rasterizer_extras(
                 Maxwell3dTopology::TriangleStrip,
-                restart_rs,
+                &restart_rs,
                 &limits
             )
             .is_ok()
         );
         assert_eq!(
-            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, restart_rs, &limits),
+            super::validate_rasterizer_extras(
+                Maxwell3dTopology::TriangleList,
+                &restart_rs,
+                &limits
+            ),
             Err(VkBackendError::RecorderStateViolation(
                 "primitive_restart_non_strip_topology"
             ))
         );
         limits.extra_features = 0;
         assert_eq!(
-            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, line_rs, &limits),
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &line_rs, &limits),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_fill_mode_non_solid_unsupported"
             ))
@@ -28154,12 +28234,12 @@ mod tests {
             Maxwell3dTopology::LineStrip,
         ] {
             assert!(
-                super::validate_rasterizer_extras(non_poly, line_rs, &limits).is_ok(),
+                super::validate_rasterizer_extras(non_poly, &line_rs, &limits).is_ok(),
                 "non-polygon topology {non_poly:?} must ignore PolygonMode::Line"
             );
         }
         assert_eq!(
-            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, logic_rs, &limits),
+            super::validate_rasterizer_extras(Maxwell3dTopology::TriangleList, &logic_rs, &limits),
             Err(VkBackendError::UnsupportedDeviceFeature(
                 "maxwell3d_logic_op_unsupported"
             ))
@@ -28208,7 +28288,6 @@ mod tests {
         );
         // D-Δ14-1 [D3]: depth bias on emulated D24 follows the DepthD24EarlyZ policy, and is always
         // allowed on native D24 and D32.
-        use viberden_policy::DepthD24EarlyZMode::{EarlyZPreserved, FailOnConflict};
         let bias_rs = RasterizerState {
             depth_bias_mode: DepthBiasMode::Enabled,
             ..RasterizerState::default()
@@ -28221,7 +28300,7 @@ mod tests {
                 fmt,
                 lim,
                 DepthState::default(),
-                bias_rs,
+                &bias_rs,
                 d24_mode,
             )
         };
@@ -28371,7 +28450,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -28386,7 +28465,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 viewport_swizzle: viberden_shader::ViewportSwizzle::from_maxwell_raw(0x6430),
                 ..RasterizerState::default()
             },
@@ -28404,7 +28483,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 convert_depth_mode_minus_one_to_one: true,
                 ..RasterizerState::default()
             },
@@ -28441,7 +28520,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -28456,7 +28535,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 polygon_mode: crate::maxwell_3d_state::PolygonMode::Line,
                 ..RasterizerState::default()
             },
@@ -28501,7 +28580,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default()],
-                rs_clamp,
+                &rs_clamp,
                 &limits_no_clamp,
                 &tcfg,
             ),
@@ -28520,7 +28599,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -28535,7 +28614,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            rs_clamp,
+            &rs_clamp,
             &limits,
             &tcfg,
         )
@@ -28553,7 +28632,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 lower_left_frag_coord_height_bits: Some(480.0_f32.to_bits()),
                 ..RasterizerState::default()
             },
@@ -28580,7 +28659,7 @@ mod tests {
             ds_stale,
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &limits,
             &tcfg,
         )
@@ -29113,7 +29192,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &key_lim,
             &tcfg,
         )
@@ -29128,7 +29207,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 vs_unnormalized_tex_mask: 1,
                 ..RasterizerState::default()
             },
@@ -29146,7 +29225,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState {
+            &RasterizerState {
                 fs_unnormalized_tex_mask: 1,
                 ..RasterizerState::default()
             },
@@ -29320,7 +29399,7 @@ mod tests {
             cbuf_byte_offset: 0,
             writable: false,
             min_byte_range: 16,
-            write_extent: Default::default(),
+            write_extent: viberden_shader::SsboWriteExtent::default(),
         };
         let fs_s = SsboBinding {
             binding: viberden_shader::ssbo_descriptor_binding(ShaderStage::Fragment, 0),
@@ -29328,7 +29407,7 @@ mod tests {
             cbuf_byte_offset: 16,
             writable: true,
             min_byte_range: 8,
-            write_extent: Default::default(),
+            write_extent: viberden_shader::SsboWriteExtent::default(),
         };
         let merged = merge_ssbo_bindings(&[
             (ShaderStage::Vertex, &[vs_s]),
@@ -30037,26 +30116,26 @@ mod tests {
         let mut logs = vec![String::from(DEPTH_FALLBACK_D24_VIA_D32_LOG)];
 
         // Negative cases must not increment count or append log.
-        record_d24_early_z_unquantized_fallback(false, ds_test, rs_early_z, &mut count, &mut logs);
-        record_d24_early_z_unquantized_fallback(true, ds_off, rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(false, ds_test, &rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(true, ds_off, &rs_early_z, &mut count, &mut logs);
         record_d24_early_z_unquantized_fallback(
             true,
             ds_test,
-            rs_early_z_discard,
+            &rs_early_z_discard,
             &mut count,
             &mut logs,
         );
-        record_d24_early_z_unquantized_fallback(true, ds_test, rs_default, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(true, ds_test, &rs_default, &mut count, &mut logs);
         assert_eq!(count, 0);
         assert_eq!(logs.len(), 1);
 
         // Positive cases increment count and append canonical log exactly once (deduplicated).
-        record_d24_early_z_unquantized_fallback(true, ds_test, rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(true, ds_test, &rs_early_z, &mut count, &mut logs);
         assert_eq!(count, 1);
         assert_eq!(logs.len(), 2);
         assert_eq!(logs[1], DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG);
 
-        record_d24_early_z_unquantized_fallback(true, ds_write, rs_early_z, &mut count, &mut logs);
+        record_d24_early_z_unquantized_fallback(true, ds_write, &rs_early_z, &mut count, &mut logs);
         assert_eq!(count, 2);
         assert_eq!(logs.len(), 2);
 
@@ -30088,7 +30167,7 @@ mod tests {
                 ds_test,
                 StencilState::default(),
                 &[BlendState::default()],
-                rs_early_z,
+                &rs_early_z,
             )
             .unwrap();
         let _ = session
@@ -30102,7 +30181,7 @@ mod tests {
                 ds_write,
                 StencilState::default(),
                 &[BlendState::default()],
-                rs_early_z,
+                &rs_early_z,
             )
             .unwrap();
         assert_eq!(session.d24_early_z_unquantized_fallback_count(), 2);
@@ -31702,7 +31781,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default()],
-                RasterizerState {
+                &RasterizerState {
                     user_clip_enable: mask,
                     ..RasterizerState::default()
                 },
@@ -32200,7 +32279,7 @@ mod tests {
                 DepthState::default(),
                 StencilState::default(),
                 &[BlendState::default()],
-                RasterizerState::default(),
+                &RasterizerState::default(),
                 &lim_no_gs,
                 &cfg,
                 DepthD24EarlyZMode::EarlyZPreserved,
@@ -32224,7 +32303,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &lim_gs,
             &cfg,
             DepthD24EarlyZMode::EarlyZPreserved,
@@ -32244,7 +32323,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &lim_gs,
             &cfg,
             DepthD24EarlyZMode::EarlyZPreserved,
@@ -32264,7 +32343,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &[BlendState::default()],
-            RasterizerState::default(),
+            &RasterizerState::default(),
             &lim_gs,
             &cfg,
             DepthD24EarlyZMode::EarlyZPreserved,
@@ -32905,7 +32984,7 @@ mod tests {
             &base,
             ShaderStage::Vertex,
             ShaderStage::Geometry,
-            rast,
+            &rast,
             Maxwell3dTopology::PointList,
         );
         assert_eq!(vs_with_gs.unnormalized_tex_mask, 0x01);
@@ -32917,7 +32996,7 @@ mod tests {
             &base,
             ShaderStage::Geometry,
             ShaderStage::Geometry,
-            rast,
+            &rast,
             Maxwell3dTopology::PointList,
         );
         assert_eq!(gs_last.unnormalized_tex_mask, 0x08);
@@ -32933,7 +33012,7 @@ mod tests {
             &base,
             ShaderStage::TessEval,
             ShaderStage::TessEval,
-            rast,
+            &rast,
             Maxwell3dTopology::Patches,
         );
         assert_eq!(tes_last.unnormalized_tex_mask, 0x04);
@@ -32944,7 +33023,7 @@ mod tests {
             &base,
             ShaderStage::TessControl,
             ShaderStage::TessEval,
-            rast,
+            &rast,
             Maxwell3dTopology::Patches,
         );
         assert_eq!(tcs_mid.unnormalized_tex_mask, 0x02);
@@ -34755,7 +34834,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 shader_isa: ShaderIsa::Maxwell,
                 ..RasterizerState::default()
             },
@@ -34773,7 +34852,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 shader_isa: ShaderIsa::Ampere,
                 ..RasterizerState::default()
             },
@@ -34799,7 +34878,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 alpha_test: Some(AlphaTestConfig {
                     func: AlphaTestFunc::Always,
                     ref_bits: 0.25_f32.to_bits(),
@@ -34820,7 +34899,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 alpha_test: Some(AlphaTestConfig {
                     func: AlphaTestFunc::Always,
                     ref_bits: 0.75_f32.to_bits(),
@@ -34845,7 +34924,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 alpha_test: Some(AlphaTestConfig {
                     func: AlphaTestFunc::Never,
                     ref_bits: 0.25_f32.to_bits(),
@@ -34866,7 +34945,7 @@ mod tests {
             DepthState::default(),
             StencilState::default(),
             &blends,
-            RasterizerState {
+            &RasterizerState {
                 alpha_test: Some(AlphaTestConfig {
                     func: AlphaTestFunc::Never,
                     ref_bits: 0.75_f32.to_bits(),

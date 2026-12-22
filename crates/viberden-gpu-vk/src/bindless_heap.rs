@@ -124,6 +124,11 @@ pub(crate) struct BindlessHeap {
     pub(crate) used_in_pending: bool,
 }
 
+fn add_view(counts: &mut HashMap<vk::ImageView, u32>, view: vk::ImageView) {
+    let count = counts.entry(view).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
 impl BindlessHeap {
     /// Creates `HEAP_RING_LEN` sets and writes every slot with the zero view / `null_sampler`.
     pub(crate) fn create(
@@ -481,7 +486,7 @@ impl BindlessHeap {
             slot.images.extend_from_slice(images);
             slot.view_counts.clear();
             for s in images {
-                *slot.view_counts.entry(s.view).or_insert(0) += 1;
+                add_view(&mut slot.view_counts, s.view);
             }
             slot.samplers.clear();
             slot.samplers.extend_from_slice(samplers);
@@ -602,7 +607,7 @@ impl BindlessHeap {
                     if *c <= 1 {
                         counts.remove(&v);
                     } else {
-                        *c -= 1;
+                        *c = c.saturating_sub(1);
                     }
                 }
             };
@@ -612,13 +617,13 @@ impl BindlessHeap {
                         if let Some(slot) = cur.images.get_mut(idx) {
                             if slot.view != u.view {
                                 dec_view(&mut cur.view_counts, slot.view);
-                                *cur.view_counts.entry(u.view).or_insert(0) += 1;
+                                add_view(&mut cur.view_counts, u.view);
                             }
                             *slot = u;
                         }
                     }
                     Err(idx) => {
-                        *cur.view_counts.entry(u.view).or_insert(0) += 1;
+                        add_view(&mut cur.view_counts, u.view);
                         cur.images.insert(idx, u);
                     }
                 }
@@ -685,7 +690,7 @@ mod tests {
             slots: vec![HeapRingSlot {
                 set: vk::DescriptorSet::null(),
                 view_counts: images.iter().fold(HashMap::new(), |mut m, s| {
-                    *m.entry(s.view).or_insert(0) += 1;
+                    super::add_view(&mut m, s.view);
                     m
                 }),
                 images,

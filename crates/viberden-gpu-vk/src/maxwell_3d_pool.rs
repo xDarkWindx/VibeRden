@@ -513,7 +513,7 @@ impl PipelineCompilePool {
             req.depth_state,
             req.stencil_state,
             &[req.blend_state],
-            req.rasterizer_state,
+            &req.rasterizer_state,
             &self.shared.device_limits,
             &self.shared.translate_config,
             self.shared.depth_d24_early_z,
@@ -605,7 +605,7 @@ impl PipelineCompilePool {
         depth_state: DepthState,
         stencil_state: StencilState,
         blend_states: &[BlendState],
-        rasterizer_state: RasterizerState,
+        rasterizer_state: &RasterizerState,
         xfb: Option<&Arc<XfbConfig>>,
     ) -> Res<Arc<Maxwell3dVkPipeline>> {
         enum Lookup {
@@ -695,7 +695,7 @@ impl PipelineCompilePool {
                         depth_state,
                         stencil_state,
                         blend_states,
-                        rasterizer_state,
+                        rasterizer_state: *rasterizer_state,
                         device_limits: &self.shared.device_limits,
                         translate_config: &self.shared.translate_config,
                         depth_d24_early_z: self.shared.depth_d24_early_z,

@@ -1031,6 +1031,10 @@ impl WindowSwapchainCore {
         clippy::too_many_arguments,
         reason = "records optional upload/layout transition, present pass chain, optional screenshot copy, and present barrier"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "records the barriers, blit and overlay of a frame in command order"
+    )]
     fn record_frame_commands(
         &mut self,
         ctx: &VkHeadlessContext,

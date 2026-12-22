@@ -6,6 +6,12 @@
 //! `panic!`/`unwrap()`/`expect()` on guest data, and spec-compliant magenta error blocks on
 //! invalid or HDR encodings.
 
+/// A job shared by the decode threads and one output buffer per chunk.
+type AstcPoolRun = (
+    std::sync::Arc<AstcJob>,
+    std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>>,
+);
+
 /// Khronos ASTC LDR error color (opaque magenta) emitted for invalid or unsupported HDR blocks.
 pub const ASTC_ERROR_COLOR: [u8; 4] = [255, 0, 255, 255];
 
@@ -777,6 +783,7 @@ fn fill_solid(out: &mut [[u8; 4]], count: usize, color: [u8; 4]) {
     }
 }
 
+#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 fn infill_weights(
     unq: &[[u32; 64]; 2],
     grid_w: u32,
@@ -979,6 +986,10 @@ fn decode_cems_and_endpoints(
 
 /// Decodes a single 16-byte ASTC 2D LDR block into `out[0..block_w * block_h]` RGBA8 texels.
 /// Invalid or unsupported HDR blocks fill `out` with [`ASTC_ERROR_COLOR`] without panicking.
+#[expect(
+    clippy::too_many_lines,
+    reason = "follows the block layout of the Khronos ASTC specification step by step"
+)]
 pub fn decode_astc_2d_block(
     block: &[u8; 16],
     block_w: u32,
@@ -1223,10 +1234,7 @@ struct AstcPoolState {
     next_chunk: usize,
     total_chunks: usize,
     finished_chunks: usize,
-    job: Option<(
-        std::sync::Arc<AstcJob>,
-        std::sync::Arc<Vec<std::sync::Mutex<Vec<u8>>>>,
-    )>,
+    job: Option<AstcPoolRun>,
 }
 
 struct AstcParallelPool {
@@ -1243,6 +1251,7 @@ struct AstcParallelPool {
     clippy::too_many_arguments,
     reason = "ASTC strip decoder shared between single-thread fast path and persistent worker pool"
 )]
+#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 fn decode_astc_rgba_strip(
     src: &[u8],
     w_u: usize,
@@ -1358,6 +1367,10 @@ fn transcode_astc_4x4_bc3_strip(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "strip bounds and both surface layouts are independent inputs"
+)]
 fn encode_rgba_bc3_strip(
     rgba_ref: &[u8],
     rgba_y_base: usize,
@@ -1411,6 +1424,7 @@ fn encode_rgba_bc3_strip(
     clippy::too_many_arguments,
     reason = "fused ASTC-decode + BC3-encode strip avoids full-surface RGBA8 allocation"
 )]
+#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 fn transcode_general_bc3_strip(
     src: &[u8],
     w_u: usize,
@@ -1750,6 +1764,7 @@ pub fn decode_astc_2d_surface_single_thread(
     decode_astc_2d_surface_inner(src, width, height, block_w, block_h, is_srgb, false)
 }
 
+#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 fn decode_astc_2d_surface_inner(
     src: &[u8],
     width: u32,
@@ -1826,10 +1841,11 @@ fn decode_astc_2d_surface_inner(
 
 #[inline]
 fn pack_rgb565(r: i32, g: i32, b: i32) -> u16 {
-    let rq = ((r.clamp(0, 255) * 31 + 127) / 255) as u16;
-    let gq = ((g.clamp(0, 255) * 63 + 127) / 255) as u16;
-    let bq = ((b.clamp(0, 255) * 31 + 127) / 255) as u16;
-    (rq << 11) | (gq << 5) | bq
+    let quantize = |channel: i32, max: u32| {
+        let scaled = channel.clamp(0, 255).cast_unsigned().saturating_mul(max);
+        u16::try_from(scaled.saturating_add(127) / 255).unwrap_or(0)
+    };
+    (quantize(r, 31) << 11) | (quantize(g, 63) << 5) | quantize(b, 31)
 }
 
 #[inline]
@@ -1846,6 +1862,10 @@ fn unpack_rgb565(v: u16) -> [i32; 3] {
 
 /// Encodes one 4x4 RGBA8 block into a 16-byte BC3 block (8-value alpha + 4-color covariance-oriented
 /// bounding-box RGB with 1/16 inset, matching Vibeden `bc_encoder.comp`).
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "operands come from 8-bit channels of 16 texels, far inside i32 and i64"
+)]
 #[inline]
 fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
     // 1. Alpha half (bytes 0..8): 8-value ramp (a0 > a1) or constant (a0 == a1).
@@ -1929,21 +1949,25 @@ fn encode_bc3_block(texels: &[[u8; 4]; 16]) -> [u8; 16] {
                 i64::from(i32::from(px[1]) * 2 - center2[1]),
                 i64::from(i32::from(px[2]) * 2 - center2[2]),
             ];
-            let dm = d[major];
-            cov[0] += d[0] * dm;
-            cov[1] += d[1] * dm;
-            cov[2] += d[2] * dm;
+            let [dr, dg, db] = d;
+            let dm = match major {
+                0 => dr,
+                1 => dg,
+                _ => db,
+            };
+            cov[0] += dr * dm;
+            cov[1] += dg * dm;
+            cov[2] += db * dm;
         }
         let mut e0 = hi;
         let mut e1 = lo;
-        for c in 0..3 {
-            if cov[c] < 0 {
-                e0[c] = lo[c];
-                e1[c] = hi[c];
+        for ((start, end), axis_cov) in e0.iter_mut().zip(&mut e1).zip(cov) {
+            if axis_cov < 0 {
+                std::mem::swap(start, end);
             }
-            let inset = (e0[c] - e1[c]) / 16;
-            e0[c] -= inset;
-            e1[c] += inset;
+            let inset = (*start - *end) / 16;
+            *start -= inset;
+            *end += inset;
         }
         let mut q0 = pack_rgb565(e0[0], e0[1], e0[2]);
         let mut q1 = pack_rgb565(e1[0], e1[1], e1[2]);
@@ -2018,6 +2042,7 @@ pub fn decode_astc_2d_surface_to_bc3_single_thread(
     decode_astc_2d_surface_to_bc3_inner(src, width, height, block_w, block_h, is_srgb, false)
 }
 
+#[expect(clippy::similar_names, reason = "x and y pairs of the same quantity")]
 fn decode_astc_2d_surface_to_bc3_inner(
     src: &[u8],
     width: u32,
@@ -2104,7 +2129,6 @@ fn decode_astc_2d_surface_to_bc3_inner(
             // Align chunk row count to `lcm(block_h, 4) / 4` BC3 rows so adjacent chunks never decode
             // overlapping ASTC block rows.
             let bc_row_align: usize = match block_h {
-                4 => 1,
                 8 => 2,
                 6 | 12 => 3,
                 5 | 10 => 5,

@@ -243,6 +243,10 @@ impl AstcGpuTranscoder {
         unsafe { dev.destroy_descriptor_set_layout(self.ds_layout_astc, None) };
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one field of the Vulkan image it creates"
+    )]
     fn ensure_scratch_image(
         &mut self,
         ctx: &VkHeadlessContext,
@@ -362,6 +366,11 @@ impl AstcGpuTranscoder {
     #[expect(
         clippy::too_many_arguments,
         reason = "records batched GPU ASTC->BC3 compute passes with transient resource retirement"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::similar_names,
+        reason = "records upload, decode and BC3 encode of one batch in command order; x and y pairs of the same quantity"
     )]
     pub(crate) fn record_batch(
         &mut self,

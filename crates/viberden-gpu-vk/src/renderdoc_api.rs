@@ -168,10 +168,12 @@ impl RenderDocApi {
         Err(String::from("RenderDoc capture is only wired on Windows"))
     }
 
+    #[expect(clippy::unused_self, reason = "same signature as the Windows API")]
     pub(crate) fn start(self, _instance: &ash::Instance) -> Result<(), String> {
         Self::find().map(|_| ())
     }
 
+    #[expect(clippy::unused_self, reason = "same signature as the Windows API")]
     pub(crate) fn end(self, _instance: &ash::Instance) -> Result<String, String> {
         Self::find().map(|_| String::new())
     }

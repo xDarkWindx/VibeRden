@@ -62,6 +62,9 @@ use crate::maxwell_3d_state::{
 use crate::resources::{VkBufferEntry, dev_handles, find_memory_type};
 use crate::shaders::validate_spirv_words;
 
+/// Bytecode, its hash, the instruction set and the translation of a compute shader.
+pub(crate) type ResidentComputeShader = (Arc<[u8]>, u64, ShaderIsa, CachedComputeTranslation);
+
 pub(crate) const MAX_COMPUTE_CBUF_BYTES: usize = 65_536;
 const MAX_CACHED_COMPUTE_PIPELINES: usize = 4096;
 
@@ -153,6 +156,10 @@ impl Default for ComputeDeviceLimits {
 }
 
 impl ComputeDeviceLimits {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one VkPhysicalDeviceLimits field"
+    )]
     pub(crate) fn from_vk_limits(
         limits: &vk::PhysicalDeviceLimits,
         sampler_mirror_clamp_to_edge: bool,
@@ -1123,6 +1130,10 @@ fn fetch_compute_storage_images_inner(
     clippy::too_many_arguments,
     reason = "fetches compute storage images with optional resident VRAM surface matcher"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass per storage image from TIC to resident surface or upload"
+)]
 pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
     bindings: &[StorageImageBinding],
     cbufs: &[(ShaderStage, u32, B)],
@@ -1150,13 +1161,13 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
             bus,
         )?;
         if TicDescriptor::is_null_header(&tic_words) {
-            reqs.push(make_null_compute_storage_image(img)?);
+            reqs.push(make_null_compute_storage_image(img));
             continue;
         }
         let tic = match TicDescriptor::decode(tic_words) {
             Ok(t) => t,
             Err(_) if crate::maxwell_3d_sink::tic_raw_address_is_unmapped(&tic_words, bus) => {
-                reqs.push(make_null_compute_storage_image(img)?);
+                reqs.push(make_null_compute_storage_image(img));
                 continue;
             }
             Err(spec_err) => {
@@ -1195,7 +1206,7 @@ pub(crate) fn fetch_compute_storage_images_with_resident<B: AsRef<[u8]>>(
                 });
             }
             if tic.address.get() == 0 {
-                reqs.push(make_null_compute_storage_image(img)?);
+                reqs.push(make_null_compute_storage_image(img));
                 continue;
             }
             let vk_format =
@@ -1535,9 +1546,7 @@ type ComputeSampledTextureFetchResult = (Vec<ComputeSampledTextureReq>, Vec<(Gpu
 
 /// A 1x1 zero storage image for a null TIC: reads return zero and writes are discarded (no
 /// writeback entry), matching the GPU for an unbound / null image descriptor.
-fn make_null_compute_storage_image(
-    img: &StorageImageBinding,
-) -> Result<ComputeStorageImageReq, GpuExecError> {
+fn make_null_compute_storage_image(img: &StorageImageBinding) -> ComputeStorageImageReq {
     let (target, is_texel_buffer) = match img.dim {
         StorageImageDim::Dim1D => (TexTarget::Color1D, false),
         StorageImageDim::Array1D => (TexTarget::ColorArray1D, false),
@@ -1560,7 +1569,7 @@ fn make_null_compute_storage_image(
         StorageImageFormat::Rgba32f => (vk::Format::R32G32B32A32_SFLOAT, 16),
         StorageImageFormat::Rgba32ui => (vk::Format::R32G32B32A32_UINT, 16),
     };
-    Ok(ComputeStorageImageReq {
+    ComputeStorageImageReq {
         binding: img.binding,
         target,
         is_texel_buffer,
@@ -1575,7 +1584,7 @@ fn make_null_compute_storage_image(
         pixels: vec![0u8; bpp],
         resident_surface: None,
         promote: None,
-    })
+    }
 }
 
 fn make_null_compute_texture(
@@ -1717,8 +1726,7 @@ pub(crate) type ComputeStaticTexLookup<'a> =
 
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "fetches compute sampled textures with TIC/TSC decoding, diagnostics, resident VRAM matching, and per-layer alias ranges"
+    reason = "cbufs, snapshot, bus and the diagnostics sinks have different owners"
 )]
 pub(crate) fn fetch_compute_textures_2d_inner(
     bindings: &[Texture2dBinding],
@@ -2628,8 +2636,12 @@ pub(crate) fn coalesce_overlapping_compute_ssbos_diag(
 }
 
 #[expect(
-    clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "coalesces overlapping compute SSBO clusters using optional resident host-cached SSBO backing"
+)]
+#[expect(
+    clippy::similar_names,
+    reason = "ds and de are the start and end of a dirty span"
 )]
 pub(crate) fn coalesce_overlapping_compute_ssbos_resident(
     mut acc: StageSsboAcc,
@@ -3731,6 +3743,10 @@ impl TransientDispatchState {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a separate pool to return buffers to"
+    )]
     fn recycle_into(
         mut self,
         ctx: &VkHeadlessContext,
@@ -4253,6 +4269,10 @@ impl ComputeWorker {
         Ok((ssbo_out, img_out))
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "fills one resource list per binding kind"
+    )]
     fn populate_dispatch_resources(
         &mut self,
         req: &WorkerDispatchReq,
@@ -4440,6 +4460,10 @@ impl ComputeWorker {
         self.allocate_and_write_descriptor_set(set_layout, state)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "writes one descriptor per binding kind of the set"
+    )]
     fn allocate_and_write_descriptor_set(
         &self,
         set_layout: vk::DescriptorSetLayout,
@@ -5027,7 +5051,7 @@ error={err_msg}
         snapshot: &KeplerComputeDispatchSnapshot,
         bus: &mut dyn GpuMemoryBus,
         timers_enabled: bool,
-    ) -> Result<(Arc<[u8]>, u64, ShaderIsa, CachedComputeTranslation), GpuExecError> {
+    ) -> Result<ResidentComputeShader, GpuExecError> {
         validate_compute_dispatch_limits(&snapshot.qmd, &self.compute_limits)?;
         let isa = if snapshot.is_ampere_shader {
             ShaderIsa::Ampere
@@ -5540,6 +5564,10 @@ impl KeplerComputeSink for VkKeplerComputeSink {
     #[expect(
         clippy::too_many_lines,
         reason = "orchestrates full compute shader fetch, resource binding, greedy-tail alias checks, and readback"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "t_ prefixes name the timer of each phase"
     )]
     fn dispatch(
         &mut self,
@@ -7347,7 +7375,7 @@ mod tests {
             cbuf_byte_offset: 0,
             writable: true,
             min_byte_range: 16,
-            write_extent: Default::default(),
+            write_extent: viberden_shader::SsboWriteExtent::default(),
         });
         assert_eq!(
             validate_compute_shader_resources(&resources, &caps, &limits),
@@ -8521,7 +8549,7 @@ mod tests {
                 cbuf_byte_offset: 0,
                 writable: false,
                 min_byte_range: 16,
-                write_extent: Default::default(),
+                write_extent: viberden_shader::SsboWriteExtent::default(),
             },
             viberden_shader::SsboBinding {
                 binding: 1313,
@@ -8529,7 +8557,7 @@ mod tests {
                 cbuf_byte_offset: 8,
                 writable: true,
                 min_byte_range: 16,
-                write_extent: Default::default(),
+                write_extent: viberden_shader::SsboWriteExtent::default(),
             },
         ];
         let mut acc = StageSsboAcc::default();

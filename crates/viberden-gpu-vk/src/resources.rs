@@ -210,13 +210,7 @@ const MEMORY_SUBALLOC_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_EMPTY_SLABS_PER_BUCKET: usize = 1;
 
 fn align_up_u64(v: u64, align: u64) -> Option<u64> {
-    let a = align.max(1);
-    let rem = v % a;
-    if rem == 0 {
-        Some(v)
-    } else {
-        v.checked_add(a - rem)
-    }
+    v.checked_next_multiple_of(align.max(1))
 }
 
 /// Handle to a Vulkan memory allocation (either sub-allocated inside a 64 MiB session slab or
@@ -243,29 +237,19 @@ struct SlabBlock {
 
 impl SlabBlock {
     fn try_alloc(&mut self, size: u64, align: u64) -> Option<u64> {
-        for idx in 0..self.free_spans.len() {
-            let (start, len) = self.free_spans[idx];
+        for (idx, &(start, len)) in self.free_spans.iter().enumerate() {
             let end = start.checked_add(len)?;
             let aligned = align_up_u64(start, align)?;
             let alloc_end = aligned.checked_add(size)?;
             if alloc_end <= end {
                 let pre = aligned.saturating_sub(start);
                 let post = end.saturating_sub(alloc_end);
-                match (pre > 0, post > 0) {
-                    (false, false) => {
-                        self.free_spans.remove(idx);
-                    }
-                    (true, false) => {
-                        self.free_spans[idx] = (start, pre);
-                    }
-                    (false, true) => {
-                        self.free_spans[idx] = (alloc_end, post);
-                    }
-                    (true, true) => {
-                        self.free_spans[idx] = (start, pre);
-                        self.free_spans.insert(idx + 1, (alloc_end, post));
-                    }
-                }
+                let left = (pre > 0).then_some((start, pre));
+                let right = (post > 0).then_some((alloc_end, post));
+                drop(
+                    self.free_spans
+                        .splice(idx..=idx, left.into_iter().chain(right)),
+                );
                 self.live_allocs = self.live_allocs.saturating_add(1);
                 return Some(aligned);
             }
@@ -276,38 +260,23 @@ impl SlabBlock {
     fn free_span(&mut self, offset: u64, size: u64) {
         self.live_allocs = self.live_allocs.saturating_sub(1);
         let pos = self.free_spans.partition_point(|&(s, _)| s < offset);
-        let mut new_start = offset;
-        let mut new_end = offset.saturating_add(size);
-        let merge_next = pos < self.free_spans.len() && self.free_spans[pos].0 == new_end;
-        if merge_next {
-            new_end = self.free_spans[pos]
-                .0
-                .saturating_add(self.free_spans[pos].1);
-        }
-        let merge_prev = pos > 0
-            && self.free_spans[pos - 1]
-                .0
-                .saturating_add(self.free_spans[pos - 1].1)
-                == new_start;
-        if merge_prev {
-            new_start = self.free_spans[pos - 1].0;
-        }
-        let merged = (new_start, new_end.saturating_sub(new_start));
-        match (merge_prev, merge_next) {
-            (true, true) => {
-                self.free_spans[pos - 1] = merged;
-                self.free_spans.remove(pos);
-            }
-            (true, false) => {
-                self.free_spans[pos - 1] = merged;
-            }
-            (false, true) => {
-                self.free_spans[pos] = merged;
-            }
-            (false, false) => {
-                self.free_spans.insert(pos, merged);
-            }
-        }
+        let end = offset.saturating_add(size);
+        let next_len = self
+            .free_spans
+            .get(pos)
+            .filter(|&&(start, _)| start == end)
+            .map(|&(_, len)| len);
+        let prev_start = pos
+            .checked_sub(1)
+            .and_then(|prev| self.free_spans.get(prev))
+            .filter(|&&(start, len)| start.saturating_add(len) == offset)
+            .map(|&(start, _)| start);
+        let first = pos.saturating_sub(usize::from(prev_start.is_some()));
+        let last = pos.saturating_add(usize::from(next_len.is_some()));
+        let merged_start = prev_start.unwrap_or(offset);
+        let merged_end = end.saturating_add(next_len.unwrap_or(0));
+        let merged = (merged_start, merged_end.saturating_sub(merged_start));
+        drop(self.free_spans.splice(first..last, [merged]));
     }
 }
 
@@ -443,8 +412,11 @@ impl VkMemoryPool {
         let Some(pos) = blocks.iter().position(|b| b.id == slab_id) else {
             return;
         };
-        blocks[pos].free_span(alloc.offset, alloc.size);
-        if blocks[pos].live_allocs == 0 {
+        let Some(block) = blocks.get_mut(pos) else {
+            return;
+        };
+        block.free_span(alloc.offset, alloc.size);
+        if block.live_allocs == 0 {
             let empty_count = blocks.iter().filter(|b| b.live_allocs == 0).count();
             if empty_count > MAX_EMPTY_SLABS_PER_BUCKET {
                 let removed = blocks.swap_remove(pos);
@@ -459,6 +431,10 @@ impl VkMemoryPool {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one input of the memory type choice or the pool"
+)]
 pub(crate) fn alloc_pooled_mem(
     h: &VkContextHandles,
     dev: &ash::Device,
@@ -548,6 +524,10 @@ pub(crate) fn alloc_pooled_mem(
     })
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "takes the allocation so that nothing can use it after the free"
+)]
 pub(crate) fn free_mem_alloc(h: &VkContextHandles, dev: &ash::Device, alloc: VkMemAlloc) {
     if let Some(slab_id) = alloc.slab_id {
         let mut pool = h.memory_pool.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1045,10 +1025,6 @@ pub(crate) fn create_2d_mip_array_image_mutable_with_flags(
 }
 
 /// Creates a 3D `DEVICE_LOCAL` image for resident volumetric storage/sampled textures.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors VkImageCreateInfo parameters for resident 3D surfaces"
-)]
 pub(crate) fn create_3d_image_mutable_with_formats(
     ctx: &VkHeadlessContext,
     width: u32,

@@ -819,6 +819,10 @@ fn probe_optional_ssbo_atomic_features(
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat list of the features and extensions the device enables"
+)]
 fn init_logical_device(
     h: &mut VkContextHandles,
     pdev: vk::PhysicalDevice,
@@ -2343,6 +2347,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks every feature flag against one device"
+    )]
     fn w19_device_feature_flags_selection_and_context_getters() {
         use super::{LogicalDeviceFeatureFlags as F, select_enabled_10_features};
         let all_sup = vk::PhysicalDeviceFeatures::default()

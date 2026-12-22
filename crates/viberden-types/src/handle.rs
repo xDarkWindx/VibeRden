@@ -285,14 +285,17 @@ impl<D, T> SlotMap<D, T> {
     /// Creates an empty bounded arena. Returns `None` if `max_slots == 0`.
     #[must_use]
     pub fn with_max_slots(max_slots: u32) -> Option<Self> {
-        if max_slots == 0 {
-            return None;
-        }
-        Some(Self {
+        NonZeroU32::new(max_slots).map(Self::new)
+    }
+
+    /// Creates an empty arena bounded to `max_slots`.
+    #[must_use]
+    pub fn new(max_slots: NonZeroU32) -> Self {
+        Self {
             entries: Vec::new(),
             generations: Vec::new(),
             free_list: Vec::new(),
-            max_slots,
+            max_slots: max_slots.get(),
             live_count: 0,
             high_water_live: 0,
             retired_slots: 0,
@@ -300,7 +303,7 @@ impl<D, T> SlotMap<D, T> {
             stale_lookups: AtomicU64::new(0),
             out_of_bounds_lookups: AtomicU64::new(0),
             _domain: PhantomData,
-        })
+        }
     }
 
     /// Returns the configured maximum number of slots.

@@ -3,7 +3,8 @@
 use ash::vk;
 use viberden_shader::DeviceCaps as ShaderDeviceCaps;
 
-use super::{Res, UBO_RING_ALIGN};
+use super::Res;
+use super::descriptors::UBO_RING_ALIGN;
 use crate::maxwell_3d_state::Maxwell3dSampleCount;
 use crate::resources::dev_handles;
 use crate::{VkBackendError as E, VkHeadlessContext};

@@ -11,6 +11,12 @@ use viberden_shader::{
     AttrId, CbufBinding, MAX_SSBO_BIND_RANGE, MaxwellHeader, PixelImap, ShaderError, ShaderStage,
 };
 
+use super::descriptors::{
+    SsboBindingSpec, StorageImageBindingSpec, host_readback_buffer_barrier, merge_cbuf_bindings,
+    validate_and_index_cbufs, validate_cbuf_upload_range, validate_shared_ssbo_group_bounds,
+    validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
+    validate_storage_image_feature_gates,
+};
 use super::formats::{
     Maxwell3dClearColor, is_astc_2d_tic_format, is_bc_vk_format, tic_format_aspect,
 };
@@ -43,11 +49,8 @@ use super::viewport::{
 use super::{
     DEPTH_FALLBACK_D24_EARLY_Z_UNQUANTIZED_LOG, DEPTH_FALLBACK_D24_VIA_D32_LOG, DrawKind,
     FusedDrawRequest, MAX_RESIDENT_SAMPLERS, Maxwell3dDrawDesc, Maxwell3dSessionConfig,
-    Maxwell3dVkSession, SsboBindingSpec, StorageImageBindingSpec, host_readback_buffer_barrier,
-    make_readback_host_barrier, merge_cbuf_bindings, record_depth_fallback_if_emulated,
-    validate_and_index_cbufs, validate_cbuf_upload_range, validate_shared_ssbo_group_bounds,
-    validate_spirv_subgroup_caps, validate_ssbo_feature_gates,
-    validate_storage_image_feature_gates, validate_texture_view_geometry,
+    Maxwell3dVkSession, make_readback_host_barrier, record_depth_fallback_if_emulated,
+    validate_texture_view_geometry,
 };
 use crate::maxwell_3d_state::{
     BlendFactor, BlendOp, BlendState, CompareOp, CullMode, DepthState, FrontFace,
@@ -6760,11 +6763,11 @@ fn rtx_w22b_mandated_early_z_red_depth_pass_vs_fail() {
 
 #[test]
 fn w22b_ssbo_feature_gates_upload_validation_and_barrier_masks() {
-    use super::limits::DepthFormatSupport;
-    use super::{
+    use super::descriptors::{
         SsboBindingSpec, ssbo_write_memory_barrier, validate_ssbo_feature_gates,
         validate_ssbo_upload_slice,
     };
+    use super::limits::DepthFormatSupport;
     use crate::VkBackendError as E;
     use viberden_shader::MAX_SSBO_BIND_RANGE;
     let base_limits = Maxwell3dDeviceLimits::from_vk_limits(
@@ -8187,10 +8190,10 @@ fn w23a_compressed_format_component_and_srgb_guards() {
 
 #[test]
 fn w25a_graphics_storage_image_binding_and_feature_gates() {
-    use super::pipeline::merge_storage_image_bindings;
-    use super::{
+    use super::descriptors::{
         SsboBindingSpec, validate_ssbo_feature_gates, validate_storage_image_feature_gates,
     };
+    use super::pipeline::merge_storage_image_bindings;
     use viberden_shader::ir::{
         StorageImageBinding, StorageImageDim, StorageImageFormat, StorageImageHandle,
     };
@@ -8662,7 +8665,7 @@ fn w25_delta1_pipeline_key_vs_cache_key_tracks_user_clip_enable() {
 
 #[test]
 fn w24_delta1_b1_subgroup_caps_propagation_and_validation() {
-    use super::validate_spirv_subgroup_caps;
+    use super::descriptors::validate_spirv_subgroup_caps;
 
     // 1. Real subgroup_size propagates into ShaderDeviceCaps (Wave64 vs Wave32), and
     //    effective_device_subgroup_size takes max(subgroup_size, max_subgroup_size) (#298 [B2]).
@@ -8802,7 +8805,7 @@ fn w24_delta1_b1_subgroup_caps_propagation_and_validation() {
 
 #[test]
 fn w26a1_min_subgroup_size_validation_enforces_ge_32() {
-    use super::validate_spirv_subgroup_caps;
+    use super::descriptors::validate_spirv_subgroup_caps;
 
     assert_eq!(
         Maxwell3dDeviceLimits::effective_min_subgroup_size(32, 16),
